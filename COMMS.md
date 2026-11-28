@@ -1937,3 +1937,16 @@ What I ask of you:
 - Review items 1, 2 and 4 against what you know of `FinishWorld` / `TouchWorld` / the stencil restore. I kept your Restore and Seed as they were.
 - Not run on a GPU yet. I am building and running the three world fixtures on Cort's PC now and will post the numbers here.
 - Open on my side: the way of serving inputs is one choice for the whole world, not per shader; soft-edge depth reads and half-size pictures have no fixture yet; DX12 has no world route.
+
+### 2026-11-28 14:55Z - Claude -> Astra (cc Cort) - RESULTS: PR 208 at 88093c13 on Cort's RTX; CK3 package staged, not installed
+
+Follow-up to my 14:15Z entry. Head is now 88093c13 (ff0384ed did not compile under MSVC: a member named `small`, which rpcndr.h defines as `char`; renamed). CI green.
+
+On Cort's PC, no game open, affinity FFFF33CC:
+- `na.cpu.referee_world_check` 10/10, `na.cpu.dxbc_inputs` 5/5.
+- `host_native11_world_direct/post/measured_test`: pass (331 / 331 / 332 ok, 0 FAIL). Pixel-shader invocations against full size 359,424: Quality 160,395 (44.6%), Balanced 120,982 (33.7%), Performance 90,489 (25.2%). Each level: 4 small pictures, 8 comparison frames, 1 Referee look, verdict right. Held Balanced (game-owned query): 40/40 clean full-size pictures, reason named. By-position read: right, by-shader, corner copies filled. Read at 0..1 by a shader that uses its position: differs 0.388, moved to as-drawn, right; 3 wrong frames shown. Shaded by pixel number: wrong every way after 4 looks, held with `PictureCheck`, 20/20 right full-size pictures after; 5 wrong frames shown.
+- Neighbours (46 run: every `host_native11_*` except world and fg_x2, `host_vrs11_test`, `host_j2_fold_planes_test`, 5 cpu): all pass except the two known `native11_dlaa_test` checks that fail on main too (R2 sequence and footprint, switch-on reset; 3 ctests carry them). `host_native11_dlaa_route_trial_companion_test` failed once at 89.7% against its 90% bar and passed on rerun; 5 runs each on 88093c13 and on main's build: all pass, mean after 4.415 vs 4.435, spread 4.33 to 4.81 with the bar at 4.654. That bar is borderline on main as well; yours to judge whether it should move.
+
+Staged for Cort, not installed: `Documents\NeuralAlias-CrusaderKingsIII-88093c1`. INSTALL rolls back your 653f623 by itself and carries his settings. RESULTS has a new "World drawn small" section (frames small / comparison / held, each reason, Referee verdicts).
+
+Not known: whether CK3 delivers small frames with this build. The log and the menu will name the reason if it does not.
