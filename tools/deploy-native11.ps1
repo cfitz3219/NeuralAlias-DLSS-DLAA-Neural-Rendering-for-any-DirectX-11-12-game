@@ -10,7 +10,11 @@ param([ValidateSet('Deploy','Rollback','Results')] [string] $Action = 'Deploy',
     [string] $EvidenceRoot = (Join-Path $env:LOCALAPPDATA 'NeuralAlias\runs'),
     [ValidateSet('Native11','Auto')] [string] $GraphicsApi = 'Native11',
     [switch] $StartAfterFactory,
-    [string[]] $AlsoClose = @())
+    [string[]] $AlsoClose = @(),
+    # Earlier builds of this game installed under other labels: INSTALL saves their logs and removes them first.
+    [string[]] $PreviousLabels = @(),
+    # Where the Home menu keeps its settings per scope (<root>\<label>\NeuralAliasSL.ini).
+    [string] $SettingsRoot = (Join-Path $env:LOCALAPPDATA 'NeuralAlias'))
 $ErrorActionPreference = 'Stop'
 if ($Label -notmatch '^[A-Za-z0-9-]{1,40}$') { throw 'Label must be letters, digits and dashes.' }
 $Docs = $DocumentsDirectory
@@ -64,6 +68,8 @@ function Save-Results([string] $why) {
         if (Test-Path -LiteralPath $rs) { . $rs; foreach ($l in (Get-RefereeSummary $lines)) { $summary.Add($l) } }
         $vs = Join-Path $PSScriptRoot 'vram-summary.ps1'
         if (Test-Path -LiteralPath $vs) { . $vs; foreach ($l in (Get-VramSummary $lines)) { $summary.Add($l) } }
+        $ws = Join-Path $PSScriptRoot 'world-summary.ps1'
+        if (Test-Path -LiteralPath $ws) { . $ws; foreach ($l in (Get-WorldSmallSummary $lines)) { $summary.Add($l) } }
     }
     foreach ($s in @($logs | Where-Object { $_.Name -like 'startup*' })) {
         $summary.Add(''); $summary.Add("== $($s.Name) (first 60 lines)")
@@ -175,6 +181,40 @@ try {
     }
 
     $keep = @{ sharpness = '100'; preset = 'M'; mip_bias = '-1.0'; flow_loosen = '50' }
+    # Earlier builds under other labels: save their logs, remove them, and carry the player's settings
+    # (the [j2] values above from their saved ini, and the Home menu's settings file of their scope).
+    $thisLabel = $Label; $thisEvid = $Evid; $thisManifest = $Manifest
+    $settingsRoot = $SettingsRoot
+    $carriedSettings = $null
+    # powershell.exe -File passes "a","b" from a .cmd as one string: split on commas here.
+    $prevList = @($PreviousLabels | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -and $_ -ne $thisLabel })
+    foreach ($prev in $prevList) {
+        if ($prev -notmatch '^[A-Za-z0-9-]{1,40}$') { throw "Previous label is not letters, digits and dashes: $prev. Nothing changed." }
+        $Label = $prev; $Evid = Join-Path ([IO.Path]::GetFullPath($EvidenceRoot)) $prev; $Manifest = Join-Path $Evid 'manifest.json'
+        try {
+            if (Test-Path -LiteralPath $Manifest) {
+                $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+                if (-not $old.restoredUtc) {
+                    [void](Save-Results 'earlier build, before update')
+                    Log "An earlier build ($prev, $($old.sourceCommit)) is installed: removing it first (its logs are kept)."
+                    Invoke-Rollback
+                }
+                $saved = Join-Path $Evid 'NeuralAliasHost-saved.ini'
+                if (Test-Path -LiteralPath $saved) {
+                    $j2 = [regex]::Match((Get-Content -LiteralPath $saved -Raw), '(?ms)^\[j2\](.*?)(^\[|\z)').Groups[1].Value
+                    foreach ($k in @($keep.Keys)) { $mm = [regex]::Match($j2, "(?m)^$k=([^\r\n]+)"); if ($mm.Success) { $keep[$k] = $mm.Groups[1].Value.Trim() } }
+                }
+            }
+            $sl = Join-Path (Join-Path $settingsRoot $prev) 'NeuralAliasSL.ini'
+            if (-not $carriedSettings -and (Test-Path -LiteralPath $sl)) { $carriedSettings = $sl }
+        } finally { $Label = $thisLabel; $Evid = $thisEvid; $Manifest = $thisManifest }
+    }
+    $newSl = Join-Path (Join-Path $settingsRoot $thisLabel) 'NeuralAliasSL.ini'
+    if ($carriedSettings -and -not (Test-Path -LiteralPath $newSl)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $newSl) | Out-Null
+        Copy-Item -LiteralPath $carriedSettings -Destination $newSl
+        Log "Home menu settings carried over from $carriedSettings."
+    }
     if (Test-Path -LiteralPath $Manifest) {
         $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         if (-not $old.restoredUtc) { [void](Save-Results 'previous build, before update'); Log 'A previous build is installed: removing it first (its logs are kept).'; Invoke-Rollback }
