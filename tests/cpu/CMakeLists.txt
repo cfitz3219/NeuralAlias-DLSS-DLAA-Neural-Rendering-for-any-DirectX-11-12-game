@@ -73,6 +73,7 @@ na_add_cpu_test(depth_unjitter)
 # Draw replay's vertex budget: about the budget a frame, the same draws in adjacent frames.
 na_add_cpu_test(replay_budget)
 na_add_cpu_test(replay_movers)
+na_add_cpu_test(replay_governor)
 # The referee's scoring (stage 1 of the unify plan): picture, result, motion, jitter on known pictures.
 na_add_cpu_test(referee)
 na_add_cpu_test(referee_dropout)

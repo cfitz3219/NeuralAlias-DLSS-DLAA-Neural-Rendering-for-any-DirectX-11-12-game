@@ -5,6 +5,7 @@
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/capture/frame_capture.hpp"
@@ -480,6 +481,11 @@ void SyncCameraUse()
     native11::SetDepthReads(!paused && j2::Jitter());
     // Apply the switch at Present even when a frame supplies no scene to DLAA.
     const auto& options = settings::Get();
+    // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
+    if (!paused) replay_auto::Frame(true, [] {
+        const auto d = native11::draw_replay::GetStats();
+        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+    });
     native11::draw_replay::Configure(!paused && options.j2_draw_replay.load(std::memory_order_relaxed) != 0 &&
                                      SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed)),
                                      options.j2_replay_budget.load(std::memory_order_relaxed),

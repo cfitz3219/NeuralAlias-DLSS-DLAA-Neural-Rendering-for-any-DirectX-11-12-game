@@ -1,6 +1,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
@@ -3290,6 +3291,12 @@ void update_depth_reads()
 void update_draw_replay()
 {
     const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
+    // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
+    na::replay_auto::Frame(false, [] {
+        na::observe::DrawReplayStats d{};
+        na::observe::GetDrawReplayStats(&d);
+        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+    });
 
     // Replay is optional and only uses the scene command list used by inline DLAA.
     // Matrix-jittered clip positions are outside this pass's viewport-jitter contract.

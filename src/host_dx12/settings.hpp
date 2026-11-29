@@ -149,9 +149,13 @@ struct Settings {
     // 2 = required: a frame without a camera is left alone (the behaviour before this setting).
     // Live, saved per game.
     std::atomic<int32_t> j2_camera{1};
-    // Draw replay ([j2] draw_replay, 1 = on): per-object motion from the game's own draws replayed with
-    // stream output, fed as engine motion (Cort 2026-11-06, SE5 sweatshirt smear). Off by default (Cort).
+    // Draw replay: per-object motion from the game's own draws replayed with
+    // stream output, fed as engine motion (Cort 2026-11-06, SE5 sweatshirt smear). No menu entry and not saved
+    // (Cort 2026-11-28): the effective switch, written by the automatic control below.
     std::atomic<uint32_t> j2_draw_replay{0};
+    // 1: draw replay switches itself (diag/replay_auto.hpp writes j2_draw_replay once a second). Set by
+    // Load from [j2] object_replay = auto (default) | 0 | 1; 0 here leaves j2_draw_replay as stored.
+    std::atomic<uint32_t> j2_object_replay_auto{0};
     // Expanded vertices draw replay may run again per frame ([j2] replay_vertex_budget, 0 = no budget).
     // 3 million a frame cost about 10 ms on an RTX 5070 Ti at 3440x1440 (Cort's Resistance run, 2026-11-17).
     std::atomic<uint32_t> j2_replay_budget{1000000};

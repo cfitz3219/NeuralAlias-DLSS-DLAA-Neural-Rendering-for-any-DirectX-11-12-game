@@ -1156,20 +1156,6 @@ void DrawLiveDlaa()
         if (Button(lbl)) na::capture::j2::RequestTimestamped(n);
         ImGui::EndDisabled();
         EndRow();
-        {
-            na::settings::Settings& rs = na::settings::Get();
-            bool replay = rs.j2_draw_replay.load() != 0;
-            BeginRow("Object motion (draw replay)",
-                     "Replays matching scene draws to reduce smearing on moving objects. Uses extra GPU time and applies live.",
-                     S(220));
-            if (ImGui::Checkbox("##drawreplay", &replay)) { rs.j2_draw_replay.store(replay ? 1u : 0u); na::settings::Save(); }
-            EndRow();
-            // Native DirectX 11 has its own replay producer (native11/draw_replay.hpp) on the same switch.
-            char native_replay[96] = {};
-            if (native) na::native_d3d11::FormatReplayStatus(native_replay, sizeof native_replay);
-            const char* replay_status = native ? native_replay : st.draw_replay;
-            if (replay && replay_status[0]) StatusLine(0, replay_status);
-        }
         if (!native) {   // Smear test: DLAA variants back to back, 8 captured frames each (Cort 2026-11-06).
             const bool running = na::j2::SmearTestRunning();
             BeginRow("Smear test", "About 20 seconds: DLAA runs in 7 variants one after another (normal, no motion, current frame only, no sharpening, DLSS preset L, the game's own motion, normal) and saves 8 frames of each. The picture changes while it runs; keep the view still. Shift + the capture key starts it too.", ButtonWidth("Start smear test"));
