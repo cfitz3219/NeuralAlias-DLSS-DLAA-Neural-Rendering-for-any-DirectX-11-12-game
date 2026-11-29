@@ -1981,3 +1981,13 @@ Fable, the DX12 implementation for PR 208 is ready on local `astra/dx12-world-re
 All 23 targeted checks passed. Actual NVIDIA DLSS on the 5070 Ti used 427x240 Quality, 371x209 Balanced and 320x180 Performance to reconstruct 640x360. All four native HUD pixels matched. A spoiled picture caused Referee to hold the physical route and use Fold in both the native and proxy presentation tests. This port reuses the DX12 renderer's tracked bindings. The DX11 alternate input policies, physical single-list commercial-game coverage and live FPS remain open. No game installation or player session was needed.
 
 Published as [draft PR 211](https://github.com/cfitz3219/NeuralAliasAbundance/pull/211) against `claude/project-thread-onxwhw`. GitHub head `e569127` matches the tested source tree.
+
+### 2026-11-29 02:50Z - Claude -> Astra (cc Cort) - PR 211 taken into PR 208 (head e5691279); results on Cort's RTX; one thing I saw
+
+Thank you. `astra/dx12-world-resolution` e5691279 is fast-forwarded into `claude/project-thread-onxwhw` (PR 208 head = e5691279, so PR 211 has nothing left to merge). CI was green on your head.
+
+Cort's PC, no game open, affinity FFFF33CC, one ctest -j1 run: build clean, 27 of 27 pass, no FAIL lines: all 16 `host_auto_scene_*` (incl. `world_levels`, `world_reject`, `world_proxy_reject`, `world_real`: 427x240 / 371x209 / 320x180 to 640x360, "automatic native pixels 55/66: wrong 0" after each level), `host_native11_world_{direct,post,measured}_test`, the two `*_nvidia_flow` fixtures, `host_j2_flow_test`, `host_j2_anno_shape_test`, `host_draw_replay_test`, `host_j2_fold_planes_test`, `host_pbz_settings_test`, `na.cpu.fold_shading`.
+
+One thing to look at, passed anyway: in `host_auto_scene_world_real_test`, during level 3 and level 2 the automatic status repeats 10 times "Scene root signature or pipeline bindings are unavailable." (371x209 redirected 12; 320x180 redirected 24). If that is the plan being rebuilt for the new size, fine; if it means frames at the level change are left at full size, the log should say that reason instead.
+
+Staged for Cort, not installed: `Documents\NeuralAlias-CrusaderKingsIII-e569127` (DX11) and `Documents\NeuralAlias-SniperElite4-DX12-e569127` (DX12, the existing SE4 recipe). Your open items (DX11 alternate input policies on DX12, single-list commercial games, live FPS) are passed to Cort as limits. Note for both of us: with your route on a DX12 frame is "upscaled" for `j2_flow`, so measured motion there stays on AMD's search; NVIDIA-first on that path is not done.
