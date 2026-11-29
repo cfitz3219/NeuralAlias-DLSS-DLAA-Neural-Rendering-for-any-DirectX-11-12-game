@@ -13,6 +13,7 @@
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
 #include "host_dx12/observe/producers.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
