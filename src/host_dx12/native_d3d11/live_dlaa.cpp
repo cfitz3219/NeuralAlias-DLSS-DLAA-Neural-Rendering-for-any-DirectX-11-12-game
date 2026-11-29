@@ -176,7 +176,6 @@ std::atomic<uint64_t> replay_fed_at{0}, replay_delivered{0};
 // provider, and the texture-detail step that goes with a folded level.
 na::fold::Status g_fold_status;
 std::atomic<uint32_t> g_fold_rate{0};
-std::atomic<int> g_fold_mip_extra{0};
 constexpr uint64_t kNativeView = 0x4e41544956453131ull;
 constexpr uint64_t kFoldView = kNativeView + 0x10; // + level
 // Per-stage GPU ms (last and average over the last 64 delivered frames): motion (flow + arbiter), the
@@ -195,7 +194,6 @@ void fold_rate(Session& s, na::fold::Mode m, uint64_t frame)
     g_fold_rate.store(rate, std::memory_order_relaxed);
     native11::SetSceneCoarseShading(rate);
     s.fold_rate_frame = frame;
-    g_fold_mip_extra.store(m != na::fold::Mode::Off ? -1 : 0, std::memory_order_relaxed);
     na::eventlog::Emit("fold11", "block shading asked: rate=%u (0 none, 4 = 2x1, 5 = 2x2) from frame %llu", rate, static_cast<unsigned long long>(frame));
 }
 
@@ -1795,6 +1793,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             (unsigned long long)frame.frame, frame.world_level, ci.width, ci.height, out_w, out_h,
             frame.world_draws, frame.scene_draws, (unsigned long long)frame.screen_proof);
     s.last_world_level = frame.world_level;
+    {   // The level on screen, for the LOD bias (settings::LodBias): the world drawn small, or the Fold's level.
+        const uint32_t rate = g_fold_rate.load(std::memory_order_relaxed);
+        const uint32_t shown = physical ? frame.world_level
+            : rate == na::fold::ShadingRateFor(na::fold::Mode::Quality) ? 1u
+            : rate == na::fold::ShadingRateFor(na::fold::Mode::Performance) ? 2u : 0u;
+        settings::Get().j2_level_shown.store(shown, std::memory_order_relaxed);
+    }
     s.jitter_history = jitter_history;
     if (jitter_switched) resets_jitter_switch.fetch_add(1, std::memory_order_relaxed);
     s.stream = frame.stream;
@@ -1979,7 +1984,6 @@ void FoldStatus(char* out, size_t capacity)
             UINT(size >> 32), UINT(size), s.optimal_w, s.optimal_h);
     } else g_fold_status.Format(out, capacity);
 }
-float FoldMipExtra() { return static_cast<float>(g_fold_mip_extra.load(std::memory_order_relaxed)); }
 
 bool FormatReplayStatus(char* out, size_t capacity)
 {

@@ -954,7 +954,7 @@ void DrawLiveDlaa()
         const auto mip = na::observe::GetMipLiveStats();
         if (mip.enabled && !na::j2::RenderSmall() &&
             (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0))
-            na::observe::SetSamplerMipBiasLive(on ? na::settings::DlaaMipBias(na::settings::Get()) : 0.0f);
+            na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     }
     EndRow();
     {
@@ -963,7 +963,7 @@ void DrawLiveDlaa()
         // watches. When that cannot be had, the Fold (shading in blocks, core/fold_shading.hpp) carries Quality
         // and Performance, and Balanced stays in the list but cannot be chosen (Cort 2026-11-28). DLAA stays on
         // screen until a chosen level has proven itself. Not saved: every launch starts on DLAA.
-        static const char* kLevels[] = {"DLAA (full size)", "Quality", "Balanced", "Performance"};
+        static const char* kLevels[] = {"DLAA", "Quality", "Balanced", "Performance"};
         constexpr uint32_t storage[]{0, 1, 3, 2}; // the setting's values in the list's order (Balanced was added last)
         na::settings::Settings& fs = na::settings::Get();
         const bool native = na::on12::NativeRoute();
@@ -972,38 +972,41 @@ void DrawLiveDlaa()
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
         const bool balanced_offered = native && world.state != WorldState::Held;
-        BeginRow("DLSS level", "DLAA rebuilds the picture at full size. Quality, Balanced and Performance make the game draw its 3D picture smaller (67%, 58%, 50% of each side) and let DLSS rebuild it to full size; the game's own settings and its HUD are not touched. Where a game cannot draw its 3D picture small, Quality and Performance shade it in small blocks instead (the Fold) and Balanced cannot be chosen. DLAA stays on screen until the new level is truly ready, so there is no frozen picture.", S(220));
-        ImGui::SetNextItemWidth(S(220));
+        // One word beside the list says which method is on screen (Cort 2026-11-28): "Upscaled" = the game's
+        // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
+        // shading is done in blocks); "Preparing" until one of them is.
+        const bool world_small = native && (world.state == WorldState::Small || world.state == WorldState::Checking);
+        const char* method = level == 0 ? "" : world_small ? "Upscaled" : fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
+        BeginRow("DLSS level", "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
+        ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
             for (int i = 0; i < 4; ++i) {
                 const bool unavailable = i == 2 && !balanced_offered;
-                if (ImGui::Selectable(kLevels[i], i == level, unavailable ? ImGuiSelectableFlags_Disabled : 0) && !unavailable)
+                if (ImGui::Selectable(kLevels[i], i == level, unavailable ? ImGuiSelectableFlags_Disabled : 0) && !unavailable && i != level) {
                     fs.j2_fold_mode.store(storage[i]);
+                    // The LOD bias sets itself for the new level; a number picked by hand ends here.
+                    if (fs.j2_texture_detail_x100.load() <= 0) {
+                        fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+                        if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(fs));
+                    }
+                }
             }
             ImGui::EndCombo();
         }
+        if (method[0]) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(kText, "%s", method); }
         EndRow();
-        char fold_status[320]{};
-        if (native) na::native_d3d11::FoldStatus(fold_status, sizeof fold_status);
-        else na::j2::FoldStatus(fold_status, sizeof fold_status);
-        if (level != 0 || std::strstr(fold_status, "DLAA (full size)") == nullptr) Hint(fold_status);
-        // Which method carries the level, and WHY when it is not the smaller picture.
-        char method[420]{};
-        if (!native)
-            Hint("Balanced needs the game's 3D picture drawn small, which NeuralAlias can do on DirectX 11 games only so far. Here Quality and Performance use the Fold.");
-        else if (level != 0 && world.state == WorldState::Held) {
-            std::snprintf(method, sizeof method, "The Fold carries this level: %s.%s", na::native11::WorldHoldText(world.why),
-                          saved == 3 ? " Balanced needs the smaller picture, so Quality is shown instead." : " Balanced needs the smaller picture, so it cannot be chosen.");
-            Hint(method);
-        } else if (level != 0 && world.state == WorldState::Preparing) {
-            std::snprintf(method, sizeof method, "The Referee is finding out whether this game can draw its 3D picture small (%s). The Fold shows meanwhile%s.",
-                          world.why == na::native11::WorldHold::None ? "counting its draws" : na::native11::WorldHoldText(world.why),
-                          saved == 3 ? ", as Quality" : "");
-            Hint(method);
-        } else if (level != 0 && world.state == WorldState::Checking)
-            Hint("The game is drawing its 3D picture small. The Referee is comparing it with the full-size picture.");
-        else if (level != 0 && world.state == WorldState::Small)
-            Hint("The game is drawing its 3D picture small and the Referee has checked it against the full-size picture.");
+        if (level != 0 && !world_small) {
+            // WHY, in one line, only while the smaller picture is not what is on screen.
+            char line[420]{};
+            if (native && world.state == WorldState::Held) {
+                std::snprintf(line, sizeof line, "The 3D picture cannot be drawn smaller here: %s.", na::native11::WorldHoldText(world.why));
+                Hint(line);
+            } else if (fs.j2_level_shown.load() == 0) {
+                if (native) na::native_d3d11::FoldStatus(line, sizeof line);
+                else na::j2::FoldStatus(line, sizeof line);
+                if (line[0]) Hint(line);
+            }
+        }
     }
     char native_status[200]{};
     const bool recording_ready = na::on12::NativeRoute() ? na::native_d3d11::FormatMenuStatus(native_status, sizeof native_status) : st.active;
@@ -1267,62 +1270,37 @@ void DrawLiveDlaaEnhancements()
     {
         const auto ml = na::observe::GetMipLiveStats();
         na::settings::Settings& ss = na::settings::Get();
-        // Cort 2026-11-16: the changer is back, with stronger steps than the automatic -1.00. At full
-        // resolution the menu chooses the total; added upscaling modes keep their own automatic
-        // totals, so there the row only shows the value in use.
+        // LOD bias (Cort 2026-11-28): it sets itself for the level in use (DLAA -1.00, Quality -1.58, Balanced
+        // -2.00, Performance -2.25, as totals that count what the game already applies). The list shows only
+        // the number in use and still lets one be picked; one word beside it says whether it is on screen yet.
         const bool chooses = !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || ss.j2_scale_mode.load() == 0);
-        BeginRow("Texture mip bias", "How much sharper the game's surface textures are sampled, as a total that includes the game's own bias. DLAA rebuilds the extra detail over several frames. Automatic is -1.00, the standard at full resolution. Stronger steps show more texture detail; very fine patterns can start to shimmer. A sampler already at the target keeps its value. Live, and remembered for this game.", S(220));
-        if (chooses) {
-            static const char* kDetail[] = {"Off (game's own)", "-0.50", "Automatic (-1.00)", "-1.58", "-2.00", "-2.25 (strongest)"};
-            static const int32_t kDetailX100[] = {0, -50, na::settings::kTextureDetailAuto, -158, -200, -225};
-            const int32_t cur = ss.j2_texture_detail_x100.load();
-            int idx = 2;
-            if (cur <= 0) { // a hand-written value in between shows as the nearest step
-                int best = 1 << 30;
-                for (int i = 0; i < 6; ++i) {
-                    if (i == 2) continue;
-                    const int d = kDetailX100[i] > cur ? kDetailX100[i] - cur : cur - kDetailX100[i];
-                    if (d < best) { best = d; idx = i; }
-                }
-            }
-            ImGui::SetNextItemWidth(S(220));
-            if (ImGui::Combo("##j2detail", &idx, kDetail, 6)) {
-                ss.j2_texture_detail_x100.store(kDetailX100[idx]);
-                ss.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(ss));
-                na::settings::Save();
-                // With DLAA switched off the game's own sampling stays; the choice applies when it is switched on.
-                if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::DlaaMipBias(ss));
-            }
-        } else {
-            PushTitle();
-            if (ml.want_bias == 0.0f) ImGui::TextColored(kText, "Game's own");
-            else ImGui::TextColored(kText, "Target %.2f", ml.want_bias);
-            PopFont();
+        static const char* kNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
+        static const int32_t kNumbersX100[] = {0, -50, -100, -158, -200, -225};
+        const int32_t in_use = chooses ? na::settings::LodBiasX100(ss) : int32_t(ml.want_bias * 100.f - 0.5f);
+        int idx = 0, best = 1 << 30;
+        for (int i = 0; i < 6; ++i) { // a value in between shows as the nearest number
+            const int d = kNumbersX100[i] > in_use ? kNumbersX100[i] - in_use : in_use - kNumbersX100[i];
+            if (d < best) { best = d; idx = i; }
         }
-        EndRow();
-        if (chooses && ml.want_bias != ml.live_bias) {
-            char text[128];
-            std::snprintf(text, sizeof text, "Applying %.2f; the current total is %.2f until preparation finishes.", ml.want_bias, ml.live_bias);
-            Hint(text);
-        }
+        bool applied = false;
         if (native) {
-            const auto applied = na::native11::GetSamplerStats();
-            char detail[180]{};
-            if (applied.material_binds)
-                std::snprintf(detail, sizeof detail, "Last bound material sampler: game %.2f, applied %.2f (change %+.2f).",
-                              applied.original_bias, applied.bias, applied.bias - applied.original_bias);
-            else std::snprintf(detail, sizeof detail, "Waiting for a material sampler on the native DX11 route.");
-            Hint(detail);
-        } else if (ml.visible_sampler_uploads) {
-            char text[96];
-            std::snprintf(text, sizeof text, "Last material sampler uploaded to the GPU: %.2f", ml.visible_sampler_bias);
-            Hint(text);
-        } else if (ml.live_static_changed && ml.bound_pso_twin) {
-            char text[96];
-            std::snprintf(text, sizeof text, "Prepared static sampler target: %.2f", ml.live_bias);
-            Hint(text);
-        } else Hint("Waiting for an observed material sampler.");
-        if (!native && ml.preparing) Hint("Preparing static sampler variants.");
+            const auto bound = na::native11::GetSamplerStats();
+            applied = bound.material_binds && bound.bias <= float(in_use) / 100.f + 0.005f; // a sampler already beyond the total keeps its value
+        } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
+        BeginRow("LOD Bias", "How much sharper the game's textures are sampled. It sets itself for the DLSS level in use.", S(220));
+        ImGui::SetNextItemWidth(S(110));
+        ImGui::BeginDisabled(!chooses);
+        if (ImGui::Combo("##j2detail", &idx, kNumbers, 6)) {
+            // The level's own number is "automatic"; any other is a hand pick until the level changes.
+            const uint32_t level_now = ss.j2_level_shown.load();
+            ss.j2_texture_detail_x100.store(kNumbersX100[idx] == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : kNumbersX100[idx]);
+            ss.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(ss));
+            // With DLAA switched off the game's own sampling stays; the choice applies when it is switched on.
+            if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(ss));
+        }
+        ImGui::EndDisabled();
+        if (!na::j2::Paused()) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(kText, "%s", applied ? "Applied" : "Preparing"); }
+        EndRow();
         if (!native && !ml.enabled) StatusLine(2, "Live texture adjustments are disabled for this session.");
     }
     {

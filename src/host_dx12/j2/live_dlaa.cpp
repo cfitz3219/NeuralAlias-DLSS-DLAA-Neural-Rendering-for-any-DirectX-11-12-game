@@ -3000,13 +3000,14 @@ void fold_advance(bool running)
             na::eventlog::Emit("fold", "jitter setting: on=%d pattern=%s level=%s", on, pattern ? "R2" : "Halton", na::fold::Name(m));
         }
     }
-    // NVIDIA's texture bias is log2(render / display) - 1; a block-shaded scene picks its textures as
-    // a half-size render does, so it needs one step more than DLAA.
-    const int extra = m != na::fold::Mode::Off ? -1 : 0;
+    // The LOD bias follows the level that is on screen (settings::LodBias: Quality -1.58, Performance -2.25
+    // as totals, DLAA -1.00).
+    const int extra = m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
     if (extra != g_fold.mip_extra) {
         g_fold.mip_extra = extra;
+        na::settings::Get().j2_level_shown.store(static_cast<uint32_t>(extra), std::memory_order_relaxed);
         if (!g.paused.load() && na::observe::GetMipLiveStats().enabled)
-            na::observe::SetSamplerMipBiasLive(na::settings::DlaaMipBias(na::settings::Get()) + static_cast<float>(extra));
+            na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
 }
 // Retained for the standalone NIS test helper; the live slider uses RCAS only.

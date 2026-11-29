@@ -168,8 +168,11 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"texture_detail", L"auto", detail_text, 32, ini);
             wchar_t* detail_end = nullptr;
             const double detail_total = wcstod(detail_text, &detail_end);
-            if (detail_end == detail_text || !(detail_total <= 0.0)) target.j2_texture_detail_x100.store(kTextureDetailAuto);
-            else target.j2_texture_detail_x100.store(static_cast<int32_t>((detail_total < -2.25 ? -2.25 : detail_total) * 100.0 - 0.5));
+            // Cort 2026-11-28: the LOD bias sets itself for the level in use. A number picked in the menu
+            // lasts until the level is changed or the game is closed, so a saved one is not taken up
+            // again: every launch starts automatic.
+            (void)detail_total; (void)detail_end;
+            target.j2_texture_detail_x100.store(kTextureDetailAuto);
         }
         // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
         // number. Without it, the old [j2] preset key: its "L" was the old default (every save
