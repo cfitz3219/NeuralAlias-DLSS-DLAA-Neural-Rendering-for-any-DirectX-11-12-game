@@ -5303,7 +5303,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
     // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
     // or corner frame, engine missing or latched off), the AMD search runs as before.
-    if (flow_ticket && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled()) {
+    if (flow_ticket && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled() &&
+        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
         na::j2::flow::Source fs;
         fs.color = color.Get();
         fs.subresource = csub;

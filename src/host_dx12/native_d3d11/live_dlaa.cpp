@@ -993,8 +993,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
         if (measured && !folded_flow) {
             nvidia_why = !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
-                         physical ? "the world is drawn small, and NVIDIA's engine would have to be set up again at each change of level" :
-                         (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" : "";
+                         (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
+                         !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;
                 fs.color = slot.color.Effects(); fs.subresource = 0; fs.state = static_cast<uint32_t>(kCommon); // this frame's list has not run yet

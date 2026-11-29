@@ -118,6 +118,13 @@ struct Ticket {
     float jitter_cur[2] = {0, 0};
 };
 
+// The engine and its working set for this picture size and format are made on a thread of their own
+// (the first set-up measured about a quarter second on the game's thread, 2026-11-28; another picture
+// size, as a level that draws the world small brings, needs the set made again). True: Prepare will
+// build nothing on the caller's thread (ready, or it cannot be had and Prepare says why). False: it
+// is being made; do not call Prepare for this frame (the AMD search measures meanwhile) and ask again.
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format);
+
 // Between-lists route, under J2's lock, before J2 records its own list. Never waits.
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src);
 

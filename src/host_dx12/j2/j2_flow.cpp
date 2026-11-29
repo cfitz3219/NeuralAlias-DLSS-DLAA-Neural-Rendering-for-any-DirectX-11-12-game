@@ -6,6 +6,7 @@
 #include "host_dx12/nvof/flow_expand.hpp"
 #include "host_dx12/nvof/nvof_flow.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/diag/event_log.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -761,10 +762,60 @@ bool Enabled() { return g.enabled.load(); }
 void SetAllowSplit(bool on) { g.allow_split.store(on); }
 bool AllowSplit() { return g.allow_split.load(); }
 
+namespace {
+std::atomic<bool> g_warming{false};
+bool set_differs(uint32_t w, uint32_t h, DXGI_FORMAT f)
+{
+    const na::settings::Settings& st = na::settings::Get();
+    return !g.built || g.w != w || g.h != h || g.format != f ||
+           g.grid_n != st.motion_grid.load() || g.perf != st.motion_perf.load() || g.ds != st.motion_downscale.load();
+}
+} // namespace
+
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format)
+{
+    if (!g.enabled.load() || !device || !queue || !width || !height) return true;
+    if (g_warming.load(std::memory_order_acquire)) return false;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched || (g.available_known && !g.available)) return true; // Prepare says why
+        if (g.device && (g.device.Get() != device || g.queue.Get() != queue)) return true;
+        if (!set_differs(width, height, format)) return true;
+    }
+    if (g_warming.exchange(true, std::memory_order_acq_rel)) return false;
+    Microsoft::WRL::ComPtr<ID3D12Device> dev = device;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> q = queue;
+    std::thread([dev, q, width, height, format] {
+        const ULONGLONG began = GetTickCount64();
+        const char* did = "nothing";
+        {
+            std::lock_guard<std::mutex> lock(g.m);
+            read_back();
+            if (!g.latched && ensure_engine(dev.Get(), q.Get()) && set_differs(width, height, format)) {
+                // The old set goes only once every use of it retired; until then this is asked again.
+                if (g.built && !set_idle()) did = "waited for the old working set to retire";
+                else {
+                    if (g.built) release_set();
+                    did = build_set(width, height, format) ? "made" : "FAILED to make";
+                }
+            }
+        }
+        static std::atomic<uint32_t> waits{0}; // a set still in use is asked for again each frame: said once
+        const bool waited = did[0] == 'w';
+        if (!waited || waits.fetch_add(1, std::memory_order_relaxed) == 0)
+            na::eventlog::Emit("first_setup", "NVIDIA optical flow working set %ux%u: %s beside the game in %llu ms", width, height, did,
+                               static_cast<unsigned long long>(GetTickCount64() - began));
+        if (!waited) waits.store(0, std::memory_order_relaxed);
+        g_warming.store(false, std::memory_order_release);
+    }).detach();
+    return false;
+}
+
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src)
 {
     Ticket t;
     if (!g.enabled.load() || !device || !queue || !src.color) return t;
+    if (g_warming.load(std::memory_order_acquire)) return t; // its lock is held for the whole set-up
     std::lock_guard<std::mutex> lock(g.m);
     read_back();
     if (g.latched) { g.stats.active = 0; return t; }
@@ -1170,11 +1221,22 @@ void Shutdown()
 
 Stats GetStats()
 {
+    // While the working set is being made beside the game its lock is held for the whole set-up: a
+    // reader on the game's thread (the menu, a log line) gets the last numbers instead of waiting.
+    static std::mutex last_m;
+    static Stats last;
+    if (g_warming.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(last_m);
+        Stats s = last;
+        std::snprintf(s.reason, sizeof s.reason, "NVIDIA optical flow is being prepared beside the game.");
+        return s;
+    }
     std::lock_guard<std::mutex> lock(g.m);
     Stats s = g.stats;
     s.enabled = g.enabled.load() ? 1u : 0u;
     s.latched = g.latched ? 1u : 0u;
     std::snprintf(s.reason, sizeof s.reason, "%s", g.reason);
+    { std::lock_guard<std::mutex> lk(last_m); last = s; }
     return s;
 }
 
