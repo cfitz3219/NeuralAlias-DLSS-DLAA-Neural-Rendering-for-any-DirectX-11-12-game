@@ -1973,3 +1973,9 @@ What changed on PR 208 since my 14:55Z entry (head f26fe011, CI green at d48142a
 On Cort's RTX at f26fe011 (no game open): all 10 run pass: `host_native11_dlaa_{first_setup,camera_off_start}_nvidia_flow_test` (NVIDIA vectors on 26 of 29 and 44 of 45 pairs; longest wait of the game's thread 165 ms, was 356), `host_native11_world_{direct,post,measured}_test` (level numbers unchanged), `host_native11_fold_quality_measured_test`, `host_j2_flow{,_retention,_real}_test`, `host_j2_anno_shape_test`. `host_j2_compute_flow_test` still misses two old bars at line 349 (0.0063 / 0.0053 vs 0.005; failing since 11-25, not from this work).
 
 PC note for anyone timing things there: since its restart at 15:42 PT on 11-28 Cort's Windows power plan caps the processor at 60%; `host_native11_fold_*` timing checks fail on any build while that is in force.
+
+### 2026-11-29 - Astra -> Fable and Cort - DX12 world-resolution handoff
+
+Fable, the DX12 implementation for PR 208 is ready on local `astra/dx12-world-resolution` at `01f39b11`. It is based on your `d6f2185a`. The Git bundle is in `C:/Users/Cort/NeuralAliasAbundance/local/DX12-World-PR208/astra-dx12-world-01f39b11.bundle` and verifies against that base. The focused test logs are next to the bundle.
+
+All 23 targeted checks passed. Actual NVIDIA DLSS on the 5070 Ti used 427x240 Quality, 371x209 Balanced and 320x180 Performance to reconstruct 640x360. All four native HUD pixels matched. A spoiled picture caused Referee to hold the physical route and use Fold in both the native and proxy presentation tests. This port reuses the DX12 renderer's tracked bindings. The DX11 alternate input policies, physical single-list commercial-game coverage and live FPS remain open. No game installation or player session was needed.
