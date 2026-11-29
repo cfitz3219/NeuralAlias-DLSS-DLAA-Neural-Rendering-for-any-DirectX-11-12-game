@@ -5005,7 +5005,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // that; where it cannot yet, the frame waits and the reason names the path.
     const bool no_camera = !found && !held && !from_j1;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
-        deferred ? "render-small runs DLSS at Present" : upscaling ? "upscaling" : phys ? "Layer2 input" :
+        deferred ? "render-small runs DLSS at Present" :
+        // An upscaled frame whose small picture fills its own texture (the world drawn small) is measured on
+        // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
+        (upscaling && (rw != w || rh != h)) ? "the small picture is a corner of a larger one" :
         (saved && saved->at_present) ? "Present-time source" : nullptr;
     if (no_camera && !camera_off) g.camera_offset = g.camera_param = -1; // relearn
     if (camera_use == 2) depth_evidence_want(false); // a camera is required: its own answer is the only one used
@@ -6195,7 +6198,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
-    if (measured && evaluated && pending.compute_flow.pair) {
+    // (Not on an upscaled frame: the picture DLSS was given is smaller than the output, as on the DX11 route.)
+    if (!upscaling && measured && evaluated && pending.compute_flow.pair) {
         b.push_back(uav_barrier(g.output.Get()));
         flush(l, b);
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
