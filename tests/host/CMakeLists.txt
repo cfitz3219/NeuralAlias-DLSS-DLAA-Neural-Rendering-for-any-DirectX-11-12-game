@@ -604,6 +604,12 @@ if(TARGET host_native11)
     # DLAA call holds its thread, and DLAA then arrives (Crusader Kings III froze on this, 2026-11-27).
     add_test(NAME host_native11_dlaa_first_setup_test COMMAND native11_dlaa_test --first-setup)
     set_tests_properties(host_native11_dlaa_first_setup_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+    # The same two phases with NVIDIA's optical flow offered first (its vectors feed the measurement; its
+    # set-up must not hold the game's thread either).
+    add_test(NAME host_native11_dlaa_first_setup_nvidia_flow_test COMMAND native11_dlaa_test --first-setup-nvidia)
+    add_test(NAME host_native11_dlaa_camera_off_start_nvidia_flow_test COMMAND native11_dlaa_test --camera-off-start-nvidia)
+    set_tests_properties(host_native11_dlaa_first_setup_nvidia_flow_test host_native11_dlaa_camera_off_start_nvidia_flow_test
+      PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     foreach(layout direct post measured)
       add_test(NAME host_native11_world_${layout}_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")

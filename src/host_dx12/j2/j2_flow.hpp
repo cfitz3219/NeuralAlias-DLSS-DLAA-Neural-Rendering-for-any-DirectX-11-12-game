@@ -143,6 +143,10 @@ bool TakeGrid(Ticket& t, GridView* out);
 // rest). With a consumed pair: [0, ours) / Signal(ready) / Wait(flow_done) / [ours, n).
 // Otherwise one call, then Signal(ready).
 void Submit(ID3D12CommandQueue* queue, Ticket& t, ID3D12CommandList* const* batch, UINT count, UINT ours, ExecuteFn forward);
+// A caller that owns its queue and submits its own list (the native DirectX 11 route): executes the
+// ticket's pre list alone, lets the engine start, and, when the ticket's vectors were taken or
+// fused, makes the queue wait for them. The caller then executes its list and calls Committed.
+void SubmitPre(ID3D12CommandQueue* queue, Ticket& t);
 // After the batch was forwarded and J2 signalled `j2_fence` = `value` behind its list.
 void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value);
 // The ticket's lists were not submitted (J2 forwarded the game's batch untouched).

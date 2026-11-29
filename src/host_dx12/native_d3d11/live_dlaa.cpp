@@ -914,6 +914,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     j2::compute_flow::Ticket flow;
     ID3D12Resource* screen_model = nullptr; // the measured supplier's fitted screen motion (what replay learns movers against)
+    // NVIDIA's optical flow first (Cort 2026-11-28), AMD's when NVIDIA's cannot run: this route owns its
+    // queue, so the engine runs between a small list of its own (the picture's encode) and this
+    // frame's list. A ticket not submitted on any way out of this function is given back.
+    struct NvidiaFlow {
+        j2::flow::Ticket ticket; ID3D12CommandQueue* queue = nullptr;
+        ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
+    } nvidia_flow;
+    nvidia_flow.queue = s.queue.Get();
+    const char* nvidia_why = "";
     if (measured || j2::flow::Enabled()) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
@@ -980,6 +989,33 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 folded_flow_frames.fetch_add(1, std::memory_order_relaxed);
             } else {
                 flow_prime = fold_ticket; // its picture only; this frame's motion is the whole-picture pair's
+            }
+        }
+        if (measured && !folded_flow) {
+            nvidia_why = !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                         physical ? "the world is drawn small, and NVIDIA's engine would have to be set up again at each change of level" :
+                         (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" : "";
+            if (!nvidia_why[0]) {
+                j2::flow::Source fs;
+                fs.color = slot.color.Effects(); fs.subresource = 0; fs.state = static_cast<uint32_t>(kCommon); // this frame's list has not run yet
+                fs.format = ci.format; fs.width = ci.width; fs.height = ci.height;
+                fs.frame = ff.frame; fs.previous_frame = ff.previous; fs.generation = ff.generation; fs.reset = ff.reset;
+                fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
+                const ULONGLONG began = GetTickCount64();
+                nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
+                if (const ULONGLONG took = GetTickCount64() - began; took >= 5)
+                    na::eventlog::Emit("first_setup", "NVIDIA optical flow set-up took %llu ms on the game's thread at frame %llu",
+                                       static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
+                j2::flow::GridView nv;
+                if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv)) { ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
+                else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine is not available or was switched off after a failure" : "NVIDIA's engine has no pair for this picture yet";
+            }
+            static const char* last_why = nullptr;
+            static uint64_t last_change = 0;
+            if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
+                last_why = nvidia_why; last_change = frame.frame;
+                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", nvidia_why, j2::flow::GetStats().reason);
             }
         }
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
@@ -1631,6 +1667,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         capture::j2::Discard(capture_token, false);
         return FailSession(s, "Native scene submission failed.");
     }
+    // The game's picture is in the shared colour from here on this queue: the encode for NVIDIA's flow, then
+    // the wait for its vectors when this frame reads them, before any of this frame's own lists.
+    j2::flow::SubmitPre(s.queue.Get(), nvidia_flow.ticket);
     if (before_dlss) {
         ID3D12CommandList* head[] = {before_dlss};
         {
@@ -1762,6 +1801,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             evaluation_capture_pending.store(true, std::memory_order_release);
     }
     if (FAILED(s.fences.SignalEffects(&slot.effects_done))) return FailSession(s, "DX12 effects submission failed.");
+    j2::flow::Committed(nvidia_flow.ticket, s.fences.EffectsFence(), slot.effects_done);
     // The replay buffers this frame wrote or read are free again once this frame's DX12 work is done.
     for (const int used : {replay_cur, replay_prev_used})
         if (used >= 0) { s.replay_buffers[used].native_done = slot.native_done; s.replay_buffers[used].effects_done = slot.effects_done; }

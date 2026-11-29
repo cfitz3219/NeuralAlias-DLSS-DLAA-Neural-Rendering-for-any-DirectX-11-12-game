@@ -1088,6 +1088,19 @@ void Submit(ID3D12CommandQueue* queue, Ticket& t, ID3D12CommandList* const* batc
     queue->Signal(g.ready.Get(), t.ready_value);
 }
 
+void SubmitPre(ID3D12CommandQueue* queue, Ticket& t)
+{
+    if (!t.valid || !queue) return;
+    ID3D12CommandList* lists[] = {t.pre};
+    queue->ExecuteCommandLists(1, lists);
+    queue->Signal(g.ready.Get(), t.ready_value);
+    if (t.pair && t.consumed) {
+        queue->Wait(g.done.Get(), t.flow_value);
+        std::lock_guard<std::mutex> lock(g.m);
+        ++g.stats.consumed;
+    }
+}
+
 void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
 {
     if (!t.valid) return;

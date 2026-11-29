@@ -2556,9 +2556,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
     // counts delivered frames from its first call and asks for set-up inside that call.
-    const bool first_setup = !std::strcmp(arg1, "--first-setup");
+    // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
+    const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
+    const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
     na::first_setup::InlineForTests().store(!first_setup);
-    const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start");
+    const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start") ||
+                                  !std::strcmp(arg1, "--camera-off-start-nvidia");
     // One presenter for both APIs, stage 3: live x2 on a DX11 game (proxy chain, native DLAA inputs,
     // HUD-free picture, presenter), 8-bit SDR or FP16 back buffer.
     const bool fg_x2_hdr = argc > 1 && std::strcmp(argv[1], "--fg-x2-fp16") == 0;
@@ -3645,6 +3648,22 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         g_no_camera_phase = 1;
         na::native11::SetJitterRoute(na::native11::JitterRoute::Viewport);
         unsigned raster_samples = 0;
+        if (nvidia_first) na::j2::flow::SetEnabled(true);
+        // NVIDIA's flow first: its vectors feed the measurement on nearly every pair, and none of its
+        // set-up may hold the game's thread. Without the engine (another GPU maker, or a build without
+        // its headers) the AMD search carries on, which is the fallback and no failure here.
+        const auto nvidia_report = [&] {
+            if (!nvidia_first) return;
+            const auto nf = na::j2::flow::GetStats();
+            const auto cf = na::j2::compute_flow::GetStats();
+            std::printf("NVIDIA flow first: available=%u latched=%u pairs=%llu taken=%llu engine_failed=%llu watchdog=%llu abandoned=%llu | measured pairs from NVIDIA=%llu of %llu | \"%s\"\n",
+                        nf.available, nf.latched, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.engine_failed,
+                        (unsigned long long)nf.watchdog_trips, (unsigned long long)nf.abandoned, (unsigned long long)cf.engine_pairs,
+                        (unsigned long long)cf.total_pairs, nf.reason);
+            if (!nf.available) { std::printf("NOTE: NVIDIA's optical flow engine is not available here; the AMD search measured.\n"); return; }
+            expect(!nf.latched && !nf.engine_failed && !nf.watchdog_trips, "NVIDIA's flow engine ran without a failure or a watchdog stop");
+            expect(cf.engine_pairs >= 20 && nf.taken >= 20, "NVIDIA's vectors fed the motion measurement on at least 20 pairs");
+        };
         if (replay_handoff) {
             na::settings::Get().j2_draw_replay.store(1);
             na::settings::Get().j2_replay_budget.store(0);
@@ -3686,6 +3705,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(frames_before >= 1, "the game drew frames of its own while set-up ran (set-up was not inside the first call)");
             expect(longest_call < 500, "no DLAA call held the game's thread for half a second (Windows marks a game not responding at 5 s)");
             expect(longest_frame_ms < 1000.0, "no whole frame took a second during or after first-time set-up");
+            nvidia_report();
             if (g_failed) std::printf("FAIL: %d first-set-up check(s) failed\n", g_failed);
             else std::printf("PASS: first-time set-up runs beside the game\n");
             std::fflush(stdout);
@@ -3726,6 +3746,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         }
         expect(std::strstr(wide, "camera_setting=0") && std::strstr(wide, "measured=0}") == nullptr,
                "the production consumer names camera-independent measured motion");
+        nvidia_report();
         DeleteFileW(ini.c_str());
         std::printf(g_failed ? "FAIL: %d cold-start check(s) failed\n" : "PASS: camera-free cold start with real NGX\n", g_failed);
         std::fflush(stdout);
