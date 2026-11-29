@@ -10,6 +10,12 @@ struct Frame {
     uint64_t frame=0,previous=0;uint32_t generation=0,slot=0;bool reset=false,hdr=false;
     float jitter[2]{}; // nominal on input; Ticket.frame carries the calibrated encode shift
     float raster_jitter[2]{}; bool raster_sample=false;
+    // Another engine's vectors for exactly this pair (NVIDIA's hardware flow, j2_flow.hpp TakeGrid):
+    // R16G16_SINT S10.5, current -> previous, one cell per `engine_block` render pixels, value times
+    // `engine_scale` = render pixels, resting in COMMON and finished before this list runs. With it
+    // the AMD search does not run for this pair (its scene-change passes still do); without it, or
+    // when this picture has no pair, nothing changes.
+    ID3D12Resource* engine_grid=nullptr; uint32_t engine_block=0; float engine_scale=1.f;
     // The picture was shaded once per block of this many pixels (core/fold_shading.hpp). The encode
     // then averages over one block, so the block grid, which stays put on the screen while the sample
     // moves, is not read as movement.
@@ -130,6 +136,7 @@ struct Stats {
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t engine_pairs=0; // pairs whose vectors came from the other engine (Frame::engine_grid) instead of the AMD search
     uint64_t sampled_pairs=0; // total pairs whose `measure` decided only the pixels a folded level keeps (Frame::sample_x)
     bool total_mode=false; // the latest recording was a Frame::total one (the last sample's counts are then the measure codes)
     // Scene cuts measured (AMD's whole-frame scene change on a total pair), the newest one's frame,

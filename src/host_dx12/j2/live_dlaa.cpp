@@ -5299,7 +5299,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // submitted right before this list; the flow pairs with the frame the camera
     // history pairs with. Any failure leaves this frame camera-only.
     // Flow works on the whole colour at DLAA size; upscaled frames stay camera-only for now.
-    if (flow_ticket && !measured && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled()) {
+    // Measured motion (no camera) takes NVIDIA's vectors first too (Cort 2026-11-28: NVIDIA's optical
+    // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
+    // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
+    // or corner frame, engine missing or latched off), the AMD search runs as before.
+    if (flow_ticket && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled()) {
         na::j2::flow::Source fs;
         fs.color = color.Get();
         fs.subresource = csub;
@@ -5310,7 +5314,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fs.frame = g.frame;
         fs.previous_frame = g.submitted_frame;
         fs.generation = g.route_gen_applied;
-        fs.reset = tracker_restart || cam.camera_cut || resize;
+        fs.reset = measured ? hist_reset : (tracker_restart || cam.camera_cut || resize);
         fs.allow_pair = flow_pair_ok;
         fs.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
         fs.jitter_px[1] = static_cast<float>(cam.jitter_px_y);
@@ -5586,6 +5590,30 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     pending.compute_flow_prime = fold_ticket; // its picture only; this frame's motion is the whole-picture pair's
                 }
             }
+            // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
+            if (measured && !folded_flow && frame.raster_confirmed && frame.block_x == 1 && frame.block_y == 1 && flow_ticket && flow_ticket->pair) {
+                na::j2::flow::GridView nv;
+                if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
+            }
+            if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
+                const char* why = frame.engine_grid ? "" :
+                    !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                    inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
+                    color_msaa ? "the scene colour is multisampled" :
+                    upscaling ? "the picture is upscaled" :
+                    windowed ? "the scene is drawn into a corner" :
+                    !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
+                    (frame.block_x != 1 || frame.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
+                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
+                    "NVIDIA's engine has no pair for this picture yet";
+                static const char* last_why = nullptr;
+                static uint64_t last_change = 0;
+                if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
+                    last_why = why; last_change = g.frame;
+                    if (!why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                    else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
+                }
+            }
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             if(measured){
@@ -5613,7 +5641,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         // P4-0b: camera + accepted moving-object residual (tier 3) when this frame's pair ran.
         na::j2::flow::Tier3 t3;
-        if (flow_ticket && flow_ticket->pair && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
+        if (flow_ticket && flow_ticket->pair && !flow_ticket->taken && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
             in.tier3_residual = t3.residual;
             in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
             in.tier3_mask = t3.mask;

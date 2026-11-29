@@ -397,13 +397,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // bilinear-resampled encodes would confound sampling blur with real jitter.
     slot.probe=c->jitter_probe.Record(l,work,im.raw_color.Get(),prev.raw_color.Get(),colour_key,f.frame,
         {raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]},{});
-    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+    const bool other_engine=f.engine_grid && f.engine_block;
+    if(other_engine)++stats.engine_pairs;
+    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     // VARIANT: flow/frame-candidates
     // The search's grid reconsidered against the frame's own most common vectors (core/flow_candidates.hpp),
     // before the expansion, the camera fit and `measure` read it. A block keeps its own vector unless a
     // candidate explains the two pictures clearly better; blocks the search called still are not touched.
     ID3D12Resource* grid=c->engine.Grid();
-    stats.cand_on=c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
+    // The other engine's grid has its own cell size: the candidates pass (8x8 cells) is the AMD search's.
+    stats.cand_on=!other_engine && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
     if(stats.cand_on){
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
@@ -424,10 +427,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     move(l,c->raw.Get(),S,U);move(l,c->expanded.Get(),S,U);
     // AMD outputs integral pixels; FlowExpand decodes NVOFA S10.5. Cancel
     // its /32 here. Grid spacing and value scale are separate conventions.
-    c->expand.SetVectorScale(32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
+    const auto kCommon=D3D12_RESOURCE_STATE_COMMON;
+    if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
+    c->expand.SetVectorScale(other_engine?f.engine_scale:32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
     ep.image_to_raster_px[0]=encode.x;ep.image_to_raster_px[1]=encode.y;
-    bool ok=c->expand.DispatchDepthAware(l,grid,8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
-    order(l);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
+    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
+    order(l);if(other_engine)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
     // M3 (camera_fit_gpu.hpp): fit the rigid camera correction on this exact pair, on the GPU, before
     // the residual is derived, so the residual and the arbiter's tier 2 use the same corrected camera.
     ID3D12Resource* fix=nullptr;

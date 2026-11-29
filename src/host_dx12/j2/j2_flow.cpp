@@ -1057,6 +1057,19 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     return true;
 }
 
+bool TakeGrid(Ticket& t, GridView* out)
+{
+    if (!t.valid || !t.pair || !out) return false;
+    std::lock_guard<std::mutex> lock(g.m);
+    if (t.epoch != g.epoch || !g.built || !g.grids[t.grid].tex) return false;
+    out->grid = g.grids[t.grid].tex.Get();
+    out->block = g.grid_n * g.ds;
+    out->scale = static_cast<float>(g.ds);
+    t.consumed = t.taken = true;
+    ++g.stats.taken;
+    return true;
+}
+
 void Submit(ID3D12CommandQueue* queue, Ticket& t, ID3D12CommandList* const* batch, UINT count, UINT ours, ExecuteFn forward)
 {
     if (!t.valid) { forward(queue, count, batch); return; }
@@ -1096,8 +1109,10 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
         im.last_j2 = value;
         g.img[t.prev].last_j2 = value;
         g.grids[t.grid].last_j2 = value;
-        g.slot_j2[t.slot] = value;
-        g.slot_has_ts[t.slot] = g.timestamps != nullptr;
+        if (!t.taken) { // fusion's counters and timestamps exist only when RecordFusion ran
+            g.slot_j2[t.slot] = value;
+            g.slot_has_ts[t.slot] = g.timestamps != nullptr;
+        }
     }
     t = Ticket{};
 }
