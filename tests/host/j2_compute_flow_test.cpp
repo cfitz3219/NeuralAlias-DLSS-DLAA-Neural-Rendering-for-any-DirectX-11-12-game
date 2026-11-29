@@ -392,7 +392,7 @@ int main(int argc,char** argv){
             {D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=gup.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R16G16_SINT,gw,gh,1,grow};
              b.pResource=grid.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
              auto bar=test::Transition(grid.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);l.list->ResourceBarrier(1,&bar);}
-            const auto before=cf::GetStats();
+            const auto engine_before=cf::GetStats();
             for(unsigned i=0;i<2;++i){
                 auto scene=total_image(i?moved:0.f,0,0);
                 cf::Frame tf;tf.total=true;tf.frame=6000+i;tf.previous=i?tf.frame-1:0;tf.generation=100;tf.source_generation=100;
@@ -416,8 +416,8 @@ int main(int argc,char** argv){
                     read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
                     const auto s=cf::GetStats();
                     std::printf("other engine's grid: expected=%.3f error=%.4f estimated=%u/%u engine_pairs=%llu\n",-moved,err/count,estimated,count,
-                        (unsigned long long)(s.engine_pairs-before.engine_pairs));
-                    CHECK(s.engine_pairs==before.engine_pairs+1);CHECK(estimated>count*9/10);CHECK(err/count<.13);
+                        (unsigned long long)(s.engine_pairs-engine_before.engine_pairs));
+                    CHECK(s.engine_pairs==engine_before.engine_pairs+1);CHECK(estimated>count*9/10);CHECK(err/count<.13);
                 }
             }
         }
