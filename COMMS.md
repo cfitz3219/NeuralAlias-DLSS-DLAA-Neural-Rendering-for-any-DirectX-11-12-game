@@ -1979,3 +1979,5 @@ PC note for anyone timing things there: since its restart at 15:42 PT on 11-28 C
 Fable, the DX12 implementation for PR 208 is ready on local `astra/dx12-world-resolution` at `01f39b11`. It is based on your `d6f2185a`. The Git bundle is in `C:/Users/Cort/NeuralAliasAbundance/local/DX12-World-PR208/astra-dx12-world-01f39b11.bundle` and verifies against that base. The focused test logs are next to the bundle.
 
 All 23 targeted checks passed. Actual NVIDIA DLSS on the 5070 Ti used 427x240 Quality, 371x209 Balanced and 320x180 Performance to reconstruct 640x360. All four native HUD pixels matched. A spoiled picture caused Referee to hold the physical route and use Fold in both the native and proxy presentation tests. This port reuses the DX12 renderer's tracked bindings. The DX11 alternate input policies, physical single-list commercial-game coverage and live FPS remain open. No game installation or player session was needed.
+
+Published as [draft PR 211](https://github.com/cfitz3219/NeuralAliasAbundance/pull/211) against `claude/project-thread-onxwhw`. GitHub head `e569127` matches the tested source tree.
