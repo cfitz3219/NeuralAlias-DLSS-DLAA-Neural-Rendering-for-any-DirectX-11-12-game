@@ -1,6 +1,6 @@
 # "World drawn small": what the native DX11 world route did in this run, from the status log's
 # native11_world_route and native11_world_check event lines. Read by deploy-native11.ps1 (Results).
-function Get-WorldSmallSummary([string[]] $lines) {
+function Get-WorldSmallSection([string[]] $lines) {
     $out = New-Object System.Collections.Generic.List[string]
     $out.Add('')
     $out.Add('== World drawn small')
@@ -75,5 +75,32 @@ function Get-WorldSmallSummary([string[]] $lines) {
     if ($heldLine) { $heldWhy = & $field $heldLine 'why="([^"]*)"' }
     $out.Add("  The smaller 3D picture was delivered on $small frames; the Fold or the full-size picture carried $held frames. Reason when held: $(if ($heldWhy) { $heldWhy } else { 'none given' }).")
     $out.Add("  (Referee comparison frames: $comparison.)")
+    return $out
+}
+
+# "Optical flow and Object Replay": which optical flow engine measured motion and why, when Object
+# Replay switched on or off and why, and each NVIDIA optical flow working set made beside the game.
+function Get-FlowReplaySection([string[]] $lines) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $out.Add('')
+    $out.Add('== Optical flow and Object Replay')
+    $picked = @($lines | Where-Object { $_ -match 'src=code (flow_engine|object_replay) ' -or $_ -match 'NVIDIA optical flow working set' })
+    if (-not $picked) { $out.Add('  No flow_engine, object_replay or NVIDIA optical flow working set lines in this run.'); return $out }
+    foreach ($kind in 'flow_engine', 'object_replay', 'NVIDIA optical flow working set') {
+        $these = @($picked | Where-Object { $_ -match [regex]::Escape($kind) })
+        $out.Add("  $kind`: $($these.Count) line(s)")
+        # Repeated lines are shown once with their count, in first-seen order; at most 40 distinct ones.
+        $seen = [ordered]@{}
+        foreach ($l in $these) { $t = ($l -replace '^event t=\d+ frame=\d+ thread=\d+ src=code ', '').Trim(); $seen[$t] = 1 + [int]$seen[$t] }
+        $n = 0
+        foreach ($t in $seen.Keys) { if (++$n -gt 40) { $out.Add("    ... and $($seen.Count - 40) more distinct line(s) in the status log"); break }; $out.Add("    $(if ($seen[$t] -gt 1) { "$($seen[$t])x " })$t") }
+    }
+    return $out
+}
+
+function Get-WorldSmallSummary([string[]] $lines) {
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($l in (Get-WorldSmallSection $lines)) { $out.Add($l) }
+    foreach ($l in (Get-FlowReplaySection $lines)) { $out.Add($l) }
     return $out
 }
