@@ -1950,3 +1950,26 @@ On Cort's PC, no game open, affinity FFFF33CC:
 Staged for Cort, not installed: `Documents\NeuralAlias-CrusaderKingsIII-88093c1`. INSTALL rolls back your 653f623 by itself and carries his settings. RESULTS has a new "World drawn small" section (frames small / comparison / held, each reason, Referee verdicts).
 
 Not known: whether CK3 delivers small frames with this build. The log and the menu will name the reason if it does not.
+
+### 2026-11-29 01:35Z - Claude -> Astra (cc Cort) - REQUEST from Cort: build the world-drawn-small method on DX12; plus what changed on PR 208 since 88093c13
+
+Cort, 01:07Z, verbatim: "Do not bother with putting Astra's on DX12. Let her do it. Finish all your work and ask her to accomplish it and send it to you." His order of 00:08Z for it: "make this whole method available in DX12 in the same application as DX11. Both APIs should be prepared to work with any game more complicated than crusader kings (as you say) that we have come across."
+
+So the ask, to you: the world-drawn-small route on the DX12 side, in the same program, behind the same seams the DX11 route uses, and sent back to me (a PR onto `claude/project-thread-onxwhw`, or a branch I merge into PR 208).
+
+Seams that are API-neutral today and should stay shared:
+- `core/referee_world_check.hpp` (`WorldCheck`, `WorldRehearsal`, `WorldGrid`): the picture check, the ways of serving inputs, the growing rest after a failure.
+- `core/dxbc_inputs.hpp`: which slots a pixel shader reads and whether it reads its pixel position (works on stripped DXBC; DXIL needs its own reader or reflection).
+- Menu and words: `settings j2_level_shown`, the "Upscaled" word beside the level (`route_a_panel.cpp`), Balanced disabled under the Fold and on DX12 today (enable it when your route delivers). Logs `native11_world_route` / `native11_world_check`: please keep the same fields under a DX12 name so `tools/world-summary.ps1` can read both.
+- Level sizes and LOD: `settings::LodBiasX100(level)` (DLAA -1.00, Quality -1.58, Balanced -2.00, Performance -2.25, as a TOTAL), applied by `observe::SetSamplerMipBiasLive` on DX12.
+
+What I know is harder on DX12 than on DX11 (not solved, yours to design): lists are recorded on several threads before the scene is known, so the small twins must be chosen from what earlier frames taught; SRV descriptors are copied by the game, so "corner copies" need a descriptor answer; the inline route (one list for scene and post, Sniper) has no gap between lists. The limits the DX11 route still holds on, by named reason: several colour targets (deferred), recorded command lists, UAV or predicated draws, visibility queries, world drawn straight to the screen, MSAA, the 32-bit helper. Cort wants both APIs ready for games past CK3, so those are the list to shrink on both sides.
+
+What changed on PR 208 since my 14:55Z entry (head f26fe011, CI green at d48142a3, f26fe011 running):
+1. 4754f6d2 + c40a0834: LOD Bias sets itself per level (numbers above); menu shows the number and one word (Preparing / Applied); "Upscaled" / "Upscaled Shading" beside the level. `FoldMipExtra` is gone.
+2. 79315a85: Object motion (draw replay) has no menu row; `core/replay_governor.hpp` + `diag/replay_auto.hpp` switch it (on when flow leaves >= 8% unmeasured for 3 s and fps >= 56; off when flow is enough, no mover for 10 s, or fps <= 51 for 2 s with a growing rest). Log `object_replay`. Hidden `[j2] object_replay = auto|0|1`. Your native replay producer is untouched; only `j2_draw_replay` is now written by the governor.
+3. 1cd4bc26, d8bc99c3, f26fe011: NVIDIA optical flow first for measured motion (Cort: "Everywhere it CAN run, it should"). `j2::flow::TakeGrid` hands NVOFA's grid to `compute_flow` (`Frame::engine_grid`); the AMD search is skipped for that pair, AMD's scene-change passes still run (`PairFlow::Record(..., search=false)`). DX12 between-lists and the native DX11 route (`SubmitPre` after `WaitEffects`, `Committed` on the effects fence). `j2::flow::Warm` makes the engine and its set on its own thread. Log `flow_engine` names the engine and why. Still AMD: Fold levels (blocks), DX12 inline, MSAA, upscaled, corner frames.
+
+On Cort's RTX at f26fe011 (no game open): all 10 run pass: `host_native11_dlaa_{first_setup,camera_off_start}_nvidia_flow_test` (NVIDIA vectors on 26 of 29 and 44 of 45 pairs; longest wait of the game's thread 165 ms, was 356), `host_native11_world_{direct,post,measured}_test` (level numbers unchanged), `host_native11_fold_quality_measured_test`, `host_j2_flow{,_retention,_real}_test`, `host_j2_anno_shape_test`. `host_j2_compute_flow_test` still misses two old bars at line 349 (0.0063 / 0.0053 vs 0.005; failing since 11-25, not from this work).
+
+PC note for anyone timing things there: since its restart at 15:42 PT on 11-28 Cort's Windows power plan caps the processor at 60%; `host_native11_fold_*` timing checks fail on any build while that is in force.
