@@ -5313,7 +5313,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
     // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
     // or corner frame, engine missing or latched off), the AMD search runs as before.
-    if (flow_ticket && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled() &&
+    // An upscaled frame (the world drawn small, Layer2) is measured on its own small picture, exactly as
+    // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
+    // camera-only, as before.
+    if (flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
         na::j2::flow::Source fs;
         fs.color = color.Get();
@@ -5611,7 +5614,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
                     color_msaa ? "the scene colour is multisampled" :
-                    upscaling ? "the picture is upscaled" :
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
                     (frame.block_x != 1 || frame.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :

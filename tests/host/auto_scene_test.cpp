@@ -5,6 +5,8 @@
 #include "fake_ngx_runtime.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/j2/compute_flow.hpp"
+#include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
@@ -94,7 +96,11 @@ int pixels(test::Device& device,ID3D12Resource* color,float expected_x,float exp
 }
 }
 int main(int argc,char** argv){
-    const bool real_dlss=argc>1&&std::strcmp(argv[1],"--world-real")==0;
+    // "--world-real-measured": the same levels with no camera looked for, so motion is measured, and
+    // NVIDIA's optical flow offered first, as the host offers it (j2_flow.hpp): its vectors must feed the
+    // measurement of the small picture, as on the DX11 route.
+    const bool measured_flow=argc>1&&std::strcmp(argv[1],"--world-real-measured")==0;
+    const bool real_dlss=measured_flow||(argc>1&&std::strcmp(argv[1],"--world-real")==0);
     const bool stencil=argc>1&&std::strcmp(argv[1],"--stencil")==0;
     const bool vector4=argc>1&&std::strcmp(argv[1],"--vector4")==0;
     const bool boundary=argc>1&&std::strcmp(argv[1],"--boundary")==0;
@@ -130,6 +136,7 @@ int main(int argc,char** argv){
     // and registering HUD later must not silently remove that provider either.
     auto first_witness=std::make_shared<TextureWitness>();first_witness->unregister=true;
     na::observe::SetTextureOperationHook(first_witness);
+    if(measured_flow){na::settings::Get().j2_camera.store(0);na::j2::flow::SetEnabled(true);}
     na::scale::ConfigureAutomaticScene(true,unified);
     if(unified)na::settings::Get().j2_fold_mode.store(1);
     auto witness=std::make_shared<TextureWitness>();
@@ -357,6 +364,16 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
                 (unsigned long long)(status.small_frames-before),(unsigned long long)status.comparison_frames);
             CHECK(j2.render_w<w&&j2.render_h<h&&j2.out_w==w&&j2.out_h==h);
             REQUIRE(pixels(d,color.Get(),55,66,9,true,real_dlss)==0);
+            if(measured_flow){
+                const auto nf=na::j2::flow::GetStats();const auto cf=na::j2::compute_flow::GetStats();
+                std::printf("world level %u, NVIDIA flow first: available=%u latched=%u size=%ux%u pairs=%llu taken=%llu engine_failed=%llu watchdog=%llu | measured pairs from NVIDIA=%llu of %llu | \"%s\" | measured: \"%s\"\n",
+                    level,nf.available,nf.latched,nf.width,nf.height,(unsigned long long)nf.pairs,(unsigned long long)nf.taken,(unsigned long long)nf.engine_failed,
+                    (unsigned long long)nf.watchdog_trips,(unsigned long long)cf.engine_pairs,(unsigned long long)cf.total_pairs,nf.reason,cf.reason);
+                if(nf.available){
+                    CHECK(!nf.latched&&!nf.engine_failed&&!nf.watchdog_trips);
+                    if(level==2)CHECK(nf.taken>=6&&cf.engine_pairs>=6&&nf.width<w&&nf.height<h); // by the last level NVIDIA's vectors measured small pictures
+                }
+            }
         }
     }else if(post_native){
         CHECK(status.plans>=3&&status.redirected>0);
