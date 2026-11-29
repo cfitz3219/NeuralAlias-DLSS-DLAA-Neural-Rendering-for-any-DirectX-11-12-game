@@ -470,10 +470,11 @@ DWORD WINAPI InitThread(LPVOID)
     na::j2::SetProjectionWindow(projection_window);
     na::j2::SetProjectionWindowScissor(GetPrivateProfileIntW(L"j2", L"window_scissor", 1, g_ini) != 0);
     if (projection_window) { na::j2::InstallProjectionWindowScissor(); boot_log("projection window: enabled"); }
-    const bool scene_resources=added_upscaling&&!native_scale_asked&&!render_small&&!projection_window&&na::j2::Configured()&&
-        (scene_asked||GetPrivateProfileIntW(L"layer2",L"enabled",0,g_ini)==1);
-    na::scale::ConfigureAutomaticScene(scene_resources);
-    if(scene_resources){
+    const bool legacy_scene = scene_asked || GetPrivateProfileIntW(L"layer2", L"enabled", 0, g_ini) == 1;
+    const bool scene_resources = added_upscaling && !native11 && !native_scale_asked && !render_small &&
+        !projection_window && na::j2::Configured() && (legacy_scene || !route_a);
+    na::scale::ConfigureAutomaticScene(scene_resources, !legacy_scene);
+    if(scene_resources && legacy_scene){
         na::present::SetPresentDlaa(false);
         na::present::SetRenderScale(1.f,nullptr,nullptr);
         boot_log("scene-resources: reduced scene companions; native presentation; no virtual window resize or second Present DLAA");

@@ -224,6 +224,7 @@ void SetQualityWarmupForTests(uint32_t frames);
 // states after its use. The output is in the same payload (same generation), never paired with
 // the separately changing UpscaleTarget.
 struct PhysicalInput {
+    uint32_t world_level = 0;                     // unified level selector (Quality/Balanced/Performance)
     uint64_t logical_color = 0, logical_depth = 0; // must equal the frame's discovered ids
     uint64_t generation = 0;                       // the recording's snapshot generation
     ID3D12Resource* color = nullptr; uint32_t color_sub = 0, color_state = 0;
@@ -502,6 +503,7 @@ struct Stats {
 // Per-phase time of the inline DLAA scene-read callback since the last call (status line j2_inline_cost).
 int FormatInlineCost(char* out, size_t n);
 Stats GetStats();
+uint64_t FoldDeliveredFrames();
 // Fold the shading (core/fold_shading.hpp): one plain sentence on what is on screen and why, for the menu.
 void FoldStatus(char* out, size_t n);
 // Smear test (live_dlaa.cpp): a fixed sequence of DLAA variants, 8 captured frames each, into

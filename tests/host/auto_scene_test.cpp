@@ -63,7 +63,8 @@ void __stdcall forward(ID3D12CommandQueue* q,UINT n,ID3D12CommandList* const* li
     na::nr::native::Submission retained(q,n,lists);q->ExecuteCommandLists(n,lists);
 }
 float half(uint16_t h){const uint32_t e=(h>>10)&31,m=h&1023;const float v=e?std::ldexp(float(m|1024),int(e)-25):std::ldexp(float(m),-24);return h&0x8000?-v:v;}
-int pixels(test::Device& device,ID3D12Resource* color,float expected_x,float expected_y,float expected_blue=9,bool native_hud=false){
+int pixels(test::Device& device,ID3D12Resource* color,float expected_x,float expected_y,float expected_blue=9,
+           bool native_hud=false,bool real_dlss=false){
     const na::observe::HostWorkScope own;const auto desc=color->GetDesc();D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};UINT64 bytes=0;
     device.device->GetCopyableFootprints(&desc,0,1,0,&footprint,nullptr,nullptr,&bytes);
     auto readback=test::CreateBuffer(device.device.Get(),bytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);test::List copy;REQUIRE(readback&&copy.Create(device.device.Get()));
@@ -75,26 +76,51 @@ int pixels(test::Device& device,ID3D12Resource* color,float expected_x,float exp
     unsigned char* mapped=nullptr;REQUIRE(SUCCEEDED(readback->Map(0,nullptr,reinterpret_cast<void**>(&mapped))));unsigned wrong=0;
     for(UINT y=0;y<desc.Height;++y)for(UINT x=0;x<desc.Width;++x){const auto* p=reinterpret_cast<const uint16_t*>(mapped+footprint.Offset+y*footprint.Footprint.RowPitch+x*8);
         const bool hud=native_hud&&x+2>=desc.Width&&y+2>=desc.Height;
-        wrong+=half(p[0])!=(hud?float(desc.Width):expected_x)||half(p[1])!=(hud?float(desc.Height):expected_y)||half(p[2])!=(hud?9:expected_blue)||half(p[3])!=.75f;}
+        if(real_dlss) {
+            if(hud) wrong+=half(p[0])!=8||half(p[1])!=2||half(p[2])!=4||half(p[3])!=.75f;
+            // The local debug driver draws its own NGX text at rows 252-331
+            // on the 640x360 fixture. HUD pixels have their own exact check.
+            else if(x>=4&&x+4<desc.Width&&y>=4&&y+4<desc.Height&&(y<252||y>=332)) {
+                const float r=.25f+.25f*(float(x)+.5f)/float(desc.Width);
+                const float g=.25f+.25f*(float(y)+.5f)/float(desc.Height);
+                const bool differs=!(std::abs(half(p[0])-r)<.1f&&std::abs(half(p[1])-g)<.1f&&std::abs(half(p[2])-.4f)<.1f);
+                if(differs&&wrong==0)
+                    std::printf("First pixel outside tolerance at %u,%u: %f/%f/%f expected %f/%f/0.4\n",
+                        x,y,half(p[0]),half(p[1]),half(p[2]),r,g);
+                wrong+=differs;
+            }
+        } else wrong+=half(p[0])!=(hud?float(desc.Width):expected_x)||half(p[1])!=(hud?float(desc.Height):expected_y)||half(p[2])!=(hud?9:expected_blue)||half(p[3])!=.75f;}
     readback->Unmap(0,nullptr);std::printf("automatic native pixels %g/%g: wrong %u\n",expected_x,expected_y,wrong);CHECK(wrong==0);return 0;
 }
 }
 int main(int argc,char** argv){
+    const bool real_dlss=argc>1&&std::strcmp(argv[1],"--world-real")==0;
     const bool stencil=argc>1&&std::strcmp(argv[1],"--stencil")==0;
     const bool vector4=argc>1&&std::strcmp(argv[1],"--vector4")==0;
     const bool boundary=argc>1&&std::strcmp(argv[1],"--boundary")==0;
-    const bool split=argc>1&&std::strcmp(argv[1],"--split")==0;
+    const bool split=real_dlss||(argc>1&&std::strcmp(argv[1],"--split")==0);
     const bool unsupported=argc>1&&std::strcmp(argv[1],"--unsupported")==0;
     const bool materials=argc>1&&std::strcmp(argv[1],"--materials")==0;
     const bool repeat=argc>1&&std::strcmp(argv[1],"--repeat")==0;
     const bool indirect=argc>1&&std::strcmp(argv[1],"--indirect")==0;
     const bool render_ahead=argc>1&&std::strcmp(argv[1],"--render-ahead")==0;
+    const bool world_route=argc>1&&std::strcmp(argv[1],"--world-route")==0;
+    const bool world_proxy=argc>1&&std::strcmp(argv[1],"--world-proxy-reject")==0;
+    const bool wrong_picture=world_proxy||(argc>1&&std::strcmp(argv[1],"--world-reject")==0);
+    const bool unified=world_route||wrong_picture||real_dlss;
     const bool proxy_present=argc>1&&std::strcmp(argv[1],"--proxy-present")==0;
-    const bool post_native=proxy_present||render_ahead||(argc>1&&std::strcmp(argv[1],"--post-native")==0);
+    const bool real_present=unified||proxy_present;
+    const bool post_native=real_present||render_ahead||(argc>1&&std::strcmp(argv[1],"--post-native")==0);
     if(proxy_present){SetEnvironmentVariableW(L"NA_TEST_FORCE_WARP",L"1");SetEnvironmentVariableW(L"NEURALALIAS_TEST_WARP",L"1");}
     setvbuf(stdout,nullptr,_IONBF,0);test::ComPtr<ID3D12Debug> debug;
     if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))))debug->EnableDebugLayer();
-    test::Device d;if(!test::CreateDevice(d))return test::SkipNoDevice("auto_scene_test");auto* dev=d.device.Get();
+    test::Device d;if(!test::CreateDevice(d,!real_dlss))return test::SkipNoDevice("auto_scene_test");auto* dev=d.device.Get();
+    if(real_dlss){
+        test::ComPtr<IDXGIAdapter1> adapter;
+        DXGI_ADAPTER_DESC1 desc{};
+        if(FAILED(d.factory->EnumAdapterByLuid(dev->GetAdapterLuid(),IID_PPV_ARGS(&adapter)))||
+           FAILED(adapter->GetDesc1(&desc))||desc.VendorId!=0x10de) return test::kSkip;
+    }
     test::ComPtr<ID3D12InfoQueue> info;dev->QueryInterface(IID_PPV_ARGS(&info));
     REQUIRE(na::observe::InstallProducers(dev,d.queue.Get(),true));
     REQUIRE(na::observe::InstallListResetTracking(dev,&na::nr::native::Reset));
@@ -104,10 +130,11 @@ int main(int argc,char** argv){
     // and registering HUD later must not silently remove that provider either.
     auto first_witness=std::make_shared<TextureWitness>();first_witness->unregister=true;
     na::observe::SetTextureOperationHook(first_witness);
-    na::scale::ConfigureAutomaticScene(true);
+    na::scale::ConfigureAutomaticScene(true,unified);
+    if(unified)na::settings::Get().j2_fold_mode.store(1);
     auto witness=std::make_shared<TextureWitness>();
-    na::dlss::SetInitOwnOverrideForTests([](ID3D12Device* device,const wchar_t*){auto api=fake::MakeApi();api.evaluate_feature=reinterpret_cast<void*>(&model);return na::dlss::Attach(device,api);});
-    constexpr UINT w=64,h=32;
+    if(!real_dlss)na::dlss::SetInitOwnOverrideForTests([](ID3D12Device* device,const wchar_t*){auto api=fake::MakeApi();api.evaluate_feature=reinterpret_cast<void*>(&model);return na::dlss::Attach(device,api);});
+    const UINT w=real_dlss?640:64,h=real_dlss?360:32;
     auto color=test::CreateTexture(dev,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     const auto depth_resource=stencil?DXGI_FORMAT_R32G8X24_TYPELESS:DXGI_FORMAT_R32_TYPELESS;
     const auto depth_view=stencil?DXGI_FORMAT_D32_FLOAT_S8X24_UINT:DXGI_FORMAT_D32_FLOAT;
@@ -116,9 +143,9 @@ int main(int argc,char** argv){
     auto color_copy=test::CreateTexture(dev,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
     auto depth_copy=test::CreateTexture(dev,w,h,depth_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);REQUIRE(color_copy&&depth_copy);
     char* mapped=nullptr;REQUIRE(SUCCEEDED(cb->Map(0,nullptr,reinterpret_cast<void**>(&mapped))));std::memset(mapped,0,4096);
-    float sizes[4]={w,h,9,0};std::memcpy(mapped,sizes,sizeof sizes);const auto vp=camera();store(mapped+80,vp);store(mapped+144,inverse(vp));
+    float sizes[4]={float(w),float(h),9,0};std::memcpy(mapped,sizes,sizeof sizes);const auto vp=camera();store(mapped+80,vp);store(mapped+144,inverse(vp));
     if(unsupported){const float wrong_width=w-1.f;std::memcpy(mapped,&wrong_width,4);}
-    if(vector4){const float values[8]={w,h,1.f/w,1.f/h,9,0,0,0};std::memcpy(mapped,values,sizeof values);}
+    if(vector4){const float values[8]={float(w),float(h),1.f/w,1.f/h,9,0,0,0};std::memcpy(mapped,values,sizeof values);}
     std::string code=vector4
         ? "cbuffer View:register(b0){float4 ScreenSize;float marker;float3 pad;float4 junk[3];float4x4 VP;float4x4 VPInv;};\n#define INVERSE_ERROR (abs(ScreenSize.x*ScreenSize.z-1)+abs(ScreenSize.y*ScreenSize.w-1))\n"
         : "cbuffer View:register(b0){float2 ScreenSize;float marker,pad;float4 junk[4];float4x4 VP;float4x4 VPInv;};\n#define INVERSE_ERROR 0\n";
@@ -126,9 +153,17 @@ int main(int argc,char** argv){
 Texture2D<float4> CopiedColor:register(t0);Texture2D<float> CopiedDepth:register(t1);
 Texture2D<float4> Material:register(t2);
 float4 vs(uint i:SV_VertexID):SV_Position{return float4(float2((i<<1)&2,i&2)*2-1,.5,1);}
+float4 hud():SV_Target{return float4(8,2,4,.75);}
+#ifdef REAL_DLSS
+float4 ps(float4 position:SV_Position):SV_Target{return float4(.25+.25*position.xy/ScreenSize.xy,.38,.75);}
+float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));return float4(c.xy,c.b+.04*CopiedDepth.Load(int3(p,0)),.75);}
+#else
 float4 ps():SV_Target{return float4(ScreenSize.xy,marker+INVERSE_ERROR+MATERIAL,.75);}
-float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);})";
+float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);}
+#endif
+)";
     code=std::string(materials?"#define MATERIAL Material.Load(int3(0,0,0)).x\n":"#define MATERIAL 0\n")+code;
+    if(real_dlss)code="#define REAL_DLSS\n"+code;
     test::ComPtr<ID3DBlob> vs,ps,blob,error;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vs,&error)));
     REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&ps,&error)));
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,0};D3D12_ROOT_PARAMETER rp[2]{};rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;rp[0].Descriptor={0,0};
@@ -144,7 +179,9 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     test::ComPtr<ID3D12PipelineState> pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&pso))));
     test::ComPtr<ID3DBlob> water;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"water","ps_5_0",0,0,&water,&error)));
     pd.PS={water->GetBufferPointer(),water->GetBufferSize()};test::ComPtr<ID3D12PipelineState> water_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&water_pso))));
-    pd.PS={ps->GetBufferPointer(),ps->GetBufferSize()};pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;pd.DSVFormat=DXGI_FORMAT_UNKNOWN;
+    test::ComPtr<ID3DBlob> hud_shader=ps;
+    if(real_dlss)REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"hud","ps_5_0",0,0,&hud_shader,&error)));
+    pd.PS={hud_shader->GetBufferPointer(),hud_shader->GetBufferSize()};pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;pd.DSVFormat=DXGI_FORMAT_UNKNOWN;
     test::ComPtr<ID3D12PipelineState> hud_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&hud_pso))));
     test::ComPtr<ID3D12DescriptorHeap> rt,ds;D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
     REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rt))));hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&ds))));
@@ -180,8 +217,8 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     test::List tail;REQUIRE(tail.Create(dev));REQUIRE(SUCCEEDED(tail.list->Close()));
     test::List hud;REQUIRE(hud.Create(dev));REQUIRE(SUCCEEDED(hud.list->Close()));
     HWND window=nullptr;test::ComPtr<IDXGISwapChain1> chain;
-    if(proxy_present){
-        REQUIRE(na::overlay::StartCore("AUTOSOURCE",nullptr));na::present::SetEnabled(true);
+    if(real_present){
+        REQUIRE(na::overlay::StartCore("AUTOSOURCE",nullptr));na::present::SetEnabled(proxy_present||world_proxy);
         na::j2::SetRenderSmall(false);na::present::SetRenderScale(1.f,nullptr,nullptr);
         window=test::CreateTestWindow(L"Automatic source production presenter");REQUIRE(window);
         DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=w;desc.Height=h;desc.BufferCount=2;desc.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -193,13 +230,14 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
         CHECK(na::scale::GetAutomaticSceneStats().presents==actual_presents);};
     unsigned frame_number=0;float material_value=0;bool replayed=false;
     const auto frame=[&](bool reconstruct,bool advance=true){
+        const auto physical_before=na::j2::GetStats().physical_evaluated;
         d.WaitIdle();if(materials){const auto index=frame_number++%2;material_value=index?.75f:.25f;dev->CreateShaderResourceView(material_textures[index].Get(),&srv,material_slot);}
         if(repeat){const float before_submit=7;std::memcpy(mapped+8,&before_submit,4);}
-        if(advance&&!proxy_present){na::scale::AutomaticScenePresent();na::j2::OnPresent(d.queue.Get());}scene.Reset();auto* list=scene.list.Get();
+        if(advance&&!real_present){na::scale::AutomaticScenePresent();na::j2::OnPresent(d.queue.Get());}scene.Reset();auto* list=scene.list.Get();
         D3D12_RESOURCE_BARRIER start[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_DEPTH_WRITE)};list->ResourceBarrier(2,start);
         list->SetGraphicsRootSignature(root.Get());list->SetPipelineState(pso.Get());list->SetGraphicsRootConstantBufferView(0,cb->GetGPUVirtualAddress());
         ID3D12DescriptorHeap* heap=texture_heap.Get();list->SetDescriptorHeaps(1,&heap);list->SetGraphicsRootDescriptorTable(1,texture_heap->GetGPUDescriptorHandleForHeapStart());
-        list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,w,h,0,1};D3D12_RECT scissor{0,0,w,h};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,float(w),float(h),0,1};D3D12_RECT scissor{0,0,LONG(w),LONG(h)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const float clear[4]={0,0,0,0};list->ClearRenderTargetView(rtv,clear,0,nullptr);
         list->ClearDepthStencilView(dsv,static_cast<D3D12_CLEAR_FLAGS>(D3D12_CLEAR_FLAG_DEPTH|(stencil?D3D12_CLEAR_FLAG_STENCIL:0)),1,0x5a,0,nullptr);
         if(indirect)list->ExecuteIndirect(indirect_signature.Get(),1,indirect_args.Get(),0,nullptr,0);else list->DrawInstanced(3,1,0,0);
@@ -232,10 +270,10 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
         // picture's Present, but is submitted only after that boundary.
         if(!advance){na::scale::AutomaticScenePresent();na::j2::OnPresent(d.queue.Get());}
         std::unique_ptr<na::scale::AutomaticSceneSubmission> receipt;
-        if(!proxy_present)receipt=std::make_unique<na::scale::AutomaticSceneSubmission>(d.queue.Get(),count,lists);
+        if(!real_present)receipt=std::make_unique<na::scale::AutomaticSceneSubmission>(d.queue.Get(),count,lists);
         if(repeat){CHECK(na::scale::GetAutomaticSceneStats().constant_copies==copies_before);
             const float late_upload=9;std::memcpy(mapped+8,&late_upload,4);}
-        if(proxy_present)d.queue->ExecuteCommandLists(count,lists); // real overlay submission/NGX path
+        if(real_present)d.queue->ExecuteCommandLists(count,lists); // real overlay submission/NGX path
         else if(reconstruct)na::j2::Execute(d.queue.Get(),count,lists,&forward);else forward(d.queue.Get(),count,lists);
         if(post_native){
             // The engine records a later native-resolution UI pass only after
@@ -245,13 +283,13 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
             auto transition=test::Transition(color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);ui->ResourceBarrier(1,&transition);
             ui->SetGraphicsRootSignature(root.Get());ui->SetPipelineState(hud_pso.Get());ui->SetGraphicsRootConstantBufferView(0,cb->GetGPUVirtualAddress());
             ui->SetDescriptorHeaps(1,&heap);ui->SetGraphicsRootDescriptorTable(1,texture_heap->GetGPUDescriptorHandleForHeapStart());
-            ui->OMSetRenderTargets(1,&rtv,FALSE,nullptr);ui->RSSetViewports(1,&viewport);const D3D12_RECT clip{w-2,h-2,w,h};ui->RSSetScissorRects(1,&clip);ui->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ui->DrawInstanced(3,1,0,0);
+            ui->OMSetRenderTargets(1,&rtv,FALSE,nullptr);ui->RSSetViewports(1,&viewport);const D3D12_RECT clip{LONG(w)-2,LONG(h)-2,LONG(w),LONG(h)};ui->RSSetScissorRects(1,&clip);ui->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ui->DrawInstanced(3,1,0,0);
             std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);ui->ResourceBarrier(1,&transition);CHECK(SUCCEEDED(ui->Close()));
             ID3D12CommandList* ui_lists[]={ui};
-            if(proxy_present)d.queue->ExecuteCommandLists(1,ui_lists);
+            if(real_present)d.queue->ExecuteCommandLists(1,ui_lists);
             else{na::scale::AutomaticSceneSubmission ui_receipt(d.queue.Get(),1,ui_lists);forward(d.queue.Get(),1,ui_lists);}
         }
-        if(proxy_present){
+        if(real_present){
             // The game's finishing copy delivers J2's full native scene to its
             // game-facing backbuffer. No manual OnPresent/source tick occurs.
             d.WaitIdle();const na::observe::HostWorkScope host;
@@ -261,10 +299,25 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
             D3D12_RESOURCE_BARRIER transitions[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE),
                 test::Transition(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST)};
             copy.list->ResourceBarrier(2,transitions);copy.list->CopyResource(back.Get(),color.Get());
-            for(auto& t:transitions)std::swap(t.Transition.StateBefore,t.Transition.StateAfter);copy.list->ResourceBarrier(2,transitions);CHECK(SUCCEEDED(copy.list->Close()));
+            for(auto& t:transitions)std::swap(t.Transition.StateBefore,t.Transition.StateAfter);copy.list->ResourceBarrier(2,transitions);
+            test::ComPtr<ID3D12DescriptorHeap> bad_frame_heap;
+            if(wrong_picture&&na::j2::GetStats().physical_evaluated>physical_before) {
+                const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1};
+                CHECK(SUCCEEDED(dev->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&bad_frame_heap))));
+                if(bad_frame_heap) {
+                    const auto target=bad_frame_heap->GetCPUDescriptorHandleForHeapStart();
+                    dev->CreateRenderTargetView(back.Get(),nullptr,target);
+                    auto transition=test::Transition(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    copy.list->ResourceBarrier(1,&transition);
+                    const float black[4]{0,0,0,1};copy.list->ClearRenderTargetView(target,black,0,nullptr);
+                    std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);
+                    copy.list->ResourceBarrier(1,&transition);
+                }
+            }
+            CHECK(SUCCEEDED(copy.list->Close()));
             ID3D12CommandList* copied[]={copy.list.Get()};d.queue->ExecuteCommandLists(1,copied);d.WaitIdle();
         }
-        if(proxy_present)game_present();
+        if(real_present)game_present();
         d.WaitIdle();na::scale::PollAutomaticScene();const auto status=na::scale::GetAutomaticSceneStats();
         if(first_witness->before){CHECK(first_witness->before==1&&first_witness->after==1);
             na::observe::SetTextureOperationHook(witness);}
@@ -280,7 +333,32 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     };
     for(int i=0;i<8;++i)frame(false);
     auto status=na::scale::GetAutomaticSceneStats();
-    if(post_native){
+    if(unified){
+        if(wrong_picture){
+            for(unsigned i=0;i<90&&!status.held;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
+            CHECK(status.held&&std::strstr(status.reason,"failed the Referee picture check"));
+            CHECK(status.small_frames>=2&&status.comparison_frames>=4);
+            const auto small_frames=status.small_frames;
+            const auto fold_frames=na::j2::FoldDeliveredFrames();
+            for(unsigned i=0;i<12;++i)frame(true);
+            CHECK(na::scale::GetAutomaticSceneStats().small_frames==small_frames);
+            D3D12_FEATURE_DATA_D3D12_OPTIONS6 options{};
+            if(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,&options,sizeof options))&&
+               options.VariableShadingRateTier!=D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+                CHECK(na::j2::FoldDeliveredFrames()>fold_frames);
+        }else for(uint32_t level:{1u,3u,2u}){
+            na::settings::Get().j2_fold_mode.store(level);
+            const auto before=status.small_frames;
+            for(unsigned i=0;i<70&&status.small_frames<before+6;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
+            CHECK(status.delivered_level==level&&status.small_frames>=before+6&&status.comparison_frames>=2);
+            const auto j2=na::j2::GetStats();
+            std::printf("world level %u: %ux%u to %ux%u; %llu reduced frames, %llu comparison frames total\n",
+                level,j2.render_w,j2.render_h,j2.out_w,j2.out_h,
+                (unsigned long long)(status.small_frames-before),(unsigned long long)status.comparison_frames);
+            CHECK(j2.render_w<w&&j2.render_h<h&&j2.out_w==w&&j2.out_h==h);
+            REQUIRE(pixels(d,color.Get(),55,66,9,true,real_dlss)==0);
+        }
+    }else if(post_native){
         CHECK(status.plans>=3&&status.redirected>0);
         frame(true);auto js=na::j2::GetStats();CHECK(js.physical_evaluated>0&&js.render_w<w&&js.out_w==w);
         REQUIRE(pixels(d,color.Get(),55,66,9,true)==0);
@@ -308,15 +386,15 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
         const auto attempts=status.poll_builds,groups=status.group_builds;
         for(int i=0;i<32;++i)na::scale::PollAutomaticScene();
         CHECK(na::scale::GetAutomaticSceneStats().poll_builds==attempts&&na::scale::GetAutomaticSceneStats().group_builds==groups);
-        REQUIRE(pixels(d,color.Get(),w-.5f,h)==0);
+        REQUIRE(pixels(d,color.Get(),float(w)-.5f,float(h))==0);
         // Negative caching is evidence-based: the same address becomes usable
         // once its actual named dimensions change. No group reallocation.
-        const float correct_width=w;std::memcpy(mapped,&correct_width,4);na::settings::Get().j2_scale_mode.store(1);
+        const float correct_width=float(w);std::memcpy(mapped,&correct_width,4);na::settings::Get().j2_scale_mode.store(1);
         for(int i=0;i<8;++i)frame(false);
         const auto recovered=na::scale::GetAutomaticSceneStats();CHECK(recovered.failed_plans==0&&recovered.redirected>0&&recovered.group_builds==groups);
         REQUIRE(pixels(d,color.Get(),float(recovered.render_w)+.5f,float(recovered.render_h))==0);
         const auto operations=recovered.operations;na::settings::Get().j2_scale_mode.store(0);frame(false);
-        CHECK(na::scale::GetAutomaticSceneStats().operations==operations);REQUIRE(pixels(d,color.Get(),w+.5f,h)==0);
+        CHECK(na::scale::GetAutomaticSceneStats().operations==operations);REQUIRE(pixels(d,color.Get(),float(w)+.5f,float(h))==0);
     }else{
     CHECK(status.plans>0&&status.members==4&&status.redirected>0);
     if(repeat)CHECK(replayed&&status.constant_reuses>status.constant_copies);
@@ -357,7 +435,7 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     // Exercise live Off->On while the backend is healthy. The separate failure
     // phase below deliberately latches NGX unavailable for this device.
     na::settings::Get().j2_scale_mode.store(0);frame(false);CHECK(!na::scale::GetAutomaticSceneStats().active);
-    REQUIRE(pixels(d,color.Get(),w+.5f,h)==0);
+    REQUIRE(pixels(d,color.Get(),float(w)+.5f,float(h))==0);
     na::settings::Get().j2_scale_mode.store(1);na::scale::PollAutomaticScene();frame(true);
     status=na::scale::GetAutomaticSceneStats();CHECK(status.plans>0&&status.failed_plans==0);
     CHECK(na::j2::GetStats().render_w==(boundary?w:status.render_w));
@@ -367,11 +445,11 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     fake::eval_result=NVSDK_NGX_Result_FAIL_InvalidParameter;frame(true);REQUIRE(pixels(d,color.Get(),float(boundary?w:status.render_w)+.5f,float(boundary?h:status.render_h))==0);
     fake::eval_result=NVSDK_NGX_Result_Success;
     na::settings::Get().j2_scale_mode.store(0);frame(false);CHECK(!na::scale::GetAutomaticSceneStats().active);
-    REQUIRE(pixels(d,color.Get(),w+.5f,h)==0);
+    REQUIRE(pixels(d,color.Get(),float(w)+.5f,float(h))==0);
     }
     CHECK(first_witness->before==1&&first_witness->after==1);
     CHECK(witness->before>0&&witness->before==witness->after);
-    if(proxy_present){CHECK(na::present::GetStats().upscaled==0);chain.Reset();CHECK(na::overlay::Stop());DestroyWindow(window);}
+    if(real_present){CHECK(na::present::GetStats().upscaled==0);chain.Reset();CHECK(na::overlay::Stop());DestroyWindow(window);}
     cb->Unmap(0,nullptr);na::j2::Shutdown();na::dlss::Shutdown();na::dlss::SetInitOwnOverrideForTests(nullptr);
     na::observe::SetShaderOperationHook(na::observe::ShaderLane::Bindings,{});na::observe::SetTextureOperationHook({});
     na::observe::SetTextureOperationHook(na::observe::TextureLane::Bindings,{});na::j2::SetPhysicalInputProvider({});na_observe_stop();

@@ -610,6 +610,9 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     na::eventlog::Emit("dlss", "feature %s off the frame: %ux%u -> %ux%u quality=%s preset=%u view=0x%llx in %.1f ms (NVIDIA code 0x%08X)",
                        ok ? "made" : "NOT made", k.w, k.h, k.ow, k.oh, QualityName(k.q), k.preset, static_cast<unsigned long long>(k.view), ms,
                        static_cast<unsigned>(code));
+    // The state is published above, so adoption can enqueue its GPU dependency.
+    // Keep this worker's list and allocator alive until its own submission retires.
+    if (ok && fence->GetCompletedValue() < 1) fence->SetEventOnCompletion(1, nullptr);
 }
 #endif
 

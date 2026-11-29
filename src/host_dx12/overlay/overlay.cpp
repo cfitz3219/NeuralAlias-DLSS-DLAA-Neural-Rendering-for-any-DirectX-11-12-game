@@ -3318,6 +3318,7 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     const auto frame_format = frame->GetDesc().Format;
     const bool sdr = cs==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
         (cs==DXGI_COLOR_SPACE_CUSTOM && frame_format==DXGI_FORMAT_R8G8B8A8_UNORM);
+    if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
     na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     na::nr::OnPresent(queue, frame, cs);      // live Neural Rendering (before capture and the menu)
@@ -3554,6 +3555,7 @@ void note_identity(IDXGISwapChain* sc, ID3D12CommandQueue* queue)
 na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain = nullptr)
 {
     na::referee::gpu::Presentation receipt{0, swapchain};
+    na::scale::AutomaticScenePresent();
     na::j2::OnPresent(queue, swapchain ? &receipt : nullptr);
     if(na::scale::native::Available()){
         const auto scene=na::j2::GetStats();
@@ -3599,7 +3601,6 @@ na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, ID
         }
     }
     na::settings::WatchChanges("code");
-    na::scale::AutomaticScenePresent();
     // A game that runs its own DLSS with no added route: the Referee's witness owns the receipt.
     na::referee::route_a::OnPresent(receipt);
     return receipt;

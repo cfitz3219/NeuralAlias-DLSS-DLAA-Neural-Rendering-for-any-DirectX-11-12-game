@@ -1,13 +1,12 @@
-# "World drawn small": what the native DX11 world route did in this run, from the status log's
-# native11_world_route and native11_world_check event lines. Read by deploy-native11.ps1 (Results).
+# "World drawn small": what the native DX11 or DX12 route delivered. Read by deploy-native11.ps1 (Results).
 function Get-WorldSmallSection([string[]] $lines) {
     $out = New-Object System.Collections.Generic.List[string]
     $out.Add('')
     $out.Add('== World drawn small')
-    $routes = @($lines | Where-Object { $_ -match 'src=code native11_world_route ' })
-    $checks = @($lines | Where-Object { $_ -match 'src=code native11_world_check ' })
+    $routes = @($lines | Where-Object { $_ -match 'src=code (native11|dx12)_world_route ' })
+    $checks = @($lines | Where-Object { $_ -match 'src=code (native11|dx12)_world_check ' })
     if (-not $routes -and -not $checks) {
-        $out.Add('  No native11_world_route or native11_world_check lines in this run: the world route never started (DLAA only, or a DLSS level was never chosen).')
+        $out.Add('  No DX11 or DX12 world route events in this run.')
         return $out
     }
     $field = { param($line, $rx) $m = [regex]::Match($line, $rx); if ($m.Success) { $m.Groups[1].Value } else { $null } }
@@ -17,7 +16,7 @@ function Get-WorldSmallSection([string[]] $lines) {
     [int64] $small = 0; [int64] $held = 0; [int64] $comparison = 0
     $curSmall = 0; $curHeld = 0; $curCmp = 0
     foreach ($l in $routes) {
-        if ($l -match 'state=off ') {
+        if ($l -match 'state=off .*small_frames=') {
             $small += & $num (& $field $l 'small_frames=(\d+)'); $held += & $num (& $field $l 'held_frames=(\d+)'); $comparison += & $num (& $field $l 'comparison_frames=(\d+)')
             $curSmall = 0; $curHeld = 0; $curCmp = 0
         } else {
@@ -73,7 +72,14 @@ function Get-WorldSmallSection([string[]] $lines) {
     $heldLine = $routes | Where-Object { $_ -match 'state=held' -and $_ -match 'why="[^"]+"' } | Select-Object -Last 1
     if (-not $heldLine) { $heldLine = $routes | Where-Object { $_ -match 'why="[^"]+"' -and $_ -notmatch 'are being prepared|has not been proven yet' } | Select-Object -Last 1 }
     if ($heldLine) { $heldWhy = & $field $heldLine 'why="([^"]*)"' }
-    $out.Add("  The smaller 3D picture was delivered on $small frames; the Fold or the full-size picture carried $held frames. Reason when held: $(if ($heldWhy) { $heldWhy } else { 'none given' }).")
+    $foldLine = $routes | Where-Object { $_ -match '\bfold_frames=\d+' } | Select-Object -Last 1
+    if ($foldLine) {
+        $fold = & $num (& $field $foldLine 'fold_frames=(\d+)')
+        $out.Add("  Physical DLSS delivered $small frames. Fold delivered $fold frames.")
+        $out.Add("  Physical route held for $held frames. Reason when held: $(if ($heldWhy) { $heldWhy } else { 'none given' }).")
+    } else {
+        $out.Add("  The smaller 3D picture was delivered on $small frames; the Fold or the full-size picture carried $held frames. Reason when held: $(if ($heldWhy) { $heldWhy } else { 'none given' }).")
+    }
     $out.Add("  (Referee comparison frames: $comparison.)")
     return $out
 }

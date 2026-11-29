@@ -54,6 +54,7 @@
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
@@ -126,6 +127,7 @@ struct Slot {
 };
 
 struct PendingHistory {
+    bool folded = false;
     na::nr::native::RecordingLease native_source;
     uint64_t native_source_serial=0;
     bool native_delivery=false;
@@ -2376,8 +2378,14 @@ void reason(const char* r)
         n.n = 1;
     }
 }
+uint64_t g_last_fold_frame = ~uint64_t{0};
+std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    if (p.folded && g_last_fold_frame != g.frame) {
+        g_last_fold_frame = g.frame;
+        g_fold_delivered_frames.fetch_add(1, std::memory_order_relaxed);
+    }
     if (p.jitter_history != neural_alias::JitterMode::Unset) g.jitter_history = p.jitter_history;
     if (p.recovery_scene.color) g.recovery.SetScene(p.recovery_scene);
     else g.recovery.Suspend();
@@ -2982,7 +2990,7 @@ void fold_advance(bool running)
     // Going back to DLAA is immediate at the evaluate (Handover::Begin), so the frame that carries it is
     // already drawn as a DLAA frame: build fb0d69cd drew it with the folded jitter and told DLAA 0.875.
     const bool back_to_dlaa = na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed) == 0;
-    const na::fold::Mode m = running && !g.paused.load() && !back_to_dlaa ? g_fold.pass.hand.shown : na::fold::Mode::Off;
+    const na::fold::Mode m = running && !g.paused.load() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::Mode::Off); // nothing runs unseen beside the shown mode
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
@@ -3003,7 +3011,9 @@ void fold_advance(bool running)
     }
     // The LOD bias follows the level that is on screen (settings::LodBias: Quality -1.58, Performance -2.25
     // as totals, DLAA -1.00).
-    const int extra = m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
+    const auto world_level = na::scale::AutomaticWorldLevelShown();
+    const int extra = running && !back_to_dlaa && world_level ? int(world_level)
+        : m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
     if (extra != g_fold.mip_extra) {
         g_fold.mip_extra = extra;
         na::settings::Get().j2_level_shown.store(static_cast<uint32_t>(extra), std::memory_order_relaxed);
@@ -5882,6 +5892,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     e.quality = na::dlss::QualityForScale(rw, rh, ow, oh); // DLAA when equal
     e.preset = na::j2::PresetFor(na::settings::Get().j2_preset.load(), rw, ow); // Automatic: L for DLAA/Quality, M for Balanced/Performance
     e.view_id = kViewId;
+    if (phys && phys->world_level) {
+        const auto level = phys->world_level;
+        e.quality = level == 1 ? na::dlss::Quality::MaxQuality : level == 2 ? na::dlss::Quality::MaxPerformance : na::dlss::Quality::Balanced;
+        e.view_id = kViewId + 0x100 + level;
+    }
     const auto declared = debug_jitter.Declared(static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y));
     e.jitter_x = declared.x;
     e.jitter_y = declared.y;
@@ -5944,7 +5959,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     e.ordered_feature_group = kViewId;
     {
         using na::fold::Mode;
-        const Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+        const bool world_owns_frame = (phys && phys->world_level) || na::scale::AutomaticWorldOwnsNextFrame();
+        const Mode asked = world_owns_frame ? Mode::Off : na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         const char* why = nullptr;
         if (asked != Mode::Off || g_fold.pass.hand.shown != Mode::Off) {
             const DXGI_FORMAT in_format = e.color->GetDesc().Format;
@@ -6003,7 +6019,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
         }
-        const auto step = g_fold.pass.hand.Begin(asked, !why, ready);
+        if (world_owns_frame) g_fold.prepare_after = false;
+        const auto step = g_fold.pass.hand.Begin(asked, !why && !world_owns_frame, ready);
         if (step.switched)
             g_fold.release_view_after = shown_before == Mode::Off ? kViewId : kFoldViewId + static_cast<uint64_t>(shown_before);
         // Planes of a mode neither on screen nor asked for are given back (a few seconds later: Collect).
@@ -6431,6 +6448,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (upscaling) { ++g.stats.upscaled_frames; g.stats.upscale_note[0] = 0; }
     if (windowed) { ++g.stats.window_frames; g.win.last_eval = g.frame; }
     if (phys) phys_report.result = PhysicalOutcome::Evaluated;
+    pending.folded = fold_shown != na::fold::Mode::Off;
     *out_list = l;
     return true;
 }
@@ -10966,6 +10984,8 @@ int FormatInlineCost(char* out, size_t n)
 }
 
 void FoldStatus(char* out, size_t n) { g_fold.st.Format(out, n); }
+uint64_t FoldDeliveredFrames() { return g_fold_delivered_frames.load(std::memory_order_relaxed); }
+
 Stats GetStats()
 {
     std::lock_guard<std::mutex> lock(g.m);

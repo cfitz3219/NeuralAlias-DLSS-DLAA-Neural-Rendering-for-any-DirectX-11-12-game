@@ -161,7 +161,7 @@ na::j2::PhysicalLookup SceneFrame::Input(std::shared_ptr<const na::j2::PhysicalI
     std::lock_guard<std::mutex> lock(mutex_);out->reset();
     if(!dirty_||finished_)return na::j2::PhysicalLookup::None;
     auto input=std::make_shared<na::j2::PhysicalInput>();
-    input->generation=Generation();input->logical_color=spec_.color;input->logical_depth=spec_.depth;input->owner=shared_from_this();
+    input->generation=Generation();input->world_level=spec_.world_level;input->logical_color=spec_.color;input->logical_depth=spec_.depth;input->owner=shared_from_this();
     *out=input; // includes the generation even when the redirected frame is unavailable
     bool have_color=false,have_depth=false;
     for(const auto& x:promotions_){if(x.state.member==spec_.color)have_color=x.written;if(x.state.member==spec_.depth)have_depth=x.written;}
