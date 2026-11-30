@@ -58,6 +58,8 @@ constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
 struct Slot {
     SharedTexture color, depth, output;
+    // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
+    SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -335,12 +337,15 @@ bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& de
     if (s.companion && (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
                                                       nullptr, IID_PPV_ARGS(&slot.after))) ||
                         FAILED(slot.after->Close()))) return false;
+    // Sharpening writes into a second picture of the output's size. At DLAA size `color` is that picture; an
+    // upscaled frame needs its own (without it such a frame is delivered unsharpened, as before).
+    if ((output_w != color.width || output_h != color.height) && FAILED(slot.sharp.Create(s.native.Get(), dev, out))) slot.sharp.Reset();
     slot.depth_format = packed;
     const bool ok = packed == DXGI_FORMAT_R32_FLOAT || PreparePackedDepth(s, slot, depth, packed);
     uint64_t bytes = 0;
     for (const auto& sl : s.slots) {
         if (!sl) continue;
-        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) +
+        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) + na::vram::SizeOf(sl->sharp.Effects()) +
                  na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
     }
     na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
@@ -1651,17 +1656,21 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const uint32_t slider = (std::min)(settings::Get().j2_sharpness.load(), 100u);
     const bool reduced = tool == Tool::Sharpen;
     const uint32_t sharpness = settings::RcasStrength(slider, reduced);
-    if (!physical && evaluated && sharpness) {
+    // Sharpening runs on every level, as on the DX12 route (Cort 2026-11-29: the slider did nothing on Quality,
+    // Balanced and Performance when the world was drawn small; such frames were left out here).
+    auto& sharp_target = physical ? slot.sharp : slot.color;
+    if (evaluated && sharpness && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
-        Barrier(list, slot.color.Effects(), kRead, kWrite);
-        if (j2::RecordNativeRcas(s.device.Get(), list, slot.output.Effects(), slot.color.Effects(), shared_depth,
-                                 ci.width, ci.height, sharpness, cf, index, frame.reversed_depth)) {
-            result = slot.color.Native();
+        Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
+        if (j2::RecordNativeRcas(s.device.Get(), list, slot.output.Effects(), sharp_target.Effects(), shared_depth,
+                                 out_w, out_h, sharpness, cf, index, frame.reversed_depth, ci.width, ci.height)) {
+            result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = reduced ? slider / 2 : slider;
         }
         Barrier(list, slot.output.Effects(), kRead, kCommon);
-        Barrier(list, slot.color.Effects(), kWrite, kCommon);
+        Barrier(list, sharp_target.Effects(), kWrite, kCommon);
+        if (physical) Barrier(list, slot.color.Effects(), kRead, kCommon);
     } else {
         Barrier(list, slot.output.Effects(), kWrite, kCommon);
         Barrier(list, slot.color.Effects(), kRead, kCommon);
