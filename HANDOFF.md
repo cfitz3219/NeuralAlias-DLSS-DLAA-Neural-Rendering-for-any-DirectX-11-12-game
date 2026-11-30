@@ -308,3 +308,7 @@ Cort authorized proceeding with Fable informed. At 04:14 Pacific, Astra verified
 Build 653f623 replaced f7f5e72 in CK3. The launcher is in Documents/NeuralAlias-CrusaderKingsIII-DLSS-Levels-653f623. Verified four installed files against the manifest and retained the original game executable and stock NVIDIA DLL hashes. Copied Cort’s NeuralAlias settings into the new build profile.
 
 Direct, intermediate, and camera-free native DX11 fixtures each displayed 40 of 40 clean full-resolution frames while a smaller mode was requested and held back by a game-owned query. All three passed the actual resolution switches. Seven of eight focused tests passed. The legacy Quality case reached 50.4 ms on entry and 57.0 ms on return to DLAA against 29.9 ms steady. Live CK3 map quality and reduced delivery still need confirmation on 653f623. Logs route to %LOCALAPPDATA%\NeuralAlias\runs\CK3-Referee-653f623. [PR 210](https://github.com/cfitz3219/NeuralAliasAbundance/pull/210)
+
+### 2026-11-30 UTC | Desktop installer GPU Detector design merged
+
+PR 212 landed on main at 58afe319. Proposal 04 and the desktop installer build plan now cover the first-launch GPU capability dialog, FSR 3/DLSS tabs, real adapter selection, package and game gating and test criteria. The installer remains a plan. No app, rendering backend or game change was part of the handoff. The required Linux and Windows x64 build/test jobs passed on the PR before the final text-only corrections.
