@@ -8,6 +8,10 @@ The full previous journal (1,177 lines, 213 KB, 2026-09 to 2026-11-17: milestone
 
 ## Latest handoff notes (verbatim)
 
+### 2026-11-30 UTC | Stronger RCAS edges and 4.5% peak vibrance
+
+Astra integrated Cort’s slider revision on Fable’s active development base. [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `51bb65d`. The GPU replay at 75% increased measured Resistance cable contrast 14.5% and HOI4 bridge RMS contrast 19.8% over original RCAS at 75%. Added pass time was 0.49–0.50 ms at 3440×1440 on the RTX 5070 Ti. Release DLL and focused shader regression passed. One broader DX11 failure reproduced on base. The Documents package and live game path remain unverified following workspace disconnection. Full results are in the November 30 09:59Z COMMS handover.
+
 ### 2026-11-17 — GitHub backlog and main consolidation complete
 
 Reviewed all 39 original open PRs. Merged #133, #132, #134, #135 and #144 into Route B, then merged #158 to main as 82fe548 after all four GitHub jobs passed. That brings the consolidated DX11/DX12 source and the latest GameCheck rules into main. GameCheck passed 38 tests locally. Closed 24 obsolete, duplicate, or carried-forward PRs after verifying their disposition. The remaining ten are #83, #88–#94, #142 and #145. Earlier branches are retained. Fable's active Resistance build and follow-up are still tracked by #145. See docs/PR-BACKLOG-20261117.md for the evidence and decision on each original PR.
