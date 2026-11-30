@@ -2603,7 +2603,7 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 // (FSR_RCAS_DENOISE) so flat noisy areas are not amplified. Runs on the DLAA
 // result before the game's tonemap and HUD, in a Reinhard-compressed copy of the
 // HDR values (RCAS expects 0..1), expanded back afterwards. 100 is RCAS at full strength
-// (0 stops); 0 skips the pass. Gain doubles every 50 shader units up to 150 (2x standard).
+// (0 stops); 0 skips the pass. The displayed slider tops out at 150 shader units (2.6x base detail gain).
 struct RcasPass {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
@@ -2621,6 +2621,7 @@ RWTexture2D<float4> u_out : register(u0);
 cbuffer C : register(b0) {
     float gain; uint w; uint h; float open;
     uint has_depth; uint reversed; uint dw; uint dh;
+    float amount; uint unormOutput;
 };
 float3 fwd(float3 x) { x = max(x, 0.0); return x / (1.0 + x); }
 float3 inv(float3 t) { t = min(t, 0.99990); return t / (1.0 - t); }
@@ -2633,8 +2634,12 @@ float dlin(int2 q) { q = clamp(q, int2(0, 0), int2(dw - 1, dh - 1)); const float
 float rel(float a, float b) { return abs(a - b) / max(max(a, b), 1e-7); }
 int2 to_depth(float2 full) { return int2(full * float2(dw, dh) / float2(w, h)); }
 
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
+)"
+#include "rcas_edge_shader.inc"
+R"(
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    loadTile(int2(id.xy - tid.xy), lane);
     if (id.x >= w || id.y >= h) return;
     int2 p = int2(id.xy);
     //    b
@@ -2697,7 +2702,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         o = o - ov + ov * kb / (kb + ov);
         o = o + un - un * kd / (kd + un);
     }
-    u_out[p] = float4(inv(o), alpha);
+    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge), alpha);
 })";
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
@@ -2714,7 +2719,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
     p[0].DescriptorTable.NumDescriptorRanges = 2;
     p[0].DescriptorTable.pDescriptorRanges = r;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants.Num32BitValues = 8;
+    p[1].Constants.Num32BitValues = 10;
     D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
@@ -2771,11 +2776,15 @@ bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resou
     const float gain = std::exp2((static_cast<float>(pc) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
     const float open = 0.5f * upper;  // the extra gain uses the same halo limits as before
     const float con = gain, limit = open;
-    uint32_t c[8] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh};
+    const float amount = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                       fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
+    uint32_t c[10] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0, unorm ? 1u : 0u};
     std::memcpy(&c[0], &con, 4);
     std::memcpy(&c[3], &limit, 4);
-    l->SetComputeRoot32BitConstants(1, 8, c, 0);
-    l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    std::memcpy(&c[8], &amount, sizeof(amount));
+    l->SetComputeRoot32BitConstants(1, 10, c, 0);
+    l->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     return true;
 }
 
