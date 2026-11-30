@@ -150,7 +150,7 @@ The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a 
 **Top to bottom**
 
 1. Header: "NeuralAlias" in Poise Light at the left; "Library" (underlined, current), "Components", "Settings" at the right; a hairline beneath.
-2. Below the header, add the **FSR 3** / **DLSS** switch. Keep the centred Poise Light headline "Your games. Sharper and smoother." The feature subline can read "Choose FSR 3 or DLSS for your games."
+2. Below the header, add the **FSR 3** / **DLSS** switch. Then show the centred Poise Light headline "Your games. Sharper and smoother." and the Proposal 04 subline "Bring DLSS, Neural Rendering and Frame Generation to your games."
 3. At the right, above the carousel: the game count ("9 games") and a round Sync button with two circling arrows.
 4. The carousel (below).
 5. The selected game's name in Poise Light, and a small line: "Saved library information · DX12".
@@ -246,7 +246,6 @@ A checkbox for a feature with no route on this game is shown grayed with its rea
 ### Sync
 
 Sync re-reads the launchers and game folders in the background, as approved in the v4 mockup: the arrows spin, and it reports only what it added ("2 new games"). It never blocks the carousel and can be cancelled. Without Sync the program still opens straight from the cache.
-
 
 ## 4a. GPU Detector and backend eligibility
 
