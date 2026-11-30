@@ -5232,6 +5232,24 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             ++g.stats.busy; reason("DLAA is getting ready (first-time set-up runs beside the game; the game keeps drawing)."); return false;
         }
     }
+    if (!phys) {
+        // The world drawn small (as on the DX11 route, Cort's CK3 run 2026-11-29): the small picture's motion
+        // working set is built beside the game before the first small frame needs it and kept while a level is
+        // asked for, so that frame is not left out; and Balanced, which exists only as a smaller picture, becomes
+        // Quality where the smaller picture is held, so the menu never names a level that is not on screen.
+        const auto world = na::scale::GetAutomaticSceneStats();
+        if (world.manages_levels && world.requested_level && world.render_w && world.render_h && (measured || na::j2::flow::Enabled())) {
+            na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), world.render_w, world.render_h);
+            na::j2::compute_flow::Keep(world.render_w, world.render_h);
+        }
+        static uint32_t balanced_held = 0;
+        balanced_held = world.manages_levels && world.held && world.requested_level == na::fold::kLevelBalanced ? balanced_held + 1 : 0;
+        if (balanced_held >= 300) {
+            balanced_held = 0;
+            na::settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
+            na::eventlog::Emit("dlss_level", "api=dx12 asked=Balanced now=Quality why=\"%s\"", world.reason);
+        }
+    }
     bool viewport_sample_known=false;
     if (vpj_mode()) { // the camera is the game's own (no J1 write); the sample is in the viewports
         float vx = 0.f, vy = 0.f;

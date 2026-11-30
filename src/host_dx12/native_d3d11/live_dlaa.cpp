@@ -870,7 +870,28 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             // while the larger preset-M feature is still displayed corrupts its history.
             // Prepare only D3D11 surfaces here. Evaluate creates the NGX feature in queue
             // order on the first frame that actually supplies the smaller image.
-            native11::PrepareWorldRaster(context, frame, level, s.optimal.render_w, s.optimal.render_h);
+            // The small picture's motion working set is built beside the game BEFORE the world is drawn small,
+            // and kept while the level is asked for (Cort's CK3 run 2026-11-29: it was only asked for by the first
+            // small frame, the two small frames after it were left out while it was built, the proven reader lost
+            // its proof over that, and the Fold showed for seconds; on Balanced the set had been released again by
+            // the next try, so that level never arrived).
+            const bool flow_set = !(measured || j2::flow::Enabled()) ||
+                                  j2::compute_flow::Warm(s.device.Get(), s.queue.Get(), s.optimal.render_w, s.optimal.render_h);
+            if (flow_set) j2::compute_flow::Keep(s.optimal.render_w, s.optimal.render_h);
+            if (!flow_set) native11::NoteWorldHold(native11::WorldHold::Preparing);
+            else native11::PrepareWorldRaster(context, frame, level, s.optimal.render_w, s.optimal.render_h);
+        }
+    }
+    // Balanced exists only as a smaller 3D picture. Where that is held (not while it is being prepared), the
+    // level asked for becomes Quality, so the menu never names a level that is not on screen (Cort 2026-11-29).
+    if (level == na::fold::kLevelBalanced) {
+        static uint32_t held_frames = 0;
+        const auto route = native11::WorldRoute();
+        held_frames = !physical && route.state == native11::WorldRouteStatus::State::Held ? held_frames + 1 : 0;
+        if (held_frames >= 300) {
+            held_frames = 0;
+            settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
+            na::eventlog::Emit("dlss_level", "api=dx11 asked=Balanced now=Quality why=\"the 3D picture cannot be drawn smaller here: %s\"", native11::WorldHoldText(route.why));
         }
     }
     const na::fold::Mode fold_setting = (physical || !j2::Enabled() || j2::Paused()) ? na::fold::Mode::Off

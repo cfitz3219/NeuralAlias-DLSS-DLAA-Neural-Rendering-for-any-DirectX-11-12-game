@@ -40,6 +40,7 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "core/fold_shading.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -978,7 +979,9 @@ void DrawLiveDlaa()
         // shading is done in blocks); "Preparing" until one of them is.
         const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
             : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
-        const char* method = level == 0 ? "" : world_small ? "Upscaled" : fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
+        // Balanced has no Fold: until its smaller picture is on screen the word is "Preparing", never the Fold's.
+        const char* method = level == 0 ? "" : world_small ? "Upscaled"
+            : saved != na::fold::kLevelBalanced && fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
         BeginRow("DLSS level", "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
