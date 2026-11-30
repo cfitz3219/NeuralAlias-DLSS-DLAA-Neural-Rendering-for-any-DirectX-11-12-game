@@ -9,6 +9,8 @@
 
 Standalone DX12 enhancement framework under development. No ReShade installation is required to build or run this project.
 
+**Release copy:** [GitHub and mod description](docs/GITHUB-MOD-DESCRIPTION.md), written for the completed product; current development status is recorded in [MASTER-PLAN.md](MASTER-PLAN.md).
+
 **Milestone 1 is implemented: independent project, DX12 diagnostic scene, settings preview and limited DXGI forwarding prototype. Game enhancement is not implemented yet.**
 
 ## Run the current tools
