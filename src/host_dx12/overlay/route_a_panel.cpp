@@ -979,8 +979,13 @@ void DrawLiveDlaa()
         // shading is done in blocks); "Preparing" until one of them is.
         const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
             : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
+        // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
+        // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
+        // (Cort's CK3 session 2026-11-29: MSAA x2 was on, nothing ran for hours, and the levels said "Preparing").
+        char dlaa_status[200]{};
+        const bool dlaa_stopped = native && !na::j2::Paused() && !na::native_d3d11::FormatMenuStatus(dlaa_status, sizeof dlaa_status);
         // Balanced has no Fold: until its smaller picture is on screen the word is "Preparing", never the Fold's.
-        const char* method = level == 0 ? "" : world_small ? "Upscaled"
+        const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
             : saved != na::fold::kLevelBalanced && fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
         BeginRow("DLSS level", "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
         ImGui::SetNextItemWidth(S(150));
@@ -1000,7 +1005,8 @@ void DrawLiveDlaa()
         }
         if (method[0]) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(kText, "%s", method); }
         EndRow();
-        if (level != 0 && !world_small) {
+        if (dlaa_stopped) StatusLine(2, dlaa_status);
+        else if (level != 0 && !world_small) {
             // WHY, in one line, only while the smaller picture is not what is on screen.
             char line[420]{};
             if (native && world.state == WorldState::Held) {
