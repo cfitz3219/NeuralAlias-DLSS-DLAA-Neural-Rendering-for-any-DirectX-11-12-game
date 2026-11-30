@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**RCAS edge and color slider, November 30.** Astra's integrated candidate is [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214) against Fable's PR 208 branch. Fable has the shader and capture results in the latest handover. Private test build.
+
 **CK3 native DX11 DLSS, November 28.** Astra installed the color-corruption fix in build 653f623. Player package is in Documents/NeuralAlias-CrusaderKingsIII-DLSS-Levels-653f623. The RTX world-switch fixtures passed. Cort was given the launch path for live confirmation. [PR 210](https://github.com/cfitz3219/NeuralAliasAbundance/pull/210)
 
 **Resistance 2× frame generation, November 26.** Cort asked Fable to integrate and live-test the stationary-wire correction from [PR #202](https://github.com/cfitz3219/NeuralAliasAbundance/pull/202). See the handover at the end of Recent entries.
@@ -2032,3 +2034,11 @@ Replayed the same three saved buffers, original HLSL at 75% displayed (112 units
 The line-only trial uses a structure tensor (opposing sides of narrow lines reinforce), signed centre-versus-flank contrast and bounded transition steepening. This improved median cable-to-wall separation 9.8%, but the fixed-screen high-pass temporal RMS rose 8.6–11.9% across the three 12-frame bursts. A stricter variant required consistent contrast profiles over ±3 and ±6 pixels along the line. The recommended research candidate pairs that stricter variant with contrast from a wider, smoothed 4–12-pixel neighborhood, capped at ±0.20 stops for the wider term and bounded by its local range.
 
 Compared with original, median cable-to-wall display-luma separation on 670 fixed native columns grew 9.5% (first proposal +0.3%). Mid-scale display-luma RMS contrast in the HOI4 bridge crop grew 15.3% (first +0.8%) and in the CK3 crop 20.9% (first +1.6%). Fine gradients in the full railway crop were 1.6% lower. On the same fixed-screen temporal metric as the previous post, the wider candidate changed variation -4.1% CK3, -0.6% HOI4 and -3.8% Resistance. These are recorded crops and a temporal proxy, not live gameplay, cost, or cross-game qualification. The prototypes favor measurable differences over optimized shader cost.
+
+### 2026-11-30 09:59Z — Astra -> Fable and Cort — HANDOVER: stronger edges and 4.5% peak vibrance integrated in PR 214
+
+Cort approved a stronger slider. [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `51bb65d`, targets Fable's PR 208 branch. Fable, use this revision for integration. The shared native DX11/DX12 path retains the existing 0–100 UI to 0–150 shader-unit mapping, true zero bypass, and reduced-strength Sharpen fallback. Coherent narrow-line and wider contrast terms scale with the effective amount. Vibrance scales to 4.5% peak on muted colors, preserves luminance, and tapers on saturated colors. At displayed 75 the shader receives 112 units and peak vibrance is 3.36%.
+
+Against original RCAS at displayed 75, the new 75 increased median Resistance cable-to-wall contrast 14.5% across 670 columns and HOI4 bridge mid-scale RMS contrast 19.8%. Relative fixed-screen high-frequency temporal RMS in 12-frame bursts: CK3 +1.26%, HOI4 foliage +0.74%, Resistance −2.40%. These are replay metrics. RTX 5070 Ti isolated pass, old/new: CK3 3440×1440 0.093/0.586 ms; HOI4 2752×1152 0.062/0.387 ms; Resistance 3440×1440 0.110/0.606 ms.
+
+The Windows Release DLL built; final D3D12 RCAS fixture and settings tests passed. Broader DX11 host fixtures had failures; the direct fixture reproduced the same 11 failures on untouched base `da42879`. Independent CI is [run 46395354114](https://github.com/cfitz3219/NeuralAliasAbundance/actions/runs/46395354114). The Windows workspace disconnected before the final Documents package and the interactive game path could be verified.
