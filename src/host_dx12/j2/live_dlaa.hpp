@@ -45,7 +45,7 @@ bool Paused();
 bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
-                      uint32_t slot, bool reversed);
+                      uint32_t slot, bool reversed, uint32_t depth_w = 0, uint32_t depth_h = 0); // depth size when it is not w x h (an upscaled frame)
 // Debug view (replaces the DLAA result): 0 off, 1 motion vectors, 2 fine motion
 // (sub-pixel), 3 depth.
 void SetDebugView(int mode);

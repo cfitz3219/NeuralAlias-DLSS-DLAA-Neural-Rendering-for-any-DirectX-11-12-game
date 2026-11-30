@@ -9909,12 +9909,12 @@ bool Paused() { return g.paused.load(); }
 bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
-                      uint32_t slot, bool reversed)
+                      uint32_t slot, bool reversed, uint32_t depth_w, uint32_t depth_h)
 {
     // This route is exclusive with translated J2. Its caller serializes
     // recording and retires a slot before replacing its descriptors.
     static auto* pass = new RcasPass;
-    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, w, h, reversed, device, *pass);
+    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
 }
 bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt)
