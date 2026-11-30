@@ -983,7 +983,14 @@ void DrawLiveDlaa()
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
         // (Cort's CK3 session 2026-11-29: MSAA x2 was on, nothing ran for hours, and the levels said "Preparing").
         char dlaa_status[200]{};
-        const bool dlaa_stopped = native && !na::j2::Paused() && !na::native_d3d11::FormatMenuStatus(dlaa_status, sizeof dlaa_status);
+        bool dlaa_stopped = false; // the same on both routes
+        if (on && !na::j2::Paused()) {
+            if (native) dlaa_stopped = !na::native_d3d11::FormatMenuStatus(dlaa_status, sizeof dlaa_status);
+            else if (!st.active) {
+                dlaa_stopped = true;
+                std::snprintf(dlaa_status, sizeof dlaa_status, "DLAA is NOT running: you are seeing the game's own picture. %s", st.reason[0] ? st.reason : "Starting.");
+            }
+        }
         // Balanced has no Fold: until its smaller picture is on screen the word is "Preparing", never the Fold's.
         const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
             : saved != na::fold::kLevelBalanced && fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
