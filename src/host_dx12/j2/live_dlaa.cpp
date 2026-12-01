@@ -2648,13 +2648,16 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
     float3 b = tap(p + int2(0, -1)), d = tap(p + int2(-1, 0)), e = tap(p), f = tap(p + int2(1, 0)), hh = tap(p + int2(0, 1));
     float alpha = t_in[p].a;
     // Depth edge (relative 1/z jump to any 4-neighbour of the depth texel): 0 flat .. 1 edge.
+    float keep = 1;
     float edge = 0;
     if (has_depth != 0) {
         const int2 q = to_depth(float2(p) + 0.5);
         const float z = dlin(q);
-        const float r = max(max(rel(dlin(q + int2(1, 0)), z), rel(dlin(q - int2(1, 0)), z)),
-                            max(rel(dlin(q + int2(0, 1)), z), rel(dlin(q - int2(0, 1)), z)));
+        const float zEast = dlin(q + int2(1, 0)), zWest = dlin(q - int2(1, 0));
+        const float zNorth = dlin(q + int2(0, -1)), zSouth = dlin(q + int2(0, 1));
+        const float r = max(max(rel(zEast, z), rel(zWest, z)), max(rel(zNorth, z), rel(zSouth, z)));
         edge = smoothstep(0.01, 0.04, r);
+        keep = foregroundWeight(q, z, float2(min(abs(zEast-z),abs(zWest-z)), min(abs(zNorth-z),abs(zSouth-z))));
     }
     // Luma times 2 (FSR1) for noise detection.
     float bL = b.b * 0.5 + (b.r * 0.5 + b.g), dL = d.b * 0.5 + (d.r * 0.5 + d.g), eL = e.b * 0.5 + (e.r * 0.5 + e.g);
@@ -2702,7 +2705,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
         o = o - ov + ov * kb / (kb + ov);
         o = o + un - un * kd / (kd + un);
     }
-    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge), alpha);
+    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge, keep), alpha);
 })";
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {

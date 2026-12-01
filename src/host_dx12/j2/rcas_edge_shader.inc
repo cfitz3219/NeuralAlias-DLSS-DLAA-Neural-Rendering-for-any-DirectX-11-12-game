@@ -134,13 +134,30 @@ float surfaceContrast(int2 p, float current, float strength) {
     delta *= evidence * smoothstep(.06,.22,span) * (1 - .80*smoothstep(1.4,3.,span));
     return clamp(delta, min(0,low-current), max(0,high-current));
 }
-float3 enhanceEdges(float3 rgb, int2 p, float noise, float depthEdge) {
+// A nearby foreground silhouette can bias the wide contrast filter on the background.
+float foregroundJump(int2 q, int2 reach, float z, float2 localSlope) {
+    float nearX = max(dlin(q + int2(reach.x, 0)), dlin(q - int2(reach.x, 0)));
+    float nearY = max(dlin(q + int2(0, reach.y)), dlin(q - int2(0, reach.y)));
+    float2 nearby = float2(nearX, nearY);
+    float2 jump = (nearby - z - float2(reach) * localSlope) / max(nearby, 1e-7);
+    return max(jump.x, jump.y);
+}
+
+float foregroundWeight(int2 q, float z, float2 localSlope) {
+    // Two distances catch both fine wires and the wider halo around solid silhouettes.
+    float2 depthScale = float2(dw, dh) / float2(w, h);
+    float inner = foregroundJump(q, int2(round(4 * depthScale)), z, localSlope);
+    float outer = foregroundJump(q, int2(round(8 * depthScale)), z, localSlope);
+    return 1 - smoothstep(.04, .15, max(inner, outer));
+}
+
+float3 enhanceEdges(float3 rgb, int2 p, float noise, float depthEdge, float keep) {
     float logY = log2(max(1e-6, dot(rgb,kLuma)));
     float transitionWeight;
     float peakRGB = max3(rgb.r, rgb.g, rgb.b);
     float lineDelta = 2.2 * amount * lineContrast(p, logY, noise, depthEdge, peakRGB, transitionWeight);
     float surface = surfaceContrast(p, logY + lineDelta, 1.75 * amount);
-    float3 result = rgb * exp2(transitionWeight * (lineDelta + surface));
+    float3 result = rgb * exp2(keep * transitionWeight * (lineDelta + surface));
     float Y = dot(result, kLuma);
     float high = max3(result.r,result.g,result.b), low = min3(result.r,result.g,result.b);
     float saturation = (high-low) / max(high,1e-6);
