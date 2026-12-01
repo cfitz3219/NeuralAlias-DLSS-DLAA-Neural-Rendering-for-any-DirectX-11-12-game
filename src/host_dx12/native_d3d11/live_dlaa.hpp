@@ -1,5 +1,6 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
 
 struct IDXGISwapChain;
 struct ID3D12CommandQueue;
@@ -7,6 +8,9 @@ namespace na::native11 { struct SceneFrame; struct PresentReceipt; }
 
 namespace na::native_d3d11 {
 bool EvaluateFrame(void* user, void* context, const native11::SceneFrame& frame);
+// The longest the game's thread has waited in one EvaluateFrame call, in ms (first-time set-up runs on
+// its own thread: this stays small). Logged as `first_setup` when a call takes 100 ms or more.
+uint64_t LongestCallMs();
 enum class PresentPicture { Game, WithHome };
 void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
                     const native11::PresentReceipt& receipt, PresentPicture picture);
@@ -21,5 +25,4 @@ bool FormatReplayStatus(char* out, size_t capacity);
 // DLSS Quality / Performance on this route (the fold, core/fold_shading.hpp): the Home menu's line, and
 // the texture-detail step a level adds to the game's samplers (0 for DLAA, -1 while a level is on screen).
 void FoldStatus(char* out, size_t capacity);
-float FoldMipExtra();
 }

@@ -106,7 +106,8 @@ struct Source {
 struct Ticket {
     bool valid = false;     // a pre list exists: Submit or Abandon it
     bool pair = false;      // the engine was given this pair; Submit makes the queue wait for it
-    bool consumed = false;  // RecordFusion recorded tier-3 inputs from it
+    bool consumed = false;  // RecordFusion recorded tier-3 inputs from it, or TakeGrid handed the vectors on
+    bool taken = false;     // TakeGrid: measured motion reads the vectors itself (no fusion counters for this frame)
     ID3D12CommandList* pre = nullptr;
     uint64_t ready_value = 0, flow_value = 0;
     uint32_t cur = 0, prev = 0, grid = 0, pre_slot = 0, slot = 0;
@@ -116,6 +117,13 @@ struct Ticket {
     uint32_t generation = 0;
     float jitter_cur[2] = {0, 0};
 };
+
+// The engine and its working set for this picture size and format are made on a thread of their own
+// (the first set-up measured about a quarter second on the game's thread, 2026-11-28; another picture
+// size, as a level that draws the world small brings, needs the set made again). True: Prepare will
+// build nothing on the caller's thread (ready, or it cannot be had and Prepare says why). False: it
+// is being made; do not call Prepare for this frame (the AMD search measures meanwhile) and ask again.
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format);
 
 // Between-lists route, under J2's lock, before J2 records its own list. Never waits.
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src);
@@ -130,10 +138,22 @@ struct Tier3 {
 bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* depth32,
                   const na::motion::gpu::Inputs& camera, Tier3* out);
 
+// Measured motion (no camera): the engine's vectors for this ticket's pair, for compute_flow to
+// expand and measure in J2's list in place of its own search. Marks the ticket consumed, so Submit
+// makes the queue wait for the engine before J2's list. The grid rests in COMMON: the reader moves it
+// to a readable state and back inside J2's list. `block`: render pixels per grid cell; `scale`: what
+// the decoded S10.5 value is multiplied by to give render pixels (the engine's downscale).
+struct GridView { ID3D12Resource* grid = nullptr; uint32_t block = 0; float scale = 1.f; };
+bool TakeGrid(Ticket& t, GridView* out);
+
 // Forwards `batch` (game lists, then t.pre right before J2's list at `ours`, then the
 // rest). With a consumed pair: [0, ours) / Signal(ready) / Wait(flow_done) / [ours, n).
 // Otherwise one call, then Signal(ready).
 void Submit(ID3D12CommandQueue* queue, Ticket& t, ID3D12CommandList* const* batch, UINT count, UINT ours, ExecuteFn forward);
+// A caller that owns its queue and submits its own list (the native DirectX 11 route): executes the
+// ticket's pre list alone, lets the engine start, and, when the ticket's vectors were taken or
+// fused, makes the queue wait for them. The caller then executes its list and calls Committed.
+void SubmitPre(ID3D12CommandQueue* queue, Ticket& t);
 // After the batch was forwarded and J2 signalled `j2_fence` = `value` behind its list.
 void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value);
 // The ticket's lists were not submitted (J2 forwarded the game's batch untouched).
@@ -146,6 +166,7 @@ struct Stats {
     uint32_t enabled = 0, available = 0, active = 0, latched = 0, cost = 0;
     uint32_t width = 0, height = 0, engine_w = 0, engine_h = 0, grid = 0, perf = 0, downscale = 0;
     uint64_t pairs = 0, encode_only = 0, consumed = 0, abandoned = 0;
+    uint64_t taken = 0;           // pairs whose vectors measured motion read (TakeGrid)
     uint64_t hinted = 0;          // pairs the engine ran with temporal hints (continuous chain)
     uint64_t skipped_busy = 0, skipped_split = 0, skipped_msaa = 0, skipped_reset = 0, skipped_resize = 0;
     uint64_t engine_failed = 0, watchdog_trips = 0;

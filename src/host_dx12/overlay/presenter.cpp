@@ -220,6 +220,7 @@ struct Chain {
     std::atomic<UINT64> presentation_last{0};
     bool queues_bound=false;
     std::vector<ComPtr<ID3D12Resource>> proxies;
+    std::vector<UINT64> proxy_reads; // display-queue fence for each proxy read on the direct-present path
     std::atomic<bool> external_owner{false};
     std::mutex buffers_m; // never held across callbacks or while acquiring m
     std::vector<ComPtr<ID3D12Resource>> resize_proxies;
@@ -366,6 +367,7 @@ bool ensure_proxies_locked(Chain& c)
                                  : "Render-small is off: no upscaler is attached.");
     }
     c.proxies.resize(n);
+    c.proxy_reads.assign(n,0);
     for (UINT i = 0; i < n; ++i) {
         if (!create_texture(c, c.pw, c.ph, c.desc.BufferDesc.Format, c.uav_ok, true,
                             D3D12_RESOURCE_STATE_PRESENT, c.proxies[i])) {
@@ -452,6 +454,23 @@ void release_slot(Chain& c, Slot& s, ID3D12CommandQueue* queue)
       c.presentation_last.store(FAILED(hr)?UINT64_MAX:value); }
     { std::lock_guard<std::mutex> lock(c.jm); s.owned.store(false, std::memory_order_release); }
     c.jcv.notify_all();
+}
+
+HRESULT advance_proxy(Chain& c, ID3D12CommandQueue* game_queue)
+{
+    const UINT next=(c.virtual_index+1)%static_cast<UINT>(c.proxies.size());
+    if(c.queues_bound&&next<c.proxy_reads.size()){
+        const UINT64 read_done=c.proxy_reads[next];
+        if(read_done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
+        if(read_done&&c.presentation_fence->GetCompletedValue()<read_done){
+            // Order only the next buffer's reuse. Other proxies remain available.
+            const HRESULT hr=game_queue->Wait(c.presentation_fence.Get(),read_done);
+            if(FAILED(hr)){c.last_hr.store(hr);return hr;}
+        }
+        c.proxy_reads[next]=0;
+    }
+    c.virtual_index=next;
+    return S_OK;
 }
 
 DWORD WINAPI present_thread(LPVOID p);
@@ -641,6 +660,7 @@ bool release_size_dependent_locked(Chain& c)
     na::vram::Set("x2_textures", 0, "the picture size changed: x2's textures are made again at the new size");
     c.ready = false;
     c.queues_bound=false;
+    c.proxy_reads.clear();
     c.virtual_index = 0;
     return true;
 }
@@ -1372,6 +1392,7 @@ void AfterResize(IDXGISwapChain* sc,HRESULT result) {
     if(FAILED(result) && c->proxies.empty() && !c->resize_proxies.empty()){
         std::lock_guard<std::mutex> buffers_lock(c->buffers_m);
         c->proxies=std::move(c->resize_proxies);c->virtual_index=c->resize_index;c->proxy_count.store(static_cast<UINT>(c->proxies.size()),std::memory_order_release);
+        c->proxy_reads.assign(c->proxies.size(),0); // the previous queue work was drained for the resize
         c->scaled=c->resize_scaled;c->pw=c->resize_pw;c->ph=c->resize_ph;
         if(c->scaled){g_scaled_w.store(c->pw);g_scaled_h.store(c->ph);}
         g_proxied.fetch_add(1,std::memory_order_relaxed);
@@ -1500,7 +1521,8 @@ HRESULT Present(const PresentArgs& a)
     c->last_arrival = now;
     g_base_fps.store(c->frame_ms > 0 ? 1000.f / c->frame_ms : 0.f);
 
-    ID3D12Resource* src = c->proxies[c->virtual_index].Get();
+    const UINT source_index = c->virtual_index;
+    ID3D12Resource* src = c->proxies[source_index].Get();
     if (a.frame) a.frame(a.queue, src, a.user); // NR / motion / capture on the finished frame
     // The menu belongs to this game's frame. Composite before copying to the
     // owned presentation slot; the worker never touches ImGui or its lifetime.
@@ -1618,7 +1640,6 @@ HRESULT Present(const PresentArgs& a)
         apply_latency_locked(*c, 0);
         g_thread_mode.store(0, std::memory_order_relaxed);
         c->frame_id++;
-        c->virtual_index = (c->virtual_index + 1) % static_cast<UINT>(c->proxies.size());
         na::latency::EngineMark(engine_frame, na::latency::Phase::RenderEnd);
         const UINT64 render_done=signal_progress(*c,a.queue);
         auto pq=display_queue(*c);
@@ -1628,6 +1649,10 @@ HRESULT Present(const PresentArgs& a)
                                      UINT_MAX, live && c->off_queries ? static_cast<int>(si) : -1);
         if (live && c->off_queries) s.off_timed = true;
         release_slot(*c, s, pq);
+        if(c->queues_bound&&source_index<c->proxy_reads.size())
+            c->proxy_reads[source_index]=s.free_fence.load(std::memory_order_acquire);
+        const HRESULT reuse=advance_proxy(*c,a.queue);
+        if(FAILED(reuse)&&SUCCEEDED(hr))hr=reuse;
         return hr;
     }
     if (live) g_live_worker.fetch_add(1, std::memory_order_relaxed);
@@ -1882,7 +1907,7 @@ HRESULT Present(const PresentArgs& a)
     UINT64 gen_value = signal_progress(*c, a.queue);
     s.gen_fence.store(gen_value, std::memory_order_release);
     c->frame_id++;
-    c->virtual_index = (c->virtual_index + 1) % static_cast<UINT>(c->proxies.size());
+    const HRESULT reuse=advance_proxy(*c,a.queue);
 
     // Keep one owner even for menu frames, a runtime veto, or FG being turned
     // off. Those are zero-interpolation jobs, not a thread handoff in DXGI.
@@ -1918,7 +1943,7 @@ HRESULT Present(const PresentArgs& a)
         ++c->backlog;
     }
     c->jcv.notify_all();
-    return c->last_hr.load();
+    return FAILED(reuse)?reuse:c->last_hr.load();
 }
 
 Stats GetStats()
@@ -1998,6 +2023,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     }
     if (c.scaled) { g_scaled_w.store(0); g_scaled_h.store(0); c.scaled = false; }
     c.resize_proxies.clear();c.external_owner=false;
+    c.proxy_reads.clear();
     c.uav_ok = false;
     for (Slot& s : c.slots) {
         s.real_copy.Reset();

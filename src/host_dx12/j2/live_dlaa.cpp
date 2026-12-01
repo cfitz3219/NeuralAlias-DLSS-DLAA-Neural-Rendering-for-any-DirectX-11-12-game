@@ -1,6 +1,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
@@ -53,6 +54,7 @@
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
@@ -125,6 +127,7 @@ struct Slot {
 };
 
 struct PendingHistory {
+    bool folded = false;
     na::nr::native::RecordingLease native_source;
     uint64_t native_source_serial=0;
     bool native_delivery=false;
@@ -2375,8 +2378,14 @@ void reason(const char* r)
         n.n = 1;
     }
 }
+uint64_t g_last_fold_frame = ~uint64_t{0};
+std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    if (p.folded && g_last_fold_frame != g.frame) {
+        g_last_fold_frame = g.frame;
+        g_fold_delivered_frames.fetch_add(1, std::memory_order_relaxed);
+    }
     if (p.jitter_history != neural_alias::JitterMode::Unset) g.jitter_history = p.jitter_history;
     if (p.recovery_scene.color) g.recovery.SetScene(p.recovery_scene);
     else g.recovery.Suspend();
@@ -2917,7 +2926,7 @@ bool jshift_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Res
     ++g.stats.jitter_shifted;
     return true;
 }
-// ---- Fold the shading (core/fold_shading.hpp; Cort 2026-11-25, live test) ---------------------
+// ---- Fold the shading (core/fold_shading.hpp; Cort 2026-11-25) ---------------------
 // The game draws at full size with its scene shaded once per block (coarse shading, set on the
 // scene's draws by na::observe::SetSceneCoarseShading). Here one pixel of every block is kept from
 // colour, depth and motion, DLSS gets that smaller picture and writes the full-size one into the
@@ -2981,7 +2990,7 @@ void fold_advance(bool running)
     // Going back to DLAA is immediate at the evaluate (Handover::Begin), so the frame that carries it is
     // already drawn as a DLAA frame: build fb0d69cd drew it with the folded jitter and told DLAA 0.875.
     const bool back_to_dlaa = na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed) == 0;
-    const na::fold::Mode m = running && !g.paused.load() && !back_to_dlaa ? g_fold.pass.hand.shown : na::fold::Mode::Off;
+    const na::fold::Mode m = running && !g.paused.load() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::Mode::Off); // nothing runs unseen beside the shown mode
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
@@ -3000,13 +3009,16 @@ void fold_advance(bool running)
             na::eventlog::Emit("fold", "jitter setting: on=%d pattern=%s level=%s", on, pattern ? "R2" : "Halton", na::fold::Name(m));
         }
     }
-    // NVIDIA's texture bias is log2(render / display) - 1; a block-shaded scene picks its textures as
-    // a half-size render does, so it needs one step more than DLAA.
-    const int extra = m != na::fold::Mode::Off ? -1 : 0;
+    // The LOD bias follows the level that is on screen (settings::LodBias: Quality -1.58, Performance -2.25
+    // as totals, DLAA -1.00).
+    const auto world_level = na::scale::AutomaticWorldLevelShown();
+    const int extra = running && !back_to_dlaa && world_level ? int(world_level)
+        : m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
     if (extra != g_fold.mip_extra) {
         g_fold.mip_extra = extra;
+        na::settings::Get().j2_level_shown.store(static_cast<uint32_t>(extra), std::memory_order_relaxed);
         if (!g.paused.load() && na::observe::GetMipLiveStats().enabled)
-            na::observe::SetSamplerMipBiasLive(na::settings::DlaaMipBias(na::settings::Get()) + static_cast<float>(extra));
+            na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
 }
 // Retained for the standalone NIS test helper; the live slider uses RCAS only.
@@ -3031,9 +3043,13 @@ bool ensure_device(ID3D12CommandQueue* q)
             return false;
         s.list->Close();
     }
+    // Still on the game's thread on this route: timed, so the log says what a first start costs here.
+    const uint64_t began = GetTickCount64();
     g.arbiter_ok = g.arbiter.Init(dev.Get(), kRing);
     g.game_motion_ok = g.game_motion.Init(dev.Get(), kRing);
     g.replay_ok = g.replay.Init(dev.Get());
+    na::eventlog::Emit("first_setup", "api=dx12 the game's thread waited %llu ms for the motion, game-motion and replay passes (arbiter=%d game_motion=%d replay=%d)",
+                       static_cast<unsigned long long>(GetTickCount64() - began), g.arbiter_ok ? 1 : 0, g.game_motion_ok ? 1 : 0, g.replay_ok ? 1 : 0);
     return true;
 }
 
@@ -3045,7 +3061,17 @@ bool dlss_on()
     if (!n || n >= MAX_PATH - 20) { reason("No folder for DLSS data."); return false; }
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
-    if (!na::dlss::EnsureOn(g.device.Get(), path)) { reason("DLSS did not start on this device (see DLSS details)."); return false; }
+    const uint64_t began = GetTickCount64();
+    const bool on = na::dlss::EnsureOn(g.device.Get(), path);
+    {
+        static unsigned said = 0;
+        const uint64_t ms = GetTickCount64() - began;
+        if (said < 4 && (ms >= 20 || !on)) {
+            ++said;
+            na::eventlog::Emit("first_setup", "api=dx12 the game's thread waited %llu ms for DLSS to start (%s)", static_cast<unsigned long long>(ms), on ? "started" : "did NOT start");
+        }
+    }
+    if (!on) { reason("DLSS did not start on this device (see DLSS details)."); return false; }
     g.dlss_ready = true;
     return true;
 }
@@ -3109,8 +3135,7 @@ bool state_after(ID3D12CommandList* const* lists, UINT last, na_object_id id, ui
 // known sample to the camera tracker (which removes it exactly) and to DLSS.
 // Runs only while DLAA is producing frames, so the shake is never left
 // unresolved on screen.
-constexpr uint32_t kJitterPhases = 8;      // upscaling base: JitterPhasesFor = 8 x ratio^2
-constexpr uint32_t kDlaaJitterPhases = 16; // DLAA (Cort 2026-11-05: 16, was NVIDIA's minimum 8)
+constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the levels: core/fold_shading.hpp JitterCycle
 // The sample for a phase: Halton 2,3 (default) or Martin Roberts' R2 ([j2] jitter_sequence,
 // menu, live). Both jitter routes and the value declared to DLSS come from this one function.
 neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
@@ -3275,6 +3300,12 @@ void update_depth_reads()
 void update_draw_replay()
 {
     const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
+    // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
+    na::replay_auto::Frame(false, [] {
+        na::observe::DrawReplayStats d{};
+        na::observe::GetDrawReplayStats(&d);
+        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+    });
 
     // Replay is optional and only uses the scene command list used by inline DLAA.
     // Matrix-jittered clip positions are outside this pass's viewport-jitter contract.
@@ -4973,7 +5004,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // that; where it cannot yet, the frame waits and the reason names the path.
     const bool no_camera = !found && !held && !from_j1;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
-        deferred ? "render-small runs DLSS at Present" : upscaling ? "upscaling" : phys ? "Layer2 input" :
+        deferred ? "render-small runs DLSS at Present" :
+        // An upscaled frame whose small picture fills its own texture (the world drawn small) is measured on
+        // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
+        (upscaling && (rw != w || rh != h)) ? "the small picture is a corner of a larger one" :
         (saved && saved->at_present) ? "Present-time source" : nullptr;
     if (no_camera && !camera_off) g.camera_offset = g.camera_param = -1; // relearn
     if (camera_use == 2) depth_evidence_want(false); // a camera is required: its own answer is the only one used
@@ -5188,6 +5222,33 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool measured = no_camera || camera_cut_unconfirmed ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
+    // First-time set-up never runs on the game's thread (as on the DX11 route): the motion measurement's
+    // working set for this picture size is built on its own thread, also after a change of size, and
+    // until it is there the frame is left as the game drew it. Not built when nothing would measure.
+    if ((measured || na::j2::flow::Enabled()) && g.color_in) {
+        const auto picture = g.color_in->GetDesc();
+        if (!na::j2::compute_flow::Warm(g.device.Get(), g.queue.Get(), static_cast<unsigned>(picture.Width), picture.Height)) {
+            ++g.stats.busy; reason("DLAA is getting ready (first-time set-up runs beside the game; the game keeps drawing)."); return false;
+        }
+    }
+    if (!phys) {
+        // The world drawn small (as on the DX11 route, Cort's CK3 run 2026-11-29): the small picture's motion
+        // working set is built beside the game before the first small frame needs it and kept while a level is
+        // asked for, so that frame is not left out; and Balanced, which exists only as a smaller picture, becomes
+        // Quality where the smaller picture is held, so the menu never names a level that is not on screen.
+        const auto world = na::scale::GetAutomaticSceneStats();
+        if (world.manages_levels && world.requested_level && world.render_w && world.render_h && (measured || na::j2::flow::Enabled())) {
+            na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), world.render_w, world.render_h);
+            na::j2::compute_flow::Keep(world.render_w, world.render_h);
+        }
+        static uint32_t balanced_held = 0;
+        balanced_held = world.manages_levels && world.held && world.requested_level == na::fold::kLevelBalanced ? balanced_held + 1 : 0;
+        if (balanced_held >= 300) {
+            balanced_held = 0;
+            na::settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
+            na::eventlog::Emit("dlss_level", "api=dx12 asked=Balanced now=Quality why=\"%s\"", world.reason);
+        }
+    }
     bool viewport_sample_known=false;
     if (vpj_mode()) { // the camera is the game's own (no J1 write); the sample is in the viewports
         float vx = 0.f, vy = 0.f;
@@ -5268,7 +5329,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // submitted right before this list; the flow pairs with the frame the camera
     // history pairs with. Any failure leaves this frame camera-only.
     // Flow works on the whole colour at DLAA size; upscaled frames stay camera-only for now.
-    if (flow_ticket && !measured && !inl && !color_msaa && !upscaling && !windowed && na::j2::flow::Enabled()) {
+    // Measured motion (no camera) takes NVIDIA's vectors first too (Cort 2026-11-28: NVIDIA's optical
+    // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
+    // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
+    // or corner frame, engine missing or latched off), the AMD search runs as before.
+    // An upscaled frame (the world drawn small, Layer2) is measured on its own small picture, exactly as
+    // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
+    // camera-only, as before.
+    if (flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
+        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
         na::j2::flow::Source fs;
         fs.color = color.Get();
         fs.subresource = csub;
@@ -5279,7 +5348,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fs.frame = g.frame;
         fs.previous_frame = g.submitted_frame;
         fs.generation = g.route_gen_applied;
-        fs.reset = tracker_restart || cam.camera_cut || resize;
+        fs.reset = measured ? hist_reset : (tracker_restart || cam.camera_cut || resize);
         fs.allow_pair = flow_pair_ok;
         fs.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
         fs.jitter_px[1] = static_cast<float>(cam.jitter_px_y);
@@ -5555,6 +5624,29 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     pending.compute_flow_prime = fold_ticket; // its picture only; this frame's motion is the whole-picture pair's
                 }
             }
+            // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
+            if (measured && !folded_flow && frame.raster_confirmed && frame.block_x == 1 && frame.block_y == 1 && flow_ticket && flow_ticket->pair) {
+                na::j2::flow::GridView nv;
+                if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
+            }
+            if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
+                const char* why = frame.engine_grid ? "" :
+                    !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                    inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
+                    color_msaa ? "the scene colour is multisampled" :
+                    windowed ? "the scene is drawn into a corner" :
+                    !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
+                    (frame.block_x != 1 || frame.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
+                    !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
+                    "NVIDIA's engine has no pair for this picture yet";
+                static const char* last_why = nullptr;
+                static uint64_t last_change = 0;
+                if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
+                    last_why = why; last_change = g.frame;
+                    if (!why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                    else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
+                }
+            }
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             if(measured){
@@ -5582,7 +5674,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         // P4-0b: camera + accepted moving-object residual (tier 3) when this frame's pair ran.
         na::j2::flow::Tier3 t3;
-        if (flow_ticket && flow_ticket->pair && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
+        if (flow_ticket && flow_ticket->pair && !flow_ticket->taken && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
             in.tier3_residual = t3.residual;
             in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
             in.tier3_mask = t3.mask;
@@ -5792,6 +5884,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.stats.color_format = static_cast<uint32_t>(cd.Format);
         g.stats.render_w = rw; g.stats.render_h = rh;
         g.stats.jitter_phases = jitter_phases();
+        {   // said once per change, in the same words as the DX11 route
+            static uint32_t said = 0;
+            if (said != g.stats.jitter_phases) {
+                said = g.stats.jitter_phases;
+                const bool blocks = g_fold.spacing.block.x * g_fold.spacing.block.y > 1;
+                na::eventlog::Emit("jitter_cycle", "api=dx12 positions=%u sequence=%s method=%s render=%ux%u output=%ux%u", said,
+                                   na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton",
+                                   blocks ? "upscaled-shading" : g.rw < g.ow ? "upscaled" : "dlaa", g.rw, g.rh, g.ow, g.oh);
+            }
+        }
         *out_list = l;
         return true;
     }
@@ -5822,6 +5924,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     e.quality = na::dlss::QualityForScale(rw, rh, ow, oh); // DLAA when equal
     e.preset = na::j2::PresetFor(na::settings::Get().j2_preset.load(), rw, ow); // Automatic: L for DLAA/Quality, M for Balanced/Performance
     e.view_id = kViewId;
+    if (phys && phys->world_level) {
+        const auto level = phys->world_level;
+        e.quality = level == 1 ? na::dlss::Quality::MaxQuality : level == 2 ? na::dlss::Quality::MaxPerformance : na::dlss::Quality::Balanced;
+        e.view_id = kViewId + 0x100 + level;
+    }
     const auto declared = debug_jitter.Declared(static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y));
     e.jitter_x = declared.x;
     e.jitter_y = declared.y;
@@ -5884,7 +5991,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     e.ordered_feature_group = kViewId;
     {
         using na::fold::Mode;
-        const Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+        const bool world_owns_frame = (phys && phys->world_level) || na::scale::AutomaticWorldOwnsNextFrame();
+        const Mode asked = world_owns_frame ? Mode::Off : na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         const char* why = nullptr;
         if (asked != Mode::Off || g_fold.pass.hand.shown != Mode::Off) {
             const DXGI_FORMAT in_format = e.color->GetDesc().Format;
@@ -5943,7 +6051,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
         }
-        const auto step = g_fold.pass.hand.Begin(asked, !why, ready);
+        if (world_owns_frame) g_fold.prepare_after = false;
+        const auto step = g_fold.pass.hand.Begin(asked, !why && !world_owns_frame, ready);
         if (step.switched)
             g_fold.release_view_after = shown_before == Mode::Off ? kViewId : kFoldViewId + static_cast<uint64_t>(shown_before);
         // Planes of a mode neither on screen nor asked for are given back (a few seconds later: Collect).
@@ -6116,7 +6225,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
-    if (measured && evaluated && pending.compute_flow.pair) {
+    // (Not on an upscaled frame: the picture DLSS was given is smaller than the output, as on the DX11 route.)
+    if (!upscaling && measured && evaluated && pending.compute_flow.pair) {
         b.push_back(uav_barrier(g.output.Get()));
         flush(l, b);
         na::j2::compute_flow::RecordCutShow(l, pending.compute_flow, full_color, g.output.Get());
@@ -6371,6 +6481,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (upscaling) { ++g.stats.upscaled_frames; g.stats.upscale_note[0] = 0; }
     if (windowed) { ++g.stats.window_frames; g.win.last_eval = g.frame; }
     if (phys) phys_report.result = PhysicalOutcome::Evaluated;
+    pending.folded = fold_shown != na::fold::Mode::Off;
     *out_list = l;
     return true;
 }
@@ -9767,9 +9878,7 @@ void SetNativeRenderExtent(uint32_t rw,uint32_t rh,uint32_t ow,uint32_t oh) {
 }
 uint32_t JitterPhasesFor(uint32_t render_w, uint32_t out_w)
 {
-    if (!render_w || out_w <= render_w) return kDlaaJitterPhases;
-    const double r = static_cast<double>(out_w) / render_w;
-    return static_cast<uint32_t>((std::min)(64.0, std::ceil(kJitterPhases * r * r)));
+    return na::fold::JitterCycleFor(render_w, out_w); // 16 / 20 / 24 / 32 by level (Cort 2026-11-30), as on DX11
 }
 float UpscaleMipBias(uint32_t render_w, uint32_t out_w)
 {
@@ -10906,6 +11015,8 @@ int FormatInlineCost(char* out, size_t n)
 }
 
 void FoldStatus(char* out, size_t n) { g_fold.st.Format(out, n); }
+uint64_t FoldDeliveredFrames() { return g_fold_delivered_frames.load(std::memory_order_relaxed); }
+
 Stats GetStats()
 {
     std::lock_guard<std::mutex> lock(g.m);

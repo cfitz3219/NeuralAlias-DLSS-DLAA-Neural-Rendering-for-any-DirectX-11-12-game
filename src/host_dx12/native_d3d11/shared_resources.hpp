@@ -64,6 +64,7 @@ public:
     HRESULT WaitNative(uint64_t effects_value);
     bool Retired(uint64_t native_value, uint64_t effects_value) const;
     HRESULT Failure() const { return failure_; }
+    ID3D12Fence* EffectsFence() const { return effects12_.Get(); } // signalled by SignalEffects on the effects queue
     ID3D11DeviceContext4* NativeContext() const { return context_.Get(); }
 private:
     HRESULT Fail(HRESULT hr);

@@ -10,7 +10,11 @@ param([ValidateSet('Deploy','Rollback','Results')] [string] $Action = 'Deploy',
     [string] $EvidenceRoot = (Join-Path $env:LOCALAPPDATA 'NeuralAlias\runs'),
     [ValidateSet('Native11','Auto')] [string] $GraphicsApi = 'Native11',
     [switch] $StartAfterFactory,
-    [string[]] $AlsoClose = @())
+    [string[]] $AlsoClose = @(),
+    # Earlier builds of this game installed under other labels: INSTALL saves their logs and removes them first.
+    [string[]] $PreviousLabels = @(),
+    # Where the Home menu keeps its settings per scope (<root>\<label>\NeuralAliasSL.ini).
+    [string] $SettingsRoot = (Join-Path $env:LOCALAPPDATA 'NeuralAlias'))
 $ErrorActionPreference = 'Stop'
 if ($Label -notmatch '^[A-Za-z0-9-]{1,40}$') { throw 'Label must be letters, digits and dashes.' }
 $Docs = $DocumentsDirectory
@@ -64,6 +68,8 @@ function Save-Results([string] $why) {
         if (Test-Path -LiteralPath $rs) { . $rs; foreach ($l in (Get-RefereeSummary $lines)) { $summary.Add($l) } }
         $vs = Join-Path $PSScriptRoot 'vram-summary.ps1'
         if (Test-Path -LiteralPath $vs) { . $vs; foreach ($l in (Get-VramSummary $lines)) { $summary.Add($l) } }
+        $ws = Join-Path $PSScriptRoot 'world-summary.ps1'
+        if (Test-Path -LiteralPath $ws) { . $ws; foreach ($l in (Get-WorldSmallSummary $lines)) { $summary.Add($l) } }
     }
     foreach ($s in @($logs | Where-Object { $_.Name -like 'startup*' })) {
         $summary.Add(''); $summary.Add("== $($s.Name) (first 60 lines)")
@@ -94,15 +100,26 @@ function Save-Results([string] $why) {
     Log "Results saved to $dst"
     return $dst
 }
+function Assert-PrivateFolder([string] $folder) {
+    if (Test-Path -LiteralPath $folder) {
+        $item = Get-Item -LiteralPath $folder -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Private DLSS folder is not a regular directory: $folder"
+        }
+    }
+}
 function Invoke-Rollback {
     if (-not (Test-Path -LiteralPath $Manifest)) { Log 'No installation record found; nothing to remove.'; return }
     $m = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
     if ($m.restoredUtc) { Log 'Already removed.'; return }
+    $private = Join-Path $GameDir 'NeuralAlias-DLSS'
+    if ($m.privateDlss) { Assert-PrivateFolder $private }
     foreach ($f in $m.files) {
         $name = [IO.Path]::GetFileName($f.path)
         $full = [IO.Path]::GetFullPath($f.path)
         # Our own files sit beside the exe; a component (another lane's file, e.g. a material pack) sits at its recorded place below it.
         $mine = if ($f.component) { $full.StartsWith($GameDir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) } else { $name -in $Owned -and $full -eq (Join-Path $GameDir $name) }
+        if ($m.privateDlss -and $full -eq (Join-Path $private 'nvngx_dlss.dll')) { $mine = $true }
         if (-not $mine) { throw 'The installation record does not match this game folder. Nothing removed.' }
         if ($name -eq 'NeuralAliasHost.ini') { continue } # menu settings are saved into it: no hash guard
         if ((Test-Path -LiteralPath $f.path) -and (Get-FileHash -LiteralPath $f.path).Hash -ne $f.deployedHash) { throw "Changed since install, left untouched: $($f.path)" }
@@ -111,6 +128,10 @@ function Invoke-Rollback {
         if (-not (Test-Path -LiteralPath $f.path)) { continue }
         if ([IO.Path]::GetFileName($f.path) -eq 'NeuralAliasHost.ini') { Copy-Item -LiteralPath $f.path -Destination (Join-Path $Evid 'NeuralAliasHost-saved.ini') -Force }
         Remove-Item -LiteralPath $f.path
+    }
+    if ($m.createdPrivateDirectory -and (Test-Path -LiteralPath $private -PathType Container) -and
+        @(Get-ChildItem -LiteralPath $private -Force).Count -eq 0) {
+        [IO.Directory]::Delete($private, $false)
     }
     $now = @(Get-ChildItem -LiteralPath $GameDir -Force | ForEach-Object { "{0}|{1}" -f $_.Name, $(if ($_.PSIsContainer) { 'dir' } else { $_.Length }) })
     $diff = Compare-Object -ReferenceObject @($m.folderSnapshot) -DifferenceObject $now
@@ -160,6 +181,40 @@ try {
     }
 
     $keep = @{ sharpness = '100'; preset = 'M'; mip_bias = '-1.0'; flow_loosen = '50' }
+    # Earlier builds under other labels: save their logs, remove them, and carry the player's settings
+    # (the [j2] values above from their saved ini, and the Home menu's settings file of their scope).
+    $thisLabel = $Label; $thisEvid = $Evid; $thisManifest = $Manifest
+    $settingsRoot = $SettingsRoot
+    $carriedSettings = $null
+    # powershell.exe -File passes "a","b" from a .cmd as one string: split on commas here.
+    $prevList = @($PreviousLabels | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ -and $_ -ne $thisLabel })
+    foreach ($prev in $prevList) {
+        if ($prev -notmatch '^[A-Za-z0-9-]{1,40}$') { throw "Previous label is not letters, digits and dashes: $prev. Nothing changed." }
+        $Label = $prev; $Evid = Join-Path ([IO.Path]::GetFullPath($EvidenceRoot)) $prev; $Manifest = Join-Path $Evid 'manifest.json'
+        try {
+            if (Test-Path -LiteralPath $Manifest) {
+                $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
+                if (-not $old.restoredUtc) {
+                    [void](Save-Results 'earlier build, before update')
+                    Log "An earlier build ($prev, $($old.sourceCommit)) is installed: removing it first (its logs are kept)."
+                    Invoke-Rollback
+                }
+                $saved = Join-Path $Evid 'NeuralAliasHost-saved.ini'
+                if (Test-Path -LiteralPath $saved) {
+                    $j2 = [regex]::Match((Get-Content -LiteralPath $saved -Raw), '(?ms)^\[j2\](.*?)(^\[|\z)').Groups[1].Value
+                    foreach ($k in @($keep.Keys)) { $mm = [regex]::Match($j2, "(?m)^$k=([^\r\n]+)"); if ($mm.Success) { $keep[$k] = $mm.Groups[1].Value.Trim() } }
+                }
+            }
+            $sl = Join-Path (Join-Path $settingsRoot $prev) 'NeuralAliasSL.ini'
+            if (-not $carriedSettings -and (Test-Path -LiteralPath $sl)) { $carriedSettings = $sl }
+        } finally { $Label = $thisLabel; $Evid = $thisEvid; $Manifest = $thisManifest }
+    }
+    $newSl = Join-Path (Join-Path $settingsRoot $thisLabel) 'NeuralAliasSL.ini'
+    if ($carriedSettings -and -not (Test-Path -LiteralPath $newSl)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $newSl) | Out-Null
+        Copy-Item -LiteralPath $carriedSettings -Destination $newSl
+        Log "Home menu settings carried over from $carriedSettings."
+    }
     if (Test-Path -LiteralPath $Manifest) {
         $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         if (-not $old.restoredUtc) { [void](Save-Results 'previous build, before update'); Log 'A previous build is installed: removing it first (its logs are kept).'; Invoke-Rollback }
@@ -171,7 +226,18 @@ try {
         Move-Item -LiteralPath $Evid -Destination ($Evid + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
     }
     New-Item -ItemType Directory -Force -Path $Evid | Out-Null
-    foreach ($n in $Owned + 'd3d11.dll' + @($components | ForEach-Object { [string]$_.dest })) { if (Test-Path -LiteralPath (Join-Path $GameDir $n)) { throw "$n already exists in the game folder. This script never overwrites game files. Nothing changed." } }
+    $private = Join-Path $GameDir 'NeuralAlias-DLSS'
+    $privateDlss = $haveDlss -and $gameBits -eq '64-bit' -and (Test-Path -LiteralPath (Join-Path $GameDir 'nvngx_dlss.dll') -PathType Leaf)
+    $createPrivateDirectory = $false
+    $destinations = $Owned
+    $dlssDest = 'nvngx_dlss.dll'
+    if ($privateDlss) {
+        Assert-PrivateFolder $private
+        $createPrivateDirectory = -not (Test-Path -LiteralPath $private)
+        $dlssDest = 'NeuralAlias-DLSS\nvngx_dlss.dll'
+        $destinations = @($Owned | Where-Object { $_ -ne 'nvngx_dlss.dll' }) + $dlssDest
+    }
+    foreach ($n in $destinations + 'd3d11.dll' + @($components | ForEach-Object { [string]$_.dest })) { if (Test-Path -LiteralPath (Join-Path $GameDir $n)) { throw "$n already exists in the game folder. This script never overwrites game files. Nothing changed." } }
 
     $ini = Join-Path $Evid 'NeuralAliasHost.ini'
     @"
@@ -248,7 +314,7 @@ camera_inputs=1
 enabled=0
 "@ | Set-Content -LiteralPath $ini -Encoding ascii
     $sources = [ordered]@{ 'dxgi.dll' = $dll; 'NeuralAliasHost.ini' = $ini }
-    if ($haveDlss) { $sources['nvngx_dlss.dll'] = $sdkDll }
+    if ($haveDlss) { $sources[$dlssDest] = $sdkDll }
     if ($haveDlss -and $haveCompanion) { $sources['NeuralAliasDlaa64.exe'] = $companion }
     $lic = Join-Path $PSScriptRoot 'AMD-OpticalFlow-LICENSE.txt'
     if (Test-Path -LiteralPath $lic) { $sources['NeuralAlias-AMD-OpticalFlow-LICENSE.txt'] = $lic }
@@ -256,8 +322,10 @@ enabled=0
     $files += @(foreach ($c in $components) { @{ path = (Join-Path $GameDir ([string]$c.dest)); source = (Join-Path $PSScriptRoot $c.name); deployedHash = [string]$c.sha256; component = $true } })
     $snapshot = @(Get-ChildItem -LiteralPath $GameDir -Force | ForEach-Object { "{0}|{1}" -f $_.Name, $(if ($_.PSIsContainer) { 'dir' } else { $_.Length }) })
     @{ createdUtc = [DateTime]::UtcNow.ToString('o'); sourceCommit = $commit; gameBits = $gameBits; proxyBits = $proxyBits; dlssRuntime = $haveDlss
+       privateDlss = $privateDlss; createdPrivateDirectory = $createPrivateDirectory
        folderSnapshot = $snapshot; gameExeHash = (Get-FileHash -LiteralPath $gameExe).Hash; files = $files } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Manifest
     $installStarted = $true
+    if ($createPrivateDirectory) { New-Item -ItemType Directory -Path $private -ErrorAction Stop | Out-Null }
     foreach ($f in $files) {
         [IO.File]::Copy($f.source, $f.path, $false)
         if ((Get-FileHash -LiteralPath $f.path).Hash -ne $f.deployedHash) { throw 'Install hash mismatch' }

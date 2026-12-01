@@ -1,6 +1,8 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/flow_shaders.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/diag/event_log.hpp"
+#include "core/first_setup.hpp"
 #include "host_dx12/ffx_flow/ffx_flow.hpp"
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/nvof/flow_expand.hpp"
@@ -150,6 +152,7 @@ std::mutex mutex;std::shared_ptr<Context> current;Stats stats;uint64_t last_subm
 // measures at its own size; switching levels must not build programs on the frame's own time), and
 // the sizes Prepare is building on its own thread.
 std::vector<std::shared_ptr<Context>> cached;std::vector<std::pair<unsigned,unsigned>> building;
+std::vector<std::pair<unsigned,unsigned>> warm_failed; // sizes whose build on its own thread failed (Warm)
 constexpr size_t kCachedContexts=3;
 constexpr ULONGLONG kDropAfterMs=5000; // a context of another size not used this long is released
 struct FailedSize{unsigned w,h;ULONGLONG at_ms;};
@@ -320,7 +323,11 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(next)++stats.context_swaps;
         else{
             reason("AMD working resources unavailable; camera motion used");
-            next=std::make_shared<Context>();if(!build(*next,device.Get(),queue,w,h))return {};++stats.resets;
+            const uint64_t began=GetTickCount64();
+            next=std::make_shared<Context>();const bool built=build(*next,device.Get(),queue,w,h);
+            na::eventlog::Emit("first_setup","motion working set %ux%u %s in %llu ms ON THE GAME'S THREAD (not warmed first)",w,h,built?"built":"FAILED to build",
+                               static_cast<unsigned long long>(GetTickCount64()-began));
+            if(!built)return {};++stats.resets;
         }
         if(current){cached.push_back(std::move(current));if(cached.size()>kCachedContexts)cached.erase(cached.begin());}
         current=std::move(next);
@@ -390,13 +397,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // bilinear-resampled encodes would confound sampling blur with real jitter.
     slot.probe=c->jitter_probe.Record(l,work,im.raw_color.Get(),prev.raw_color.Get(),colour_key,f.frame,
         {raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]},{});
-    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+    const bool other_engine=f.engine_grid && f.engine_block;
+    if(other_engine)++stats.engine_pairs;
+    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     // VARIANT: flow/frame-candidates
     // The search's grid reconsidered against the frame's own most common vectors (core/flow_candidates.hpp),
     // before the expansion, the camera fit and `measure` read it. A block keeps its own vector unless a
     // candidate explains the two pictures clearly better; blocks the search called still are not touched.
     ID3D12Resource* grid=c->engine.Grid();
-    stats.cand_on=c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
+    // The other engine's grid has its own cell size: the candidates pass (8x8 cells) is the AMD search's.
+    stats.cand_on=!other_engine && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
     if(stats.cand_on){
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
@@ -417,10 +427,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     move(l,c->raw.Get(),S,U);move(l,c->expanded.Get(),S,U);
     // AMD outputs integral pixels; FlowExpand decodes NVOFA S10.5. Cancel
     // its /32 here. Grid spacing and value scale are separate conventions.
-    c->expand.SetVectorScale(32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
+    const auto kCommon=D3D12_RESOURCE_STATE_COMMON;
+    if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
+    c->expand.SetVectorScale(other_engine?f.engine_scale:32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
     ep.image_to_raster_px[0]=encode.x;ep.image_to_raster_px[1]=encode.y;
-    bool ok=c->expand.DispatchDepthAware(l,grid,8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
-    order(l);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
+    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
+    order(l);if(other_engine)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
     // M3 (camera_fit_gpu.hpp): fit the rigid camera correction on this exact pair, on the GPU, before
     // the residual is derived, so the residual and the arbiter's tier 2 use the same corrected camera.
     ID3D12Resource* fix=nullptr;
@@ -604,13 +616,32 @@ void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned 
     building.emplace_back(w,h);
     ComPtr<ID3D12Device> dev(device);ComPtr<ID3D12CommandQueue> q(queue);
     std::thread([dev,q,w,h]{
+        const uint64_t began=GetTickCount64();
         auto next=std::make_shared<Context>();const bool ok=build(*next,dev.Get(),q.Get(),w,h);
+        na::eventlog::Emit("first_setup","motion working set %ux%u %s in %llu ms on its own thread (the game kept drawing)",w,h,ok?"built":"FAILED to build",
+                           static_cast<unsigned long long>(GetTickCount64()-began));
         std::lock_guard<std::mutex> lock(mutex);
         building.erase(std::remove(building.begin(),building.end(),std::make_pair(w,h)),building.end());
-        if(!ok){++stats.prepare_failed;failed_sizes.push_back({w,h,GetTickCount64()});if(failed_sizes.size()>8)failed_sizes.erase(failed_sizes.begin());return;}
+        if(!ok){++stats.prepare_failed;warm_failed.emplace_back(w,h);failed_sizes.push_back({w,h,GetTickCount64()});if(failed_sizes.size()>8)failed_sizes.erase(failed_sizes.begin());return;}
         if(current && (current->device.Get()!=dev.Get() || current->queue.Get()!=q.Get()))return;
         cached.push_back(std::move(next));++stats.prepared;if(cached.size()>kCachedContexts)cached.erase(cached.begin());
     }).detach();
+}
+// First-time set-up never runs on the game's thread (Cort 2026-11-27: a game froze when it did).
+// True: Record can take this size without building anything, or only Record can settle it (another
+// device, no programs, or a build that already failed here: Record then says why). False: the size is
+// being built on its own thread; the caller leaves this frame as the game drew it and asks again.
+bool Warm(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned h){
+    if(!device || !queue || !w || !h || !na::ffx_flow::Built() || na::first_setup::InlineForTests().load(std::memory_order_relaxed))return true;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if(current && (current->device.Get()!=device || current->queue.Get()!=queue))return true;
+        if(current && current->w==w && current->h==h)return true;
+        for(const auto& c:cached)if(c->w==w && c->h==h)return true; // same device: taken; another: Record settles it
+        for(const auto& f:warm_failed)if(f.first==w && f.second==h)return true;
+    }
+    Prepare(device,queue,w,h);
+    return false;
 }
 bool Building(unsigned w,unsigned h){
     std::lock_guard<std::mutex> lock(mutex);

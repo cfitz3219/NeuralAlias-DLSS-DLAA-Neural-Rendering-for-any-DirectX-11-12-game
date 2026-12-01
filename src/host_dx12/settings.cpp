@@ -168,8 +168,11 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"texture_detail", L"auto", detail_text, 32, ini);
             wchar_t* detail_end = nullptr;
             const double detail_total = wcstod(detail_text, &detail_end);
-            if (detail_end == detail_text || !(detail_total <= 0.0)) target.j2_texture_detail_x100.store(kTextureDetailAuto);
-            else target.j2_texture_detail_x100.store(static_cast<int32_t>((detail_total < -2.25 ? -2.25 : detail_total) * 100.0 - 0.5));
+            // Cort 2026-11-28: the LOD bias sets itself for the level in use. A number picked in the menu
+            // lasts until the level is changed or the game is closed, so a saved one is not taken up
+            // again: every launch starts automatic.
+            (void)detail_total; (void)detail_end;
+            target.j2_texture_detail_x100.store(kTextureDetailAuto);
         }
         // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
         // number. Without it, the old [j2] preset key: its "L" was the old default (every save
@@ -197,7 +200,13 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         target.j2_restart_ramp.store((std::min)(64u, static_cast<uint32_t>(GetPrivateProfileIntW(L"j2", L"restart_ramp", 8, ini))));
         const int vj = static_cast<int>(GetPrivateProfileIntW(L"j2", L"viewport_jitter", 1, ini));
         target.j2_viewport_jitter.store(vj < 0 ? -1 : (vj > 0 ? 1 : 0));
-        target.j2_draw_replay.store(GetPrivateProfileIntW(L"j2", L"draw_replay", 0, ini) ? 1u : 0u);
+        {   // Automatic unless the hidden key holds it by hand. The earlier menu's saved [j2] draw_replay is not taken up.
+            wchar_t orp[8] = {};
+            GetPrivateProfileStringW(L"j2", L"object_replay", L"auto", orp, 8, ini);
+            const bool by_hand = orp[0] == L'0' || orp[0] == L'1';
+            target.j2_object_replay_auto.store(by_hand ? 0u : 1u);
+            target.j2_draw_replay.store(orp[0] == L'1' ? 1u : 0u);
+        }
         target.j2_replay_budget.store(GetPrivateProfileIntW(L"j2", L"replay_vertex_budget", 1000000, ini));
         target.j2_replay_movers.store(GetPrivateProfileIntW(L"j2", L"replay_movers", 1, ini) ? 1u : 0u);
         const int cam = static_cast<int>(GetPrivateProfileIntW(L"j2", L"camera", 1, ini));
@@ -477,7 +486,7 @@ bool SaveFromWorker()
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
     ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
-    ok &= WritePrivateProfileStringW(L"j2", L"draw_replay", g_settings.j2_draw_replay.load() ? L"1" : L"0", ini) != 0;
+    WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
     ok &= WritePrivateProfileStringW(L"j2", L"camera", v, ini) != 0;
     {

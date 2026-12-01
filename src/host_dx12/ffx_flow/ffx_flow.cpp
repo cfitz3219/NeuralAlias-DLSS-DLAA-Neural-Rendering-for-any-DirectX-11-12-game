@@ -121,7 +121,7 @@ bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots){
     p->initialized=true;p->error="";return true;
 }
 bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Resource* prev,unsigned slot,
-                     ComPtr<ID3D12DescriptorHeap>* recording_heap){
+                     ComPtr<ID3D12DescriptorHeap>* recording_heap,bool search){
     if(!l || !cur || !prev || !p->initialized || slot>=p->slots)return false;
     for(auto r:{cur,prev}){auto d=r->GetDesc();if(d.Width!=p->w || d.Height!=p->h || d.SampleDesc.Count!=1 || d.DepthOrArraySize!=1 || d.MipLevels!=1)return false;}
     if(recording_heap && !*recording_heap){auto hd=p->heap->GetDesc();
@@ -151,7 +151,7 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
         p->clear(l,p->scd);p->clear(l,p->temp);p->barrier(l);
         p->run(l,Pass::ScdDivergence,{},{{0,p->hist},{1,p->previous_hist},{2,p->temp},{3,p->scd}},0,9,3);
     }
-    for(int level=6;level>=0;--level){
+    for(int level=search?6:-1;level>=0;--level){
         const unsigned a=static_cast<unsigned>(level)&1u,b=1u-a,n=static_cast<unsigned>(level),scale=8u<<n;
         p->run(l,Pass::Search,{{0,p->luma[1][n]},{1,p->luma[0][n]}},{{0,p->flow[a][n]},{1,p->scd}},n,
             (((p->w>>n)+3)/4*16+63)/64,((p->h>>n)+15)/16);

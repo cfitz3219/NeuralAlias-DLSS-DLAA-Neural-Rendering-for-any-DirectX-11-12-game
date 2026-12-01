@@ -28,6 +28,7 @@ struct FrameSpec {
     std::shared_ptr<const SceneGroup> group;
     uint64_t color = 0, depth = 0;
     std::vector<FrameMemberState> members;
+    uint32_t world_level = 0;
 };
 // One recognized scene frame, not a discovery algorithm. Preparation owns all
 // promotions/seeds; recording performs no shader compilation or GPU readback.

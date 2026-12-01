@@ -177,8 +177,8 @@ target_link_libraries(host_observe_producers PUBLIC abundance_options host_obser
 # nothing installs it until Astra's B2 handoff lands; built so CI compiles it.
 add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp src/host_dx12/native11/samplers.cpp
             src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
-            src/host_dx12/native11/draw_replay.cpp)
-target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_native_d3d11_shared d3d11 dxgi PRIVATE d3dcompiler nvapi_headers)
+            src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
+target_link_libraries(host_native11 PUBLIC abundance_options host_hooking host_native_d3d11_shared d3d11 dxgi PRIVATE d3dcompiler nvapi_headers host_background)
 
 add_library(host_settings STATIC src/host_dx12/settings.cpp)
 target_link_libraries(host_settings PUBLIC abundance_options PRIVATE shell32 ole32)
@@ -263,6 +263,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/scale/scoped_bindings.cpp
   src/host_dx12/scale/native_bindings.cpp
   src/host_dx12/scale/auto_scene.cpp
+  src/host_dx12/scale/world_probe.cpp
     src/host_dx12/scale/scoped_transfers.cpp
     src/host_dx12/scale/scene_frame.cpp
   src/host_dx12/motion/live_flow.cpp
