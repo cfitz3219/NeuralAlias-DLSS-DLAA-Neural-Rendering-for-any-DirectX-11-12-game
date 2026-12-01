@@ -144,6 +144,10 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .seg .opt.na { color: #62675F; }
 
 /* sharpness slider */
+.sharpening-caption { align-items: center; }
+#sharpening-name { color: #DFF5E6; margin-right: 0.45em; }
+#sharpening-name.wordmark { font-family: NeuralAliasSharpening; font-size: 2.25em; line-height: 1em; margin-right: 0.13em; }
+.sharpening-value { flex-shrink: 0; }
 input.range { display: block; width: 100%; height: 1.5em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
 input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
@@ -336,8 +340,8 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				</div>
 			</div>
 			<div class="c grow stg d2">
-				<div class="cap"><span>Sharpness</span><span>{{sharpness}}%</span></div>
-				<input id="sharp" type="range" min="0" max="100" step="1" data-value="sharpness"/>
+				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span><span class="sharpening-value">{{sharpness}}%</span></div>
+				<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
 			</div>
 			<div class="c stg d3" data-if="fg_offered">
 				<div class="cap"><span>Frame Generation</span></div>

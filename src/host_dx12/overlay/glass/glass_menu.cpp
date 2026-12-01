@@ -22,6 +22,7 @@ namespace na::glass {
 namespace {
 
 constexpr WORD kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kMenuDocument = 120; // poise.rc.in
+constexpr WORD kSharpeningWordmark = 114;
 
 double Seconds()
 {
@@ -151,6 +152,15 @@ bool Start(const MenuHost& host, char* error, size_t error_size)
         Fail(error, error_size, why);
         Stop();
         return false;
+    }
+    // The full text in the document is the fallback if the artwork cannot load.
+    auto* heading = m.context->GetDocument(0)->GetElementById("sharpening-name");
+    const uint8_t* lettering = nullptr;
+    size_t lettering_size = 0;
+    if (heading && Resource(kSharpeningWordmark, lettering, lettering_size) &&
+        Rml::LoadFontFace({lettering, lettering_size}, "NeuralAliasSharpening", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal)) {
+        heading->SetClass("wordmark", true);
+        heading->SetInnerRML("&#xE000;");
     }
     return true;
 }
