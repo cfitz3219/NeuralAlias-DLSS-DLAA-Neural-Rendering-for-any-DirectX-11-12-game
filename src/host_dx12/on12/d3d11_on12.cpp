@@ -885,7 +885,7 @@ bool ensure_native_canvas(const D3D11_TEXTURE2D_DESC& back, DXGI_FORMAT format)
         ComPtr<ID3D12Resource> picture;
         ComPtr<ID3D11Texture2D> picture11;
         HANDLE ph = nullptr;
-        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        // Same flags as the canvas: an image shared with D3D11 has to be a render target.
         HRESULT pr = back.SampleDesc.Count == 1
                          ? g_nm.d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&picture))
                          : E_FAIL;
@@ -896,6 +896,8 @@ bool ensure_native_canvas(const D3D11_TEXTURE2D_DESC& back, DXGI_FORMAT format)
             picture->SetName(L"NeuralAlias native DX11 menu: the game's picture");
             g_nm.backdrop12 = picture;
             g_canvas.backdrop = picture11;
+        } else {
+            note("native DX11 route: the game's picture for the menu's frosted glass could not be shared; the menu uses plain glass", pr);
         }
     }
     g_nm.native_done = g_nm.effects_done = 0;

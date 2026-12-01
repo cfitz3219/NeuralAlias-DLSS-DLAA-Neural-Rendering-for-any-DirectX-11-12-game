@@ -63,7 +63,7 @@ div { display: block; }
 	decorator: shader(frost);
 }
 body.frosted .frost { display: block; }
-body.frosted .glass { decorator: linear-gradient(180deg, #2B393596 0%, #0C1110B4 100%); border-top-color: #FFFFFF4C; }
+body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588 100%); border-top-color: #FFFFFF55; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -176,7 +176,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .lod.open .pop { opacity: 1; transform: translateY(0em); pointer-events: auto; }
 .pop .glass { border-radius: 0.8em; decorator: linear-gradient(180deg, #33423EF6 0%, #141B19FA 100%); }
 .pop .frost { border-radius: 0.8em; }
-body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EC8 0%, #141B19DC 100%); }
+body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141B19B8 100%); }
 .pop .shadow { top: -0.6em; bottom: -1.6em; left: -1.2em; right: -1.2em; }
 .pop .list { position: relative; padding: 0.3em; }
 .pi { display: block; padding: 0.3em 0.75em; line-height: 1.3em; border-radius: 0.5em; text-align: right; color: #C6CFC8; border: 2dp #C7E4CE00; tab-index: none; nav: none; }

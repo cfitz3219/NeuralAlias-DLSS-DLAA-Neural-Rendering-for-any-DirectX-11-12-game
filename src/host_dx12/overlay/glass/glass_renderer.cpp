@@ -36,7 +36,7 @@ cbuffer Draw : register(b0) {
     float4x4 g_transform;
     float2 g_translate;
     float2 g_pad;
-    float4 g_tint; // cos, sin of the turn that carries the menu's green onto the game's leading colour; amount; unused
+    float4 g_tint; // the game's leading hue in degrees; unused; amount 0..1; unused
 };
 cbuffer GradientData : register(b1) {
     int g_func;        // 0 linear, 1 radial, 2 conic, 3..5 the repeating forms
@@ -62,9 +62,10 @@ VsOut VsMain(VsIn input)
     return output;
 }
 
-// The menu is designed in one family of greens. To follow a game, colours in that family are turned
-// around the grey axis onto the game's leading colour, at the same brightness. Whites, greys and the
-// amber of a warning stay as they are. Works on premultiplied colour (hue does not depend on scale).
+// The menu is designed in one family of greens. To follow a game, colours in that family take the
+// game's leading hue (keeping a quarter of their own spread, so two-tone controls stay two-tone),
+// with their own saturation and brightness. Whites, greys and the amber of a warning stay as they
+// are. Works on premultiplied colour (hue and saturation do not depend on scale).
 float4 Tint(float4 c)
 {
     float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn;
@@ -74,9 +75,9 @@ float4 Tint(float4 c)
     if (h < 0.0) h += 360.0;
     float w = smoothstep(55.0, 72.0, h) * (1.0 - smoothstep(185.0, 205.0, h)) * g_tint.z;
     if (w <= 0.0) return c;
-    const float3 k = float3(0.57735027, 0.57735027, 0.57735027);
-    float3 r = c.rgb * g_tint.x + cross(k, c.rgb) * g_tint.y + k * dot(k, c.rgb) * (1.0 - g_tint.x);
-    r = max(r, 0.0);
+    float t = frac((g_tint.x + (h - 120.0) * 0.25) / 360.0) * 6.0;
+    float3 pure = saturate(float3(abs(t - 3.0) - 1.0, 2.0 - abs(t - 2.0), 2.0 - abs(t - 4.0)));
+    float3 r = mx * lerp(float3(1.0, 1.0, 1.0), pure, d / mx);
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
     r *= dot(luma, c.rgb) / max(dot(luma, r), 1e-5);
     r = min(r, max(c.a, mx)); // premultiplied: never brighter than its own coverage
@@ -191,7 +192,6 @@ struct DrawConstants { // b0, as root constants
     float tint[4];
 };
 static_assert(sizeof(DrawConstants) == 96, "root constants: 24 values");
-constexpr float kMenuHue = 120.0f; // the hue the menu document is designed in
 
 struct GradientConstants { // b1
     int32_t func;
@@ -591,10 +591,7 @@ void Renderer::ReadGameHue(Frost& frost)
     if (hue < 0) hue += 360.0f;
     stats_.game_hue = hue;
     stats_.tint = true;
-    float turn = hue - kMenuHue;
-    while (turn > 180.0f) turn -= 360.0f;
-    while (turn < -180.0f) turn += 360.0f;
-    hue_target_ = turn;
+    hue_target_ = hue;
     hue_amount_target_ = 1.0f;
 }
 
@@ -783,6 +780,8 @@ bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layou
         while (gap > 180.0f) gap -= 360.0f;
         while (gap < -180.0f) gap += 360.0f;
         hue_turn_ += gap * 0.04f;
+        if (hue_turn_ < 0.0f) hue_turn_ += 360.0f;
+        if (hue_turn_ >= 360.0f) hue_turn_ -= 360.0f;
         hue_amount_ += (hue_amount_target_ - hue_amount_) * 0.04f;
     }
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target_w), static_cast<float>(target_h), 0, 1};
@@ -866,8 +865,7 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     std::memcpy(constants.transform, transform_, sizeof constants.transform);
     constants.translate[0] = translation.x;
     constants.translate[1] = translation.y;
-    constants.tint[0] = std::cos(hue_turn_ * 0.01745329252f);
-    constants.tint[1] = std::sin(hue_turn_ * 0.01745329252f);
+    constants.tint[0] = hue_turn_;
     constants.tint[2] = hue_amount_;
     list_->SetGraphicsRoot32BitConstants(0, sizeof(DrawConstants) / 4, &constants, 0);
     if (gradient) list_->SetGraphicsRootConstantBufferView(1, base + gradient_at);

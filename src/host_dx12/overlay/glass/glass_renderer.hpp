@@ -137,11 +137,11 @@ private:
     std::vector<Frost*> frost_released_;
     bool frost_ready_ = false; // this frame
     // Colours that follow the game: the leading hue of the blurred picture, read back now and then,
-    // and the turn (degrees, eased) that carries the menu's own green onto it.
+    // eased, which the menu's own greens take on.
     uint32_t slot_index_ = 0;
     uint64_t frames_ = 0;
     bool hue_known_ = false, hue_first_ = true;
-    float hue_target_ = 0, hue_amount_target_ = 0; // turn in degrees; 0..1
+    float hue_target_ = 0, hue_amount_target_ = 0; // hue in degrees; 0..1
     float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> upload_list_;
