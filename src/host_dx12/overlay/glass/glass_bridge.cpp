@@ -2,7 +2,11 @@
 
 #include "core/fold_shading.hpp"
 #include "core/live_frame_gen.hpp"
+#include "host_dx12/capture/capture_session.hpp"
+#include "host_dx12/capture/frame_capture.hpp"
+#include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -10,6 +14,7 @@
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/settings.hpp"
@@ -103,25 +108,94 @@ void SetFrameGeneration(bool on)
     na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(on ? 1u : 0u));
 }
 
-// LOD Bias: the same numbers and the same steps as the earlier menu's row (route_a_panel.cpp).
-constexpr const char* kLodNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
-constexpr int32_t kLodX100[] = {0, -50, -100, -158, -200, -225};
-constexpr int kLodCount = 6;
+// LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
+// what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
+// difference to the game's own value is added (settings::LodBias and the sampler code do that part).
 bool LodChooses()
 {
     return !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0);
 }
 
-void SetLod(int index)
+void SetLod(int x100)
 {
-    if (index < 0 || index >= kLodCount || !LodChooses()) return;
+    if (!LodChooses()) return;
     na::settings::Settings& st = na::settings::Get();
+    const int32_t total = -static_cast<int32_t>((std::clamp)(x100, 0, 300));
     // The level's own number is "automatic"; any other is a hand pick until the level changes.
     const uint32_t level_now = st.j2_level_shown.load();
-    st.j2_texture_detail_x100.store(kLodX100[index] == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : kLodX100[index]);
+    st.j2_texture_detail_x100.store(total == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : total);
     st.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(st));
     if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
-    na::eventlog::Emit("glass_menu", "action=lod_bias value=%s", kLodNumbers[index]);
+    static int32_t logged = 1;
+    if (logged != total) { logged = total; na::eventlog::Emit("glass_menu", "action=lod_bias total=%.2f", total / 100.0); }
+}
+
+// ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator };
+void (*g_close_menu)() = nullptr;
+
+void DebugAction(int id)
+{
+    const bool native11 = na::on12::NativeRoute();
+    switch (id) {
+    case kDbgCaptureDlaa:
+        if (!na::j2::Paused() && !na::capture::j2::Armed()) na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load());
+        break;
+    case kDbgCapturePresents: {
+        wchar_t dir[MAX_PATH];
+        if (na::capture::MakeDir(L"presents", dir, MAX_PATH)) {
+            na::capture::RequestPresents(40, dir, 3000); // starts 3 s later, so the menu is gone from the pictures
+            if (g_close_menu) g_close_menu();
+        }
+        break;
+    }
+    case kDbgRecord: { wchar_t dir[MAX_PATH]; na::dlss_debug::Record(3, dir, MAX_PATH); break; }
+    case kDbgView: if (!native11) na::j2::SetDebugView((na::j2::DebugView() + 1) % 4); break;
+    case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
+    case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
+    case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
+    default: return;
+    }
+    na::eventlog::Emit("glass_menu", "action=debug id=%d", id);
+}
+
+void FillDebug(Snapshot& s, bool native11)
+{
+    const bool on = !na::j2::Paused();
+    const bool armed = na::capture::j2::Armed();
+    const na::capture::Stats pc = na::capture::GetStats();
+    const auto cs = na::capture::j2::GetStats();
+    const bool presents_busy = pc.frames_requested != 0 && pc.frames_written < pc.frames_requested;
+    char text[200]{};
+    std::snprintf(text, sizeof text, "Capture %u", na::settings::Get().j2_capture_frames.load());
+    s.debug_capture = {
+        {kDbgCaptureDlaa, "DLAA frames, in and out", text, armed, on && !armed},
+        {kDbgCapturePresents, "40 frames as shown", "Capture", presents_busy, !presents_busy},
+        {kDbgRecord, "Debug folder for a report", "Record", false, !presents_busy && !armed},
+    };
+    static const char* kViews[] = {"Off", "Motion", "Fine motion", "Depth"};
+    const int view = native11 ? 0 : (std::clamp)(na::j2::DebugView(), 0, 3);
+    const bool smear = !native11 && na::j2::SmearTestRunning();
+    const auto info = na::dlss_debug::Query();
+    const bool indicator = info.indicator_known && info.indicator;
+    s.debug_diagnose = {
+        {kDbgView, "Show what DLAA is given", kViews[view], view != 0, !native11},
+        {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
+        {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
+        {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true},
+    };
+    // One line: what the last capture is doing, in the earlier menu's words.
+    text[0] = 0;
+    if (pc.frames_requested) {
+        const uint32_t wait_ms = na::capture::DelayRemainingMs();
+        if (wait_ms) std::snprintf(text, sizeof text, "Capturing in %u s.", (wait_ms + 999) / 1000);
+        else std::snprintf(text, sizeof text, "Shown frames: %u of %u saved, %u errors.", pc.frames_written, pc.frames_requested, pc.errors);
+    } else if (cs.requested) {
+        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u saved, %u errors.", cs.recorded, cs.requested, cs.written, cs.errors);
+    } else if (smear) {
+        na::j2::SmearTestStatus(text, sizeof text);
+    } else std::snprintf(text, sizeof text, "Saved under LocalAppData\\NeuralAlias\\captures.");
+    s.debug_note = text;
 }
 
 void SetJitterR2(bool r2)
@@ -197,17 +271,12 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.level_word.clear();
     }
 
-    // LOD Bias: the number in use (it sets itself per level) and whether it is on screen yet.
+    // LOD Bias: the total in use (it sets itself per level) and whether it is on screen yet.
     {
         const auto ml = na::observe::GetMipLiveStats();
         s.lod_can = LodChooses();
         const int32_t in_use = s.lod_can ? na::settings::LodBiasX100(st) : int32_t(ml.want_bias * 100.f - 0.5f);
-        int best = 1 << 30;
-        for (int i = 0; i < kLodCount; ++i) { // a value in between shows as the nearest number
-            const int d = kLodX100[i] > in_use ? kLodX100[i] - in_use : in_use - kLodX100[i];
-            if (d < best) { best = d; s.lod = i; }
-        }
-        if (s.lod_numbers.size() != size_t(kLodCount)) s.lod_numbers.assign(kLodNumbers, kLodNumbers + kLodCount);
+        s.lod_x100 = in_use < 0 ? -in_use : 0;
         bool applied = false;
         if (native11) {
             const auto bound = na::native11::GetSamplerStats();
@@ -215,6 +284,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
         s.lod_word = !s.enabled ? "" : applied ? "Applied" : "Preparing";
     }
+    FillDebug(s, native11);
 
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_on = st.fg_enabled.load() != 0;
@@ -234,6 +304,8 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_generation = &SetFrameGeneration;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
+    a.debug = &DebugAction;
+    g_close_menu = close;
     a.open_full_menu = open_full_menu;
     a.close = close;
     return a;

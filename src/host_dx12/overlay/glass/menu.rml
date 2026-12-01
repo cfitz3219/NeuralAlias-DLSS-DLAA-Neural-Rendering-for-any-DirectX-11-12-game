@@ -149,10 +149,19 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
 .sw.big.on .knob { left: 1.98em; }
 .pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
-/* a plain row of choices (no gliding highlight): LOD Bias */
-.seg.plain .opt { padding: 0.3em 0.6em; border-radius: 0.6em; }
-.seg.plain .opt.on { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); }
-.seg.plain.na { opacity: 0.45; }
+/* LOD Bias: the total as a number, and a slider to set any total */
+.lod { display: flex; align-items: center; }
+.lod .num { width: 3.4em; text-align: right; margin-right: 0.9em; color: #DFF5E6; }
+.lod input.range { width: 14em; }
+.lod.na { opacity: 0.45; }
+.val.na { opacity: 0.4; }
+.val.lit { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; }
+.note { color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; min-height: 1.3em; margin-top: 0.3em; }
+/* the state word rises into place when it changes; while preparing it breathes */
+@keyframes wordin { from { opacity: 0; transform: translateY(0.3em); } to { opacity: 1; transform: translateY(0em); } }
+@keyframes breathe { from { opacity: 1; } to { opacity: 0.55; } }
+.word.in0, .word.in1 { animation: 0.22s cubic-out wordin; }
+.word.prep { animation: 0.8s sine-in-out infinite alternate breathe; }
 .rw2 { color: #B7CF97; font-size: 0.85em; margin-left: 0.8em; }
 
 .more, .val {
@@ -169,8 +178,10 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    The ring's room is always there (transparent), so showing it moves nothing. */
 .opt, .sw, .more, .val, input.range { tab-index: auto; nav: auto; }
 /* the cards' controls take the focus only while More is open */
-#sheet .sw, #sheet .val, #sheet .opt { tab-index: none; nav: none; }
-#sheet.open .sw, #sheet.open .val, #sheet.open .opt { tab-index: auto; nav: auto; }
+#sheet .val, #sheet input.range { tab-index: none; nav: none; }
+#sheet.open #main .val, #sheet.open #main input.range { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .val, #sheet.open.debug #main input.range { tab-index: none; nav: none; }
+#sheet.open.debug #dbg .val { tab-index: auto; nav: auto; }
 .opt, .sw, input.range { border: 2dp #C7E4CE00; }
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
@@ -184,12 +195,17 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 
 /* ---- More: two cards that tip up into place ---- */
 #sheet {
+	position: relative;
 	width: 88vw; max-width: 68em; margin: 0 auto 1em auto;
-	display: flex;
 	perspective: 60em;
 	pointer-events: none;
 }
-#sheet.open { pointer-events: auto; }
+/* two sets of cards share the place: More's own, and the Debug menu's, which fades in over them */
+.deck { display: flex; pointer-events: none; }
+#dbg { position: absolute; left: 0; right: 0; bottom: 0; }
+#sheet.open #main { pointer-events: auto; }
+#sheet.open.debug #main { pointer-events: none; }
+#sheet.open.debug #dbg { pointer-events: auto; }
 .card {
 	position: relative;
 	flex: 1 1 0;
@@ -200,8 +216,10 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 	transition: opacity transform 0.34s cubic-out;
 }
 .card.last { margin-right: 0; }
-#sheet.open .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
+#sheet.open #main .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
 #sheet.open .card.last { transition: opacity transform 0.34s 0.08s cubic-out; }
+#sheet.open.debug #main .card { opacity: 0; transform: translateY(-0.9em) rotateX(0deg); }
+#sheet.open.debug #dbg .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
 .card .shadow { top: -0.6em; bottom: -2em; }
 .card .glass { border-radius: 1.2em; }
 .card .body { position: relative; padding: 1.1em 1.3em; }
@@ -212,25 +230,43 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 </head>
 <body data-model="na">
 <div id="dock">
-	<div id="sheet" data-class-open="more_open">
-		<div class="card">
-			<div class="shadow"/><div class="glass"/>
-			<div class="body">
-				<h4>PICTURE DETAIL</h4>
-				<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
-					<div class="seg plain" data-class-na="!lod_can">
-						<div class="opt" data-for="n, i : lods" data-class-on="i == lod" data-event-click="set_lod(i)">{{n}}</div>
+	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
+		<div class="deck" id="main">
+			<div class="card">
+				<div class="shadow"/><div class="glass"/>
+				<div class="body">
+					<h4>PICTURE DETAIL</h4>
+					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
+						<div class="lod" data-class-na="!lod_can"><span class="num">{{lod_text}}</span><input id="lod" type="range" min="0" max="300" step="1" data-value="lod"/></div>
 					</div>
+					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 				</div>
-				<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
+			</div>
+			<div class="card last">
+				<div class="shadow"/><div class="glass"/>
+				<div class="body">
+					<h4>SUPPORT</h4>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
+					<div class="rowl"><span>This menu</span><div class="val" data-event-click="close">Close</div></div>
+				</div>
 			</div>
 		</div>
-		<div class="card last">
-			<div class="shadow"/><div class="glass"/>
-			<div class="body">
-				<h4>SUPPORT</h4>
-				<div class="rowl"><span>Every other setting</span><div class="val" data-event-click="full_menu">Full menu</div></div>
-				<div class="rowl"><span>{{game}}</span><div class="val" data-event-click="close">Close</div></div>
+		<div class="deck" id="dbg">
+			<div class="card">
+				<div class="shadow"/><div class="glass"/>
+				<div class="body">
+					<h4>DEBUG: CAPTURE</h4>
+					<div class="rowl" data-for="it : debug_capture"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="note">{{debug_note}}</div>
+				</div>
+			</div>
+			<div class="card last">
+				<div class="shadow"/><div class="glass"/>
+				<div class="body">
+					<h4>DEBUG: DIAGNOSE</h4>
+					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
+				</div>
 			</div>
 		</div>
 	</div>
@@ -242,7 +278,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
 			</div>
 			<div class="st stg d0">
-				<div class="word" data-class-warn="state != 0">{{word}}</div>
+				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
 				<div class="sub">{{reason}}</div>
 			</div>
 			<div class="c stg d1">

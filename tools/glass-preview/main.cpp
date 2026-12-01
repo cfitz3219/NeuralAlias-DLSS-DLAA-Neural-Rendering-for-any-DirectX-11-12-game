@@ -143,8 +143,10 @@ int main(int argc, char** argv)
     snap.level = 1;
     snap.level_word = "Upscaled";
     snap.fg_offered = snap.fg_can = snap.fg_on = true;
-    snap.lod_numbers = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
-    snap.lod = 3;
+    snap.lod_x100 = 158;
+    snap.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
+    snap.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}};
+    snap.debug_note = "Saved under LocalAppData\\NeuralAlias\\captures.";
     snap.lod_word = "Applied";
     static na::glass::Snapshot* g_snap = &snap;
     na::glass::Actions actions;
@@ -152,7 +154,8 @@ int main(int argc, char** argv)
     actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
     actions.set_frame_generation = [](bool on) { std::fprintf(stderr, "action: frame generation %d\n", on); g_snap->fg_on = on; };
-    actions.set_lod = [](int i) { std::fprintf(stderr, "action: lod %d\n", i); g_snap->lod = i; };
+    actions.set_lod = [](int v) { g_snap->lod_x100 = v; };
+    actions.debug = [](int id) { std::fprintf(stderr, "action: debug %d\n", id); };
     actions.set_enabled = [](bool on) { std::fprintf(stderr, "action: enabled %d\n", on); g_snap->enabled = on; };
 
     na::glass::View view;

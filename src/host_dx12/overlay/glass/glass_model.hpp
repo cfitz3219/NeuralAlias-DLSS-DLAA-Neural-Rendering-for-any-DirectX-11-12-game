@@ -15,6 +15,15 @@ struct Level {
     bool offered = true;  // false: shown greyed out, cannot be picked
 };
 
+// One row of the Debug menu: a name and a button. `id` comes back through Actions::debug.
+struct DebugItem {
+    int id = 0;
+    std::string label;
+    std::string button;   // what the button says now ("Capture 8", "Depth", "On")
+    bool on = false;      // drawn lit: a switch that is on, a test that is running
+    bool available = true;
+};
+
 // What the menu shows. Filled by the host once per menu frame.
 struct Snapshot {
     std::string game;           // window title, for the support card
@@ -30,10 +39,13 @@ struct Snapshot {
     bool fg_can = false;        // it can be switched on now
     bool fg_on = false;
     bool jitter_r2 = false;     // false: Halton
-    std::vector<std::string> lod_numbers; // the LOD Bias choices, e.g. "-1.00"
-    int lod = 0;                // index of the number in use
+    // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
+    int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
     std::string lod_word;       // "Applied", "Preparing" or empty
+    std::vector<DebugItem> debug_capture;  // the Debug menu's two cards
+    std::vector<DebugItem> debug_diagnose;
+    std::string debug_note;     // one line: what the last capture or test is doing
 };
 
 // What the person asked for. Every member may be null (the harness leaves most of them out).
@@ -44,7 +56,8 @@ struct Actions {
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(bool on) = nullptr;
     void (*set_jitter_r2)(bool r2) = nullptr;
-    void (*set_lod)(int index) = nullptr;
+    void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
+    void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;
 };

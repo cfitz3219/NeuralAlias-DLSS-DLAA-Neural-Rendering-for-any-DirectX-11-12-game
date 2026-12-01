@@ -217,7 +217,7 @@ constexpr int32_t LevelLodBiasX100(uint32_t level) { return level == 1 ? -158 : 
 inline int32_t LodBiasX100(const Settings& s, uint32_t level)
 {
     const int32_t c = s.j2_texture_detail_x100.load(std::memory_order_relaxed);
-    return c > 0 ? LevelLodBiasX100(level) : (c < -225 ? -225 : c);
+    return c > 0 ? LevelLodBiasX100(level) : (c < -300 ? -300 : c); // a hand-picked total: 0 to -3.00
 }
 // For the level on screen now.
 inline int32_t LodBiasX100(const Settings& s) { return LodBiasX100(s, s.j2_level_shown.load(std::memory_order_relaxed)); }

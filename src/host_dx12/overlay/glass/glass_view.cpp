@@ -1,5 +1,7 @@
 #include "glass_view.hpp"
 
+#include <cstdio>
+
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -32,11 +34,33 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         row.RegisterMember("offered", &LevelRow::offered);
     }
     c.RegisterArray<Rml::Vector<LevelRow>>();
-    c.RegisterArray<Rml::Vector<Rml::String>>();
-    c.Bind("lods", &lod_numbers_);
-    c.Bind("lod", &lod_);
+    if (auto row = c.RegisterStruct<DebugRow>()) {
+        row.RegisterMember("id", &DebugRow::id);
+        row.RegisterMember("label", &DebugRow::label);
+        row.RegisterMember("button", &DebugRow::button);
+        row.RegisterMember("on", &DebugRow::on);
+        row.RegisterMember("available", &DebugRow::available);
+    }
+    c.RegisterArray<Rml::Vector<DebugRow>>();
+    c.Bind("debug_capture", &debug_capture_);
+    c.Bind("debug_diagnose", &debug_diagnose_);
+    c.Bind("debug_note", &debug_note_);
+    c.Bind("debug_open", &debug_open_);
     c.Bind("lod_can", &lod_can_);
     c.Bind("lod_word", &lod_word_);
+    c.Bind("lod_text", &lod_text_);
+    // LOD Bias slider: the same pattern as Sharpness. Further right = a larger negative total.
+    c.BindFunc("lod",
+        [this](Rml::Variant& out) { out = lod_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(lod_);
+            if (v < 0) v = 0;
+            if (v > 300) v = 300;
+            if (v == lod_ || !lod_can_) return;
+            lod_ = v;
+            SetLodText();
+            if (actions_.set_lod) actions_.set_lod(v);
+        });
     c.Bind("enabled", &enabled_);
     c.Bind("state", &state_);
     c.Bind("word", &word_);
@@ -78,11 +102,15 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.BindEventCallback("toggle_jitter", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.set_jitter_r2) actions_.set_jitter_r2(!jitter_r2_);
     });
-    c.BindEventCallback("set_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
-        if (args.empty() || !lod_can_) return;
-        const int i = args[0].Get<int>(-1);
-        if (i < 0 || i >= static_cast<int>(lod_numbers_.size()) || i == lod_) return;
-        if (actions_.set_lod) actions_.set_lod(i);
+    c.BindEventCallback("debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int id = args[0].Get<int>(-1);
+        for (const auto* rows : {&debug_capture_, &debug_diagnose_})
+            for (const DebugRow& r : *rows)
+                if (r.id == id && r.available && actions_.debug) { actions_.debug(id); return; }
+    });
+    c.BindEventCallback("toggle_debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (Assign(debug_open_, !debug_open_) && model_) model_.DirtyVariable("debug_open");
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
@@ -132,6 +160,28 @@ void View::Opened()
 void View::SetMoreOpen(bool open)
 {
     if (Assign(more_open_, open) && model_) model_.DirtyVariable("more_open");
+    // More always opens on its own two cards; the Debug menu is one press further.
+    if (!open && Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
+}
+
+void View::SetLodText()
+{
+    char text[16];
+    std::snprintf(text, sizeof text, lod_ ? "-%d.%02d" : "%d.%02d", lod_ / 100, lod_ % 100);
+    lod_text_ = text;
+    if (model_) model_.DirtyVariable("lod_text");
+}
+
+bool View::SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items)
+{
+    bool changed = rows.size() != items.size();
+    for (size_t i = 0; !changed && i < rows.size(); ++i)
+        changed = rows[i].id != items[i].id || rows[i].on != items[i].on || rows[i].available != items[i].available ||
+                  rows[i].label != items[i].label || rows[i].button != items[i].button;
+    if (!changed) return false;
+    rows.clear();
+    for (const DebugItem& it : items) rows.push_back({it.id, Rml::String(it.label), Rml::String(it.button), it.on, it.available});
+    return true;
 }
 
 void View::Update(const Snapshot& s, const Actions& actions)
@@ -148,7 +198,15 @@ void View::Update(const Snapshot& s, const Actions& actions)
     const auto dirty = [this](const char* name) { model_.DirtyVariable(name); };
     if (Assign(enabled_, s.enabled)) dirty("enabled");
     if (Assign(state_, static_cast<int>(s.state))) dirty("state");
-    if (Assign(word_, Rml::String(s.word))) dirty("word");
+    if (Assign(word_, Rml::String(s.word))) {
+        dirty("word");
+        // The new word rises into place: two classes with the same short animation, swapped to restart it.
+        if (Rml::Element* word = document_->GetElementById("word")) {
+            word_flip_ ^= 1;
+            word->SetClass("in0", word_flip_ == 0);
+            word->SetClass("in1", word_flip_ == 1);
+        }
+    }
     if (Assign(reason_, Rml::String(s.reason))) dirty("reason");
     if (Assign(level_, s.level)) dirty("level");
     if (Assign(level_word_, Rml::String(s.level_word))) dirty("level_word");
@@ -160,15 +218,15 @@ void View::Update(const Snapshot& s, const Actions& actions)
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";
         dirty("jitter_name");
     }
-    if (Assign(lod_, s.lod)) dirty("lod");
     if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
     if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
-    bool lods_changed = lod_numbers_.size() != s.lod_numbers.size();
-    for (size_t i = 0; !lods_changed && i < lod_numbers_.size(); ++i) lods_changed = lod_numbers_[i] != s.lod_numbers[i];
-    if (lods_changed) {
-        lod_numbers_.clear();
-        for (const std::string& n : s.lod_numbers) lod_numbers_.push_back(Rml::String(n));
-        dirty("lods");
+    if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");
+    if (SyncDebug(debug_diagnose_, s.debug_diagnose)) dirty("debug_diagnose");
+    if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");
+    // While the LOD slider is held the menu owns the number; otherwise the program does.
+    Rml::Element* lod_slider = document_->GetElementById("lod");
+    if (!(lod_slider && lod_slider->IsPseudoClassSet("active"))) {
+        if (Assign(lod_, s.lod_x100 < 0 ? 0 : s.lod_x100 > 300 ? 300 : s.lod_x100) || lod_text_.empty()) { dirty("lod"); SetLodText(); }
     }
     bool levels_changed = levels_.size() != s.levels.size();
     for (size_t i = 0; !levels_changed && i < levels_.size(); ++i)

@@ -51,9 +51,14 @@ private:
 
     // Bound data
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
-    int lod_ = 0;
-    Rml::Vector<Rml::String> lod_numbers_;
-    Rml::String lod_word_;
+    int lod_ = 100;
+    Rml::String lod_word_, lod_text_, debug_note_;
+    struct DebugRow { int id = 0; Rml::String label, button; bool on = false, available = true; };
+    Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
+    bool debug_open_ = false;
+    int word_flip_ = 0;
+    void SetLodText();
+    bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     int state_ = 0, level_ = 0, sharpness_ = 67;
     Rml::String word_, reason_, level_word_, game_, jitter_name_;
     Rml::Vector<LevelRow> levels_;
