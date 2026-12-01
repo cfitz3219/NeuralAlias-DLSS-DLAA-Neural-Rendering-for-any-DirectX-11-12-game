@@ -40,6 +40,8 @@ public:
     bool SliderFocused() const;
     // The menu's own pointer, for when the game hides the system one. Client pixels.
     void SetPointer(bool show, float x, float y);
+    // The game's picture is blurred behind the glass this frame: the glass lets it through.
+    void SetFrosted(bool frosted);
 
 private:
     struct LevelRow { Rml::String name; bool offered = true; };
@@ -69,6 +71,7 @@ private:
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
     bool pointer_shown_ = false;
+    bool frosted_ = false;
 };
 
 } // namespace na::glass

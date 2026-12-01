@@ -7,9 +7,14 @@
 //  - textures RmlUi lets go of are kept until every earlier menu draw has finished (Collect);
 //  - texture uploads go through the overlay's private upload queue and finish before returning.
 //
-// Drawn: coloured and textured triangles, 2D/3D transforms, scissor, and the linear, radial and
-// conic gradient decorators. Not drawn (the menu document does not use them; tools/glass-preview
+// Drawn: coloured and textured triangles, 2D/3D transforms, scissor, the linear, radial and
+// conic gradient decorators, and `decorator: shader(frost)`: the game's picture, blurred, behind
+// the element (frosted glass). Not drawn (the menu document does not use them; tools/glass-preview
 // counts what it uses): clip masks, layers, filters.
+//
+// Frosted glass: Begin is given the game's picture (the render target itself, or a copy of it when
+// the menu is drawn on a separate sheet). It is copied, shrunk to an eighth and blurred, once per
+// menu frame; frost elements then sample that small picture at their own place on the screen.
 #pragma once
 
 #ifdef _MSC_VER
@@ -39,7 +44,21 @@ struct RendererHost {
     void (*free_srv)(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE gpu) = nullptr;
 };
 
+// The game's picture for frosted glass. `source` has the render target's size.
+struct Backdrop {
+    ID3D12Resource* source = nullptr;
+    // The state `source` is in when Begin is called. COMMON means a shared, simultaneous-access
+    // picture that needs no state change to be read; anything else is changed and changed back.
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_CPU_DESCRIPTOR_HANDLE target_rtv{}; // the menu's render target, bound again after the blur
+};
+
 struct RendererStats {
+    bool frost = false;        // this frame: the frosted glass was drawn
+    uint32_t frost_w = 0, frost_h = 0; // size of the blurred picture
+    const char* frost_why = ""; // when not: why
+    bool tint = false;         // the menu's colours follow the game's picture
+    float game_hue = 0;        // degrees, the picture's leading colour (when tint)
     uint32_t draws = 0;        // this frame
     uint32_t triangles = 0;    // this frame
     uint32_t upload_bytes = 0; // this frame
@@ -60,10 +79,13 @@ public:
     // The render target's format or the number of slots changed. Only when no menu draw is in flight.
     bool Reconfigure(DXGI_FORMAT format, uint32_t slots, std::string& error);
     bool Ready() const { return ready_; }
+    // The menu was just opened: the colours go to the game's leading colour at once when it is next known.
+    void Opened() { hue_first_ = true; hue_known_ = false; }
 
     // One menu frame: Begin, Rml::Context::Render, End. `layout_*` is the size the menu was laid
     // out for (the window's client area); `target_*` is the texture's size.
-    bool Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h);
+    bool Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h,
+               const Backdrop* backdrop = nullptr);
     void End();
     // Frees what RmlUi released once every earlier menu draw has finished.
     void Collect(bool all_draws_complete);
@@ -87,6 +109,7 @@ private:
     struct Geometry;
     struct Texture;
     struct Gradient;
+    struct Frost;
     struct Slot {
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
         uint8_t* mapped = nullptr;
@@ -101,11 +124,25 @@ private:
     void ApplyScissor();
     Texture* MakeTexture(const uint8_t* rgba, int width, int height);
     void FreeTexture(Texture* texture);
+    bool EnsureFrost(uint32_t width, uint32_t height);
+    void FreeFrost(Frost* frost);
+    bool BlurBackdrop(const Backdrop& backdrop);
+    void ReadGameHue(Frost& frost);
 
     RendererHost host_{};
     bool ready_ = false;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_texture_, pso_gradient_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_texture_, pso_gradient_, pso_frost_, pso_down_, pso_blur_;
+    Frost* frost_ = nullptr;
+    std::vector<Frost*> frost_released_;
+    bool frost_ready_ = false; // this frame
+    // Colours that follow the game: the leading hue of the blurred picture, read back now and then,
+    // and the turn (degrees, eased) that carries the menu's own green onto it.
+    uint32_t slot_index_ = 0;
+    uint64_t frames_ = 0;
+    bool hue_known_ = false, hue_first_ = true;
+    float hue_target_ = 0, hue_amount_target_ = 0; // turn in degrees; 0..1
+    float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> upload_list_;
     Microsoft::WRL::ComPtr<ID3D12Fence> upload_fence_;

@@ -648,6 +648,7 @@ struct Canvas {
     ID3D11Device* owner = nullptr; // identity of the 11on12 device (not owned)
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11Texture2D> backdrop; // native route: the D3D11 side of NativeMenu::backdrop12
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11BlendState> blend;
@@ -792,9 +793,24 @@ struct NativeMenu {
     std::unique_ptr<na::native_d3d11::SharedFences> fences;
     uint64_t native_done = 0, effects_done = 0;
     ComPtr<ID3D12Resource> canvas12;
+    // The game's picture for the menu's frosted glass: the back buffer is copied here by the game's
+    // context before the menu is drawn (same size and format as the canvas; shared like it).
+    ComPtr<ID3D12Resource> backdrop12;
 };
 std::mutex g_nm_m;
 NativeMenu g_nm;
+std::atomic<bool> g_backdrop_wanted{false};
+// Formats one can be copied into the other (the canvas's view format and the back buffer's own).
+int copy_family(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 1;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 2;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return 3;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return 4;
+    default: return 0;
+    }
+}
 std::atomic<uint64_t> g_native_menu_draws{0}, g_native_menu_failures{0};
 
 bool is_native_device(IUnknown* device)
@@ -837,7 +853,9 @@ bool ensure_native_canvas(const D3D11_TEXTURE2D_DESC& back, DXGI_FORMAT format)
     if (g_nm.canvas12 && !g_nm.fences->Retired(g_nm.native_done, g_nm.effects_done)) return false;
     g_canvas.texture.Reset();
     g_canvas.srv.Reset();
+    g_canvas.backdrop.Reset();
     g_nm.canvas12.Reset();
+    g_nm.backdrop12.Reset();
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC rd{};
@@ -863,6 +881,23 @@ bool ensure_native_canvas(const D3D11_TEXTURE2D_DESC& back, DXGI_FORMAT format)
     if (FAILED(hr)) { g_last_hr.store(static_cast<long>(hr)); return false; }
     canvas->SetName(L"NeuralAlias native DX11 menu canvas");
     g_nm.canvas12 = canvas;
+    { // The picture behind the menu. If it cannot be made the menu is drawn with plain glass.
+        ComPtr<ID3D12Resource> picture;
+        ComPtr<ID3D11Texture2D> picture11;
+        HANDLE ph = nullptr;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+        HRESULT pr = back.SampleDesc.Count == 1
+                         ? g_nm.d12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&picture))
+                         : E_FAIL;
+        if (SUCCEEDED(pr)) pr = g_nm.d12->CreateSharedHandle(picture.Get(), nullptr, GENERIC_ALL, nullptr, &ph);
+        if (SUCCEEDED(pr)) pr = d1->OpenSharedResource1(ph, IID_PPV_ARGS(&picture11));
+        if (ph) CloseHandle(ph);
+        if (SUCCEEDED(pr)) {
+            picture->SetName(L"NeuralAlias native DX11 menu: the game's picture");
+            g_nm.backdrop12 = picture;
+            g_canvas.backdrop = picture11;
+        }
+    }
     g_nm.native_done = g_nm.effects_done = 0;
     g_canvas.texture = texture;
     g_canvas.srv = srv;
@@ -885,6 +920,20 @@ bool unwrap_native(IDXGISwapChain* sc, ID3D11Device* d11, DXGI_FORMAT format, ID
         if (!ensure_pipeline(d11) || !ensure_native_canvas(back, format)) {
             g_native_menu_failures.fetch_add(1);
             return false;
+        }
+        // The game's picture for the frosted glass: copied by the game's context, and our queue is
+        // ordered after that copy by the shared fence (the wait below).
+        if (g_backdrop_wanted.load(std::memory_order_relaxed) && g_canvas.backdrop && g_nm.backdrop12) {
+            ComPtr<ID3D11DeviceContext> ctx;
+            d11->GetImmediateContext(&ctx);
+            D3D11_TEXTURE2D_DESC picture{};
+            g_canvas.backdrop->GetDesc(&picture);
+            if (ctx && picture.Width == back.Width && picture.Height == back.Height && back.SampleDesc.Count == 1 &&
+                copy_family(picture.Format) && copy_family(picture.Format) == copy_family(back.Format)) {
+                na::native11::OwnWorkScope own;
+                ctx->CopyResource(g_canvas.backdrop.Get(), buffer.Get());
+                if (SUCCEEDED(g_nm.fences->SignalNative(&g_nm.native_done))) borrowed.backdrop = g_nm.backdrop12.Get();
+            }
         }
         if (g_nm.native_done && FAILED(g_nm.fences->WaitEffects(g_nm.native_done))) {
             g_native_menu_failures.fetch_add(1);
@@ -944,6 +993,7 @@ bool UnwrapBackBuffer(IDXGISwapChain* sc, unsigned index, ID3D12CommandQueue* qu
 }
 
 void Borrowed::Submitted(ID3D12Fence* f, unsigned long long v) { fence = f; value = v; }
+void SetMenuBackdropWanted(bool wanted) { g_backdrop_wanted.store(wanted, std::memory_order_relaxed); }
 
 Borrowed::~Borrowed()
 {

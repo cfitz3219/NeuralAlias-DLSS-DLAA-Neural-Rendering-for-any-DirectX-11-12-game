@@ -204,6 +204,7 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
             if (m.buttons[b]) { m.context->ProcessMouseButtonUp(b, 0); m.buttons[b] = false; }
         m.pad = input.pad;
         m.view.Opened();
+        m.renderer.Opened();
         m.stats.update_ms_max = m.stats.record_ms_max = 0;
     }
     if (input.have_mouse) {
@@ -249,6 +250,7 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
         else if (m.actions.close) m.actions.close();
     }
 
+    m.view.SetFrosted(input.frost);
     m.view.SetPointer(input.draw_pointer && input.have_mouse, input.mouse_x, input.mouse_y);
     m.view.Update(snapshot, m.actions);
     m.context->Update();
@@ -257,13 +259,20 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     Track(static_cast<float>((Seconds() - begin) * 1000.0), m.stats.update_ms, m.stats.update_ms_avg, m.stats.update_ms_max);
 }
 
-bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete)
+bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete,
+          const MenuBackdrop* backdrop)
 {
     if (!Started() || !list) return false;
     Menu& m = *g_menu;
     const double begin = Seconds();
     m.renderer.Collect(all_draws_complete);
-    if (!m.renderer.Begin(list, slot, m.layout_w, m.layout_h, target_w, target_h)) return false;
+    Backdrop picture{};
+    if (backdrop) {
+        picture.source = backdrop->source;
+        picture.state = backdrop->state;
+        picture.target_rtv = backdrop->target_rtv;
+    }
+    if (!m.renderer.Begin(list, slot, m.layout_w, m.layout_h, target_w, target_h, backdrop && backdrop->source ? &picture : nullptr)) return false;
     m.context->Render();
     m.renderer.End();
     Track(static_cast<float>((Seconds() - begin) * 1000.0), m.stats.record_ms, m.stats.record_ms_avg, m.stats.record_ms_max);
@@ -275,6 +284,12 @@ bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uin
     m.stats.waiting = r.waiting;
     m.stats.texture_uploads = r.texture_uploads;
     m.stats.failures = r.failures;
+    m.stats.frost = r.frost;
+    m.stats.frost_w = r.frost_w;
+    m.stats.frost_h = r.frost_h;
+    m.stats.frost_why = r.frost_why;
+    m.stats.tint = r.tint;
+    m.stats.game_hue = r.game_hue;
     ++m.stats.frames;
     return true;
 }

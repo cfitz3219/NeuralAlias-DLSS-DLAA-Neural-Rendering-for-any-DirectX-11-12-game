@@ -58,6 +58,9 @@ void FlushPresentedWork(IDXGISwapChain* chain);
 struct Borrowed {
     void* token = nullptr; // opaque
     bool clear = false;    // the target is the canvas: clear it to transparent before drawing
+    // With a canvas on the native DX11 route: the game's picture as it is now, in an image shared by
+    // both APIs (state COMMON, simultaneous access), for the menu's frosted glass. Null when there is none.
+    ID3D12Resource* backdrop = nullptr;
     Borrowed() = default;
     Borrowed(const Borrowed&) = delete;
     Borrowed& operator=(const Borrowed&) = delete;
@@ -68,6 +71,8 @@ struct Borrowed {
 };
 bool UnwrapBackBuffer(IDXGISwapChain* sc, unsigned index, ID3D12CommandQueue* queue, unsigned format, ID3D12Resource** out,
                       Borrowed& borrowed);
+// The menu wants Borrowed::backdrop (frosted glass). Off: no copy of the game's picture is made.
+void SetMenuBackdropWanted(bool wanted);
 
 // ---- Translated presentation (2026-11-09) --------------------------------
 // Every DX12 part of the program (overlay queue, menu target, J2 scene

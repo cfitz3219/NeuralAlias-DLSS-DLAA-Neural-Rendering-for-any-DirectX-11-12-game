@@ -9,8 +9,10 @@
 #include "host_dx12/overlay/glass/glass_menu.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -116,7 +118,24 @@ int main(int argc, char** argv)
     test::List list;
     REQUIRE(list.Create(d.device.Get()));
     REQUIRE(SUCCEEDED(list.list->Close()));
-    const float background[4] = {0.30f, 0.42f, 0.55f, 1.0f}; // a plain "game picture"
+    // A "game picture" in bands of 20 lines: sky down to a horizon, ground below, and a row of
+    // bright posts behind the strip (something sharp for the frosted glass to blur). Two colour
+    // schemes, to see the menu's colours follow the picture.
+    int scheme = 0;
+    const auto band = [&](UINT y, float* c) {
+        const float t = static_cast<float>(y / 20 * 20) / float(kH);
+        const float sky_top[2][3] = {{0.20f, 0.32f, 0.55f}, {0.05f, 0.05f, 0.16f}};
+        const float sky_low[2][3] = {{0.95f, 0.62f, 0.40f}, {0.42f, 0.20f, 0.62f}};
+        const float ground_top[2][3] = {{0.20f, 0.26f, 0.12f}, {0.08f, 0.10f, 0.26f}};
+        const float ground_low[2][3] = {{0.06f, 0.10f, 0.05f}, {0.02f, 0.03f, 0.10f}};
+        for (int i = 0; i < 3; ++i) {
+            if (t < 0.6f) c[i] = sky_top[scheme][i] + (sky_low[scheme][i] - sky_top[scheme][i]) * (t / 0.6f);
+            else c[i] = ground_top[scheme][i] + (ground_low[scheme][i] - ground_top[scheme][i]) * ((t - 0.6f) / 0.4f);
+        }
+        c[3] = 1.0f;
+    };
+    const float post[2][4] = {{0.98f, 0.85f, 0.45f, 1.0f}, {0.55f, 0.75f, 1.0f, 1.0f}};
+    constexpr UINT kPostLeft = 672, kPostRight = 1312, kPostTop = 900; // posts 40 wide, 40 apart
     uint32_t frames = 0;
     bool draw_ok = true;
     const auto frame = [&](const na::glass::MenuInput& input, bool draw) {
@@ -126,11 +145,24 @@ int main(int argc, char** argv)
         list.Reset();
         auto barrier = test::Transition(target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
         list.list->ResourceBarrier(1, &barrier);
-        list.list->ClearRenderTargetView(rtv, background, 0, nullptr);
+        for (UINT y = 0; y < kH; y += 20) {
+            float colour[4];
+            band(y, colour);
+            const D3D12_RECT rect{0, static_cast<LONG>(y), static_cast<LONG>(kW), static_cast<LONG>(y + 20)};
+            list.list->ClearRenderTargetView(rtv, colour, 1, &rect);
+        }
+        for (UINT x = kPostLeft; x < kPostRight; x += 80) {
+            const D3D12_RECT rect{static_cast<LONG>(x), static_cast<LONG>(kPostTop), static_cast<LONG>(x + 40), static_cast<LONG>(kH)};
+            list.list->ClearRenderTargetView(rtv, post[scheme], 1, &rect);
+        }
         list.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         ID3D12DescriptorHeap* heaps[] = {g_heap.heap.Get()};
         list.list->SetDescriptorHeaps(1, heaps);
-        draw_ok = na::glass::Draw(list.list.Get(), frames % kSlots, kW, kH, true) && draw_ok;
+        na::glass::MenuBackdrop picture{};
+        picture.source = target.Get(); // as in a DX12 game: the menu is drawn straight onto the game's picture
+        picture.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        picture.target_rtv = rtv;
+        draw_ok = na::glass::Draw(list.list.Get(), frames % kSlots, kW, kH, true, &picture) && draw_ok;
         std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list.list->ResourceBarrier(1, &barrier);
         list.list->Close();
@@ -142,6 +174,7 @@ int main(int argc, char** argv)
 
     // The entrance: 1 s slide, staggered controls, the light across the glass. 3 s on the test clock.
     na::glass::MenuInput in{};
+    in.frost = true;
     in.just_opened = true;
     frame(in, true);
     in.just_opened = false;
@@ -181,16 +214,36 @@ int main(int argc, char** argv)
     REQUIRE(pixels);
     const auto at = [&](UINT x, UINT y) { return pixels + static_cast<size_t>(y) * fp.Footprint.RowPitch + static_cast<size_t>(x) * 4; };
     const auto sum = [&](UINT x, UINT y) { const uint8_t* p = at(x, y); return int(p[0]) + int(p[1]) + int(p[2]); };
-    const int game = int(background[0] * 255 + 0.5f) + int(background[1] * 255 + 0.5f) + int(background[2] * 255 + 0.5f);
+    const auto game_at = [&](UINT y) {
+        float c[4];
+        band(y, c);
+        return int(c[0] * 255 + 0.5f) + int(c[1] * 255 + 0.5f) + int(c[2] * 255 + 0.5f);
+    };
 
     // The strip: a dark glass panel across the bottom, centred, 88% of the width.
     const UINT strip_y = kH - 130;
-    std::printf("picture: top=%d strip_left=%d strip_mid=%d strip_right=%d outside_left=%d game=%d\n", sum(kW / 2, 200),
-                sum(kW * 65 / 1000, strip_y), sum(kW * 22 / 100, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game);
-    CHECK(std::abs(sum(kW / 2, 200) - game) <= 3);              // the game's picture above the strip is untouched
-    CHECK(std::abs(sum(kW * 2 / 100, strip_y - 60) - game) <= 3); // and beside it
-    CHECK(sum(kW * 65 / 1000, strip_y) < game - 150);            // glass at the left end of the strip, before the state word
-    CHECK(sum(kW * 92 / 100, strip_y) < game - 150);            // and the right end
+    std::printf("picture: top=%d (game %d) strip_left=%d strip_right=%d outside_left=%d (game %d)\n", sum(kW / 2, 200), game_at(200),
+                sum(kW * 65 / 1000, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game_at(strip_y - 60));
+    CHECK(std::abs(sum(kW / 2, 200) - game_at(200)) <= 4);                        // the game's picture above the strip is untouched
+    CHECK(std::abs(sum(kW * 2 / 100, strip_y - 60) - game_at(strip_y - 60)) <= 4); // and beside it
+    // Frosted glass: the posts behind the strip show through as a soft glow, not as posts. Read just
+    // above the strip's lower edge (no controls there) and, for comparison, just below the strip.
+    const na::glass::MenuStats frosted = na::glass::Stats();
+    std::printf("frost: drawn=%d picture=%ux%u why=\"%s\" colours_follow_game=%d game_hue=%.0f\n", frosted.frost ? 1 : 0, frosted.frost_w, frosted.frost_h,
+                frosted.frost_why, frosted.tint ? 1 : 0, frosted.game_hue);
+    CHECK(frosted.frost);
+    CHECK(frosted.tint);
+    const UINT glass_y = kH - 56, below_y = kH - 12;
+    int inside_min = 9999, inside_max = 0, below_min = 9999, below_max = 0;
+    for (UINT x = kPostLeft + 80; x < kPostRight - 80; ++x) {
+        inside_min = (std::min)(inside_min, sum(x, glass_y)); inside_max = (std::max)(inside_max, sum(x, glass_y));
+        below_min = (std::min)(below_min, sum(x, below_y)); below_max = (std::max)(below_max, sum(x, below_y));
+    }
+    std::printf("frost: across the posts, on the glass %d..%d, below the strip %d..%d; glass beside the posts %d\n", inside_min, inside_max, below_min,
+                below_max, sum(kW * 12 / 100, glass_y));
+    CHECK(below_max - below_min > 150);                        // the posts are sharp where there is no glass
+    CHECK(inside_max - inside_min < (below_max - below_min) / 5); // and blurred to a glow behind it
+    CHECK(inside_min > sum(kW * 12 / 100, glass_y) + 12);      // the glow comes through the glass
     uint64_t bright = 0, distinct_rows = 0; // text and controls: light pixels on the dark glass
     for (UINT y = kH - 220; y < kH - 40; ++y) {
         uint64_t row = 0;
@@ -203,9 +256,9 @@ int main(int argc, char** argv)
     CHECK(bright > 3000);       // the state word, labels, slider thumb and switch are drawn
     CHECK(distinct_rows > 30);
 
-    if (image_path) {
+    const auto save = [&](const char* path) {
         FILE* output = nullptr;
-        REQUIRE(fopen_s(&output, image_path, "wb") == 0 && output);
+        REQUIRE(fopen_s(&output, path, "wb") == 0 && output);
         std::fprintf(output, "P6\n%u %u\n255\n", kW, kH);
         std::vector<unsigned char> row(kW * 3);
         for (UINT y = 0; y < kH; ++y) {
@@ -213,9 +266,33 @@ int main(int argc, char** argv)
             std::fwrite(row.data(), 1, row.size(), output);
         }
         std::fclose(output);
-        std::printf("picture saved: %s\n", image_path);
-    }
+        std::printf("picture saved: %s\n", path);
+    };
+    if (image_path) save(image_path);
     readback->Unmap(0, nullptr);
+
+    // Another game: a night scene in blues and violets. The menu's colours follow it within a few seconds.
+    {
+        const float hue_before = na::glass::Stats().game_hue;
+        scheme = 1;
+        for (int i = 0; i < 240; ++i) frame(in, true);
+        const na::glass::MenuStats night = na::glass::Stats();
+        std::printf("colours: leading hue of the first picture %.0f, of the second %.0f\n", hue_before, night.game_hue);
+        CHECK(night.tint);
+        float apart = std::fabs(night.game_hue - hue_before);
+        if (apart > 180.0f) apart = 360.0f - apart;
+        CHECK(apart > 90.0f);
+        pixels = read();
+        REQUIRE(pixels);
+        if (image_path) {
+            std::string second(image_path);
+            const size_t dot = second.rfind('.');
+            second.insert(dot == std::string::npos ? second.size() : dot, "-night");
+            save(second.c_str());
+        }
+        readback->Unmap(0, nullptr);
+        scheme = 0;
+    }
 
     const na::glass::MenuStats stats = na::glass::Stats();
     std::printf("cost: frames=%llu layout_ms{avg=%.3f max=%.3f} record_ms{avg=%.3f max=%.3f} draws=%u triangles=%u frame_bytes=%u textures=%u uploads=%llu failures=%llu\n",

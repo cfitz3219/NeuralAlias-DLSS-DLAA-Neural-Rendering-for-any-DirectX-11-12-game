@@ -52,6 +52,18 @@ div { display: block; }
 	border: 1dp #FFFFFF16;
 	border-top-color: #FFFFFF3A;
 }
+/* Frosted glass: the game's picture, blurred, behind the glass (drawn by the game-side renderer).
+   When the game's picture is there the document gets the class "frosted" and the glass lets it
+   through; otherwise the glass stays as dense as before. */
+.frost {
+	position: absolute;
+	left: 0; right: 0; top: 0; bottom: 0;
+	border-radius: 1.3em;
+	display: none;
+	decorator: shader(frost);
+}
+body.frosted .frost { display: block; }
+body.frosted .glass { decorator: linear-gradient(180deg, #2B393596 0%, #0C1110B4 100%); border-top-color: #FFFFFF4C; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -163,6 +175,8 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 }
 .lod.open .pop { opacity: 1; transform: translateY(0em); pointer-events: auto; }
 .pop .glass { border-radius: 0.8em; decorator: linear-gradient(180deg, #33423EF6 0%, #141B19FA 100%); }
+.pop .frost { border-radius: 0.8em; }
+body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EC8 0%, #141B19DC 100%); }
 .pop .shadow { top: -0.6em; bottom: -1.6em; left: -1.2em; right: -1.2em; }
 .pop .list { position: relative; padding: 0.3em; }
 .pi { display: block; padding: 0.3em 0.75em; line-height: 1.3em; border-radius: 0.5em; text-align: right; color: #C6CFC8; border: 2dp #C7E4CE00; tab-index: none; nav: none; }
@@ -240,6 +254,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 #sheet.open.debug #dbg .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
 .card .shadow { top: -0.6em; bottom: -2em; }
 .card .glass { border-radius: 1.2em; }
+.card .frost { border-radius: 1.2em; }
 .card .body { position: relative; padding: 1.1em 1.3em; }
 .card h4 { display: block; font-weight: 500; font-size: 0.82em; letter-spacing: 0.12em; color: #B8C2BB; margin-bottom: 0.5em; }
 .rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.38em 0; }
@@ -251,13 +266,13 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
 		<div class="deck" id="main">
 			<div class="card">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
 								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
-								<div class="pop"><div class="shadow"/><div class="glass"/><div class="list">
+								<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
 									<div class="pi" data-for="o : lod_options" data-class-on="o.x100 == lod" data-event-click="pick_lod(o.x100)">{{o.text}}</div>
 								</div></div>
 							</div>
@@ -266,7 +281,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				</div>
 			</div>
 			<div class="card last">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>SUPPORT</h4>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
@@ -276,7 +291,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 		</div>
 		<div class="deck" id="dbg">
 			<div class="card">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>DEBUG: CAPTURE</h4>
 					<div class="rowl" data-for="it : debug_capture"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
@@ -284,7 +299,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				</div>
 			</div>
 			<div class="card last">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
@@ -294,7 +309,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 		</div>
 	</div>
 	<div id="bar">
-		<div class="shadow"/><div class="glass"/><div class="aura"/><div class="sheen"/>
+		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/>
 		<div class="row">
 			<div class="pw stg d0">
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>

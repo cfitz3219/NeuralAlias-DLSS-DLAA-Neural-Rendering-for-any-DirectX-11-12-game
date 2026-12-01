@@ -168,6 +168,7 @@ void View::Destroy()
     context_ = nullptr;
     hl_left_ = hl_width_ = -1;
     pointer_shown_ = false;
+    frosted_ = false;
 }
 
 void View::Opened()
@@ -326,6 +327,13 @@ void View::SetPointer(bool show, float x, float y)
         pointer->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
         pointer->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
     }
+}
+
+void View::SetFrosted(bool frosted)
+{
+    if (!document_ || frosted == frosted_) return;
+    frosted_ = frosted;
+    document_->SetClass("frosted", frosted);
 }
 
 bool View::SliderFocused() const

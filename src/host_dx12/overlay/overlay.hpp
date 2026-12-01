@@ -86,6 +86,7 @@ void SetMenuDiagnostics(bool enabled);
 // The glass Home menu (overlay/glass), a hidden switch while it is being built: [overlay] menu=glass.
 // Call before the first frame. Off (the default): Home opens the menu it always has.
 void SetGlassMenu(bool wanted);
+void SetGlassFrost(bool wanted); // [overlay] frost=0: plain glass (to compare the cost). Default on.
 uint64_t GlassMenuFrames(); // menu frames the glass menu has drawn (tests, results)
 
 // A63 experiment (Astra's request): ask the game to rebuild its picture

@@ -34,6 +34,16 @@ struct MenuInput {
     float wheel = 0;                // notches since the last frame, up positive
     bool escape = false;            // Escape went down since the last frame
     uint32_t pad = 0;               // PadBit values held now
+    bool frost = false;             // the game's picture will be given to Draw: use the frosted look
+};
+
+// The game's picture for the frosted glass and the colours that follow the game. `source` has the
+// render target's size. `state` is the state it is in when Draw is called; COMMON means a shared
+// picture that is read with no state change. `target_rtv` is the menu's render target.
+struct MenuBackdrop {
+    ID3D12Resource* source = nullptr;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_CPU_DESCRIPTOR_HANDLE target_rtv{};
 };
 
 struct MenuStats {
@@ -43,6 +53,11 @@ struct MenuStats {
     float update_ms = 0, record_ms = 0;         // last frame, processor time on the presenting thread
     float update_ms_avg = 0, record_ms_avg = 0; // smoothed
     float update_ms_max = 0, record_ms_max = 0; // since the menu was opened
+    bool frost = false;            // last frame: frosted glass drawn
+    uint32_t frost_w = 0, frost_h = 0;
+    const char* frost_why = "";
+    bool tint = false;             // colours follow the game's picture
+    float game_hue = 0;
 };
 
 // Starts RmlUi, loads Poise and the menu document. `error` receives plain words on failure.
@@ -58,7 +73,8 @@ bool Reconfigure(DXGI_FORMAT format, uint32_t slots);
 void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& actions, float layout_w, float layout_h, float scale);
 // Records the menu into `list`, whose render target, descriptor heap and RENDER_TARGET state the
 // caller has set. `all_draws_complete`: every earlier menu draw has finished on the GPU.
-bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete);
+bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete,
+          const MenuBackdrop* backdrop = nullptr);
 // Nothing in the menu is moving and no pointer is held (tests).
 bool Settled();
 MenuStats Stats();
