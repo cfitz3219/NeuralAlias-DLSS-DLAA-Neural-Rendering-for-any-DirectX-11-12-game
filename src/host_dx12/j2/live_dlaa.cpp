@@ -3135,8 +3135,7 @@ bool state_after(ID3D12CommandList* const* lists, UINT last, na_object_id id, ui
 // known sample to the camera tracker (which removes it exactly) and to DLSS.
 // Runs only while DLAA is producing frames, so the shake is never left
 // unresolved on screen.
-constexpr uint32_t kJitterPhases = 8;      // upscaling base: JitterPhasesFor = 8 x ratio^2
-constexpr uint32_t kDlaaJitterPhases = 16; // DLAA (Cort 2026-11-05: 16, was NVIDIA's minimum 8)
+constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the levels: core/fold_shading.hpp JitterCycle
 // The sample for a phase: Halton 2,3 (default) or Martin Roberts' R2 ([j2] jitter_sequence,
 // menu, live). Both jitter routes and the value declared to DLSS come from this one function.
 neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
@@ -5885,6 +5884,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.stats.color_format = static_cast<uint32_t>(cd.Format);
         g.stats.render_w = rw; g.stats.render_h = rh;
         g.stats.jitter_phases = jitter_phases();
+        {   // said once per change, in the same words as the DX11 route
+            static uint32_t said = 0;
+            if (said != g.stats.jitter_phases) {
+                said = g.stats.jitter_phases;
+                const bool blocks = g_fold.spacing.block.x * g_fold.spacing.block.y > 1;
+                na::eventlog::Emit("jitter_cycle", "api=dx12 positions=%u sequence=%s method=%s render=%ux%u output=%ux%u", said,
+                                   na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton",
+                                   blocks ? "upscaled-shading" : g.rw < g.ow ? "upscaled" : "dlaa", g.rw, g.rh, g.ow, g.oh);
+            }
+        }
         *out_list = l;
         return true;
     }
@@ -9869,9 +9878,7 @@ void SetNativeRenderExtent(uint32_t rw,uint32_t rh,uint32_t ow,uint32_t oh) {
 }
 uint32_t JitterPhasesFor(uint32_t render_w, uint32_t out_w)
 {
-    if (!render_w || out_w <= render_w) return kDlaaJitterPhases;
-    const double r = static_cast<double>(out_w) / render_w;
-    return static_cast<uint32_t>((std::min)(64.0, std::ceil(kJitterPhases * r * r)));
+    return na::fold::JitterCycleFor(render_w, out_w); // 16 / 20 / 24 / 32 by level (Cort 2026-11-30), as on DX11
 }
 float UpscaleMipBias(uint32_t render_w, uint32_t out_w)
 {

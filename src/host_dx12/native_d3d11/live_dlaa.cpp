@@ -168,7 +168,7 @@ std::atomic<uint32_t> last_no_pair{0};
 // DLAA step keeps failing does not show its own picture shaking.
 constexpr uint64_t kJitterGraceFrames = 8;
 std::atomic<uint64_t> delivered_size{0}, delivered_at{0};
-std::atomic<uint32_t> applied_preset{0}, applied_sharpness{0};
+std::atomic<uint32_t> applied_preset{0}, applied_sharpness{0}, jitter_positions{0};
 // Frames whose ambient shading or bloom picture was copied into the shared colour for the companion.
 std::atomic<uint64_t> companion_shaded{0};
 std::atomic<int> raster_slot{-1};
@@ -1770,9 +1770,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto fold_block = spacing.block;
         const auto fold_pick = spacing.pick;
         const bool spaced = fold_block.x * fold_block.y > 1;
-        const auto sample = !spaced ? native11::DlaaJitterSample(phase, r2)
-            : r2 ? neural_alias::temporal_jitter_r2(phase, na::fold::JitterPhases(spacing, 16))
-                 : neural_alias::temporal_jitter(phase, na::fold::JitterPhases(spacing, 8));
+        // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
+        // same for both sequences and for both upscaling methods: the world drawn small has the count of its
+        // level (it had DLAA's), the Fold the count of its blocks.
+        const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
+                                          : na::fold::JitterCycle(physical ? frame.world_level : 0u);
+        if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
+            na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
+                               spaced ? "upscaled-shading" : physical ? "upscaled" : "dlaa", spaced ? uint32_t(level) : physical ? frame.world_level : 0u);
+        const auto sample = native11::DlaaJitterSample(phase, r2, positions);
         // The matched depth and material raster can use the full sequence.
         // VARIANT: referee/sample-locked-dropout
         // The Referee's reaction to pixels that drop out on some samples: the meshes the fixed rules

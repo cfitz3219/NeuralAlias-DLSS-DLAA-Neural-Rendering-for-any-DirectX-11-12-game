@@ -10,7 +10,11 @@ int main() { return test::run({
         CHECK(BlockFor(Mode::Performance).x == 2 && BlockFor(Mode::Performance).y == 2);
         CHECK(ShadingRateFor(Mode::Off) == 0 && ShadingRateFor(Mode::Quality) == 4 && ShadingRateFor(Mode::Performance) == 5);
         CHECK(Folded(3440, 2) == 1720 && Folded(1441, 2) == 720 && Folded(1440, 1) == 1440);
-        CHECK(JitterPhases(Mode::Off, 16) == 16 && JitterPhases(Mode::Quality, 16) == 16 && JitterPhases(Mode::Performance, 16) == 32);
+        CHECK(JitterPhases(Mode::Off, 16) == 16 && JitterPhases(Mode::Quality, 16) == 20 && JitterPhases(Mode::Performance, 16) == 32);
+        // Cort 2026-11-30: 16 / 20 / 24 / 32 by level, whichever way the level is had.
+        CHECK(JitterCycle(0) == 16 && JitterCycle(1) == 20 && JitterCycle(kLevelBalanced) == 24 && JitterCycle(2) == 32);
+        CHECK(JitterCycleFor(3440, 3440) == 16 && JitterCycleFor(2293, 3440) == 20 && JitterCycleFor(1995, 3440) == 24 && JitterCycleFor(1720, 3440) == 32);
+        CHECK(JitterCycleFor(427, 640) == 20 && JitterCycleFor(371, 640) == 24 && JitterCycleFor(320, 640) == 32 && JitterCycleFor(1147, 3440) == 64);
     }},
     {"one fixed pixel of each block is kept: the last", [] {
         CHECK(Pick(Mode::Performance).x == 1 && Pick(Mode::Performance).y == 1);
@@ -53,7 +57,8 @@ int main() { return test::run({
         // Alone (or with DLAA beside it), a level keeps its own spacing; DLAA is unchanged.
         CHECK(JitterSpacing(Mode::Performance, Mode::Off).block.y == 2 && JitterSpacing(Mode::Off, Mode::Quality).block.x == 1);
         CHECK(JitterSpacing(Mode::Performance, Mode::Quality).block.x == 2 && JitterSpacing(Mode::Performance, Mode::Quality).block.y == 1);
-        CHECK(JitterPhases(JitterSpacing(Mode::Off, Mode::Off), 16) == 16 && JitterPhases(JitterSpacing(Mode::Performance, Mode::Off), 16) == 32);
+        CHECK(JitterPhases(JitterSpacing(Mode::Off, Mode::Off), 16) == 16 && JitterPhases(JitterSpacing(Mode::Performance, Mode::Off), 16) == 32 &&
+              JitterPhases(JitterSpacing(Mode::Quality, Mode::Off), 16) == 20);
     }},
     {"the screen keeps its mode until everything the new one needs exists", [] {
         Handover h;

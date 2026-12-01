@@ -109,7 +109,7 @@ int main()
                 previous = effective;
             }
         }},
-        {"native R2 has sixteen distinct bounded samples and Halton still has eight", [] {
+        {"native R2 and Halton both have sixteen positions at DLAA, and the level's count when asked", [] {
             for (unsigned i = 0; i < 16; ++i) {
                 const auto a = na::native11::DlaaJitterSample(i, true);
                 const auto wrap = na::native11::DlaaJitterSample(i + 16, true);
@@ -120,8 +120,13 @@ int main()
                     CHECK(a.x_pixels != b.x_pixels || a.y_pixels != b.y_pixels);
                 }
                 const auto halton = na::native11::DlaaJitterSample(i, false);
-                const auto old = neural_alias::temporal_jitter(i, 8);
-                CHECK(halton.x_pixels == old.x_pixels && halton.y_pixels == old.y_pixels);
+                const auto same = neural_alias::temporal_jitter(i, 16);
+                CHECK(halton.x_pixels == same.x_pixels && halton.y_pixels == same.y_pixels);
+                for (const unsigned positions : {20u, 24u, 32u}) {
+                    const auto h = na::native11::DlaaJitterSample(i + positions, false, positions), h0 = na::native11::DlaaJitterSample(i, false, positions);
+                    const auto r = na::native11::DlaaJitterSample(i + positions, true, positions), r0 = na::native11::DlaaJitterSample(i, true, positions);
+                    CHECK(h.x_pixels == h0.x_pixels && h.y_pixels == h0.y_pixels && r.x_pixels == r0.x_pixels && r.y_pixels == r0.y_pixels);
+                }
             }
         }},
         {"only depth-tested draws into the scene depth are jittered", [] {

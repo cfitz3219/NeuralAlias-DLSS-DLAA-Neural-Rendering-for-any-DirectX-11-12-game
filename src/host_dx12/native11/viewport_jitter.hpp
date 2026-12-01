@@ -63,12 +63,13 @@ inline std::array<double, 16> RasterViewProjection(std::array<double, 16> vp,
     return vp;
 }
 
-// Native-resolution R2 now visits 16 positions before repeating. Halton retains
-// its existing eight phases. Both stay inside the same [-.5, .5) pixel range.
-inline neural_alias::JitterSample DlaaJitterSample(uint32_t phase, bool r2)
+// The sample for a phase of a cycle of `positions` (core/fold_shading.hpp JitterCycle: DLAA 16, Quality 20,
+// Balanced 24, Performance 32). The same count for R2 and Halton (Cort 2026-11-30; Halton had 8 here).
+// Both stay inside the same [-.5, .5) pixel range.
+inline neural_alias::JitterSample DlaaJitterSample(uint32_t phase, bool r2, uint32_t positions = 16)
 {
-    return r2 ? neural_alias::temporal_jitter_r2(phase, 16)
-              : neural_alias::temporal_jitter(phase, 8);
+    return r2 ? neural_alias::temporal_jitter_r2(phase, positions)
+              : neural_alias::temporal_jitter(phase, positions);
 }
 
 // Whether a draw is a scene draw for jitter: it writes the selected scene depth with depth test on.

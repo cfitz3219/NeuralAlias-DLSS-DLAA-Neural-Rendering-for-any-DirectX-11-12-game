@@ -16,6 +16,27 @@ constexpr uint32_t kModes = 3;
 // small; asked for while that cannot be done, the Fold shows Quality, the nearest level that keeps more detail,
 // and never DLAA: a level never falls to full size by itself.
 constexpr uint32_t kLevelBalanced = 3;
+// Jitter positions per cycle, by level (Cort 2026-11-30): DLAA 16, Quality 20, Balanced 24, Performance 32.
+// One table for both sequences (Halton and R2), both APIs and both upscaling methods (the 3D picture drawn
+// small, and the Fold, which has no Balanced).
+constexpr uint32_t kCycleDlaa = 16, kCycleQuality = 20, kCycleBalanced = 24, kCyclePerformance = 32;
+constexpr uint32_t JitterCycle(uint32_t level)
+{
+    return level == 1 ? kCycleQuality : level == kLevelBalanced ? kCycleBalanced : level == 2 ? kCyclePerformance : kCycleDlaa;
+}
+// The same table for a picture drawn at `render_w` and shown at `out_w`: the level whose size that is
+// (Quality 1.5x, Balanced 1.72x, Performance 2x). Smaller pictures still (Ultra Performance, 3x) keep NVIDIA's
+// 8 x (output pixels per drawn pixel), at most 64.
+constexpr uint32_t JitterCycleFor(uint32_t render_w, uint32_t out_w)
+{
+    if (!render_w || out_w <= render_w) return kCycleDlaa;
+    const double r = static_cast<double>(out_w) / render_w;
+    if (r < 1.61) return kCycleQuality;
+    if (r < 1.86) return kCycleBalanced;
+    if (r < 2.2) return kCyclePerformance;
+    const double want = 8.0 * r * r;
+    return want >= 64.0 ? 64u : static_cast<uint32_t>(want) + (want > static_cast<uint32_t>(want) ? 1u : 0u);
+}
 constexpr Mode ModeFrom(uint32_t v) { return v == 1 || v == kLevelBalanced ? Mode::Quality : v == 2 ? Mode::Performance : Mode::Off; }
 constexpr const char* Name(Mode m) { return m == Mode::Quality ? "Quality" : m == Mode::Performance ? "Performance" : "DLAA"; }
 
@@ -55,11 +76,10 @@ constexpr float KeptPixelCentring(uint32_t block, uint32_t pick)
 {
     return static_cast<float>(pick) + 0.5f - static_cast<float>(block ? block : 1) * 0.5f;
 }
-// Jitter positions per cycle: NVIDIA's 8 x (output pixels per rendered pixel), never under DLAA's count.
+// Jitter positions per cycle under the Fold: the level's own count (JitterCycle), never under `dlaa_phases`.
 constexpr uint32_t JitterPhases(Mode m, uint32_t dlaa_phases)
 {
-    const Block b = BlockFor(m);
-    const uint32_t want = 8u * b.x * b.y;
+    const uint32_t want = m == Mode::Quality ? kCycleQuality : m == Mode::Performance ? kCyclePerformance : kCycleDlaa;
     return want > dlaa_phases ? want : dlaa_phases;
 }
 // The sample spacing a frame is drawn with: the shown level's blocks; while another level warms beside it,
@@ -79,8 +99,9 @@ constexpr Spacing JitterSpacing(Mode shown, Mode warming)
 }
 constexpr uint32_t JitterPhases(Spacing s, uint32_t dlaa_phases)
 {
-    const uint32_t want = 8u * s.block.x * s.block.y;
-    return s.block.x * s.block.y > 1 && want > dlaa_phases ? want : dlaa_phases;
+    const uint32_t blocks = s.block.x * s.block.y; // 2 = Quality's blocks, 4 = Performance's
+    const uint32_t want = blocks >= 4 ? kCyclePerformance : blocks > 1 ? kCycleQuality : kCycleDlaa;
+    return blocks > 1 && want > dlaa_phases ? want : dlaa_phases;
 }
 
 // The hand-over. Cort: "Make sure that it keeps DLAA going until the handover is truly ready, no need to
