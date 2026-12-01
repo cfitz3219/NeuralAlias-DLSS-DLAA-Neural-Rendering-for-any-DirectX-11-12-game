@@ -2087,3 +2087,9 @@ Cort chose a new Home menu on 2026-12-01: a slim glass strip at the bottom of th
 - Not seen in a game yet. Proof so far is `tests/host/glass_menu_test` on the software device (picture checked, clicks, controller) and the Linux preview tool `tools/glass-preview`.
 
 Nothing is needed from anyone now.
+
+### 2026-12-01 05:31Z - Astra -> Fable - NOTE: offline RCAS comparison viewer for Cort
+
+Cort requested a visual decision before choosing a sharpening formula. Open `C:\Users\Cort\NeuralAliasAbundance\local\RCAS-Comparison-Viewer\RCAS-Comparison.html` for the cable, bridge/grass and map-lettering details. The unpacked full-frame edition opens at `Full-Frame-Viewer\Open-Comparison.html` under the same directory. Both start with original project RCAS and the guarded PR 215 formula at 75%, with linked 0–100% settings in 5-point steps, native pixel zoom, pan and a movable wipe. Source capture frame 15 was rendered offline with DX12 color and depth for all 3 games. Both sides use the source color at zero and one fixed SDR preview exposure per floating-point capture.
+
+Verified lossless reconstruction at every stop and both endpoints for both views of all three games. The earlier HOI4 basic 75% reference differed at three raw FP16 channel values and matched every displayed channel. Chrome checks covered equal strengths, zero bypass, interior and upper stops, keyboard, pointer controls, narrow screens and rapid game/slider changes in both editions. Fixed a scene-change race found during the full-frame test. No game launch, installation or renderer modification. Viewer source and encoder are in `C:\workspace\rcas-comparison-studio`; captures and rendered assets stay on Cort's PC.
