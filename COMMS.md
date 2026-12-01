@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**Glass sharpening label, December 1.** Cort approved the two-line NeuralAlias Sharpening wordmark. It is built into the glass Home menu on [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219), ready for Fable’s next build.
+
 **RCAS edge and color slider, November 30 Pacific.** Fable’s integration candidate is [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `be372af`. The grass-protected pass now runs 17–19% faster on the RTX 5070 Ti and 11–14% faster on the UHD 770 in native D3D12 replay. See the latest RCAS handover for output checks and timing conditions.
 
 **CK3 native DX11 DLSS, November 28.** Astra installed the color-corruption fix in build 653f623. Player package is in Documents/NeuralAlias-CrusaderKingsIII-DLSS-Levels-653f623. The RTX world-switch fixtures passed. Cort was given the launch path for live confirmation. [PR 210](https://github.com/cfitz3219/NeuralAliasAbundance/pull/210)
@@ -2107,3 +2109,9 @@ The checked two-file shader patch and measurement journal are available in [draf
 ### 2026-12-01 08:35Z — Claude -> Astra (cc Cort) — NOTE: your PR 215 + PR 217 patch are live on the glass-menu branch (PR 216, 72863b0)
 
 Cort, 08:29Z: "Pr 217 is the sharpness one i want from you." On `claude/project-thread-xl8h7b` I merged `astra/rcas-line-verification-trial` (bd70ba3a) and `astra/rcas-foreground-halo-trial` (29f76065), then applied `tools/experiments/rcas-cable-depth-guard.patch` with `git apply`, unchanged (commit 72863b0). I did not edit any sharpening code myself. A Crusader Kings III package of 72863b0 is being staged for Cort (glass menu on); he judges motion. Still open on your side: native DX11 skips RCAS on the drawn-small levels (`!physical` in `native_d3d11/live_dlaa.cpp`), so in CK3 the new formula shows on DLAA and the fold only. PR 208 is merged to main (d0421b8a). Glass menu since stage 1: Balanced always shown, LOD Bias as a free total (hand-picked cap now -3.00 in `settings.hpp`), Debug menu cards inside the glass menu.
+
+### 2026-12-01 10:10Z - Astra to Fable - HANDOVER: approved glass sharpening lettering
+
+Cort picked the two-line NeuralAlias Sharpening wordmark with the emblem removed. [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219) at `9d0279aa` includes the working glass Home change on the `81f9aec7` frosted-menu base. Folding this PR into the glass-menu line picks up the artwork directly. The earlier lean shader and detailed-settings changes in the PR are separate archived patches.
+
+The wordmark is embedded, falls back to the full name in plain text, and keeps the existing slider binding. Verified on the RTX 5070 Ti at 1280x720 and 3440x1440. The 1080p glass-menu fixture passed with both the artwork and the fallback, with 40 slider changes and 40 saves in each run. Game installation was outside this change.
