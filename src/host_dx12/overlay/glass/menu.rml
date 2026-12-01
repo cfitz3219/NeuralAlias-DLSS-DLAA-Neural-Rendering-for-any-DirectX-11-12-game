@@ -37,6 +37,10 @@ div { display: block; }
 	transition: transform 1s exponential-out, opacity 0.45s cubic-out;
 }
 #bar.open { transform: translateY(0em); opacity: 1; }
+/* Opening always starts from the closed look. While "snap" is set, taking "open" away moves nothing:
+   without it the bar would glide down for a moment and turn round (Cort saw it jerk and bounce), and
+   cards left open last time would show while they faded out. */
+body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: none; }
 
 .shadow {
 	position: absolute;

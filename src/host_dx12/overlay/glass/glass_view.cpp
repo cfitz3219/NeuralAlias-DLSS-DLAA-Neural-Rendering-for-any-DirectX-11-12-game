@@ -174,6 +174,8 @@ void View::Destroy()
 void View::Opened()
 {
     if (!document_) return;
+    // "snap" switches the transitions off, so the closed look is taken at once instead of animated towards.
+    document_->SetClass("snap", true);
     if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
     SetMoreOpen(false);
     open_stage_ = 1;
@@ -218,6 +220,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (!document_ || !model_) return;
     // The closed look has had one update to take hold; now start the entrance.
     if (open_stage_ == 2) {
+        document_->SetClass("snap", false);
         if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", true);
         open_stage_ = 0;
     } else if (open_stage_ == 1) {
