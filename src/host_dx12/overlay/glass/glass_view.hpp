@@ -57,7 +57,11 @@ private:
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
     bool debug_open_ = false;
     int word_flip_ = 0;
+    struct LodOption { int x100 = 0; Rml::String text; };
+    Rml::Vector<LodOption> lod_options_;
+    bool lod_open_ = false;
     void SetLodText();
+    void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     int state_ = 0, level_ = 0, sharpness_ = 67;
     Rml::String word_, reason_, level_word_, game_, jitter_name_, hint_;

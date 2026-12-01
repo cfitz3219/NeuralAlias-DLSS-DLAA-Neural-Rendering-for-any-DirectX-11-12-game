@@ -49,18 +49,38 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("lod_can", &lod_can_);
     c.Bind("lod_word", &lod_word_);
     c.Bind("lod_text", &lod_text_);
-    // LOD Bias slider: the same pattern as Sharpness. Further right = a larger negative total.
-    c.BindFunc("lod",
-        [this](Rml::Variant& out) { out = lod_; },
-        [this](const Rml::Variant& in) {
-            int v = in.Get<int>(lod_);
-            if (v < 0) v = 0;
-            if (v > 300) v = 300;
-            if (v == lod_ || !lod_can_) return;
-            lod_ = v;
+    // LOD Bias: the number is a button; pressing it opens a short list of totals (Cort's list).
+    if (auto row = c.RegisterStruct<LodOption>()) {
+        row.RegisterMember("x100", &LodOption::x100);
+        row.RegisterMember("text", &LodOption::text);
+    }
+    c.RegisterArray<Rml::Vector<LodOption>>();
+    lod_options_ = {{0, "0"}, {100, "-1"}, {158, "-1.58"}, {200, "-2"}, {225, "-2.25"}};
+    c.Bind("lod_options", &lod_options_);
+    c.Bind("lod", &lod_);
+    c.Bind("lod_open", &lod_open_);
+    c.BindEventCallback("toggle_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        SetLodOpen(!lod_open_ && lod_can_);
+    });
+    c.BindEventCallback("pick_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !lod_open_ || !lod_can_) return;
+        const int v = args[0].Get<int>(-1);
+        SetLodOpen(false);
+        for (const LodOption& o : lod_options_) {
+            if (o.x100 != v) continue;
+            if (Assign(lod_, v) && model_) model_.DirtyVariable("lod");
             SetLodText();
             if (actions_.set_lod) actions_.set_lod(v);
-        });
+            return;
+        }
+    });
+    // A press anywhere outside the LOD number and its list puts the list away.
+    c.BindEventCallback("body_down", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
+        if (!lod_open_) return;
+        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode())
+            if (e->GetId() == "lodbox") return;
+        SetLodOpen(false);
+    });
     c.Bind("enabled", &enabled_);
     c.Bind("state", &state_);
     c.Bind("word", &word_);
@@ -112,6 +132,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.BindEventCallback("toggle_debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (Assign(debug_open_, !debug_open_) && model_) model_.DirtyVariable("debug_open");
+        SetLodOpen(false);
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
@@ -163,6 +184,12 @@ void View::SetMoreOpen(bool open)
     if (Assign(more_open_, open) && model_) model_.DirtyVariable("more_open");
     // More always opens on its own two cards; the Debug menu is one press further.
     if (!open && Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
+    if (!open) SetLodOpen(false);
+}
+
+void View::SetLodOpen(bool open)
+{
+    if (Assign(lod_open_, open) && model_) model_.DirtyVariable("lod_open");
 }
 
 void View::SetLodText()
@@ -238,11 +265,8 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");
     if (SyncDebug(debug_diagnose_, s.debug_diagnose)) dirty("debug_diagnose");
     if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");
-    // While the LOD slider is held the menu owns the number; otherwise the program does.
-    Rml::Element* lod_slider = document_->GetElementById("lod");
-    if (!(lod_slider && lod_slider->IsPseudoClassSet("active"))) {
-        if (Assign(lod_, s.lod_x100 < 0 ? 0 : s.lod_x100 > 300 ? 300 : s.lod_x100) || lod_text_.empty()) { dirty("lod"); SetLodText(); }
-    }
+    if (Assign(lod_, s.lod_x100 < 0 ? 0 : s.lod_x100 > 300 ? 300 : s.lod_x100) || lod_text_.empty()) { dirty("lod"); SetLodText(); }
+    if (!lod_can_) SetLodOpen(false);
     bool levels_changed = levels_.size() != s.levels.size();
     for (size_t i = 0; !levels_changed && i < levels_.size(); ++i)
         levels_changed = levels_[i].name != s.levels[i].name || levels_[i].offered != s.levels[i].offered;
