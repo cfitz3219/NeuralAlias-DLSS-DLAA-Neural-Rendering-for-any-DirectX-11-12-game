@@ -53,7 +53,7 @@ float2 lineNormal(int2 p, out float coherence) {
     float2 normal = xx > yy ? float2(spread + xx - yy, 2 * xy) : float2(2 * xy, spread + yy - xx);
     return normal / max(length(normal), 1e-6);
 }
-float lineContrast(int2 p, float logY, float noise, float depthEdge, out float transitionWeight) {
+float lineContrast(int2 p, float logY, float noise, float depthEdge, float peakRGB, out float transitionWeight) {
     transitionWeight = 1;
     float coherence;
     float2 n = lineNormal(p, coherence);
@@ -78,6 +78,13 @@ float lineContrast(int2 p, float logY, float noise, float depthEdge, out float t
     float transition = 1.15 * span * u * (1-u) * (2*u-1) * smoothstep(.10, .38, span);
     float response = 1.012 * ridgeValue * smoothstep(.04, .16, abs(ridgeValue)) + transition;
     if (response == 0) return 0;
+    float lineStrength = smoothstep(.30, .84, coherence) * noise * (1 - .30*depthEdge);
+    float maxStops = 2.2 * amount * transitionWeight * min(.30, abs(response) * lineStrength);
+    // Estimate how far this line alone could move the brightest output channel.
+    // Use normalized channel units for bounded formats and relative brightness in stops for float.
+    bool refine = unormOutput != 0
+        ? peakRGB * (exp2(maxStops) - 1) > (1.0 / 16.0)
+        : maxStops > .5;
     float worstError = 0;
     // Start at the two far points. One failed profile makes the line's final weight zero.
     // The worst deviation determines the same minimum agreement across all four points.
@@ -86,15 +93,19 @@ float lineContrast(int2 p, float logY, float noise, float depthEdge, out float t
         float distance = j < 2 ? 6.0 : 3.0;
         if ((j & 1) == 0) distance = -distance;
         float2 pos = p + distance * t;
-        // The centre and flanks above establish contrast with smoothing along the line.
-        // One bilinear reading per position checks whether that profile continues here.
-        float2 profile = float2(sampleLog(pos - radius*n), sampleLog(pos + radius*n)) - sampleLog(pos);
+        float2 profile;
+        [branch] if (refine) {
+            profile = float2(alongLine(pos - radius*n, t), alongLine(pos + radius*n, t)) - alongLine(pos, t);
+        } else {
+            // Use one bilinear reading per position for a lower-impact line.
+            profile = float2(sampleLog(pos - radius*n), sampleLog(pos + radius*n)) - sampleLog(pos);
+        }
         float2 error = abs(profile - (sides - centre));
         worstError = max(worstError, max(error.x, error.y));
         if (worstError >= .67 * tolerance) return 0;
     }
     float agreement = 1 - smoothstep(.12, .67, worstError / tolerance);
-    float change = smoothstep(.30, .84, coherence) * noise * (1 - .30*depthEdge) * agreement * response;
+    float change = lineStrength * agreement * response;
     return clamp(change, -.30, .30);
 }
 float surfaceContrast(int2 p, float current, float strength) {
@@ -126,7 +137,8 @@ float surfaceContrast(int2 p, float current, float strength) {
 float3 enhanceEdges(float3 rgb, int2 p, float noise, float depthEdge) {
     float logY = log2(max(1e-6, dot(rgb,kLuma)));
     float transitionWeight;
-    float lineDelta = 2.2 * amount * lineContrast(p, logY, noise, depthEdge, transitionWeight);
+    float peakRGB = max3(rgb.r, rgb.g, rgb.b);
+    float lineDelta = 2.2 * amount * lineContrast(p, logY, noise, depthEdge, peakRGB, transitionWeight);
     float surface = surfaceContrast(p, logY + lineDelta, 1.75 * amount);
     float3 result = rgb * exp2(transitionWeight * (lineDelta + surface));
     float Y = dot(result, kLuma);
