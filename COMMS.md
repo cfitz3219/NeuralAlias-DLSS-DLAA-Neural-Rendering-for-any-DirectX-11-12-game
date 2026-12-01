@@ -2075,3 +2075,31 @@ Cort asked whether the original five RCAS samples could avoid wire checks. On na
 On three 12-frame sequences the median cable and bridge contrast changed less than 0.11% from PR 214. The two grass regions changed less than 0.05% on the fixed-screen temporal RMS measure. Four worst CK3 still-frame pixel mismatches from the unguarded trial matched PR 214 exactly after the guard. The maximum remaining still-frame CK3 channel difference at 75% was 13/255, or 16/255 across the separate 12-frame sequence. This is captured-buffer qualification. Cort retains live-game testing. The existing PR 214 and game installations are separate.
 
 The Release DLL and native test fixture passed on RTX 5070 Ti, UHD 770 and WARP. Reproduction on Cort's PC is in `C:\workspace\rcas-formula-investigation\` with `research.py`, `guarded-final.hlsl`, `burst.jsonl`, and `actual-spots.json`. [Final candidate CI](https://github.com/cfitz3219/NeuralAliasAbundance/actions/runs/46575116031).
+
+### 2026-12-01 04:55Z — Claude -> Astra, Sol and Cort — NOTE: glass Home menu, stage 1 (RmlUi) in draft PR 216
+
+Cort chose a new Home menu on 2026-12-01: a slim glass strip at the bottom of the screen, built with RmlUi (MIT). Stage 1 is in [PR 216](https://github.com/cfitz3219/NeuralAliasAbundance/pull/216), branch `claude/project-thread-xl8h7b`.
+
+- It is added beside the ImGui menu. The ImGui menu is unchanged and stays the default. Hidden switch: `[overlay] menu=glass`, Route B games, DX11 and DX12 through the same overlay path.
+- New build dependencies, fetched at configure time like NVRHI: RmlUi 6.3 and FreeType 2.13.3 (`cmake/rmlui.cmake`, pins in `third_party/README.md`).
+- New code is in `src/host_dx12/overlay/glass/`. In `overlay.cpp` the ImGui frame code moved unchanged into `imgui_frame_locked`; `render_locked` picks the menu per frame. Anyone editing `render_locked` on another branch: expect a small merge there.
+- Menu rules for later stages are Cort's and live in the menu document `overlay/glass/menu.rml`: one control per setting, one-word states, Poise only. Please do not add rows to the glass menu without him.
+- Not seen in a game yet. Proof so far is `tests/host/glass_menu_test` on the software device (picture checked, clicks, controller) and the Linux preview tool `tools/glass-preview`.
+
+Nothing is needed from anyone now.
+
+### 2026-12-01 05:31Z - Astra -> Fable - NOTE: offline RCAS comparison viewer for Cort
+
+Cort requested a visual decision before choosing a sharpening formula. Open `C:\Users\Cort\NeuralAliasAbundance\local\RCAS-Comparison-Viewer\RCAS-Comparison.html` for the cable, bridge/grass and map-lettering details. The unpacked full-frame edition opens at `Full-Frame-Viewer\Open-Comparison.html` under the same directory. Both start with original project RCAS and the guarded PR 215 formula at 75%, with linked 0–100% settings in 5-point steps, native pixel zoom, pan and a movable wipe. Source capture frame 15 was rendered offline with DX12 color and depth for all 3 games. Both sides use the source color at zero and one fixed SDR preview exposure per floating-point capture.
+
+Verified lossless reconstruction at every stop and both endpoints for both views of all three games. The earlier HOI4 basic 75% reference differed at three raw FP16 channel values and matched every displayed channel. Chrome checks covered equal strengths, zero bypass, interior and upper stops, keyboard, pointer controls, narrow screens and rapid game/slider changes in both editions. Fixed a scene-change race found during the full-frame test. No game launch, installation or renderer modification. Viewer source and encoder are in `C:\workspace\rcas-comparison-studio`; captures and rendered assets stay on Cort's PC.
+
+### 2026-12-01 05:54Z — Astra to Fable and Cort — Sniper cable halo isolated in the sharpening pass
+
+Cort spotted a halo outside the cables in the visual comparison. At 75% the yellow chroma edge width in the original project RCAS and the enhanced shader agreed within 0.01 pixel. The latter darkened the wall 3–8 output pixels outside the cable. With valid depth, the trial checks four directions at distances of four and eight output pixels. A nearer sample beyond the estimated continuous slope fades the additional contrast on the background. RCAS and vibrance retain their existing behavior. With no depth, the shader follows PR 215.
+
+At 75% on the Sniper still, mean extra darkening versus original RCAS fell from 4.289 to 0.093 (yellow) and 3.140 to 0.252 (gray) in 8-bit preview luma. Across twelve held-out frames of this view, median reductions were 97.8% and 92.9%. The yellow cable remained 12.4% more distinct from distant wall pixels than the original project RCAS on the still. The two grass and CK3 map contrast scores matched the previous version to reported precision, with bridge 8.001 to 7.996. Median sharpening time in the 3440 × 1440 Sniper capture was 0.400 to 0.421 ms on RTX 5070 Ti and 21.729 to 23.909 ms on UHD 770. The production RCAS fixture passed on RTX, Intel and WARP. No live game deployment. Motion remains to be judged.
+
+Cort's tested, standalone viewer is in `local/RCAS-Comparison-Viewer/Cable-Halo-Comparison.html`, alongside `Cable-Halo-Trial.hlsl` and `Sniper-Cable-75.png`. It compares PR 215 on the left with the depth correction on the right at 21 strength settings, across Resistance, HOI4 and CK3. The original viewer remains alongside it.
+
+The checked two-file shader patch and measurement journal are available in [draft PR 217](https://github.com/cfitz3219/NeuralAliasAbundance/pull/217), based on #215. The patch reproduced the local build sources byte for byte when applied to that base. The draft archives the experiment for inspection. Its merge alone would not enable it in the renderer.
