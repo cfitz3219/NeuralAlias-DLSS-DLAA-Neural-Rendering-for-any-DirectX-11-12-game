@@ -181,10 +181,10 @@ int main(int argc, char** argv)
     // The strip: a dark glass panel across the bottom, centred, 88% of the width.
     const UINT strip_y = kH - 130;
     std::printf("picture: top=%d strip_left=%d strip_mid=%d strip_right=%d outside_left=%d game=%d\n", sum(kW / 2, 200),
-                sum(kW * 10 / 100, strip_y), sum(kW * 22 / 100, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game);
+                sum(kW * 65 / 1000, strip_y), sum(kW * 22 / 100, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game);
     CHECK(std::abs(sum(kW / 2, 200) - game) <= 3);              // the game's picture above the strip is untouched
     CHECK(std::abs(sum(kW * 2 / 100, strip_y - 60) - game) <= 3); // and beside it
-    CHECK(sum(kW * 10 / 100, strip_y) < game - 150);            // glass at the left end of the strip
+    CHECK(sum(kW * 65 / 1000, strip_y) < game - 150);            // glass at the left end of the strip, before the state word
     CHECK(sum(kW * 92 / 100, strip_y) < game - 150);            // and the right end
     uint64_t bright = 0, distinct_rows = 0; // text and controls: light pixels on the dark glass
     for (UINT y = kH - 220; y < kH - 40; ++y) {
