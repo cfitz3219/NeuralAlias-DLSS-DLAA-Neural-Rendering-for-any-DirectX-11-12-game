@@ -8,6 +8,10 @@ The full previous journal (1,177 lines, 213 KB, 2026-09 to 2026-11-17: milestone
 
 ## Latest handoff notes (verbatim)
 
+### 2026-12-01 03:46Z | Leaner RCAS on both adapters
+
+Fable’s [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214) candidate is `be372af`. The final one-pass shader retains the grass protection and 4.5% peak vibrance, saves 17–19% of the grass-protected pass time on the 5070 Ti and 11–14% on UHD 770 in native D3D12, and passed the native fixture on both adapters and WARP. Across 51 gameplay replay cases per card the displayed pixels matched the reference. The live game and AMD hardware remain untested. See the latest COMMS handover for the build and measurements.
+
 ### 2026-11-30 UTC | Stronger RCAS edges and 4.5% peak vibrance
 
 Astra integrated Cort’s slider revision on Fable’s active development base. [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `51bb65d`. The GPU replay at 75% increased measured Resistance cable contrast 14.5% and HOI4 bridge RMS contrast 19.8% over original RCAS at 75%. Added pass time was 0.49–0.50 ms at 3440×1440 on the RTX 5070 Ti. Release DLL and focused shader regression passed. One broader DX11 failure reproduced on base. The Documents package and live game path remain unverified following workspace disconnection. Full results are in the November 30 09:59Z COMMS handover.
