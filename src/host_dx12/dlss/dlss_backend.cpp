@@ -610,6 +610,9 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     na::eventlog::Emit("dlss", "feature %s off the frame: %ux%u -> %ux%u quality=%s preset=%u view=0x%llx in %.1f ms (NVIDIA code 0x%08X)",
                        ok ? "made" : "NOT made", k.w, k.h, k.ow, k.oh, QualityName(k.q), k.preset, static_cast<unsigned long long>(k.view), ms,
                        static_cast<unsigned>(code));
+    // The state is published above, so adoption can enqueue its GPU dependency.
+    // Keep this worker's list and allocator alive until its own submission retires.
+    if (ok && fence->GetCompletedValue() < 1) fence->SetEventOnCompletion(1, nullptr);
 }
 #endif
 
@@ -764,8 +767,11 @@ void OwnShutdown(ID3D12Device* device);
 namespace {
 std::atomic<OwnAttachedFn> g_own_attached{nullptr};
 wchar_t g_search_folder[260] = {}; // written once at boot, before our NGX starts
+wchar_t g_dlss_folder[260] = {};   // the same: NeuralAlias's own DLSS file's folder
 } // namespace
 void SetOwnAttachedListener(OwnAttachedFn fn) { g_own_attached.store(fn, std::memory_order_release); }
+void SetOwnDlssFolder(const wchar_t* folder) { wcsncpy_s(g_dlss_folder, folder ? folder : L"", _TRUNCATE); }
+const wchar_t* OwnDlssFolder() { return g_dlss_folder; }
 void SetOwnSearchFolder(const wchar_t* folder) { wcsncpy_s(g_search_folder, folder ? folder : L"", _TRUNCATE); }
 const wchar_t* OwnSearchFolder() { return g_search_folder; }
 

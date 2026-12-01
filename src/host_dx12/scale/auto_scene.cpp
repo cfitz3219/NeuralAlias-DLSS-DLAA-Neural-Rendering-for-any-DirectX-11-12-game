@@ -2,6 +2,8 @@
 #include "native_bindings.hpp"
 #include "scoped_transfers.hpp"
 #include "scene_frame.hpp"
+#include "world_probe.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -69,6 +71,7 @@ struct Built {
     std::shared_ptr<ShaderDescriptorArena> dsv_descriptors=std::make_shared<ShaderDescriptorArena>(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1024);
     std::shared_ptr<const SceneGroup> group;
     std::shared_ptr<SceneFrame> prototype;
+    std::shared_ptr<WorldProbe> probe;
     std::unordered_map<uint64_t,std::shared_ptr<const PreparedBindings>> bindings;
     std::map<TransferKey,std::shared_ptr<const PreparedTransfer>> transfers;
     std::unordered_map<uint64_t,std::string> failed;
@@ -101,7 +104,8 @@ bool prepare_constants(ID3D12Device* device,Built& built,std::string& error){
 }
 struct Run {
     std::shared_ptr<Built> built;std::shared_ptr<SceneFrame> frame;
-    uint64_t epoch=0,color=0,depth=0;std::atomic<bool> aborted{false},seeded{false},redirected{false},sealed{false},submitted{false};
+    uint64_t epoch=0,color=0,depth=0;std::atomic<bool> aborted{false},seeded{false},sealed{false},submitted{false};
+    std::atomic<uint64_t> redirected{0};
     std::atomic<na::j2::PhysicalOutcome> outcome{na::j2::PhysicalOutcome::Unavailable};
 };
 struct Bound {std::shared_ptr<Run> run;na::nr::native::RecordingLease lease;
@@ -162,7 +166,22 @@ public:
     std::deque<Bound> retired_recordings;
     std::deque<std::shared_ptr<Run>> retired_runs;
     std::deque<std::shared_ptr<Built>> retired_profiles;
+    // Probe commands have their own fence, independent of scene recording leases.
+    std::map<ID3D12Device*,std::shared_ptr<WorldProbe>> probes;
     AutomaticSceneStats stats;
+    bool manage_levels=false;
+    uint32_t level=0, unsampled=0;
+    uint64_t sample_frame=0, next_log=0, unavailable_until=0, checked_model=0;
+    bool sample_small=false;
+    std::atomic<bool> owns_next{false}, redirect_next{false};
+    std::atomic<uint32_t> delivered_level{0};
+    referee::WorldCheck check;
+    referee::WorldRehearsal rehearsal;
+    int mode() const {
+        if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
+        const auto requested = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
+        return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
+    }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
     void acquired(ID3D12GraphicsCommandList* list,Bound& binding,uint64_t id,uint64_t recording){acquisition={this,list,&binding,id,recording};}
     void acquired(ID3D12GraphicsCommandList* list){const auto id=na::observe::IdOf(list),recording=na::observe::ListRecording(list);
@@ -266,7 +285,7 @@ public:
         candidate_color=candidate_depth=candidate_since=0;
         const auto latest=prepared?prepared:built;
         work_pending.store(!latest||latest->model!=model||latest->group_revision!=group_revision||!pending.empty()||
-            latest->mode!=static_cast<int>(na::settings::Get().j2_scale_mode.load()));
+            latest->mode!=mode());
         if(latest&&latest->group){stats.generation=latest->group->Generation();stats.render_w=latest->group->Render().width;stats.render_h=latest->group->Render().height;
             stats.out_w=latest->group->Output().width;stats.out_h=latest->group->Output().height;stats.members=UINT(members.size());stats.plans=UINT(latest->bindings.size());
             stats.failed_plans=latest->failed.size()+latest->failed_transfers.size();note("Using the scene's previously prepared rendering path.");}
@@ -302,11 +321,11 @@ public:
         const auto key=std::make_pair(na::observe::IdOf(list),na::observe::ListRecording(list));
         const auto found=bound.find(key);if(found!=bound.end())return found->second.run->sealed?std::shared_ptr<Run>{}:found->second.run;
         if(current&&current->epoch==epoch&&current->sealed)return {};
-        if(unsupported||work_pending.load()||!built||!built->ready||built->model!=model||epoch-last_novel_epoch<3||!built->failed.empty()||!built->failed_transfers.empty()||built->bindings.empty()||!na::j2::Enabled()||na::j2::Paused())return {};
+        if((manage_levels&&!redirect_next.load())||unsupported||work_pending.load()||!built||!built->ready||built->model!=model||epoch-last_novel_epoch<3||!built->failed.empty()||!built->failed_transfers.empty()||built->bindings.empty()||!na::j2::Enabled()||na::j2::Paused())return {};
         const auto q=list_queues.find(key.first);
         if(!execution_queue||q==list_queues.end()||q->second!=na::observe::IdOf(execution_queue.Get()))return {};
         if(!current||current->epoch!=epoch){
-            if(built->mode!=static_cast<int>(na::settings::Get().j2_scale_mode.load()))return {};
+            if(built->mode!=mode())return {};
             current=std::make_shared<Run>();current->built=built;current->frame=built->prototype->NewFrame();current->epoch=epoch;current->color=color;current->depth=depth;++stats.frames;
             current_recording=true;
             char text[192];std::snprintf(text,sizeof text,"Scene rendering at %u x %u; DLSS status is shown below.",built->group->Render().width,built->group->Render().height);note(text);
@@ -369,7 +388,7 @@ public:
     }
     std::shared_ptr<const PreparedBindings> Acquire(ID3D12GraphicsCommandList* list,const na::observe::ShaderCall& call)noexcept override{
         acquisition={};
-        if(na::settings::Get().j2_scale_mode.load()==0){requested_native(list);return {};}
+        if(mode()==0){requested_native(list);return {};}
         uint64_t d=0,c=0;na::observe::GetLiveSelection(&d,&c);if(!c||!d){requested_native(list);return {};}
         const bool compute=call.kind==na::observe::ShaderKind::Dispatch;
         na::observe::NativeOperationKey stamp;bool known=false;
@@ -468,7 +487,7 @@ public:
     void AppliedScope(ID3D12GraphicsCommandList*,const na::observe::ShaderCall&,const std::shared_ptr<const PreparedBindings>& plan,const na::observe::ShaderScope& scope)noexcept override{
         const auto run=std::static_pointer_cast<Run>(scope.context);
         if(!run)return; // an already-recorded draw must be marked even if another list just aborted
-        run->frame->Applied(scope.list_id,scope.recording,plan->Uses());++redirected;run->redirected=true;
+        run->frame->Applied(scope.list_id,scope.recording,plan->Uses());++redirected;++run->redirected;
     }
     void Closing(ID3D12GraphicsCommandList* list)noexcept override{
         ControlLock lock(mutex,cost);const auto found=bound.find({na::observe::IdOf(list),na::observe::ListRecording(list)});
@@ -483,7 +502,7 @@ public:
         if(found!=bound.end()){unsupported=true;++stats.native_boundaries;abort(list,found->second.run,"The scene uses an indirect, bundle or render-pass operation; using its current native picture.");}
     }
     na::observe::ShaderScope Before(ID3D12GraphicsCommandList* list,const TextureCall& call)noexcept override{
-        if(na::settings::Get().j2_scale_mode.load()==0)return {};
+        if(mode()==0)return {};
         uint64_t d=0,c=0;na::observe::GetLiveSelection(&d,&c);
         const auto key=transfer_key(call);na::observe::OperationDescriptor descriptor;
         if(call.target.ptr)na::observe::NativeDescriptor(call.target,descriptor);
@@ -564,9 +583,9 @@ void outcome(void*,uint64_t generation,na::j2::PhysicalOutcome result,const char
     }
 }
 }
-void ConfigureAutomaticScene(bool enabled){
+void ConfigureAutomaticScene(bool enabled,bool manage_levels){
     if(!enabled)return;
-    auto a=std::make_shared<Automatic>();a->enabled=true;a->stats.enabled=true;a->note("Waiting for the game's scene selection.");automatic()=a;
+    auto a=std::make_shared<Automatic>();a->enabled=true;a->stats.enabled=true;a->manage_levels=manage_levels;a->stats.manages_levels=manage_levels;a->note("Waiting for the game's scene selection.");automatic()=a;
     na::observe::SetOperationSnapshots(true);na::observe::SetRasterStateTracking(true);
     na::observe::SetShaderOperationHook(na::observe::ShaderLane::Bindings,std::make_shared<BindingHook>(a));
     na::observe::SetTextureOperationHook(na::observe::TextureLane::Bindings,a);na::j2::SetPhysicalInputProvider({&lookup,&outcome,nullptr,true});
@@ -587,7 +606,7 @@ void PollAutomaticScene(){
     std::deque<std::shared_ptr<Built>> retired_profiles;
     std::map<TransferKey,TransferSpec> transfers;std::shared_ptr<Built> previous;uint64_t model=0,color=0,depth=0,generation=0,group_revision=0;int mode=0;
     bool batch_complete=false;size_t source_operations=0,source_transfers=0;
-    {ControlLock lock(a->mutex,a->cost);mode=static_cast<int>(na::settings::Get().j2_scale_mode.load());
+    {ControlLock lock(a->mutex,a->cost);mode=a->mode();
         retired_selections.swap(a->retired_selections);
         retired_recordings.swap(a->retired_recordings);retired_runs.swap(a->retired_runs);retired_profiles.swap(a->retired_profiles);
         // Material/streaming resources belong to executable recordings, not an
@@ -657,10 +676,21 @@ void PollAutomaticScene(){
         std::vector<MemberRequest> requests;for(const auto& value:members)requests.push_back({value.first,value.second.resource.Get(),value.second.role,render});
         next->group=SceneGroup::Create(device.Get(),generation,output,render,requests,error);
         if(next->group){FrameSpec frame;frame.group=next->group;frame.color=color;frame.depth=depth;
+            if(a->manage_levels)frame.world_level=mode==2?3:mode==3?2:mode;
             for(const auto& m:members){const auto state=m.second.role==Role::Depth?D3D12_RESOURCE_STATE_DEPTH_WRITE:D3D12_RESOURCE_STATE_RENDER_TARGET;
                 const bool transfer_only=(m.second.resource->GetDesc().Flags&(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))==0;
                 frame.members.push_back({m.first,state,false,state,transfer_only});}
             next->prototype=SceneFrame::Create(device.Get(),std::move(frame),error);}
+    }
+    if(next->prototype&&a->manage_levels){
+        // Poll runs on the single session worker. Reuse its probe through
+        // scene and level changes, even while a sample is still in flight.
+        auto found=a->probes.find(device.Get());
+        if(found==a->probes.end()){
+            auto probe=std::make_shared<WorldProbe>();
+            found=a->probes.emplace(device.Get(),probe->Prepare(device.Get())?probe:nullptr).first;
+        }
+        next->probe=found->second;
     }
     if(next->prototype){
         for(const auto key:expired){next->bindings.erase(key);next->failed.erase(key);next->failed_evidence.erase(key);next->last_seen.erase(key);}
@@ -681,7 +711,7 @@ void PollAutomaticScene(){
     if(next->prototype&&complete)next->ready=prepare_constants(device.Get(),*next,error);
     ControlLock lock(a->mutex,a->cost);
     ++a->stats.poll_builds;
-    if(a->color!=color||a->depth!=depth||mode!=static_cast<int>(na::settings::Get().j2_scale_mode.load())||a->group_revision!=group_revision){a->worker_revision=0;return;}
+    if(a->color!=color||a->depth!=depth||mode!=a->mode()||a->group_revision!=group_revision){a->worker_revision=0;return;}
     if(!next->prototype){a->failed_group_revision=group_revision;a->failed_group_mode=mode;a->failed_group_optimal=optimal_available;
         a->stats.failed_plans=1;a->work_pending.store(false);a->note(error.empty()?"Preparing scene bindings.":error.c_str());return;}
     a->prepared=std::move(next);a->stats.generation=a->prepared->group->Generation();a->stats.render_w=render.width;a->stats.render_h=render.height;
@@ -702,24 +732,137 @@ void PollAutomaticScene(){
     a->work_pending.store(more);
 }
 bool AutomaticSceneWorkPending(){auto a=automatic();return a&&a->work_pending.load();}
+
+bool AutomaticWorldOwnsNextFrame() {
+    auto a=automatic();
+    return a&&a->manage_levels&&a->owns_next.load(std::memory_order_relaxed);
+}
+
+uint32_t AutomaticWorldLevelShown() {
+    auto a=automatic();
+    return a&&a->manage_levels?a->delivered_level.load(std::memory_order_relaxed):0;
+}
+
+void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture) {
+    auto a=automatic();
+    if(!a||!a->manage_levels)return;
+    ControlLock lock(a->mutex,a->cost);
+    if(!a->built||!a->built->probe||!a->sample_frame)return;
+    if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,picture,a->sample_frame)) {
+        a->check.Drawn(a->sample_small?referee::WorldCheck::Frame::Small:referee::WorldCheck::Frame::Reference,
+                       a->sample_frame,false);
+        a->unsampled=0;
+    } else if(++a->unsampled>=referee::WorldCheck::kAwaitFrames) {
+        a->unavailable_until=a->epoch+referee::WorldCheck::kFirstRest;
+        a->check.Reset();
+        a->stats.held=true;
+        a->note("The game-facing picture could not be sampled on the scene queue.");
+    }
+    a->sample_frame=0;
+}
+
+static void WorldPresent(Automatic& a) {
+    using Check=referee::WorldCheck;
+    auto& s=a.stats;
+    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()
+        ? settings::Get().j2_fold_mode.load():0;
+    s.requested_level=requested;
+    const bool previous_trial=a.owns_next.load(std::memory_order_relaxed);
+    const bool previous_small=a.redirect_next.load(std::memory_order_relaxed);
+    const bool changed=a.level!=requested||a.checked_model!=a.model;
+    s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
+    a.delivered_level.store(s.delivered_level,std::memory_order_relaxed);
+    if(changed) {
+        a.level=requested;
+        a.checked_model=a.model;
+        a.check.Reset();
+        a.rehearsal.Reset();
+        a.unsampled=0;
+        a.unavailable_until=0;
+    }
+    const char* why=nullptr;
+    const bool ready=a.built&&a.built->probe&&a.built->ready&&a.built->mode==a.mode()&&
+        a.built->model==a.model&&!a.work_pending.load()&&!a.unsupported&&a.execution_queue;
+    if(requested) {
+        if(s.delivered_level) ++s.small_frames;
+        else if(!changed&&previous_trial&&!previous_small) ++s.comparison_frames;
+        else ++s.held_frames;
+        if(a.built&&a.built->probe) {
+            uint64_t tag=0;
+            referee::WorldGrid cells;
+            while(a.built->probe->Poll(tag,cells)){
+                const auto verdict=a.check.Sampled(tag,cells);
+                if(verdict==Check::Verdict::None)continue;
+                const char* name=verdict==Check::Verdict::Passed?"right":
+                    verdict==Check::Verdict::Failed?"wrong:every-way":"look-again";
+                na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",
+                    name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
+                // Unjudged motion cannot qualify this route.
+                if(verdict==Check::Verdict::PassedUnseen){
+                    a.unavailable_until=a.epoch+Check::kFirstRest;
+                    a.check.Reset();
+                    a.rehearsal.Reset();
+                }
+            }
+        }
+        if(!changed&&previous_small&&!s.delivered_level){
+            a.rehearsal.Frame(false);
+            if(!a.check.Failed())a.check.Reset();
+            why="The redirected frame did not reach a verified DLSS reader.";
+        }else a.rehearsal.Frame(ready);
+        if(a.check.Failed()){
+            why="The reduced world failed the Referee picture check.";
+            if(a.check.Rest())a.rehearsal.Reset();
+        }
+        if(a.unavailable_until>a.epoch)
+            why="The Referee could not get comparable pictures. Waiting before trying again.";
+        else if(a.built&&a.built->ready&&!a.built->probe)
+            why="The graphics device does not support the world picture probe.";
+    }
+    const bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
+    if(can_check&&!a.check.Looking()&&!a.check.Steady())a.check.Begin();
+    if(a.check.Looking()) a.check.Drawn(Check::Frame::Reference,0,false);
+    a.sample_small=can_check&&s.delivered_level!=0;
+    const bool reference=can_check&&!previous_small&&previous_trial;
+    a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
+    if(can_check&&a.check.Steady()&&a.epoch%600==0)a.check.Begin();
+    a.owns_next.store(can_check,std::memory_order_relaxed);
+    a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
+    s.held=requested&&(why||a.unsupported||s.failed_plans);
+    if(why)a.note(why);
+    const uint64_t now=GetTickCount64();
+    if((requested&&now>=a.next_log)||changed){
+        a.next_log=now+1000;
+        na::eventlog::Emit("dx12_world_route",
+            "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{redirected_ops=%llu delivered_level=%u} held_by{unknown=%llu binding=%llu boundary=%llu transfer=%llu} fold_frames=%llu",
+            !requested?"off":s.delivered_level?"small":s.held?"held":"preparing",requested,s.reason,
+            (unsigned long long)s.small_frames,(unsigned long long)s.comparison_frames,(unsigned long long)s.held_frames,
+            (unsigned long long)(a.current&&a.current->submitted?a.current->redirected.load():0),
+            s.delivered_level,(unsigned long long)s.unknown_operations,(unsigned long long)s.binding_failures,
+            (unsigned long long)s.native_boundaries,(unsigned long long)s.transfer_failures,
+            (unsigned long long)na::j2::FoldDeliveredFrames());
+    }
+}
+
 void AutomaticScenePresent(){auto a=automatic();if(!a)return;uint64_t depth=0,color=0;na::observe::GetLiveSelection(&depth,&color);
     ControlLock lock(a->mutex,a->cost);
     a->stats.active=a->current&&a->current->submitted&&a->current->redirected&&!a->current->aborted;
     a->stats.reconstructed=a->stats.active&&a->current->outcome==na::j2::PhysicalOutcome::Evaluated;
     if(a->stats.active)++a->redirected_frames;if(a->stats.reconstructed)++a->stats.reconstructed_frames;
+    if(a->manage_levels)WorldPresent(*a);
     ++a->epoch;
     // A CPU-recorded next scene is not the picture being presented. Its exact
     // recording leases survive this boundary and remain the submission owner.
     if(a->current&&!a->current->submitted){a->current->epoch=a->epoch;a->current_recording=true;}
     else{a->current_recording=false;if(a->current)a->retired_runs.push_back(std::move(a->current));}
     if(color&&depth)a->select(color,depth);
-    if(na::settings::Get().j2_scale_mode.load()==0){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->stats.active=false;a->stats.reconstructed=false;a->note("Rendering at native resolution.");}
+    if(a->mode()==0){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->stats.active=false;a->stats.reconstructed=false;a->note("Rendering at native resolution.");}
     else if(a->prepared&&a->prepared->ready&&a->built!=a->prepared){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->built=a->prepared;}}
 AutomaticSceneStats GetAutomaticSceneStats(){auto a=automatic();if(!a)return {};std::shared_lock<std::shared_mutex> lock(a->mutex);auto result=a->stats;
     result.operations=a->operations.load();result.redirected=a->redirected.load();result.fast_hits=a->fast_hits.load();result.snapshots=a->snapshots.load();
     result.constant_copies=a->constant_copies.load();result.constant_reuses=a->constant_reuses.load();
     result.presents=a->epoch-1;result.redirected_frames=a->redirected_frames.load();
-    if(a->current){result.active=a->current->submitted&&a->current->redirected&&!a->current->aborted;result.reconstructed=result.active&&a->current->outcome==na::j2::PhysicalOutcome::Evaluated;}
+    if(!a->manage_levels&&a->current){result.active=a->current->submitted&&a->current->redirected&&!a->current->aborted;result.reconstructed=result.active&&a->current->outcome==na::j2::PhysicalOutcome::Evaluated;}
     result.control_wait_us=a->cost.wait_ns.load()/1000;result.control_hold_us=a->cost.hold_ns.load()/1000;result.control_max_us=a->cost.max_hold_ns.load()/1000;result.worker_us=a->cost.worker_ns.load()/1000;return result;}
 AutomaticSceneSubmission::AutomaticSceneSubmission(ID3D12CommandQueue* queue,UINT count,ID3D12CommandList* const* lists){
     prior_=submission;auto a=automatic();if(!a){submission.reset();return;}

@@ -14,6 +14,7 @@
 // consumer's own D3D11 work is not observed; jitter from SetNextJitter reaches the GPU's camera (rows
 // 0/1 only) and is reported back; the stream id holds across frames and changes after a resize.
 // Hardware first, then WARP; exit 77 (SKIP) only without any DX11 device.
+#include "core/first_setup.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
@@ -43,6 +44,7 @@
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/fold_shading.hpp"
+#include "core/referee_world_check.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/diag/release_trace.hpp"
 #include "host_dx12/native11/samplers.hpp"
@@ -116,6 +118,8 @@ float4 ps_map(float4 p : SV_Position) : SV_Target {
     if (fmod(abs(x * 0.7 + y * 0.3), 40.0) < 1.6) v += 0.1;
     return float4(v * 0.9, v * 1.1, v * 0.8, 1.0);
 }
+Texture2D<float4> native_lighting : register(t5);
+float4 ps_world_lighting(float4 p : SV_Position) : SV_Target { return native_lighting.Load(int3(p.xy,0)); }
 float4 ps_scene_variant(float4 p : SV_Position) : SV_Target { return float4(0.3, 0.6, 0.25, 1.0); }
 float4 ps_tonemap(float4 p : SV_Position) : SV_Target { return scene.Load(int3(int2(p.xy), 0)); }
 float4 ps_letterbox(float4 p : SV_Position) : SV_Target { return scene.Load(int3(int2(p.xy) - int2(0,2), 0)); }
@@ -129,6 +133,45 @@ float4 ps_scene_coords(float4 p : SV_Position) : SV_Target { shading_count.Inter
 float4 ps_hud_coords(float4 p : SV_Position) : SV_Target { shading_count.InterlockedAdd(4, 1); return float4(frac(p.x / 8.0), 1, 1, 0.5); }
 float4 ps_screen_check(float4 p : SV_Position) : SV_Target { return float4(scene.Load(int3(int2(p.xy), 0)).rgb * 0.75, 1); }
 struct LitVertex { float4 p : SV_Position; float2 surface : TEXCOORD0; };
+Texture2D<float4> scaled_scene : register(t7);
+LitVertex vs_scaled_scene(uint id : SV_VertexID) {
+    LitVertex v;
+    v.p = vs_post(id);
+    v.surface = float2(v.p.x + 1, 1 - v.p.y) * 0.5;
+    return v;
+}
+float4 ps_scaled_scene(LitVertex v) : SV_Target {
+    uint w, h;
+    scaled_scene.GetDimensions(w, h);
+    return scaled_scene.Load(int3(uint2(v.surface * float2(w, h)), 0));
+}
+// The world fixture's scene. Its colour is the place on the screen (0..1), so the right picture is the
+// same at every size the world is drawn in.
+LitVertex vs_world_uv(uint id : SV_VertexID) {
+    LitVertex v;
+    v.p = vs(id);
+    v.surface = float2(v.p.x + 1, 1 - v.p.y) * 0.5;
+    return v;
+}
+LitVertex vs_lightmap(uint id : SV_VertexID) {
+    LitVertex v;
+    v.p = vs_post(id);
+    v.surface = float2(v.p.x + 1, 1 - v.p.y) * 0.5;
+    return v;
+}
+float4 ps_world_uv(LitVertex v) : SV_Target { return float4(v.surface, .25, 1); }
+// Reads a full-size picture of the frame at 0..1 of its own size; its pixel position is used for a faint
+// dither only. Given the corner copy it reads the wrong place.
+float4 ps_world_surface_read(LitVertex v) : SV_Target {
+    uint w, h;
+    native_lighting.GetDimensions(w, h);
+    float4 c = native_lighting.Load(int3(uint2(v.surface * float2(w, h)), 0));
+    return float4(c.rgb + frac(v.p.x * .5) * .004, 1);
+}
+// Shades by the number of the pixel: wrong at any smaller size, whatever picture it is given.
+float4 ps_world_pixel_number(float4 p : SV_Position) : SV_Target {
+    return float4(p.x/1280., p.y/720., .25, 1) + .02 * native_lighting.Load(int3(p.xy,0));
+}
 LitVertex vs_reflection(uint id : SV_VertexID) {
     LitVertex v;
     v.p = vs_post(id);
@@ -246,11 +289,12 @@ struct Game {
     ComPtr<IDXGISwapChain> swap;
     HWND wnd = nullptr;
     UINT w = 320, h = 180;
-    UINT screen_extra_width = 0;
+    UINT screen_extra_width = 0, screen_extra_height = 0;
     bool padded_hdr = false;
     bool shader_depth = false;
     DXGI_FORMAT back_format = DXGI_FORMAT_R8G8B8A8_UNORM; // the swap chain's format
     ComPtr<ID3D11RasterizerState> hud_scissor;            // set: the HUD covers only kHudRect
+    bool referee_test_query = false; // offline measurement, distinct from a game-owned query
     ID3D11Query* main_stats = nullptr;                    // set: pipeline statistics around the main scene's draws only
     ComPtr<ID3D11PixelShader> ps_scene_main, ps_hud_main;
     // The x2 names fixture (--fg-x2-names*): a map panned `pan` pixels a frame and names drawn after the hand-over
@@ -360,7 +404,7 @@ bool MakeGame(Game& g, bool warp, bool debug = false)
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
     sd.BufferDesc.Width = g.w + g.screen_extra_width;
-    sd.BufferDesc.Height = g.h + (g.padded_hdr ? 3 : 0);
+    sd.BufferDesc.Height = g.h + g.screen_extra_height + (g.padded_hdr ? 3 : 0);
     sd.BufferDesc.Format = g.back_format;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.OutputWindow = g.wnd;
@@ -557,7 +601,10 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         ID3D11UnorderedAccessView* u = g.count_uav.Get();
         c->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, &u, nullptr);
     }
-    if (g.main_stats) c->Begin(g.main_stats);
+    if (g.main_stats) {
+        if (g.referee_test_query) { na::native11::OwnWorkScope own; c->Begin(g.main_stats); }
+        else c->Begin(g.main_stats);
+    }
     for (int i = 0; i < 40; ++i) {
         // Rewrite the same buffer to an identity-basis object pose. These
         // draws must never get the support of the earlier world-buffer version.
@@ -610,7 +657,10 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         c->VSSetShader(g.vs.Get(), nullptr, 0);
         c->PSSetShader(g.ps_scene_main ? g.ps_scene_main.Get() : g.ps_scene.Get(), nullptr, 0);
     }
-    if (g.main_stats) c->End(g.main_stats);
+    if (g.main_stats) {
+        if (g.referee_test_query) { na::native11::OwnWorkScope own; c->End(g.main_stats); }
+        else c->End(g.main_stats);
+    }
     if (g.scene_rs) c->RSSetState(nullptr);
     if (g.layered) {
         // Lighting: reads the layers, writes the picture, no depth.
@@ -1178,41 +1228,89 @@ int DepthReadFixture(Game& g, bool debug_layer)
 }
 #endif
 
-// A game sends a native-sized picture to the middle of a wider swap chain.
-// The same source can feed an invisible target first; that read cannot authorize DLAA.
-int CenteredSceneFixture(Game& game)
+// A centered picture or a reduced world reaches the screen after an identical-looking decoy draw.
+// The reduced world can also go through another texture before presentation.
+int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_world = false)
 {
     D3D11_TEXTURE2D_DESC d{};
     game.color->GetDesc(&d);
+    if (scaled) {
+        d.Width += game.screen_extra_width;
+        d.Height += game.screen_extra_height;
+        d.Format = game.back_format;
+    }
     ComPtr<ID3D11Texture2D> decoy;
     ComPtr<ID3D11RenderTargetView> decoy_rtv;
     if (FAILED(game.device->CreateTexture2D(&d, nullptr, &decoy)) ||
         FAILED(game.device->CreateRenderTargetView(decoy.Get(), nullptr, &decoy_rtv))) return 1;
-    const auto ps_code = Compile("ps_centered_scene", "ps_5_0");
+    const auto ps_code = Compile(scaled ? "ps_scaled_scene" : "ps_centered_scene", "ps_5_0");
     ComPtr<ID3D11PixelShader> ps;
     if (!ps_code || FAILED(game.device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &ps))) return 1;
 
+    ComPtr<ID3D11VertexShader> post = game.vs_post;
+    if (scaled) {
+        const auto code = Compile("vs_scaled_scene", "vs_5_0");
+        post.Reset();
+        if (!code || FAILED(game.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &post))) return 1;
+    }
+    ComPtr<ID3D11Texture2D> intermediate;
+    ComPtr<ID3D11RenderTargetView> post_target;
+    ComPtr<ID3D11ShaderResourceView> post_input;
+    if (through_post) {
+        D3D11_TEXTURE2D_DESC reduced{};
+        game.color->GetDesc(&reduced);
+        if (FAILED(game.device->CreateTexture2D(&reduced, nullptr, &intermediate)) ||
+            FAILED(game.device->CreateRenderTargetView(intermediate.Get(), nullptr, &post_target)) ||
+            FAILED(game.device->CreateShaderResourceView(intermediate.Get(), nullptr, &post_input))) return 1;
+    }
     struct Consumer {
         Game& game;
-        unsigned accepted = 0;
-    } consumer{game};
+        bool scaled, through_post;
+        ID3D11RenderTargetView* expected;
+        unsigned accepted = 0, count[4]{}, width[4]{}, height[4]{}, last_level = 0;
+        bool live = false;
+    } consumer{game, scaled, through_post, through_post ? post_target.Get() : game.back_rtv.Get()};
+    consumer.live = live_world;
     const auto evaluate = [](void* opaque, void* context, const na::native11::SceneFrame& f) {
         auto& state = *static_cast<Consumer*>(opaque);
         const auto& g = state.game;
+#if defined(NA_TEST_NATIVE_DLAA)
+        if (state.live) {
+            const bool delivered = na::native_d3d11::EvaluateFrame(nullptr, context, f);
+            if (delivered && f.world_level <= 3) {
+                if (f.world_level && (f.world_draws != 40 || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
+                    f.color.active_w >= g.w || f.depth.active_h != f.color.active_h ||
+                    f.color.d3d11_resource == g.color.Get() || f.depth.d3d11_resource == g.depth.Get())) ++g_failed;
+                state.width[f.world_level] = f.color.active_w; state.height[f.world_level] = f.color.active_h;
+                ++state.count[f.world_level]; ++state.accepted;
+                state.last_level = f.world_level;
+            }
+            return delivered;
+        }
+#endif
+        // Ordinary DLAA can continue while Referee tests candidates at Quality.
+        if (state.scaled && !f.screen_proof) return true;
         expect(f.screen_proof && f.color.d3d11_resource == g.color.Get() && f.depth.d3d11_resource == g.depth.Get() &&
                f.color.active_w == g.w && f.color.active_h == g.h && !f.color.active_x && !f.color.active_y,
                "the evaluator receives the exact native scene rectangle with a screen receipt");
         auto* ctx = static_cast<ID3D11DeviceContext*>(context);
         ComPtr<ID3D11RenderTargetView> target;
         ctx->OMGetRenderTargets(1, &target, nullptr);
-        expect(target.Get() == g.back_rtv.Get(), "only the visible reader can enter the evaluator");
+        expect(target.Get() == state.expected, "only the visible reader can enter the evaluator");
+        if (state.scaled) {
+            const auto& r = f.scaled_reader;
+            expect(r.target && r.shader && r.slot == 7 && r.display_size == (!state.through_post || !g.screen_extra_width) &&
+                   r.width == g.w + (state.through_post ? 0 : g.screen_extra_width) &&
+                   r.height == g.h + (state.through_post ? 0 : g.screen_extra_height),
+                   "receipt identifies the actual shader slot and extent of the world reader");
+        }
         const float replacement[]{.75f, .25f, .125f, 1.f};
         ctx->ClearRenderTargetView(g.color_rtv.Get(), replacement);
         ++state.accepted;
         return true;
     };
     if (!na::native11::Install(game.device.Get(), evaluate, &consumer)) return 1;
-    na::native11::SetScreenCheck(true);
+    na::native11::SetScreenCheck(true, scaled);
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
     raster.CullMode = D3D11_CULL_NONE;
@@ -1220,6 +1318,11 @@ int CenteredSceneFixture(Game& game)
     ComPtr<ID3D11RasterizerState> visible_quads;
     if (FAILED(game.device->CreateRasterizerState(&raster, &visible_quads))) return 1;
     game.ctx->RSSetState(visible_quads.Get());
+    ComPtr<ID3D11RasterizerState> clipped_quads;
+    if (through_post || live_world) {
+        raster.ScissorEnable = TRUE;
+        if (FAILED(game.device->CreateRasterizerState(&raster, &clipped_quads))) return 1;
+    }
     D3D11_TEXTURE2D_DESC pixel_desc{};
     pixel_desc.Width = pixel_desc.Height = pixel_desc.MipLevels = pixel_desc.ArraySize = 1;
     pixel_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1229,17 +1332,73 @@ int CenteredSceneFixture(Game& game)
     ComPtr<ID3D11Texture2D> pixel;
     if (FAILED(game.device->CreateTexture2D(&pixel_desc, nullptr, &pixel))) return 1;
 
-    auto frame = [&](bool show) {
+    ComPtr<ID3D11Query> pixels;
+    ComPtr<ID3D11Texture2D> stencil_snapshot;
+    ComPtr<ID3D11DepthStencilState> stencil_write;
+    if (live_world) {
+        D3D11_QUERY_DESC query{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+        if (FAILED(game.device->CreateQuery(&query, &pixels))) return 1;
+        game.main_stats = pixels.Get();
+        game.referee_test_query = true;
+        if (through_post) {
+            D3D11_DEPTH_STENCIL_DESC z{};
+            z.DepthEnable = TRUE; z.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; z.DepthFunc = D3D11_COMPARISON_LESS;
+            z.StencilEnable = TRUE; z.StencilReadMask = z.StencilWriteMask = 0xff;
+            z.FrontFace = z.BackFace = {D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_KEEP,D3D11_STENCIL_OP_REPLACE,D3D11_COMPARISON_ALWAYS};
+            if (FAILED(game.device->CreateDepthStencilState(&z,&stencil_write))) return 1;
+            D3D11_TEXTURE2D_DESC staging{}; game.depth->GetDesc(&staging);
+            staging.Format = DXGI_FORMAT_R24G8_TYPELESS; staging.BindFlags = 0; staging.Usage = D3D11_USAGE_STAGING; staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(game.device->CreateTexture2D(&staging,nullptr,&stencil_snapshot))) return 1;
+        }
+        auto ps_world = Compile("ps_world_uv", "ps_5_0");
+        auto vs_world = Compile("vs_world_uv", "vs_5_0");
+        game.vs.Reset();
+        if (!ps_world || !vs_world ||
+            FAILED(game.device->CreatePixelShader(ps_world->GetBufferPointer(), ps_world->GetBufferSize(), nullptr, &game.ps_scene_main)) ||
+            FAILED(game.device->CreateVertexShader(vs_world->GetBufferPointer(), vs_world->GetBufferSize(), nullptr, &game.vs))) return 1;
+    }
+    // Some native renderers switch context state between every pair of scenes.
+    // Changing bindings must keep the already prepared surfaces for these objects.
+    ComPtr<ID3D11DeviceContext1> swap_context;
+    ComPtr<ID3DDeviceContextState> other_state;
+    if (live_world && through_post) {
+        ComPtr<ID3D11Device1> device;
+        const D3D_FEATURE_LEVEL feature = game.device->GetFeatureLevel();
+        if (FAILED(game.device.As(&device)) || FAILED(game.ctx.As(&swap_context)) ||
+            FAILED(device->CreateDeviceContextState(0, &feature, 1, D3D11_SDK_VERSION,
+                __uuidof(ID3D11Device), nullptr, &other_state))) return 1;
+    }
+    // Inspect a strip of flat blue in the synthetic world. A single center pixel
+    // misses the horizontal bands from creating an unused smaller NGX feature.
+    ComPtr<ID3D11Texture2D> color_strip;
+    bool check_native_strip = false;
+    if (live_world) {
+        auto strip_desc = pixel_desc;
+        strip_desc.Height = 64;
+        if (FAILED(game.device->CreateTexture2D(&strip_desc, nullptr, &color_strip))) return 1;
+    }
+    uint64_t scene_pixels = 0;
+    unsigned sample_ordinal = 0;
+    auto frame = [&](bool show, bool overwrite_post = false) {
         Pump();
+        if (swap_context) {
+            ComPtr<ID3DDeviceContextState> saved;
+            swap_context->SwapDeviceContextState(other_state.Get(), &saved);
+            swap_context->SwapDeviceContextState(saved.Get(), nullptr);
+        }
+        const UINT8 reference = (++sample_ordinal & 1) ? 0xa5 : 0x3c;
+        if (stencil_write) game.ctx->OMSetDepthStencilState(stencil_write.Get(), reference);
         auto* ctx = game.ctx.Get();
         Scene(ctx, game, 0);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        ctx->VSSetShader(game.vs_post.Get(), nullptr, 0);
+        ctx->VSSetShader(post.Get(), nullptr, 0);
         auto* rt = decoy_rtv.Get();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
         auto* view = game.color_srv.Get();
-        ctx->PSSetShaderResources(0, 1, &view);
-        ctx->PSSetShader(game.ps_tonemap.Get(), nullptr, 0);
+        const UINT slot = scaled ? 7 : 0;
+        if (scaled) Viewport(ctx, d.Width, d.Height);
+        ctx->PSSetShaderResources(slot, 1, &view);
+        ctx->PSSetShader(scaled ? ps.Get() : game.ps_tonemap.Get(), nullptr, 0);
         ctx->Draw(4, 0);
 
         rt = game.back_rtv.Get();
@@ -1247,21 +1406,52 @@ int CenteredSceneFixture(Game& game)
         constexpr float black[]{0.f, 0.f, 0.f, 1.f};
         ctx->ClearRenderTargetView(rt, black);
         if (show) {
+            if (through_post) {
+                ctx->OMSetRenderTargets(1, post_target.GetAddressOf(), nullptr);
+                Viewport(ctx, game.w, game.h);
+                ctx->PSSetShaderResources(slot, 1, &view);
+                ctx->PSSetShader(ps.Get(), nullptr, 0);
+                ctx->Draw(4, 0);
+                if (overwrite_post) ctx->ClearRenderTargetView(post_target.Get(), black);
+                ctx->OMSetRenderTargets(1, decoy_rtv.GetAddressOf(), nullptr);
+                Viewport(ctx, d.Width, d.Height);
+                ctx->PSSetShaderResources(slot, 1, post_input.GetAddressOf());
+                ctx->Draw(4, 0);
+                ctx->OMSetRenderTargets(1, &rt, nullptr);
+                view = post_input.Get();
+            }
             const D3D11_VIEWPORT vp{44.f, 0.f, float(game.w), float(game.h), 0.f, 1.f};
-            ctx->RSSetViewports(1, &vp);
-            ctx->PSSetShaderResources(0, 1, &view);
+            if (scaled) Viewport(ctx, d.Width, d.Height);
+            else ctx->RSSetViewports(1, &vp);
+            ctx->PSSetShaderResources(slot, 1, &view);
             ctx->PSSetShader(ps.Get(), nullptr, 0);
+            if (through_post) {
+                const D3D11_RECT hud{0, 0, 1, 1};
+                ctx->RSSetScissorRects(1, &hud);
+                ctx->RSSetState(clipped_quads.Get());
+                // Same target, same shader, same real source and same slot. The game's UI clip
+                // is the only distinction between this batch and the full-picture draw.
+                for (unsigned i = 0; i != 139; ++i) ctx->Draw(4, 0);
+                ctx->RSSetState(visible_quads.Get());
+            }
             ctx->Draw(4, 0);
         }
         view = nullptr;
-        ctx->PSSetShaderResources(0, 1, &view);
+        ctx->PSSetShaderResources(slot, 1, &view);
         bool displayed = false;
+        if (live_world && show) {
+            // A one-pixel UI draw after composition. Verify its immediate neighbours as well.
+            D3D11_RECT clip{2,2,3,3};
+            ctx->RSSetScissorRects(1, &clip); ctx->RSSetState(clipped_quads.Get());
+            ctx->PSSetShader(game.ps_hud.Get(), nullptr, 0); ctx->Draw(4,0);
+            ctx->RSSetState(visible_quads.Get());
+        }
         if (show && consumer.accepted) {
             na::native11::OwnWorkScope own;
             ComPtr<ID3D11Texture2D> screen;
             if (SUCCEEDED(game.swap->GetBuffer(0, IID_PPV_ARGS(&screen)))) {
-                const auto read_red = [&](UINT x) {
-                    const D3D11_BOX box{x, 2, 0, x + 1, 3, 1};
+                const auto read_red = [&](UINT x, UINT y = 2) {
+                    const D3D11_BOX box{x, y, 0, x + 1, y + 1, 1};
                     ctx->CopySubresourceRegion(pixel.Get(), 0, 0, 0, 0, screen.Get(), 0, &box);
                     D3D11_MAPPED_SUBRESOURCE map{};
                     if (FAILED(ctx->Map(pixel.Get(), 0, D3D11_MAP_READ, 0, &map))) return -1;
@@ -1269,23 +1459,253 @@ int CenteredSceneFixture(Game& game)
                     ctx->Unmap(pixel.Get(), 0);
                     return red;
                 };
-                displayed = std::abs(read_red(46) - 191) <= 2 && read_red(2) == 0 && read_red(game.w + 50) == 0;
+                if (live_world) {
+                    const int expected = 127; // the middle of the screen, at every size the world is drawn in
+                    displayed = read_red(2) == 255 && read_red(1) < 100 && read_red(3) < 100 &&
+                        std::abs(read_red(game.w/2, game.h/2) - expected) < 18;
+                    if (check_native_strip) {
+                        const UINT x = game.w / 2, y = game.h / 2 - 32;
+                        const D3D11_BOX strip{x,y,0,x+1,y+64,1};
+                        ctx->CopySubresourceRegion(color_strip.Get(), 0, 0, 0, 0, screen.Get(), 0, &strip);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (FAILED(ctx->Map(color_strip.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+                        for (UINT row = 0; row < 64; ++row) {
+                            const auto* rgb = static_cast<const uint8_t*>(map.pData) + row * map.RowPitch;
+                            displayed &= std::abs(int(rgb[0]) - 128) < 16 && std::abs(int(rgb[2]) - 64) < 16;
+                        }
+                        ctx->Unmap(color_strip.Get(), 0);
+                    }
+                } else if (scaled) displayed = std::abs(read_red(2) - 191) <= 2 && std::abs(read_red(d.Width - 3) - 191) <= 2;
+                else displayed = std::abs(read_red(46) - 191) <= 2 && read_red(2) == 0 && read_red(game.w + 50) == 0;
             }
         }
-        expect(SUCCEEDED(game.swap->Present(0, 0)), "present the centered scene");
+        if (live_world) {
+            na::native11::OwnWorkScope own;
+            if (stencil_snapshot && consumer.accepted) {
+                ctx->CopyResource(stencil_snapshot.Get(), game.depth.Get());
+                D3D11_MAPPED_SUBRESOURCE m{};
+                if (FAILED(ctx->Map(stencil_snapshot.Get(),0,D3D11_MAP_READ,0,&m))) return false;
+                auto stencil_at = [&](UINT x,UINT y) {
+                    return static_cast<const uint8_t*>(m.pData)[y*m.RowPitch + x*4 + 3];
+                };
+                displayed = displayed && stencil_at(game.w / 2, game.h / 2) == reference && !stencil_at(2,2);
+                ctx->Unmap(stencil_snapshot.Get(),0);
+            }
+            D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
+            HRESULT hr;
+            do { hr = ctx->GetData(pixels.Get(), &stats, sizeof stats, 0); if (hr == S_FALSE) Sleep(0); } while (hr == S_FALSE);
+            scene_pixels = SUCCEEDED(hr) ? stats.PSInvocations : 0;
+        }
+        expect(SUCCEEDED(game.swap->Present(0, 0)), "present the scene");
         return displayed;
     };
 
+#if defined(NA_TEST_NATIVE_DLAA)
+    if (live_world) {
+        unsigned dimensions[4]{};
+        uint64_t invocations[4]{};
+        // A frame counts as a smaller picture only when the world's draws really went to the small pictures
+        // (the Referee's comparison frames are drawn at full size and made small afterwards).
+        unsigned wrong_small = 0;
+        bool measure = true; // the level loop's frames give the shading counts (later segments add our own input copies)
+        const auto small_pictures = [&](unsigned level, unsigned frames, unsigned want, ID3D11ShaderResourceView* input = nullptr) {
+            unsigned pictures = 0;
+            for (unsigned i = 0; i < frames && pictures < want; ++i) {
+                if (input) game.ctx->PSSetShaderResources(5, 1, &input);
+                const auto delivered = consumer.count[level];
+                const bool pixels_ok = frame(true);
+                if (consumer.count[level] == delivered || (level && na::native11::WorldRoute().small_draws != 40)) continue;
+                if (pixels_ok) { ++pictures; if (measure) invocations[level] = scene_pixels; }
+                else ++wrong_small;
+            }
+            return pictures;
+        };
+        for (unsigned level : {1u,3u,2u,1u,0u}) {
+            na::settings::Get().j2_fold_mode.store(level);
+            const auto before = consumer.count[level];
+            const unsigned pictures = small_pictures(level, 180, 4);
+            const auto route = na::native11::WorldRoute();
+            std::printf("world path level=%u delivered=%u images=%u input=%ux%u output=%ux%u small_frames=%llu comparison_frames=%llu looks=%u\n",
+                level, consumer.count[level]-before, pictures, consumer.width[level], consumer.height[level], game.w, game.h,
+                (unsigned long long)route.small_frames, (unsigned long long)route.reference_frames, route.looks);
+            std::printf("world pixel shader invocations level=%u count=%llu\n", level, (unsigned long long)invocations[level]);
+            dimensions[level] = consumer.width[level];
+            if (level) expect(route.state == na::native11::WorldRouteStatus::State::Small && route.looks >= 1,
+                              "the Referee looked at the smaller picture before it stayed");
+            if (level == 3 && pictures == 4) {
+                game.referee_test_query = false; // same query, now visible as the game's own query
+                const auto old = consumer.count[level];
+                for (unsigned i = 0; i < 4; ++i) frame(true);
+                expect(consumer.count[level] == old, "game-owned raster statistics keep scene draws at native resolution");
+                game.referee_test_query = true;
+            }
+            expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
+        }
+        expect(!wrong_small, "no smaller picture of the plain world came out wrong");
+        measure = false;
+        expect(dimensions[0] == game.w && dimensions[0] > dimensions[1] && dimensions[1] > dimensions[3] &&
+            dimensions[3] > dimensions[2], "native, Quality, Balanced and Performance have four actual raster resolutions");
+        // A game-owned query keeps the physically smaller picture unavailable: the world stays at full
+        // size (the other route carries the level), free of coloured bands, and the reason is on record.
+        game.referee_test_query = false;
+        check_native_strip = true;
+        na::settings::Get().j2_fold_mode.store(3);
+        const unsigned old_balanced = consumer.count[3];
+        unsigned clean_frames = 0;
+        for (unsigned i = 0; i < 40; ++i) {
+            const unsigned before = consumer.count[0];
+            const bool clean = frame(true);
+            if (consumer.count[0] > before && clean) ++clean_frames;
+        }
+        std::printf("held Balanced: clean full-size images=%u/40\n", clean_frames);
+        expect(consumer.count[3] == old_balanced && clean_frames >= 38,
+               "a held smaller level keeps the full-size picture free of colored bands");
+        {
+            const auto route = na::native11::WorldRoute();
+            std::printf("held Balanced: why=%s\n", na::native11::WorldHoldText(route.why));
+            expect(route.state != na::native11::WorldRouteStatus::State::Small && route.why == na::native11::WorldHold::Interleaved,
+                   "the held level names its reason");
+        }
+        check_native_strip = false;
+        game.referee_test_query = true;
+
+        // World draws that read a full-size picture of the frame (water, soft edges, screen-space shading).
+        D3D11_TEXTURE2D_DESC map_desc{};
+        game.color->GetDesc(&map_desc);
+        map_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        map_desc.MipLevels = 1;
+        map_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> lightmap;
+        ComPtr<ID3D11RenderTargetView> lightmap_rtv;
+        ComPtr<ID3D11ShaderResourceView> light;
+        ComPtr<ID3D11VertexShader> vs_map;
+        ComPtr<ID3D11PixelShader> ps_map, by_position, by_surface, by_pixel_number;
+        const auto make_ps = [&](const char* entry, ComPtr<ID3D11PixelShader>& out) {
+            const auto code = Compile(entry, "ps_5_0");
+            return code && SUCCEEDED(game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &out));
+        };
+        const auto vs_map_code = Compile("vs_lightmap", "vs_5_0");
+        if (!vs_map_code || FAILED(game.device->CreateVertexShader(vs_map_code->GetBufferPointer(), vs_map_code->GetBufferSize(), nullptr, &vs_map)) ||
+            !make_ps("ps_world_uv", ps_map) || !make_ps("ps_world_lighting", by_position) ||
+            !make_ps("ps_world_surface_read", by_surface) || !make_ps("ps_world_pixel_number", by_pixel_number) ||
+            FAILED(game.device->CreateTexture2D(&map_desc, nullptr, &lightmap)) ||
+            FAILED(game.device->CreateRenderTargetView(lightmap.Get(), nullptr, &lightmap_rtv)) ||
+            FAILED(game.device->CreateShaderResourceView(lightmap.Get(), nullptr, &light))) return 1;
+        {
+            // The full-size picture those draws read: the place on the screen, like the world itself.
+            auto* ctx = game.ctx.Get();
+            ctx->OMSetRenderTargets(1, lightmap_rtv.GetAddressOf(), nullptr);
+            Viewport(ctx, game.w, game.h);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx->VSSetShader(vs_map.Get(), nullptr, 0);
+            ctx->PSSetShader(ps_map.Get(), nullptr, 0);
+            ctx->Draw(4, 0);
+            ID3D11RenderTargetView* none = nullptr;
+            ctx->OMSetRenderTargets(1, &none, nullptr);
+        }
+        using RouteState = na::native11::WorldRouteStatus::State;
+        na::settings::Get().j2_fold_mode.store(1);
+        wrong_small = 0;
+        expect(small_pictures(1, 180, 4) == 4, "Quality re-enters before a new kind of world draw appears");
+
+        // 1. Read by pixel position: the draw is given the picture made small in the corner of a full-size copy.
+        auto before_route = na::native11::WorldRoute();
+        std::swap(game.ps_scene_main, by_position);
+        unsigned right = 0;
+        for (unsigned i = 0; i < 240 && (right < 4 || na::native11::WorldRoute().looks == before_route.looks ||
+                                          na::native11::WorldRoute().state != RouteState::Small); ++i)
+            right += small_pictures(1, 1, 1, light.Get());
+        auto route = na::native11::WorldRoute();
+        std::printf("read by pixel position: right=%u wrong=%u inputs=%s corner_fills=%llu looks=%u\n", right, wrong_small, route.inputs,
+            (unsigned long long)(route.corner_fills - before_route.corner_fills), route.looks - before_route.looks);
+        expect(right >= 4 && !wrong_small && route.state == RouteState::Small && route.looks > before_route.looks &&
+               route.corner_fills > before_route.corner_fills && !std::strcmp(route.inputs, "by-shader"),
+               "a world draw that reads a full-size picture by pixel position stays small and right, and the Referee looked at it");
+        std::swap(game.ps_scene_main, by_position);
+
+        // 2. Read at 0..1 by a shader that also uses its pixel position: the first way gives it the wrong
+        // picture, the Referee sees that and changes the way.
+        before_route = route;
+        wrong_small = 0;
+        std::swap(game.ps_scene_main, by_surface);
+        right = 0;
+        for (unsigned i = 0; i < 360 && (right < 4 || std::strcmp(na::native11::WorldRoute().inputs, "as-drawn") ||
+                                          na::native11::WorldRoute().state != RouteState::Small); ++i) {
+            if (std::strcmp(na::native11::WorldRoute().inputs, "as-drawn")) right = 0; // only pictures drawn the new way count
+            right += small_pictures(1, 1, 1, light.Get());
+        }
+        route = na::native11::WorldRoute();
+        std::printf("read at 0..1: right=%u wrong_shown=%u inputs=%s looks=%u\n", right, wrong_small, route.inputs, route.looks - before_route.looks);
+        expect(right >= 4 && route.state == RouteState::Small && !std::strcmp(route.inputs, "as-drawn"),
+               "the Referee saw the wrong picture, changed how the draw is given its input, and the smaller picture is right");
+        expect(wrong_small >= 1 && wrong_small <= 8, "the wrong picture was really drawn, and only for the Referee's few looks");
+        std::swap(game.ps_scene_main, by_surface);
+
+        // 3. Shaded by the number of the pixel: wrong whatever it is given. The world keeps its full size.
+        before_route = route;
+        wrong_small = 0;
+        std::swap(game.ps_scene_main, by_pixel_number);
+        for (unsigned i = 0; i < 480 && !(na::native11::WorldRoute().state == RouteState::Held &&
+                                          na::native11::WorldRoute().why == na::native11::WorldHold::PictureCheck); ++i)
+            small_pictures(1, 1, 1, light.Get());
+        route = na::native11::WorldRoute();
+        std::printf("shaded by pixel number: wrong_shown=%u looks=%u state=%d why=%s\n", wrong_small, route.looks - before_route.looks,
+            int(route.state), na::native11::WorldHoldText(route.why));
+        expect(route.state == RouteState::Held && route.why == na::native11::WorldHold::PictureCheck,
+               "a world that comes out wrong every way is kept at full size, with the reason named");
+        expect(wrong_small <= 3 * (na::referee::WorldCheck::kStrikes + 1) + 1, "the wrong picture was shown only for the Referee's few looks");
+        unsigned full_right = 0;
+        const auto small_before = route.small_frames;
+        for (unsigned i = 0; i < 20; ++i) {
+            game.ctx->PSSetShaderResources(5, 1, light.GetAddressOf());
+            const unsigned before = consumer.count[0];
+            const bool pixels_ok = frame(true);
+            if (consumer.count[0] > before && pixels_ok) ++full_right;
+        }
+        std::printf("kept at full size: right full-size images=%u/20\n", full_right);
+        expect(full_right >= 16 && na::native11::WorldRoute().small_frames == small_before,
+               "after the verdict every frame is the full-size picture, and it is right");
+        std::swap(game.ps_scene_main, by_pixel_number);
+        ID3D11ShaderResourceView* unbound = nullptr;
+        game.ctx->PSSetShaderResources(5, 1, &unbound);
+        // That kind of draw is gone and the player picks another level: looked at afresh.
+        na::settings::Get().j2_fold_mode.store(2);
+        wrong_small = 0;
+        expect(small_pictures(2, 240, 4) == 4 && !wrong_small, "with that draw gone, another level brings the smaller picture back");
+        for (unsigned level : {1u, 2u, 3u}) {
+            const double grid = double(dimensions[level])*consumer.height[level] / (game.w*game.h);
+            expect(invocations[0] && std::abs(double(invocations[level])/invocations[0] - grid) < .04,
+                   "hardware world shading count follows the actual low raster area");
+        }
+        return g_failed ? 1 : 0;
+    }
+#endif
     for (unsigned i = 0; i < 42; ++i) frame(false);
     const auto invisible = na::native11::Stats();
     expect(!consumer.accepted && invisible.screen_refuted >= 1 && !invisible.screen_confirmed,
-           "an otherwise identical offscreen reader fails the centered screen challenge");
+           "the offscreen reader fails the screen challenge");
     unsigned visible = 0;
     for (unsigned i = 0; i < 46; ++i) visible += frame(true);
     const auto shown = na::native11::Stats();
     expect(shown.screen_confirmed == 1 && consumer.accepted >= 16 && visible == consumer.accepted,
-           "the centered reader carries every accepted result to the display with the side bars intact");
-    std::printf("centered scene: decoy rejected=%llu, screen confirmed=%llu, displayed=%u\n",
+           "every accepted result reaches its intended screen edges");
+    if (through_post) {
+        expect(shown.scaled_compositor_confirmed == 1 && shown.scaled_compositor_refuted &&
+               shown.scaled_compositor_draws >= 2 && shown.scaled_compositor_draws <= visible,
+               "the second challenge identifies the native screen reader among 139 clipped draws");
+        std::printf("post compositor: rejected=%llu confirmed=%llu reached=%llu\n",
+                    (unsigned long long)shown.scaled_compositor_refuted, (unsigned long long)shown.scaled_compositor_confirmed,
+                    (unsigned long long)shown.scaled_compositor_draws);
+        frame(true, true);
+        expect(na::native11::Stats().scaled_compositor_draws == shown.scaled_compositor_draws,
+               "a cleared intermediate cannot supply a current-frame compositor receipt");
+        na::native11::SetScreenCheck(true, false);
+        for (unsigned i = 0; i < 4; ++i) frame(true);
+        expect(na::native11::Stats().scaled_compositor_draws == shown.scaled_compositor_draws,
+               "switching the scale search off stops verified compositor deliveries");
+    }
+    std::printf("%s scene: decoy rejected=%llu, screen confirmed=%llu, displayed=%u\n",
+                through_post ? "postprocessed" : scaled ? "scaled" : "centered",
                 (unsigned long long)shown.screen_refuted, (unsigned long long)shown.screen_confirmed, visible);
     na::native11::Uninstall();
     return g_failed ? 1 : 0;
@@ -2131,8 +2551,17 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool compare_routes = composition_fault || trial_reused_depth || disagreeing_scene || parity_roles ||
         (argc > 1 && std::strcmp(argv[1], "--lit-role-trial") == 0);
     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
+    const bool world_measured = !std::strcmp(arg1, "--world-measured");
+    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
-    const bool camera_off_start = replay_handoff || !std::strcmp(arg1, "--camera-off-start");
+    // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
+    // counts delivered frames from its first call and asks for set-up inside that call.
+    // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
+    const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
+    const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
+    na::first_setup::InlineForTests().store(!first_setup);
+    const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start") ||
+                                  !std::strcmp(arg1, "--camera-off-start-nvidia");
     // One presenter for both APIs, stage 3: live x2 on a DX11 game (proxy chain, native DLAA inputs,
     // HUD-free picture, presenter), 8-bit SDR or FP16 back buffer.
     const bool fg_x2_hdr = argc > 1 && std::strcmp(argv[1], "--fg-x2-fp16") == 0;
@@ -2206,7 +2635,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
     if (fg_x2_hdr) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (fold_measured || overlay_level >= 0 || fg_names) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
+    if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
         unsigned fw = 0, fh = 0;
@@ -2214,7 +2643,17 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     }
 #endif
     const bool centered_scene = argc > 1 && std::strcmp(argv[1], "--centered-scene") == 0;
-    if (centered_scene) g.screen_extra_width = 88;
+    const bool scaled_half = argc > 1 && std::strcmp(argv[1], "--scaled-scene-performance") == 0;
+    const bool scaled_other = argc > 1 && std::strcmp(argv[1], "--scaled-scene-quality") == 0;
+    const bool scaled_post = argc > 1 && std::strcmp(argv[1], "--scaled-scene-post") == 0;
+    const auto configure_screen_extent = [&](Game& fixture) {
+        if (centered_scene) fixture.screen_extra_width = 88;
+        if (scaled_half || scaled_other || scaled_post) {
+            fixture.screen_extra_width = scaled_half ? fixture.w : 160;
+            fixture.screen_extra_height = scaled_half ? fixture.h : 90;
+        }
+    };
+    configure_screen_extent(g);
     bool warp = false;
     const bool screen_warp = argc > 1 && (std::strcmp(argv[1], "--screen-check-warp") == 0 ||
                                          std::strcmp(argv[1], "--adaptive-screen-warp") == 0);
@@ -2223,11 +2662,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool depth_reads = depth_warp || depth_debug || (argc > 1 && std::strcmp(argv[1], "--depth-reads") == 0);
     g.shader_depth = depth_reads;
 #if defined(NA_TEST_NATIVE_DLAA)
+    if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
 #endif
     if (screen_warp || depth_warp || depth_debug || !MakeGame(g, false)) {
         g = Game{};
-        if (centered_scene) g.screen_extra_width = 88;
+        configure_screen_extent(g);
         g.shader_depth = depth_reads;
         if (!MakeGame(g, true, depth_debug)) {
             std::printf("SKIP: no %s DX11 device\n", depth_debug ? "debug-layer" : "WARP");
@@ -2241,7 +2681,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     if (SUCCEEDED(g.device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter))) adapter->GetDesc(&adapter_desc);
     std::printf("device: %ls (%s)\n", adapter_desc.Description, warp ? "WARP" : "hardware");
 #if !defined(NA_TEST_NATIVE_DLAA)
-    if (centered_scene) return CenteredSceneFixture(g);
+    const bool native_post = argc > 1 && std::strcmp(argv[1], "--scaled-scene-native") == 0;
+    if (centered_scene || scaled_other || scaled_half || scaled_post || native_post)
+        return ScreenExtentFixture(g, !centered_scene, scaled_post || native_post);
     if (adaptive || screen_warp || (argc > 1 && std::strcmp(argv[1], "--screen-check") == 0)) return ScreenCheckFixture(g, adaptive, missed_order);
 #endif
 #if defined(NA_TEST_NATIVE_DLAA)
@@ -2294,6 +2736,16 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
            std::strstr(activation, "dx11on12 enabled=0") != nullptr && std::strstr(activation, "wrapped=0") != nullptr,
            "production host installed the native provider exactly once");
     if (g_failed) return 1;
+    if (world_direct || world_post) {
+        const auto result = ScreenExtentFixture(g, true, world_post, true);
+        if (world_measured) {
+            char report[8192]{};
+            na::native_d3d11::FormatStatus(report, sizeof report);
+            expect(std::strstr(report, "camera_setting=0") && std::strstr(report, "measured=0}") == nullptr &&
+                   na::native11::Stats().camera_found == 0, "the physical world uses measured motion with camera discovery disabled");
+        }
+        DeleteFileW(ini.c_str()); std::fflush(stdout); ExitProcess(result || g_failed ? 1 : 0);
+    }
     if (adaptive || rotating_lights) {
         na::j2::SetJitter(true);
         const int result = ScreenCheckFixture(g, adaptive, missed_order, rotating_lights, compare_routes,
@@ -3196,10 +3648,68 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         g_no_camera_phase = 1;
         na::native11::SetJitterRoute(na::native11::JitterRoute::Viewport);
         unsigned raster_samples = 0;
+        if (nvidia_first) na::j2::flow::SetEnabled(true);
+        // NVIDIA's flow first: its vectors feed the measurement on nearly every pair, and none of its
+        // set-up may hold the game's thread. Without the engine (another GPU maker, or a build without
+        // its headers) the AMD search carries on, which is the fallback and no failure here.
+        const auto nvidia_report = [&] {
+            if (!nvidia_first) return;
+            const auto nf = na::j2::flow::GetStats();
+            const auto cf = na::j2::compute_flow::GetStats();
+            std::printf("NVIDIA flow first: available=%u latched=%u pairs=%llu taken=%llu engine_failed=%llu watchdog=%llu abandoned=%llu | measured pairs from NVIDIA=%llu of %llu | \"%s\"\n",
+                        nf.available, nf.latched, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.engine_failed,
+                        (unsigned long long)nf.watchdog_trips, (unsigned long long)nf.abandoned, (unsigned long long)cf.engine_pairs,
+                        (unsigned long long)cf.total_pairs, nf.reason);
+            if (!nf.available) { std::printf("NOTE: NVIDIA's optical flow engine is not available here; the AMD search measured.\n"); return; }
+            expect(!nf.latched && !nf.engine_failed && !nf.watchdog_trips, "NVIDIA's flow engine ran without a failure or a watchdog stop");
+            expect(cf.engine_pairs >= 20 && nf.taken >= 20, "NVIDIA's vectors fed the motion measurement on at least 20 pairs");
+        };
         if (replay_handoff) {
             na::settings::Get().j2_draw_replay.store(1);
             na::settings::Get().j2_replay_budget.store(0);
             na::settings::Get().j2_replay_movers.store(0);
+        }
+        if (first_setup) {
+            // Cort's Crusader Kings III run of 2026-11-27: DLAA's first start did seconds of set-up on the
+            // game's drawing thread and the game stopped drawing. Here the "game" keeps drawing frames
+            // from a cold start; no single DLAA call may hold its thread, and DLAA must then arrive.
+            LARGE_INTEGER hz, start, t0, t1;
+            QueryPerformanceFrequency(&hz); QueryPerformanceCounter(&start);
+            const auto ms_since = [&](const LARGE_INTEGER& from) {
+                LARGE_INTEGER now; QueryPerformanceCounter(&now);
+                return double(now.QuadPart - from.QuadPart) * 1000.0 / double(hz.QuadPart);
+            };
+            double longest_frame_ms = 0, first_delivery_ms = -1;
+            int frames = 0, frames_before = 0;
+            const auto delivered0 = evaluations;
+            while (ms_since(start) < 120000.0 && evaluations < delivered0 + 30) {
+                Pump();
+                QueryPerformanceCounter(&t0);
+                Scene(g.ctx.Get(), g, frames, false, false);
+                Post(g.ctx.Get(), g, true);
+                g.swap->Present(0, 0);
+                QueryPerformanceCounter(&t1);
+                longest_frame_ms = (std::max)(longest_frame_ms, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(hz.QuadPart));
+                ++frames;
+                if (evaluations == delivered0) ++frames_before;
+                else if (first_delivery_ms < 0) first_delivery_ms = ms_since(start);
+            }
+            char wide[8192]{};
+            na::native_d3d11::FormatStatus(wide, sizeof wide);
+            const unsigned long long longest_call = na::native_d3d11::LongestCallMs();
+            std::printf("first set-up beside the game: frames drawn=%d, frames before DLAA=%d, DLAA first delivered after %.0f ms, "
+                        "delivered=%llu, longest wait of the game's thread in one DLAA call=%llu ms, longest whole frame=%.0f ms | %s\n",
+                        frames, frames_before, first_delivery_ms, static_cast<unsigned long long>(evaluations - delivered0), longest_call,
+                        longest_frame_ms, wide);
+            expect(evaluations >= delivered0 + 30, "DLAA arrives after first-time set-up and keeps delivering");
+            expect(frames_before >= 1, "the game drew frames of its own while set-up ran (set-up was not inside the first call)");
+            expect(longest_call < 500, "no DLAA call held the game's thread for half a second (Windows marks a game not responding at 5 s)");
+            expect(longest_frame_ms < 1000.0, "no whole frame took a second during or after first-time set-up");
+            nvidia_report();
+            if (g_failed) std::printf("FAIL: %d first-set-up check(s) failed\n", g_failed);
+            else std::printf("PASS: first-time set-up runs beside the game\n");
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
         }
         for (int frame = 0; frame < 48; ++frame) {
             Pump();
@@ -3236,6 +3746,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         }
         expect(std::strstr(wide, "camera_setting=0") && std::strstr(wide, "measured=0}") == nullptr,
                "the production consumer names camera-independent measured motion");
+        nvidia_report();
         DeleteFileW(ini.c_str());
         std::printf(g_failed ? "FAIL: %d cold-start check(s) failed\n" : "PASS: camera-free cold start with real NGX\n", g_failed);
         std::fflush(stdout);

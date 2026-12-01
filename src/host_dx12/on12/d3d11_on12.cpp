@@ -13,6 +13,7 @@
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
 #include "host_dx12/observe/producers.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -329,7 +330,9 @@ void install_native(ID3D11Device* device)
             // the same step as the DX12 route. This route's samplers follow the bias live (native11/samplers.cpp),
             // so the step is not gated on the DX12 route's live mip engine (it was, and never applied: HoI4,
             // 2026-11-27, applied_bias unchanged at Performance).
-            return na::j2::Enabled() && !na::j2::Paused() ? na::observe::SamplerMipBias() + na::native_d3d11::FoldMipExtra() : 0.f;
+            // The total for the level on screen (settings::LodBias): DLAA -1.00, Quality -1.58, Balanced -2.00,
+            // Performance -2.25, or the number picked in the menu.
+            return na::j2::Enabled() && !na::j2::Paused() ? na::settings::LodBias(na::settings::Get()) : 0.f;
         }, [] { return na::observe::SamplerAfActionWanted(); }))
         note("native DX11 route: the sampler hooks (texture detail / AF) could not be installed");
     // Draw replay: the game's vertex shaders are kept from creation, so a scene draw can be replayed

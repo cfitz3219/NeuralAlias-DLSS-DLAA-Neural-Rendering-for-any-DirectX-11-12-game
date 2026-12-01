@@ -49,19 +49,23 @@ int main() {
     CHECK(s.follow_game_resolution==1);
     CHECK(s.fg_preset==3 && s.dlss_mode==4);
     CHECK(s.xegtao_enabled==1&&s.xegtao_radius_x1000==1250&&s.xegtao_denoise==3&&s.xegtao_falloff==450);
-    // Texture mip bias choice: automatic by default, a chosen total survives save and load, and the
-    // old mip_bias key chooses nothing.
+    // LOD bias: automatic by default and at every launch. A number picked in the menu lasts until the
+    // level changes or the game closes, so a saved one is not taken up again; the old mip_bias key
+    // chooses nothing. Automatic follows the level on screen.
     CHECK(s.j2_texture_detail_x100==na::settings::kTextureDetailAuto && na::settings::DlaaMipBiasX100(s)==-100);
     {wchar_t detail[32]{};GetPrivateProfileStringW(L"j2",L"texture_detail",L"",detail,32,na::settings::UserIniPath());CHECK(!wcscmp(detail,L"auto"));}
-    s.j2_texture_detail_x100=-200;CHECK(na::settings::Save());s.j2_texture_detail_x100=na::settings::kTextureDetailAuto;
+    s.j2_texture_detail_x100=-200;CHECK(na::settings::LodBiasX100(s)==-200);CHECK(na::settings::Save());
     WritePrivateProfileStringW(L"j2",L"mip_bias",L"0.00",na::settings::UserIniPath());
-    na::settings::Load();CHECK(s.j2_texture_detail_x100==-200 && na::settings::DlaaMipBias(s)==-2.f);
+    na::settings::Load();CHECK(s.j2_texture_detail_x100==na::settings::kTextureDetailAuto && na::settings::DlaaMipBias(s)==-1.f);
     WritePrivateProfileStringW(L"j2",L"texture_detail",L"-1.58",na::settings::UserIniPath());
-    na::settings::Load();CHECK(s.j2_texture_detail_x100==-158);
-    WritePrivateProfileStringW(L"j2",L"texture_detail",L"-9",na::settings::UserIniPath());
-    na::settings::Load();CHECK(s.j2_texture_detail_x100==-225);
-    WritePrivateProfileStringW(L"j2",L"texture_detail",L"0",na::settings::UserIniPath());
-    na::settings::Load();CHECK(s.j2_texture_detail_x100==0 && na::settings::DlaaMipBias(s)==0.f);
+    na::settings::Load();CHECK(s.j2_texture_detail_x100==na::settings::kTextureDetailAuto);
+    s.j2_level_shown=0;CHECK(na::settings::LodBiasX100(s)==-100);
+    s.j2_level_shown=1;CHECK(na::settings::LodBiasX100(s)==-158);
+    s.j2_level_shown=3;CHECK(na::settings::LodBiasX100(s)==-200);
+    s.j2_level_shown=2;CHECK(na::settings::LodBiasX100(s)==-225 && na::settings::DlaaMipBiasX100(s)==-100);
+    s.j2_texture_detail_x100=-50;CHECK(na::settings::LodBiasX100(s)==-50); // a hand pick holds at any level
+    s.j2_texture_detail_x100=-900;CHECK(na::settings::LodBiasX100(s)==-225);
+    s.j2_level_shown=0;
     s.j2_texture_detail_x100=na::settings::kTextureDetailAuto;CHECK(na::settings::Save());
     WritePrivateProfileStringW(L"fg",L"preset",L"99",na::settings::UserIniPath());
     na::settings::Load(); CHECK(s.fg_preset==1);

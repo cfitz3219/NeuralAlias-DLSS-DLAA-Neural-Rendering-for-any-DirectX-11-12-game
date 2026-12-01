@@ -378,6 +378,49 @@ int main(int argc,char** argv){
             if(i==0){CHECK(s.total_cuts>0);CHECK(pixel==250);}
             else {CHECK(pixel==47);CHECK(ticket.cut_reset==(i==1));}
         }
+        // Another engine's vectors for the pair (NVIDIA's hardware flow on the between-lists route,
+        // Frame::engine_grid): the AMD search is not run for that pair, the grid is expanded and measured
+        // by the same passes, and it is handed back in the state it came in (the debug layer checks that).
+        {
+            const unsigned gw=(w+7)/8,gh=(h+7)/8,grow=(gw*4+255u)&~255u;
+            auto grid=test::CreateTexture(d.device.Get(),gw,gh,DXGI_FORMAT_R16G16_SINT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+            auto gup=test::CreateBuffer(d.device.Get(),grow*gh,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            const float moved=3.f; // the picture moves 3 px right: current -> previous is -3 px, S10.5 = -96
+            {unsigned char* data=nullptr;REQUIRE(SUCCEEDED(gup->Map(0,nullptr,reinterpret_cast<void**>(&data))));
+             for(unsigned y=0;y<gh;++y){auto* row=reinterpret_cast<int16_t*>(data+size_t(y)*grow);for(unsigned x=0;x<gw;++x){row[x*2]=int16_t(-moved*32.f);row[x*2+1]=0;}}
+             gup->Unmap(0,nullptr);}
+            {D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=gup.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R16G16_SINT,gw,gh,1,grow};
+             b.pResource=grid.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+             auto bar=test::Transition(grid.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON);l.list->ResourceBarrier(1,&bar);}
+            const auto engine_before=cf::GetStats();
+            for(unsigned i=0;i<2;++i){
+                auto scene=total_image(i?moved:0.f,0,0);
+                cf::Frame tf;tf.total=true;tf.frame=6000+i;tf.previous=i?tf.frame-1:0;tf.generation=100;tf.source_generation=100;
+                tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=6000;
+                tf.engine_grid=grid.Get();tf.engine_block=8;tf.engine_scale=1.f; // offered on both; only a pair uses it
+                cf::Tier3 total_tier;auto ticket=cf::Record(l.list.Get(),d.queue.Get(),scene.Get(),depth.Get(),independent,tf,total_tier);
+                REQUIRE(ticket.context);CHECK(ticket.pair==(i!=0));
+                if(i){
+                    REQUIRE(total_tier.total && total_tier.total_valid);
+                    independent.tier1_motion=total_tier.total;independent.tier1_valid=total_tier.total_valid;independent.tier1_valid_flag=true;
+                    na::motion::gpu::Outputs mo{motion.Get(),provenance.Get(),nullptr,w,h};REQUIRE(arbiter.Dispatch(l.list.Get(),independent,mo,0));
+                    copy(motion.Get(),DXGI_FORMAT_R32G32_FLOAT,w*8,read.Get());copy(provenance.Get(),DXGI_FORMAT_R8_UINT,prov_stride,read_prov.Get());
+                }
+                execute();cf::Committed(ticket);reset();
+                if(i){
+                    float* data=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&data))));
+                    REQUIRE(SUCCEEDED(read_prov->Map(0,nullptr,reinterpret_cast<void**>(&tags))));
+                    double err=0;unsigned count=0,estimated=0;
+                    for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){const size_t k=size_t(y)*w+x;
+                        err+=std::hypot(data[k*2]+moved,data[k*2+1]);++count;if(tags[size_t(y)*prov_stride+x]==na::motion::NA_MOTION_ESTIMATED)++estimated;}
+                    read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
+                    const auto s=cf::GetStats();
+                    std::printf("other engine's grid: expected=%.3f error=%.4f estimated=%u/%u engine_pairs=%llu\n",-moved,err/count,estimated,count,
+                        (unsigned long long)(s.engine_pairs-engine_before.engine_pairs));
+                    CHECK(s.engine_pairs==engine_before.engine_pairs+1);CHECK(estimated>count*9/10);CHECK(err/count<.13);
+                }
+            }
+        }
     }
     cf::Reset();CHECK(d.device->GetDeviceRemovedReason()==S_OK);execute();
     if(info){unsigned errors=0;for(UINT64 i=0;i<info->GetNumStoredMessages();++i){

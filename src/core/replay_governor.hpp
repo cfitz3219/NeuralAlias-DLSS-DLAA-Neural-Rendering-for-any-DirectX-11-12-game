@@ -1,0 +1,108 @@
+#pragma once
+// Object motion (draw replay) decides for itself when it runs (Cort 2026-11-28: no menu entry; "shut
+// it off when either optical flow is enough, or framerate drops to 51").
+// One step a second, from three numbers with no game in them:
+//   - the frames the game drew in that second;
+//   - the share of the picture where optical flow could not say how things move (in percent);
+//   - the draws replay currently knows as moving by themselves (core/replay_movers.hpp).
+// Rules:
+//   - replay starts only when flow leaves enough of the picture unmeasured for a few seconds in a row
+//     and the frame rate has room;
+//   - it stops when flow measures nearly all of the picture for a few seconds (flow is enough);
+//   - it stops when the frame rate is at or under the floor for two seconds. After that it rests, and
+//     each such stop makes the rest longer, so a scene replay cannot afford is not tried over and over;
+//   - it stops when replay itself has found nothing moving by itself for ten seconds (a still scene under
+//     a moving camera is already described by the screen's motion), and looks again after a minute;
+//   - a second without a flow measurement counts as "flow is not enough" (there is nothing else to
+//     describe things that move by themselves).
+#include <cstdint>
+
+namespace na::replay_governor {
+
+enum class Why : uint32_t {
+    Starting,   // nothing decided yet, or looking again after a rest
+    FlowShort,  // on: optical flow leaves too much of the picture unmeasured
+    FlowEnough, // off: optical flow measures nearly all of the picture
+    FpsLow,     // off: the frame rate fell to the floor while replay ran (stays the reason through the rest)
+    NothingMoves, // off: replay found nothing moving by itself
+    NoRoom,     // off: flow is short, but the frame rate is too near the floor to start
+};
+
+inline const char* Name(Why w)
+{
+    switch (w) {
+    case Why::FlowShort: return "optical flow leaves too much of the picture unmeasured";
+    case Why::FlowEnough: return "optical flow is enough";
+    case Why::FpsLow: return "frame rate at or under the floor";
+    case Why::NothingMoves: return "nothing on screen moves by itself";
+    case Why::NoRoom: return "frame rate too near the floor to start";
+    default: return "starting";
+    }
+}
+
+struct Params {
+    uint32_t fps_floor = 51;      // at or under this for `fps_seconds` while on: stop
+    uint32_t fps_room = 56;       // at least this to start
+    uint32_t fps_seconds = 2;
+    uint32_t short_pct = 8;       // unmeasured share that calls for replay
+    uint32_t enough_pct = 4;      // unmeasured share at or under which flow is enough
+    uint32_t short_seconds = 3;
+    uint32_t enough_seconds = 5;
+    uint32_t first_rest = 30;     // seconds off after a frame-rate stop
+    uint32_t longest_rest = 480;
+    uint32_t still_seconds = 10;  // on with no mover for this long: stop
+    uint32_t still_rest = 60;     // and look again after this
+};
+
+class Governor {
+public:
+    explicit Governor(const Params& p = {}) : p_(p) {}
+    // One second. `unmeasured_pct` < 0: no flow measurement in that second. `movers` < 0: not known.
+    // Returns true when the
+    // decision or its reason changed (the caller logs it).
+    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1)
+    {
+        const bool was_on = on_;
+        const Why was = why_;
+        const uint32_t share = unmeasured_pct < 0 ? 100u : uint32_t(unmeasured_pct);
+        short_run_ = share >= p_.short_pct ? short_run_ + 1 : 0;
+        enough_run_ = share <= p_.enough_pct ? enough_run_ + 1 : 0;
+        if (on_) {
+            low_run_ = fps <= p_.fps_floor ? low_run_ + 1 : 0;
+            still_run_ = movers == 0 ? still_run_ + 1 : 0;
+            if (low_run_ >= p_.fps_seconds) {
+                on_ = false; why_ = Why::FpsLow;
+                rest_left_ = rest_ ? rest_ : p_.first_rest;
+                rest_ = rest_left_ * 2 > p_.longest_rest ? p_.longest_rest : rest_left_ * 2;
+                low_run_ = 0; short_run_ = 0; ++fps_stops_;
+            } else if (enough_run_ >= p_.enough_seconds) {
+                on_ = false; why_ = Why::FlowEnough; low_run_ = 0;
+                rest_ = 0; // replay ran without costing the floor: the next frame-rate stop rests the first rest again
+            } else if (still_run_ >= p_.still_seconds) {
+                on_ = false; why_ = Why::NothingMoves; low_run_ = 0; rest_left_ = p_.still_rest;
+            }
+            if (!on_) still_run_ = 0;
+        } else if (rest_left_) {
+            if (!--rest_left_) { short_run_ = 0; why_ = Why::Starting; } // the picture is looked at afresh after the rest
+        } else if (short_run_ >= p_.short_seconds) {
+            if (fps >= p_.fps_room) { on_ = true; why_ = Why::FlowShort; low_run_ = 0; enough_run_ = 0; }
+            else why_ = Why::NoRoom;
+        } else if (enough_run_ >= p_.enough_seconds) {
+            why_ = Why::FlowEnough;
+        }
+        return on_ != was_on || why_ != was;
+    }
+    bool On() const { return on_; }
+    Why Reason() const { return why_; }
+    uint32_t RestLeft() const { return rest_left_; }
+    uint32_t NextRest() const { return rest_ ? rest_ : p_.first_rest; }
+    uint32_t FpsStops() const { return fps_stops_; }
+
+private:
+    Params p_;
+    bool on_ = false;
+    Why why_ = Why::Starting;
+    uint32_t short_run_ = 0, enough_run_ = 0, low_run_ = 0, still_run_ = 0, rest_left_ = 0, rest_ = 0, fps_stops_ = 0;
+};
+
+} // namespace na::replay_governor
