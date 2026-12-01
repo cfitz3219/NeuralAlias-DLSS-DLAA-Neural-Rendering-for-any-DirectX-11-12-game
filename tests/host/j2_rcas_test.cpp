@@ -12,7 +12,8 @@
 #include <vector>
 
 namespace {
-constexpr uint32_t W = 64, H = 16;
+// Partial 16x16 groups exercise the shared tile barrier and edge clamping.
+constexpr uint32_t W = 99, H = 19;
 uint16_t half(float f)
 {
     uint32_t x;
@@ -66,7 +67,12 @@ int main()
         for (uint32_t y = 0; y < H; ++y)
             for (uint32_t x = 0; x < W; ++x) {
                 const uint16_t v = half(scene(x, y)), one = half(float(x % 8) / 8.0f);
-                const uint16_t px[4] = {v, v, v, one};
+                uint16_t px[4] = {v, v, v, one};
+                if (x >= 76) {
+                    px[0] = half(.5f);
+                    px[1] = half(.4375f);
+                    px[2] = half(.375f);
+                }
                 std::memcpy(p + fp.Offset + y * fp.Footprint.RowPitch + x * 8, px, 8);
             }
         up->Unmap(0, nullptr);
@@ -153,7 +159,7 @@ int main()
     const float baseContrast = o[y * W + 25] - o[y * W + 18];
     float previousContrast = baseContrast;
     std::vector<float> maximum;
-    for (uint32_t percent : {100u, 101u, 125u, 150u, 151u, 200u, 0xFFFFFFFFu}) {
+    for (uint32_t percent : {100u, 101u, 112u, 125u, 150u, 151u, 200u, 0xFFFFFFFFu}) {
         REQUIRE(SUCCEEDED(l.alloc->Reset()));
         REQUIRE(SUCCEEDED(l.list->Reset(l.alloc.Get(), nullptr)));
         b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -173,6 +179,12 @@ int main()
             uint16_t rgba[4];
             std::memcpy(rgba, pixels + fp.Offset + yy * fp.Footprint.RowPitch + xx * 8, 8);
             result[yy * W + xx] = single(rgba[0]);
+            if (xx == W - 1 && yy == H - 1) {
+                // A flat muted swatch isolates vibrance from both edge operations.
+                const float amount = float(percent < 150 ? percent : 150) / 150.0f;
+                const float chromaSpan = single(rgba[0]) - single(rgba[2]);
+                CHECK(std::fabs(chromaSpan - .125f * (1 + .045f * amount)) < .00065f);
+            }
             for (int channel = 0; channel < 3; ++channel)
                 CHECK(std::isfinite(single(rgba[channel])) && single(rgba[channel]) >= 0.0f);
             CHECK(rgba[3] == half(float(xx % 8) / 8.0f));

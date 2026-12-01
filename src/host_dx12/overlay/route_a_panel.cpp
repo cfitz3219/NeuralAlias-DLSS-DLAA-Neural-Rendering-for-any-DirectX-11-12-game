@@ -1102,7 +1102,7 @@ void DrawLiveDlaa()
     {
         na::settings::Settings& ss = na::settings::Get();
         int sharp = static_cast<int>(ss.j2_sharpness.load());
-        BeginRow("Sharpness", "Drag to see more of the picture. Move away to bring the menu back. 0% is off, 67% is standard, and 100% gives 2.6 times standard detail gain.", S(220));
+        BeginRow("Sharpness", "Drag to see more of the picture. Move away to bring the menu back. 0% is off. At 67% the base sharpening reaches standard RCAS. Higher settings strengthen edges and add up to 4.5% vibrance to muted colors.", S(220));
         ImGui::SetNextItemWidth(S(220));
         auto& preview = PicturePreview();
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, (std::min)(1.0f, ImGui::GetStyle().Alpha / preview.opacity));
