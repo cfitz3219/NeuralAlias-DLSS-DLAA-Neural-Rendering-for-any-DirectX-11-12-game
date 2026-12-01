@@ -74,6 +74,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("more_open", &more_open_);
     c.Bind("jitter_name", &jitter_name_);
     c.Bind("game", &game_);
+    c.Bind("hint", &hint_);
     // The slider writes here while it is dragged; the program is told at once so the picture follows.
     c.BindFunc("sharpness",
         [this](Rml::Variant& out) { out = sharpness_; },
@@ -196,6 +197,20 @@ void View::Update(const Snapshot& s, const Actions& actions)
         open_stage_ = 2;
     }
     const auto dirty = [this](const char* name) { model_.DirtyVariable(name); };
+    // The foot line explains the control under the pointer, or the one the controller is on.
+    {
+        const auto hint_of = [](Rml::Element* e) {
+            for (; e; e = e->GetParentNode())
+                if (e->HasAttribute("hint")) return e->GetAttribute<Rml::String>("hint", "");
+            return Rml::String();
+        };
+        Rml::String hint = hint_of(context_->GetHoverElement());
+        if (hint.empty()) {
+            Rml::Element* focus = document_->GetFocusLeafNode();
+            if (focus != document_) hint = hint_of(focus);
+        }
+        if (Assign(hint_, hint)) dirty("hint");
+    }
     if (Assign(enabled_, s.enabled)) dirty("enabled");
     if (Assign(state_, static_cast<int>(s.state))) dirty("state");
     if (Assign(word_, Rml::String(s.word))) {

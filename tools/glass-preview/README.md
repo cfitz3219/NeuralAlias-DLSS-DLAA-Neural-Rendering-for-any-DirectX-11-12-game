@@ -28,9 +28,10 @@ The last argument is a comma-separated script:
 |---|---|
 | `open` | the menu was just opened: play the entrance |
 | `t=<seconds>` | run to that time at 120 steps a second and save a picture (`.ppm`) |
-| `level=<n>`, `sharp=<n>`, `fg`, `stop` | change what the program reports (level, sharpness, Frame Generation, stopped by game AA) |
+| `level=<n>`, `sharp=<n>`, `fg`, `stop`, `fold` | change what the program reports (level, sharpness, Frame Generation, stopped by game AA, levels by coarser shading) |
 | `more` | open or close More |
 | `click=<x>:<y>` | press and release the left button there |
+| `hover=<x>:<y>` | move the pointer there |
 | `tab`, `right`, `enter` | keys, as a controller sends them |
 
 At the end it prints which actions the clicks produced and what the document asked of the renderer
