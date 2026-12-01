@@ -86,7 +86,9 @@ float lineContrast(int2 p, float logY, float noise, float depthEdge, out float t
         float distance = j < 2 ? 6.0 : 3.0;
         if ((j & 1) == 0) distance = -distance;
         float2 pos = p + distance * t;
-        float2 profile = float2(alongLine(pos-radius*n, t), alongLine(pos+radius*n, t)) - alongLine(pos, t);
+        // The centre and flanks above establish contrast with smoothing along the line.
+        // One bilinear reading per position checks whether that profile continues here.
+        float2 profile = float2(sampleLog(pos - radius*n), sampleLog(pos + radius*n)) - sampleLog(pos);
         float2 error = abs(profile - (sides - centre));
         worstError = max(worstError, max(error.x, error.y));
         if (worstError >= .67 * tolerance) return 0;
