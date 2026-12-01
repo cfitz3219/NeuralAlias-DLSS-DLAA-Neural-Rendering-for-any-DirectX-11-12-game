@@ -320,3 +320,7 @@ Direct, intermediate, and camera-free native DX11 fixtures each displayed 40 of 
 ### 2026-11-30 UTC | Desktop installer GPU Detector design merged
 
 PR 212 landed on main at 58afe319. Proposal 04 and the desktop installer build plan now cover the first-launch GPU capability dialog, FSR 3/DLSS tabs, real adapter selection, package and game gating and test criteria. The installer remains a plan. No app, rendering backend or game change was part of the handoff. The required Linux and Windows x64 build/test jobs passed on the PR before the final text-only corrections.
+
+### 2026-12-01 - Faster sharpening trial for Fable
+
+[PR 215](https://github.com/cfitz3219/NeuralAliasAbundance/pull/215) contains the guarded, lower-cost verification formula on top of PR 214. Source `bd70ba3a`. The Release fixture passed on RTX 5070 Ti, UHD 770 and WARP. COMMS and WORKLOG record the saved-frame timings, isolated map-lettering differences, and 12-frame grass, bridge and cable measurements. Cort retains live testing.
