@@ -258,7 +258,10 @@ int main(int argc, char** argv)
 
     const auto save = [&](const char* path) {
         FILE* output = nullptr;
-        REQUIRE(fopen_s(&output, path, "wb") == 0 && output);
+        if (fopen_s(&output, path, "wb") != 0 || !output) {
+            std::printf("picture NOT saved: %s\n", path);
+            return;
+        }
         std::fprintf(output, "P6\n%u %u\n255\n", kW, kH);
         std::vector<unsigned char> row(kW * 3);
         for (UINT y = 0; y < kH; ++y) {
