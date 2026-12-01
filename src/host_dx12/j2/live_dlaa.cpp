@@ -2640,12 +2640,8 @@ R"(
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     loadTile(int2(id.xy - tid.xy), lane);
-    // Padded lanes in the compacted path must reach both work-list barriers.
-    bool valid = id.x < w && id.y < h;
-#if NA_RCAS_LOCAL
-    if (!valid) return;
-#endif
-    int2 p = min(int2(id.xy), int2(w-1, h-1));
+    if (id.x >= w || id.y >= h) return;
+    int2 p = int2(id.xy);
     //    b
     //  d e f
     //    h
@@ -2706,8 +2702,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
         o = o - ov + ov * kb / (kb + ov);
         o = o + un - un * kd / (kd + un);
     }
-    float3 outColor = enhanceEdges(inv(o), int2(tid.xy) + kMargin, lane, nz, edge);
-    if (valid) u_out[p] = float4(outColor, alpha);
+    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge), alpha);
 })";
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
@@ -2731,12 +2726,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
         return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    // Integrated GPUs keep the four profile checks in their originating lane.
-    // The discrete path packs the survivors. Query once when creating this device's PSO.
-    D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
-    const bool compact = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))) && !architecture.UMA;
-    const D3D_SHADER_MACRO rcasMacros[] = {{"NA_RCAS_LOCAL", compact ? "0" : "1"}, {nullptr, nullptr}};
-    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", rcasMacros, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
+    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass.root.Get();
