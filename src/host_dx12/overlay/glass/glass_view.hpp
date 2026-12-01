@@ -64,7 +64,7 @@ private:
     void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     int state_ = 0, level_ = 0, sharpness_ = 67;
-    Rml::String word_, reason_, level_word_, game_, jitter_name_, hint_;
+    Rml::String word_, reason_, level_word_, game_, jitter_name_;
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;

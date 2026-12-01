@@ -69,34 +69,14 @@ div { display: block; }
 	to   { decorator: linear-gradient(100deg, #FFFFFF00 100%, #FFFFFF24 117%, #FFFFFF00 134%); }
 }
 
-/* One grid for the whole strip: every caption sits on one line, every control on the line below it. */
 .row {
 	position: relative;
 	display: flex;
-	align-items: flex-end;
-	padding: 0.95em 1.5em 0.8em 1.5em;
+	align-items: center;
+	padding: 1.05em 1.5em;
 }
-.row > div { margin-right: 1.15em; flex-shrink: 0; }
-.row > div.grow { flex-shrink: 1; }
-.row > div.end { margin-right: 0; }
-.box { display: flex; align-items: center; height: 2.7em; }
-/* hairlines part the groups: what it is doing, what you can set, where the rest lives */
-.vr { align-self: stretch; flex: 0 0 1dp; width: 1dp; margin-top: 0.15em; margin-bottom: 0.15em; decorator: linear-gradient(180deg, #FFFFFF00 0%, #FFFFFF26 50%, #FFFFFF00 100%); }
-/* the foot line: says why only when something is not normal (Cort: no explanation while all is well);
-   otherwise it explains the control under the pointer */
-.foot {
-	position: relative;
-	display: flex; align-items: center;
-	margin: 0 1.5em; padding: 0.55em 0 0.7em 0;
-	border-top: 1dp #FFFFFF12;
-	font-size: 0.8em; line-height: 1.3em; color: #A9B4AD;
-}
-.led { flex: 0 0 auto; width: 0.62em; height: 0.62em; margin-right: 0.6em; decorator: image(na-dot); image-color: #9BDBB5; }
-.led.warn { image-color: #E2C685; }
-.led.prep { image-color: #E2C685; animation: 0.8s sine-in-out infinite alternate breathe; }
-.led.off { image-color: #6E756F; }
-.why { flex: 1 0 auto; max-width: 100%; color: #C6CFC8; }
-.hint { flex: 1 1 auto; color: #8E9992; }
+.row > div { margin-right: 1.25em; }
+.row > div.more { margin-right: 0; }
 
 /* each control arrives a little after the one before it */
 .stg { opacity: 0; transform: translateY(0.9em); transition: opacity transform 0.55s cubic-out; }
@@ -107,26 +87,25 @@ div { display: block; }
 #bar.open .d3 { transition: opacity transform 0.55s 0.66s cubic-out; }
 #bar.open .d4 { transition: opacity transform 0.55s 0.73s cubic-out; }
 
-.st { flex: 0 0 11.7em; height: 2.7em; display: flex; align-items: center; }
+.st { flex: 0 0 11.5em; }
 .word {
 	font-weight: 300;
-	font-size: 1.5em;
-	line-height: 1.1em;
-	letter-spacing: 0.015em;
-	white-space: nowrap;
-	color: #E6F6EA;
-	font-effect: glow(0.35em #9BDBB54A);
+	font-size: 1.9em;
+	line-height: 1.05em;
+	letter-spacing: 0.02em;
+	color: #DFF5E6;
+	font-effect: glow(0.5em #9BDBB57A);
 }
-.word.warn { color: #F0DDA8; font-effect: glow(0.35em #E2C6854A); }
+.word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
+.sub { color: #B8C2BB; font-size: 0.9em; line-height: 1.25em; }
 
 .c { flex: 0 0 auto; }
 .grow { flex: 1 1 8em; }
-/* labels are one family everywhere: small, spaced capitals, quiet. Values are plain and brighter. */
-.cap { display: flex; min-height: 1.3em; justify-content: space-between; color: #9FAAA3; font-weight: 500; font-size: 0.66em; letter-spacing: 0.13em; text-transform: uppercase; line-height: 1.3em; margin-bottom: 0.25em; }
-.cap .v { color: #DCE4DD; letter-spacing: 0.04em; }
+.cap { display: flex; justify-content: space-between; color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; margin-bottom: 0.4em; }
+.cap .rw { color: #B7CF97; font-effect: glow(0.4em #B7CF9770); margin-left: 1em; }
 
 /* level selector: the highlight is one element that glides between the choices */
-.seg { position: relative; display: flex; padding: 0.22em; border-radius: 0.8em; background-color: #00000058; border: 1dp #00000000; border-bottom-color: #FFFFFF14; }
+.seg { position: relative; display: flex; padding: 0.28em; border-radius: 0.85em; background-color: #00000058; }
 .seg .hl {
 	position: absolute; left: 0; top: 0; width: 0; height: 0;
 	border-radius: 0.6em;
@@ -141,12 +120,12 @@ div { display: block; }
 }
 .seg .opt {
 	display: block; position: relative;
-	padding: 0.34em 0.62em; line-height: 1.3em;
+	padding: 0.5em 0.7em; line-height: 1.3em;
 	color: #B8C2BB;
 	transition: color 0.25s cubic-out;
 }
 .seg .opt.on { color: #0F1514; font-weight: 500; }
-.seg .opt.na { color: #565B55; }
+.seg .opt.na { color: #62675F; }
 
 /* sharpness slider */
 input.range { display: block; width: 100%; height: 1.5em; }
@@ -164,20 +143,21 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .sw.on .knob { left: 1.55em; }
 .sw.na { opacity: 0.4; }
 /* the main on/off switch: first thing on the strip, larger than the others */
-.pw { flex: 0 0 auto; }
+.pw { flex: 0 0 auto; text-align: center; }
 .row > div.pw { margin-right: 1.1em; }
 .sw.big { width: 3.9em; height: 2.15em; border-radius: 1.08em; }
 .sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
 .sw.big.on .knob { left: 1.98em; }
+.pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
 /* LOD Bias: the total as a number, and a slider to set any total */
 /* LOD Bias: the total as a number. Pressing the number opens a short list of totals above it;
-   choosing one sets it and the list goes away. */
+   choosing one sets it and the list goes away (Cort, 2026-12-01: no slider). */
 .lod { position: relative; }
 .lod.na { opacity: 0.45; }
-.lod .num { min-width: 5.4em; }
+.lod .num { min-width: 5.4em; text-align: center; }
 .lod.open .num { decorator: linear-gradient(180deg, #FFFFFF40 0%, #FFFFFF22 100%); border-top-color: #FFFFFF50; }
 .pop {
-	position: absolute; right: 0; bottom: 2.9em; width: 6.6em; z-index: 5;
+	position: absolute; right: 0; bottom: 2.7em; width: 6.6em; z-index: 5;
 	opacity: 0; transform: translateY(0.5em); pointer-events: none;
 	transition: opacity transform 0.16s cubic-out;
 }
@@ -199,21 +179,16 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 @keyframes breathe { from { opacity: 1; } to { opacity: 0.55; } }
 .word.in0, .word.in1 { animation: 0.22s cubic-out wordin; }
 .word.prep { animation: 0.8s sine-in-out infinite alternate breathe; }
+/* the small word beside a setting (Cort: keep it like this) */
 .rw2 { color: #B7CF97; font-weight: 500; font-size: 0.66em; letter-spacing: 0.13em; text-transform: uppercase; margin-left: 1em; }
 
 .more, .val {
-	padding: 0.42em 0.95em; line-height: 1.3em; border-radius: 0.6em;
+	padding: 0.5em 0.95em; line-height: 1.3em; border-radius: 0.65em;
 	decorator: linear-gradient(180deg, #FFFFFF22 0%, #FFFFFF0C 100%);
 	border: 1dp #FFFFFF00;
 	border-top-color: #FFFFFF30;
-	transition: decorator transform 0.14s cubic-out;
 }
-.more:hover, .val:hover { decorator: linear-gradient(180deg, #FFFFFF38 0%, #FFFFFF1A 100%); }
-/* a press is felt: the button gives a little, then comes back */
-.more:active, .val:active { transform: scale(0.955); decorator: linear-gradient(180deg, #FFFFFF18 0%, #FFFFFF2C 100%); }
-.val.na:active { transform: scale(1); }
-.more.on { decorator: linear-gradient(180deg, #FFFFFF40 0%, #FFFFFF22 100%); border-top-color: #FFFFFF50; }
-.val { min-width: 4.2em; text-align: center; }
+.more:hover, .val:hover { decorator: linear-gradient(180deg, #FFFFFF34 0%, #FFFFFF18 100%); }
 .opt:hover { color: #F2F2EA; }
 .opt.on:hover { color: #0F1514; }
 .opt.na:hover { color: #62675F; }
@@ -226,7 +201,6 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 #sheet.open.debug #main .val, #sheet.open.debug #main input.range { tab-index: none; nav: none; }
 #sheet.open.debug #dbg .val { tab-index: auto; nav: auto; }
 .opt, .sw, input.range { border: 2dp #C7E4CE00; }
-.opt { border-radius: 0.6em; }
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
 
@@ -266,12 +240,10 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 #sheet.open.debug #dbg .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
 .card .shadow { top: -0.6em; bottom: -2em; }
 .card .glass { border-radius: 1.2em; }
-.card .body { position: relative; padding: 0.85em 1.3em 0.55em 1.3em; }
-.card h4 { display: block; font-weight: 500; font-size: 0.66em; letter-spacing: 0.16em; line-height: 1.3em; color: #9FAAA3; margin-bottom: 0.45em; }
-/* rows are one height and parted by hairlines, so both cards line up row for row */
-.rowl { display: flex; align-items: center; justify-content: space-between; height: 2.75em; border-top: 1dp #FFFFFF10; }
-.rowl .val { padding: 0.3em 0.85em; }
-.card .note { border-top: 1dp #FFFFFF10; padding-top: 0.5em; margin-top: 0; font-size: 0.8em; }
+.card .body { position: relative; padding: 1.1em 1.3em; }
+.card h4 { display: block; font-weight: 500; font-size: 0.82em; letter-spacing: 0.12em; color: #B8C2BB; margin-bottom: 0.5em; }
+.rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.38em 0; }
+.rowl .val { padding: 0.35em 0.85em; }
 </style>
 </head>
 <body data-model="na" data-event-mousedown="body_down">
@@ -282,7 +254,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				<div class="shadow"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
-					<div class="rowl" hint="Texture crispness, the game's part included. Automatic until you pick one."><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
+					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
 								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
 								<div class="pop"><div class="shadow"/><div class="glass"/><div class="list">
@@ -290,15 +262,15 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 								</div></div>
 							</div>
 					</div>
-					<div class="rowl" hint="The pattern of tiny camera shifts DLAA builds its picture from."><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
+					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 				</div>
 			</div>
 			<div class="card last">
 				<div class="shadow"/><div class="glass"/>
 				<div class="body">
 					<h4>SUPPORT</h4>
-					<div class="rowl" hint="Capture and diagnose tools."><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
-					<div class="rowl" hint="Closes this menu only. The game keeps running."><span>This menu</span><div class="val" data-event-click="close">Close</div></div>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
+					<div class="rowl"><span>This menu</span><div class="val" data-event-click="close">Close</div></div>
 				</div>
 			</div>
 		</div>
@@ -316,7 +288,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				<div class="body">
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
-					<div class="rowl" hint="Back to Picture detail and Support."><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
 		</div>
@@ -324,38 +296,29 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 	<div id="bar">
 		<div class="shadow"/><div class="glass"/><div class="aura"/><div class="sheen"/>
 		<div class="row">
-			<div class="c pw stg d0" hint="Off shows the game's own picture.">
-				<div class="cap"><span>{{enabled ? 'On' : 'Off'}}</span></div>
-				<div class="box"><div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div></div>
+			<div class="pw stg d0">
+				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
+				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
 			</div>
 			<div class="st stg d0">
 				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
+				<div class="sub" data-if="state != 0">{{reason}}</div>
 			</div>
-			<div class="vr stg d1"/>
-			<div class="c stg d1" hint="DLAA draws every pixel. The other levels draw fewer, for more speed.">
-				<div class="cap"/>
-				<div class="box"><div class="seg" id="seg">
+			<div class="c stg d1">
+				<div class="seg" id="seg">
 					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
-				</div></div>
+				</div>
 			</div>
-			<div class="c grow stg d2" hint="How crisp edges look. At 0 nothing is added.">
-				<div class="cap"><span>Sharpness</span><span class="v">{{sharpness}}%</span></div>
-				<div class="box"><input id="sharp" type="range" min="0" max="100" step="1" data-value="sharpness"/></div>
+			<div class="c grow stg d2">
+				<div class="cap"><span>Sharpness</span><span>{{sharpness}}%</span></div>
+				<input id="sharp" type="range" min="0" max="100" step="1" data-value="sharpness"/>
 			</div>
-			<div class="c stg d3" data-if="fg_offered" hint="Adds one made frame between every two real ones.">
+			<div class="c stg d3" data-if="fg_offered">
 				<div class="cap"><span>Frame Generation</span></div>
-				<div class="box"><div class="sw" data-class-on="fg_on" data-class-na="!fg_can" data-event-click="toggle_fg"><div class="knob"/></div></div>
+				<div class="sw" data-class-on="fg_on" data-class-na="!fg_can" data-event-click="toggle_fg"><div class="knob"/></div>
 			</div>
-			<div class="vr stg d4"/>
-			<div class="end stg d4" hint="Picture detail and support.">
-				<div class="box"><div class="more" data-class-on="more_open" data-event-click="toggle_more">More</div></div>
-			</div>
-		</div>
-		<div class="foot stg d4">
-			<div class="led" data-if="state != 0" data-class-warn="state != 0" data-class-prep="state == 1"/>
-			<span class="why" data-if="state != 0">{{reason}}</span>
-			<span class="hint" data-if="state == 0">{{hint}}</span>
+			<div class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>
 	</div>
 </div>
