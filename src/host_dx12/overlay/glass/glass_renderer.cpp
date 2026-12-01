@@ -509,9 +509,9 @@ bool Renderer::EnsureFrost(uint32_t width, uint32_t height)
     }
     // The read-back copy. Without it the frosted glass still draws; only the colours stay as designed.
     {
-        const D3D12_RESOURCE_DESC small = frost->b.resource->GetDesc();
+        const D3D12_RESOURCE_DESC blurred = frost->b.resource->GetDesc();
         UINT64 bytes = 0;
-        host_.device->GetCopyableFootprints(&small, 0, 1, 0, &frost->footprint, nullptr, nullptr, &bytes);
+        host_.device->GetCopyableFootprints(&blurred, 0, 1, 0, &frost->footprint, nullptr, nullptr, &bytes);
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_READBACK;
         D3D12_RESOURCE_DESC desc{};
@@ -672,13 +672,13 @@ bool Renderer::BlurBackdrop(const Backdrop& backdrop)
         }
         if (f.pending_slot < 0 && (hue_first_ || frames_ % 20 == 0)) {
             change(f.b.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            D3D12_TEXTURE_COPY_LOCATION small{}, memory{};
-            small.pResource = f.b.resource.Get();
-            small.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION picture{}, memory{};
+            picture.pResource = f.b.resource.Get();
+            picture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             memory.pResource = f.readback.Get();
             memory.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             memory.PlacedFootprint = f.footprint;
-            list_->CopyTextureRegion(&memory, 0, 0, 0, &small, nullptr);
+            list_->CopyTextureRegion(&memory, 0, 0, 0, &picture, nullptr);
             change(f.b.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             f.pending_slot = static_cast<int>(slot_index_);
         }

@@ -811,7 +811,7 @@ int copy_family(DXGI_FORMAT f)
     default: return 0;
     }
 }
-std::atomic<uint64_t> g_native_menu_draws{0}, g_native_menu_failures{0};
+std::atomic<uint64_t> g_native_menu_draws{0}, g_native_menu_failures{0}, g_native_menu_backdrops{0};
 
 bool is_native_device(IUnknown* device)
 {
@@ -932,7 +932,10 @@ bool unwrap_native(IDXGISwapChain* sc, ID3D11Device* d11, DXGI_FORMAT format, ID
                 copy_family(picture.Format) && copy_family(picture.Format) == copy_family(back.Format)) {
                 na::native11::OwnWorkScope own;
                 ctx->CopyResource(g_canvas.backdrop.Get(), buffer.Get());
-                if (SUCCEEDED(g_nm.fences->SignalNative(&g_nm.native_done))) borrowed.backdrop = g_nm.backdrop12.Get();
+                if (SUCCEEDED(g_nm.fences->SignalNative(&g_nm.native_done))) {
+                    borrowed.backdrop = g_nm.backdrop12.Get();
+                    g_native_menu_backdrops.fetch_add(1);
+                }
             }
         }
         if (g_nm.native_done && FAILED(g_nm.fences->WaitEffects(g_nm.native_done))) {
@@ -2012,9 +2015,10 @@ int FormatStatus(char* out, size_t capacity)
     int extra = 0;
     if (NativeRoute()) {
         // Native route: provider and handoff state, then the bridge's own counters (requests only).
-        int m = std::snprintf(out, capacity, "native11_route=active installs=%u install_failures=%u menu{draws=%llu failures=%llu} | ",
+        int m = std::snprintf(out, capacity, "native11_route=active installs=%u install_failures=%u menu{draws=%llu game_pictures=%llu failures=%llu} | ",
                               g_native_installs.load(), g_native_install_failures.load(),
                               static_cast<unsigned long long>(g_native_menu_draws.load()),
+                              static_cast<unsigned long long>(g_native_menu_backdrops.load()),
                               static_cast<unsigned long long>(g_native_menu_failures.load()));
         if (m > 0 && static_cast<size_t>(m) < capacity) { out += m; capacity -= static_cast<size_t>(m); extra += m; }
         m = na::native11::FormatStatus(out, static_cast<unsigned long>(capacity));
