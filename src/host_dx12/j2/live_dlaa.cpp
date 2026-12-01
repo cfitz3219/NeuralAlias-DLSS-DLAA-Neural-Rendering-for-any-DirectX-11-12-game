@@ -2640,8 +2640,11 @@ R"(
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     loadTile(int2(id.xy - tid.xy), lane);
-    // Padded lanes must reach both work-list barriers. Only valid lanes write an output.
+    // Padded lanes in the compacted path must reach both work-list barriers.
     bool valid = id.x < w && id.y < h;
+#if NA_RCAS_LOCAL
+    if (!valid) return;
+#endif
     int2 p = min(int2(id.xy), int2(w-1, h-1));
     //    b
     //  d e f
@@ -2728,7 +2731,12 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
         return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
+    // Integrated GPUs keep the four profile checks in their originating lane.
+    // The discrete path packs the survivors. Query once when creating this device's PSO.
+    D3D12_FEATURE_DATA_ARCHITECTURE architecture{};
+    const bool compact = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &architecture, sizeof(architecture))) && !architecture.UMA;
+    const D3D_SHADER_MACRO rcasMacros[] = {{"NA_RCAS_LOCAL", compact ? "0" : "1"}, {nullptr, nullptr}};
+    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", rcasMacros, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass.root.Get();
