@@ -328,3 +328,5 @@ PR 212 landed on main at 58afe319. Proposal 04 and the desktop installer build p
 ### 2026-12-01 - Visual decision tool for the guarded RCAS trial
 
 Cort's native-resolution comparison is ready at `C:\Users\Cort\NeuralAliasAbundance\local\RCAS-Comparison-Viewer\RCAS-Comparison.html`. See COMMS and WORKLOG for the full-frame path, capture provenance, and tested controls. PR 215 remains a trial pending Cort's visual decision.
+
+2026-12-01 — The Sniper cable halo at 75% came from the enhanced sharpening pass darkening the wall several pixels outside a foreground edge. A separate offline depth-aware trial and tested interactive comparison are ready under `local/RCAS-Comparison-Viewer/Cable-Halo-Comparison.html`. See COMMS for timings, held-out results, the source location and the Intel cost. Cort is judging the visual trial before live deployment.
