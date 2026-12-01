@@ -102,6 +102,9 @@ int main(int argc, char** argv)
     g_snapshot.game = "Glass menu test";
     g_snapshot.word = "DLAA";
     g_snapshot.reason = "Full-size picture, rebuilt by DLSS.";
+    g_snapshot.lod_numbers = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
+    g_snapshot.lod = 2;
+    g_snapshot.lod_word = "Applied";
     g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", false}, {"Performance", true}};
     g_snapshot.level = 0;
     g_snapshot.level_word = "Applied";

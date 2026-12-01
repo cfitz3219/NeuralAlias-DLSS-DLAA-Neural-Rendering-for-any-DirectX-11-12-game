@@ -32,6 +32,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         row.RegisterMember("offered", &LevelRow::offered);
     }
     c.RegisterArray<Rml::Vector<LevelRow>>();
+    c.RegisterArray<Rml::Vector<Rml::String>>();
+    c.Bind("lods", &lod_numbers_);
+    c.Bind("lod", &lod_);
+    c.Bind("lod_can", &lod_can_);
+    c.Bind("lod_word", &lod_word_);
     c.Bind("enabled", &enabled_);
     c.Bind("state", &state_);
     c.Bind("word", &word_);
@@ -72,6 +77,12 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.BindEventCallback("toggle_jitter", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.set_jitter_r2) actions_.set_jitter_r2(!jitter_r2_);
+    });
+    c.BindEventCallback("set_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !lod_can_) return;
+        const int i = args[0].Get<int>(-1);
+        if (i < 0 || i >= static_cast<int>(lod_numbers_.size()) || i == lod_) return;
+        if (actions_.set_lod) actions_.set_lod(i);
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
@@ -148,6 +159,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";
         dirty("jitter_name");
+    }
+    if (Assign(lod_, s.lod)) dirty("lod");
+    if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
+    if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
+    bool lods_changed = lod_numbers_.size() != s.lod_numbers.size();
+    for (size_t i = 0; !lods_changed && i < lod_numbers_.size(); ++i) lods_changed = lod_numbers_[i] != s.lod_numbers[i];
+    if (lods_changed) {
+        lod_numbers_.clear();
+        for (const std::string& n : s.lod_numbers) lod_numbers_.push_back(Rml::String(n));
+        dirty("lods");
     }
     bool levels_changed = levels_.size() != s.levels.size();
     for (size_t i = 0; !levels_changed && i < levels_.size(); ++i)

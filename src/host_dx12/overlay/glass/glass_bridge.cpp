@@ -6,6 +6,7 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -102,6 +103,27 @@ void SetFrameGeneration(bool on)
     na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(on ? 1u : 0u));
 }
 
+// LOD Bias: the same numbers and the same steps as the earlier menu's row (route_a_panel.cpp).
+constexpr const char* kLodNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
+constexpr int32_t kLodX100[] = {0, -50, -100, -158, -200, -225};
+constexpr int kLodCount = 6;
+bool LodChooses()
+{
+    return !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0);
+}
+
+void SetLod(int index)
+{
+    if (index < 0 || index >= kLodCount || !LodChooses()) return;
+    na::settings::Settings& st = na::settings::Get();
+    // The level's own number is "automatic"; any other is a hand pick until the level changes.
+    const uint32_t level_now = st.j2_level_shown.load();
+    st.j2_texture_detail_x100.store(kLodX100[index] == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : kLodX100[index]);
+    st.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(st));
+    if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
+    na::eventlog::Emit("glass_menu", "action=lod_bias value=%s", kLodNumbers[index]);
+}
+
 void SetJitterR2(bool r2)
 {
     na::settings::Get().j2_jitter_r2.store(r2 ? 1u : 0u);
@@ -175,6 +197,25 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.level_word.clear();
     }
 
+    // LOD Bias: the number in use (it sets itself per level) and whether it is on screen yet.
+    {
+        const auto ml = na::observe::GetMipLiveStats();
+        s.lod_can = LodChooses();
+        const int32_t in_use = s.lod_can ? na::settings::LodBiasX100(st) : int32_t(ml.want_bias * 100.f - 0.5f);
+        int best = 1 << 30;
+        for (int i = 0; i < kLodCount; ++i) { // a value in between shows as the nearest number
+            const int d = kLodX100[i] > in_use ? kLodX100[i] - in_use : in_use - kLodX100[i];
+            if (d < best) { best = d; s.lod = i; }
+        }
+        if (s.lod_numbers.size() != size_t(kLodCount)) s.lod_numbers.assign(kLodNumbers, kLodNumbers + kLodCount);
+        bool applied = false;
+        if (native11) {
+            const auto bound = na::native11::GetSamplerStats();
+            applied = bound.material_binds && bound.bias <= float(in_use) / 100.f + 0.005f;
+        } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
+        s.lod_word = !s.enabled ? "" : applied ? "Applied" : "Preparing";
+    }
+
     s.fg_offered = na::present::LiveFrameGeneration();
     s.fg_on = st.fg_enabled.load() != 0;
     char why[160]{};
@@ -192,6 +233,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
     a.set_jitter_r2 = &SetJitterR2;
+    a.set_lod = &SetLod;
     a.open_full_menu = open_full_menu;
     a.close = close;
     return a;

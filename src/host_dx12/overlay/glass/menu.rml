@@ -75,7 +75,7 @@ div { display: block; }
 	align-items: center;
 	padding: 1.05em 1.5em;
 }
-.row > div { margin-right: 1.7em; }
+.row > div { margin-right: 1.25em; }
 .row > div.more { margin-right: 0; }
 
 /* each control arrives a little after the one before it */
@@ -87,7 +87,7 @@ div { display: block; }
 #bar.open .d3 { transition: opacity transform 0.55s 0.66s cubic-out; }
 #bar.open .d4 { transition: opacity transform 0.55s 0.73s cubic-out; }
 
-.st { flex: 0 0 13.5em; }
+.st { flex: 0 0 11.5em; }
 .word {
 	font-weight: 300;
 	font-size: 1.9em;
@@ -120,7 +120,7 @@ div { display: block; }
 }
 .seg .opt {
 	display: block; position: relative;
-	padding: 0.5em 0.85em; line-height: 1.3em;
+	padding: 0.5em 0.7em; line-height: 1.3em;
 	color: #B8C2BB;
 	transition: color 0.25s cubic-out;
 }
@@ -142,6 +142,18 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .sw.on { decorator: linear-gradient(180deg, #86B095 0%, #5F8A70 100%); }
 .sw.on .knob { left: 1.55em; }
 .sw.na { opacity: 0.4; }
+/* the main on/off switch: first thing on the strip, larger than the others */
+.pw { flex: 0 0 auto; text-align: center; }
+.row > div.pw { margin-right: 1.1em; }
+.sw.big { width: 3.9em; height: 2.15em; border-radius: 1.08em; }
+.sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
+.sw.big.on .knob { left: 1.98em; }
+.pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
+/* a plain row of choices (no gliding highlight): LOD Bias */
+.seg.plain .opt { padding: 0.3em 0.6em; border-radius: 0.6em; }
+.seg.plain .opt.on { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); }
+.seg.plain.na { opacity: 0.45; }
+.rw2 { color: #B7CF97; font-size: 0.85em; margin-left: 0.8em; }
 
 .more, .val {
 	padding: 0.5em 0.95em; line-height: 1.3em; border-radius: 0.65em;
@@ -157,8 +169,8 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    The ring's room is always there (transparent), so showing it moves nothing. */
 .opt, .sw, .more, .val, input.range { tab-index: auto; nav: auto; }
 /* the cards' controls take the focus only while More is open */
-#sheet .sw, #sheet .val { tab-index: none; nav: none; }
-#sheet.open .sw, #sheet.open .val { tab-index: auto; nav: auto; }
+#sheet .sw, #sheet .val, #sheet .opt { tab-index: none; nav: none; }
+#sheet.open .sw, #sheet.open .val, #sheet.open .opt { tab-index: auto; nav: auto; }
 .opt, .sw, input.range { border: 2dp #C7E4CE00; }
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
@@ -205,7 +217,11 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 			<div class="shadow"/><div class="glass"/>
 			<div class="body">
 				<h4>PICTURE DETAIL</h4>
-				<div class="rowl"><span>NeuralAlias</span><div class="sw" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div></div>
+				<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
+					<div class="seg plain" data-class-na="!lod_can">
+						<div class="opt" data-for="n, i : lods" data-class-on="i == lod" data-event-click="set_lod(i)">{{n}}</div>
+					</div>
+				</div>
 				<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 			</div>
 		</div>
@@ -221,6 +237,10 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 	<div id="bar">
 		<div class="shadow"/><div class="glass"/><div class="aura"/><div class="sheen"/>
 		<div class="row">
+			<div class="pw stg d0">
+				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
+				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
+			</div>
 			<div class="st stg d0">
 				<div class="word" data-class-warn="state != 0">{{word}}</div>
 				<div class="sub">{{reason}}</div>

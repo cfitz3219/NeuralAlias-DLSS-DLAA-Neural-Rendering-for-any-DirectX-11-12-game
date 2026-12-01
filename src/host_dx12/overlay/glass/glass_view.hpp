@@ -50,7 +50,10 @@ private:
     int open_stage_ = 0; // 0 idle, 1 closed class state applied, waits one update before opening
 
     // Bound data
-    bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_on_ = false, more_open_ = false, jitter_r2_ = false;
+    bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
+    int lod_ = 0;
+    Rml::Vector<Rml::String> lod_numbers_;
+    Rml::String lod_word_;
     int state_ = 0, level_ = 0, sharpness_ = 67;
     Rml::String word_, reason_, level_word_, game_, jitter_name_;
     Rml::Vector<LevelRow> levels_;

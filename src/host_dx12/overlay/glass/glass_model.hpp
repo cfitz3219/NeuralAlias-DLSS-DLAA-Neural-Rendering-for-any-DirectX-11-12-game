@@ -30,6 +30,10 @@ struct Snapshot {
     bool fg_can = false;        // it can be switched on now
     bool fg_on = false;
     bool jitter_r2 = false;     // false: Halton
+    std::vector<std::string> lod_numbers; // the LOD Bias choices, e.g. "-1.00"
+    int lod = 0;                // index of the number in use
+    bool lod_can = true;        // false: the number sets itself here and cannot be picked
+    std::string lod_word;       // "Applied", "Preparing" or empty
 };
 
 // What the person asked for. Every member may be null (the harness leaves most of them out).
@@ -40,6 +44,7 @@ struct Actions {
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(bool on) = nullptr;
     void (*set_jitter_r2)(bool r2) = nullptr;
+    void (*set_lod)(int index) = nullptr;
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;
 };

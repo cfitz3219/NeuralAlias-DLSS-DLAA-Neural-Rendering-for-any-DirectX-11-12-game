@@ -143,12 +143,16 @@ int main(int argc, char** argv)
     snap.level = 1;
     snap.level_word = "Upscaled";
     snap.fg_offered = snap.fg_can = snap.fg_on = true;
+    snap.lod_numbers = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
+    snap.lod = 3;
+    snap.lod_word = "Applied";
     static na::glass::Snapshot* g_snap = &snap;
     na::glass::Actions actions;
     actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
     actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
     actions.set_frame_generation = [](bool on) { std::fprintf(stderr, "action: frame generation %d\n", on); g_snap->fg_on = on; };
+    actions.set_lod = [](int i) { std::fprintf(stderr, "action: lod %d\n", i); g_snap->lod = i; };
     actions.set_enabled = [](bool on) { std::fprintf(stderr, "action: enabled %d\n", on); g_snap->enabled = on; };
 
     na::glass::View view;
