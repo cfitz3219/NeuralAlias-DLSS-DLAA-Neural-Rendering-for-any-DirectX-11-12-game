@@ -1568,7 +1568,7 @@ static uint64_t seen=0;char tr[2048];uint64_t n=0;na::j2::NativeTraceResult(tr,s
                     static_cast<unsigned long long>(st.upscaled_frames), st.jitter_phases, st.upscale_note, st.reason);
         CHECK(fake::evals == ev + 1 && st.upscaled_frames == up0 + 1);
         CHECK(st.render_w == W && st.render_h == H && st.out_w == OW && st.out_h == OH);
-        CHECK(st.jitter_phases == 18); // ceil(8 * 1.5^2)
+        CHECK(st.jitter_phases == 20); // Quality (1.5x): core/fold_shading.hpp JitterCycleFor
         CHECK(fake::U(fake::last_create, NVSDK_NGX_Parameter_Width) == W && fake::U(fake::last_create, NVSDK_NGX_Parameter_Height) == H);
         CHECK(fake::U(fake::last_create, NVSDK_NGX_Parameter_OutWidth) == OW && fake::U(fake::last_create, NVSDK_NGX_Parameter_OutHeight) == OH);
         CHECK(fake::I(fake::last_create, NVSDK_NGX_Parameter_PerfQualityValue) == static_cast<int>(na::dlss::Quality::MaxQuality));
