@@ -4,7 +4,7 @@ Written by Claude (Fable), 2026-11-20, at Cort's request: "add to the documentat
 
 **Status: plan only. Nothing here is built, and nothing is to be built until Cort says go.**
 
-This page builds on Astra's approved design, [INSTALLER-CAROUSEL-DESIGN.md](INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and her installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). Her design is unchanged: what the window looks like and how it behaves is hers and Cort's. This page adds what a builder needs on top of it: what to build it with, how to make the carousel smooth, what the program knows about each game, how it uses the installer we already have, and the order to build it in.
+This page builds on Astra's approved design, [INSTALLER-CAROUSEL-DESIGN.md](INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and her installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). The build uses the approved Proposal 04 artwork carousel and includes Cort's GPU Detector and backend tabs. This page specifies the stack, game discovery, GPU checks, install transaction and build order.
 
 A picture version of this plan, with a moving carousel sketch, is linked from the pull request.
 
@@ -23,7 +23,8 @@ flowchart LR
   subgraph NEW["Desktop Installer (new)"]
     S["Scanner<br/>finds games, reads facts"]
     K["Game record<br/>one small file per game"]
-    U["Window<br/>carousel, checkboxes, Go bar"]
+    A["GPU detector<br/>Windows adapters and feature checks"]
+    U["Window<br/>carousel, backend tabs, Go bar"]
   end
   subgraph OLD["Installer we already have"]
     T["Install / Uninstall / Save logs<br/>the same scripts the .cmd files run"]
@@ -35,10 +36,11 @@ flowchart LR
   GC --> S
   C --> S
   S --> K --> U
+  A --> U
   U -- "Go" --> T --> G
 ```
 
-In words: the scanner looks at the PC and writes one small record per game. The window only ever reads those records, so it opens instantly and never waits on a disk. Pressing Go hands the game's folder and exe to the install script we already trust. Nothing about a game is written into program code; it all arrives as data.
+In words: the scanner looks at the PC and writes one small record per game. The window only ever reads those records, so it opens instantly and never waits on a disk. A parallel GPU scan supplies the capability dialog and backend tabs. Pressing Go hands the game, backend and selected features to the existing install transaction. Nothing about a game is written into program code; it all arrives as data.
 
 Three kinds of knowledge feed a game's record, and the record always says which kind a fact is:
 
@@ -148,14 +150,16 @@ The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a 
 **Top to bottom**
 
 1. Header: "NeuralAlias" in Poise Light at the left; "Library" (underlined, current), "Components", "Settings" at the right; a hairline beneath.
-2. Headline, centred: "Your games. Sharper and smoother." in Poise Light. Beneath it: "Bring DLSS, Neural Rendering and Frame Generation to your games."
+2. Below the header, add the **FSR 3** / **DLSS** switch. Then show the centred Poise Light headline "Your games. Sharper and smoother." and the Proposal 04 subline "Bring DLSS, Neural Rendering and Frame Generation to your games."
 3. At the right, above the carousel: the game count ("9 games") and a round Sync button with two circling arrows.
 4. The carousel (below).
 5. The selected game's name in Poise Light, and a small line: "Saved library information · DX12".
 6. Two small square arrow buttons with a counter between them: "05 / 09".
 7. The Go bar: 300 px wide, centred.
-8. One box titled "Installation Options" holding three checkboxes in a row: DLSS, DLSS 5 Neural Rendering, Frame Gen. A feature the game already has is shown ticked and gray with "Already in game" beneath it. Below the box: "1 feature selected".
+8. One box titled "Installation Options" holds the active tab’s three FSR 3 or four DLSS checkboxes. The selected count covers the active tab. See [the feature order and row treatments](INSTALLER-CAROUSEL-DESIGN.md#backend-tabs-and-feature-selection).
 9. Footer hairline with small notes.
+
+The first-run GPU Detector opens over this window and uses its existing palette. The [visual specification](INSTALLER-CAROUSEL-DESIGN.md#first-launch--gpu-detector) shows the exact columns, sizing, strikethroughs and GPU selector.
 
 **Colours** (sampled from the picture)
 
@@ -209,7 +213,8 @@ One record per game, kept as a small file in `%LOCALAPPDATA%\NeuralAlias\library
 | **Is the game running right now** | Asked at the moment Go is pressed | Live |
 | **Our route** (A: game ships DLSS; B: we add it) | Worked out from the facts above | Whenever they change |
 | **Which input provider** (DX12, native DX11, 32-bit with companion) | Worked out from API and 32/64-bit | Same |
-| **What is installed now** | The install receipt our script already writes (`manifest.json`: build, files, 32/64) | After every install or uninstall |
+| **What is installed now** | The install receipt our script already writes (`manifest.json`: build, files, 32/64), extended with the selected backend and feature IDs | After every install or uninstall |
+| **Rendering GPU seen and feature routes exercised** | Runtime device identity, API, driver, feature and status in our own logs | After each run. Invalidate the match on adapter, driver, exe or build changes. |
 | **Final build for this game** | The catalog (below) | When the catalog changes |
 | **Verdict and numbers** (stable or not, DLAA frames, fps) | GameCheck's saved results | After each imported run |
 | **Known caveats** (for example, the game's own temporal AA cannot be turned off) | The catalog | When the catalog changes |
@@ -242,6 +247,55 @@ A checkbox for a feature with no route on this game is shown grayed with its rea
 
 Sync re-reads the launchers and game folders in the background, as approved in the v4 mockup: the arrows spin, and it reports only what it added ("2 new games"). It never blocks the carousel and can be cancelled. Without Sync the program still opens straight from the cache.
 
+## 4a. GPU Detector and backend eligibility
+
+### Offline hardware scan
+
+Run DXGI enumeration in the Tauri Rust worker as soon as Library opens, alongside its game scan. Use `IDXGIFactory6::EnumAdapterByGpuPreference` in high-performance order and `IDXGIAdapter4::GetDesc3` for name, vendor/device/subsystem IDs, adapter LUID, memory and software flags. Reuse the enumeration pattern in `src/app/main.cpp` and the device-to-adapter lookup in `src/host_dx12/overlay/overlay.cpp`. Skip Basic Render/WARP and other software adapters. If DXGI 1.6 is unavailable, use `EnumAdapters1` and the available descriptor fields. An enumeration failure says **GPU detection unavailable** with **Retry**. Leave Go gated pending a result and keep the Library usable.
+
+Use the exact driver-reported name. Get dedicated memory from DXGI and treat unified-memory adapters as shared-memory devices. Never add shared system memory to the VRAM label. Use the LUID to match adapters within a running session. Reconcile across boots with a stable Windows device-instance ID where available. If matching is ambiguous, ask the user to choose the adapter again. Store dismissed first-run state and capability evidence locally, keyed by adapter, driver and feature-manifest revision. Recheck on startup, adapter or driver changes and before Go. Reopen the popup on first successful detection. After dismissal, if the GPU or driver changes, refresh in the background and show a quiet **GPU changed · View compatibility** link instead of interrupting the carousel. The installer works offline. [Microsoft DXGI enumeration](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/nf-dxgi1_6-idxgifactory6-enumadapterbygpupreference) · [DXGI adapter fields](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_6/ns-dxgi1_6-dxgi_adapter_desc3)
+
+On a hybrid PC, use the selected game's last observed rendering adapter when the evidence still matches. Otherwise use the explicitly chosen adapter for the assessment, if set, or the first hardware adapter in Windows' high-performance order. Label the unverified choice **Expected game GPU**. Resolve tab and Go availability against that game's expected adapter. The popup can inspect either adapter on a hybrid PC and uses the name of the adapter being shown. An explicit selector choice updates the Library's expected GPU for games whose renderer has yet to be seen. An Intel iGPU driving the display cannot hide a detected RTX card that renders the game. When the running game's D3D device identifies a different adapter, the runtime rechecks every selected feature on that device before enabling it and reports the mismatch. No automatic backend switch or GPU reassignment.
+
+### Vendor eligibility matrix
+
+The matrix seeds hardware eligibility. Use vendor/device IDs, the shipped SDK's adapter-specific feature queries, and driver results. Model-name strings are presentation. Unknown IDs and failed queries stay unknown with reasons. For NVIDIA, reuse NGX capability checks for the DLAA/Super Resolution route and use the applicable feature-specific check for Frame Generation and Neural Rendering when their runtimes are available. Any explicit driver/runtime rejection takes precedence over the table. Ordinary Frame Generation is the row shown here. [NVIDIA hardware support](https://www.nvidia.com/en-us/geforce/technologies/dlss/#hardware) · [NVIDIA DLSS 5 FAQ](https://www.nvidia.com/en-us/geforce/forums/geforce-graphics-cards/5/583738/dlss-5-faq/)
+
+| Detected GPU | DLAA | DLSS upscaling | NVIDIA Frame Generation | DLSS 5 Neural Rendering |
+|---|---|---|---|---|
+| GeForce RTX 50 series | Supported | Supported | Supported | Supported |
+| GeForce RTX 40 series | Supported | Supported | Supported | Unavailable |
+| GeForce RTX 30 or 20 series | Supported | Supported | Unavailable | Unavailable |
+| GeForce GTX, AMD Radeon, Intel or other confirmed non-RTX | Unavailable | Unavailable | Unavailable | Unavailable |
+| Unknown or other RTX model | Check feature | Check feature | Check feature | Check feature |
+
+FSR 3 is cross-vendor. Use the same temporal upscaler eligibility for AA at native resolution and upscaling. Frame Generation has its own separate qualification. AMD currently lists Radeon RX 590 as the floor for upscaling and RX 5000 as the floor for Frame Generation. Its GPUOpen guidance lists GeForce GTX 10 as an upscaling baseline and recommends its GeForce RTX 20 class or newer for Frame Generation. Use RTX 20 as the default NVIDIA qualification floor for FSR Frame Generation. An older GPU requires explicit project qualification. [AMD Radeon requirements](https://www.amd.com/en/products/graphics/technologies/fidelityfx/super-resolution.html) · [AMD cross-vendor guidance](https://gpuopen.com/news/fsr3-announce/) · [FSR 3 Native AA](https://gpuopen.com/fidelityfx-super-resolution-3/)
+
+| Detected GPU | FSR 3 AA and Upscaling | FSR 3 Frame Generation |
+|---|---|---|
+| Radeon RX 5000 series and newer supported desktop families | Baseline met | Baseline met |
+| Radeon RX 590 | Baseline met | Below current AMD minimum |
+| GeForce RTX 20 series and newer supported families | Baseline met | Recommended floor met |
+| GeForce GTX 10/16 series | Baseline met | Needs explicit qualification |
+| Intel Arc, Intel UHD, Radeon iGPU or other unlisted adapter | Per-adapter API and FSR upscaler probe | Separate FG probe and explicit qualification |
+
+A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
+
+### Decisions shown to the user
+
+| Scope | Result and display |
+|---|---|
+| **GPU and driver** | Supported, unsupported or needs verification per feature. Strike a known block, with the reason. A confirmed non-RTX adapter locks DLSS. Keep an uncertain tab visible while evidence is gathered. Lock either backend only when every feature in it is conclusively blocked by GPU/driver. |
+| **Current NeuralAlias build** | Read the package manifest's shipped feature IDs, qualified routes and their requirements. Show **Unavailable in this build** for absent or disabled features, even on vendor-supported hardware. A tab can still be browsed when the build offers no installable feature there. |
+| **Selected game** | Apply the existing catalog and GameCheck evidence for the selected backend, feature and API. Handle hardware/build blocks before **Already in game** or game caveats. A new game with an eligible route stays yellow. Existing game and safety preflight blocks still take priority over Go. |
+
+### Wiring and acceptance
+
+- Keep one decision result with a reason per feature. The popup and game card read the same result. Go resubmits the current backend and checked feature IDs for validation. Check adapter and driver freshness, offered package features, compatibility and existing preflight rules before changing files. If an option became invalid after selection, stop and explain which option changed. Require a fresh selection before another Go.
+- Continue using the shared manifest transaction. Resolve only the checked IDs for the active provider and their package dependencies. Preserve the prior install on a failed switch and record the successfully installed backend and options in the receipt. Old receipts with no provider are displayed as legacy installs. Change and rollback keep using the existing ownership records. Runtime validates against the actual device before enabling any requested feature.
+- Stage 2 verifies adapter labels, dedicated/shared memory, software filtering, retry and driver-change invalidation, with RTX+Intel, Radeon and older GTX examples. Stage 3 verifies the first-launch popup and all seven rows, column order, keyboard and touch reasons, and the locked DLSS slider. Stage 4 verifies the policy matrix, per-feature build and game reasons, an RTX 3060 Ti showing DLAA/DLSS eligible while striking both NVIDIA Frame Generation and Neural Rendering, plus AMD/Intel and unknown-adapter cases. Stage 5 verifies a forged or stale request is refused before writes, correct provider files are selected, switching failure preserves the previous install, and a real game adapter mismatch disables the unsupported effect.
+- Planning estimate for the added UI and installer work is **2–4 engineering days** once the package manifest and desktop scaffold exist, including the adapter/probe wiring and acceptance checks. Backend delivery and qualifying additional GPUs or games are separate rendering work. No attendance is needed for the design or fixture work. A later UI review on Cort's hybrid PC should take about 10–15 minutes.
+
 ---
 
 ## 5. How it uses the installer we already have
@@ -261,7 +315,7 @@ What has to change in the existing scripts, and no more:
 
 1. **One script for both routes.** Today DX12 packages carry their own `deploy.ps1` and native DX11 uses `deploy-native11.ps1`. Astra's audit (F1) already asks for one parameterised transaction and one release manifest. That work is the foundation for this program and is worth doing even without the window.
 2. **A machine-readable answer.** The script adds one line of structured result (worked, or the exact reason it stopped) so the window can show the same message the log has.
-3. **Feature choice as a parameter.** The three checkboxes become three switches on the script, so "do not install unselected features" is enforced by the installer itself, not by the window.
+3. **Backend and feature choice as parameters.** Pass the active backend and its checked feature IDs to the script. The manifest and transaction enforce the selection and dependencies, with preflight and runtime checks from [section 4a](#4a-gpu-detector-and-backend-eligibility).
 
 **Where builds live.** Each game currently has its own final build. The installer keeps builds in one store on the PC, one folder per build hash with the existing `package.json` (file fingerprints) inside, and installs the build the catalog names for that game. When one build is final for every game, the store simply holds one. The NVIDIA DLSS file is taken from the SDK folder already on Cort's PC, as packages do today; it is never committed.
 
@@ -280,11 +334,11 @@ Each stage ends in something Cort can see or a log he can hand over. No stage st
 | Stage | What is built | Done when |
 |---|---|---|
 | **0. Settle the choices** | Nothing built. Cort says yes or no to Tauri plus a web-page window. The v4 mockup is put into the repo (see open items). Licences confirmed. Astra and Sol agree the record and catalog fields. | Cort's go; mockup in `design/installer/`; one licence table |
-| **1. One install script for any game** | The existing transactions folded into one script with the game as a parameter, a structured result line and the three feature switches (Astra's F1). No window. | For each game with a final build, the new script leaves the game folder identical to today's package, and uninstall restores it exactly. Checked by fingerprints in a log. Plus the four items of section 8a: automatic DirectX choice on every install, one set of safety checks, one home for receipts, and a game offering both DirectX 11 and 12 proven to work on each from one install. |
-| **2. The scanner, as a command with no window** | Finds games across the launchers on the PC and writes the records and a plain report. | On Cort's PC the report lists every installed game with the right folder, every game exe in it, 32/64-bit, DirectX candidates and DLSS/Frame Gen files, flags a game found twice or in a folder that no longer exists, and says why for anything it skipped. The no-game-names check passes in CI. |
-| **3. The carousel, looking only** | The window with real covers, the approved layout, arrows, drag, keys, and type-to-find (section 8b). Go does nothing yet. | The smoothness log from a 100-game spin on Cort's monitor shows **no late frames**, and Cort, seeing it, says it is smooth and matches the mockup. |
-| **4. The Go bar tells the truth** | Records plus catalog plus GameCheck results drive the colour, the hover text and the grayed checkboxes. Still installs nothing. | Every game on the scorecard shows the colour and reason the scorecard gives. A game we have never tried shows yellow "not tried yet", never green. |
-| **5. Go installs** | Go, Uninstall and Save logs call the Stage 1 script. An installed game shows its installed state with Play and Uninstall (section 8b). Home menu shows "Not installed" for unticked features. | Installing from the window gives the same result as the package's `.cmd` for the same build; the game starts with the Home menu showing; Uninstall leaves the game folder as it was. |
+| **1. One install script for any game** | The existing transactions folded into one script with the game as a parameter, a structured result line and backend/feature parameters (Astra's F1). No window. | For each game with a final build, the new script leaves the game folder identical to today's package, and uninstall restores it exactly. Checked by fingerprints in a log. Plus the four items of section 8a: automatic DirectX choice on every install, one set of safety checks, one home for receipts, and a game offering both DirectX 11 and 12 proven to work on each from one install. |
+| **2. The scanner, as a command with no window** | Finds games across the launchers and writes the records and a plain report. Enumerates Windows GPUs and probes capability on the worker. | On Cort's PC the report lists every installed game with the right folder, every game exe in it, 32/64-bit, DirectX candidates and DLSS/Frame Gen files, flags a game found twice or in a folder that no longer exists, and says why for anything it skipped. The no-game-names check passes in CI. |
+| **3. The carousel, looking only** | The window with real covers, the approved layout, arrows, drag, keys and type-to-find (section 8b), plus the first-launch GPU popup and backend tabs. Go does nothing yet. | The smoothness log from a 100-game spin on Cort's monitor shows **no late frames**, and Cort, seeing it, says it is smooth and matches the mockup. |
+| **4. The Go bar tells the truth** | GPU/driver results and the current package manifest join game records, the catalog and GameCheck to drive tab locks, bar states and per-feature reasons. Still installs nothing. | Every game on the scorecard shows the colour and reason the scorecard gives. A game we have never tried shows yellow "not tried yet", never green. |
+| **5. Go installs** | Go, Uninstall and Save logs call the Stage 1 script. Go applies the checked features of the selected backend. An installed game shows its installed state with Play and Uninstall (section 8b). Home menu shows "Not installed" for unticked features. | Installing from the window gives the same result as the package's `.cmd` for the same build; the game starts with the Home menu showing; Uninstall leaves the game folder as it was. |
 | **6. Sync and the round trip** | Sync button; after a play session, saved logs flow into GameCheck and the card's verdict updates. | A new game installed on the PC appears after one Sync. A game never seen before (the Pharaoh test) can be tried from the window with no new code. |
 | **7. One download** | The window, the scanner, the script and the build store packed as a single download built by CI. | Cort installs it once from one file, and the hash shown in the window matches the one in the install log. |
 
@@ -333,4 +387,4 @@ Proposals for Astra and Cort, since the look is theirs. None changes Proposal 04
 - **Installed state.** A game with our program installed shows a small "Installed · build" line under its name. The bar reads **Play**, and a quiet **Uninstall** sits beside the arrows. Ticking a different set of features turns the bar back into **Go** to apply the change. Play starts the game the way the package's `00-PLAY` file does today.
 - **Where the game is.** The small line under the name ("Saved library information · DX12") also carries the folder. Clicking it opens the folder. **Locate manually** is offered there, and automatically when the folder no longer exists or the same game is found in two places.
 - **Finding a game in a big library.** Start typing and the carousel glides to the first match, with the typed letters shown above it. Games are ordered installed first, then most recently played. A dense list view behind the Library tab is left as Cort's choice once he sees Stage 3.
-- **Remembered ticks.** The boxes ticked for a game are kept in its record, so they are as he left them next time.
+- **Remembered ticks.** The boxes ticked for a game are kept in its record per backend, so each tab restores that game's last selection.

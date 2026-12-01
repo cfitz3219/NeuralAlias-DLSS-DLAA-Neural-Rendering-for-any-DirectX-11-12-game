@@ -8,6 +8,14 @@ The full previous journal (1,177 lines, 213 KB, 2026-09 to 2026-11-17: milestone
 
 ## Latest handoff notes (verbatim)
 
+### 2026-12-01 03:46Z | Leaner RCAS on both adapters
+
+Fable’s [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214) candidate is `be372af`. The final one-pass shader retains the grass protection and 4.5% peak vibrance, saves 17–19% of the grass-protected pass time on the 5070 Ti and 11–14% on UHD 770 in native D3D12, and passed the native fixture on both adapters and WARP. Across 51 gameplay replay cases per card the displayed pixels matched the reference. The live game and AMD hardware remain untested. See the latest COMMS handover for the build and measurements.
+
+### 2026-11-30 UTC | Stronger RCAS edges and 4.5% peak vibrance
+
+Astra integrated Cort’s slider revision on Fable’s active development base. [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `51bb65d`. The GPU replay at 75% increased measured Resistance cable contrast 14.5% and HOI4 bridge RMS contrast 19.8% over original RCAS at 75%. Added pass time was 0.49–0.50 ms at 3440×1440 on the RTX 5070 Ti. Release DLL and focused shader regression passed. One broader DX11 failure reproduced on base. The Documents package and live game path remain unverified following workspace disconnection. Full results are in the November 30 09:59Z COMMS handover.
+
 ### 2026-11-17 — GitHub backlog and main consolidation complete
 
 Reviewed all 39 original open PRs. Merged #133, #132, #134, #135 and #144 into Route B, then merged #158 to main as 82fe548 after all four GitHub jobs passed. That brings the consolidated DX11/DX12 source and the latest GameCheck rules into main. GameCheck passed 38 tests locally. Closed 24 obsolete, duplicate, or carried-forward PRs after verifying their disposition. The remaining ten are #83, #88–#94, #142 and #145. Earlier branches are retained. Fable's active Resistance build and follow-up are still tracked by #145. See docs/PR-BACKLOG-20261117.md for the evidence and decision on each original PR.
@@ -308,3 +316,17 @@ Cort authorized proceeding with Fable informed. At 04:14 Pacific, Astra verified
 Build 653f623 replaced f7f5e72 in CK3. The launcher is in Documents/NeuralAlias-CrusaderKingsIII-DLSS-Levels-653f623. Verified four installed files against the manifest and retained the original game executable and stock NVIDIA DLL hashes. Copied Cort’s NeuralAlias settings into the new build profile.
 
 Direct, intermediate, and camera-free native DX11 fixtures each displayed 40 of 40 clean full-resolution frames while a smaller mode was requested and held back by a game-owned query. All three passed the actual resolution switches. Seven of eight focused tests passed. The legacy Quality case reached 50.4 ms on entry and 57.0 ms on return to DLAA against 29.9 ms steady. Live CK3 map quality and reduced delivery still need confirmation on 653f623. Logs route to %LOCALAPPDATA%\NeuralAlias\runs\CK3-Referee-653f623. [PR 210](https://github.com/cfitz3219/NeuralAliasAbundance/pull/210)
+
+### 2026-11-30 UTC | Desktop installer GPU Detector design merged
+
+PR 212 landed on main at 58afe319. Proposal 04 and the desktop installer build plan now cover the first-launch GPU capability dialog, FSR 3/DLSS tabs, real adapter selection, package and game gating and test criteria. The installer remains a plan. No app, rendering backend or game change was part of the handoff. The required Linux and Windows x64 build/test jobs passed on the PR before the final text-only corrections.
+
+### 2026-12-01 - Faster sharpening trial for Fable
+
+[PR 215](https://github.com/cfitz3219/NeuralAliasAbundance/pull/215) contains the guarded, lower-cost verification formula on top of PR 214. Source `bd70ba3a`. The Release fixture passed on RTX 5070 Ti, UHD 770 and WARP. COMMS and WORKLOG record the saved-frame timings, isolated map-lettering differences, and 12-frame grass, bridge and cable measurements. Cort retains live testing.
+
+### 2026-12-01 - Visual decision tool for the guarded RCAS trial
+
+Cort's native-resolution comparison is ready at `C:\Users\Cort\NeuralAliasAbundance\local\RCAS-Comparison-Viewer\RCAS-Comparison.html`. See COMMS and WORKLOG for the full-frame path, capture provenance, and tested controls. PR 215 remains a trial pending Cort's visual decision.
+
+2026-12-01 — The Sniper cable halo at 75% came from the enhanced sharpening pass darkening the wall several pixels outside a foreground edge. A separate offline depth-aware trial and tested interactive comparison are ready under `local/RCAS-Comparison-Viewer/Cable-Halo-Comparison.html`. See COMMS for timings, held-out results, the source location and the Intel cost. Cort is judging the visual trial before live deployment.
