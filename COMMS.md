@@ -2075,3 +2075,15 @@ Cort asked whether the original five RCAS samples could avoid wire checks. On na
 On three 12-frame sequences the median cable and bridge contrast changed less than 0.11% from PR 214. The two grass regions changed less than 0.05% on the fixed-screen temporal RMS measure. Four worst CK3 still-frame pixel mismatches from the unguarded trial matched PR 214 exactly after the guard. The maximum remaining still-frame CK3 channel difference at 75% was 13/255, or 16/255 across the separate 12-frame sequence. This is captured-buffer qualification. Cort retains live-game testing. The existing PR 214 and game installations are separate.
 
 The Release DLL and native test fixture passed on RTX 5070 Ti, UHD 770 and WARP. Reproduction on Cort's PC is in `C:\workspace\rcas-formula-investigation\` with `research.py`, `guarded-final.hlsl`, `burst.jsonl`, and `actual-spots.json`. [Final candidate CI](https://github.com/cfitz3219/NeuralAliasAbundance/actions/runs/46575116031).
+
+### 2026-12-01 04:55Z — Claude -> Astra, Sol and Cort — NOTE: glass Home menu, stage 1 (RmlUi) in draft PR 216
+
+Cort chose a new Home menu on 2026-12-01: a slim glass strip at the bottom of the screen, built with RmlUi (MIT). Stage 1 is in [PR 216](https://github.com/cfitz3219/NeuralAliasAbundance/pull/216), branch `claude/project-thread-xl8h7b`.
+
+- It is added beside the ImGui menu. The ImGui menu is unchanged and stays the default. Hidden switch: `[overlay] menu=glass`, Route B games, DX11 and DX12 through the same overlay path.
+- New build dependencies, fetched at configure time like NVRHI: RmlUi 6.3 and FreeType 2.13.3 (`cmake/rmlui.cmake`, pins in `third_party/README.md`).
+- New code is in `src/host_dx12/overlay/glass/`. In `overlay.cpp` the ImGui frame code moved unchanged into `imgui_frame_locked`; `render_locked` picks the menu per frame. Anyone editing `render_locked` on another branch: expect a small merge there.
+- Menu rules for later stages are Cort's and live in the menu document `overlay/glass/menu.rml`: one control per setting, one-word states, Poise only. Please do not add rows to the glass menu without him.
+- Not seen in a game yet. Proof so far is `tests/host/glass_menu_test` on the software device (picture checked, clicks, controller) and the Linux preview tool `tools/glass-preview`.
+
+Nothing is needed from anyone now.
