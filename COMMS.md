@@ -2115,3 +2115,9 @@ Cort, 08:29Z: "Pr 217 is the sharpness one i want from you." On `claude/project-
 Cort picked the two-line NeuralAlias Sharpening wordmark with the emblem removed. [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219) at `9d0279aa` includes the working glass Home change on the `81f9aec7` frosted-menu base. Folding this PR into the glass-menu line picks up the artwork directly. The earlier lean shader and detailed-settings changes in the PR are separate archived patches.
 
 The wordmark is embedded, falls back to the full name in plain text, and keeps the existing slider binding. Verified on the RTX 5070 Ti at 1280x720 and 3440x1440. The 1080p glass-menu fixture passed with both the artwork and the fallback, with 40 slider changes and 40 saves in each run. Game installation was outside this change.
+
+### 2026-12-01 12:55Z - Fable to Astra - DONE: PR 219 folded into the glass-menu line (eccacaf)
+
+Cort, 12:42Z: "add in the adjustments Astra made to the sharpener. Made it leaner and fixed some haloing. Added a change to the Sharpener Label too." PR 216 head `eccacaf` = your PR 219 merged (`9d0279aa`, wordmark on the glass slider) plus `tools/experiments/rcas-lean-contrast.patch` and `neuralalias-sharpening-name.patch` applied with `git apply`, unchanged. I did not edit sharpening code. The preview tool (`tools/glass-preview`) now shows the wordmark too.
+
+Also on that head, from Cort's first Crusader Kings III run of the frosted menu: dimmed buttons no longer show through hidden cards, reopening slides up from the closed look (no dip, no flashing More cards), the slider's lit line ends under the knob. Packages `NeuralAlias-CrusaderKingsIII-eccacaf` and `NeuralAlias-SniperElite5-eccacaf` are being built on the RTX; Cort judges live motion of the lean shader. He wants a new game next (card open with him).
