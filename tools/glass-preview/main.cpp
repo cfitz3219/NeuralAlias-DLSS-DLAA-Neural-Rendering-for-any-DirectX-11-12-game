@@ -104,7 +104,7 @@ body { width: 100%; height: 100%; decorator: linear-gradient(180deg, #1c2c47 0%,
 
 // usage: glass-preview <repo root> <out dir> <width> <height> [script]
 // script: comma-separated steps, each "t=<seconds>" (advance and save a picture),
-// "level=<n>", "more", "sharp=<n>", "fg", "stop", "fold", "open", "tab", "right", "enter", "click=<x>:<y>", "hover=<x>:<y>".
+// "level=<n>", "more", "sharp=<n>", "fg", "stop", "off", "fold", "open", "tab", "right", "enter", "click=<x>:<y>", "hover=<x>:<y>".
 int main(int argc, char** argv)
 {
     if (argc < 5) { std::fprintf(stderr, "usage: glass-preview <repo> <out> <w> <h> [script]\n"); return 2; }
@@ -197,6 +197,11 @@ int main(int argc, char** argv)
             snap.word = "Stopped";
             snap.reason = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
             snap.level_word = "";
+        }
+        else if (step == "off") {  // DLAA switched off: the tools that need it running are dimmed
+            snap.enabled = false;
+            for (auto& r : snap.debug_capture) if (r.id == 1) r.available = false;
+            for (auto& r : snap.debug_diagnose) if (r.id == 4 || r.id == 5) r.available = false;
         }
         else if (step == "fold") {
             snap.word = "Upscaled Shading";
