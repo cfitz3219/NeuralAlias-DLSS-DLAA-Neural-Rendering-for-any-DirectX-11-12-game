@@ -1,0 +1,205 @@
+// Off-screen preview of the glass Home menu: loads the same menu.rml and glass_view.cpp the game
+// uses, runs them in RmlUi with its stock OpenGL 3 renderer, and writes PPM pictures at chosen
+// times. For designing and checking the menu document without a game or a Windows build.
+// Build and use: see README.md beside this file.
+#include "../../src/host_dx12/overlay/glass/glass_images.hpp"
+#include "../../src/host_dx12/overlay/glass/glass_view.hpp"
+
+#include <RmlUi/Core.h>
+#include <RmlUi_Renderer_GL3.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+extern "C" {
+struct GLFWwindow;
+int glfwInit(void);
+void glfwWindowHint(int hint, int value);
+GLFWwindow* glfwCreateWindow(int w, int h, const char* title, void* monitor, GLFWwindow* share);
+void glfwMakeContextCurrent(GLFWwindow* w);
+void* glfwGetProcAddress(const char* name);
+void glfwTerminate(void);
+void glReadPixels(int x, int y, int w, int h, unsigned format, unsigned type, void* data);
+void glClearColor(float r, float g, float b, float a);
+}
+
+namespace {
+
+double g_time = 0;
+
+struct System final : Rml::SystemInterface {
+    double GetElapsedTime() override { return g_time; }
+    bool LogMessage(Rml::Log::Type type, const Rml::String& message) override
+    {
+        std::fprintf(stderr, "[rmlui %d] %s\n", static_cast<int>(type), message.c_str());
+        return true;
+    }
+};
+
+struct Renderer final : RenderInterface_GL3 {
+    Rml::TextureHandle LoadTexture(Rml::Vector2i& size, const Rml::String& source) override
+    {
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (na::glass::GenerateImage(source.c_str(), rgba, w, h)) {
+            size = {w, h};
+            return GenerateTexture({rgba.data(), rgba.size()}, size);
+        }
+        return RenderInterface_GL3::LoadTexture(size, source);
+    }
+    // What the menu document asks of a renderer, counted, so the game-side renderer's feature
+    // list can be checked against it (printed at exit).
+    int clip_masks = 0, layers = 0, filters = 0, transforms = 0, scissors = 0, textures = 0;
+    std::string shaders;
+    void EnableClipMask(bool enable) override { clip_masks += enable; RenderInterface_GL3::EnableClipMask(enable); }
+    Rml::LayerHandle PushLayer() override { ++layers; return RenderInterface_GL3::PushLayer(); }
+    Rml::CompiledFilterHandle CompileFilter(const Rml::String& name, const Rml::Dictionary& p) override { ++filters; return RenderInterface_GL3::CompileFilter(name, p); }
+    void SetTransform(const Rml::Matrix4f* m) override { transforms += m != nullptr; RenderInterface_GL3::SetTransform(m); }
+    void EnableScissorRegion(bool enable) override { scissors += enable; RenderInterface_GL3::EnableScissorRegion(enable); }
+    Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> d, Rml::Vector2i s) override { ++textures; return RenderInterface_GL3::GenerateTexture(d, s); }
+    Rml::CompiledShaderHandle CompileShader(const Rml::String& name, const Rml::Dictionary& p) override
+    {
+        if (shaders.find(name) == std::string::npos) shaders += name + " ";
+        return RenderInterface_GL3::CompileShader(name, p);
+    }
+};
+
+std::string ReadFile(const std::string& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream s;
+    s << f.rdbuf();
+    return s.str();
+}
+
+void WritePpm(const std::string& path, int w, int h)
+{
+    std::vector<unsigned char> px(static_cast<size_t>(w) * h * 4);
+    glReadPixels(0, 0, w, h, 0x1908 /*GL_RGBA*/, 0x1401 /*GL_UNSIGNED_BYTE*/, px.data());
+    std::ofstream f(path, std::ios::binary);
+    f << "P6\n" << w << " " << h << "\n255\n";
+    for (int y = h - 1; y >= 0; --y)
+        for (int x = 0; x < w; ++x) f.write(reinterpret_cast<const char*>(&px[(static_cast<size_t>(y) * w + x) * 4]), 3);
+}
+
+const char* kBackdrop = R"(<rml><head><style>
+body { width: 100%; height: 100%; decorator: linear-gradient(180deg, #1c2c47 0%, #4d6c8c 32%, #c99a7c 54%, #ecc48f 61%, #6f7f86 76%, #22372f 86%, #101a16 100%); }
+</style></head><body/></rml>)";
+
+} // namespace
+
+// usage: glass-preview <repo root> <out dir> <width> <height> [script]
+// script: comma-separated steps, each "t=<seconds>" (advance and save a picture),
+// "level=<n>", "more", "sharp=<n>", "fg", "stop", "open", "tab", "right", "enter", "click=<x>:<y>".
+int main(int argc, char** argv)
+{
+    if (argc < 5) { std::fprintf(stderr, "usage: glass-preview <repo> <out> <w> <h> [script]\n"); return 2; }
+    const std::string repo = argv[1], out = argv[2];
+    const int w = std::atoi(argv[3]), h = std::atoi(argv[4]);
+    const std::string script = argc > 5 ? argv[5] : "open,t=0.2,t=0.5,t=1.0,t=2.0,more,t=2.6";
+
+    if (!glfwInit()) { std::fprintf(stderr, "no window system\n"); return 1; }
+    glfwWindowHint(0x00022002, 3); glfwWindowHint(0x00022003, 3);   // context 3.3
+    glfwWindowHint(0x00022008, 0x00032001);                         // core profile
+    glfwWindowHint(0x00020004, 0);                                  // not visible
+    GLFWwindow* window = glfwCreateWindow(w, h, "glass-preview", nullptr, nullptr);
+    if (!window) { std::fprintf(stderr, "no OpenGL 3.3 context\n"); return 1; }
+    glfwMakeContextCurrent(window);
+    Rml::String gl_message;
+    if (!RmlGL3::Initialize(&gl_message)) { std::fprintf(stderr, "OpenGL load failed\n"); return 1; }
+
+    System system;
+    Renderer renderer;
+    renderer.SetViewport(w, h);
+    Rml::SetSystemInterface(&system);
+    Rml::SetRenderInterface(&renderer);
+    Rml::Initialise();
+    const char* faces[][2] = {{"design/poise/fonts/Poise-Light.ttf", "300"}, {"assets/fonts/poise/Poise-Regular.ttf", "400"}, {"assets/fonts/poise/Poise-Medium.ttf", "500"}};
+    for (auto& face : faces)
+        Rml::LoadFontFace(repo + "/" + face[0], "Poise", Rml::Style::FontStyle::Normal, static_cast<Rml::Style::FontWeight>(std::atoi(face[1])));
+    Rml::Context* context = Rml::CreateContext("menu", {w, h});
+    context->SetDensityIndependentPixelRatio(static_cast<float>(h < 1440 ? h : 1440) / 1080.0f);
+    if (Rml::ElementDocument* backdrop = context->LoadDocumentFromMemory(kBackdrop)) backdrop->Show();
+
+    na::glass::Snapshot snap;
+    snap.game = "Preview";
+    snap.word = "Upscaled";
+    snap.reason = "Quality. Drawn small, then rebuilt.";
+    snap.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
+    snap.level = 1;
+    snap.level_word = "Upscaled";
+    snap.fg_offered = snap.fg_can = snap.fg_on = true;
+    static na::glass::Snapshot* g_snap = &snap;
+    na::glass::Actions actions;
+    actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
+    actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
+    actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
+    actions.set_frame_generation = [](bool on) { std::fprintf(stderr, "action: frame generation %d\n", on); g_snap->fg_on = on; };
+    actions.set_enabled = [](bool on) { std::fprintf(stderr, "action: enabled %d\n", on); g_snap->enabled = on; };
+
+    na::glass::View view;
+    std::string error;
+    if (!view.Create(context, ReadFile(repo + "/src/host_dx12/overlay/glass/menu.rml"), error)) {
+        std::fprintf(stderr, "menu: %s\n", error.c_str());
+        return 1;
+    }
+
+    const auto frame = [&] {
+        view.Update(snap, actions);
+        context->Update();
+        view.AfterLayout();
+        context->Update();
+        renderer.BeginFrame();
+        renderer.Clear();
+        context->Render();
+        renderer.EndFrame();
+    };
+    frame();
+    int shot = 0;
+    std::stringstream steps(script);
+    std::string step;
+    while (std::getline(steps, step, ',')) {
+        if (step == "open") { view.Opened(); frame(); }
+        else if (step == "more") view.SetMoreOpen(!view.MoreOpen());
+        else if (step == "fg") snap.fg_on = !snap.fg_on;
+        else if (step == "tab") { context->ProcessKeyDown(Rml::Input::KI_TAB, 0); context->ProcessKeyUp(Rml::Input::KI_TAB, 0); }
+        else if (step == "right") { context->ProcessKeyDown(Rml::Input::KI_RIGHT, 0); context->ProcessKeyUp(Rml::Input::KI_RIGHT, 0); }
+        else if (step == "enter") { context->ProcessKeyDown(Rml::Input::KI_RETURN, 0); context->ProcessKeyUp(Rml::Input::KI_RETURN, 0); }
+        else if (step.rfind("click=", 0) == 0) { // click=<x>:<y>
+            const int x = std::atoi(step.c_str() + 6), y = std::atoi(step.c_str() + step.find(':') + 1);
+            context->ProcessMouseMove(x, y, 0); frame();
+            context->ProcessMouseButtonDown(0, 0); frame();
+            context->ProcessMouseButtonUp(0, 0); frame();
+        }
+        else if (step == "stop") {
+            snap.state = na::glass::StateKind::Stopped;
+            snap.word = "Stopped";
+            snap.reason = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
+            snap.level_word = "";
+        }
+        else if (step.rfind("level=", 0) == 0) snap.level = std::atoi(step.c_str() + 6);
+        else if (step.rfind("sharp=", 0) == 0) snap.sharpness = std::atoi(step.c_str() + 6);
+        else if (step.rfind("t=", 0) == 0) {
+            const double until = std::atof(step.c_str() + 2);
+            while (g_time < until) { // 120 steps a second, as a game would drive it
+                g_time += 1.0 / 120.0;
+                frame();
+            }
+            char name[64];
+            std::snprintf(name, sizeof name, "/shot%02d_t%.2f.ppm", shot++, until);
+            WritePpm(out + name, w, h);
+        }
+    }
+    std::fprintf(stderr, "still moving at the end: %s; a control has the focus: %s\n", view.Animating() ? "yes" : "no", view.ControlFocused() ? "yes" : "no");
+    std::fprintf(stderr, "renderer use: clip_masks=%d layers=%d filters=%d transforms=%d scissors=%d textures=%d shaders=[%s]\n",
+                 renderer.clip_masks, renderer.layers, renderer.filters, renderer.transforms, renderer.scissors, renderer.textures, renderer.shaders.c_str());
+    view.Destroy();
+    Rml::Shutdown();
+    RmlGL3::Shutdown();
+    glfwTerminate();
+    return 0;
+}

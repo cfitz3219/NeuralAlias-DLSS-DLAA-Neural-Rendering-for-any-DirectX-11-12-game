@@ -83,6 +83,10 @@ Stats GetStats();
 void SetOpen(bool open);
 // Opt-in local fault receipt for user-owned game testing; never handles a fault.
 void SetMenuDiagnostics(bool enabled);
+// The glass Home menu (overlay/glass), a hidden switch while it is being built: [overlay] menu=glass.
+// Call before the first frame. Off (the default): Home opens the menu it always has.
+void SetGlassMenu(bool wanted);
+uint64_t GlassMenuFrames(); // menu frames the glass menu has drawn (tests, results)
 
 // A63 experiment (Astra's request): ask the game to rebuild its picture
 // pipeline by nudging its window size by one pixel and back a few frames

@@ -209,6 +209,9 @@ na_host_test(capture_test SOURCES capture_test.cpp LIBS host_capture
              ARGS "${CMAKE_CURRENT_BINARY_DIR}/capture-test-out")
 
 na_host_test(overlay_test SOURCES overlay_test.cpp ${NA_UI_RESOURCES} LIBS host_dx12 user32)
+# The glass Home menu drawn by its own renderer on the software device, with clicks; keeps its picture.
+na_host_test(glass_menu_test SOURCES glass_menu_test.cpp ${NA_UI_RESOURCES} LIBS host_glass d3d12 dxgi
+             ARGS "${CMAKE_CURRENT_BINARY_DIR}/glass-menu.ppm")
 na_host_test(overlay_bootstrap_test SOURCES overlay_bootstrap_test.cpp LIBS host_dx12 user32 d3d11)
 # One presenter for both APIs, stage 2: native DX11 chains presented through our D3D12 queue (Off path, bit-exact).
 na_host_test(dx11_proxy_chain_test SOURCES dx11_proxy_chain_test.cpp LIBS host_dx12 user32 d3d11 d3d12 dxgi LABELS gpu)

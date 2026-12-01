@@ -1,0 +1,62 @@
+// The glass menu's document and its behaviour: loads menu.rml into an RmlUi context, keeps its
+// data in step with a Snapshot and turns clicks into Actions. No Direct3D or Windows here.
+#pragma once
+
+#include "glass_model.hpp"
+
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#include <RmlUi/Core/DataModelHandle.h>
+#include <RmlUi/Core/Types.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+#include <string>
+#include <vector>
+
+namespace Rml { class Context; class ElementDocument; class Element; }
+
+namespace na::glass {
+
+class View {
+public:
+    // `rml` is the text of menu.rml. Returns false with `error` set when the document does not load.
+    bool Create(Rml::Context* context, const std::string& rml, std::string& error);
+    void Destroy();
+    // The menu was just opened: play the entrance from the start.
+    void Opened();
+    // Once per menu frame, before Context::Update.
+    void Update(const Snapshot& snapshot, const Actions& actions);
+    // After Context::Update: places the level highlight on the chosen level.
+    void AfterLayout();
+    bool MoreOpen() const { return more_open_; }
+    void SetMoreOpen(bool open);
+    // True while something in the menu is still moving (the host keeps drawing either way; tests use it).
+    bool Animating() const;
+    // A control inside the menu has the keyboard/controller focus.
+    bool ControlFocused() const;
+    bool SliderFocused() const;
+    // The menu's own pointer, for when the game hides the system one. Client pixels.
+    void SetPointer(bool show, float x, float y);
+
+private:
+    struct LevelRow { Rml::String name; bool offered = true; };
+    Rml::Context* context_ = nullptr;
+    Rml::ElementDocument* document_ = nullptr;
+    Rml::DataModelHandle model_;
+    Actions actions_{};
+    int open_stage_ = 0; // 0 idle, 1 closed class state applied, waits one update before opening
+
+    // Bound data
+    bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_on_ = false, more_open_ = false, jitter_r2_ = false;
+    int state_ = 0, level_ = 0, sharpness_ = 67;
+    Rml::String word_, reason_, level_word_, game_, jitter_name_;
+    Rml::Vector<LevelRow> levels_;
+    bool sharpness_dirty_ = false;
+    float hl_left_ = -1, hl_width_ = -1;
+    bool pointer_shown_ = false;
+};
+
+} // namespace na::glass

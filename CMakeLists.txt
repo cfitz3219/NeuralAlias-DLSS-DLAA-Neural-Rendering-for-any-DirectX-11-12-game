@@ -128,6 +128,16 @@ target_compile_definitions(imgui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX IMGUI_DISAB
 target_compile_options(imgui PRIVATE /W3)
 target_link_libraries(imgui PUBLIC d3d12 dxgi d3dcompiler)
 
+# The glass Home menu (hidden switch, [overlay] menu=glass): RmlUi + FreeType, pinned in cmake/rmlui.cmake.
+include(cmake/rmlui.cmake)
+add_library(host_glass STATIC
+  src/host_dx12/overlay/glass/glass_view.cpp
+  src/host_dx12/overlay/glass/glass_renderer.cpp
+  src/host_dx12/overlay/glass/glass_menu.cpp)
+get_target_property(NA_RMLUI_INCLUDES rmlui_core INTERFACE_INCLUDE_DIRECTORIES)
+target_include_directories(host_glass SYSTEM PRIVATE ${NA_RMLUI_INCLUDES}) # their headers are not held to our /W4 /WX
+target_link_libraries(host_glass PUBLIC abundance_options PRIVATE RmlUi::Core d3d12 dxgi d3dcompiler)
+
 add_library(nvapi_headers INTERFACE) # MIT (github.com/NVIDIA/nvapi); runtime is the driver's nvapi64.dll
 target_include_directories(nvapi_headers SYSTEM INTERFACE third_party/nvapi)
 
@@ -229,6 +239,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
   src/host_dx12/overlay/route_a_panel.cpp
+  src/host_dx12/overlay/glass/glass_bridge.cpp
   src/host_dx12/overlay/presenter.cpp
   src/host_dx12/overlay/freeze_watchdog.cpp
   src/host_dx12/fg/camera.cpp
@@ -318,7 +329,7 @@ target_sources(host_dx12 PRIVATE src/host_dx12/native_d3d11/live_dlaa.cpp)
 target_link_libraries(host_dx12 PUBLIC host_native_d3d11_shared host_native11)
 target_include_directories(host_dx12 SYSTEM PRIVATE third_party/nis)
 target_link_libraries(host_dx12
-  PUBLIC abundance_options d3d12ma host_hooking host_native_present host_scale host_settings host_capture host_nvof host_ffx_flow core_gpu imgui nvapi_headers host_dlss host_upscalers host_observe_producers host_scene_scale
+  PUBLIC abundance_options d3d12ma host_glass host_hooking host_native_present host_scale host_settings host_capture host_nvof host_ffx_flow core_gpu imgui nvapi_headers host_dlss host_upscalers host_observe_producers host_scene_scale
          d3d12 dxgi d3dcompiler user32 gdi32 shell32 ole32 bcrypt dbghelp winmm)
 if(NA_HAVE_NGX_SDK)
   target_compile_definitions(host_dx12 PUBLIC NA_HAVE_NGX_SDK)
@@ -421,6 +432,7 @@ endif()
 # Bundle approved typography with each UI module, independent of installer or working directory.
 configure_file(src/host_dx12/overlay/poise.rc.in generated/poise.rc @ONLY)
 set(NA_UI_RESOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/poise.rc")
+set_source_files_properties("${NA_UI_RESOURCES}" PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/overlay/glass/menu.rml")
 add_library(NeuralAliasDXGI SHARED ${NA_UI_RESOURCES} src/runtime/dxgi_proxy.cpp src/runtime/dxgi_proxy.def)
 target_link_libraries(NeuralAliasDXGI PRIVATE host_dx12)
 
