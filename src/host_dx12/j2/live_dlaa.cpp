@@ -2640,8 +2640,9 @@ R"(
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     loadTile(int2(id.xy - tid.xy), lane);
-    if (id.x >= w || id.y >= h) return;
-    int2 p = int2(id.xy);
+    // Padded lanes must reach both work-list barriers. Only valid lanes write an output.
+    bool valid = id.x < w && id.y < h;
+    int2 p = min(int2(id.xy), int2(w-1, h-1));
     //    b
     //  d e f
     //    h
@@ -2702,7 +2703,8 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
         o = o - ov + ov * kb / (kb + ov);
         o = o + un - un * kd / (kd + un);
     }
-    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge), alpha);
+    float3 outColor = enhanceEdges(inv(o), int2(tid.xy) + kMargin, lane, nz, edge);
+    if (valid) u_out[p] = float4(outColor, alpha);
 })";
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
