@@ -1,5 +1,6 @@
 #include "glass_renderer.hpp"
 
+#include "glass_fringe.hpp"
 #include "glass_images.hpp"
 
 #ifdef _MSC_VER
@@ -468,6 +469,9 @@ Rml::CompiledGeometryHandle Renderer::CompileGeometry(Rml::Span<const Rml::Verte
     auto* geometry = new Geometry;
     geometry->vertices.assign(vertices.begin(), vertices.end());
     geometry->indices.assign(indices.begin(), indices.end());
+    // One screen pixel in layout units (the target can be larger than the window's client area).
+    const float pixel = target_w_ && layout_w_ > 0 ? layout_w_ / static_cast<float>(target_w_) : 1.0f;
+    AddSmoothEdge(geometry->vertices, geometry->indices, pixel);
     return reinterpret_cast<Rml::CompiledGeometryHandle>(geometry);
 }
 

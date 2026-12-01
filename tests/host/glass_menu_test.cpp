@@ -44,14 +44,14 @@ void Log(const char* text) { std::printf("menu log: %s\n", text); }
 
 struct Calls {
     int level = -1, levels = 0, sharpness = -1, sharpness_calls = 0, commits = 0, fg = 0, enabled = 0, closes = 0, full = 0;
-    bool level_seen[3] = {};
+    bool level_seen[4] = {};
 } g_calls;
 na::glass::Snapshot g_snapshot;
 
 na::glass::Actions TestActions()
 {
     na::glass::Actions a;
-    a.set_level = [](int i) { g_calls.level = i; ++g_calls.levels; if (i >= 0 && i < 3) g_calls.level_seen[i] = true; g_snapshot.level = i; };
+    a.set_level = [](int i) { g_calls.level = i; ++g_calls.levels; if (i >= 0 && i < 4) g_calls.level_seen[i] = true; g_snapshot.level = i; };
     a.set_sharpness = [](int v) { g_calls.sharpness = v; ++g_calls.sharpness_calls; g_snapshot.sharpness = v; };
     a.commit = [] { ++g_calls.commits; };
     a.set_frame_generation = [](bool on) { ++g_calls.fg; g_snapshot.fg_on = on; };
@@ -102,7 +102,7 @@ int main(int argc, char** argv)
     g_snapshot.game = "Glass menu test";
     g_snapshot.word = "DLAA";
     g_snapshot.reason = "Full-size picture, rebuilt by DLSS.";
-    g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Performance", true}};
+    g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", false}, {"Performance", true}};
     g_snapshot.level = 0;
     g_snapshot.level_word = "Applied";
     g_snapshot.fg_offered = g_snapshot.fg_can = true;
@@ -237,8 +237,9 @@ int main(int argc, char** argv)
         }
     }
     std::printf("clicks: level calls=%d (Quality %d, Performance %d) sharpness calls=%d last=%d commits=%d frame generation=%d\n",
-                g_calls.levels, g_calls.level_seen[1], g_calls.level_seen[2], g_calls.sharpness_calls, g_calls.sharpness, g_calls.commits, g_calls.fg);
-    CHECK(g_calls.level_seen[1] && g_calls.level_seen[2]); // Quality and Performance were reached
+                g_calls.levels, g_calls.level_seen[1], g_calls.level_seen[3], g_calls.sharpness_calls, g_calls.sharpness, g_calls.commits, g_calls.fg);
+    CHECK(g_calls.level_seen[1] && g_calls.level_seen[3]); // Quality and Performance were reached
+    CHECK(!g_calls.level_seen[2]);                         // Balanced is shown greyed out and cannot be picked
     CHECK(g_calls.sharpness_calls > 0 && g_calls.sharpness >= 0 && g_calls.sharpness <= 100);
     CHECK(g_calls.commits > 0);                            // a finished drag is saved
     CHECK(g_calls.fg > 0);

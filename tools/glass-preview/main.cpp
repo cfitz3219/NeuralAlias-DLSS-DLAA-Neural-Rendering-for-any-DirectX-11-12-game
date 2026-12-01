@@ -2,6 +2,7 @@
 // uses, runs them in RmlUi with its stock OpenGL 3 renderer, and writes PPM pictures at chosen
 // times. For designing and checking the menu document without a game or a Windows build.
 // Build and use: see README.md beside this file.
+#include "../../src/host_dx12/overlay/glass/glass_fringe.hpp"
 #include "../../src/host_dx12/overlay/glass/glass_images.hpp"
 #include "../../src/host_dx12/overlay/glass/glass_view.hpp"
 
@@ -50,6 +51,15 @@ struct Renderer final : RenderInterface_GL3 {
             return GenerateTexture({rgba.data(), rgba.size()}, size);
         }
         return RenderInterface_GL3::LoadTexture(size, source);
+    }
+    // The same edge smoothing the game-side renderer applies, so its effect is seen here too.
+    int smoothed = 0;
+    Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> v, Rml::Span<const int> i) override
+    {
+        std::vector<Rml::Vertex> vertices(v.begin(), v.end());
+        std::vector<int> indices(i.begin(), i.end());
+        smoothed += na::glass::AddSmoothEdge(vertices, indices, 1.0f);
+        return RenderInterface_GL3::CompileGeometry({vertices.data(), vertices.size()}, {indices.data(), indices.size()});
     }
     // What the menu document asks of a renderer, counted, so the game-side renderer's feature
     // list can be checked against it (printed at exit).
@@ -195,8 +205,8 @@ int main(int argc, char** argv)
         }
     }
     std::fprintf(stderr, "still moving at the end: %s; a control has the focus: %s\n", view.Animating() ? "yes" : "no", view.ControlFocused() ? "yes" : "no");
-    std::fprintf(stderr, "renderer use: clip_masks=%d layers=%d filters=%d transforms=%d scissors=%d textures=%d shaders=[%s]\n",
-                 renderer.clip_masks, renderer.layers, renderer.filters, renderer.transforms, renderer.scissors, renderer.textures, renderer.shaders.c_str());
+    std::fprintf(stderr, "renderer use: smoothed_meshes=%d clip_masks=%d layers=%d filters=%d transforms=%d scissors=%d textures=%d shaders=[%s]\n",
+                 renderer.smoothed, renderer.clip_masks, renderer.layers, renderer.filters, renderer.transforms, renderer.scissors, renderer.textures, renderer.shaders.c_str());
     view.Destroy();
     Rml::Shutdown();
     RmlGL3::Shutdown();

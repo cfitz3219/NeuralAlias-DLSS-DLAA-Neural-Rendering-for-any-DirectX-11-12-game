@@ -20,8 +20,14 @@ namespace {
 
 // Cort's wording for the one case where the game itself must change (2026-11-22).
 constexpr char kGameAa[] = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
-constexpr const char* kLevelNames[] = {"DLAA", "Quality", "Performance"};
-constexpr uint32_t kLevels = 3;
+// The strip always shows the four levels (Cort 2026-12-01: "Balanced should be seen in both types
+// of upscaling. It just grays out when it falls back to fold"). Upscaling on main today is the fold
+// (shading in blocks), which has no Balanced, so Balanced is shown greyed out. `fold`: the value of
+// j2_fold_mode behind the entry, or -1 when this route cannot give that level.
+struct LevelEntry { const char* name; int fold; };
+constexpr LevelEntry kLevelList[] = {{"DLAA", 0}, {"Quality", 1}, {"Balanced", -1}, {"Performance", 2}};
+constexpr int kLevelCount = 4;
+constexpr int IndexOfFold(uint32_t fold) { return fold == 1 ? 1 : fold >= 2 ? 3 : 0; }
 
 bool Starts(const char* text, const char* prefix) { return std::strncmp(text, prefix, std::strlen(prefix)) == 0; }
 
@@ -38,9 +44,9 @@ void SetEnabled(bool on)
 
 void SetLevel(int index)
 {
-    if (index < 0 || index >= static_cast<int>(kLevels)) return;
-    na::settings::Get().j2_fold_mode.store(static_cast<uint32_t>(index)); // not saved: every launch starts on DLAA
-    na::eventlog::Emit("glass_menu", "action=level value=%s", kLevelNames[index]);
+    if (index < 0 || index >= kLevelCount || kLevelList[index].fold < 0) return;
+    na::settings::Get().j2_fold_mode.store(static_cast<uint32_t>(kLevelList[index].fold)); // not saved: every launch starts on DLAA
+    na::eventlog::Emit("glass_menu", "action=level value=%s", kLevelList[index].name);
 }
 
 void SetSharpness(int percent)
@@ -82,8 +88,8 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     s.levels.clear();
-    for (const char* name : kLevelNames) s.levels.push_back({name, true});
-    s.level = static_cast<int>((std::min)(st.j2_fold_mode.load(), kLevels - 1));
+    for (const LevelEntry& entry : kLevelList) s.levels.push_back({entry.name, entry.fold >= 0});
+    s.level = IndexOfFold(st.j2_fold_mode.load());
 
     // Is DLAA on screen, and which level? Both routes describe it in a sentence today; the strip
     // reduces that to one word and keeps the sentence's reason for the line under it.
@@ -113,9 +119,9 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.state = StateKind::Running;
         s.word = level_on_screen ? "Upscaled Shading" : "DLAA";
         if (s.level == 0 && !level_on_screen) { s.level_word = "Applied"; s.reason = "Full-size picture, rebuilt by DLSS."; }
-        else if (level_on_screen && !level_preparing && Starts(level_text + 11, kLevelNames[s.level])) {
+        else if (level_on_screen && !level_preparing && Starts(level_text + 11, kLevelList[s.level].name)) {
             s.level_word = "Applied";
-            s.reason = std::string(kLevelNames[s.level]) + ": shaded in blocks, rebuilt to full size.";
+            s.reason = std::string(kLevelList[s.level].name) + ": shaded in blocks, rebuilt to full size.";
         } else {
             s.level_word = level_preparing ? "Preparing" : "Waiting";
             s.reason = level_text; // why the asked level is not on screen yet, in the route's own words
