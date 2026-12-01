@@ -104,7 +104,7 @@ body { width: 100%; height: 100%; decorator: linear-gradient(180deg, #1c2c47 0%,
 
 // usage: glass-preview <repo root> <out dir> <width> <height> [script]
 // script: comma-separated steps, each "t=<seconds>" (advance and save a picture),
-// "level=<n>", "more", "sharp=<n>", "fg", "stop", "open", "tab", "right", "enter", "click=<x>:<y>".
+// "level=<n>", "more", "sharp=<n>", "fg", "stop", "fold", "open", "tab", "right", "enter", "click=<x>:<y>", "hover=<x>:<y>".
 int main(int argc, char** argv)
 {
     if (argc < 5) { std::fprintf(stderr, "usage: glass-preview <repo> <out> <w> <h> [script]\n"); return 2; }
@@ -197,6 +197,15 @@ int main(int argc, char** argv)
             snap.word = "Stopped";
             snap.reason = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
             snap.level_word = "";
+        }
+        else if (step == "fold") {
+            snap.word = "Upscaled Shading";
+            snap.reason = "Quality. Drawn full size, shaded in fewer steps.";
+            snap.levels[2].offered = false;
+        }
+        else if (step.rfind("hover=", 0) == 0) { // hover=<x>:<y>
+            context->ProcessMouseMove(std::atoi(step.c_str() + 6), std::atoi(step.c_str() + step.find(':') + 1), 0);
+            frame();
         }
         else if (step.rfind("level=", 0) == 0) snap.level = std::atoi(step.c_str() + 6);
         else if (step.rfind("sharp=", 0) == 0) snap.sharpness = std::atoi(step.c_str() + 6);

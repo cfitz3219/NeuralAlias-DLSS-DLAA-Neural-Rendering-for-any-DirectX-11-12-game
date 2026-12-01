@@ -222,6 +222,8 @@ DWORD WINAPI InitThread(LPVOID)
         wchar_t menu[16] = {};
         GetPrivateProfileStringW(L"overlay", L"menu", L"", menu, 16, g_ini);
         na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
+        // frost=0: the glass menu with plain glass and its designed colours (to compare the cost).
+        na::overlay::SetGlassFrost(GetPrivateProfileIntW(L"overlay", L"frost", 1, g_ini) != 0);
     }
     // A61: Route A services for a DLSS game WITHOUT Streamline (the game loads
     // nvngx_dlss.dll itself and talks to the driver's NGX core directly). The

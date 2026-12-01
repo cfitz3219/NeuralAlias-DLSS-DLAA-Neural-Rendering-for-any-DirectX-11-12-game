@@ -4081,6 +4081,27 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const char* draws = std::strstr(menu_status, "menu{draws=");
     expect(na::overlay::GetStats().open && draws && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= 8 &&
            std::strstr(draws, " failures=0}") != nullptr, "Home is composited repeatedly on native DX11 without failures");
+    {
+        // The glass menu's frosted glass needs the game's picture on this route: the game's context
+        // copies the back buffer into a second shared image before each menu draw.
+        const unsigned long long draws_before = std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10);
+        na::overlay::SetGlassMenu(true);
+        for (unsigned i = 0; i < 30; ++i) { // the change of menu waits for the earlier menu's draws to finish
+            Scene(g.ctx.Get(), g, frame++);
+            Post(g.ctx.Get(), g, true);
+            expect(SUCCEEDED(g.swap->Present(0, 0)), "native Present with Home open and the game's picture handed to the menu");
+            Pump();
+        }
+        na::on12::FormatStatus(menu_status, sizeof menu_status);
+        std::printf("%s\nglass menu frames drawn: %llu\n", menu_status, static_cast<unsigned long long>(na::overlay::GlassMenuFrames()));
+        draws = std::strstr(menu_status, "menu{draws=");
+        const char* pictures = draws ? std::strstr(draws, "game_pictures=") : nullptr;
+        expect(draws && pictures && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= draws_before + 8 &&
+               std::strtoull(pictures + std::strlen("game_pictures="), nullptr, 10) >= 8 && std::strstr(draws, " failures=0}") != nullptr,
+               "the game's picture is handed to the menu on native DX11, frame after frame, without failures");
+        expect(g.device->GetDeviceRemovedReason() == S_OK, "the game's device is still there after the menu read its picture");
+        na::overlay::SetGlassMenu(false);
+    }
     SendMessageW(g.wnd, WM_KEYDOWN, VK_HOME, 1);
     g.swap->Present(0, 0);
     expect(!na::overlay::GetStats().open, "Home closes on the native swap chain");

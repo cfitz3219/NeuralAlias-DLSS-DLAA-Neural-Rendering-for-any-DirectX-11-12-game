@@ -40,6 +40,8 @@ public:
     bool SliderFocused() const;
     // The menu's own pointer, for when the game hides the system one. Client pixels.
     void SetPointer(bool show, float x, float y);
+    // The game's picture is blurred behind the glass this frame: the glass lets it through.
+    void SetFrosted(bool frosted);
 
 private:
     struct LevelRow { Rml::String name; bool offered = true; };
@@ -57,7 +59,11 @@ private:
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
     bool debug_open_ = false;
     int word_flip_ = 0;
+    struct LodOption { int x100 = 0; Rml::String text; };
+    Rml::Vector<LodOption> lod_options_;
+    bool lod_open_ = false;
     void SetLodText();
+    void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     int state_ = 0, level_ = 0, sharpness_ = 67;
     Rml::String word_, reason_, level_word_, game_, jitter_name_;
@@ -65,6 +71,7 @@ private:
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
     bool pointer_shown_ = false;
+    bool frosted_ = false;
 };
 
 } // namespace na::glass

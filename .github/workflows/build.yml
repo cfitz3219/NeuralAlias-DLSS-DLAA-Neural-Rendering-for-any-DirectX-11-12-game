@@ -117,7 +117,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: glass-menu-picture
-          path: build/tests/host/glass-menu.ppm
+          path: build/tests/host/glass-menu*.ppm
           if-no-files-found: warn
       - name: DLAA companion handoff on the software device (informational)
         shell: pwsh

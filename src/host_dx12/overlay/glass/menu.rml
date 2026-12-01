@@ -52,6 +52,18 @@ div { display: block; }
 	border: 1dp #FFFFFF16;
 	border-top-color: #FFFFFF3A;
 }
+/* Frosted glass: the game's picture, blurred, behind the glass (drawn by the game-side renderer).
+   When the game's picture is there the document gets the class "frosted" and the glass lets it
+   through; otherwise the glass stays as dense as before. */
+.frost {
+	position: absolute;
+	left: 0; right: 0; top: 0; bottom: 0;
+	border-radius: 1.3em;
+	display: none;
+	decorator: shader(frost);
+}
+body.frosted .frost { display: block; }
+body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588 100%); border-top-color: #FFFFFF55; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -128,6 +140,10 @@ div { display: block; }
 .seg .opt.na { color: #62675F; }
 
 /* sharpness slider */
+.sharpening-caption { align-items: center; }
+#sharpening-name { color: #DFF5E6; margin-right: 0.45em; }
+#sharpening-name.wordmark { font-family: NeuralAliasSharpening; font-size: 2.25em; line-height: 1em; margin-right: 0.13em; }
+.sharpening-value { flex-shrink: 0; }
 input.range { display: block; width: 100%; height: 1.5em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
 input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
@@ -150,10 +166,29 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .sw.big.on .knob { left: 1.98em; }
 .pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
 /* LOD Bias: the total as a number, and a slider to set any total */
-.lod { display: flex; align-items: center; }
-.lod .num { width: 3.4em; text-align: right; margin-right: 0.9em; color: #DFF5E6; }
-.lod input.range { width: 14em; }
+/* LOD Bias: the total as a number. Pressing the number opens a short list of totals above it;
+   choosing one sets it and the list goes away (Cort, 2026-12-01: no slider). */
+.lod { position: relative; }
 .lod.na { opacity: 0.45; }
+.lod .num { min-width: 5.4em; text-align: center; }
+.lod.open .num { decorator: linear-gradient(180deg, #FFFFFF40 0%, #FFFFFF22 100%); border-top-color: #FFFFFF50; }
+.pop {
+	position: absolute; right: 0; bottom: 2.7em; width: 6.6em; z-index: 5;
+	opacity: 0; transform: translateY(0.5em); pointer-events: none;
+	transition: opacity transform 0.16s cubic-out;
+}
+.lod.open .pop { opacity: 1; transform: translateY(0em); pointer-events: auto; }
+.pop .glass { border-radius: 0.8em; decorator: linear-gradient(180deg, #33423EF6 0%, #141B19FA 100%); }
+.pop .frost { border-radius: 0.8em; }
+body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141B19B8 100%); }
+.pop .shadow { top: -0.6em; bottom: -1.6em; left: -1.2em; right: -1.2em; }
+.pop .list { position: relative; padding: 0.3em; }
+.pi { display: block; padding: 0.3em 0.75em; line-height: 1.3em; border-radius: 0.5em; text-align: right; color: #C6CFC8; border: 2dp #C7E4CE00; tab-index: none; nav: none; }
+.pi:hover { background-color: #FFFFFF1C; color: #F2F2EA; }
+.pi.on { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; font-weight: 500; }
+.pi:focus-visible { border-color: #C7E4CE; }
+#sheet.open #main .lod.open .pi { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .lod.open .pi { tab-index: none; nav: none; }
 .val.na { opacity: 0.4; }
 .val.lit { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; }
 .note { color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; min-height: 1.3em; margin-top: 0.3em; }
@@ -162,7 +197,8 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 @keyframes breathe { from { opacity: 1; } to { opacity: 0.55; } }
 .word.in0, .word.in1 { animation: 0.22s cubic-out wordin; }
 .word.prep { animation: 0.8s sine-in-out infinite alternate breathe; }
-.rw2 { color: #B7CF97; font-size: 0.85em; margin-left: 0.8em; }
+/* the small word beside a setting (Cort: keep it like this) */
+.rw2 { color: #B7CF97; font-weight: 500; font-size: 0.66em; letter-spacing: 0.13em; text-transform: uppercase; margin-left: 1em; }
 
 .more, .val {
 	padding: 0.5em 0.95em; line-height: 1.3em; border-radius: 0.65em;
@@ -222,28 +258,34 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 #sheet.open.debug #dbg .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
 .card .shadow { top: -0.6em; bottom: -2em; }
 .card .glass { border-radius: 1.2em; }
+.card .frost { border-radius: 1.2em; }
 .card .body { position: relative; padding: 1.1em 1.3em; }
 .card h4 { display: block; font-weight: 500; font-size: 0.82em; letter-spacing: 0.12em; color: #B8C2BB; margin-bottom: 0.5em; }
 .rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.38em 0; }
 .rowl .val { padding: 0.35em 0.85em; }
 </style>
 </head>
-<body data-model="na">
+<body data-model="na" data-event-mousedown="body_down">
 <div id="dock">
 	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
 		<div class="deck" id="main">
 			<div class="card">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
-						<div class="lod" data-class-na="!lod_can"><span class="num">{{lod_text}}</span><input id="lod" type="range" min="0" max="300" step="1" data-value="lod"/></div>
+						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
+								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
+								<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
+									<div class="pi" data-for="o : lod_options" data-class-on="o.x100 == lod" data-event-click="pick_lod(o.x100)">{{o.text}}</div>
+								</div></div>
+							</div>
 					</div>
 					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 				</div>
 			</div>
 			<div class="card last">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>SUPPORT</h4>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
@@ -253,7 +295,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 		</div>
 		<div class="deck" id="dbg">
 			<div class="card">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>DEBUG: CAPTURE</h4>
 					<div class="rowl" data-for="it : debug_capture"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
@@ -261,7 +303,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 				</div>
 			</div>
 			<div class="card last">
-				<div class="shadow"/><div class="glass"/>
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
@@ -271,7 +313,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 		</div>
 	</div>
 	<div id="bar">
-		<div class="shadow"/><div class="glass"/><div class="aura"/><div class="sheen"/>
+		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/>
 		<div class="row">
 			<div class="pw stg d0">
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
@@ -279,18 +321,17 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 			</div>
 			<div class="st stg d0">
 				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
-				<div class="sub">{{reason}}</div>
+				<div class="sub" data-if="state != 0">{{reason}}</div>
 			</div>
 			<div class="c stg d1">
-				<div class="cap"><span>Level</span><span class="rw">{{level_word}}</span></div>
 				<div class="seg" id="seg">
 					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
 				</div>
 			</div>
 			<div class="c grow stg d2">
-				<div class="cap"><span>Sharpness</span><span>{{sharpness}}%</span></div>
-				<input id="sharp" type="range" min="0" max="100" step="1" data-value="sharpness"/>
+				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span><span class="sharpening-value">{{sharpness}}%</span></div>
+				<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
 			</div>
 			<div class="c stg d3" data-if="fg_offered">
 				<div class="cap"><span>Frame Generation</span></div>

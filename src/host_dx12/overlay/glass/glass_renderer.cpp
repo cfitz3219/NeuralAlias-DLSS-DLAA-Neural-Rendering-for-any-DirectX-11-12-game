@@ -18,6 +18,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -35,6 +36,7 @@ cbuffer Draw : register(b0) {
     float4x4 g_transform;
     float2 g_translate;
     float2 g_pad;
+    float4 g_tint; // the game's leading hue in degrees; unused; amount 0..1; unused
 };
 cbuffer GradientData : register(b1) {
     int g_func;        // 0 linear, 1 radial, 2 conic, 3..5 the repeating forms
@@ -60,9 +62,31 @@ VsOut VsMain(VsIn input)
     return output;
 }
 
+// The menu is designed in one family of greens. To follow a game, colours in that family take the
+// game's leading hue (keeping a quarter of their own spread, so two-tone controls stay two-tone),
+// with their own saturation and brightness. Whites, greys and the amber of a warning stay as they
+// are. Works on premultiplied colour (hue and saturation do not depend on scale).
+float4 Tint(float4 c)
+{
+    float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn;
+    if (g_tint.z <= 0.0 || d < 1e-4) return c;
+    float h = mx == c.r ? (c.g - c.b) / d : (mx == c.g ? 2.0 + (c.b - c.r) / d : 4.0 + (c.r - c.g) / d);
+    h *= 60.0;
+    if (h < 0.0) h += 360.0;
+    float w = smoothstep(55.0, 72.0, h) * (1.0 - smoothstep(185.0, 205.0, h)) * g_tint.z;
+    if (w <= 0.0) return c;
+    float t = frac((g_tint.x + (h - 120.0) * 0.25) / 360.0) * 6.0;
+    float3 pure = saturate(float3(abs(t - 3.0) - 1.0, 2.0 - abs(t - 2.0), 2.0 - abs(t - 4.0)));
+    float3 r = mx * lerp(float3(1.0, 1.0, 1.0), pure, d / mx);
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    r *= dot(luma, c.rgb) / max(dot(luma, r), 1e-5);
+    r = min(r, max(c.a, mx)); // premultiplied: never brighter than its own coverage
+    return float4(lerp(c.rgb, r, w), c.a);
+}
+
 float4 PsTexture(VsOut input) : SV_TARGET
 {
-    return input.colour * g_texture.Sample(g_sampler, input.uv);
+    return Tint(input.colour * g_texture.Sample(g_sampler, input.uv));
 }
 
 float StopPosition(int i) { return g_stop_positions[i >> 2][i & 3]; }
@@ -90,16 +114,84 @@ float4 PsGradient(VsOut input) : SV_TARGET
     float4 colour = g_stop_colors[0];
     for (int i = 1; i < g_num_stops; i++)
         colour = lerp(colour, g_stop_colors[i], smoothstep(StopPosition(i - 1), StopPosition(i), t));
-    return input.colour * colour;
+    return Tint(input.colour * colour);
 }
 )hlsl";
+
+// Frosted glass. Separate source: its constants share register b1 with the gradient's.
+const char kPostSource[] = R"hlsl(
+cbuffer Post : register(b1) {
+    float2 p_texel;  // shrink, blur: one texel of the picture being read. frost: 1 / the render target's size
+    float2 p_step;   // shrink: tap offset in texels. blur: the direction, in texels
+    float4 p_pad;
+};
+Texture2D g_texture : register(t0);
+SamplerState g_clamp : register(s1);
+
+struct FullOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
+FullOut VsFull(uint id : SV_VertexID)
+{
+    FullOut output;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    output.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    output.uv = uv;
+    return output;
+}
+
+// Four bilinear taps: with p_step = 1 a 4x4 box (to a quarter), with 0.5 a soft 2x2 (to a half).
+float4 PsDown(FullOut input) : SV_TARGET
+{
+    float2 o = p_texel * p_step;
+    float4 c = g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, -o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, -o.y), 0) +
+               g_texture.SampleLevel(g_clamp, input.uv + float2(-o.x, o.y), 0) + g_texture.SampleLevel(g_clamp, input.uv + float2(o.x, o.y), 0);
+    return float4(c.rgb * 0.25, 1.0);
+}
+
+// A 9-texel Gaussian in 5 bilinear taps, along p_step.
+float4 PsBlur(FullOut input) : SV_TARGET
+{
+    float2 d = p_texel * p_step;
+    float3 c = g_texture.SampleLevel(g_clamp, input.uv, 0).rgb * 0.2270270270;
+    c += (g_texture.SampleLevel(g_clamp, input.uv + d * 1.3846153846, 0).rgb + g_texture.SampleLevel(g_clamp, input.uv - d * 1.3846153846, 0).rgb) * 0.3162162162;
+    c += (g_texture.SampleLevel(g_clamp, input.uv + d * 3.2307692308, 0).rgb + g_texture.SampleLevel(g_clamp, input.uv - d * 3.2307692308, 0).rgb) * 0.0702702703;
+    return float4(c, 1.0);
+}
+
+// The blurred picture at this pixel's own place on the screen, whatever the element's transform.
+struct VsOut { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; };
+float4 PsFrost(VsOut input) : SV_TARGET
+{
+    float3 c = g_texture.SampleLevel(g_clamp, input.position.xy * p_texel, 0).rgb;
+    return float4(c, 1.0) * input.colour;
+}
+)hlsl";
+
+struct PostConstants { // b1 in kPostSource
+    float texel[2];
+    float step[2];
+    float pad[4];
+};
+constexpr int kFrostFunc = 100; // Gradient::constants.func of `decorator: shader(frost)`
+
+// Formats that can be copied into one another (the render target's view format and the picture's own).
+int FormatFamily(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 1;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 2;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return 3;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: return 4;
+    default: return 0;
+    }
+}
 
 struct DrawConstants { // b0, as root constants
     float transform[16];
     float translate[2];
     float pad[2];
+    float tint[4];
 };
-static_assert(sizeof(DrawConstants) == 80, "root constants: 20 values");
+static_assert(sizeof(DrawConstants) == 96, "root constants: 24 values");
 
 struct GradientConstants { // b1
     int32_t func;
@@ -125,10 +217,10 @@ void Multiply(const float* a, const float* b, float* out)
     std::memcpy(out, r, sizeof r);
 }
 
-bool CompileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& out, std::string& error)
+bool CompileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& out, std::string& error, bool post = false)
 {
     ComPtr<ID3DBlob> messages;
-    const HRESULT hr = D3DCompile(kShaderSource, sizeof(kShaderSource) - 1, "NeuralAlias glass menu", nullptr, nullptr, entry, target,
+    const HRESULT hr = D3DCompile(post ? kPostSource : kShaderSource, (post ? sizeof(kPostSource) : sizeof(kShaderSource)) - 1, "NeuralAlias glass menu", nullptr, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &messages);
     if (SUCCEEDED(hr)) return true;
     error = std::string("menu shader ") + entry + " did not compile";
@@ -154,6 +246,24 @@ struct Renderer::Texture {
 
 struct Renderer::Gradient {
     GradientConstants constants{};
+};
+
+// The game's picture, copied (grab), shrunk to a quarter (a) and an eighth (b), blurred between b and c.
+struct Renderer::Frost {
+    struct Image {
+        ComPtr<ID3D12Resource> resource;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{}, rtv{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        uint32_t w = 0, h = 0;
+    };
+    Image grab, a, b, c;
+    ComPtr<ID3D12DescriptorHeap> rtv_heap;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    // `b` copied to memory now and then, to find the game's leading colour.
+    ComPtr<ID3D12Resource> readback;
+    uint8_t* readback_mapped = nullptr;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    int pending_slot = -1; // the frame slot whose draw holds the copy; read when that slot is handed back
 };
 
 Renderer::Renderer() = default;
@@ -193,12 +303,19 @@ void Renderer::Destroy()
     slot_ = nullptr;
     for (Texture* t : released_) FreeTexture(t);
     released_.clear();
+    for (Frost* f : frost_released_) FreeFrost(f);
+    frost_released_.clear();
+    if (frost_) { FreeFrost(frost_); frost_ = nullptr; }
+    frost_ready_ = false;
     if (white_) { FreeTexture(white_); white_ = nullptr; }
     for (Slot& s : slots_)
         if (s.buffer && s.mapped) s.buffer->Unmap(0, nullptr);
     slots_.clear();
     pso_texture_.Reset();
     pso_gradient_.Reset();
+    pso_frost_.Reset();
+    pso_down_.Reset();
+    pso_blur_.Reset();
     root_.Reset();
     upload_list_.Reset();
     upload_allocator_.Reset();
@@ -216,11 +333,15 @@ bool Renderer::Reconfigure(DXGI_FORMAT format, uint32_t slots, std::string& erro
             if (s.buffer && s.mapped) s.buffer->Unmap(0, nullptr);
         slots_.assign(slots, {});
         host_.slots = slots;
+        if (frost_) frost_->pending_slot = -1;
     }
     if (format != host_.format) {
         host_.format = format;
         pso_texture_.Reset();
         pso_gradient_.Reset();
+        pso_frost_.Reset();
+        pso_down_.Reset();
+        pso_blur_.Reset();
         if (!BuildPipelines(error)) { ready_ = false; return false; }
     }
     ready_ = white_ != nullptr && pso_texture_ && pso_gradient_;
@@ -237,7 +358,7 @@ bool Renderer::BuildPipelines(std::string& error)
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
         params[0].Constants.Num32BitValues = sizeof(DrawConstants) / 4;
-        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL; // the tint is read by the pixel shaders
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[1].Descriptor.ShaderRegister = 1;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -245,17 +366,20 @@ bool Renderer::BuildPipelines(std::string& error)
         params[2].DescriptorTable.NumDescriptorRanges = 1;
         params[2].DescriptorTable.pDescriptorRanges = &range;
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_STATIC_SAMPLER_DESC sampler{};
-        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-        sampler.MaxLOD = D3D12_FLOAT32_MAX;
-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+        samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samplers[0].MaxLOD = D3D12_FLOAT32_MAX;
+        samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        samplers[1] = samplers[0]; // s1: the frosted glass reads the game's picture, never past its edge
+        samplers[1].AddressU = samplers[1].AddressV = samplers[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[1].ShaderRegister = 1;
         D3D12_ROOT_SIGNATURE_DESC desc{};
         desc.NumParameters = 3;
         desc.pParameters = params;
-        desc.NumStaticSamplers = 1;
-        desc.pStaticSamplers = &sampler;
+        desc.NumStaticSamplers = 2;
+        desc.pStaticSamplers = samplers;
         desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ComPtr<ID3DBlob> blob, messages;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &messages)) ||
@@ -304,6 +428,264 @@ bool Renderer::BuildPipelines(std::string& error)
         error = "the menu renderer's gradient pipeline could not be created for this screen format";
         return false;
     }
+    // Frosted glass. If any of this cannot be made the menu still draws, with plain glass.
+    ComPtr<ID3DBlob> vs_full, ps_frost, ps_down, ps_blur;
+    std::string frost_error;
+    if (CompileHlsl("VsFull", "vs_5_0", vs_full, frost_error, true) && CompileHlsl("PsFrost", "ps_5_0", ps_frost, frost_error, true) &&
+        CompileHlsl("PsDown", "ps_5_0", ps_down, frost_error, true) && CompileHlsl("PsBlur", "ps_5_0", ps_blur, frost_error, true)) {
+        pso.PS = {ps_frost->GetBufferPointer(), ps_frost->GetBufferSize()};
+        bool ok = SUCCEEDED(host_.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_frost_)));
+        pso.VS = {vs_full->GetBufferPointer(), vs_full->GetBufferSize()};
+        pso.InputLayout = {nullptr, 0};
+        pso.BlendState.RenderTarget[0].BlendEnable = FALSE;
+        pso.PS = {ps_down->GetBufferPointer(), ps_down->GetBufferSize()};
+        ok = ok && SUCCEEDED(host_.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_down_)));
+        pso.PS = {ps_blur->GetBufferPointer(), ps_blur->GetBufferSize()};
+        ok = ok && SUCCEEDED(host_.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_blur_)));
+        if (!ok) { pso_frost_.Reset(); pso_down_.Reset(); pso_blur_.Reset(); }
+    }
+    if (!pso_frost_) Rml::Log::Message(Rml::Log::LT_WARNING, "Frosted glass is not available on this screen format; the menu uses plain glass. %s", frost_error.c_str());
+    return true;
+}
+
+void Renderer::FreeFrost(Frost* frost)
+{
+    if (!frost) return;
+    for (Frost::Image* image : {&frost->grab, &frost->a, &frost->b, &frost->c})
+        if (image->cpu.ptr && host_.free_srv) host_.free_srv(image->cpu, image->gpu);
+    delete frost;
+}
+
+// The pictures the blur works in, for a render target of this size. False: no frosted glass this frame.
+bool Renderer::EnsureFrost(uint32_t width, uint32_t height)
+{
+    if (frost_ && frost_->grab.w == width && frost_->grab.h == height && frost_->format == host_.format) return true;
+    if (frost_) { frost_released_.push_back(frost_); frost_ = nullptr; } // an earlier menu draw may still read it
+    auto frost = new Frost;
+    frost->format = host_.format;
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3};
+    if (FAILED(host_.device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&frost->rtv_heap)))) { FreeFrost(frost); return false; }
+    const UINT rtv_stride = host_.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto quarter_w = (std::max)(1u, (width + 3) / 4), quarter_h = (std::max)(1u, (height + 3) / 4);
+    const auto eighth_w = (std::max)(1u, (quarter_w + 1) / 2), eighth_h = (std::max)(1u, (quarter_h + 1) / 2);
+    const struct { Frost::Image* image; uint32_t w, h; int rtv; const wchar_t* name; } make[] = {
+        {&frost->grab, width, height, -1, L"NeuralAlias glass menu: the game's picture"},
+        {&frost->a, quarter_w, quarter_h, 0, L"NeuralAlias glass menu: frost, a quarter"},
+        {&frost->b, eighth_w, eighth_h, 1, L"NeuralAlias glass menu: frost"},
+        {&frost->c, eighth_w, eighth_h, 2, L"NeuralAlias glass menu: frost, working"},
+    };
+    for (const auto& m : make) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = m.w;
+        desc.Height = m.h;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = host_.format;
+        desc.SampleDesc.Count = 1;
+        desc.Flags = m.rtv >= 0 ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(host_.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&m.image->resource))) ||
+            !host_.alloc_srv(&m.image->cpu, &m.image->gpu)) {
+            ++stats_.failures;
+            FreeFrost(frost);
+            return false;
+        }
+        m.image->resource->SetName(m.name);
+        m.image->w = m.w;
+        m.image->h = m.h;
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = host_.format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = 1;
+        host_.device->CreateShaderResourceView(m.image->resource.Get(), &view, m.image->cpu);
+        if (m.rtv >= 0) {
+            m.image->rtv = frost->rtv_heap->GetCPUDescriptorHandleForHeapStart();
+            m.image->rtv.ptr += static_cast<SIZE_T>(m.rtv) * rtv_stride;
+            host_.device->CreateRenderTargetView(m.image->resource.Get(), nullptr, m.image->rtv);
+        }
+    }
+    // The read-back copy. Without it the frosted glass still draws; only the colours stay as designed.
+    {
+        const D3D12_RESOURCE_DESC blurred = frost->b.resource->GetDesc();
+        UINT64 bytes = 0;
+        host_.device->GetCopyableFootprints(&blurred, 0, 1, 0, &frost->footprint, nullptr, nullptr, &bytes);
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* mapped = nullptr;
+        if (SUCCEEDED(host_.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&frost->readback))) &&
+            SUCCEEDED(frost->readback->Map(0, nullptr, &mapped))) {
+            frost->readback_mapped = static_cast<uint8_t*>(mapped);
+            frost->readback->SetName(L"NeuralAlias glass menu: colour read-back");
+        } else {
+            frost->readback.Reset();
+        }
+    }
+    frost_ = frost;
+    return true;
+}
+
+namespace {
+float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = (h >> 15) & 1u, exponent = (h >> 10) & 0x1Fu, mantissa = h & 0x3FFu;
+    float value;
+    if (exponent == 0) value = static_cast<float>(mantissa) / 1024.0f / 16384.0f;
+    else if (exponent == 31) value = 65504.0f;
+    else value = (1.0f + static_cast<float>(mantissa) / 1024.0f) * static_cast<float>(std::pow(2.0, static_cast<int>(exponent) - 15));
+    return sign ? -value : value;
+}
+} // namespace
+
+// The leading colour of the game's picture: a mean of hue weighted by how colourful each pixel is.
+// A grey picture gives no leading colour and the menu keeps its own.
+void Renderer::ReadGameHue(Frost& frost)
+{
+    if (!frost.readback_mapped) return;
+    const int family = FormatFamily(frost.format);
+    double sum_x = 0, sum_y = 0, count = 0;
+    for (uint32_t y = 0; y < frost.b.h; y += 2) {
+        const uint8_t* row = frost.readback_mapped + frost.footprint.Offset + static_cast<size_t>(y) * frost.footprint.Footprint.RowPitch;
+        for (uint32_t x = 0; x < frost.b.w; x += 2) {
+            float r, g, b;
+            if (family == 1 || family == 2) {
+                const uint8_t* p = row + static_cast<size_t>(x) * 4;
+                r = p[family == 1 ? 0 : 2] / 255.0f; g = p[1] / 255.0f; b = p[family == 1 ? 2 : 0] / 255.0f;
+            } else if (family == 3) {
+                uint32_t v;
+                std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
+                r = (v & 1023u) / 1023.0f; g = ((v >> 10) & 1023u) / 1023.0f; b = ((v >> 20) & 1023u) / 1023.0f;
+            } else {
+                uint16_t v[3];
+                std::memcpy(v, row + static_cast<size_t>(x) * 8, 6);
+                r = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[0]))); g = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[1]))); b = (std::min)(1.0f, (std::max)(0.0f, HalfToFloat(v[2])));
+            }
+            const float mx = (std::max)(r, (std::max)(g, b)), mn = (std::min)(r, (std::min)(g, b)), chroma = mx - mn;
+            count += 1;
+            if (chroma < 0.02f) continue;
+            float hue = mx == r ? (g - b) / chroma : (mx == g ? 2.0f + (b - r) / chroma : 4.0f + (r - g) / chroma);
+            hue *= 1.0471976f; // 60 degrees in radians
+            sum_x += chroma * std::cos(hue);
+            sum_y += chroma * std::sin(hue);
+        }
+    }
+    if (count < 1) return;
+    const double strength = std::sqrt(sum_x * sum_x + sum_y * sum_y) / count;
+    hue_known_ = true;
+    if (strength < 0.025) { // a grey picture
+        hue_amount_target_ = 0;
+        stats_.tint = false;
+        return;
+    }
+    float hue = static_cast<float>(std::atan2(sum_y, sum_x) * 57.29577951);
+    if (hue < 0) hue += 360.0f;
+    stats_.game_hue = hue;
+    stats_.tint = true;
+    hue_target_ = hue;
+    hue_amount_target_ = 1.0f;
+}
+
+// Copies the game's picture, shrinks it to an eighth and blurs it there (three rounds). Leaves the
+// menu's render target bound. False: nothing was recorded and frost elements draw nothing.
+bool Renderer::BlurBackdrop(const Backdrop& backdrop)
+{
+    if (!pso_frost_ || !backdrop.source) { stats_.frost_why = !pso_frost_ ? "not available on this screen format" : "the game's picture was not handed over"; return false; }
+    const D3D12_RESOURCE_DESC source = backdrop.source->GetDesc();
+    if (source.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || source.SampleDesc.Count != 1 || source.Width != target_w_ || source.Height != target_h_ ||
+        !FormatFamily(host_.format) || FormatFamily(source.Format) != FormatFamily(host_.format)) {
+        stats_.frost_why = "the game's picture has another size or format than the menu's target";
+        return false;
+    }
+    uint64_t constants_at = 0;
+    if (!EnsureFrost(target_w_, target_h_) || !Allocate(8 * 256, 256, constants_at)) { stats_.frost_why = "its pictures could not be made"; return false; }
+    Frost& f = *frost_;
+    const auto change = [this](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = from;
+        barrier.Transition.StateAfter = to;
+        list_->ResourceBarrier(1, &barrier);
+    };
+    const bool shared = backdrop.state == D3D12_RESOURCE_STATE_COMMON; // read with no state change
+    if (!shared) change(backdrop.source, backdrop.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    change(f.grab.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+    from.pResource = backdrop.source;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    to.pResource = f.grab.resource.Get();
+    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list_->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    change(f.grab.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!shared) change(backdrop.source, D3D12_RESOURCE_STATE_COPY_SOURCE, backdrop.state);
+
+    const D3D12_GPU_VIRTUAL_ADDRESS base = slot_->buffer->GetGPUVirtualAddress();
+    int pass_index = 0;
+    const auto pass = [&](ID3D12PipelineState* pso, const Frost::Image& read, const Frost::Image& write, float step_x, float step_y) {
+        PostConstants constants{};
+        constants.texel[0] = 1.0f / static_cast<float>(read.w);
+        constants.texel[1] = 1.0f / static_cast<float>(read.h);
+        constants.step[0] = step_x;
+        constants.step[1] = step_y;
+        const uint64_t at = constants_at + static_cast<uint64_t>(pass_index++) * 256;
+        std::memcpy(slot_->mapped + at, &constants, sizeof constants);
+        change(write.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list_->OMSetRenderTargets(1, &write.rtv, FALSE, nullptr);
+        const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(write.w), static_cast<float>(write.h), 0, 1};
+        const D3D12_RECT rect{0, 0, static_cast<LONG>(write.w), static_cast<LONG>(write.h)};
+        list_->RSSetViewports(1, &viewport);
+        list_->RSSetScissorRects(1, &rect);
+        list_->SetPipelineState(pso);
+        list_->SetGraphicsRootConstantBufferView(1, base + at);
+        list_->SetGraphicsRootDescriptorTable(2, read.gpu);
+        list_->IASetVertexBuffers(0, 0, nullptr);
+        list_->DrawInstanced(3, 1, 0, 0);
+        change(write.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        ++stats_.draws;
+    };
+    pass(pso_down_.Get(), f.grab, f.a, 1.0f, 1.0f);
+    pass(pso_down_.Get(), f.a, f.b, 0.5f, 0.5f);
+    for (int round = 0; round < 3; ++round) {
+        pass(pso_blur_.Get(), f.b, f.c, 1.0f, 0.0f);
+        pass(pso_blur_.Get(), f.c, f.b, 0.0f, 1.0f);
+    }
+    // The colour read-back: take the copy made when this frame slot was last used (that draw has
+    // finished: the slot was handed back), then make a new one about three times a second.
+    if (f.readback) {
+        if (f.pending_slot == static_cast<int>(slot_index_)) {
+            ReadGameHue(f);
+            f.pending_slot = -1;
+        }
+        if (f.pending_slot < 0 && (hue_first_ || frames_ % 20 == 0)) {
+            change(f.b.resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION picture{}, memory{};
+            picture.pResource = f.b.resource.Get();
+            picture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            memory.pResource = f.readback.Get();
+            memory.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            memory.PlacedFootprint = f.footprint;
+            list_->CopyTextureRegion(&memory, 0, 0, 0, &picture, nullptr);
+            change(f.b.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            f.pending_slot = static_cast<int>(slot_index_);
+        }
+    }
+    list_->OMSetRenderTargets(1, &backdrop.target_rtv, FALSE, nullptr);
+    bound_pso_ = nullptr;
+    stats_.frost = true;
+    stats_.frost_w = f.b.w;
+    stats_.frost_h = f.b.h;
+    stats_.frost_why = "";
     return true;
 }
 
@@ -353,11 +735,14 @@ bool Renderer::Allocate(uint64_t bytes, uint64_t align, uint64_t& offset)
     return true;
 }
 
-bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h)
+bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layout_w, float layout_h, uint32_t target_w, uint32_t target_h,
+                     const Backdrop* backdrop)
 {
     if (!ready_ || !list || slot >= slots_.size() || layout_w <= 0 || layout_h <= 0 || !target_w || !target_h) return false;
     list_ = list;
     slot_ = &slots_[slot];
+    slot_index_ = slot;
+    ++frames_;
     slot_->used = 0;
     slot_->outgrown.clear(); // the draw that used them has finished: that is why this slot was handed back
     layout_w_ = layout_w;
@@ -378,9 +763,29 @@ bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layou
     scissor_on_ = false;
     bound_pso_ = nullptr;
     list_->SetGraphicsRootSignature(root_.Get());
+    list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    stats_.frost = false;
+    stats_.frost_w = stats_.frost_h = 0;
+    stats_.frost_why = "switched off";
+    frost_ready_ = backdrop && BlurBackdrop(*backdrop);
+    // The menu's colours move to the game's leading colour: at once the first time it is known
+    // (the menu is still sliding in), gently after that. With no picture they go back to the design.
+    if (!frost_ready_) hue_amount_target_ = 0;
+    if (hue_known_ && hue_first_) {
+        hue_turn_ = hue_target_;
+        hue_amount_ = hue_amount_target_;
+        hue_first_ = false;
+    } else {
+        float gap = hue_target_ - hue_turn_;
+        while (gap > 180.0f) gap -= 360.0f;
+        while (gap < -180.0f) gap += 360.0f;
+        hue_turn_ += gap * 0.04f;
+        if (hue_turn_ < 0.0f) hue_turn_ += 360.0f;
+        if (hue_turn_ >= 360.0f) hue_turn_ -= 360.0f;
+        hue_amount_ += (hue_amount_target_ - hue_amount_) * 0.04f;
+    }
     const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(target_w), static_cast<float>(target_h), 0, 1};
     list_->RSSetViewports(1, &viewport);
-    list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ApplyScissor();
     return true;
 }
@@ -396,6 +801,8 @@ void Renderer::Collect(bool all_draws_complete)
     if (all_draws_complete) {
         for (Texture* t : released_) FreeTexture(t);
         released_.clear();
+        for (Frost* f : frost_released_) FreeFrost(f);
+        frost_released_.clear();
     }
     stats_.waiting = static_cast<uint32_t>(released_.size());
 }
@@ -419,6 +826,8 @@ void Renderer::ApplyScissor()
 bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const Texture* texture, const Gradient* gradient)
 {
     if (!list_ || geometry.indices.empty() || geometry.vertices.empty()) return false;
+    const bool frost = gradient && gradient->constants.func == kFrostFunc;
+    if (frost && !(frost_ready_ && frost_)) return true; // no blurred picture this frame: the glass over it is drawn plain
     const uint64_t vertex_bytes = geometry.vertices.size() * sizeof(Rml::Vertex);
     const uint64_t index_bytes = geometry.indices.size() * sizeof(int);
     // One allocation for the whole draw, so growing the buffer can never split a draw across two buffers.
@@ -430,7 +839,13 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     }
     uint64_t cursor = at;
     const uint64_t gradient_at = cursor;
-    if (gradient) {
+    if (frost) {
+        PostConstants post{};
+        post.texel[0] = 1.0f / static_cast<float>(target_w_);
+        post.texel[1] = 1.0f / static_cast<float>(target_h_);
+        std::memcpy(slot_->mapped + cursor, &post, sizeof post);
+        cursor += gradient_bytes;
+    } else if (gradient) {
         std::memcpy(slot_->mapped + cursor, &gradient->constants, sizeof(GradientConstants));
         cursor += gradient_bytes;
     }
@@ -441,7 +856,7 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     std::memcpy(slot_->mapped + cursor, geometry.indices.data(), index_bytes);
 
     const D3D12_GPU_VIRTUAL_ADDRESS base = slot_->buffer->GetGPUVirtualAddress();
-    ID3D12PipelineState* pso = gradient ? pso_gradient_.Get() : pso_texture_.Get();
+    ID3D12PipelineState* pso = frost ? pso_frost_.Get() : gradient ? pso_gradient_.Get() : pso_texture_.Get();
     if (pso != bound_pso_) {
         list_->SetPipelineState(pso);
         bound_pso_ = pso;
@@ -450,10 +865,12 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     std::memcpy(constants.transform, transform_, sizeof constants.transform);
     constants.translate[0] = translation.x;
     constants.translate[1] = translation.y;
+    constants.tint[0] = hue_turn_;
+    constants.tint[2] = hue_amount_;
     list_->SetGraphicsRoot32BitConstants(0, sizeof(DrawConstants) / 4, &constants, 0);
     if (gradient) list_->SetGraphicsRootConstantBufferView(1, base + gradient_at);
     const Texture* bound = texture ? texture : white_;
-    list_->SetGraphicsRootDescriptorTable(2, bound->gpu);
+    list_->SetGraphicsRootDescriptorTable(2, frost ? frost_->b.gpu : bound->gpu);
     const D3D12_VERTEX_BUFFER_VIEW vbv{base + vertex_at, static_cast<UINT>(vertex_bytes), sizeof(Rml::Vertex)};
     const D3D12_INDEX_BUFFER_VIEW ibv{base + index_at, static_cast<UINT>(index_bytes), DXGI_FORMAT_R32_UINT};
     list_->IASetVertexBuffers(0, 1, &vbv);
@@ -628,6 +1045,14 @@ Rml::CompiledShaderHandle Renderer::CompileShader(const Rml::String& name, const
     Gradient gradient;
     GradientConstants& c = gradient.constants;
     const bool repeating = Rml::Get(parameters, "repeating", false);
+    if (name == "shader") { // decorator: shader(frost)
+        if (Rml::Get(parameters, "value", Rml::String()) != "frost") {
+            Rml::Log::Message(Rml::Log::LT_WARNING, "The menu asked for a shader this renderer does not draw.");
+            return {};
+        }
+        c.func = kFrostFunc;
+        return reinterpret_cast<Rml::CompiledShaderHandle>(new Gradient(gradient));
+    }
     if (name == "linear-gradient") {
         c.func = repeating ? 3 : 0;
         const Rml::Vector2f p0 = Rml::Get(parameters, "p0", Rml::Vector2f(0.f));
