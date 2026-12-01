@@ -131,6 +131,7 @@ int main(int argc, char** argv)
     const char* faces[][2] = {{"design/poise/fonts/Poise-Light.ttf", "300"}, {"assets/fonts/poise/Poise-Regular.ttf", "400"}, {"assets/fonts/poise/Poise-Medium.ttf", "500"}};
     for (auto& face : faces)
         Rml::LoadFontFace(repo + "/" + face[0], "Poise", Rml::Style::FontStyle::Normal, static_cast<Rml::Style::FontWeight>(std::atoi(face[1])));
+    const bool wordmark = Rml::LoadFontFace(repo + "/assets/fonts/sharpening/NeuralAliasSharpening.ttf", "NeuralAliasSharpening", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal);
     Rml::Context* context = Rml::CreateContext("menu", {w, h});
     context->SetDensityIndependentPixelRatio(static_cast<float>(h < 1440 ? h : 1440) / 1080.0f);
     if (Rml::ElementDocument* backdrop = context->LoadDocumentFromMemory(kBackdrop)) backdrop->Show();
@@ -164,6 +165,13 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "menu: %s\n", error.c_str());
         return 1;
     }
+    // as the game does: the lettering replaces the plain text when its font loaded
+    if (wordmark)
+        for (int d = 0; d < context->GetNumDocuments(); ++d)
+            if (Rml::Element* heading = context->GetDocument(d)->GetElementById("sharpening-name")) {
+                heading->SetClass("wordmark", true);
+                heading->SetInnerRML("&#xE000;");
+            }
 
     const auto frame = [&] {
         view.Update(snap, actions);

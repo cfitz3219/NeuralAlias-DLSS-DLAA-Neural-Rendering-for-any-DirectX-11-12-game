@@ -2638,26 +2638,27 @@ int2 to_depth(float2 full) { return int2(full * float2(dw, dh) / float2(w, h)); 
 #include "rcas_edge_shader.inc"
 R"(
 [numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    loadTile(int2(id.xy - tid.xy), lane);
+void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
     int2 p = int2(id.xy);
     //    b
     //  d e f
     //    h
-    float3 b = tap(p + int2(0, -1)), d = tap(p + int2(-1, 0)), e = tap(p), f = tap(p + int2(1, 0)), hh = tap(p + int2(0, 1));
-    float alpha = t_in[p].a;
+    float4 centerColor = t_in[p];
+    float3 b = tap(p + int2(0, -1)), d = tap(p + int2(-1, 0)), e = fwd(centerColor.rgb), f = tap(p + int2(1, 0)), hh = tap(p + int2(0, 1));
+    float alpha = centerColor.a;
     // Depth edge (relative 1/z jump to any 4-neighbour of the depth texel): 0 flat .. 1 edge.
-    float keep = 1;
     float edge = 0;
     if (has_depth != 0) {
         const int2 q = to_depth(float2(p) + 0.5);
         const float z = dlin(q);
-        const float zEast = dlin(q + int2(1, 0)), zWest = dlin(q - int2(1, 0));
-        const float zNorth = dlin(q + int2(0, -1)), zSouth = dlin(q + int2(0, 1));
-        const float r = max(max(rel(zEast, z), rel(zWest, z)), max(rel(zNorth, z), rel(zSouth, z)));
-        edge = smoothstep(0.01, 0.04, r);
-        keep = foregroundWeight(q, z, float2(min(abs(zEast-z),abs(zWest-z)), min(abs(zNorth-z),abs(zSouth-z))));
+        const float zEast = dlin(q+int2(1,0)), zWest = dlin(q-int2(1,0));
+        const float zNorth = dlin(q-int2(0,1)), zSouth = dlin(q+int2(0,1));
+        float lowDepth=min(min(zEast,zWest),min(zNorth,zSouth));
+        float highDepth=max(max(zEast,zWest),max(zNorth,zSouth));
+        float r=max(rel(min(lowDepth,z),z),rel(max(highDepth,z),z));
+        edge=smoothstep(.01,.04,r);
+
     }
     // Luma times 2 (FSR1) for noise detection.
     float bL = b.b * 0.5 + (b.r * 0.5 + b.g), dL = d.b * 0.5 + (d.r * 0.5 + d.g), eL = e.b * 0.5 + (e.r * 0.5 + e.g);
@@ -2678,12 +2679,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
     // g1 = 4a/(1-4a) times (centre - cross mean); the slider multiplies that gain, doubling it
     // every 50 % (x1/4 at 0+, x1 at 100 %, x4 at 200 %), and the lobe is solved back from it,
     // so it stays below 1/4 (finite) at any strength. 100 % is RCAS unchanged.
-    if (gain != 1.0) {
-        const float a1 = -lobe, g = gain * 4.0 * a1 / (1.0 - 4.0 * a1);
-        lobe = -g / (4.0 * (1.0 + g));
-    }
-    float rcpL = 1.0 / (4.0 * lobe + 1.0);
-    float3 o = (lobe * b + lobe * d + lobe * hh + lobe * f + e) * rcpL;
+    // Factor RCAS gain directly into the difference from the four-neighbor average.
+    float a = -lobe;
+    float k = gain * a / (1 - 4 * a);
+    float3 o = e + k * (4*e - (b+d+f+hh));
     // Soft halo control (the idea of separate soft bright/dark overshoot limits is from
     // bacondither's Adaptive-sharpen, BSD-2; this is our own formulation): where the centre lies
     // inside its cross's range (an edge or gradient, where halos form), overshoot beyond that
@@ -2700,12 +2699,20 @@ void main(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint lan
         const float3 lo = min(mn4, e), hi = max(mx4, e), rng = hi - lo;
         const float3 peak = saturate(step(mx4, e) + step(e, mn4));
         const float top = max(0.5, 8.0 * x);
-        const float3 kb = rng * lerp(0.04 + 7.96 * x, top, peak) + 1e-6, kd = rng * lerp(0.06 + 7.94 * x, top, peak) + 1e-6;
-        const float3 ov = max(o - hi, 0.0), un = max(lo - o, 0.0);
-        o = o - ov + ov * kb / (kb + ov);
-        o = o + un - un * kd / (kd + un);
+        float3 clipped = clamp(o, lo, hi);
+        float3 overshoot = o - clipped;
+        float3 limit = lerp(0.06 + 7.94 * x, 0.04 + 7.96 * x, step(0, overshoot));
+        float3 knee = rng * lerp(limit, top, peak) + 1e-6;
+        o = clipped + overshoot * knee / (knee + abs(overshoot));
     }
-    u_out[p] = float4(enhanceEdges(inv(o), int2(tid.xy) + kMargin, nz, edge, keep), alpha);
+    float center = tone(centerColor.rgb);
+    float change = contrastChange(p, center, edge);
+    float3 rc = inv(o);
+    if (unormOutput != 0) {
+        // Single expression below uses the available maximum-channel headroom.
+        change = min(change, max(0.0, 1.0 / max(max3(rc.r,rc.g,rc.b),1e-6) - 1.0));
+    }
+    u_out[p] = float4(addVibrance(rc * (1 + change)), alpha);
 })";
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
