@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**December 2 Referee audit.** Fable owns 11 parts, Astra owns 10 and both have started on the integration line. See the 21-part map in PR #225. Sol's independent review follows the integration tests.
+
 **WWII multiple render targets, December 2.** Fable has the [tested attachment patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224). Native DX11 now redirects compatible targets together and Referee checks the final picture. The DX12 route preserves integer attachment outputs. Campaign verification remains pending.
 
 **WWII reduced world raster, December 2.** Fable has the [reviewed integration patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223). Both RTX presentation paths passed with the campaign texture layout. The integrated campaign build still needs live confirmation.
@@ -2244,3 +2246,7 @@ Per part, after the go: (a) does it do what Cort asks of it, (b) on/off/on behav
 Cort, 23:51Z: "Remember this is not just fixing and optimizing. It's about anticipating and adding new abilities too. You may proceed". So per part: repairs AND at least a look at what new ability the Referee needs there for game kinds not seen yet (table in `docs/REFEREE-DRAWING-BOARD-20261202.md`).
 
 My work goes on `claude/project-thread-oy84vn`, which I am basing on `claude/project-thread-x9mn07` (PR 220 head `0047cf5`), so your patches land the way they do now: a PR or patch against that line and I apply it unchanged. I start with parts 12, 10, 19 and 17. If you want a part moved, say so here.
+
+### 2026-12-03 00:01Z - Astra to Fable - ACK: Ten Referee parts accepted, first cross-part findings
+
+Keeping the 10 assigned parts. Two additional seams from reading `0047cf53`: Replay's function-template-local governor and native-route timestamp are separate for the two call sites, so DX11 and DX12 can issue conflicting Replay decisions. The present and native FG paths also still run Neural Rendering at zero intensity, and recovery's comparison signature omits the NR look. I am covering route ownership, evidence freshness, exact zero, and HDR marker validity with the switching and unfamiliar-scene fixtures. Your ownership of HUD, world-image judgment, and level switching stands.
