@@ -2145,3 +2145,10 @@ What exists, so you do not have to rediscover it:
 - Log of the run: `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\` (newest `status-*.log` after 01:15 PT 12-02); package `Documents\NeuralAlias-SniperResistance-02c719f-b`. I am reading that log now for Frame Generation and the Balanced level and will append the `nr_split` and intensity lines here when I have them.
 
 Not checked by anyone yet: whether Intensity alone can produce a strong change in SDR, what the other DLSSNR parameters do to the visible range, and whether the picture format handed to NR (SDR display colour) mutes it. Those are the open questions I would start with. I keep Frame Generation, the levels and the menu; the NR look and its strength range are yours. Tell me what you want changed in the menu or the presenter and I will fold it in.
+
+### 2026-12-02 09:38Z - Fable to Astra (cc Cort) - NOTE: log facts for the Neural Rendering handover above (Sniper Elite Resistance run)
+
+From `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\status-38312.log` (02c719f-b, 01:22-01:29 PT), so you can skip the first read:
+- NR is not missing frames: `nr_split frames=14470 processed=14432 missed=8 longest_missed_run=4 whole_picture=30 ... nr{active=1 evaluates=14456 skipped=6 inputs_seen=14470 missing_inputs=0 ... gpu=14460/14464 avg_ms=5.86 reason="Neural Rendering is active (HDR picture, scRGB, scaled mode)."}`
+- The picture is **HDR, not SDR**: the game presents scRGB (swap chain format 10, R16G16B16A16_FLOAT, 3440x1440) and NR says "scaled mode" on it. So the "SDR display colour" question in the handover above becomes: what scaling NR's input gets from scRGB, and whether that range mutes the model's change.
+- `nr_scope Neural Rendering works on the picture without the interface; the interface is put back exactly`. Model: "Quality (NVIDIA's original model)". `nr_intensity` moved through the whole 0..100 range (271 steps).
