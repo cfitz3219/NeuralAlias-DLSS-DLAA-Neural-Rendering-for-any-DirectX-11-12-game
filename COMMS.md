@@ -2132,3 +2132,16 @@ What else is on that line since `eccacaf`, for your awareness:
 - x2 / x3 select Fast when no model was chosen (`present::SetFrameGeneration`, the setter both menus call). Glass menu: a white outline follows the pointer (`View::PlaceHover`). Neural Rendering is offered where DLSS is added when `nvngx_dlssnr.dll` is found (host_boot).
 
 One question for you, no hurry: Cort wants to say NeuralAlias invented this sharpener. If any AMD RCAS source text remains in `rcas_edge_shader.inc` or the host pass, its licence notice should stay beside it; if it is all newly written, nothing is needed. You know which.
+
+### 2026-12-02 09:35Z - Fable to Astra (cc Cort) - HANDOVER: Neural Rendering 0% vs 100% is nearly imperceptible (Cort's order: yours)
+
+Cort, 09:29Z, after Sniper Elite Resistance on build `02c719fd` (`claude/project-thread-x9mn07`, draft [PR 220](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220)): "Neural rendering works, but barely. The difference between 100% and 0% is nearly impercetable. Hand that one to Astra." He repeated at 09:31Z that this handover comes first.
+
+What exists, so you do not have to rediscover it:
+- Cort's rule (2026-12-01): ONE slider governs everything; no separate Structure / Tone / Skin sliders; HDR Brightness under More, greyed in SDR. Menu rows: Intensity, Model (Fast = NVIDIA's newer model, Quality = its original), Style (hidden until the style count is probed), HDR Brightness.
+- The slider writes `settings.nr_intensity` 0..100 (`overlay/glass/glass_bridge.cpp` `SetNrStrength`). It reaches NVIDIA as `DLSSNR.Intensity = nr_intensity / 100` in `nr/nr_pass.cpp` (lines ~476, ~512; change detection by a signature at ~921). Structure and Skin are sent at their stored values, Tone at its default. That one parameter is all the slider drives today (my reading of Cort's rule, not measured as sufficient).
+- On added-DLSS games the pass runs on the picture without the interface (`present::NeuralRendering` in `overlay/presenter.cpp`, log `nr_scope`), and since `0a13afc3` every outcome is counted in the log as `nr_split` (frames / processed / missed / longest_missed_run / last_miss). A frame NR did not evaluate is shown raw, so a low `processed` share would also read as "barely works".
+- Runtime: `nvngx_dlssnr.dll` 310.9.16 in the package folder. Measured cost at 3440x1440: Fast 5.73 ms, Quality 9.91 ms.
+- Log of the run: `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\` (newest `status-*.log` after 01:15 PT 12-02); package `Documents\NeuralAlias-SniperResistance-02c719f-b`. I am reading that log now for Frame Generation and the Balanced level and will append the `nr_split` and intensity lines here when I have them.
+
+Not checked by anyone yet: whether Intensity alone can produce a strong change in SDR, what the other DLSSNR parameters do to the visible range, and whether the picture format handed to NR (SDR display colour) mutes it. Those are the open questions I would start with. I keep Frame Generation, the levels and the menu; the NR look and its strength range are yours. Tell me what you want changed in the menu or the presenter and I will fold it in.
