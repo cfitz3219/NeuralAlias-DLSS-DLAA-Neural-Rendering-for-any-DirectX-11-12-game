@@ -148,6 +148,16 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+
+// Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
+// picture in PRESENT state. When a HUD-free picture exists for this frame, Neural Rendering runs on a copy of
+// THAT picture and the frame's interface is put back exactly (the same paste Frame Generation uses), so text
+// and icons are never processed; Frame Generation then gets the processed HUD-free picture, which keeps its
+// interface mask exact (x2 and x3 work unchanged). Without a HUD-free picture the whole picture is processed
+// and NrScope() says why. Never waits on the GPU except when its small allocator ring is still busy.
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE color_space);
+// What Neural Rendering last worked on, in plain words ("" before its first frame). Thread-safe copy.
+void NrScope(char* out, size_t capacity);
 // The HUD sheet was learned again (live DLAA): the still-area steadying drops its pair of frames.
 void NoteHudRelearn();
 // F8 with x2 on: the pictures actually presented next are saved, `triples` generated pictures with the
@@ -200,6 +210,7 @@ struct PresentArgs {
     const DXGI_PRESENT_PARAMETERS* pp = nullptr; // Present1 only
     ID3D12CommandQueue* queue = nullptr;         // the game's direct queue
     bool hdr = false;                            // colour buffer is HDR (for Frame Generation)
+    DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_CUSTOM; // the chain's last SetColorSpace1 value (CUSTOM: never set)
     bool menu_open = false;
     FrameFn frame = nullptr;
     MenuFn menu = nullptr;

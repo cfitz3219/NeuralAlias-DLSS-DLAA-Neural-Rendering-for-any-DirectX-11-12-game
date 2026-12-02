@@ -587,7 +587,14 @@ void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
 }
 // ---- Route B live Frame Generation: the HUD-free picture (see live_dlaa.hpp) ----------------
 std::atomic<bool> g_live_fg{false};
-bool live_fg_on() { return g_live_fg.load(std::memory_order_relaxed) && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0; }
+// The HUD-free picture is wanted: by Frame Generation (its back buffer) or by Neural Rendering (it works on the
+// picture without the interface, which is then put back exactly).
+bool live_fg_on()
+{
+    const auto& st = na::settings::Get();
+    return g_live_fg.load(std::memory_order_relaxed) &&
+           (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0);
+}
 struct LiveHud {
     std::mutex m;
     ComPtr<ID3D12Resource> save;   // the sheet as the game's HUD left it (COPY_DEST at rest)
@@ -614,7 +621,7 @@ struct LiveHud {
     bool barrier_logged = false, first_ok_logged = false, first_submit_logged = false;
     struct Why { char text[112]; uint64_t n; };
     Why whys[10]{};                // skips counted by reason (RESULTS)
-    char verdict[160] = "The HUD sheet has not been looked for yet (it is learned when Frame Generation is first on).";
+    char verdict[160] = "The HUD sheet has not been looked for yet (it is learned when Frame Generation or Neural Rendering is first on).";
     char why[112] = "The HUD-free picture is not ready yet.";
     char method[128] = "none yet";
     // hudfree/snapshot-before-interface (interface drawn on the shown picture): the copy point and per-recording draw counts.

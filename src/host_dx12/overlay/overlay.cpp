@@ -3559,14 +3559,9 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
     na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
-    // Live Frame Generation tells the interface from the scene by comparing this picture with its HUD-free
-    // twin; Neural Rendering changing only this one would make the whole picture look like interface. Until
-    // Neural Rendering runs on the HUD-free picture (next step), it waits while Frame Generation is on.
-    if (na::present::LiveFrameGeneration() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) &&
-        na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
-        na::nr::NoteWaiting("Neural Rendering waits while Frame Generation is on (they are not connected to each other yet).");
-    else
-        na::nr::OnPresent(queue, frame, cs);  // live Neural Rendering (before capture and the menu)
+    // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
+    // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
+    na::present::NeuralRendering(queue, frame, cs);
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -4069,6 +4064,7 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     a.pp = pp;
     a.queue = queue;
     g_presented_format.store(uint32_t(picture_desc.BufferDesc.Format), std::memory_order_relaxed);
+    a.color_space = static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire));
     a.hdr = na::color::IsHdr(na::color::Classify(picture_desc.BufferDesc.Format, static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire)))); // A60
     bool open = g_open.load(std::memory_order_acquire);
     a.menu_open = open || g_state.was_open; // closing frame still processes cursor restoration
@@ -4166,7 +4162,11 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
 {
     if ((flags & DXGI_PRESENT_TEST) || !na::on12::NativeProxy(sc)) return false;
     const bool live = na::present::LiveFrameGeneration();
-    if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0);
+    // Wanted by Frame Generation (its back buffer) and by Neural Rendering (it works on the picture without the interface).
+    if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 ||
+                                               na::settings::Get().nr_enabled.load(std::memory_order_relaxed) != 0);
+    else if (na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
+        na::nr::NoteWaiting("Neural Rendering needs NeuralAlias's own presentation, which is not active for this game's picture.");
     return live && na::present::Enabled();
 }
 

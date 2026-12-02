@@ -1259,6 +1259,240 @@ void SetEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relea
 void SetLiveFrameGeneration(bool on) { g_live.store(on, std::memory_order_release); }
 bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) { g_hudfree_fn.store(fn, std::memory_order_release); }
+
+// ---- Neural Rendering on the HUD-free picture (both APIs) -------------------------------------
+namespace {
+struct NrSplit {
+    std::mutex m;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Resource> n;   // the HUD-free picture Neural Rendering works on (COMMON at rest)
+    ComPtr<ID3D12Resource> out; // that picture with the interface put back (UNORDERED_ACCESS at rest; only with Frame Generation)
+    UINT w = 0, h = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    static constexpr uint32_t kRing = 8; // two short lists a frame
+    ComPtr<ID3D12CommandAllocator> alloc[kRing];
+    UINT64 alloc_fence[kRing] = {};
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    UINT64 fence_next = 1;
+    uint32_t ring = 0, page = 0;
+    na::fg::HudPaste paste; // its own descriptor pages: never shares one with Frame Generation's paste in flight
+    bool paste_tried = false;
+    uint64_t frames = 0;
+    struct Old { ComPtr<ID3D12Resource> r; uint64_t until; };
+    std::vector<Old> retired; // textures replaced after a size change: kept until the lists that used them are long done
+    // This frame's HUD-free picture, taken from the one-shot provider here and handed to Frame Generation.
+    bool taken = false;
+    ID3D12Resource* frame = nullptr;
+    ComPtr<ID3D12Resource> hf;
+    D3D12_RESOURCE_STATES hf_state = D3D12_RESOURCE_STATE_COMMON;
+    char why[112] = "";
+    int scope_kind = -1;
+    char scope[200] = "";
+};
+NrSplit g_nr;
+
+DXGI_FORMAT plain_format(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return f;
+    }
+}
+
+// Says once per change what Neural Rendering works on (log: WHY, not just THAT).
+void nr_scope(NrSplit& g, int kind, const char* text, const char* detail)
+{
+    char line[200];
+    snprintf(line, sizeof line, "%s%s%s", text, detail && *detail ? ": " : "", detail && *detail ? detail : "");
+    if (g.scope_kind == kind && !strcmp(g.scope, line)) return;
+    g.scope_kind = kind;
+    strncpy_s(g.scope, line, _TRUNCATE);
+    na::eventlog::Emit("nr_scope", "%s", line);
+}
+
+// Null when the split can run on this frame; otherwise the plain reason it cannot.
+const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* hf, bool keep)
+{
+    const D3D12_RESOURCE_DESC fd = frame->GetDesc(), hd = hf->GetDesc();
+    if (hd.Width != fd.Width || hd.Height != fd.Height) return "the picture without the interface has another size than the shown picture";
+    if (plain_format(hd.Format) != plain_format(fd.Format)) return "the picture without the interface is stored in another format than the shown picture";
+    if ((fd.Flags | hd.Flags) & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) return "this game's pictures cannot be read by the paste pass";
+    if (fd.SampleDesc.Count != 1 || hd.SampleDesc.Count != 1) return "the pictures are multisampled";
+    ComPtr<ID3D12Device> device;
+    if (FAILED(frame->GetDevice(IID_PPV_ARGS(&device)))) return "the graphics device could not be read";
+    if (g.device.Get() != device.Get()) { // a new device: nothing of the old one is used again
+        g.n.Reset(); g.out.Reset(); g.list.Reset(); g.fence.Reset(); g.retired.clear();
+        for (auto& a : g.alloc) a.Reset();
+        for (auto& v : g.alloc_fence) v = 0;
+        g.paste = na::fg::HudPaste{};
+        g.paste_tried = false;
+        g.fence_next = 1;
+        g.device = device;
+    }
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+    fs.Format = plain_format(fd.Format);
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+        return "this picture format allows no shader writes";
+    if (!g.fence) {
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.fence)))) return "the graphics card refused a small set-up object";
+        for (auto& a : g.alloc)
+            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) { g.fence.Reset(); return "the graphics card refused a small set-up object"; }
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc[0].Get(), nullptr, IID_PPV_ARGS(&g.list)))) { g.fence.Reset(); return "the graphics card refused a small set-up object"; }
+        g.list->Close();
+    }
+    if (!g.paste_tried) { g.paste_tried = true; g.paste.Init(device.Get()); }
+    if (!g.paste.Ready()) return "the paste pass could not be built";
+    const UINT w = static_cast<UINT>(fd.Width), h = fd.Height;
+    const DXGI_FORMAT fmt = plain_format(fd.Format);
+    if (!g.n || g.w != w || g.h != h || g.format != fmt) {
+        if (g.n) g.retired.push_back({g.n, g.frames + 64});
+        if (g.out) g.retired.push_back({g.out, g.frames + 64});
+        g.n.Reset(); g.out.Reset();
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = fmt; d.SampleDesc.Count = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g.n)))) return "not enough video memory for Neural Rendering's working picture";
+        g.w = w; g.h = h; g.format = fmt;
+        na::eventlog::Emit("nr_scope", "working picture made: %ux%u", w, h);
+    }
+    if (keep && !g.out) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d = g.n->GetDesc();
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&g.out)))) return "not enough video memory for Neural Rendering's second working picture";
+    }
+    if (!keep && g.out) { g.retired.push_back({g.out, g.frames + 64}); g.out.Reset(); } // Frame Generation is off: its extra picture is given back
+    return nullptr;
+}
+
+ID3D12GraphicsCommandList* nr_split_begin(NrSplit& g)
+{
+    const uint32_t i = g.ring;
+    g.ring = (g.ring + 1) % NrSplit::kRing;
+    if (g.fence->GetCompletedValue() < g.alloc_fence[i]) g.fence->SetEventOnCompletion(g.alloc_fence[i], nullptr); // 8 lists behind: practically never
+    if (FAILED(g.alloc[i]->Reset()) || FAILED(g.list->Reset(g.alloc[i].Get(), nullptr))) return nullptr;
+    g.alloc_fence[i] = g.fence_next;
+    return g.list.Get();
+}
+
+void nr_split_submit(NrSplit& g, ID3D12CommandQueue* queue)
+{
+    g.list->Close();
+    ID3D12CommandList* lists[] = {g.list.Get()};
+    if (g_orig.execute) g_orig.execute(queue, 1, lists); // our own copies: never seen as the game's work
+    else queue->ExecuteCommandLists(1, lists);
+    queue->Signal(g.fence.Get(), g.fence_next++);
+}
+} // namespace
+
+void NrScope(char* out, size_t capacity)
+{
+    if (!out || !capacity) return;
+    std::lock_guard<std::mutex> lock(g_nr.m);
+    strncpy_s(out, capacity, g_nr.scope, _TRUNCATE);
+}
+
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs)
+{
+    const na::settings::Settings& st = na::settings::Get();
+    const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
+    if (!queue || !frame || !provider || !st.nr_enabled.load(std::memory_order_relaxed) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
+        dlss::NvidiaProductsHeld()) { // FSR 3.1 in use or DLSS <-> FSR 3.1 being switched: Neural Rendering counts as off
+        na::nr::OnPresent(queue, frame, cs); // off, not ready, or a game without our HUD-free picture: as before
+        return;
+    }
+    NrSplit& g = g_nr;
+    std::lock_guard<std::mutex> lock(g.m);
+    ++g.frames;
+    while (!g.retired.empty() && g.retired.front().until <= g.frames) g.retired.erase(g.retired.begin());
+    const char* why = nullptr;
+    D3D12_RESOURCE_STATES hf_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    ID3D12Resource* hf = provider(&why, &hf_state); // one-shot: Frame Generation reads it from here afterwards
+    g.taken = true;
+    g.frame = frame;
+    g.hf = hf;
+    g.hf_state = hf_state;
+    strncpy_s(g.why, why ? why : "", _TRUNCATE);
+    const bool fg_wanted = g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
+    const char* cannot = hf ? nr_split_prepare(g, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
+    if (cannot) {
+        if (hf && fg_wanted) {
+            // Frame Generation will use this HUD-free picture; processing only the shown picture would make the
+            // whole picture look like interface to it.
+            nr_scope(g, 2, "Neural Rendering waits while Frame Generation is on", cannot);
+            na::nr::NoteWaiting("Neural Rendering waits while Frame Generation is on: the picture without the interface cannot be used for it.");
+            return;
+        }
+        nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
+        na::nr::OnPresent(queue, frame, cs);
+        return;
+    }
+    // 1: this frame's HUD-free picture into our own working picture (the game's own target is never written).
+    ID3D12GraphicsCommandList* l = nr_split_begin(g);
+    if (!l) { nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", "a command buffer could not be restarted"); na::nr::OnPresent(queue, frame, cs); return; }
+    {
+        D3D12_RESOURCE_BARRIER pre[2] = {transition(hf, hf_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                         transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+        l->ResourceBarrier(2, pre);
+        l->CopyResource(g.n.Get(), hf);
+        D3D12_RESOURCE_BARRIER post[2] = {transition(hf, D3D12_RESOURCE_STATE_COPY_SOURCE, hf_state),
+                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
+        l->ResourceBarrier(2, post);
+    }
+    nr_split_submit(g, queue);
+    const uint64_t before = na::nr::Evaluates();
+    na::nr::OnPresent(queue, g.n.Get(), cs); // PRESENT and COMMON are the same state
+    if (na::nr::Evaluates() == before) return; // not this frame (its own reason is shown): the picture stays as the game drew it
+    // 2: the frame's interface, exactly, onto the processed picture; the result becomes the shown picture.
+    l = nr_split_begin(g);
+    if (!l) return;
+    const bool hdr = na::color::IsHdr(na::color::Classify(frame->GetDesc().Format, cs));
+    const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(g.format, hdr));
+    ID3D12Resource* target = fg_wanted ? g.out.Get() : g.n.Get(); // Frame Generation needs the processed picture WITHOUT the interface too
+    if (fg_wanted) {
+        D3D12_RESOURCE_BARRIER b[2] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                       transition(g.out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)};
+        l->ResourceBarrier(2, b);
+        l->CopyResource(g.out.Get(), g.n.Get());
+        D3D12_RESOURCE_BARRIER e[2] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                                       transition(g.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+        l->ResourceBarrier(2, e);
+    } else {
+        D3D12_RESOURCE_BARRIER b = transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l->ResourceBarrier(1, &b);
+    }
+    D3D12_RESOURCE_BARRIER read[2] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                                      transition(hf, hf_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+    l->ResourceBarrier(2, read);
+    const bool pasted = g.paste.Record(l, target, frame, hf, g.w, g.h, g.format, g.page, encoding);
+    g.page = (g.page + 1) % na::fg::HudPaste::kPages;
+    D3D12_RESOURCE_BARRIER write[3] = {transition(frame, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
+                                       transition(hf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, hf_state),
+                                       transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+    l->ResourceBarrier(3, write);
+    if (pasted) {
+        l->CopyResource(frame, target);
+        D3D12_RESOURCE_BARRIER shown = transition(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        l->ResourceBarrier(1, &shown);
+    }
+    D3D12_RESOURCE_BARRIER rest = transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, fg_wanted ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON);
+    l->ResourceBarrier(1, &rest);
+    nr_split_submit(g, queue);
+    if (!pasted) { // the shown picture stays as the game drew it this frame; Frame Generation keeps the game's HUD-free picture
+        nr_scope(g, 3, "Neural Rendering's picture was not shown", "the paste pass has no variant for this picture format");
+        return;
+    }
+    nr_scope(g, 0, fg_wanted ? "Neural Rendering works on the picture without the interface; the interface is put back exactly; Frame Generation gets the processed picture"
+                             : "Neural Rendering works on the picture without the interface; the interface is put back exactly", nullptr);
+    if (fg_wanted) { g.hf = g.n; g.hf_state = D3D12_RESOURCE_STATE_COMMON; }
+}
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
 // DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
 static bool family_work_held() { return fg::Holding() || na::nr::Holding(); }
@@ -1609,7 +1843,10 @@ HRESULT Present(const PresentArgs& a)
 
     const UINT source_index = c->virtual_index;
     ID3D12Resource* src = c->proxies[source_index].Get();
+    // Whatever way this Present ends, a HUD-free picture Neural Rendering took for this frame is not used by a later one.
+    struct ForgetHudFree { ~ForgetHudFree() { std::lock_guard<std::mutex> l(g_nr.m); g_nr.taken = false; g_nr.frame = nullptr; g_nr.hf.Reset(); } } forget_hudfree;
     if (a.frame) a.frame(a.queue, src, a.user); // NR / motion / capture on the finished frame
+    else if (!c->scaled) NeuralRendering(a.queue, src, a.color_space); // a DX11 proxy chain: the same Neural Rendering step as on DX12
     // The menu belongs to this game's frame. Composite before copying to the
     // owned presentation slot; the worker never touches ImGui or its lifetime.
     // Render-small: the menu draws on the native picture after the upscale instead.
@@ -1872,7 +2109,23 @@ HRESULT Present(const PresentArgs& a)
         const char* why = nullptr;
         const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
         D3D12_RESOURCE_STATES hf_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        ID3D12Resource* hf = provider ? provider(&why, &hf_state) : nullptr;
+        ID3D12Resource* hf = nullptr;
+        ComPtr<ID3D12Resource> hf_hold; // Neural Rendering's working picture stays alive while this list is recorded
+        bool hf_from_nr = false;
+        {
+            // Neural Rendering already took this frame's (one-shot) HUD-free picture: the processed one when it ran,
+            // the game's own otherwise.
+            std::lock_guard<std::mutex> nl(g_nr.m);
+            if (g_nr.taken && g_nr.frame == src) {
+                hf_from_nr = true;
+                hf_hold = g_nr.hf;
+                hf = hf_hold.Get();
+                hf_state = g_nr.hf_state;
+                why = g_nr.why[0] ? g_nr.why : nullptr;
+                g_nr.taken = false;
+            }
+        }
+        if (!hf_from_nr) hf = provider ? provider(&why, &hf_state) : nullptr;
         if (!want_fg) set_live_text(g_hudfree_text, ""); // a menu or an Off frame: the HUD-free reason no longer applies
         if (want_fg) {
             if (hf && s.hudfree) {

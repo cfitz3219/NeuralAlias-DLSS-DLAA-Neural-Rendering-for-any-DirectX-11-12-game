@@ -1173,6 +1173,7 @@ bool Holding()
     std::lock_guard<std::mutex> lock(g.m);
     return g.feature != nullptr;
 }
+uint64_t Evaluates() { return g.evaluates.load(std::memory_order_relaxed); }
 
 Stats GetStats()
 {

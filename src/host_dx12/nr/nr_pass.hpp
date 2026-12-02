@@ -84,6 +84,9 @@ struct Stats {
     char reason[96];            // plain-language reason when not active
 };
 Stats GetStats();
+// Evaluates submitted so far (cheap, no lock): a caller compares it around OnPresent to learn whether this
+// frame's picture was actually changed.
+uint64_t Evaluates();
 // The host holds the pass back this frame for a reason of its own (plain words, shown in the menu): the
 // picture passes untouched and Neural Rendering's history restarts when it resumes. Not a failure.
 void NoteWaiting(const char* reason);
