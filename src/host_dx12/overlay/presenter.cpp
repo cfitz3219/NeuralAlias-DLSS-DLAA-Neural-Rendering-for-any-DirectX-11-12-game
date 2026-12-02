@@ -89,6 +89,8 @@ std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0}
 // Route B live Frame Generation (SetLiveFrameGeneration).
 std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
+std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
+uint64_t g_cover_frames = 0, g_cover_px = 0; // the interface counts already handed to the judge (game's thread)
 na::fg::HudPaste g_paste; // compiled by the preparation thread, used on the game's thread afterwards
 std::atomic<bool> g_paste_ready{false};
 std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_menu{0}, g_skip_preparing{0};
@@ -1262,6 +1264,7 @@ void SetEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_relea
 void SetLiveFrameGeneration(bool on) { g_live.store(on, std::memory_order_release); }
 bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) { g_hudfree_fn.store(fn, std::memory_order_release); }
+void SetHudCoverJudge(HudCoverFn fn) { g_hudcover_fn.store(fn, std::memory_order_release); }
 
 // ---- Neural Rendering on the HUD-free picture (both APIs) -------------------------------------
 namespace {
@@ -2329,6 +2332,18 @@ HRESULT Present(const PresentArgs& a)
                                                     um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture);
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
+                    // The judgement on the picture for the HUD-free variant in use: how much of the screen was
+                    // separated as interface in the frames classified since the last call (read back a few frames late).
+                    if (const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire)) {
+                        const auto ms = g_move.Read();
+                        const uint64_t px = ms.pixels_moving + ms.pixels_fixed;
+                        if (ms.frames < g_cover_frames || px < g_cover_px) { g_cover_frames = ms.frames; g_cover_px = px; } // counters started again
+                        if (ms.frames > g_cover_frames) {
+                            const uint32_t frames = uint32_t(ms.frames - g_cover_frames);
+                            judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
+                            g_cover_frames = ms.frames; g_cover_px = px;
+                        }
+                    }
                 } else {
                     g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");

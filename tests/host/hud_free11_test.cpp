@@ -1,10 +1,13 @@
 // The HUD-free picture on the native DX11 route (native11/hud_free), through the real hooks: a DX11
 // "game" on its own device, presented through the DX11 proxy chain, draws a scene and then an interface
-// in each of the two shapes; the program learns the shape from one frame by itself.
+// in each of the three shapes; the program learns the shape from one frame by itself.
 //  - hudfree/snapshot-before-interface, interface drawn straight onto the shown picture: an opaque scene pass into the back buffer,
 //    then blended interface rectangles on it.
 //  - hudfree/sheet-redraw, separate HUD sheet: the scene in its own texture, interface rectangles blended into a sheet,
 //    then ONE final draw composites scene + sheet into the back buffer.
+//  - hudfree/sheet-after-scene, interface over the scene in one picture: a blended effect and then the scene's opaque
+//    finishing pass into a screen-size picture, interface rectangles blended over it there, then ONE final draw
+//    carries that picture into the back buffer.
 // For each: the HUD-free picture equals the scene exactly (bytes), and the paste rule
 // (core/live_frame_gen.hpp PasteHud, the CPU reference of the GPU paste) restores every interface pixel
 // of the real frame exactly onto another picture.
@@ -44,6 +47,7 @@ float4 ps(float4 p : SV_Position) : SV_Target {
         float4 s = sheet.Load(int3(p.xy, 0));
         return float4(scene.Load(int3(p.xy, 0)).rgb * (1 - s.a) + s.rgb, 1);
     }
+    if (mode == 3) return float4(sheet.Load(int3(p.xy, 0)).rgb, 1); // the final draw of the third shape: the one picture as it is
     return color; // interface
 }
 )";
@@ -115,8 +119,9 @@ std::vector<float> floats(const std::vector<uint8_t>& rgba)
 }
 
 // One shape: frames until the HUD-free picture comes, then the checks.
-int run_shape(Gpu& g, IDXGISwapChain* chain, bool sheet_shape, const char* label)
+int run_shape(Gpu& g, IDXGISwapChain* chain, int shape, const char* label) // 0 snapshot, 1 sheet, 2 interface over the scene in one picture
 {
+    const bool sheet_shape = shape == 1;
     na::native11::hud_free::Reset();
     na::native11::hud_free::SetWanted(true);
     // The scene alone, as the reference.
@@ -137,7 +142,21 @@ int run_shape(Gpu& g, IDXGISwapChain* chain, bool sheet_shape, const char* label
         REQUIRE(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&back))));
         ComPtr<ID3D11RenderTargetView> back_rtv;
         REQUIRE(SUCCEEDED(g.dev->CreateRenderTargetView(back.Get(), nullptr, &back_rtv)));
-        if (sheet_shape) {
+        if (shape == 2) {
+            pipeline(g, sheet_rtv.Get());
+            g.ctx->OMSetBlendState(g.blend.Get(), nullptr, 0xFFFFFFFF);
+            const float glow[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+            quad(g, -1, -1, 1, 1, glow, 0); quad(g, -0.5f, -0.5f, 0.5f, 0.5f, glow, 0); // a blended effect first: an earlier copy point that must not be the one used
+            g.ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            quad(g, -1, -1, 1, 1, none, 1);                       // the scene's finishing pass into the one picture
+            interface_draws(g, g.blend.Get());                     // the interface over it, in the same picture
+            pipeline(g, back_rtv.Get());
+            ID3D11ShaderResourceView* srvs[] = {nullptr, sheet_srv.Get()};
+            g.ctx->PSSetShaderResources(0, 2, srvs);
+            quad(g, -1, -1, 1, 1, none, 3);                       // the one final draw
+            ID3D11ShaderResourceView* nulls[2] = {};
+            g.ctx->PSSetShaderResources(0, 2, nulls);
+        } else if (sheet_shape) {
             pipeline(g, scene_rtv.Get());
             quad(g, -1, -1, 1, 1, none, 1);                       // scene
             g.ctx->ClearRenderTargetView(sheet_rtv.Get(), none);
@@ -171,7 +190,7 @@ int run_shape(Gpu& g, IDXGISwapChain* chain, bool sheet_shape, const char* label
     std::printf("%s: method \"%s\", pictures %llu, verdict: %s\n", label, st.method, static_cast<unsigned long long>(st.pictures), st.verdict);
     CHECK(got);
     if (!got) return 0;
-    CHECK(st.variant == static_cast<uint32_t>(sheet_shape ? na::fglive::HudVariant::SheetRedraw : na::fglive::HudVariant::Snapshot));
+    CHECK(st.variant == static_cast<uint32_t>(shape == 2 ? na::fglive::HudVariant::SheetAfterScene : sheet_shape ? na::fglive::HudVariant::SheetRedraw : na::fglive::HudVariant::Snapshot));
     size_t differ = 0;
     for (size_t i = 0; i < (std::min)(expected.size(), hudfree.size()); ++i) differ += (i % 4 != 3) && expected[i] != hudfree[i];
     CHECK(hudfree.size() == expected.size());
@@ -249,13 +268,31 @@ int main()
     REQUIRE(na::on12::NativeProxy(chain.Get()));
     REQUIRE(SUCCEEDED(chain->Present(0, 0))); // the native route installs its provider at the first present
     { ComPtr<ID3D11Device> d; CHECK(SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&d))) && d.Get() == g.dev.Get()); } // the game asks its proxied chain for its own device
-    REQUIRE(run_shape(g, chain.Get(), false, "hudfree/snapshot-before-interface") == 0);
-    REQUIRE(run_shape(g, chain.Get(), true, "hudfree/sheet-redraw") == 0);
+    REQUIRE(run_shape(g, chain.Get(), 0, "hudfree/snapshot-before-interface") == 0);
+    REQUIRE(run_shape(g, chain.Get(), 1, "hudfree/sheet-redraw") == 0);
+    REQUIRE(run_shape(g, chain.Get(), 2, "hudfree/sheet-after-scene") == 0);
+    {   // Judged on the picture: an interface (a small share of the screen) keeps the variant; a layer over most of the
+        // screen for long enough drops it, and it is not taken again at once.
+        const uint64_t px = uint64_t(W) * H;
+        na::native11::hud_free::Reset();
+        na::native11::hud_free::SetWanted(true);
+        CHECK(!na::native11::hud_free::JudgeCover(px, px, 1)); // nothing learned: nothing to judge
+        REQUIRE(run_shape(g, chain.Get(), 2, "hudfree/sheet-after-scene (before the judgement)") == 0);
+        na::native11::hud_free::SetWanted(true);
+        for (int i = 0; i < 200; ++i) CHECK(!na::native11::hud_free::JudgeCover(px / 8, px, 1));
+        bool dropped = false;
+        for (int i = 0; i < 200 && !dropped; ++i) dropped = na::native11::hud_free::JudgeCover(px * 9 / 10, px, 1);
+        const auto st = na::native11::hud_free::GetStats();
+        std::printf("judged on the picture: dropped=%d learned=%u verdict: %s\n", int(dropped), st.learned, st.verdict);
+        CHECK(dropped && !st.learned && st.cover_dropped == 1 && std::strstr(st.verdict, "not an interface") != nullptr);
+        na::native11::hud_free::SetWanted(false);
+        na::native11::hud_free::Reset();
+    }
     {   // F8 on the native route: the shown picture before its first 4 draws, and the HUD-free picture, for 6 frames
         const auto cap = dir / (L"hud-free11-capture-" + suffix);
         CreateDirectoryW(cap.c_str(), nullptr);
         na::native11::hud_free::CaptureFrames(cap.c_str(), 6);
-        for (int i = 0; i < 2; ++i) REQUIRE(run_shape(g, chain.Get(), true, "hudfree/sheet-redraw (capturing)") == 0);
+        for (int i = 0; i < 2; ++i) REQUIRE(run_shape(g, chain.Get(), 1, "hudfree/sheet-redraw (capturing)") == 0);
         for (int i = 0; i < 4; ++i) chain->Present(0, 0); // later presents write the staging copies
         size_t raws = 0, before = 0, hudfree = 0;
         for (const auto& e : std::filesystem::directory_iterator(cap)) {

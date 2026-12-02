@@ -523,6 +523,9 @@ void SetLiveFrameGeneration(bool on);
 // The presenter asks once per frame: this frame's HUD-free picture (RENDER_TARGET at rest), or
 // null and why in plain words.
 ID3D12Resource* LiveHudFree(const char** why);
+// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp CoverJudge), fed by the presenter:
+// `interface_px` of `total_px` were separated as interface over `frames` frames. True: the variant was dropped just now.
+bool LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 struct LiveHudStats {
     uint32_t learned = 0;          // the sheet and the final draw are known
     uint64_t sheet = 0, learn_attempts = 0;
@@ -530,9 +533,11 @@ struct LiveHudStats {
     uint64_t grabs = 0, redraws = 0, skipped = 0, blended_backgrounds = 0;
     uint64_t submitted = 0, relearns = 0; // HUD-free pictures whose list was submitted; shape changes relearned
     char skip_counts[1200] = "";   // "count x reason; ..." for every skip reason seen
-    char verdict[160] = "";        // what learning found (plain words)
+    char verdict[320] = "";        // what learning found (plain words)
+    uint64_t cover_judged = 0, cover_dropped = 0; // hudfree/sheet-after-scene: frames judged on the picture, times dropped by it
+    float cover_share = 0.f;                      //   share of the screen last separated as interface
     char last_skip[112] = "";      // why the last redraw did not happen
-    char method[96] = "";          // the HUD method in use (for the results log)
+    char method[128] = "";         // the HUD method in use (for the results log)
     float grab_ms = 0, grab_avg = 0, redraw_ms = 0, redraw_avg = 0; // GPU time in the game's lists
 };
 LiveHudStats GetLiveHudStats();

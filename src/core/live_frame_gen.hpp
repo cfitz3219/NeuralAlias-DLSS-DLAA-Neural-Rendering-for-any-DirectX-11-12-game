@@ -128,6 +128,10 @@ struct Sheet {
     uint64_t sheet = 0;
     uint32_t run = 0, other = 0;
     size_t final_op = 0; // index of the draw into the shown buffer
+    // For hudfree/sheet-after-scene (the sheet also carries the scene):
+    size_t run_start = 0;        // index of the first interface draw of the run that ends at the final draw
+    uint32_t other_after = 0;    // non-interface writes to the sheet after run_start (a copy or compute pass inside the run)
+    bool edge_visible = false;   // the run's start can be seen from draws alone in its recording (see LearnSheet)
 };
 inline const char* SheetWhy(SheetVerdict v)
 {
@@ -164,15 +168,36 @@ Sheet LearnSheet(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t show
         const auto& o = op.out[0];
         if (!r.sheet) {
             if (!op.blend || op.depth || o.id == shown || o.w != shown_w || o.h != shown_h) break;
-            r.sheet = o.id; r.run = 1; continue;
+            r.sheet = o.id; r.run = 1; r.run_start = i; continue;
         }
-        if (o.id == r.sheet && op.blend && !op.depth) { ++r.run; continue; }
+        if (o.id == r.sheet && op.blend && !op.depth) { ++r.run; r.run_start = i; continue; }
         break;
     }
     if (!r.sheet) { r.verdict = SheetVerdict::NoRun; return r; }
-    for (const auto& op : ops)
+    for (size_t i = 0; i < n; ++i) {
+        const auto& op = ops[i];
         for (const auto& o : op.out)
-            if (o.id == r.sheet && !(op.blend && !op.depth)) ++r.other;
+            if (o.id == r.sheet && !(op.blend && !op.depth)) { ++r.other; if (i > r.run_start) ++r.other_after; }
+    }
+    {   // The run's start as the live hooks see it: they see draws, not copies or compute passes, and take
+        // the copy when an interface-like draw follows a draw that was not one (or is the first in its
+        // recording). A copy or compute pass into the sheet right before the run is only missed when the
+        // last DRAW into the sheet before it, in the run's own recording, was interface-like too.
+        r.edge_visible = true;
+        bool unseen_write = false;
+        const auto& first = ops[r.run_start];
+        for (size_t i = r.run_start; i-- > 0;) {
+            const auto& op = ops[i];
+            bool writes = false;
+            for (const auto& o : op.out) if (o.id == r.sheet) writes = true;
+            if (!writes) continue;
+            const bool is_draw = !op.compute && !op.transfer && !op.out.empty() && op.out[0].id == r.sheet;
+            if (!is_draw) { unseen_write = true; continue; }
+            if (op.list != first.list || op.recording != first.recording) break;
+            if (unseen_write && op.blend && !op.depth) r.edge_visible = false;
+            break;
+        }
+    }
     if (r.run < min_run) { r.verdict = SheetVerdict::ShortRun; return r; }
     if (r.other) { r.verdict = SheetVerdict::OtherWrites; return r; }
     r.verdict = SheetVerdict::Found;
@@ -253,15 +278,34 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
 
 // Which HUD-free variant a traced frame supports (docs/VARIANTS.md names): the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
-enum class HudVariant { None, SheetRedraw, Snapshot };
+enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
 inline const char* HudVariantName(HudVariant v)
 {
     return v == HudVariant::SheetRedraw ? "hudfree/sheet-redraw: the HUD-free picture by running the game's final draw again (separate HUD sheet)"
          : v == HudVariant::Snapshot    ? "hudfree/snapshot-before-interface: the HUD-free picture copied just before the first interface draw (interface on the shown picture)"
+         : v == HudVariant::SheetAfterScene ? "hudfree/sheet-after-scene: the final draw run again without the interface (interface drawn over the scene in one picture)"
                                         : "none: HUD not separable, real frames only";
 }
 // VARIANT: hudfree/sheet-redraw
 // VARIANT: hudfree/snapshot-before-interface
+// VARIANT: hudfree/sheet-after-scene
+// The third shape: the game finishes its scene INTO a screen-size picture, draws the interface over it there, and
+// one draw then carries that picture to the shown one. LearnSheet names that picture and refuses it (OtherWrites)
+// because the scene is in it too. It still separates: the picture is copied at the START of the interface run
+// (whenever an interface-like draw follows a write that is not one, the copy is taken again, so the last copy
+// before the final draw is the scene alone), and the final draw is run again with that copy, as sheet-redraw does.
+// Refused when something that is not an interface draw writes the picture inside the run (the copy would miss it).
+// Whether the run really was an interface is then judged on the picture (CoverJudge below).
+inline bool SheetAfterSceneFits(const Sheet& s, uint32_t min_run = 4)
+{
+    return s.verdict == SheetVerdict::OtherWrites && s.sheet && s.run >= min_run && s.other_after == 0;
+}
+inline const char* SheetAfterSceneWhy(const Sheet& s, uint32_t min_run = 4)
+{
+    if (SheetAfterSceneFits(s, min_run)) return "interface drawn over the scene in one picture: it is copied where the interface starts, and the final draw is run again with that copy";
+    if (s.verdict != SheetVerdict::OtherWrites) return "no picture that holds both the scene and a closing run of interface draws";
+    return "a copy or compute pass writes the picture in the middle of its interface draws";
+}
 template <class Ops>
 HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t shown_h, Sheet* sheet, Snapshot* snap)
 {
@@ -270,8 +314,44 @@ HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, ui
     if (a.verdict == SheetVerdict::Found) return HudVariant::SheetRedraw;
     const Snapshot b = LearnSnapshot(ops, shown);
     if (snap) *snap = b;
-    return b.verdict == SnapshotVerdict::Found ? HudVariant::Snapshot : HudVariant::None;
+    if (b.verdict == SnapshotVerdict::Found) return HudVariant::Snapshot;
+    return SheetAfterSceneFits(a) ? HudVariant::SheetAfterScene : HudVariant::None;
 }
+
+// The start of an interface run, as the live hooks follow it draw by draw (both APIs): true when this
+// interface-like draw into the sheet follows a write that was not one (or is the first seen).
+struct RunEdge {
+    bool other = true;
+    bool Draw(bool interface_like) { const bool edge = interface_like && other; other = !interface_like; return edge; }
+    void Other() { other = true; }
+    void Reset() { other = true; }
+};
+constexpr uint32_t kMaxRunCopies = 8; // copies of the sheet in one frame (one recording on DX12); more is not an interface layout
+
+// The judgement on the picture for hudfree/sheet-after-scene. The shape alone cannot tell an interface from a
+// closing run of full-screen passes (grain, a fade, a colour pass). The picture can: what is separated as
+// "interface" is every pixel where the HUD-free picture differs from the real one, and an interface leaves most of
+// the screen alone. When the separated layer covers more than half the screen for `need` judged frames in a row,
+// the generated pictures would only repeat the real ones, so the variant is dropped for this game (looked for
+// again later: a full-screen map or pause screen ends).
+struct CoverJudge {
+    uint32_t over = 0, need = 90;
+    uint64_t judged = 0, dropped = 0;
+    float last_share = 0.f;
+    // `interface_px` of `total_px` over the frames judged since the last call. True: drop the variant now.
+    bool Feed(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    {
+        if (!total_px || !frames) return false;
+        last_share = float(double(interface_px) / double(total_px));
+        judged += frames;
+        if (last_share <= 0.5f) { over = 0; return false; }
+        over += frames;
+        if (over < need) return false;
+        over = 0; ++dropped;
+        return true;
+    }
+    void Reset() { over = 0; }
+};
 
 // ---- The end of the frame in words (log) -----------------------------------------------------
 // When no variant fits, the log must show the shape that did not fit, or the next variant is a

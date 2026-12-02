@@ -1,11 +1,15 @@
 // The HUD-free picture on DX12 end to end, through the real observation hooks and J2's live HUD code
-// (j2/live_dlaa.cpp): a D3D12 "game" draws its picture and then an interface, in each of the two
+// (j2/live_dlaa.cpp): a D3D12 "game" draws its picture and then an interface, in each of the three
 // shapes, with live Frame Generation wanted; J2 traces one frame, learns the shape by itself and from
 // then on makes the HUD-free picture inside the game's own recording.
 //  --snapshot : hudfree/snapshot-before-interface. An opaque pass into the shown picture, then six
 //               blended interface draws on it.
 //  --sheet    : hudfree/sheet-redraw. Six blended interface draws into a screen-size sheet, then ONE
 //               final draw composites the picture and the sheet into the shown picture.
+//  --over-scene : hudfree/sheet-after-scene. A blended effect and the picture's opaque finishing pass into a
+//               screen-size picture, six blended interface draws over it there, then ONE final draw carries that
+//               picture into the shown one. Afterwards the judgement on the picture drops the variant when the
+//               separated layer covers most of the screen.
 // Checks: the variant learned; the HUD-free picture equals the picture without interface byte for byte;
 // the paste rule restores every interface pixel of the real frame exactly onto another picture.
 #include "test_support.hpp"
@@ -39,6 +43,7 @@ float4 pattern(float2 p) { return float4(frac(p.x / 37.0), frac(p.y / 23.0), 0.2
 float4 ps(float4 p : SV_Position) : SV_Target {
     if (mode == 1) return pattern(p.xy);                                   // the picture
     if (mode == 2) { float4 s = sheet.Load(int3(p.xy, 0)); return float4(pattern(p.xy).rgb * (1 - s.a) + s.rgb, 1); } // the final composite
+    if (mode == 3) return float4(sheet.Load(int3(p.xy, 0)).rgb, 1);        // the final draw of the third shape: the one picture as it is
     return color;                                                           // interface (premultiplied when into the sheet)
 }
 )";
@@ -86,6 +91,9 @@ std::vector<float> floats(const std::vector<uint8_t>& rgba)
 int main(int argc, char** argv)
 {
     const bool sheet_shape = argc > 1 && std::strcmp(argv[1], "--sheet") == 0;
+    const bool over_scene = argc > 1 && std::strcmp(argv[1], "--over-scene") == 0;
+    const char* shape_name = sheet_shape ? "sheet" : over_scene ? "over-scene" : "snapshot";
+    const char* method_name = sheet_shape ? "hudfree/sheet-redraw" : over_scene ? "hudfree/sheet-after-scene" : "hudfree/snapshot-before-interface";
     setvbuf(stdout, nullptr, _IONBF, 0);
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("fg_hud_free12_test");
@@ -196,7 +204,21 @@ int main(int argc, char** argv)
         ID3D12GraphicsCommandList* l = game.list.Get();
         auto bs = test::Transition(shown.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         l->ResourceBarrier(1, &bs);
-        if (sheet_shape) {
+        if (over_scene) {
+            auto bh = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            l->ResourceBarrier(1, &bh);
+            setup(l, rtv_at(1));
+            const float glow[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+            draw(l, alpha.Get(), glow, 0, nullptr); draw(l, alpha.Get(), glow, 0, &kHud[2]); // a blended effect first: an earlier copy point that must not be the one used
+            draw(l, opaque.Get(), nullptr, 1, nullptr);                                      // the picture's finishing pass into the one picture
+            for (int i = 0; i < 6; ++i) draw(l, alpha.Get(), kHudColor[i], 0, &kHud[i]);     // the interface over it, in the same picture
+            auto br = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            l->ResourceBarrier(1, &br);
+            setup(l, rtv_at(0));
+            draw(l, opaque.Get(), nullptr, 3, nullptr); // the one final draw
+            auto bc = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            l->ResourceBarrier(1, &bc);
+        } else if (sheet_shape) {
             auto bh = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
             l->ResourceBarrier(1, &bh);
             const float none[4] = {};
@@ -232,10 +254,10 @@ int main(int argc, char** argv)
         } else if (frame % 4 == 0) std::printf("  frame %d: %s\n", frame, why ? why : "?");
     }
     const auto st = na::j2::GetLiveHudStats();
-    std::printf("%s: learned=%u method \"%s\"\n  verdict: %s\n", sheet_shape ? "sheet" : "snapshot", st.learned, st.method, st.verdict);
+    std::printf("%s: learned=%u method \"%s\"\n  verdict: %s\n", shape_name, st.learned, st.method, st.verdict);
     CHECK(got);
     if (got) {
-        CHECK(std::strstr(st.method, sheet_shape ? "hudfree/sheet-redraw" : "hudfree/snapshot-before-interface") != nullptr);
+        CHECK(std::strstr(st.method, method_name) != nullptr);
         size_t differ = 0;
         for (size_t i = 0; i < expected.size(); ++i) differ += (i % 4 != 3) && expected[i] != hudfree[i];
         auto fr = floats(real), fh = floats(hudfree);
@@ -251,6 +273,21 @@ int main(int argc, char** argv)
         CHECK(differ == 0);
         CHECK(hud > 500 && wrong == 0);
     }
+    {   // Judged on the picture: only the third variant is judged; an interface keeps it, a layer over most of the screen drops it.
+        const uint64_t px = uint64_t(W) * H;
+        bool dropped = false;
+        for (int i = 0; i < 200; ++i) CHECK(!na::j2::LiveHudJudgeCover(px / 8, px, 1));
+        for (int i = 0; i < 200 && !dropped; ++i) dropped = na::j2::LiveHudJudgeCover(px * 9 / 10, px, 1);
+        CHECK(dropped == (over_scene && got));
+        if (dropped) {
+            na::j2::NativeTracePresent(d.queue.Get(), shown.Get(), true); // the next present forgets the picture
+            const auto after = na::j2::GetLiveHudStats();
+            std::printf("  judged on the picture: learned=%u dropped=%llu verdict: %s\n", after.learned, static_cast<unsigned long long>(after.cover_dropped), after.verdict);
+            CHECK(!after.learned && after.cover_dropped == 1 && std::strstr(after.verdict, "not an interface") != nullptr);
+            const char* why = nullptr;
+            CHECK(na::j2::LiveHudFree(&why) == nullptr);
+        }
+    }
     CHECK(dev->GetDeviceRemovedReason() == S_OK);
-    return test::finish(sheet_shape ? "fg_hud_free12_test --sheet" : "fg_hud_free12_test --snapshot");
+    return test::finish(sheet_shape ? "fg_hud_free12_test --sheet" : over_scene ? "fg_hud_free12_test --over-scene" : "fg_hud_free12_test --snapshot");
 }

@@ -151,6 +151,11 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+// The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp CoverJudge): after each frame whose
+// interface was classified, how many of the screen's pixels were separated as interface. Returns true when the
+// variant was dropped by it. Fed only while the moving-interface paste classifies frames ([fg] hud_move=1).
+using HudCoverFn = bool (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+void SetHudCoverJudge(HudCoverFn fn);
 
 // Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
 // picture in PRESENT state. When a HUD-free picture exists for this frame, Neural Rendering runs on a copy of

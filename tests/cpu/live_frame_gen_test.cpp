@@ -182,6 +182,74 @@ int main() { return test::run({
                        SheetVerdict::ShortRun, SheetVerdict::OtherWrites})
             CHECK(std::strlen(SheetWhy(v)) > 10);
     }},
+    {"interface over the scene in one picture: the third variant, its copy point and its refusals", [] {
+        // The scene is finished into the picture, the interface drawn over it there, one draw to the shown picture.
+        auto over_scene = [](uint32_t hud) {
+            std::vector<Op> ops;
+            ops.push_back(draw(kScene, W, H, false, true));
+            ops.push_back(draw(kSheet, W, H, false, false)); // the scene's finishing pass into the picture
+            for (uint32_t i = 0; i < hud; ++i) ops.push_back(draw(kSheet, W, H, true, false));
+            ops.push_back(draw(kShown, W, H, false, false));
+            return ops;
+        };
+        Sheet sheet; Snapshot snap;
+        auto ops = over_scene(30);
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene);
+        CHECK(sheet.verdict == SheetVerdict::OtherWrites && sheet.run == 30 && sheet.run_start == 2 && sheet.other_after == 0 && sheet.edge_visible);
+        CHECK(sheet.final_op == ops.size() - 1);
+        CHECK(std::strstr(HudVariantName(HudVariant::SheetAfterScene), "hudfree/sheet-after-scene") != nullptr);
+        CHECK(std::strstr(SheetAfterSceneWhy(sheet), "copied where the interface starts") != nullptr);
+        // The two older variants keep winning on their own shapes.
+        CHECK(ChooseHudVariant(typical(85), kShown, W, H, &sheet, &snap) == HudVariant::SheetRedraw);
+        CHECK(ChooseHudVariant(on_screen(20), kShown, W, H, &sheet, &snap) == HudVariant::Snapshot);
+        // Earlier interface-like draws (a blended effect before the scene's last pass) do not matter: the run is the last one.
+        ops = over_scene(30);
+        ops.insert(ops.begin() + 1, 3, draw(kSheet, W, H, true, false));
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene);
+        CHECK(sheet.run == 30 && sheet.run_start == 5);
+        // A copy into the picture in the middle of the interface run: the copy point would miss it.
+        ops = over_scene(30);
+        ops.insert(ops.begin() + 10, copy(kSheet, W, H));
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::None);
+        CHECK(sheet.other_after == 1 && std::strstr(SheetAfterSceneWhy(sheet), "in the middle") != nullptr);
+        // Too few interface draws.
+        CHECK(ChooseHudVariant(over_scene(3), kShown, W, H, &sheet, &snap) == HudVariant::None);
+        // The scene arrives by a copy, which the live hooks do not see: fine unless the last draw before it was interface-like.
+        ops = over_scene(30);
+        ops[1] = copy(kSheet, W, H);
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene && sheet.edge_visible);
+        ops.insert(ops.begin() + 1, draw(4242, 256, 256, false, false));  // some other picture in between
+        ops.insert(ops.begin() + 1, draw(kSheet, W, H, true, false));     // an interface-like draw, another picture, the copy, the run
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene && !sheet.edge_visible);
+        ops[1].recording = 7; // drawn from another recording: the run's own recording starts clean
+        CHECK(LearnSheet(ops, kShown, W, H).edge_visible);
+    }},
+    {"the start of an interface run, draw by draw", [] {
+        RunEdge e;
+        CHECK(e.Draw(true));              // the first draw seen is interface-like: a start
+        CHECK(!e.Draw(true) && !e.Draw(true));
+        CHECK(!e.Draw(false));            // the scene writes again
+        CHECK(e.Draw(true) && !e.Draw(true));
+        e.Other();                        // a copy into the picture
+        CHECK(e.Draw(true));
+        e.Reset();
+        CHECK(!e.Draw(false) && e.Draw(true));
+    }},
+    {"judged on the picture: a layer over most of the screen is not an interface", [] {
+        const uint64_t px = uint64_t(W) * H;
+        CoverJudge j;
+        for (int i = 0; i < 500; ++i) CHECK(!j.Feed(px / 10, px, 1)); // an interface: a tenth of the screen
+        CHECK(j.dropped == 0 && j.last_share < 0.11f);
+        for (uint32_t i = 0; i + 1 < j.need; ++i) CHECK(!j.Feed(px * 9 / 10, px, 1));
+        CHECK(!j.Feed(px / 10, px, 1));   // one normal frame starts the count again (a map screen that closed)
+        for (uint32_t i = 0; i + 1 < j.need; ++i) CHECK(!j.Feed(px * 9 / 10, px, 1));
+        CHECK(j.Feed(px * 9 / 10, px, 1));
+        CHECK(j.dropped == 1 && j.over == 0);
+        CHECK(!j.Feed(0, 0, 0));
+        // several frames judged at once
+        CoverJudge k;
+        CHECK(!k.Feed(px * 8 * 40 / 10, px * 40, 40) && !k.Feed(px * 8 * 40 / 10, px * 40, 40) && k.Feed(px * 8 * 40 / 10, px * 40, 40));
+    }},
     {"sheet state at the final draw: only states proven inside this recording, all agreeing", [] {
         constexpr uint32_t PSR = 0x80, NPSR_PSR = 0xC0, RT = 0x4;
         const StateSource known_psr{Lookup::Known, PSR}, absent{Lookup::Absent, 0}, unavailable{Lookup::Unavailable, 0};

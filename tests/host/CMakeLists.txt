@@ -300,10 +300,12 @@ if(NA_HAVE_NGX_SDK)
   na_host_test(dlss_backend_test SOURCES dlss_backend_test.cpp LIBS host_dlss dxgi)
   # J2 live DLAA end to end (discovery picks -> inserted DLAA list) on the fake runtime.
   na_host_test(j2_live_test SOURCES j2_live_test.cpp LIBS host_dx12 dxgi)
-  # The HUD-free picture on DX12 end to end through the real hooks: both shapes learned and exact.
+  # The HUD-free picture on DX12 end to end through the real hooks: every shape learned and exact.
   na_host_test(fg_hud_free12_test SOURCES fg_hud_free12_test.cpp LIBS host_dx12 dxgi d3dcompiler LABELS gpu)
   add_test(NAME host_fg_hud_free12_sheet_test COMMAND fg_hud_free12_test --sheet)
   set_tests_properties(host_fg_hud_free12_sheet_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+  add_test(NAME host_fg_hud_free12_over_scene_test COMMAND fg_hud_free12_test --over-scene)
+  set_tests_properties(host_fg_hud_free12_over_scene_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   # The same host with no scene camera: never looked for, lost mid-play, required (fake runtime, WARP-capable).
   na_host_test(j2_no_camera_test SOURCES j2_no_camera_test.cpp LIBS host_dx12 dxgi d3dcompiler)
   # Only recordings the queue was really given prove the depth direction (never submitted, Reset,

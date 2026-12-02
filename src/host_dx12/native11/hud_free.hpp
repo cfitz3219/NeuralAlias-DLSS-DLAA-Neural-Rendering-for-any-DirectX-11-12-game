@@ -1,4 +1,4 @@
-// The HUD-free picture on the native DX11 route: the same two variants as on DX12 (j2/live_dlaa.cpp),
+// The HUD-free picture on the native DX11 route: the same three variants as on DX12 (j2/live_dlaa.cpp),
 // learned the same way (core/live_frame_gen.hpp ChooseHudVariant) from one recorded frame:
 //  - hudfree/sheet-redraw, a separate HUD sheet composited by one final draw into the shown picture: at the sheet's
 //    first draw of the frame its contents are copied (pre-HUD); at the final draw the sheet's contents
@@ -6,6 +6,10 @@
 //    render targets and sheet are put back before the game's own draw runs.
 //  - hudfree/snapshot-before-interface, the interface drawn straight onto the shown picture: right before its first interface draw
 //    (the learned k-th draw into it in the frame), the shown picture is copied into ours.
+//  - hudfree/sheet-after-scene, the interface drawn over the scene in one screen-size picture that one final draw
+//    carries to the shown one: that picture is copied wherever an interface-like draw follows a write that is
+//    not one (so the last copy before the final draw is the scene alone), then as sheet-redraw. Whether the run
+//    really was an interface is judged on the picture (JudgeCover).
 // Everything runs on the game's immediate context in order, so no state needs to be proven: D3D11
 // tracks resource states itself. Deferred contexts are not followed draw by draw: the provider
 // reports each command list the immediate context runs with every colour target its recording
@@ -67,10 +71,17 @@ ID3D12Resource* EffectsPicture(const char** why);
 // staging copies a frame or more later (never waiting on the GPU). While capturing, learning runs too.
 void CaptureFrames(const wchar_t* dir, uint32_t frames);
 
+// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp CoverJudge), fed by the
+// presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. True: the variant
+// was dropped just now (no HUD-free picture until the frame is learned again).
+bool JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+
 struct Stats {
     uint32_t wanted = 0, learned = 0, variant = 0; // na::fglive::HudVariant
     uint64_t learn_attempts = 0, pictures = 0, skipped = 0, relearns = 0;
-    char verdict[200] = "";
+    uint64_t cover_judged = 0, cover_dropped = 0; // hudfree/sheet-after-scene: frames judged on the picture, times dropped by it
+    float cover_share = 0.f;                      //   share of the screen last separated as interface
+    char verdict[320] = "";
     char method[128] = "";
     char last_skip[112] = "";
 };
