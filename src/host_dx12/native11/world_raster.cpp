@@ -108,7 +108,6 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
       cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ? "an unusual view" :
       dv.Flags ? "a read-only depth view" :
       c.Usage != D3D11_USAGE_DEFAULT || d.Usage != D3D11_USAGE_DEFAULT ? "an unusual memory kind" :
-      (c.BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? "the colour picture can also be written by compute programs" :
       c.MiscFlags ? "the colour picture has special flags" :
       d.MiscFlags ? "the depth picture has special flags" : nullptr;
   std::snprintf(description_, sizeof description_,
@@ -209,13 +208,30 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   native_height = c.Height;
   width = w;
   height = h;
+  const auto depth_views = [&](ID3D11Texture2D *texture,
+                               ComPtr<ID3D11ShaderResourceView> &z,
+                               ComPtr<ID3D11ShaderResourceView> &s) {
+    return ReadView(device.Get(), texture, df.depth, z) &&
+           (!stencil || ReadView(device.Get(), texture, df.stencil, s));
+  };
+  ComPtr<ID3D11ShaderResourceView> seed_rgba, seed_z, seed_s;
+  const bool read_native_color = (c.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+      ReadView(device.Get(), original_color.Get(), cv.Format, seed_rgba);
+  const bool read_native_depth = (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+      depth_views(original_depth.Get(), seed_z, seed_s);
+
+  // Sample the native textures directly when the views are available. Keep
+  // the compatible copies for resources created without shader-read access.
   ComPtr<ID3D11Texture2D> seed_color, seed_depth;
-  // A DSV-only resource cannot be sampled. Copy to a compatible typeless
-  // texture first.
   c.BindFlags = d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
   d.Format = df.base;
-  if (FAILED(device->CreateTexture2D(&c, nullptr, &seed_color)) ||
-      FAILED(device->CreateTexture2D(&d, nullptr, &seed_depth)))
+  if (!read_native_color &&
+      (FAILED(device->CreateTexture2D(&c, nullptr, &seed_color)) ||
+       !ReadView(device.Get(), seed_color.Get(), cv.Format, seed_rgba)))
+    return false;
+  if (!read_native_depth &&
+      (FAILED(device->CreateTexture2D(&d, nullptr, &seed_depth)) ||
+       !depth_views(seed_depth.Get(), seed_z, seed_s)))
     return false;
   c.Width = d.Width = w;
   c.Height = d.Height = h;
@@ -239,16 +255,16 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
     ComPtr<ID3D11DeviceContext> dc;
     if (FAILED(device->CreateDeferredContext(0, &dc)))
       return false;
-    auto *input_z = seed ? seed_depth.Get() : depth_.Get();
     ComPtr<ID3D11ShaderResourceView> rgba, z, s;
-    if (!ReadView(device.Get(), seed ? seed_color.Get() : color_.Get(),
-                  cv.Format, rgba) ||
-        !ReadView(device.Get(), input_z, df.depth, z) ||
-        (stencil && !ReadView(device.Get(), input_z, df.stencil, s)))
-      return false;
     if (seed) {
-      dc->CopyResource(seed_color.Get(), original_color.Get());
-      dc->CopyResource(seed_depth.Get(), original_depth.Get());
+      rgba = seed_rgba;
+      z = seed_z;
+      s = seed_s;
+      if (seed_color) dc->CopyResource(seed_color.Get(), original_color.Get());
+      if (seed_depth) dc->CopyResource(seed_depth.Get(), original_depth.Get());
+    } else if (!ReadView(device.Get(), color_.Get(), cv.Format, rgba) ||
+               !depth_views(depth_.Get(), z, s)) {
+      return false;
     }
     auto *dest = seed ? rtv_.Get() : color;
     dc->OMSetRenderTargets(1, &dest, seed ? dsv_.Get() : depth);

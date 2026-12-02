@@ -99,7 +99,6 @@ public:
   // One finished sample, oldest first. Call once a frame.
   bool Poll(ID3D11DeviceContext *ctx, uint64_t &tag,
             na::referee::WorldGrid &cells);
-  bool Ready() const { return list_ != nullptr; }
 
 private:
   template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;

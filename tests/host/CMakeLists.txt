@@ -648,7 +648,7 @@ if(TARGET host_native11)
     add_test(NAME host_native11_dlaa_camera_off_start_nvidia_flow_test COMMAND native11_dlaa_test --camera-off-start-nvidia)
     set_tests_properties(host_native11_dlaa_first_setup_nvidia_flow_test host_native11_dlaa_camera_off_start_nvidia_flow_test
       PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
-    foreach(layout direct post measured)
+    foreach(layout direct post measured uav)
       add_test(NAME host_native11_world_${layout}_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
       # The same with the game's chain presented through our queue, as packages with Frame Generation install it

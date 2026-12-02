@@ -83,7 +83,7 @@ enum CtxSlot : uint32_t {
     kOMSetRenderTargetsAndUAVs = 34, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
     kBegin = 27, kEnd = 28, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
     kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
-    kClearRenderTargetView = 50, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
+    kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
     kClearState = 110, kFinishCommandList = 114,
     // ID3D11DeviceContext1
     kCopyRegion1 = 115, kDiscardResource = 117, kDiscardView = 118, kSwapContextState = 131, kClearView = 132, kDiscardView1 = 133,
@@ -254,6 +254,7 @@ struct ViewUse { uint32_t format = 0, mip = 0, slice = 0; bool texture2d = false
 struct Ctx {
     struct WorldJob {
         WorldRaster raster;
+        UINT uav_slots = 0; // zero when this world's colour cannot be a UAV
         Id color = 0, depth = 0;
         uint64_t proof = 0;
         UINT level = 0, width = 0, height = 0;
@@ -792,6 +793,24 @@ Id ResourceOfView(ID3D11View* v)
     r->Release();
     return id;
 }
+// Only a write to this picture makes its small copy stale. Unrelated lighting and particle
+// dispatches between raster passes must not force an extra full-size copy on the next draw.
+bool WritesWorldUav(ID3D11DeviceContext* c, Ctx* x, bool compute)
+{
+    if (!x || !x->world || !x->world->uav_slots || (x->world_frame != g_frame && !x->pristine_color)) return false;
+    ID3D11UnorderedAccessView* views[D3D11_1_UAV_SLOT_COUNT]{};
+    const UINT count = x->world->uav_slots;
+    if (compute) c->CSGetUnorderedAccessViews(0, count, views);
+    else c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, count, views);
+    bool writes = false;
+    for (UINT i = 0; i < count; ++i) {
+        if (!views[i]) continue;
+        writes |= ResourceOfView(views[i]) == x->world->color;
+        views[i]->Release();
+    }
+    return writes;
+}
+
 ResourceInfo InfoOf(ID3D11Resource* r, bool depth)
 {
     ResourceInfo i;
@@ -908,6 +927,8 @@ struct Originals {
     PFN_VSSetCB1 vs_cb1 = nullptr, ps_cb1 = nullptr;
     void (STDMETHODCALLTYPE *ps_shader)(ID3D11DeviceContext*, ID3D11PixelShader*, ID3D11ClassInstance* const*, UINT) = nullptr;
     void (STDMETHODCALLTYPE *clear_rtv)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*) = nullptr;
+    void (STDMETHODCALLTYPE *clear_uav_uint)(ID3D11DeviceContext*, ID3D11UnorderedAccessView*, const UINT*) = nullptr;
+    void (STDMETHODCALLTYPE *clear_uav_float)(ID3D11DeviceContext*, ID3D11UnorderedAccessView*, const FLOAT*) = nullptr;
     PFN_SetSRV ps_srv = nullptr, cs_srv = nullptr, vs_srv = nullptr;
     PFN_DrawIndexed draw_indexed = nullptr;
     PFN_Draw draw = nullptr;
@@ -1827,13 +1848,15 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         FinishWorld(immediate, x);
         x->world_closed_frame = g_frame;
         world = x->world;
+        // The worker publishes both the raster and the probe together.
+        const bool ready = world && world->ready.load(std::memory_order_acquire);
         const bool ours = world && world->proof == f.screen_proof && world->color == f.color.resource && world->depth == f.depth.resource;
         if (ours) world->last_receipt = g_frame;
         // Delivered small: some draw went to the small pictures, or this is the Referee's comparison picture
         // (drawn at full size by plan, its draws all able to go small).
         const bool drawn_small = x->world_small_frame == g_frame;
         const bool comparison = !drawn_small && g_world_reference.load(std::memory_order_relaxed) && x->tally_frame == g_frame && x->tally.would;
-        if (ours && (drawn_small || comparison) && world->ready.load(std::memory_order_acquire) && world->level == g_world_level.load()) {
+        if (ready && ours && (drawn_small || comparison) && world->level == g_world_level.load()) {
             Inside own;
             // The full-size pictures are the newer ones (the comparison picture, or full-size draws after the
             // last small one): the small pictures are made from them, so DLSS is given the whole frame.
@@ -1866,7 +1889,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
                 f.camera.jitter_px[axis] *= ratio;
             }
         }
-        if (world && world->probe.Ready()) {
+        if (ready) {
             // A sampled picture that has come back: the Referee's verdict on the frame drawn small.
             Inside own;
             uint64_t tag = 0;
@@ -3565,6 +3588,9 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
             const bool depth_ahead = counted && (state->would_depth_dirty || state->would_depth_write);
             if (counted) state->would_dirty = state->would_depth_dirty = false;
             FinishWorld(c, state);
+            // A native pixel shader can write the world through a UAV with another RTV (or none).
+            if (!counted && state->world_uavs.value_or(true) && state->rt0 != state->world->color && WritesWorldUav(c, state, false))
+                TouchWorld(c, state, state->world->color, true, false);
             TouchWorld(c, state, state->rt0, true);
             TouchWorld(c, state, state->depth, true);
             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
@@ -3715,18 +3741,25 @@ void STDMETHODCALLTYPE DrawAuto_d(ID3D11DeviceContext* c)
     ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_auto(c); });
     ReplayAfterDraw(c, x, {false, true});
 }
+// A native compute pass sees the last small draws and can replace their colour through a UAV.
+void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
+{
+    FinishWorld(c, x);
+    if (!x) return;
+    ++x->world_run;
+    if (WritesWorldUav(c, x, true)) TouchWorld(c, x, x->world->color, true, false);
+    else ++x->world_own_run;
+}
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
-    FinishWorld(c, x);
-    if (x) { ++x->world_run; ++x->world_own_run; } // a compute pass may write a picture the world reads
+    BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
-    FinishWorld(c, x);
-    if (x) { ++x->world_run; ++x->world_own_run; } // a compute pass may write a picture the world reads
+    BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
 }
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
@@ -4052,6 +4085,18 @@ void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11Ren
     O(c, x).clear_rtv(c, view, color);
 }
 
+void STDMETHODCALLTYPE ClearUavUint_d(ID3D11DeviceContext* c, ID3D11UnorderedAccessView* view, const UINT values[4])
+{
+    Ctx* x = Get(c);
+    if (x && x->world) TouchWorld(c, x, ResourceOfView(view), true);
+    O(c, x).clear_uav_uint(c, view, values);
+}
+void STDMETHODCALLTYPE ClearUavFloat_d(ID3D11DeviceContext* c, ID3D11UnorderedAccessView* view, const FLOAT values[4])
+{
+    Ctx* x = Get(c);
+    if (x && x->world) TouchWorld(c, x, ResourceOfView(view), true);
+    O(c, x).clear_uav_float(c, view, values);
+}
 void STDMETHODCALLTYPE CopySubresourceRegion_d(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT ds, UINT x0, UINT y0, UINT z0, ID3D11Resource* src,
                                                UINT ss, const D3D11_BOX* box)
 {
@@ -4221,7 +4266,10 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
 {
     Ctx* x = Get(c);
     FinishWorld(c, x);
-    if (x && list) { x->post = {}; x->world_frame = ~uint64_t{0}; ++x->world_run; ++x->world_own_run; }
+    if (x && list) {
+        x->post = {}; x->world_frame = ~uint64_t{0}; ++x->world_run; ++x->world_own_run;
+        x->pristine_color = x->pristine_depth = false;
+    }
     if (x && list && x->world && !x->deferred && !t_inside && x->world_list_frame != g_frame) {
         // WHY log: a world drawn through recordings made on other threads cannot be redirected here.
         std::lock_guard<std::mutex> l(g_mu);
@@ -4297,7 +4345,10 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         Inside in;
         O(c, x).execute(c, list, restore);
     }
-    if (x && !restore) x->reset_state();
+    if (x && !restore) {
+        x->world_uavs = false;
+        x->reset_state();
+    }
     else if (x && list) x->raster_depth_layer = {}; // unproved intervening writes in another recording
 }
 
@@ -4829,6 +4880,8 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kCopySubresourceRegion, reinterpret_cast<void*>(&CopySubresourceRegion_d), reinterpret_cast<void**>(&o.copy_region)},
         {kCopyResource, reinterpret_cast<void*>(&CopyResource_d), reinterpret_cast<void**>(&o.copy_resource)},
         {kUpdateSubresource, reinterpret_cast<void*>(&UpdateSubresource_d), reinterpret_cast<void**>(&o.update)},
+        {kClearUavUint, reinterpret_cast<void*>(&ClearUavUint_d), reinterpret_cast<void**>(&o.clear_uav_uint)},
+        {kClearUavFloat, reinterpret_cast<void*>(&ClearUavFloat_d), reinterpret_cast<void**>(&o.clear_uav_float)},
         {kClearRenderTargetView, reinterpret_cast<void*>(&ClearRenderTargetView_d), reinterpret_cast<void**>(&o.clear_rtv)},
         {kClearDepthStencilView, reinterpret_cast<void*>(&ClearDepthStencilView_d), reinterpret_cast<void**>(&o.clear_dsv)},
         {kResolveSubresource, reinterpret_cast<void*>(&ResolveSubresource_d), reinterpret_cast<void**>(&o.resolve)},
@@ -4937,6 +4990,14 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
     ComPtr<ID3D11Resource> color = static_cast<ID3D11Resource*>(f.color.d3d11_resource);
     ComPtr<ID3D11Resource> depth = static_cast<ID3D11Resource*>(f.depth.d3d11_resource);
     job = std::make_shared<Ctx::WorldJob>();
+    D3D11_TEXTURE2D_DESC color_desc{};
+    static_cast<ID3D11Texture2D*>(color.Get())->GetDesc(&color_desc);
+    // VARIANT: world/raster-uav-colour
+    if (color_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+        ComPtr<ID3D11Device> device;
+        color->GetDevice(&device);
+        job->uav_slots = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+    }
     job->color = f.color.resource; job->depth = f.depth.resource;
     job->color_format = DXGI_FORMAT(f.color.view_format); job->depth_format = DXGI_FORMAT(f.depth.view_format);
     job->last_receipt = f.frame;
@@ -4957,15 +5018,16 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
         const char* why = ok ? "" : FAILED(colour_view) ? "a view of the game's colour picture could not be made" :
             FAILED(depth_view) ? "a view of the game's depth picture could not be made" :
             !pictures ? job->raster.Refusal() : "the Referee's reading copy could not be made";
-        na::eventlog::Emit("native11_world_raster", "level=%u prepared=%d pictures=%d render=%ux%u why=\"%s\" asked{colour_view_format=%u depth_view_format=%u colour_view_hr=0x%08x depth_view_hr=0x%08x} %s",
+        na::eventlog::Emit("native11_world_raster", "level=%u prepared=%d pictures=%d render=%ux%u why=\"%s\" asked{colour_view_format=%u depth_view_format=%u colour_view_hr=0x%08x depth_view_hr=0x%08x} %s variant=%s",
                            job->level, int(ok), int(pictures), job->width, job->height, why, unsigned(job->color_format), unsigned(job->depth_format),
-                           unsigned(colour_view), unsigned(depth_view), job->raster.Description());
+                           unsigned(colour_view), unsigned(depth_view), job->raster.Description(), job->uav_slots ? "world/raster-uav-colour" : "plain");
     })) return hold(WorldHold::Preparing);
     FinishWorld(it->first, &x);
     x.world_inputs.scanned = false;
     x.world_inputs_seen.clear();
     x.world_inputs_new = false;
     x.world = std::move(job);
+    x.pristine_color = x.pristine_depth = false;
     x.world_frame = x.world_small_frame = x.world_color_clear = x.world_depth_clear = ~uint64_t{0};
     return true;
 }
