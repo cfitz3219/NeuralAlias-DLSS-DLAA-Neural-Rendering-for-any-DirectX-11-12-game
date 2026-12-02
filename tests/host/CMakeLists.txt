@@ -630,6 +630,9 @@ if(TARGET host_native11)
     endforeach()
     # The same in the automatic-API mode (graphics API found at the first present, proxy from chain creation),
     # an interface drawn through deferred contexts (x2 waits with the plain reason), and a chain made before the takeover.
+    add_test(NAME host_native11_fg_x3_model_test COMMAND native11_dlaa_test --fg-x3-model)
+    add_test(NAME host_native11_fg_x3_model_menu_test COMMAND native11_dlaa_test --fg-x3-model-menu)
+    set_tests_properties(host_native11_fg_x3_model_test host_native11_fg_x3_model_menu_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_fg_x2_auto_test COMMAND native11_dlaa_test --fg-x2-auto)
     add_test(NAME host_native11_fg_x2_auto_deferred_hud_test COMMAND native11_dlaa_test --fg-x2-auto-deferred-hud)
     add_test(NAME host_native11_fg_x2_auto_deferred_hud_mixed_test COMMAND native11_dlaa_test --fg-x2-auto-deferred-hud-mixed)

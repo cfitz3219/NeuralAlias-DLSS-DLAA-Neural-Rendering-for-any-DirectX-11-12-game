@@ -213,8 +213,16 @@ void Initialize() {
     if (thread) CloseHandle(thread);
     else { std::lock_guard<std::mutex> lock(mutex); status.available = false; }
 }
+namespace { std::atomic<bool> test_store{false}; }
+void SetTestStore(bool on) { test_store.store(on); }
 void RequestLive(uint32_t choice) {
     if (choice != 2 && choice != 3) return;
+    if (test_store.load()) { // test hosts: the request counts as stored, the driver's settings are not touched
+        std::lock_guard<std::mutex> lock(mutex);
+        status.available = true; status.pending = false; status.requested = status.stored = choice; status.result = 0;
+        desired.store(choice);
+        return;
+    }
     {
         std::lock_guard<std::mutex> start_lock(start_mutex);
         if (!wake) { // not started at boot: any game, on the player's own choice

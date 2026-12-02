@@ -41,6 +41,7 @@
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fg/preset_profile.hpp"
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/fold_shading.hpp"
@@ -2661,7 +2662,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool fg_names = names_arg != nullptr;
     const bool names_t2 = fg_names && std::strstr(names_arg, "-t2") != nullptr;
     const float names_pan = !fg_names ? 0.f : std::strstr(names_arg, "-slow") ? 1.5f : std::strstr(names_arg, "-fast") ? 16.f : 5.f;
-    const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
+    // --fg-x3-model[-menu]: x3 runs, the player picks the other Frame Gen model (with -menu: while the Home menu is
+    // open, closed again some seconds later), Frame Generation is made again and must keep running: no frame may
+    // stall (Call of Duty WWII 0bd0894b, 2026-12-02: the picture stopped 6 frames after the first use of the new model).
+    const int fg_model_case = !std::strcmp(arg1, "--fg-x3-model") ? 1 : !std::strcmp(arg1, "--fg-x3-model-menu") ? 2 : 0;
+    const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
     // shared fold pass, the waiting period with DLAA on screen).
@@ -2966,6 +2971,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             na::native_d3d11::FoldStatus(fs11, sizeof fs11);
             return std::string(fs11).find(std::string("On screen: ") + fold_name) != std::string::npos;
         };
+        if (fg_model_case) {
+            na::fg::preset::SetTestStore(true); // the driver's settings are not written from a test
+            st.fg_multiplier.store(3);
+            st.fg_model.store(na::fglive::kModelFast);
+        }
         bool asked = false;
         static std::atomic<ULONGLONG> last_frame_at{GetTickCount64()};
         std::thread([] { // a frame that never returns: say where everything stood, then stop
@@ -2977,6 +2987,67 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 ExitProcess(3);
             }
         }).detach();
+        if (fg_model_case) {
+            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until it is applied;
+            // 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            int phase = 0, phase_frame = 0;
+            uint64_t shown_at_change = 0, shown_before_change = 0;
+            ULONGLONG worst_after = 0, worst_before = 0;
+            int failures_hr = 0;
+            for (int frame = 0; frame < 2400 && phase < 4; ++frame) {
+                last_frame_at.store(GetTickCount64());
+                const ULONGLONG t0 = GetTickCount64();
+                Pump();
+                Scene(g.ctx.Get(), g, frame);
+                Post(g.ctx.Get(), g, true);
+                const HRESULT phr = g.swap->Present(0, 0);
+                if (phr != S_OK) { if (!failures_hr) std::printf("  frame %d: Present returned 0x%08X\n", frame, unsigned(phr)); ++failures_hr; }
+                const ULONGLONG took = GetTickCount64() - t0;
+                if (took > 200) std::printf("  frame %d (phase %d) took %llu ms\n", frame, phase, took);
+                const auto pr = na::present::GetStats();
+                const auto model = na::present::GetFrameGenModel();
+                if (phase == 0) {
+                    worst_before = (std::max)(worst_before, took);
+                    if (pr.generated_shown >= 60) {
+                        shown_before_change = pr.generated_shown;
+                        if (fg_model_case == 2) na::overlay::SetOpen(true);
+                        na::present::SetFrameGenModel(na::fglive::kModelQuality);
+                        std::printf("  frame %d: Quality asked for after %llu generated pictures%s\n", frame, static_cast<unsigned long long>(pr.generated_shown),
+                                    fg_model_case == 2 ? " (Home menu open)" : "");
+                        phase = 1; phase_frame = frame;
+                    }
+                } else if (phase == 1) {
+                    if (model.state == 2) { std::printf("  frame %d: model applied (%d frames after it was asked for)\n", frame, frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                    else if (model.state == 3 || frame - phase_frame > 900) { std::printf("  frame %d: model not applied, state=%u why=\"%s\"\n", frame, model.state, model.why); break; }
+                } else if (phase == 2) {
+                    if (frame - phase_frame >= 240) { na::overlay::SetOpen(false); std::printf("  frame %d: Home menu closed\n", frame); phase = 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                } else if (phase == 3) {
+                    worst_after = (std::max)(worst_after, took);
+                    if (pr.generated_shown >= shown_at_change + 200) phase = 4;
+                    else if (frame - phase_frame > 900) break;
+                }
+            }
+            Sleep(300);
+            const auto pr = na::present::GetStats();
+            const auto fs = na::fg::GetStats();
+            const auto lv = na::present::GetLiveStats();
+            const auto model = na::present::GetFrameGenModel();
+            std::printf("x3 with a model change (%s): phase reached %d of 4, generated before %llu, at the change %llu, now %llu; worst frame before %llu ms, after %llu ms; "
+                        "Present failures %d; model state %u; fg \"%s\"; waiting \"%s\"\n",
+                        fg_model_case == 2 ? "menu open" : "menu closed", phase, static_cast<unsigned long long>(shown_before_change),
+                        static_cast<unsigned long long>(shown_at_change), static_cast<unsigned long long>(pr.generated_shown),
+                        worst_before, worst_after, failures_hr, model.state, fs.reason, lv.waiting);
+            expect(shown_before_change >= 60, "x3 ran before the model change");
+            expect(model.state == 2, "the model change was applied with no restart");
+            expect(phase == 4, "Frame Generation runs again after the model change (200 more generated pictures)");
+            expect(worst_after < 1000, "no frame stalls after the model change");
+            expect(failures_hr == 0, "every Present the game makes succeeds");
+            expect(pr.device_hr == S_OK, "no device removal");
+            DeleteFileW(ini.c_str());
+            std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: x3 keeps running through a model change\n", g_failed);
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
+        }
         for (int frame = 0; frame < 400; ++frame) {
             last_frame_at.store(GetTickCount64());
             const ULONGLONG t0 = GetTickCount64();

@@ -1089,7 +1089,23 @@ DWORD WINAPI present_thread(LPVOID p)
             if (gf && c.fence->GetCompletedValue() < gf) {
                 HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (ev) { c.fence->SetEventOnCompletion(gf, ev); WaitForSingleObject(ev, 100); CloseHandle(ev); }
-                if (c.fence->GetCompletedValue() < gf) continue;
+                if (c.fence->GetCompletedValue() < gf) {
+                    // The graphics card has not finished this frame's generation work. Say so once a second with
+                    // everything this thread knows, so a stall names itself in the log (WWII 0bd0894b, 2026-12-02:
+                    // the frames stopped after a model change and the log held nothing).
+                    static std::atomic<uint32_t> waits{0};
+                    const uint32_t n = waits.fetch_add(1) + 1;
+                    if (n % 10 == 0 && n <= 100)
+                        na::eventlog::Emit("fg_stall", "generation not finished after %u00 ms: fence completed=%llu wanted=%llu last_signal=%llu presentation{completed=%llu last=%llu} "
+                                           "frame=%llu slot=%u count=%u backlog=%u queues_bound=%d live_ready=%d interps=%u device_hr=0x%08X",
+                                           n, static_cast<unsigned long long>(c.fence->GetCompletedValue()), static_cast<unsigned long long>(gf),
+                                           static_cast<unsigned long long>(c.last_signal.load()),
+                                           static_cast<unsigned long long>(c.presentation_fence ? c.presentation_fence->GetCompletedValue() : 0),
+                                           static_cast<unsigned long long>(c.presentation_last.load()), static_cast<unsigned long long>(job.frame_id), job.slot, job.count,
+                                           static_cast<uint32_t>(c.backlog), c.queues_bound ? 1 : 0, c.live_ready.load() ? 1 : 0, c.live_interps,
+                                           static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0));
+                    continue;
+                }
             }
             void* m = nullptr;
             D3D12_RANGE rr{0, 4};

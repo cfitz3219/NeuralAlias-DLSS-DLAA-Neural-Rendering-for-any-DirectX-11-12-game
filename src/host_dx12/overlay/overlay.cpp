@@ -4092,6 +4092,17 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     HRESULT hr = na::present::Present(a);
     g_present_result.store(hr);
     g_present_returns.fetch_add(1);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && !(flags & DXGI_PRESENT_DO_NOT_WAIT)) {
+        // "Still drawing" is only a legal answer to a Present that asked not to wait. A game that did not ask
+        // treats it as fatal (Call of Duty WWII 0bd0894b, 2026-12-02: its error box, then it closed). The frame
+        // was not shown; the game is told its Present went through and carries on.
+        static std::atomic<uint64_t> swallowed{0};
+        const uint64_t n = swallowed.fetch_add(1) + 1;
+        if (n == 1 || n % 60 == 0)
+            na::eventlog::Emit("present", "a frame could not be handed to the presenter in time (%llu so far); the game is not given the 'still drawing' error it did not ask for",
+                               static_cast<unsigned long long>(n));
+        hr = S_OK;
+    }
     return hr;
 }
 

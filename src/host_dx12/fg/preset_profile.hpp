@@ -16,6 +16,8 @@ Status GetStatus();
 // remembered from an earlier session), for any game. Starts the worker when Initialize did not
 // (no opt-in key, no game name). Queue only, no DRS I/O on the caller's thread. Choice: 2 = B, 3 = C.
 void RequestLive(uint32_t preset);
+// Test hosts only: RequestLive counts as stored at once and the driver's settings are never written.
+void SetTestStore(bool on);
 
 // Read-only: NVIDIA driver (NVIDIA app "DLSS Override") preset overrides for
 // Super Resolution and Ray Reconstruction, game profile over global profile.
