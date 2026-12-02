@@ -1,0 +1,428 @@
+diff --git a/src/host_dx12/nr/native_fg.cpp b/src/host_dx12/nr/native_fg.cpp
+index d2597ac4..1cd527f0 100644
+--- a/src/host_dx12/nr/native_fg.cpp
++++ b/src/host_dx12/nr/native_fg.cpp
+@@ -1,5 +1,6 @@
+ #include "host_dx12/nr/sl_consumer.hpp"
+ #include "host_dx12/nr/native_fg.hpp"
++#include "host_dx12/nr/nr_controls.hpp"
+ #include "host_dx12/nr/queue_trace.hpp"
+ #include <atomic>
+ namespace na::nr::native {
+@@ -252,7 +253,7 @@ void SetRegion(NVSDK_NGX_Parameter* p,const char* name,const FgRegion& r) {
+     for(int i=0;i<4;++i){snprintf(key,sizeof(key),"DLSSNR.%sSubrect%s",name,ends[i]);p->Set(key,values[i]);}
+ }
+ bool MakeFeature(ID3D12GraphicsCommandList* list,ID3D12Device* device,const Runtime& rt,
+-    FgContract& f,uint32_t mode,std::shared_ptr<Feature>& feature) {
++    FgContract& f,uint32_t mode,const Look& look,std::shared_ptr<Feature>& feature) {
+     auto& n=*feature; n.rt=rt; n.w=f.color.region.width; n.h=f.color.region.height; n.mode=mode;
+     n.device=device;n.format=f.hudless.resource->GetDesc().Format;
+     n.model=settings::Get().nr_model.load();
+@@ -267,7 +268,8 @@ bool MakeFeature(ID3D12GraphicsCommandList* list,ID3D12Device* device,const Runt
+     p->Set("Width",n.w);p->Set("Height",n.h);p->Set("OutWidth",n.w);p->Set("OutHeight",n.h);
+     p->Set("DLSSNR.Width",n.w);p->Set("DLSSNR.Height",n.h);p->Set("DLSSNR.Enabled",1u);
+     p->Set("DLSSNR.Hint.Render.Preset",n.model==1?1u:2u);p->Set("DLSSNR.UseAutoMask",1u);
+-    p->Set("DLSSNR.UICorrection",0u);p->Set("DLSSNR.Style",0u);
++    p->Set("DLSSNR.UICorrection",0u);
++    look.Apply(p);
+     return Good(reinterpret_cast<CreateFn>(rt.create_feature)(list,18,p,&n.handle)) && n.handle;
+ }
+ void CopyRegion(ID3D12GraphicsCommandList* list,ID3D12Resource* source,FgSurface dest) {
+@@ -565,17 +567,17 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void*
+     const auto fmt=f.hudless.resource->GetDesc().Format;
+     const uint32_t mode=f.hdr ? (fmt==DXGI_FORMAT_R16G16B16A16_FLOAT?2u:1u):0u;
+     if(mode==1 && fmt!=DXGI_FORMAT_R10G10B10A2_UNORM){Reason("Neural Rendering needs a supported HDR encoding.");return false;}
++    const Look look = ReadLook(settings::Get());
+     if(!ctx->feature || ctx->feature->w!=f.color.region.width || ctx->feature->h!=f.color.region.height ||
+         ctx->feature->mode!=mode || ctx->feature->format!=fmt || ctx->feature->device.Get()!=device.Get() ||
+         ctx->feature->model!=settings::Get().nr_model.load()) {
+         packet->feature=std::make_shared<Feature>();
+         packet->feature->core=core;
+-        if(!MakeFeature(list,device.Get(),runtime,f,mode,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
++        if(!MakeFeature(list,device.Get(),runtime,f,mode,look,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
+         ctx->feature=packet->feature;
+     } else packet->feature=ctx->feature;
+-    auto& n=*packet->feature; auto* p=n.params;const auto& st=settings::Get();
+-    const uint64_t signature=st.nr_intensity.load() | (uint64_t(st.nr_structure.load())<<8) |
+-        (uint64_t(st.nr_tone.load())<<16) | (uint64_t(st.nr_skin.load())<<24) | (uint64_t(st.nr_paper_white.load())<<32);
++    auto& n=*packet->feature; auto* p=n.params;
++    const uint64_t signature = look.Signature();
+     // A skipped real image or changed reconstruction settings invalidates NR's
+     // temporal history even when the game's own FG history did not reset.
+     n.reset=n.reset || signature!=n.signature || f.frame_id-n.last_frame!=1;
+@@ -591,18 +593,17 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void*
+     }
+     if(packet->queries && packet->timestamps)list->EndQuery(packet->queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+     CompositionSurface original{f.hudless.resource,f.hudless.region.x,f.hudless.region.y};
+-    if(mode && !packet->input.Record(list,false,original,nullptr,nullptr,n.color.Get(),mode,static_cast<float>(st.nr_paper_white.load())))return false;
++    if(mode && !packet->input.Record(list,false,original,nullptr,nullptr,n.color.Get(),mode,static_cast<float>(look.paper_white)))return false;
+     p->Set("DLSSNR.Color",mode?n.color.Get():f.hudless.resource);p->Set("DLSSNR.Depth",f.depth.resource);
+     p->Set("DLSSNR.MVec",f.motion.resource);p->Set("DLSSNR.Output",n.nr.Get());p->Set("DLSSNR.Reset",n.reset||f.reset?1u:0u);
+     p->Set("DLSSNR.DepthInverted",f.depth_inverted);p->Set("DLSSNR.MVecScaleX",f.motion_x*n.w);p->Set("DLSSNR.MVecScaleY",f.motion_y*n.h);
+-    p->Set("DLSSNR.Intensity",st.nr_intensity.load()/100.f);p->Set("DLSSNR.LocalStructureStrength",st.nr_structure.load()/100.f);
+-    p->Set("DLSSNR.LocalToneStrength",st.nr_tone.load()/100.f);p->Set("DLSSNR.SkinStructureStrength",st.nr_skin.load()/100.f);
++    look.Apply(p);
+     const FgRegion compact{0,0,n.w,n.h,15};SetRegion(p,"Color",mode?compact:f.hudless.region);
+     SetRegion(p,"Depth",f.depth.region);SetRegion(p,"MVec",f.motion.region);SetRegion(p,"Output",compact);
+     if(!Good(reinterpret_cast<EvaluateFn>(n.rt.evaluate_feature)(list,n.handle,p,nullptr))){n.reset=true;ctx->feature.reset();Reason("Neural Rendering pre-FG evaluation failed.");return false;}
+     n.reset=false;n.last_frame=f.frame_id;++status.evaluates;
+     Barrier(list,n.nr.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+-    const bool converted=!mode || packet->output.Record(list,true,original,n.nr.Get(),n.color.Get(),n.enhanced.Get(),mode,static_cast<float>(st.nr_paper_white.load()));
++    const bool converted=!mode || packet->output.Record(list,true,original,n.nr.Get(),n.color.Get(),n.enhanced.Get(),mode,static_cast<float>(look.paper_white));
+     const auto alpha=declared?(f.alpha.resource?f.alpha:f.ui):FgSurface{};
+     const auto composition_mode=alpha.resource?(f.alpha.resource?UiComposition::AlphaRed:UiComposition::UiAlpha):
+         (declared && declared->preserve_additive_ui?UiComposition::AdditiveResidual:UiComposition::EqualPixels);
+diff --git a/src/host_dx12/nr/nr_controls.hpp b/src/host_dx12/nr/nr_controls.hpp
+new file mode 100644
+index 00000000..d3c2d43c
+--- /dev/null
++++ b/src/host_dx12/nr/nr_controls.hpp
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include "host_dx12/settings.hpp"
++
++#include <cstdint>
++
++namespace na::nr {
++
++// All three choices produce distinct output on both models of the bundled
++// 310.9.16 runtime. The runtime clamps any larger IDs to the last style.
++inline constexpr uint32_t kStyleCount = 3;
++inline constexpr uint32_t ClampStyle(uint32_t style) {
++    return style < kStyleCount ? style : kStyleCount - 1;
++}
++
++struct Look {
++    uint32_t intensity;
++    uint32_t style;
++    uint32_t paper_white;
++
++    uint64_t Signature() const {
++        return intensity | (uint64_t(style) << 8) | (uint64_t(paper_white) << 16);
++    }
++
++    template<class Params>
++    void Apply(Params* params) const {
++        const float strength = intensity / 100.f;
++        params->Set("DLSSNR.Intensity", strength);
++        params->Set("DLSSNR.LocalStructureStrength", strength);
++        params->Set("DLSSNR.LocalToneStrength", strength);
++        params->Set("DLSSNR.SkinStructureStrength", strength);
++        params->Set("DLSSNR.Style", style);
++    }
++};
++
++inline Look ReadLook(const settings::Settings& settings) {
++    const uint32_t intensity = settings.nr_intensity.load();
++    return {intensity < 100 ? intensity : 100, ClampStyle(settings.nr_style.load()),
++            settings.nr_paper_white.load()};
++}
++
++}
+diff --git a/src/host_dx12/nr/nr_pass.cpp b/src/host_dx12/nr/nr_pass.cpp
+index 297c07e7..e50ae947 100644
+--- a/src/host_dx12/nr/nr_pass.cpp
++++ b/src/host_dx12/nr/nr_pass.cpp
+@@ -3,6 +3,7 @@
+ #include "host_dx12/gpu/services.hpp"
+ #include "host_dx12/diag/dred.hpp"
+ #include "host_dx12/nr/nr_pass.hpp"
++#include "host_dx12/nr/nr_controls.hpp"
+ #include "host_dx12/dlss/dlss_backend.hpp"
+ #include "host_dx12/nr/nr_shaders.hpp"
+ #include "host_dx12/nr/fg_composition.hpp"
+@@ -428,7 +429,7 @@ NVSDK_NGX_Parameter* P() { return static_cast<NVSDK_NGX_Parameter*>(g.params); }
+ 
+ // Creates (or re-creates) the NR feature for the current extent/format on
+ // the open list. Returns false and latches on failure.
+-bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_format)
++bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_format, const Look& look)
+ {
+ #if defined(NA_HAVE_NGX_SDK)
+     const uint32_t model = na::settings::Get().nr_model.load();
+@@ -459,7 +460,6 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
+             return false;
+         }
+     }
+-    const na::settings::Settings& st = na::settings::Get();
+     NVSDK_NGX_Parameter* p = P();
+     p->Set("CreationNodeMask", 1u);
+     p->Set("VisibilityNodeMask", 1u);
+@@ -472,11 +472,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
+     p->Set("DLSSNR.Height", h);
+     // 310.9.x: preset 2 = newer model (the runtime's default), 1 = original model.
+     p->Set("DLSSNR.Hint.Render.Preset", model == 1 ? 1u : 2u);
+-    p->Set("DLSSNR.Style", 0u);
+-    p->Set("DLSSNR.Intensity", st.nr_intensity.load() / 100.f);
+-    p->Set("DLSSNR.LocalStructureStrength", st.nr_structure.load() / 100.f);
+-    p->Set("DLSSNR.LocalToneStrength", st.nr_tone.load() / 100.f);
+-    p->Set("DLSSNR.SkinStructureStrength", st.nr_skin.load() / 100.f);
++    look.Apply(p);
+     p->Set("DLSSNR.UseAutoMask", 1u);
+     p->Set("DLSSNR.UICorrection", 0u);
+     void* handle = nullptr;
+@@ -498,21 +494,17 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
+     g.reset_pending = true;
+     return true;
+ #else
+-    (void)w; (void)h; (void)hdr; (void)bb_format;
++    (void)w; (void)h; (void)hdr; (void)bb_format; (void)look;
+     latch("Neural Rendering needs a build with the NVIDIA SDK.");
+     return false;
+ #endif
+ }
+ 
+-bool evaluate_locked(bool hdr)
++bool evaluate_locked(const Look& look)
+ {
+ #if defined(NA_HAVE_NGX_SDK)
+-    const na::settings::Settings& st = na::settings::Get();
+     NVSDK_NGX_Parameter* p = P();
+-    p->Set("DLSSNR.Intensity", st.nr_intensity.load() / 100.f);
+-    p->Set("DLSSNR.LocalStructureStrength", st.nr_structure.load() / 100.f);
+-    p->Set("DLSSNR.LocalToneStrength", st.nr_tone.load() / 100.f);
+-    p->Set("DLSSNR.SkinStructureStrength", st.nr_skin.load() / 100.f);
++    look.Apply(p);
+     bool scaled = g.in_w != g.width || g.in_h != g.height;
+     p->Set("DLSSNR.Color", g.color_in.Get());
+     p->Set("DLSSNR.Depth", scaled ? g.depth_up.Get() : g.depth_copy.Get());
+@@ -533,7 +525,6 @@ bool evaluate_locked(bool hdr)
+         snprintf(key, sizeof(key), "DLSSNR.%sSubrectWidth", k); p->Set(key, g.width);
+         snprintf(key, sizeof(key), "DLSSNR.%sSubrectHeight", k); p->Set(key, g.height);
+     }
+-    (void)hdr;
+     int32_t r = reinterpret_cast<PfnEvaluate>(g.feature_runtime.evaluate_feature)(g.list.Get(), g.feature, g.params, nullptr);
+     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
+         char buf[96];
+@@ -546,7 +537,7 @@ bool evaluate_locked(bool hdr)
+     g.evaluates.fetch_add(1, std::memory_order_relaxed);
+     return true;
+ #else
+-    (void)hdr;
++    (void)look;
+     return false;
+ #endif
+ }
+@@ -918,8 +909,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
+     g.motion_format = g.ready->motion->GetDesc().Format;
+     g.last_consumed_input = g.ready->serial;
+     g.inputs_fresh = g.input_value > g.last_consumed_input;
+-    const uint64_t signature = st.nr_intensity.load() | (uint64_t(st.nr_structure.load()) << 8) |
+-        (uint64_t(st.nr_tone.load()) << 16) | (uint64_t(st.nr_skin.load()) << 24) | (uint64_t(st.nr_paper_white.load()) << 32);
++    const Look look = ReadLook(st);
++    const uint64_t signature = look.Signature();
+     if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
+     g.setting_signature = signature;
+     ComPtr<ID3D12Device> dev;
+@@ -1019,7 +1010,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
+         latch("Neural Rendering could not prepare its command buffer.");
+         return;
+     }
+-    if (!ensure_feature_locked(w, h, hdr, bb.Format)) {
++    if (!ensure_feature_locked(w, h, hdr, bb.Format, look)) {
+         if (g.owned_recording) g.owned->Discard(); else g.list->Close();
+         return;
+     }
+@@ -1029,7 +1020,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
+     if (run) {
+         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
+         uint32_t slot = g.frame_index * 16;
+-        Constants c{static_cast<float>(st.nr_paper_white.load()), w, h, shader_mode, g.in_w, g.in_h};
++        Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h};
+         if (scaled) {
+             // Phase 4: render-size depth/MV -> display size (nearest / bilinear).
+             write_srv(slot + 8, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
+@@ -1087,7 +1078,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
+             g.list->ResourceBarrier(2, b2);
+         }
+         // NR evaluate: Color=color_in (NPSR), Depth/MVec (NPSR), Output=nr_out (UAV).
+-        if (!evaluate_locked(hdr)) {
++        if (!evaluate_locked(look)) {
+             // Leave the back buffer presentable and give up this frame.
+             g.reset_pending = true;
+             if (scaled) {
+diff --git a/src/host_dx12/overlay/glass/glass_bridge.cpp b/src/host_dx12/overlay/glass/glass_bridge.cpp
+index 992a535d..d5f83b8e 100644
+--- a/src/host_dx12/overlay/glass/glass_bridge.cpp
++++ b/src/host_dx12/overlay/glass/glass_bridge.cpp
+@@ -14,6 +14,7 @@
+ #include "host_dx12/native11/samplers.hpp"
+ #include "host_dx12/native_d3d11/live_dlaa.hpp"
+ #include "host_dx12/nr/nr_pass.hpp"
++#include "host_dx12/nr/nr_controls.hpp"
+ #include "host_dx12/observe/producers.hpp"
+ #include "host_dx12/on12/d3d11_on12.hpp"
+ #include "host_dx12/overlay/dlss_debug.hpp"
+@@ -117,6 +118,13 @@ void SetNeuralRendering(bool on)
+ // The one strength control: NVIDIA's overall intensity, which scales everything Neural Rendering does.
+ void SetNrStrength(int percent) { na::settings::Get().nr_intensity.store(static_cast<uint32_t>((std::clamp)(percent, 0, 100))); }
+ void SetNrPaperWhite(int nits) { na::settings::Get().nr_paper_white.store(static_cast<uint32_t>((std::clamp)(nits, 80, 1000))); }
++void SetNrStyle(int index)
++{
++    if (index < 0 || static_cast<uint32_t>(index) >= na::nr::kStyleCount) return;
++    na::settings::Get().nr_style.store(static_cast<uint32_t>(index));
++    na::settings::Save();
++    na::eventlog::Emit("glass_menu", "action=nr_style value=%d", index + 1);
++}
+ void SetNrModel(int model)
+ {
+     na::settings::Get().nr_model.store(model == 1 ? 1u : 0u); // the pass makes its feature again on the next frame (no restart)
+@@ -333,6 +341,8 @@ void FillSnapshot(Snapshot& s, const char* game)
+     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
+     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
+     { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
++    s.nr_style_count = s.nr_offered ? static_cast<int>(na::nr::kStyleCount) : 1;
++    s.nr_style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));
+     s.nr_strength = static_cast<int>((std::min)(st.nr_intensity.load(), 100u));
+     s.nr_hdr = na::nr::GetStats().hdr != 0; // what the pass itself last worked on
+     s.nr_paper_white = static_cast<int>(st.nr_paper_white.load());
+@@ -365,6 +375,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
+     a.set_neural_rendering = &SetNeuralRendering;
+     a.set_upscaler = &SetUpscaler;
+     a.set_nr_model = &SetNrModel;
++    a.set_nr_style = &SetNrStyle;
+     a.set_nr_strength = &SetNrStrength;
+     a.set_nr_paper_white = &SetNrPaperWhite;
+     a.set_jitter_r2 = &SetJitterR2;
+diff --git a/src/host_dx12/overlay/route_a_panel.cpp b/src/host_dx12/overlay/route_a_panel.cpp
+index d860599e..4af0c59e 100644
+--- a/src/host_dx12/overlay/route_a_panel.cpp
++++ b/src/host_dx12/overlay/route_a_panel.cpp
+@@ -56,6 +56,7 @@
+ #include "host_dx12/overlay/presenter.hpp"
+ #include "host_dx12/ngx_observe/ngx_observe.hpp"
+ #include "host_dx12/nr/nr_pass.hpp"
++#include "host_dx12/nr/nr_controls.hpp"
+ #include "host_dx12/overlay/menu.hpp"
+ #include "host_dx12/overlay/dlss_debug.hpp"
+ #include "host_dx12/dlss/dlss_backend.hpp"
+@@ -569,9 +570,16 @@ void DrawNeuralRenderingRows()
+             EndRow();
+         };
+         pct_row("Intensity", "How strongly the picture is processed.", st.nr_intensity);
+-        pct_row("Structure", "Fine detail and texture emphasis.", st.nr_structure);
+-        pct_row("Tone", "Local contrast. Off at zero.", st.nr_tone);
+-        pct_row("Skin", "Protects skin from over-processing.", st.nr_skin);
++        RowDivider();
++        static constexpr const char* kStyles[] = {"1", "2", "3"};
++        static_assert(sizeof(kStyles) / sizeof(*kStyles) == na::nr::kStyleCount);
++        int style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));
++        BeginRow("Style", "The look used by the current Neural Rendering model.", DropdownWidth());
++        if (Combo("nrstyle", &style, kStyles, int(na::nr::kStyleCount), DropdownWidth())) {
++            st.nr_style.store(static_cast<uint32_t>(style));
++            na::settings::Save();
++        }
++        EndRow();
+         RowDivider();
+         // NVIDIA's runtime (310.9.x) carries two models, chosen at creation by
+         // DLSSNR.Hint.Render.Preset: 2 = the newer default, 1 = the original.
+diff --git a/src/host_dx12/settings.cpp b/src/host_dx12/settings.cpp
+index f1e3a68b..279c4a45 100644
+--- a/src/host_dx12/settings.cpp
++++ b/src/host_dx12/settings.cpp
+@@ -21,7 +21,7 @@
+ // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
+ namespace na::settings {
+ namespace {
+-#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(xegtao_enabled) F(xegtao_amount) F(xegtao_quality) F(xegtao_radius_x1000) F(xegtao_denoise) F(xegtao_radius_multiplier) F(xegtao_falloff) F(xegtao_sample_distribution) F(xegtao_thin_occluder) F(xegtao_final_power) F(xegtao_depth_mip_offset) F(xegtao_temporal) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
++#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(xegtao_enabled) F(xegtao_amount) F(xegtao_quality) F(xegtao_radius_x1000) F(xegtao_denoise) F(xegtao_radius_multiplier) F(xegtao_falloff) F(xegtao_sample_distribution) F(xegtao_thin_occluder) F(xegtao_final_power) F(xegtao_depth_mip_offset) F(xegtao_temporal) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+ Settings g_settings;
+ Settings g_loaded_values;
+ std::atomic<bool> g_nr_user_touched{false};
+@@ -127,6 +127,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
+     target.xegtao_depth_mip_offset.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"depth_mip_offset",3300,ini),30000u));
+     target.xegtao_temporal.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"temporal",850,ini),950u));
+     target.nr_intensity.store(pct(L"intensity", 100));
++    const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
++    if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
++    else if (!only_if_present) target.nr_style.store(0);
+     {
+         const int current = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v2", -1, ini));
+         const int legacy = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen", -1, ini));
+@@ -441,7 +444,8 @@ bool SaveFromWorker()
+         {L"enabled", PersistedSwitch(1,g_settings.nr_enabled.load())},   {L"intensity", g_settings.nr_intensity.load()},
+         {L"structure", g_settings.nr_structure.load()}, {L"tone", g_settings.nr_tone.load()},
+         {L"skin", g_settings.nr_skin.load()},         {L"paper_white", g_settings.nr_paper_white.load()},
+-        {L"hdr_mode", g_settings.nr_hdr_mode.load()}, {L"model", g_settings.nr_model.load()}};
++        {L"hdr_mode", g_settings.nr_hdr_mode.load()}, {L"model", g_settings.nr_model.load()},
++        {L"style", g_settings.nr_style.load()}};
+     for (const auto& kv : nr) {
+         swprintf_s(v, L"%u", kv.value);
+         ok &= WritePrivateProfileStringW(L"nr", kv.key, v, ini) != 0;
+diff --git a/src/host_dx12/settings.hpp b/src/host_dx12/settings.hpp
+index c1953941..aa35c9fd 100644
+--- a/src/host_dx12/settings.hpp
++++ b/src/host_dx12/settings.hpp
+@@ -225,6 +225,7 @@ struct Settings {
+     //  frames: generated frames per real frame (1 = 2x ... 5 = 6x); 0 = the game's
+     std::atomic<uint32_t> native_fg_mode{0};
+     std::atomic<uint32_t> native_fg_frames{0};
++    std::atomic<uint32_t> nr_style{0}; // user choice under More, zero-based
+ };
+ 
+ Settings& Get();
+diff --git a/tests/host/nr_hudfree_split_test.cpp b/tests/host/nr_hudfree_split_test.cpp
+index 101ccc41..6a6b4e0d 100644
+--- a/tests/host/nr_hudfree_split_test.cpp
++++ b/tests/host/nr_hudfree_split_test.cpp
+@@ -45,6 +45,18 @@ int32_t __cdecl Create(void*, uint32_t feature, void*, void** out) { CHECK(featu
+ int32_t __cdecl Release(void*) { return NVSDK_NGX_Result_Success; }
+ int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
+     auto* p = static_cast<const test::FakeParams*>(params);
++    const auto& look = na::settings::Get();
++    const float expected = look.nr_intensity.load() / 100.f;
++    for (const char* key : {"DLSSNR.Intensity", "DLSSNR.LocalStructureStrength",
++                            "DLSSNR.LocalToneStrength", "DLSSNR.SkinStructureStrength"}) {
++        float value = -1.f;
++        CHECK(NVSDK_NGX_SUCCEED(p->Get(key, &value)));
++        CHECK(value == expected);
++    }
++    uint32_t style = 0;
++    CHECK(NVSDK_NGX_SUCCEED(p->Get("DLSSNR.Style", &style)));
++    CHECK(style == look.nr_style.load());
++
+     auto* l = static_cast<ID3D12GraphicsCommandList*>(list);
+     ID3D12Resource *color = nullptr, *out = nullptr;
+     p->Get("DLSSNR.Color", &color); p->Get("DLSSNR.Output", &out);
+@@ -209,6 +221,8 @@ int main() {
+         reinterpret_cast<void*>(Alloc), reinterpret_cast<void*>(Destroy), reinterpret_cast<void*>(Caps)};
+     auto& st = na::settings::Get();
+     st.nr_enabled = 1; st.fg_enabled = 0;
++    st.nr_intensity = 37;
++    st.nr_style = 2;
+     na::nr::SetRuntime(rt);
+     REQUIRE(na::settings::EffectsReady());
+     na::present::SetHudFreeProvider(Provider);
+diff --git a/tests/host/nr_native_fg_test.cpp b/tests/host/nr_native_fg_test.cpp
+index 7aaa33b9..8fd9a3a8 100644
+--- a/tests/host/nr_native_fg_test.cpp
++++ b/tests/host/nr_native_fg_test.cpp
+@@ -57,6 +57,18 @@ int32_t __cdecl Eval(void* list,const void*,const void* params,void*) {
+     }
+     if(fail)return static_cast<int32_t>(NVSDK_NGX_Result_Fail);
+     auto* p=static_cast<const test::FakeParams*>(params);
++    const auto& look = na::settings::Get();
++    const float expected = look.nr_intensity.load() / 100.f;
++    for (const char* key : {"DLSSNR.Intensity", "DLSSNR.LocalStructureStrength",
++                            "DLSSNR.LocalToneStrength", "DLSSNR.SkinStructureStrength"}) {
++        float value = -1.f;
++        CHECK(NVSDK_NGX_SUCCEED(p->Get(key, &value)));
++        CHECK(value == expected);
++    }
++    uint32_t style = 0;
++    CHECK(NVSDK_NGX_SUCCEED(p->Get("DLSSNR.Style", &style)));
++    CHECK(style == look.nr_style.load());
++
+     p->Get("DLSSNR.Reset",&last_nr_reset);
+     auto* l=static_cast<ID3D12GraphicsCommandList*>(list);
+     ID3D12Resource *in=nullptr,*out=nullptr,*depth=nullptr;
+@@ -439,6 +451,8 @@ int ResizeRetentionAudit(bool enabled){
+     chain.Reset();DestroyWindow(window);return 0;
+ }
+ int main(){
++    na::settings::Get().nr_intensity = 37;
++    na::settings::Get().nr_style = 2;
+     CHECK(na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_COMMON));
+     CHECK(na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+     CHECK(!na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_RENDER_TARGET));
