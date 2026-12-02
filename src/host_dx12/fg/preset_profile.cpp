@@ -20,6 +20,10 @@ decltype(&NvAPI_DRS_FindApplicationByName) find = nullptr;
 decltype(&NvAPI_DRS_GetSetting) get = nullptr;
 decltype(&NvAPI_DRS_SetSetting) set = nullptr;
 decltype(&NvAPI_DRS_DeleteProfileSetting) erase = nullptr;
+// For a game the driver has no entry for: an entry of our own, taken away again by restore.
+decltype(&NvAPI_DRS_CreateProfile) create_profile = nullptr;
+decltype(&NvAPI_DRS_CreateApplication) create_application = nullptr;
+decltype(&NvAPI_DRS_DeleteProfile) delete_profile = nullptr;
 wchar_t target_exe[MAX_PATH] = {};
 wchar_t backup_path[MAX_PATH] = {};
 std::mutex mutex;
@@ -40,6 +44,10 @@ bool initialize_api() {
     find = reinterpret_cast<decltype(find)>(query(0xeee566b2)); get = reinterpret_cast<decltype(get)>(query(0x73bf8338));
     set = reinterpret_cast<decltype(set)>(query(0x577dd202));
     erase = reinterpret_cast<decltype(erase)>(query(0xe4a26362));
+    // Optional: without them a game with no driver entry reports that plainly, as before.
+    create_profile = reinterpret_cast<decltype(create_profile)>(query(0xcc176068));
+    create_application = reinterpret_cast<decltype(create_application)>(query(0x4347a9de));
+    delete_profile = reinterpret_cast<decltype(delete_profile)>(query(0x17093206));
     return create && destroy && load && save && find && get && set && erase;
 }
 bool load_api() {
@@ -61,11 +69,20 @@ NvAPI_Status apply(uint32_t selection, uint32_t& stored, bool& changed, bool rea
     wcscpy_s(reinterpret_cast<wchar_t*>(executable), NVAPI_UNICODE_STRING_MAX, target_exe);
     result = load(session);
     if (result == NVAPI_OK) result = find(session, executable, &profile, &app);
+    if (result == NVAPI_EXECUTABLE_NOT_FOUND && restore && GetPrivateProfileIntW(L"backup", L"created_profile", 0, backup_path) == 1) {
+        destroy(session); return NVAPI_OK; // our own entry is already gone: nothing is left to put back
+    }
     if (result == NVAPI_OK && restore) {
         wchar_t saved_exe[MAX_PATH]{};
         GetPrivateProfileStringW(L"backup", L"exe", L"", saved_exe, MAX_PATH, backup_path);
         if (GetPrivateProfileIntW(L"backup", L"complete", 0, backup_path) != 1 ||
             _wcsicmp(saved_exe, target_exe)) { destroy(session); return NVAPI_ERROR; }
+        if (GetPrivateProfileIntW(L"backup", L"created_profile", 0, backup_path) == 1) {
+            // The entry was ours alone (the driver had none for this game): take all of it away again.
+            result = delete_profile ? delete_profile(session, profile) : NVAPI_ERROR;
+            if (result == NVAPI_OK) result = save(session);
+            destroy(session); return result;
+        }
         for (unsigned i = 0; i < 2 && result == NVAPI_OK; ++i) {
             wchar_t section[32]; swprintf_s(section, L"setting%u", i);
             if (GetPrivateProfileIntW(section, L"id", 0, backup_path) != ids[i]) { result = NVAPI_ERROR; break; }
@@ -82,8 +99,26 @@ NvAPI_Status apply(uint32_t selection, uint32_t& stored, bool& changed, bool rea
         if (result == NVAPI_OK) result = save(session);
         destroy(session); return result;
     }
-    // No global fallback or speculative profile creation. This installed game
-    // has a NVIDIA application profile; report failure if the driver lacks it.
+    // No global fallback. A game the driver has no entry for (Sniper Elite Resistance, 2026-12-02: "the request
+    // could not be stored", -166) gets an entry of our own, holding this one executable and only these two
+    // values; the backup notes that it is ours, and restore deletes it whole. Only on the player's own choice
+    // of a model, never on a read.
+    bool created_profile = false;
+    // A backup left by an attempt whose save failed still says the entry is ours: making it again is right.
+    const bool backup_allows = backup_path[0] && (GetFileAttributesW(backup_path) == INVALID_FILE_ATTRIBUTES ||
+        GetPrivateProfileIntW(L"backup", L"created_profile", 0, backup_path) == 1);
+    if (result == NVAPI_EXECUTABLE_NOT_FOUND && !read_only && !restore && create_profile && create_application && backup_allows) {
+        NVDRS_PROFILE made{}; made.version = NVDRS_PROFILE_VER;
+        swprintf_s(reinterpret_cast<wchar_t*>(made.profileName), NVAPI_UNICODE_STRING_MAX, L"NeuralAlias %s", target_exe);
+        result = create_profile(session, &made, &profile);
+        if (result == NVAPI_OK) {
+            NVDRS_APPLICATION entry{}; entry.version = NVDRS_APPLICATION_VER;
+            wcscpy_s(reinterpret_cast<wchar_t*>(entry.appName), NVAPI_UNICODE_STRING_MAX, target_exe);
+            wcscpy_s(reinterpret_cast<wchar_t*>(entry.userFriendlyName), NVAPI_UNICODE_STRING_MAX, target_exe);
+            result = create_application(session, profile, &entry);
+        }
+        created_profile = result == NVAPI_OK;
+    }
     if (result == NVAPI_OK) {
         NVDRS_SETTING before[2]{};
         bool change = false;
@@ -113,6 +148,7 @@ NvAPI_Status apply(uint32_t selection, uint32_t& stored, bool& changed, bool rea
                     if (!ok) result = NVAPI_ERROR;
                 }
                 if (result == NVAPI_OK && !WritePrivateProfileStringW(L"backup", L"exe", target_exe, backup)) result = NVAPI_ERROR;
+                if (result == NVAPI_OK && created_profile && !WritePrivateProfileStringW(L"backup", L"created_profile", L"1", backup)) result = NVAPI_ERROR;
                 if (result == NVAPI_OK && !WritePrivateProfileStringW(L"backup", L"complete", L"1", backup)) result = NVAPI_ERROR;
             }
             if (result == NVAPI_OK && GetPrivateProfileIntW(L"backup", L"complete", 0, backup) != 1) result = NVAPI_ERROR;

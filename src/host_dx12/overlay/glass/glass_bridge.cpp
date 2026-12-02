@@ -286,7 +286,9 @@ void FillSnapshot(Snapshot& s, const char* game)
         } else if (world.small_on_screen) {
             s.word = "Upscaled"; s.level_word = "Upscaled"; s.reason = std::string(name) + ". Drawn small, then rebuilt.";
         } else if (fold_on_screen) {
-            s.word = "Upscaled"; s.level_word = "Upscaled Shading"; // the large word is one of three (Cort 2026-12-02); which route carries it stays beside the level
+            // The large word says which route carries the level (Cort 2026-11-29, again 2026-12-02): "Upscaled" when the
+            // world is drawn small, "Upscaled Shading" under the Fold, which is also when Balanced is greyed out.
+            s.word = "Upscaled Shading"; s.level_word = "Upscaled Shading";
             s.reason = std::string(name) + ": shaded in blocks, rebuilt to full size.";
         } else {
             s.word = "Preparing"; s.level_word = "Preparing";
