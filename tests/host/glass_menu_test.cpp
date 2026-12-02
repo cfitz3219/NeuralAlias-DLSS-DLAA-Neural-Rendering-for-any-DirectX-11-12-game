@@ -47,6 +47,8 @@ void Log(const char* text) { std::printf("menu log: %s\n", text); }
 struct Calls {
     int level = -1, levels = 0, sharpness = -1, sharpness_calls = 0, commits = 0, fg = 0, enabled = 0, closes = 0, full = 0;
     bool level_seen[4] = {};
+    bool fg_seen[3] = {};
+    int fg_models = 0;
 } g_calls;
 na::glass::Snapshot g_snapshot;
 
@@ -56,7 +58,8 @@ na::glass::Actions TestActions()
     a.set_level = [](int i) { g_calls.level = i; ++g_calls.levels; if (i >= 0 && i < 4) g_calls.level_seen[i] = true; g_snapshot.level = i; };
     a.set_sharpness = [](int v) { g_calls.sharpness = v; ++g_calls.sharpness_calls; g_snapshot.sharpness = v; };
     a.commit = [] { ++g_calls.commits; };
-    a.set_frame_generation = [](bool on) { ++g_calls.fg; g_snapshot.fg_on = on; };
+    a.set_frame_generation = [](int n) { ++g_calls.fg; if (n >= 0 && n < 3) g_calls.fg_seen[n] = true; g_snapshot.fg_count = n; };
+    a.set_frame_gen_model = [](int m) { ++g_calls.fg_models; g_snapshot.fg_model = m; };
     a.set_enabled = [](bool on) { ++g_calls.enabled; g_snapshot.enabled = on; };
     a.open_full_menu = [] { ++g_calls.full; };
     a.close = [] { ++g_calls.closes; };
@@ -328,6 +331,7 @@ int main(int argc, char** argv)
     CHECK(g_calls.sharpness_calls > 0 && g_calls.sharpness >= 0 && g_calls.sharpness <= 100);
     CHECK(g_calls.commits > 0);                            // a finished drag is saved
     CHECK(g_calls.fg > 0);
+    CHECK(g_calls.fg_seen[1] && g_calls.fg_seen[2]);       // x2 and x3 were both reached on the strip
     CHECK(g_calls.closes == 0);
 
     // Escape: first closes More if the clicks left it open, then closes the menu.

@@ -143,7 +143,9 @@ int main(int argc, char** argv)
     snap.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
     snap.level = 1;
     snap.level_word = "Upscaled";
-    snap.fg_offered = snap.fg_can = snap.fg_on = true;
+    snap.fg_offered = snap.fg_can = true;
+    snap.fg_count = 1;
+    snap.fg_model = 2;
     snap.lod_x100 = 158;
     snap.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
     snap.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}};
@@ -154,7 +156,8 @@ int main(int argc, char** argv)
     actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
     actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
-    actions.set_frame_generation = [](bool on) { std::fprintf(stderr, "action: frame generation %d\n", on); g_snap->fg_on = on; };
+    actions.set_frame_generation = [](int n) { std::fprintf(stderr, "action: frame generation %d\n", n); g_snap->fg_count = n; };
+    actions.set_frame_gen_model = [](int m) { std::fprintf(stderr, "action: frame gen model %d\n", m); g_snap->fg_model = m; };
     actions.set_lod = [](int v) { g_snap->lod_x100 = v; };
     actions.debug = [](int id) { std::fprintf(stderr, "action: debug %d\n", id); };
     actions.set_enabled = [](bool on) { std::fprintf(stderr, "action: enabled %d\n", on); g_snap->enabled = on; };
@@ -190,7 +193,7 @@ int main(int argc, char** argv)
     while (std::getline(steps, step, ',')) {
         if (step == "open") { view.Opened(); frame(); }
         else if (step == "more") view.SetMoreOpen(!view.MoreOpen());
-        else if (step == "fg") snap.fg_on = !snap.fg_on;
+        else if (step == "fg") snap.fg_count = (snap.fg_count + 1) % 3;
         else if (step == "tab") { context->ProcessKeyDown(Rml::Input::KI_TAB, 0); context->ProcessKeyUp(Rml::Input::KI_TAB, 0); }
         else if (step == "right") { context->ProcessKeyDown(Rml::Input::KI_RIGHT, 0); context->ProcessKeyUp(Rml::Input::KI_RIGHT, 0); }
         else if (step == "enter") { context->ProcessKeyDown(Rml::Input::KI_RETURN, 0); context->ProcessKeyUp(Rml::Input::KI_RETURN, 0); }

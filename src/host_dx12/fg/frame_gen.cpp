@@ -1,6 +1,7 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
+#include "core/live_frame_gen.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -894,6 +895,16 @@ void ResetLatch()
     g.latched.store(0, std::memory_order_release);
     g.need_reset = 1;
     set_reason("Frame Generation is starting.");
+}
+
+void SetLiveChoice(uint32_t generated)
+{
+    na::settings::Settings& st = na::settings::Get();
+    if (generated > na::fglive::kMaxGeneratedThisBuild) generated = na::fglive::kMaxGeneratedThisBuild;
+    if (generated) { st.fg_mode.store(0); st.fg_multiplier.store(generated + 1); ResetLatch(); }
+    st.fg_enabled.store(generated ? 1u : 0u);
+    na::settings::Save();
+    na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(generated));
 }
 
 void Shutdown()

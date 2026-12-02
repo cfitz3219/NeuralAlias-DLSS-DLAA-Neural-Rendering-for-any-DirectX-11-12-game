@@ -167,6 +167,11 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card (Cort saw "Capture", "Off", "Start" floating). */
 #bar.open .sw.na { opacity: 0.4; }
+/* a choice of two or three buttons side by side (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality) */
+.pick { display: flex; align-items: center; }
+.pick .val { margin-left: 0.35em; padding: 0.35em 0.85em; }
+.pick .val:first-child { margin-left: 0; }
+#bar.open .pick .val.na { opacity: 0.4; }
 /* the main on/off switch: first thing on the strip, larger than the others */
 .pw { flex: 0 0 auto; text-align: center; }
 .row > div.pw { margin-right: 1.1em; }
@@ -292,6 +297,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							</div>
 					</div>
 					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
+					<div class="rowl" data-if="fg_offered"><span>Frame Gen Models</span>
+						<div class="pick">
+							<div class="val" data-class-lit="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
+							<div class="val" data-class-lit="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
+						</div>
+					</div>
+					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
 				</div>
 			</div>
 			<div class="card last">
@@ -345,7 +357,11 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 			</div>
 			<div class="c stg d3" data-if="fg_offered">
 				<div class="cap"><span>Frame Generation</span></div>
-				<div class="sw" data-class-on="fg_on" data-class-na="!fg_can" data-event-click="toggle_fg"><div class="knob"/></div>
+				<div class="pick">
+					<div class="val" data-class-lit="fg_count == 0" data-event-click="set_fg(0)">Off</div>
+					<div class="val" data-class-lit="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
+					<div class="val" data-class-lit="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
+				</div>
 			</div>
 			<div class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>

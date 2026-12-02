@@ -23,6 +23,7 @@ decltype(&NvAPI_DRS_DeleteProfileSetting) erase = nullptr;
 wchar_t target_exe[MAX_PATH] = {};
 wchar_t backup_path[MAX_PATH] = {};
 std::mutex mutex;
+std::mutex start_mutex; // Initialize / RequestLive: the worker is started once
 Status status;
 HANDLE wake = nullptr;
 bool changed_this_run = false;
@@ -154,6 +155,8 @@ void Initialize() {
     wchar_t path[MAX_PATH]{}; GetModuleFileNameW(nullptr, path, MAX_PATH);
     auto name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
     if (_wcsicmp(name, L"tlou-i.exe") && !settings::Get().fg_profile_override.load() && !settings::SafeProfileRestoreRequired()) return;
+    std::lock_guard<std::mutex> start_lock(start_mutex);
+    if (wake) return; // already started (RequestLive)
     wcscpy_s(target_exe, name);
     wcsncpy_s(backup_path, settings::UserIniPath(), _TRUNCATE);
     auto slash = wcsrchr(backup_path, L'\\');
@@ -173,6 +176,30 @@ void Initialize() {
     HANDLE thread = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
     if (thread) CloseHandle(thread);
     else { std::lock_guard<std::mutex> lock(mutex); status.available = false; }
+}
+void RequestLive(uint32_t choice) {
+    if (choice != 2 && choice != 3) return;
+    {
+        std::lock_guard<std::mutex> start_lock(start_mutex);
+        if (!wake) { // not started at boot: any game, on the player's own choice
+            wchar_t path[MAX_PATH]{}; GetModuleFileNameW(nullptr, path, MAX_PATH);
+            auto name = wcsrchr(path, L'\\'); name = name ? name + 1 : path;
+            wcscpy_s(target_exe, name);
+            wcsncpy_s(backup_path, settings::UserIniPath(), _TRUNCATE);
+            auto slash = wcsrchr(backup_path, L'\\');
+            bool ok = slash != nullptr;
+            if (ok) wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - backup_path), L"FG-profile-before.ini");
+            ok = ok && load_api();
+            if (ok) wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            HANDLE thread = wake ? CreateThread(nullptr, 0, worker, nullptr, 0, nullptr) : nullptr;
+            if (thread) CloseHandle(thread);
+            else if (wake) { CloseHandle(wake); wake = nullptr; }
+            std::lock_guard<std::mutex> lock(mutex);
+            status.available = wake != nullptr;
+            if (!status.available) { status.requested = choice; status.result = -1; }
+        }
+    }
+    Request(choice);
 }
 void Request(uint32_t choice) {
     if (choice < 1 || choice > 3) return;

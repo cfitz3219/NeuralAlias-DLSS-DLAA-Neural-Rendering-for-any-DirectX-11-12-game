@@ -127,6 +127,18 @@ using MenuFn = void (*)(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Res
 // that frame shows no generated picture (never a warped HUD).
 void SetLiveFrameGeneration(bool on);
 bool LiveFrameGeneration();
+// "Frame Gen Models" (Route B, both APIs): Fast (na::fglive::kModelFast, NVIDIA's model C) or Quality
+// (kModelQuality, model B). The one place both Home menus set it. No restart: the choice is stored for this
+// game, the request is written off the caller's thread, and NVIDIA's feature is then made again while real
+// frames only are shown. Which model NVIDIA's runtime really runs is its own answer and cannot be read back;
+// the log says what was asked and the graphics-card time per generated picture before and after.
+void SetFrameGenModel(uint32_t model);
+struct FrameGenModel {
+    uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
+    uint32_t state = 0;    // 0 nothing asked, 1 being applied, 2 asked and feature remade, 3 refused
+    char why[160] = "";    // plain words, only when state is 1 or 3
+};
+FrameGenModel GetFrameGenModel();
 // The HUD-free picture of the frame now being presented: back-buffer size and format; null with `why`
 // (plain words) when there is none for this frame. `state` receives its resting state (DX12: the game's
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).

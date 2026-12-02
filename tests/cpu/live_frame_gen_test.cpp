@@ -90,11 +90,27 @@ int main() { return test::run({
     {"the menu choice is stored as the shown multiplier and clamped to this build", [] {
         CHECK(GeneratedFromStored(0) == 0 && GeneratedFromStored(1) == 0);
         CHECK(GeneratedFromStored(2) == 1);
-        CHECK(GeneratedFromStored(3) == 1);       // x3 saved by a later build: this build offers x2 at most
-        CHECK(GeneratedFromStored(3, 2) == 2);    // a build that offers x3 reads it back
+        CHECK(GeneratedFromStored(3) == 2);       // x3 is offered and read back
+        CHECK(GeneratedFromStored(3, 1) == 1);    // a build limited to x2 shows x2
+        CHECK(GeneratedFromStored(4) == 2);       // x4 saved by a later build: this build offers x3 at most
         CHECK(StoredFromGenerated(0) == 0 && StoredFromGenerated(1) == 2 && StoredFromGenerated(2) == 3);
         for (uint32_t g = 0; g <= kMaxGeneratedThisBuild; ++g) CHECK(GeneratedFromStored(StoredFromGenerated(g)) == g);
-        CHECK(!std::strcmp(ChoiceLabel(0), "Off") && !std::strcmp(ChoiceLabel(1), "x2"));
+        CHECK(!std::strcmp(ChoiceLabel(0), "Off") && !std::strcmp(ChoiceLabel(1), "x2") && !std::strcmp(ChoiceLabel(2), "x3"));
+        CHECK(kChoices == 3);
+    }},
+    {"x3 is offered unless the card's own maximum rules it out", [] {
+        CHECK(ChoiceOffered(0, 0) && ChoiceOffered(1, 0) && ChoiceOffered(2, 0)); // maximum not known yet: accepted, applied when known
+        CHECK(ChoiceOffered(1, 1) && !ChoiceOffered(2, 1));                       // a card that generates one picture: x2 only
+        CHECK(ChoiceOffered(2, 2) && ChoiceOffered(2, 3));
+        CHECK(ChoiceOffered(0, 1) && !ChoiceOffered(3, 5));                       // Off always; x4 is not in this build
+    }},
+    {"x3 shows three pictures a third of the frame apart, and its textures follow the chosen count", [] {
+        const Plan p = PlanPictures(30.0, 2);
+        CHECK(p.pictures == 3);
+        CHECK(std::fabs(p.offset_ms[0]) < 1e-9 && std::fabs(p.offset_ms[1] - 10.0) < 1e-9 && std::fabs(p.offset_ms[2] - 20.0) < 1e-9);
+        CHECK(!TexturesNeedRemake(1, 0) && !TexturesNeedRemake(2, 0)); // nothing held yet: the ordinary first preparation
+        CHECK(!TexturesNeedRemake(1, 1) && !TexturesNeedRemake(2, 2));
+        CHECK(TexturesNeedRemake(2, 1) && TexturesNeedRemake(1, 2));   // x2 <-> x3: made again, no memory kept for a count not chosen
     }},
     {"presentation goes back to the game's thread only once the presenter thread is idle", [] {
         CHECK(NextOwner(false, Owner::GameThread, 0) == Owner::GameThread);

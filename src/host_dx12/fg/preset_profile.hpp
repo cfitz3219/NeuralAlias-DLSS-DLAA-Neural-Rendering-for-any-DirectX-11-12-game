@@ -12,6 +12,10 @@ struct Status {
 void Initialize(); // init thread, TLOU I or explicit per-game profile_override; read/persist before our NGX preload
 void Request(uint32_t preset); // menu thread: queue only, no DRS I/O
 Status GetStatus();
+// Route B "Frame Gen Models": the same per-game request, asked for by the player in the menu (or
+// remembered from an earlier session), for any game. Starts the worker when Initialize did not
+// (no opt-in key, no game name). Queue only, no DRS I/O on the caller's thread. Choice: 2 = B, 3 = C.
+void RequestLive(uint32_t preset);
 
 // Read-only: NVIDIA driver (NVIDIA app "DLSS Override") preset overrides for
 // Super Resolution and Ray Reconstruction, game profile over global profile.

@@ -99,14 +99,8 @@ void Commit()
     na::eventlog::Emit("glass_menu", "action=sharpness value=%u", na::settings::Get().j2_sharpness.load());
 }
 
-void SetFrameGeneration(bool on)
-{
-    na::settings::Settings& st = na::settings::Get();
-    if (on) { st.fg_mode.store(0); st.fg_multiplier.store(2); na::fg::ResetLatch(); }
-    st.fg_enabled.store(on ? 1u : 0u);
-    na::settings::Save();
-    na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(on ? 1u : 0u));
-}
+void SetFrameGeneration(int generated) { na::fg::SetLiveChoice(generated > 0 ? static_cast<uint32_t>(generated) : 0u); }
+void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
 // LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
 // what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
@@ -287,11 +281,19 @@ void FillSnapshot(Snapshot& s, const char* game)
     FillDebug(s, native11);
 
     s.fg_offered = na::present::LiveFrameGeneration();
-    s.fg_on = st.fg_enabled.load() != 0;
+    const bool fg_on = st.fg_enabled.load() != 0;
+    {
+        const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
+        s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
+        s.fg_x3 = na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported);
+        const auto model = na::present::GetFrameGenModel();
+        s.fg_model = static_cast<int>(model.chosen);
+        s.fg_model_note = model.why;
+    }
     char why[160]{};
     const bool can = na::fg::Available(why, sizeof why);
     // Before DLSS has started the runtime cannot know yet: the choice is accepted and applied then.
-    s.fg_can = can || s.fg_on || std::strstr(why, "waiting for DLSS") != nullptr;
+    s.fg_can = can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr;
 }
 
 Actions HostActions(void (*open_full_menu)(), void (*close)())
@@ -302,6 +304,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_sharpness = &SetSharpness;
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
+    a.set_frame_gen_model = &SetFrameGenModel;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
     a.debug = &DebugAction;

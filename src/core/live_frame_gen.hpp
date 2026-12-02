@@ -2,7 +2,7 @@
 // decisions, kept apart from D3D12 so the host tests can check them.
 //
 //  - The menu choice: how many pictures are generated per rendered frame, remembered per game.
-//    It is a count, not an on/off switch (this build offers Off and x2 only).
+//    It is a count, not an on/off switch (this build offers Off, x2 and x3).
 //  - Who presents: the game's own thread (Frame Generation Off, exactly one picture per Present)
 //    or the presenter's thread (pictures paced across the frame interval).
 //  - The pacing plan: when each picture of one rendered frame is shown.
@@ -17,9 +17,23 @@
 namespace na::fglive {
 
 // ---- The menu choice -------------------------------------------------------------------------
-// Generated pictures per rendered frame this build offers at most (x2). The count stays a value
-// so x3 and Dynamic can be added without changing what is stored.
-constexpr uint32_t kMaxGeneratedThisBuild = 1;
+// Generated pictures per rendered frame this build offers at most (x3: two generated pictures). The
+// count stays a value so x4 and Dynamic can be added without changing what is stored. What a card
+// can really do is NVIDIA's answer (its maximum count); the menu greys a choice above it.
+constexpr uint32_t kMaxGeneratedThisBuild = 2;
+// The menu's choices: Off, x2 ... up to the build's limit.
+constexpr uint32_t kChoices = kMaxGeneratedThisBuild + 1;
+// A choice can be picked when the build offers it and the card's own maximum (0 = not known yet,
+// before NVIDIA's feature was first made) does not rule it out.
+inline bool ChoiceOffered(uint32_t generated, uint32_t card_max_generated)
+{
+    if (generated > kMaxGeneratedThisBuild) return false;
+    return generated == 0 || card_max_generated == 0 || generated <= card_max_generated;
+}
+// The presenter keeps one picture per generated frame of the chosen count. Another count than it
+// holds means its textures are made again (while real frames only are shown): no memory is kept
+// for a count that is not chosen.
+inline bool TexturesNeedRemake(uint32_t wanted, uint32_t held) { return held != 0 && wanted != held; }
 
 // Stored per game as the shown multiplier: 0 = Off, 2 = x2, 3 = x3 ... (1 is read as Off).
 inline uint32_t GeneratedFromStored(uint32_t stored, uint32_t max_generated = kMaxGeneratedThisBuild)
@@ -40,6 +54,20 @@ inline const char* ChoiceLabel(uint32_t generated)
     default: return "x?";
     }
 }
+
+// ---- The model choice ("Frame Gen Models: Fast | Quality") -------------------------------------
+// NVIDIA's Frame Generation has lettered models. Cort's mapping (2026-12-01): Quality = model B,
+// Fast = model C. The stored value is NVIDIA's own number for the letter (B = 2, C = 3), 0 = not
+// chosen: NVIDIA's default model is used and nothing is asked of it.
+constexpr uint32_t kModelNotChosen = 0, kModelQuality = 2, kModelFast = 3;
+inline uint32_t ModelFromStored(uint32_t stored) { return stored == kModelQuality || stored == kModelFast ? stored : kModelNotChosen; }
+inline const char* ModelLabel(uint32_t model) { return model == kModelFast ? "Fast" : model == kModelQuality ? "Quality" : "NVIDIA default"; }
+inline char ModelLetter(uint32_t model) { return model == kModelFast ? 'C' : model == kModelQuality ? 'B' : '-'; }
+// A model change is applied with no restart: once the request is stored, NVIDIA's feature is made
+// again while real frames only are shown. Nothing is remade when the store failed (the old model
+// keeps running and the menu says why) or while the store is still being written.
+enum class ModelStep { Wait, Remake, Drop };
+inline ModelStep NextModelStep(bool store_pending, bool store_ok) { return store_pending ? ModelStep::Wait : store_ok ? ModelStep::Remake : ModelStep::Drop; }
 
 // ---- Who presents ----------------------------------------------------------------------------
 // With Frame Generation off the game's own thread presents each frame, one Present per game

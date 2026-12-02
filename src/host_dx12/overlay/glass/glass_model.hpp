@@ -37,7 +37,10 @@ struct Snapshot {
     int sharpness = 67;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
-    bool fg_on = false;
+    int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
+    bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
+    int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
+    std::string fg_model_note;  // one line only while a model change is being applied or was refused
     bool jitter_r2 = false;     // false: Halton
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
@@ -54,7 +57,8 @@ struct Actions {
     void (*set_level)(int index) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
     void (*commit)() = nullptr;                   // the drag ended: save
-    void (*set_frame_generation)(bool on) = nullptr;
+    void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3
+    void (*set_frame_gen_model)(int model) = nullptr;      // 2 Quality, 3 Fast
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed

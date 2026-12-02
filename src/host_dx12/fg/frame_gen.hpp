@@ -154,6 +154,10 @@ Stats GetStats();
 struct UsedMotion { ID3D12Resource* filled; float mv_scale_x, mv_scale_y; uint32_t reset; uint64_t frame_id; };
 UsedMotion LastUsedMotion(); // call on the presenter's thread right after Generate (same lock order)
 void ResetLatch();
+// Route B live Frame Generation, the one place both Home menus set it: generated pictures per
+// rendered frame (0 = Off, 1 = x2, 2 = x3), clamped to what this build offers. Applies at once
+// (no restart), remembered for this game, and logged.
+void SetLiveChoice(uint32_t generated);
 void Shutdown(); // releases the feature and resources (game exit / tests)
 // A73: the presenter is not offering frames right now for a reason of its
 // own (the NeuralAlias menu is open, the format allows no generation): the

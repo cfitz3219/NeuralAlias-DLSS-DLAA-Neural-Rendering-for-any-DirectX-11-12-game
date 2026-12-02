@@ -574,9 +574,9 @@ void DrawNeuralRenderingRows()
         RowDivider();
         // NVIDIA's runtime (310.9.x) carries two models, chosen at creation by
         // DLSSNR.Hint.Render.Preset: 2 = the newer default, 1 = the original.
-        static const char* kModels[] = {"Newer (faster, subtler)", "Original (stronger, slower)"};
+        static const char* kModels[] = {"Fast", "Quality"}; // Fast: NVIDIA's newer model (faster, subtler). Quality: its original model (stronger, about twice the time)
         int model = static_cast<int>(st.nr_model.load());
-        BeginRow("Model", "NVIDIA ships two Neural Rendering models. The original changes the picture more and costs roughly twice the time.",
+        BeginRow("Neural Rendering Models", "Fast changes the picture a little less and costs about half the time of Quality. Switches at once, no restart.",
                  DropdownWidth());
         if (Combo("nrmodel", &model, kModels, 2, DropdownWidth())) {
             st.nr_model.store(static_cast<uint32_t>(model));
@@ -1455,9 +1455,13 @@ static void DrawLiveFrameGeneration()
     const bool on = st.fg_enabled.load() != 0;
     const uint32_t generated = on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
     int choice = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
-    static const char* kItems[] = {na::fglive::ChoiceLabel(0), na::fglive::ChoiceLabel(1)};
+    static const char* kItems[] = {na::fglive::ChoiceLabel(0), na::fglive::ChoiceLabel(1), na::fglive::ChoiceLabel(2)};
+    static_assert(na::fglive::kChoices == 3, "one menu item per offered count");
+    const uint32_t card_max = na::fg::GetStats().max_supported; // 0 until NVIDIA's feature was first made
+    int offered = 1;
+    while (offered < static_cast<int>(na::fglive::kChoices) && na::fglive::ChoiceOffered(static_cast<uint32_t>(offered), card_max)) ++offered;
     BeginRow("Frame Generation",
-             "Shows one extra picture between each pair of rendered frames (x2), made by NVIDIA's Frame Generation from NeuralAlias's own depth and motion. "
+             "Shows one (x2) or two (x3) extra pictures between each pair of rendered frames, made by NVIDIA's Frame Generation from NeuralAlias's own depth and motion. "
              "Works with DLAA, Quality and Performance and switches at once, no restart. The HUD stays exact: generated pictures carry the newer real frame's HUD. "
              "The delay between your input and the picture grows a little.",
              DropdownWidth());
@@ -1465,15 +1469,22 @@ static void DrawLiveFrameGeneration()
     // (before DLSS has started it cannot know yet, so the choice is accepted and applied then).
     const bool waiting = !can && std::strstr(why, "waiting for DLSS") != nullptr;
     ImGui::BeginDisabled(!can && !on && !waiting);
-    if (Combo("fglive", &choice, kItems, 2, DropdownWidth())) {
-        const bool want = choice > 0;
-        if (want) { st.fg_mode.store(0); st.fg_multiplier.store(static_cast<uint32_t>(choice) + 1); na::fg::ResetLatch(); }
-        st.fg_enabled.store(want ? 1u : 0u);
-        na::settings::Save();
-        na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(want ? static_cast<uint32_t>(choice) : 0));
-    }
+    if (choice >= offered) choice = offered - 1;
+    if (Combo("fglive", &choice, kItems, offered, DropdownWidth())) na::fg::SetLiveChoice(static_cast<uint32_t>(choice));
     ImGui::EndDisabled();
     EndRow();
+    if (offered < static_cast<int>(na::fglive::kChoices)) Hint("x3 is not offered: this graphics card's Frame Generation makes one extra picture per frame at most.");
+    {   // Frame Gen Models: the same setting as the glass menu's More card (one control per setting).
+        const auto model = na::present::GetFrameGenModel();
+        static const char* kModels[] = {"NVIDIA default", "Fast", "Quality"};
+        int mi = model.chosen == na::fglive::kModelFast ? 1 : model.chosen == na::fglive::kModelQuality ? 2 : 0;
+        BeginRow("Frame Gen Models", "Fast makes each extra picture in less graphics-card time; Quality spends more on it. Switches at once, no restart.", DropdownWidth());
+        const int was = mi;
+        if (Combo("fgmodel", &mi, kModels, 3, DropdownWidth()) && mi != was && mi > 0)
+            na::present::SetFrameGenModel(mi == 1 ? na::fglive::kModelFast : na::fglive::kModelQuality);
+        EndRow();
+        if (model.why[0]) StatusLine(model.state == 3 ? 2 : 0, model.why);
+    }
     const na::fg::Stats fs = na::fg::GetStats();
     const auto lv = na::present::GetLiveStats();
     const auto hud = na::j2::GetLiveHudStatsAnyApi();

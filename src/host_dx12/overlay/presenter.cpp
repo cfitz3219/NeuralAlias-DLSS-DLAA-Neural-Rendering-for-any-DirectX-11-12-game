@@ -17,6 +17,7 @@
 
 #include "host_dx12/color/color_space.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fg/preset_profile.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/fg/hud_move.hpp"
 #include "host_dx12/fg/steady_pass.hpp"
@@ -242,6 +243,7 @@ struct Chain {
     std::atomic<bool> live_ready{false};
     std::thread live_prep;
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
+    uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
     ULONGLONG live_off_since = 0;             // x2 turned Off at this tick with its textures still held (0: not)
     ComPtr<ID3D12QueryHeap> off_queries;      // 2 per slot: before / after the Off path's copy (presentation queue)
     ComPtr<ID3D12Resource> off_readback;
@@ -685,8 +687,25 @@ bool video_memory(ID3D12Device* d, uint64_t* budget, uint64_t* usage)
     *usage = info.CurrentUsage;
     return true;
 }
-// Live Frame Generation is switched on: the x2 textures (per slot: the real frame's copy, one
-// generated picture, the HUD-free picture) and the HUD paste pass are made on a background thread
+// "Frame Gen Models": a change waits here until its request is stored, then the feature is made again.
+std::atomic<uint32_t> g_model_remake{0};  // 1: a model change is waiting to be applied
+std::atomic<uint32_t> g_model_state{0};   // FrameGenModel::state
+// What happens to a waiting model change this frame (the request is stored on another thread).
+na::fglive::ModelStep model_step()
+{
+    if (!g_model_remake.load(std::memory_order_acquire)) return na::fglive::ModelStep::Drop;
+    const auto ps = na::fg::preset::GetStatus();
+    return na::fglive::NextModelStep(ps.pending, ps.available && ps.result == 0);
+}
+// Generated pictures per rendered frame the menu asks for on the live route (x2: 1, x3: 2).
+uint32_t live_wanted()
+{
+    const uint32_t m = na::settings::Get().fg_multiplier.load(std::memory_order_relaxed);
+    const uint32_t g = m > 1 ? m - 1 : 1;
+    return g > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : g;
+}
+// Live Frame Generation is switched on: its textures (per slot: the real frame's copy, one picture per
+// generated frame of the chosen count, the HUD-free picture) and the HUD paste pass are made on a background thread
 // while the Off path stays on screen, so switching never stalls a frame. Refused, with the reason
 // in the log and the menu, when the graphics-memory budget cannot hold them.
 void prepare_live_locked(Chain& c)
@@ -695,7 +714,8 @@ void prepare_live_locked(Chain& c)
     if (c.live_prep.joinable()) return; // already running
     const UINT w = c.desc.BufferDesc.Width, h = c.desc.BufferDesc.Height;
     const DXGI_FORMAT fmt = c.desc.BufferDesc.Format;
-    const uint64_t need = uint64_t(w) * h * bytes_per_pixel(fmt) * 3 * kSlots + (1ull << 20) * 8;
+    const uint32_t wanted = live_wanted();
+    const uint64_t need = uint64_t(w) * h * bytes_per_pixel(fmt) * (2 + wanted) * kSlots + (1ull << 20) * 8;
     g_extra_mb.store(need >> 20);
     uint64_t budget = 0, usage = 0;
     if (video_memory(c.device.Get(), &budget, &usage)) {
@@ -712,18 +732,21 @@ void prepare_live_locked(Chain& c)
             return;
         }
     }
-    set_live_text(g_prepare_text, "x2 preparing: making its graphics memory; the picture stays as it is meanwhile.");
+    set_live_text(g_prepare_text, "Frame Generation preparing: making its graphics memory; the picture stays as it is meanwhile.");
     g_live_preparing.store(1);
     ID3D12Device* device = c.device.Get();
     const bool uav = c.uav_ok;
-    c.live_prep = std::thread([&c, device, w, h, fmt, uav] {
+    c.live_prep = std::thread([&c, device, w, h, fmt, uav, wanted] {
         bool ok = uav;
         for (Slot& s : c.slots) {
             if (!ok) break;
             ok = create_texture(c, w, h, fmt, uav, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.real_copy) &&
-                 create_texture(c, w, h, fmt, true, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.interp[0]) &&
                  create_texture(c, w, h, fmt, false, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.hudfree);
-            for (uint32_t i = 1; i < kMaxGenerated; ++i) s.interp[i].Reset(); // this build shows x2 at most
+            // one picture per generated frame of the chosen count (x2: one, x3: two); no memory for counts not chosen
+            for (uint32_t i = 0; i < kMaxGenerated; ++i) {
+                if (i < wanted) ok = ok && create_texture(c, w, h, fmt, true, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.interp[i]);
+                else s.interp[i].Reset();
+            }
             if (ok && !s.veto) {
                 D3D12_HEAP_PROPERTIES hp{};
                 hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -771,7 +794,10 @@ void prepare_live_locked(Chain& c)
             for (const auto& t : s.interp) bytes += na::vram::SizeOf(t.Get());
         }
         g_extra_mb.store(bytes >> 20);
-        na::vram::Set("x2_textures", bytes, "x2 is on: per slot the real frame's copy, the generated picture and the HUD-free picture");
+        na::vram::Set("x2_textures", bytes, "Frame Generation is on: per slot the real frame's copy, the generated pictures of the chosen count and the HUD-free picture");
+        na::eventlog::Emit("fg_live", "textures ready for %s: %u generated picture(s) per rendered frame, %llu MB", na::fglive::ChoiceLabel(wanted), wanted,
+                           static_cast<unsigned long long>(bytes >> 20));
+        c.live_interps = wanted;
         g_live_ready.store(1);
         c.live_ready.store(true, std::memory_order_release);
     });
@@ -784,6 +810,7 @@ void prepare_live_locked(Chain& c)
 void release_live_locked(Chain& c)
 {
     c.live_ready.store(false, std::memory_order_release);
+    c.live_interps = 0;
     g_live_ready.store(0);
     c.worker_owner = false;
     g_inline_owner.store(1);
@@ -798,7 +825,7 @@ void release_live_locked(Chain& c)
     c.steady_resized = true;
     fg::Shutdown(); // the GPU is done with it (checked by the caller); it is made again when x2 is next on
     g_extra_mb.store(0);
-    set_live_text(g_prepare_text, "x2 preparing: its graphics memory was given back while x2 was off.");
+    set_live_text(g_prepare_text, "Frame Generation preparing: its graphics memory is being made for the chosen count.");
     na::vram::Set("x2_textures", 0, "x2 has been off for a few seconds: its textures are released");
     na::eventlog::Emit("fg_live", "x2 off for %u s: textures and the Frame Generation feature released (they are made again when x2 is on)",
                        static_cast<unsigned>(kLiveReleaseAfterMs / 1000));
@@ -1211,11 +1238,36 @@ void SetLiveFrameGeneration(bool on) { g_live.store(on, std::memory_order_releas
 bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) { g_hudfree_fn.store(fn, std::memory_order_release); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
+void SetFrameGenModel(uint32_t model)
+{
+    model = na::fglive::ModelFromStored(model);
+    if (!model) return;
+    na::settings::Settings& st = na::settings::Get();
+    const uint32_t before = st.fg_model.exchange(model);
+    na::settings::Save();
+    na::eventlog::Emit("fg_model", "menu: Frame Gen Models %s (NVIDIA's model %c), was %s", na::fglive::ModelLabel(model), na::fglive::ModelLetter(model), na::fglive::ModelLabel(before));
+    na::fg::preset::RequestLive(model);
+    g_model_state.store(1);
+    g_model_remake.store(1, std::memory_order_release);
+}
+FrameGenModel GetFrameGenModel()
+{
+    FrameGenModel m;
+    m.chosen = na::fglive::ModelFromStored(na::settings::Get().fg_model.load());
+    m.state = g_model_state.load();
+    if (m.state == 1) snprintf(m.why, sizeof m.why, "Changing the Frame Generation model.");
+    else if (m.state == 3) {
+        const auto ps = na::fg::preset::GetStatus();
+        snprintf(m.why, sizeof m.why, !ps.available ? "The model could not be changed: the graphics driver's settings could not be opened."
+                                                    : "The model could not be changed: the graphics driver has no entry for this game (code %d).", ps.result);
+    }
+    return m;
+}
 bool RequestOutputCapture(uint32_t triples, char* why, size_t n)
 {
     auto say = [&](const char* t) { if (why && n) strncpy_s(why, n, t, _TRUNCATE); set_live_text(g_cap_text, t, sizeof g_cap_text); return false; };
     if (!g_live.load(std::memory_order_acquire)) return say("Presented-picture capture needs live Frame Generation.");
-    if (!na::settings::Get().fg_enabled.load(std::memory_order_relaxed)) return say("Presented-picture capture: switch x2 on first (it saves what x2 presents).");
+    if (!na::settings::Get().fg_enabled.load(std::memory_order_relaxed)) return say("Presented-picture capture: switch Frame Generation on first (it saves what it presents).");
     if (triples < 1) triples = 1;
     if (triples > 16) triples = 16;
     g_cap_request.store(triples, std::memory_order_release);
@@ -1278,9 +1330,9 @@ LiveStats GetLiveStats()
         const uint64_t from = last > since ? last : since;
         if (now > from + 1000) {
             s.waiting_ms = static_cast<uint32_t>(now - from);
-            if (!s.ready) snprintf(s.waiting, sizeof s.waiting, "x2 is on but waiting: %s", s.prepare[0] ? s.prepare : "the extra textures are not ready yet");
-            else if (s.hudfree_why[0]) snprintf(s.waiting, sizeof s.waiting, "x2 is on but waiting: the picture without the HUD could not be made (%s)", s.hudfree_why);
-            else snprintf(s.waiting, sizeof s.waiting, "x2 is on but waiting: %s", fs.reason);
+            if (!s.ready) snprintf(s.waiting, sizeof s.waiting, "Frame Generation is on but waiting: %s", s.prepare[0] ? s.prepare : "the extra textures are not ready yet");
+            else if (s.hudfree_why[0]) snprintf(s.waiting, sizeof s.waiting, "Frame Generation is on but waiting: the picture without the HUD could not be made (%s)", s.hudfree_why);
+            else snprintf(s.waiting, sizeof s.waiting, "Frame Generation is on but waiting: %s", fs.reason);
         }
     }
     return s;
@@ -1595,6 +1647,32 @@ HRESULT Present(const PresentArgs& a)
             g_skip_preparing.fetch_add(1, std::memory_order_relaxed);
         }
         const bool ready = c->live_ready.load(std::memory_order_acquire);
+        // Another count than the textures hold was chosen (x2 <-> x3): real frames only are shown while the
+        // presenter finishes what is queued, then the textures are made again for the new count (no restart).
+        // A model change ("Frame Gen Models") is applied the same way once its request is stored.
+        bool model_now = false;
+        if (g_model_remake.load(std::memory_order_acquire)) {
+            const auto step = model_step();
+            if (step == na::fglive::ModelStep::Drop) {
+                const auto ps = na::fg::preset::GetStatus();
+                g_model_remake.store(0, std::memory_order_release);
+                g_model_state.store(3);
+                na::eventlog::Emit("fg_model", "not applied: the request could not be stored (available=%u result=%d); the model in use stays", ps.available ? 1u : 0u, ps.result);
+            } else if (step == na::fglive::ModelStep::Remake) {
+                if (!ready) { // nothing made yet: the feature is created with the stored request anyway
+                    g_model_remake.store(0, std::memory_order_release);
+                    g_model_state.store(2);
+                    na::eventlog::Emit("fg_model", "request stored before Frame Generation was made: it is created with it");
+                } else model_now = fg_on;
+            }
+        }
+        const bool regrow = fg_on && ready && (model_now || na::fglive::TexturesNeedRemake(live_wanted(), c->live_interps));
+        if (regrow) {
+            fg::NotePaused(model_now ? "Frame Generation preparing: changing its model; real frames are shown meanwhile."
+                                     : "Frame Generation preparing: graphics memory for the new count; real frames are shown meanwhile.");
+            g_skip_preparing.fetch_add(1, std::memory_order_relaxed);
+            fg_on = false;
+        }
         const auto owner = na::fglive::NextOwner(fg_on && ready, c->worker_owner ? na::fglive::Owner::PresenterThread : na::fglive::Owner::GameThread, backlog_now);
         c->worker_owner = owner == na::fglive::Owner::PresenterThread;
         g_inline_owner.store(c->worker_owner ? 0u : 1u);
@@ -1605,20 +1683,30 @@ HRESULT Present(const PresentArgs& a)
         else {
             const ULONGLONG now_ms = GetTickCount64();
             if (!c->live_off_since) c->live_off_since = now_ms;
-            else if (now_ms - c->live_off_since >= kLiveReleaseAfterMs && backlog_now == 0 && !c->live_prep.joinable() &&
+            else if ((regrow || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && backlog_now == 0 && !c->live_prep.joinable() &&
                      wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0)) {
+                const auto lv_before = g_model_remake.load(std::memory_order_acquire);
                 release_live_locked(*c);
                 c->live_off_since = 0;
+                if (lv_before && model_step() == na::fglive::ModelStep::Remake) { // Off counts too: the feature is gone, the next one uses the request
+                    g_model_remake.store(0, std::memory_order_release);
+                    g_model_state.store(2);
+                    const uint32_t m = na::settings::Get().fg_model.load();
+                    na::eventlog::Emit("fg_model", "applied with no restart: %s (NVIDIA's model %c) asked for this game; Frame Generation's feature released and made again. "
+                                       "Which model NVIDIA's runtime runs cannot be read back: compare 'Frame Generation ms' in the log before and after.",
+                                       na::fglive::ModelLabel(m), na::fglive::ModelLetter(m));
+                }
             }
         }
         if (!ready) fg_on = false; // nothing to generate with yet
+        if (regrow && !c->live_ready.load(std::memory_order_acquire)) g_fg_on_since.store(GetTickCount64(), std::memory_order_relaxed); // released: the wait is counted from here
     } else if (fg_on) {
         c->worker_owner = true;
     }
     if (live && fg_on && c->display_hz > 0.f && c->render_ms > 0.f && 1000.f / c->render_ms > c->display_hz * 1.02f) {
         // Even the display's maximum refresh is below the game's own rate: x2 could show nothing extra.
         char why[112];
-        snprintf(why, sizeof why, "x2 waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->render_ms, c->display_hz);
+        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->render_ms, c->display_hz);
         fg::NotePaused(why);
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
@@ -1661,6 +1749,7 @@ HRESULT Present(const PresentArgs& a)
         if (c->cap.state != 0 || c->cap.maker.joinable()) set_live_text(g_cap_text, "Presented-picture capture is already running.", sizeof g_cap_text);
         else {
             c->cap.triples = want;
+            const uint32_t per_job = live_wanted() + 1; // each job: its generated picture(s), then its real frame
             c->cap.used = 0;
             c->cap.w = c->desc.BufferDesc.Width; c->cap.h = c->desc.BufferDesc.Height; c->cap.format = c->desc.BufferDesc.Format;
             D3D12_RESOURCE_DESC td{};
@@ -1668,12 +1757,12 @@ HRESULT Present(const PresentArgs& a)
             td.Format = c->cap.format; td.SampleDesc.Count = 1;
             UINT64 total = 0;
             c->device->GetCopyableFootprints(&td, 0, 1, 0, &c->cap.fp, nullptr, nullptr, &total);
-            c->cap.shots.assign(size_t(want) * 2 + 1, CaptureShot{});
+            c->cap.shots.assign(size_t(want) * per_job + 1, CaptureShot{});
             c->cap.made.store(false); c->cap.failed.store(false);
             if (!c->cap.fence && FAILED(c->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&c->cap.fence)))) c->cap.fence.Reset();
             char text[220];
-            snprintf(text, sizeof text, "Presented-picture capture: preparing %u pictures (%.0f MB of memory, the same on disk).", want * 2 + 1,
-                     double(total) * double(want * 2 + 1) / (1024.0 * 1024.0));
+            snprintf(text, sizeof text, "Presented-picture capture: preparing %u pictures (%.0f MB of memory, the same on disk).", want * per_job + 1,
+                     double(total) * double(want * per_job + 1) / (1024.0 * 1024.0));
             set_live_text(g_cap_text, text, sizeof g_cap_text);
             na::eventlog::Emit("fg_capture", "%s", text);
             c->cap.state = 1;
@@ -1798,7 +1887,7 @@ HRESULT Present(const PresentArgs& a)
             D3D12_RESOURCE_BARRIER b2 = transition(s.veto.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             c->list_gen->ResourceBarrier(1, &b2);
         }
-        const uint32_t capacity = live ? na::fglive::kMaxGeneratedThisBuild : kMaxGenerated;
+        const uint32_t capacity = live ? (c->live_interps < na::fglive::kMaxGeneratedThisBuild ? c->live_interps : na::fglive::kMaxGeneratedThisBuild) : kMaxGenerated;
         count = c->external_owner ? 0 : fg::Generate(c->list_gen.Get(), c->device.Get(), fi, outs, capacity);
         if (live) {
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 2);
@@ -1819,9 +1908,14 @@ HRESULT Present(const PresentArgs& a)
                 else if (um.reset || um.frame_id != c->frame_id) { g_drop_reset.fetch_add(1, std::memory_order_relaxed); drop = "history reset"; }
                 else if (!um.filled) { g_drop_motion.fetch_add(1, std::memory_order_relaxed); drop = "no motion guide"; }
                 else {
-                    const uint32_t page = static_cast<uint32_t>(c->frame_id % na::fg::SteadyPass::kPages);
-                    if (g_steady.Record(c->list_gen.Get(), outs[0], older.hudfree.Get(), s.hudfree.Get(), um.filled, fi.width, fi.height,
-                                        um.mv_scale_x, um.mv_scale_y, page, picture)) {
+                    // Every generated picture of the frame is steadied (x3: both): a still area is the same at any
+                    // time between the two real frames. The first picture's page is the one counted.
+                    const uint32_t page = static_cast<uint32_t>((c->frame_id * na::fglive::kMaxGeneratedThisBuild) % na::fg::SteadyPass::kPages);
+                    bool steadied = true;
+                    for (uint32_t i = 0; i < count && steadied; ++i)
+                        steadied = g_steady.Record(c->list_gen.Get(), outs[i], older.hudfree.Get(), s.hudfree.Get(), um.filled, fi.width, fi.height,
+                                                   um.mv_scale_x, um.mv_scale_y, (page + i) % na::fg::SteadyPass::kPages, picture);
+                    if (steadied) {
                         s.steady_ran = true;
                         s.steady_page = page;
                         s.steady_pixels = fi.width * fi.height;

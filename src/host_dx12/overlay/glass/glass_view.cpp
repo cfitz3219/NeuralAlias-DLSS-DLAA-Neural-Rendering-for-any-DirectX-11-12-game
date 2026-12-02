@@ -90,7 +90,10 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("level_word", &level_word_);
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
-    c.Bind("fg_on", &fg_on_);
+    c.Bind("fg_count", &fg_count_);
+    c.Bind("fg_x3", &fg_x3_);
+    c.Bind("fg_model", &fg_model_);
+    c.Bind("fg_model_note", &fg_model_note_);
     c.Bind("more_open", &more_open_);
     c.Bind("jitter_name", &jitter_name_);
     c.Bind("game", &game_);
@@ -115,9 +118,21 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.BindEventCallback("toggle_enabled", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.set_enabled) actions_.set_enabled(!enabled_);
     });
-    c.BindEventCallback("toggle_fg", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (!fg_on_ && !fg_can_) return; // switching off is always allowed
-        if (actions_.set_frame_generation) actions_.set_frame_generation(!fg_on_);
+    // Frame Generation: Off, x2 or x3 (argument: generated pictures per rendered frame).
+    c.BindEventCallback("set_fg", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int n = args[0].Get<int>(-1);
+        if (n < 0 || n > 2 || n == fg_count_) return;
+        if (n > 0 && !fg_can_ && fg_count_ == 0) return; // switching off is always allowed
+        if (n == 2 && !fg_x3_) return;                  // greyed: the card makes one extra picture at most
+        if (actions_.set_frame_generation) actions_.set_frame_generation(n);
+    });
+    // Frame Gen Models: Quality (2) or Fast (3).
+    c.BindEventCallback("set_fg_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 2 && m != 3) || m == fg_model_) return;
+        if (actions_.set_frame_gen_model) actions_.set_frame_gen_model(m);
     });
     c.BindEventCallback("toggle_jitter", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.set_jitter_r2) actions_.set_jitter_r2(!jitter_r2_);
@@ -243,7 +258,10 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(level_word_, Rml::String(s.level_word))) dirty("level_word");
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
-    if (Assign(fg_on_, s.fg_on)) dirty("fg_on");
+    if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
+    if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
+    if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
+    if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
     if (Assign(game_, Rml::String(s.game))) dirty("game");
     if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";

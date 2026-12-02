@@ -354,6 +354,7 @@ void BindFrameGenerationToGame(const wchar_t* game)
     g_loaded_values.fg_enabled.store(g_settings.fg_enabled.load());
     g_loaded_values.fg_mode.store(0);
     g_loaded_values.fg_multiplier.store(g_settings.fg_multiplier.load());
+    g_settings.fg_model.store(na::fglive::ModelFromStored(g_ini_user[0] ? GetPrivateProfileIntW(L"fg_model_games", key, 0, g_ini_user) : 0u));
     g_settings.fg_steady.store(g_ini_user[0] ? (GetPrivateProfileIntW(L"fg_steady_games", key, 1, g_ini_user) ? 1u : 0u) : 1u);
 }
 const wchar_t* FrameGenerationGameKey() { return g_fg_game; }
@@ -521,6 +522,8 @@ bool SaveFromWorker()
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;
+        swprintf_s(v, L"%u", na::fglive::ModelFromStored(g_settings.fg_model.load()));
+        ok &= WritePrivateProfileStringW(L"fg_model_games", g_fg_game, v, ini) != 0;
     } else {
         struct { const wchar_t* key; uint32_t value; } fg[] = {
             {L"enabled", PersistedSwitch(3,g_settings.fg_enabled.load())}, {L"mode", g_settings.fg_mode.load()}, {L"preset", g_settings.fg_preset.load()},

@@ -190,6 +190,9 @@ struct Settings {
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
     std::atomic<uint32_t> fg_preset{1}; // NVIDIA driver-profile request: A=1 (default), B=2, C=3; restart after change
     std::atomic<uint32_t> fg_multiplier{2};
+    // Route B "Frame Gen Models" (Cort 2026-12-01): 0 = not chosen (NVIDIA's own default model), 2 = Quality
+    // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
+    std::atomic<uint32_t> fg_model{0};
     std::atomic<uint32_t> fg_target_fps{0};
     // Route B live x2: Astra's still-area steadying on the generated picture (fg/steady_pass.hpp).
     // 1 On (default), 0 Off. Remembered per game under [fg_steady_games] <game key>; applies live.
