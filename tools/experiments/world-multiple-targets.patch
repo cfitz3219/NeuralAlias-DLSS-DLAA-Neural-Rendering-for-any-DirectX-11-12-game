@@ -1,0 +1,1234 @@
+diff --git a/docs/VARIANTS.md b/docs/VARIANTS.md
+index c6d1fae98ea431857ef68692f261b8d90ea3f5b3..e9c14e007188eb9b46907c9c66f0c551e18a91b0 100644
+--- a/docs/VARIANTS.md
++++ b/docs/VARIANTS.md
+@@ -26,6 +26,7 @@ Columns: name | what it does | first seen in | observed condition that selects i
+ 
+ | Name | What it does | First seen in | Selected when | Proof | Log field | Arrived in | Owner |
+ |---|---|---|---|---|---|---|---|
++| world/raster-multiple-targets | Redirect eligible DX11 raster draws to each reduced colour attachment and the shared depth. Restore the original attachments before native readers. Referee checks the final picture against reference frames. DX12 groups observed attachments in the automatic scene route. Both APIs use typed point transfers for integer outputs. | WWII campaign (0bd0894b), reproduced in host fixtures | An observed colour or depth match, compatible 2D attachments of the scene's size, and eligible state and reader | tests/host/native11/provider_test.cpp (--world-mrt), tests/host/auto_scene_test.cpp (--mrt) | native11_world_attachment variant=world/raster-multiple-targets and native11_world_attachment_check (DX11), automatic scene members and redirected counters (DX12) | astra/world-multiple-targets | Astra |
+ | world/raster-uav-colour | Draw eligible geometry into a private colour and depth pair. Native unordered writes update the original and the following small draw or delivery picks up the result. Referee compares the reduced render to full-size reference frames. | Call of Duty WWII campaign (a166b171), reproduced on a DX11 fixture | A single-sample 2D world colour supports unordered access, with a proved screen reader and eligible raster draws | tests/host/native11/provider_test.cpp (--world-uav), tests/cpu/referee_world_check_test.cpp | native11_world_raster variant=world/raster-uav-colour, native11_world_check | astra/dx11-world-view-twin | Astra |
+ | placement/observed-inline-consumers | Learn a DX12 inline route across changing shaders | Cold-start referee audit | Three scene frames show reads downstream of the final write in the same recording | tests/host/j2_route_test.cpp | route reason: repeated reads after the final scene write | astra/referee-adaptive-evidence | Astra |
+ | point/native11-screen-verified | Verify that an immediate DX11 reader presents the selected scene, then hand over before its draw | Native DX11 decoy and visible reader | Referee enabled, same-size depth-paired scene and matching pixel-shader reader | host_native11_screen_check_test | native11_screen confirmed/refuted/paired | astra/referee-native11-screen | Sol |
+diff --git a/src/host_dx12/native11/input_provider.hpp b/src/host_dx12/native11/input_provider.hpp
+index a1671bb3b14c17c57dd3692184591960987b4da5..b2016194c64796b400494a52fcbda70f0aa59e59 100644
+--- a/src/host_dx12/native11/input_provider.hpp
++++ b/src/host_dx12/native11/input_provider.hpp
+@@ -192,7 +192,7 @@ enum class WorldHold : uint8_t {
+     PictureKind,    // multisampled, an array, a mip, part of a larger picture, or a depth format without a copy
+     NoWorldDraws,   // no draw into the 3D picture was seen on the game's main thread
+     RecordedLists,  // the world is drawn through recorded command lists
+-    SeveralTargets, // world draws write several pictures at once
++    SeveralTargets, // an incompatible or unprepared render-target or depth attachment
+     Viewports,      // several viewports at once
+     Uavs,           // world draws write through unordered-access views
+     Predicated,     // world draws are predicated
+diff --git a/src/host_dx12/native11/provider.cpp b/src/host_dx12/native11/provider.cpp
+index 414d75680d4aafc167520788d6536a757372e89f..d1d1c09fd881eadae4cb8148ade2907053fa02ba 100644
+--- a/src/host_dx12/native11/provider.cpp
++++ b/src/host_dx12/native11/provider.cpp
+@@ -265,9 +265,33 @@ struct Ctx {
+         unsigned missed_evaluations = 0;
+         CornerCopies corners; // full-size pictures the world reads, made small in a corner (the game's main thread only)
+         WorldProbe probe;     // the Referee's eye on the small picture
++        WorldProbe visible_probe;
++        ComPtr<ID3D11Texture2D> visible_copy;
++        std::atomic<bool> visible_prepared{false};
++        bool visible_ready = false; // published by visible_prepared
++        bool visible_requested = false, visible_active = false;
++        struct Attachment {
++            ComPtr<ID3D11RenderTargetView> native;
++            Id resource = 0;
++            WorldRasterColor raster;
++            std::atomic<bool> prepared{false};
++            bool ready = false; // published by prepared
++            bool pristine = false; // immediate context only
++            float clear[4]{};
++        };
++        std::vector<std::shared_ptr<Attachment>> attachments;
++        bool has_attachment_clears = false, reported_attachment_limit = false;
++
++        void ForgetAttachmentClears() {
++            if (!has_attachment_clears) return;
++            for (const auto& attachment : attachments) attachment->pristine = false;
++            has_attachment_clears = false;
++        }
+     };
+     std::shared_ptr<WorldJob> world;
+-    bool world_dirty = false;
++    bool world_dirty = false, world_color_dirty = false;
++    std::array<WorldJob::Attachment*, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> world_attachment_writes{};
++    UINT world_attachment_count = 0;
+     uint64_t world_closed_frame = ~uint64_t{0};
+     std::optional<bool> world_uavs;
+     // The full-size pictures the bound pixel shader reads (a copy of the frame for water, depth for soft
+@@ -740,9 +764,16 @@ void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
+     }
+     if (!x->world_dirty) return;
+     Inside own;
+-    x->world->raster.Restore(c, x->world_stencil_written);
++    if (x->world_attachment_count) {
++        for (UINT i = 0; i < x->world_attachment_count; ++i)
++            x->world_attachment_writes[i]->raster.Restore(c);
++        x->world_attachment_count = 0;
++        ++x->world_run; // later reduced readers must rebuild cached copies of these native inputs
++    }
++    if (x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written)
++        x->world->raster.Restore(c, x->world_stencil_written, x->world_color_dirty);
+     x->world_stencil_written = false;
+-    x->world_dirty = x->world_depth_dirty = false;
++    x->world_dirty = x->world_color_dirty = x->world_depth_dirty = false;
+     ++x->world_own_run;
+     if (x->tally_frame == g_frame) ++x->tally.restores;
+ }
+@@ -750,7 +781,15 @@ void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture
+ {
+     if (!x) return;
+     if (write && picture) ++x->world_run; // a copy, a clear or a full-size draw: a picture the world reads may have changed
+-    if (!x->world || (id != x->world->color && id != x->world->depth)) return;
++    if (!x->world || !id) return;
++    if (id != x->world->color && id != x->world->depth) {
++        if (write && x->world->has_attachment_clears)
++            for (const auto& attachment : x->world->attachments)
++                if (attachment->resource == id) attachment->pristine = false;
++        for (UINT i = 0; i < x->world_attachment_count; ++i)
++            if (x->world_attachment_writes[i]->resource == id) { FinishWorld(c, x); break; }
++        return;
++    }
+     FinishWorld(c, x);
+     if (write) {
+         x->world_frame = ~uint64_t{0};
+@@ -866,7 +905,10 @@ Ctx* Get(ID3D11DeviceContext* c)
+             // What was remembered belongs to the other device's objects.
+             slot->reset_state();
+             slot->world.reset();
+-            slot->world_dirty = false;
++            slot->world_dirty = slot->world_color_dirty = slot->world_depth_dirty = false;
++            slot->world_stencil_written = false;
++            slot->world_attachment_count = 0;
++            slot->pristine_color = slot->pristine_depth = false;
+             slot->world_uavs.reset();
+             slot->world_frame = slot->world_color_clear = slot->world_depth_clear = ~uint64_t{0};
+             slot->depth_reads = {};
+@@ -1472,6 +1514,23 @@ void DiagnoseCameraMiss()
+ // before the list / HUD draw that holds it). Under g_mu (`lk`), on the immediate context's thread,
+ // before the read is forwarded. g_mu is let go during the callback so the game's other threads never
+ // wait behind it; the facts handed over are copies or references we hold.
++void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
++{
++    Inside own;
++    uint64_t tag = 0;
++    referee::WorldGrid cells;
++    if (!probe.Poll(c, tag, cells)) return;
++    using V = referee::WorldCheck::Verdict;
++    const V verdict = g_route.check.Sampled(tag, cells);
++    if (verdict == V::None) return;
++    if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
++    na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
++        (unsigned long long)g_frame,
++        verdict == V::Passed ? "right" : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
++        verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
++        referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
++}
++
+ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
+           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
+ {
+@@ -1864,7 +1923,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
+             g_route.frame_small = drawn_small;
+             g_route.frame_reference = comparison;
+             g_route.frame_inputs = x->tally.inputs != 0;
+-            if (g_route.check.WantsSample()) {
++            if (!world->visible_active && g_route.check.WantsSample()) {
+                 const uint64_t tag = ++g_route.probe_seq;
+                 if (world->probe.Note(immediate, tag)) g_route.frame_tag = tag;
+             }
+@@ -1889,24 +1948,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
+                 f.camera.jitter_px[axis] *= ratio;
+             }
+         }
+-        if (ready) {
+-            // A sampled picture that has come back: the Referee's verdict on the frame drawn small.
+-            Inside own;
+-            uint64_t tag = 0;
+-            referee::WorldGrid cells;
+-            if (world->probe.Poll(immediate, tag, cells)) {
+-                using V = referee::WorldCheck::Verdict;
+-                const V verdict = g_route.check.Sampled(tag, cells);
+-                if (verdict != V::None) {
+-                    if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
+-                    na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
+-                        (unsigned long long)g_frame,
+-                        verdict == V::Passed ? "right" : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
+-                        verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
+-                        referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
+-                }
+-            }
+-        }
++        if (ready && !world->visible_active) ReadWorldProbe(immediate, world->probe);
+     }
+     const SceneCallback cb = g_cb;
+     void* user = g_cb_user;
+@@ -3297,15 +3339,55 @@ void ScanWorldInputs(ID3D11DeviceContext* c, Ctx* x, const Ctx::WorldJob& job)
+     }
+ }
+ 
++Ctx::WorldJob::Attachment* FindWorldAttachment(Ctx::WorldJob& job, ID3D11RenderTargetView* view,
++                                                Id resource, UINT slot, bool main_color)
++{
++    for (const auto& candidate : job.attachments)
++        if (candidate->native.Get() == view)
++            return candidate->prepared.load(std::memory_order_acquire) && candidate->ready ? candidate.get() : nullptr;
++    // The game may stream material targets. Bound the private textures kept per scene/level.
++    constexpr size_t kMaxAttachments = 2 * D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
++    if (job.attachments.size() >= kMaxAttachments) {
++        if (!job.reported_attachment_limit) {
++            job.reported_attachment_limit = true;
++            na::eventlog::Emit("native11_world_attachment", "prepared=0 why=scene attachment cache full");
++        }
++        return nullptr;
++    }
++    auto candidate = std::make_shared<Ctx::WorldJob::Attachment>();
++    candidate->native = view;
++    candidate->resource = resource;
++    const UINT w = job.width, h = job.height, nw = job.raster.native_width, nh = job.raster.native_height;
++    if (!background::Submit([candidate, w, h, nw, nh, slot, main_color] {
++        OwnWorkScope own;
++        const char* why = candidate->raster.Prepare(candidate->native.Get(), nw, nh, w, h);
++        candidate->ready = !why;
++        D3D11_RENDER_TARGET_VIEW_DESC rv{};
++        candidate->native->GetDesc(&rv);
++        ComPtr<ID3D11Resource> source;
++        candidate->native->GetResource(&source);
++        ComPtr<ID3D11Texture2D> texture;
++        D3D11_TEXTURE2D_DESC td{};
++        if (source && SUCCEEDED(source.As(&texture))) texture->GetDesc(&td);
++        na::eventlog::Emit("native11_world_attachment",
++            "variant=world/raster-multiple-targets slot=%u main_colour_bound=%d prepared=%d format=%u view=%u size=%ux%u mips=%u layers=%u samples=%u bind=0x%x misc=0x%x why=\"%s\"",
++            slot, int(main_color), int(!why), unsigned(td.Format), unsigned(rv.Format), td.Width, td.Height,
++            td.MipLevels, td.ArraySize, td.SampleDesc.Count, td.BindFlags, td.MiscFlags, why ? why : "");
++        candidate->prepared.store(true, std::memory_order_release);
++    })) return nullptr;
++    job.attachments.push_back(std::move(candidate));
++    return nullptr;
++}
++
+ enum class WorldDraw : uint8_t { NotWorld, Would, Small, Held };
+ template<class Forward>
+ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+ {
+     if (!x || !x->world || x->deferred) return WorldDraw::NotWorld;
+     auto& job = *x->world;
+-    const bool colour = x->rt0 == job.color, depth = x->depth == job.depth;
++    const bool first_color = x->rt0 == job.color, depth = x->depth == job.depth;
+     // After the reader has drawn, the pictures are the game's again for the rest of the frame.
+-    if ((!colour && !depth) || x->world_closed_frame == g_frame) return WorldDraw::NotWorld;
++    if ((!first_color && !depth) || x->world_closed_frame == g_frame) return WorldDraw::NotWorld;
+     if (x->tally_frame != g_frame) { x->tally = {}; x->tally_frame = g_frame; }
+     const auto held = [&](WorldHold why) {
+         ++x->tally.held[size_t(why)];
+@@ -3319,8 +3401,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+     if (!job.ready.load(std::memory_order_acquire) || job.level != g_world_level.load()) return held(WorldHold::Preparing);
+     if (g_frame - job.last_receipt > 1 || !job.proof_current.load(std::memory_order_relaxed) ||
+         g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return held(WorldHold::Reader);
+-    // Another picture drawn with the world's depth, several pictures at once, or the world's colour with a depth of its own.
+-    if (!colour ? x->rt_count != 0 : (x->rt_count != 1 || (x->depth && !depth))) return held(WorldHold::SeveralTargets);
++    if (x->depth && !depth) return held(WorldHold::SeveralTargets);
+     if (x->vp_n != 1) return held(WorldHold::Viewports);
+     if (x->raster_queries) return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+     if (x->world_given_up_frame == g_frame) return held(WorldHold::Interleaved);
+@@ -3337,18 +3418,52 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+     ComPtr<ID3D11Predicate> pred; BOOL value;
+     c->GetPredication(&pred, &value);
+     if (pred) return held(WorldHold::Predicated);
+-    ComPtr<ID3D11RenderTargetView> target;
++    constexpr UINT kTargets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
++    ID3D11RenderTargetView* high[kTargets]{};
++    ID3D11RenderTargetView* low[kTargets]{};
++    ComPtr<ID3D11RenderTargetView> refs[kTargets];
+     ComPtr<ID3D11DepthStencilView> depth_view;
+-    c->OMGetRenderTargets(1, &target, &depth_view);
++    // Read the complete OM binding so holes keep their shader output slot.
++    const UINT slots = first_color && x->rt_count == 1 ? 1 : kTargets;
++    c->OMGetRenderTargets(slots, high, &depth_view);
++    for (UINT i = 0; i < slots; ++i) refs[i].Attach(high[i]);
++
+     ID3D11DepthStencilView* low_depth = nullptr;
+-    bool depth_written = false;
+-    if (colour) {
+-        D3D11_RENDER_TARGET_VIEW_DESC cv{};
+-        if (!target) return held(WorldHold::PictureKind);
+-        target->GetDesc(&cv);
+-        if (ResourceOfView(target.Get()) != job.color || cv.Format != job.color_format || cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+-            cv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
++    bool depth_written = false, color_written = false, attachments_ready = true;
++    bool stencil_written = false;
++    UINT bound_slots = 0, auxiliary_count = 0;
++    Ctx::WorldJob::Attachment* auxiliary[kTargets]{};
++    // VARIANT: world/raster-multiple-targets
++    for (UINT i = 0; i < slots; ++i) {
++        if (!high[i]) continue;
++        bound_slots = i + 1;
++        const Id resource = ResourceOfView(high[i]);
++        if (resource == job.color) {
++            D3D11_RENDER_TARGET_VIEW_DESC cv{};
++            high[i]->GetDesc(&cv);
++            if (cv.Format != job.color_format || cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
++                cv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
++            low[i] = job.raster.Target();
++            color_written = true;
++        } else {
++            if (!resource || resource == g_backbuffer) return held(WorldHold::SeveralTargets);
++            auto* target = FindWorldAttachment(job, high[i], resource, i, first_color);
++            if (!target) {
++                attachments_ready = false;
++                continue;
++            }
++            low[i] = target->raster.Target();
++            auxiliary[auxiliary_count++] = target;
++        }
+     }
++    if (!attachments_ready) return held(WorldHold::SeveralTargets);
++    if (auxiliary_count && !job.visible_active) {
++        const bool failed = job.visible_prepared.load(std::memory_order_acquire) && !job.visible_ready;
++        return held(failed ? WorldHold::SeveralTargets : WorldHold::Preparing);
++    }
++    if (first_color && !color_written) return held(WorldHold::PictureKind);
++    if (!bound_slots && !depth) return held(WorldHold::PictureKind);
++    if (!depth && depth_view) return held(WorldHold::SeveralTargets);
+     if (depth) {
+         D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+         if (!depth_view) return held(WorldHold::PictureKind);
+@@ -3358,6 +3473,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+         low_depth = job.raster.DepthView(dv.Flags);
+         if (!low_depth) return held(WorldHold::PictureKind);
+         depth_written = !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
++        stencil_written = x->stencil_writes && !(dv.Flags & D3D11_DSV_READ_ONLY_STENCIL);
+     }
+     if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
+     auto& use = x->world_inputs;
+@@ -3399,8 +3515,8 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+         x->would_depth_write = depth_written;
+         return WorldDraw::Would;
+     }
+-    if (use.n) {
+-        // A shader with such a read drawn small for the first time: the Referee looks at the picture again.
++    if (use.n || auxiliary_count) {
++        // A new screen-space reader or multi-target writer earns another image check.
+         if (x->world_inputs_seen.size() > 8192) x->world_inputs_seen.clear();
+         if (x->world_inputs_seen.insert(use.shader).second) x->world_inputs_new = true;
+     }
+@@ -3425,7 +3541,20 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+             c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
+         } else job.raster.Seed(c); // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
+     }
+-    if (depth) x->world_stencil_written |= x->stencil_writes;
++    if (!x->world_attachment_count) {
++        for (UINT i = 0; i < auxiliary_count; ++i) {
++            auto* attachment = auxiliary[i];
++            if (attachment->pristine) {
++                c->ClearRenderTargetView(attachment->raster.Target(), attachment->clear);
++                attachment->pristine = false;
++            } else {
++                attachment->raster.Seed(c);
++            }
++            x->world_attachment_writes[i] = attachment;
++        }
++        x->world_attachment_count = auxiliary_count;
++    }
++    x->world_stencil_written |= stencil_written;
+     x->pristine_color = x->pristine_depth = false;
+     const float sx = float(job.width) / job.raster.native_width, sy = float(job.height) / job.raster.native_height;
+     auto scaled_view = original;
+@@ -3439,20 +3568,19 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+         c->RSSetScissorRects(rect_count, scaled);
+     }
+     if (x->coarse_rate) CoarseApply(c, x, 0);
+-    auto* low = job.raster.Target();
+-    c->OMSetRenderTargets(colour ? 1 : 0, colour ? &low : nullptr, low_depth);
++    c->OMSetRenderTargets(bound_slots, low, low_depth);
+     c->RSSetViewports(1, &scaled_view);
+     if (corner) for (uint8_t i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &copies[i]);
+     forward();
+     if (corner) for (uint8_t i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &sources[i]);
+     release_sources();
+-    auto* high = target.Get();
+-    c->OMSetRenderTargets(colour ? 1 : 0, colour ? &high : nullptr, depth_view.Get());
++    c->OMSetRenderTargets(bound_slots, high, depth_view.Get());
+     c->RSSetViewports(1, &original);
+     if (rect_count) c->RSSetScissorRects(rect_count, rects);
+     x->world_frame = g_frame;
+     x->world_small_frame = g_frame;
+     x->world_dirty = true;
++    x->world_color_dirty |= color_written;
+     if (depth_written) x->world_depth_dirty = true;
+     if (x->world_draw_frame != g_frame) { x->world_draw_frame = g_frame; x->world_draws = 0; }
+     ++x->world_draws;
+@@ -3545,7 +3673,11 @@ void WorldRouteFrame(uint64_t ended)
+     st.looks = r.check.Looks();
+     st.inputs = referee::Name(r.check.Inputs());
+     st.corner_fills = job ? job->corners.fills : 0;
+-    if (st.state != r.logged_state || st.why != r.logged_why || ended - r.logged_frame >= 600) {
++    const bool usable = st.state == State::Small || st.state == State::Checking;
++    const bool was_usable = r.logged_state == State::Small || r.logged_state == State::Checking;
++    const auto elapsed = ended - r.logged_frame;
++    if (usable != was_usable || elapsed >= 600 ||
++        ((st.state != r.logged_state || st.why != r.logged_why) && (usable || elapsed >= 60))) {
+         r.logged_state = st.state; r.logged_why = st.why; r.logged_frame = ended;
+         char holds[160] = "";
+         int at = 0;
+@@ -3593,6 +3725,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
+                 TouchWorld(c, state, state->world->color, true, false);
+             TouchWorld(c, state, state->rt0, true);
+             TouchWorld(c, state, state->depth, true);
++            state->world->ForgetAttachmentClears();
+             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
+         }
+         ForwardDepthRead(c, state, false, forward);
+@@ -3749,6 +3882,7 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
+     ++x->world_run;
+     if (WritesWorldUav(c, x, true)) TouchWorld(c, x, x->world->color, true, false);
+     else ++x->world_own_run;
++    if (x->world) x->world->ForgetAttachmentClears();
+ }
+ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
+ {
+@@ -4076,6 +4210,14 @@ void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11Ren
+             x->world_color_clear = g_frame;
+             std::copy_n(color, 4, x->clear_rgba);
+             x->pristine_color = true;
++        } else {
++            for (const auto& attachment : x->world->attachments) {
++                if (attachment->native.Get() != view) continue;
++                std::copy_n(color, 4, attachment->clear);
++                attachment->pristine = true;
++                x->world->has_attachment_clears = true;
++                break;
++            }
+         }
+     }
+     if (x && (x->post.resource || x->raster_depth_layer.resource || g_adaptive_scene.load(std::memory_order_relaxed) ||
+@@ -4202,6 +4344,7 @@ void STDMETHODCALLTYPE SwapState_d(ID3D11DeviceContext1* c, ID3DDeviceContextSta
+     if (x && x->world) {
+         x->world_uavs.reset();
+         x->world_color_clear = x->world_depth_clear = x->world_frame = ~uint64_t{0};
++        x->world->ForgetAttachmentClears();
+         // Unknown bindings invalidate draw eligibility. The job's color, depth and
+         // copy lists still belong to the same objects across a context state swap.
+         x->reset_state();
+@@ -4269,6 +4412,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
+     if (x && list) {
+         x->post = {}; x->world_frame = ~uint64_t{0}; ++x->world_run; ++x->world_own_run;
+         x->pristine_color = x->pristine_depth = false;
++        if (x->world) x->world->ForgetAttachmentClears();
+     }
+     if (x && list && x->world && !x->deferred && !t_inside && x->world_list_frame != g_frame) {
+         // WHY log: a world drawn through recordings made on other threads cannot be redirected here.
+@@ -4360,6 +4504,63 @@ void ObserveBackbuffer(IDXGISwapChain* swap)
+     g_backbuffer = SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&buffer))) ? IdOf(buffer.Get()) : 0;
+ }
+ 
++// The lighting/composition pass may read the auxiliary outputs after DLSS's
++// normal insertion point. Judge the game's complete output in that case.
++void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std::shared_ptr<Ctx::WorldJob>& job)
++{
++    if (!job || job->attachments.empty()) return;
++    Inside own;
++    if (!job->visible_active) {
++        if (job->visible_prepared.load(std::memory_order_acquire)) {
++            if (!job->visible_ready) return;
++            job->visible_active = true;
++            g_route.check.Reset();
++            g_route.rehearsal.Reset();
++            g_route.frame_tag = 0;
++        } else if (!job->visible_requested) {
++            ComPtr<ID3D11Texture2D> screen;
++            if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(&screen)))) return;
++            D3D11_TEXTURE2D_DESC desc{};
++            screen->GetDesc(&desc);
++            if (desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.MipLevels != 1) {
++                job->visible_prepared.store(true, std::memory_order_release);
++                na::eventlog::Emit("native11_world_attachment_check", "visible=0 why=unsupported screen layout");
++                return;
++            }
++            ComPtr<ID3D11Device> device;
++            screen->GetDevice(&device);
++            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++            desc.MiscFlags = desc.CPUAccessFlags = 0;
++            desc.Usage = D3D11_USAGE_DEFAULT;
++            job->visible_requested = background::Submit([job, device, desc] {
++                OwnWorkScope worker;
++                const bool ready = SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &job->visible_copy)) &&
++                    job->visible_probe.Prepare(device.Get(), job->visible_copy.Get(), desc.Format);
++                job->visible_ready = ready;
++                job->visible_prepared.store(true, std::memory_order_release);
++                na::eventlog::Emit("native11_world_attachment_check", "visible=%d format=%u size=%ux%u",
++                                   int(ready), unsigned(desc.Format), desc.Width, desc.Height);
++            });
++        }
++        return;
++    }
++    if ((g_route.frame_small || g_route.frame_reference) && g_route.check.WantsSample()) {
++        ComPtr<ID3D11Texture2D> screen;
++        if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&screen)))) {
++            D3D11_TEXTURE2D_DESC current{}, expected{};
++            screen->GetDesc(&current);
++            job->visible_copy->GetDesc(&expected);
++            if (current.Width == expected.Width && current.Height == expected.Height && current.Format == expected.Format &&
++                current.SampleDesc.Count == 1 && current.ArraySize == 1 && current.MipLevels == 1) {
++                c->CopyResource(job->visible_copy.Get(), screen.Get());
++                const uint64_t tag = ++g_route.probe_seq;
++                if (job->visible_probe.Note(c, tag)) g_route.frame_tag = tag;
++            }
++        }
++    }
++    ReadWorldProbe(c, job->visible_probe);
++}
++
+ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
+ {
+     if (t_inside) return false;
+@@ -4384,9 +4585,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
+         g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
+         ObserveBackbuffer(swap);
+     }
+-    for (auto& entry : g_ctx)
+-        if (entry.second->game && entry.second->gen == g_device_gen.load() && !entry.second->deferred)
+-            FinishWorld(entry.first, entry.second.get());
++    for (auto& entry : g_ctx) {
++        auto& context = *entry.second;
++        if (!context.game || context.gen != g_device_gen.load() || context.deferred) continue;
++        FinishWorld(entry.first, &context);
++        if (context.world && context.world->last_receipt == g_frame)
++            ObserveVisibleWorld(swap, entry.first, context.world);
++    }
+     if (hud_free::Wanted()) { // the HUD-free picture: the frame ends here (learning, per-frame counts)
+         Inside in;
+         DXGI_SWAP_CHAIN_DESC hd{};
+@@ -5047,7 +5252,7 @@ const char* WorldHoldText(WorldHold why)
+     case WorldHold::PictureKind: return "the game's 3D picture is of a kind that has no small twin (several samples per pixel, part of a larger picture, or an unusual depth format)";
+     case WorldHold::NoWorldDraws: return "no draw into the game's 3D picture was seen on its main drawing context";
+     case WorldHold::RecordedLists: return "the game records its 3D drawing on other threads and plays it back, which cannot be redirected yet";
+-    case WorldHold::SeveralTargets: return "the game's 3D draws write several pictures at once (deferred shading), which cannot be redirected yet";
++    case WorldHold::SeveralTargets: return "the game's 3D draws use a render target or depth attachment without a compatible small picture";
+     case WorldHold::Viewports: return "the game's 3D draws use several viewports at once";
+     case WorldHold::Uavs: return "the game's 3D draws write through unordered-access views";
+     case WorldHold::Predicated: return "the game's 3D draws are predicated on earlier visibility results";
+diff --git a/src/host_dx12/native11/world_raster.cpp b/src/host_dx12/native11/world_raster.cpp
+index 6853cbb75d7c1ffdfbb0811ec45a07e44180b5c1..82c27f983331978ca20fa9b7b094d360bbfcf51b 100644
+--- a/src/host_dx12/native11/world_raster.cpp
++++ b/src/host_dx12/native11/world_raster.cpp
+@@ -1,6 +1,7 @@
+ #include <cstdio>
+ #include "world_raster.hpp"
+ #include "host_dx12/diag/event_log.hpp"
++#include "host_dx12/raster_color_format.hpp"
+ #include <d3d11_3.h>
+ #include <d3dcompiler.h>
+ #include <algorithm>
+@@ -35,6 +36,14 @@ Result ps(Vertex v) {
+ #endif
+     return r;
+ }
++#ifndef COLOR_TYPE
++#define COLOR_TYPE float4
++#endif
++Texture2D<COLOR_TYPE> attachment : register(t3);
++COLOR_TYPE ps_color(Vertex v) : SV_Target {
++    uint w, h; attachment.GetDimensions(w,h);
++    return attachment.Load(int3(min(uint2(v.uv * float2(w,h)), uint2(w-1,h-1)), 0));
++}
+ // The stencil SRV exposes its value in the green component. One fixed-function
+ // write-mask pass per bit works on devices without shader stencil reference export.
+ cbuffer Bit : register(b0) { uint mask; };
+@@ -248,10 +257,12 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
+     if (FAILED(device->CreateDepthStencilState(&state, &depth_only_state)))
+       return false;
+   }
+-  // The common path never changes stencil. Leave the game's native stencil
+-  // exactly as it is.
+-  for (unsigned transfer = 0; transfer < (stencil ? 3u : 2u); ++transfer) {
+-    const bool seed = transfer == 0, depth_only = transfer == 2;
++  // A depth-only batch must leave the game's native colour untouched.
++  // Stencil is restored only when a redirected draw could have changed it.
++  for (unsigned transfer = 0; transfer < 5; ++transfer) {
++    const bool seed = transfer == 0, write_color = transfer <= 2;
++    const bool write_stencil = stencil && (seed || transfer % 2 == 0);
++    if (!stencil && transfer && transfer % 2 == 0) continue;
+     ComPtr<ID3D11DeviceContext> dc;
+     if (FAILED(device->CreateDeferredContext(0, &dc)))
+       return false;
+@@ -267,9 +278,9 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
+       return false;
+     }
+     auto *dest = seed ? rtv_.Get() : color;
+-    dc->OMSetRenderTargets(1, &dest, seed ? dsv_.Get() : depth);
+-    dc->OMSetDepthStencilState(
+-        depth_only ? depth_only_state.Get() : zstate.Get(), 0);
++    dc->OMSetRenderTargets(write_color ? 1 : 0, write_color ? &dest : nullptr,
++                           seed ? dsv_.Get() : depth);
++    dc->OMSetDepthStencilState(stencil && !write_stencil ? depth_only_state.Get() : zstate.Get(), 0);
+     dc->RSSetState(rs.Get());
+     const D3D11_VIEWPORT vp{
+         0, 0, float(seed ? w : native_width), float(seed ? h : native_height),
+@@ -281,7 +292,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
+     ID3D11ShaderResourceView *views[]{rgba.Get(), z.Get(), s.Get()};
+     dc->PSSetShaderResources(0, stencil ? 3 : 2, views);
+     dc->Draw(3, 0);
+-    if (bit_shader && !depth_only) {
++    if (bit_shader && write_stencil) {
+       auto *dest_depth = seed ? dsv_.Get() : depth;
+       dc->OMSetRenderTargets(0, nullptr, dest_depth);
+       dc->ClearDepthStencilView(dest_depth, D3D11_CLEAR_STENCIL, 0, 0);
+@@ -292,10 +303,14 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
+         dc->Draw(3, 0);
+       }
+     }
+-    auto &list = seed ? seed_ : depth_only ? restore_depth_only_ : restore_;
++    auto &list = seed ? seed_ : (write_color ? restore_ : restore_depth_)[write_stencil ? 1 : 0];
+     if (FAILED(dc->FinishCommandList(FALSE, &list)))
+       return false;
+   }
++  if (!stencil) {
++    restore_[1] = restore_[0];
++    restore_depth_[1] = restore_depth_[0];
++  }
+   na::eventlog::Emit("native11_world_transfer", "depth=%u stencil=%s",
+                      unsigned(dv.Format),
+                      !stencil         ? "none"
+@@ -321,6 +336,82 @@ ID3D11DepthStencilView *WorldRaster::DepthView(UINT flags) {
+   return dsv_flags_[flags].Get();
+ }
+ 
++const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_w,
++                                    UINT native_h, UINT w, UINT h) {
++  ComPtr<ID3D11Texture2D> native;
++  if (!TextureOf(view, native)) return "not a 2D picture";
++  D3D11_TEXTURE2D_DESC desc{};
++  D3D11_RENDER_TARGET_VIEW_DESC rv{};
++  native->GetDesc(&desc);
++  view->GetDesc(&rv);
++  if (rv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || rv.Texture2D.MipSlice ||
++      desc.Width != native_w || desc.Height != native_h || desc.MipLevels != 1 ||
++      desc.ArraySize != 1 || desc.SampleDesc.Count != 1 ||
++      desc.Usage != D3D11_USAGE_DEFAULT || desc.MiscFlags)
++    return "unsupported extent, subresource or resource flags";
++
++  ComPtr<ID3D11Device> device;
++  native->GetDevice(&device);
++  UINT support = 0;
++  constexpr UINT transfer_support = D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
++  if (FAILED(device->CheckFormatSupport(rv.Format, &support)) ||
++      (support & transfer_support) != transfer_support)
++    return "format cannot be loaded and drawn without conversion";
++
++  ComPtr<ID3D11ShaderResourceView> source, small_view;
++  ComPtr<ID3D11Texture2D> copy, low;
++  const bool direct = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
++                      ReadView(device.Get(), native.Get(), rv.Format, source);
++  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++  if (!direct && (FAILED(device->CreateTexture2D(&desc, nullptr, &copy)) ||
++                  !ReadView(device.Get(), copy.Get(), rv.Format, source)))
++    return "could not prepare the native read";
++  desc.Width = w;
++  desc.Height = h;
++  desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
++  if (FAILED(device->CreateTexture2D(&desc, nullptr, &low)) ||
++      FAILED(device->CreateRenderTargetView(low.Get(), &rv, &low_)) ||
++      !ReadView(device.Get(), low.Get(), rv.Format, small_view))
++    return "could not prepare the reduced picture";
++
++  const char* integer_type = na::raster::IntegerValueType(rv.Format);
++  const D3D_SHADER_MACRO macros[]{{"COLOR_TYPE", integer_type ? integer_type : "float4"}, {nullptr, nullptr}};
++  ComPtr<ID3DBlob> vb, pb;
++  ComPtr<ID3D11VertexShader> vs;
++  ComPtr<ID3D11PixelShader> ps;
++  ComPtr<ID3D11RasterizerState> rs;
++  D3D11_RASTERIZER_DESC raster{};
++  raster.FillMode = D3D11_FILL_SOLID;
++  raster.CullMode = D3D11_CULL_NONE;
++  raster.DepthClipEnable = TRUE;
++  if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
++      FAILED(D3DCompile(program, sizeof program, nullptr, macros, nullptr, "ps_color", "ps_5_0", 0, 0, &pb, nullptr)) ||
++      FAILED(device->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &vs)) ||
++      FAILED(device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &ps)) ||
++      FAILED(device->CreateRasterizerState(&raster, &rs)))
++    return "could not prepare the transfer shaders";
++
++  for (bool seed : {true, false}) {
++    ComPtr<ID3D11DeviceContext> dc;
++    if (FAILED(device->CreateDeferredContext(0, &dc))) return "could not record transfers";
++    if (seed && copy) dc->CopyResource(copy.Get(), native.Get());
++    auto *target = seed ? low_.Get() : view;
++    auto *input = seed ? source.Get() : small_view.Get();
++    dc->OMSetRenderTargets(1, &target, nullptr);
++    dc->RSSetState(rs.Get());
++    const D3D11_VIEWPORT vp{0, 0, float(seed ? w : native_w), float(seed ? h : native_h), 0, 1};
++    dc->RSSetViewports(1, &vp);
++    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    dc->VSSetShader(vs.Get(), nullptr, 0);
++    dc->PSSetShader(ps.Get(), nullptr, 0);
++    dc->PSSetShaderResources(3, 1, &input);
++    dc->Draw(3, 0);
++    if (FAILED(dc->FinishCommandList(FALSE, seed ? &seed_ : &restore_)))
++      return "could not finish recording transfers";
++  }
++  return nullptr;
++}
++
+ namespace {
+ constexpr char corner_program[] = R"(
+ float4 vs(uint id : SV_VertexID) : SV_Position {
+diff --git a/src/host_dx12/native11/world_raster.hpp b/src/host_dx12/native11/world_raster.hpp
+index 1875d14a636050040a6dc37a42526f75f890ac27..38c0243cd631273b711d9bcbaf30ca1cd44f815f 100644
+--- a/src/host_dx12/native11/world_raster.hpp
++++ b/src/host_dx12/native11/world_raster.hpp
+@@ -17,11 +17,10 @@ public:
+   void Seed(ID3D11DeviceContext *ctx) const {
+     ctx->ExecuteCommandList(seed_.Get(), TRUE);
+   }
+-  void Restore(ID3D11DeviceContext *ctx, bool stencil_written) const {
+-    auto *list = !stencil_written && restore_depth_only_
+-                     ? restore_depth_only_.Get()
+-                     : restore_.Get();
+-    ctx->ExecuteCommandList(list, TRUE);
++  void Restore(ID3D11DeviceContext *ctx, bool stencil_written,
++               bool color_written = true) const {
++    const auto &lists = color_written ? restore_ : restore_depth_;
++    ctx->ExecuteCommandList(lists[stencil_written ? 1 : 0].Get(), TRUE);
+   }
+   ID3D11Texture2D *Color() const { return color_.Get(); }
+   ID3D11Texture2D *Depth() const { return depth_.Get(); }
+@@ -46,7 +45,22 @@ private:
+   Ptr<ID3D11DepthStencilView> dsv_flags_[4];
+   bool dsv_flags_tried_[4]{};
+   D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc_{};
+-  Ptr<ID3D11CommandList> seed_, restore_, restore_depth_only_;
++  Ptr<ID3D11CommandList> seed_, restore_[2], restore_depth_[2];
++};
++
++// A companion output of the same raster draw. Transfers preserve its shader
++// value type and leave the game's full-resolution texture bound to its readers.
++class WorldRasterColor {
++public:
++  const char *Prepare(ID3D11RenderTargetView *view, UINT native_w, UINT native_h,
++                      UINT w, UINT h);
++  ID3D11RenderTargetView *Target() const { return low_.Get(); }
++  void Seed(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(seed_.Get(), TRUE); }
++  void Restore(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(restore_.Get(), TRUE); }
++
++private:
++  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> low_;
++  Microsoft::WRL::ComPtr<ID3D11CommandList> seed_, restore_;
+ };
+ 
+ // Full-size pictures a world draw reads by pixel position (the frame copied for
+diff --git a/src/host_dx12/raster_color_format.hpp b/src/host_dx12/raster_color_format.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5aea72125acd1de22f66a8230abdbcbcbe03bf61
+--- /dev/null
++++ b/src/host_dx12/raster_color_format.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <dxgiformat.h>
++
++namespace na::raster {
++inline const char *IntegerValueType(DXGI_FORMAT format) {
++  switch (format) {
++  case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
++  case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
++  case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT:
++  case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R32_UINT:
++  case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT:
++    return "uint4";
++  case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_SINT:
++  case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_SINT:
++  case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_SINT:
++  case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R8G8_SINT:
++  case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_SINT:
++    return "int4";
++  default:
++    return nullptr;
++  }
++}
++} // namespace
+diff --git a/src/host_dx12/scale/depth_restore.cpp b/src/host_dx12/scale/depth_restore.cpp
+index b21c56512c9a30114d014fcda18cb5d17b0ab51e..31a802fc71db28d36ccecf631dfb313c55d65c9e 100644
+--- a/src/host_dx12/scale/depth_restore.cpp
++++ b/src/host_dx12/scale/depth_restore.cpp
+@@ -1,4 +1,5 @@
+ #include "depth_restore.hpp"
++#include "host_dx12/raster_color_format.hpp"
+ #include <d3dcompiler.h>
+ #include <algorithm>
+ #include <climits>
+@@ -8,7 +9,10 @@ namespace na::scale {
+ namespace {
+ constexpr char kSource[] = R"(
+ Texture2D<float4> plane : register(t0);
+-Texture2D<uint> stencil_plane : register(t0);
++#ifndef INTEGER_TYPE
++#define INTEGER_TYPE uint4
++#endif
++Texture2D<INTEGER_TYPE> integer_plane : register(t0);
+ SamplerState linear_clamp : register(s0);
+ cbuffer Sizes : register(b0) { uint2 source_size; uint2 destination_size; };
+ float4 vs(uint i : SV_VertexID) : SV_Position {
+@@ -22,9 +26,9 @@ float ps(float4 position : SV_Position) : SV_Depth {
+ float4 color_ps(float4 position : SV_Position) : SV_Target {
+     return plane.SampleLevel(linear_clamp, position.xy / destination_size, 0);
+ }
+-uint stencil_ps(float4 position : SV_Position) : SV_Target {
++INTEGER_TYPE integer_ps(float4 position : SV_Position) : SV_Target {
+     uint2 p = min(uint2(position.xy * float2(source_size) / destination_size), source_size - 1);
+-    return stencil_plane.Load(int3(p, 0));
++    return integer_plane.Load(int3(p, 0));
+ })";
+ DXGI_FORMAT depth_format(DXGI_FORMAT f) {
+     switch (f) {
+@@ -45,9 +49,11 @@ bool filterable_color(DXGI_FORMAT f) {
+     default: return false;
+     }
+ }
+-bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
++bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DBlob>& code,
++             const char* integer_type = nullptr) {
+     Microsoft::WRL::ComPtr<ID3DBlob> errors;
+-    return SUCCEEDED(D3DCompile(kSource, std::strlen(kSource), "Layer2 depth restoration", nullptr, nullptr,
++    const D3D_SHADER_MACRO macros[]{{"INTEGER_TYPE", integer_type}, {nullptr, nullptr}};
++    return SUCCEEDED(D3DCompile(kSource, std::strlen(kSource), "Layer2 depth restoration", integer_type ? macros : nullptr, nullptr,
+         entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors));
+ }
+ }
+@@ -76,15 +82,15 @@ std::shared_ptr<const DepthRestore> DepthRestore::CreateInternal(ID3D12Device* d
+         !(dst.Flags & (color ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) || format == DXGI_FORMAT_UNKNOWN ||
+         subresource >= uint32_t(dst.MipLevels) * dst.DepthOrArraySize)
+         return fail("depth restoration requires a plain depth plane and a depth-plane-zero destination");
++    const char* integer_type = color ? na::raster::IntegerValueType(format) : nullptr;
+     if (color) {
+-        // The first bypass supports exact typed formats. Typeless reinterpretation
++        // This transfer supports exact typed formats. Typeless reinterpretation
+         // requires an explicit compatible view contract, not guessed colour space.
+         D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+-        const bool stencil = format == DXGI_FORMAT_R8_UINT;
+-        if ((!stencil && !filterable_color(format)) || src.Format != format || dst.Format != format ||
++        if ((!integer_type && !filterable_color(format)) || src.Format != format || dst.Format != format ||
+             FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
+-            !(support.Support1 & (stencil ? D3D12_FORMAT_SUPPORT1_SHADER_LOAD : D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+-            return fail("color bypass requires matching filterable typed views and a render target");
++            !(support.Support1 & (integer_type ? D3D12_FORMAT_SUPPORT1_SHADER_LOAD : D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE)) || !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
++            return fail("color bypass requires matching sampleable typed views and a render target");
+     }
+     Microsoft::WRL::ComPtr<IUnknown> expected;
+     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&expected)))) return fail("device identity unavailable");
+@@ -145,7 +151,7 @@ std::shared_ptr<const DepthRestore> DepthRestore::CreateInternal(ID3D12Device* d
+     Microsoft::WRL::ComPtr<ID3DBlob> blob, errors, vs, ps;
+     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
+         FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&pass->root_))) ||
+-        !compile("vs", "vs_5_0", vs) || !compile(color ? (format == DXGI_FORMAT_R8_UINT ? "stencil_ps" : "color_ps") : "ps", "ps_5_0", ps)) return fail("raster restoration shader preparation failed");
++        !compile("vs", "vs_5_0", vs) || !compile(color ? (integer_type ? "integer_ps" : "color_ps") : "ps", "ps_5_0", ps, integer_type)) return fail("raster restoration shader preparation failed");
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+     pd.pRootSignature = pass->root_.Get(); pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+     pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+diff --git a/tests/host/CMakeLists.txt b/tests/host/CMakeLists.txt
+index 31eeb5ea18eed7fd75aac9c4df5bf27ebeff27cd..65803ff3e9151120937a049e33cc320ef894c2f5 100644
+--- a/tests/host/CMakeLists.txt
++++ b/tests/host/CMakeLists.txt
+@@ -85,6 +85,8 @@ if(NA_HAVE_NGX_SDK)
+   add_test(NAME host_auto_scene_render_ahead_test COMMAND auto_scene_test --render-ahead)
+   set_tests_properties(host_auto_scene_render_ahead_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+   add_test(NAME host_auto_scene_proxy_present_test COMMAND auto_scene_test --proxy-present)
++  add_test(NAME host_auto_scene_mrt_test COMMAND auto_scene_test --mrt)
++  set_tests_properties(host_auto_scene_mrt_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+   add_test(NAME host_auto_scene_world_levels_test COMMAND auto_scene_test --world-route)
+   add_test(NAME host_auto_scene_world_reject_test COMMAND auto_scene_test --world-reject)
+   add_test(NAME host_auto_scene_world_proxy_reject_test COMMAND auto_scene_test --world-proxy-reject)
+@@ -653,7 +655,7 @@ if(TARGET host_native11)
+     add_test(NAME host_native11_dlaa_camera_off_start_nvidia_flow_test COMMAND native11_dlaa_test --camera-off-start-nvidia)
+     set_tests_properties(host_native11_dlaa_first_setup_nvidia_flow_test host_native11_dlaa_camera_off_start_nvidia_flow_test
+       PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+-    foreach(layout direct post measured uav)
++    foreach(layout direct post measured uav mrt)
+       add_test(NAME host_native11_world_${layout}_test COMMAND native11_dlaa_test --world-${layout})
+       set_tests_properties(host_native11_world_${layout}_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+       # The same with the game's chain presented through our queue, as packages with Frame Generation install it
+diff --git a/tests/host/auto_scene_test.cpp b/tests/host/auto_scene_test.cpp
+index 18be5fd0e3564abbfa3e9eb18ebf455b1c04af4b..8d126a1e1c925bc6156cbdbc9bf5c36d3141d632 100644
+--- a/tests/host/auto_scene_test.cpp
++++ b/tests/host/auto_scene_test.cpp
+@@ -107,6 +107,7 @@ int main(int argc,char** argv){
+     const bool split=real_dlss||(argc>1&&std::strcmp(argv[1],"--split")==0);
+     const bool unsupported=argc>1&&std::strcmp(argv[1],"--unsupported")==0;
+     const bool materials=argc>1&&std::strcmp(argv[1],"--materials")==0;
++    const bool mrt=argc>1&&std::strcmp(argv[1],"--mrt")==0;
+     const bool repeat=argc>1&&std::strcmp(argv[1],"--repeat")==0;
+     const bool indirect=argc>1&&std::strcmp(argv[1],"--indirect")==0;
+     const bool render_ahead=argc>1&&std::strcmp(argv[1],"--render-ahead")==0;
+@@ -146,6 +147,9 @@ int main(int argc,char** argv){
+     const auto depth_resource=stencil?DXGI_FORMAT_R32G8X24_TYPELESS:DXGI_FORMAT_R32_TYPELESS;
+     const auto depth_view=stencil?DXGI_FORMAT_D32_FLOAT_S8X24_UINT:DXGI_FORMAT_D32_FLOAT;
+     auto depth=test::CreateTexture(dev,w,h,depth_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
++    auto auxiliary=mrt?test::CreateTexture(dev,w,h,DXGI_FORMAT_R32_UINT,
++        D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET):nullptr;
++    REQUIRE(!mrt||auxiliary);
+     auto cb=test::CreateBuffer(dev,4096,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);REQUIRE(color&&depth&&cb);
+     auto color_copy=test::CreateTexture(dev,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
+     auto depth_copy=test::CreateTexture(dev,w,h,depth_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);REQUIRE(color_copy&&depth_copy);
+@@ -159,6 +163,9 @@ int main(int argc,char** argv){
+     code+=R"(
+ Texture2D<float4> CopiedColor:register(t0);Texture2D<float> CopiedDepth:register(t1);
+ Texture2D<float4> Material:register(t2);
++#ifdef MRT
++Texture2D<uint> Attachment:register(t2);
++#endif
+ float4 vs(uint i:SV_VertexID):SV_Position{return float4(float2((i<<1)&2,i&2)*2-1,.5,1);}
+ float4 hud():SV_Target{return float4(8,2,4,.75);}
+ #ifdef REAL_DLSS
+@@ -166,13 +173,24 @@ float4 ps(float4 position:SV_Position):SV_Target{return float4(.25+.25*position.
+ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));return float4(c.xy,c.b+.04*CopiedDepth.Load(int3(p,0)),.75);}
+ #else
+ float4 ps():SV_Target{return float4(ScreenSize.xy,marker+INVERSE_ERROR+MATERIAL,.75);}
+-float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);}
++#ifdef MRT
++struct Mrt {float4 color:SV_Target0;uint auxiliary:SV_Target1;};
++Mrt world_mrt(){Mrt output;output.color=ps();output.auxiliary=0x12345678u;return output;}
++#endif
++float4 water(float4 position:SV_Position):SV_Target{
++    uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));
++#ifdef MRT
++    if(Attachment.Load(int3(p,0))!=0x12345678u) return float4(0,0,0,1);
++#endif
++    return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);
++}
+ #endif
+ )";
+     code=std::string(materials?"#define MATERIAL Material.Load(int3(0,0,0)).x\n":"#define MATERIAL 0\n")+code;
+     if(real_dlss)code="#define REAL_DLSS\n"+code;
++    if(mrt)code="#define MRT\n"+code;
+     test::ComPtr<ID3DBlob> vs,ps,blob,error;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vs,&error)));
+-    REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&ps,&error)));
++    REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,mrt?"world_mrt":"ps","ps_5_0",0,0,&ps,&error)));
+     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,0};D3D12_ROOT_PARAMETER rp[2]{};rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;rp[0].Descriptor={0,0};
+     rp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;rp[1].DescriptorTable={1,&range};
+     D3D12_ROOT_SIGNATURE_DESC rs{};rs.NumParameters=2;rs.pParameters=rp;
+@@ -185,16 +203,26 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+     // draws as a game does (nearer wins, cleared to the far end).
+     pd.DepthStencilState.DepthFunc=measured_flow?D3D12_COMPARISON_FUNC_LESS_EQUAL:D3D12_COMPARISON_FUNC_ALWAYS;pd.DepthStencilState.FrontFace=pd.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+     pd.SampleMask=UINT_MAX;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;pd.DSVFormat=depth_view;pd.SampleDesc.Count=1;
++    if(mrt){pd.NumRenderTargets=2;pd.RTVFormats[1]=DXGI_FORMAT_R32_UINT;}
+     test::ComPtr<ID3D12PipelineState> pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&pso))));
++    pd.NumRenderTargets=1;pd.RTVFormats[1]=DXGI_FORMAT_UNKNOWN;
+     test::ComPtr<ID3DBlob> water;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"water","ps_5_0",0,0,&water,&error)));
+     pd.PS={water->GetBufferPointer(),water->GetBufferSize()};test::ComPtr<ID3D12PipelineState> water_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&water_pso))));
+     test::ComPtr<ID3DBlob> hud_shader=ps;
+-    if(real_dlss)REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"hud","ps_5_0",0,0,&hud_shader,&error)));
++    if(real_dlss||mrt)REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"hud","ps_5_0",0,0,&hud_shader,&error)));
+     pd.PS={hud_shader->GetBufferPointer(),hud_shader->GetBufferSize()};pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;pd.DSVFormat=DXGI_FORMAT_UNKNOWN;
+     test::ComPtr<ID3D12PipelineState> hud_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&hud_pso))));
+     test::ComPtr<ID3D12DescriptorHeap> rt,ds;D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+-    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rt))));hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&ds))));
++    hd.NumDescriptors=mrt?2u:1u;
++    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rt))));
++    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=1;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&ds))));
+     const auto rtv=rt->GetCPUDescriptorHandleForHeapStart(),dsv=ds->GetCPUDescriptorHandleForHeapStart();dev->CreateRenderTargetView(color.Get(),nullptr,rtv);
++    auto aux_rtv=rtv;
++    if(mrt){
++        aux_rtv.ptr+=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++        dev->CreateRenderTargetView(auxiliary.Get(),nullptr,aux_rtv);
++    }
++    const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{rtv,aux_rtv};
+     D3D12_DEPTH_STENCIL_VIEW_DESC dd{};dd.Format=depth_view;dd.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;dev->CreateDepthStencilView(depth.Get(),&dd,dsv);
+     hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,3,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};test::ComPtr<ID3D12DescriptorHeap> texture_heap;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&texture_heap))));
+     auto view=texture_heap->GetCPUDescriptorHandleForHeapStart();D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(color_copy.Get(),&srv,view);
+@@ -208,7 +236,8 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+             auto transition=test::Transition(material_textures[i].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);init.list->ResourceBarrier(1,&transition);
+             const float values[4]={i?.75f:.25f,0,0,0};init.list->ClearRenderTargetView(target,values,0,nullptr);std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);init.list->ResourceBarrier(1,&transition);target.ptr+=dev->GetDescriptorHandleIncrementSize(desc.Type);}
+         init.list->Close();ID3D12CommandList* lists[]={init.list.Get()};d.queue->ExecuteCommandLists(1,lists);d.WaitIdle();}
+-    srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;dev->CreateShaderResourceView(material_textures[0].Get(),&srv,material_slot);
++    srv.Format=mrt?DXGI_FORMAT_R32_UINT:DXGI_FORMAT_R16G16B16A16_FLOAT;
++    dev->CreateShaderResourceView(mrt?auxiliary.Get():material_textures[0].Get(),&srv,material_slot);
+     na::observe::SetLiveSelection(na::observe::IdOf(depth.Get()),na::observe::IdOf(color.Get()));
+     test::ComPtr<ID3D12CommandSignature> indirect_signature;
+     auto indirect_args=test::CreateBuffer(dev,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);REQUIRE(indirect_args);
+@@ -246,11 +275,22 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+         D3D12_RESOURCE_BARRIER start[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_DEPTH_WRITE)};list->ResourceBarrier(2,start);
+         list->SetGraphicsRootSignature(root.Get());list->SetPipelineState(pso.Get());list->SetGraphicsRootConstantBufferView(0,cb->GetGPUVirtualAddress());
+         ID3D12DescriptorHeap* heap=texture_heap.Get();list->SetDescriptorHeaps(1,&heap);list->SetGraphicsRootDescriptorTable(1,texture_heap->GetGPUDescriptorHandleForHeapStart());
+-        list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,float(w),float(h),0,1};D3D12_RECT scissor{0,0,LONG(w),LONG(h)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        D3D12_RESOURCE_BARRIER aux_write{};
++        if(mrt){
++            aux_write=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
++            list->ResourceBarrier(1,&aux_write);
++        }
++        list->OMSetRenderTargets(mrt?2u:1u,targets,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,float(w),float(h),0,1};D3D12_RECT scissor{0,0,LONG(w),LONG(h)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+         const float clear[4]={0,0,0,0};list->ClearRenderTargetView(rtv,clear,0,nullptr);
++        if(mrt)list->ClearRenderTargetView(aux_rtv,clear,0,nullptr);
+         list->ClearDepthStencilView(dsv,static_cast<D3D12_CLEAR_FLAGS>(D3D12_CLEAR_FLAG_DEPTH|(stencil?D3D12_CLEAR_FLAG_STENCIL:0)),1,0x5a,0,nullptr);
+         if(indirect)list->ExecuteIndirect(indirect_signature.Get(),1,indirect_args.Get(),0,nullptr,0);else list->DrawInstanced(3,1,0,0);
+         if(repeat)for(int i=0;i<31;++i)list->DrawInstanced(3,1,0,0);
++        if(mrt){
++            const auto sample_aux=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++            list->ResourceBarrier(1,&sample_aux);
++            list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);
++        }
+         D3D12_RESOURCE_BARRIER copies[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COPY_SOURCE),
+             test::Transition(color_copy.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST),test::Transition(depth_copy.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)};
+         list->ResourceBarrier(4,copies);list->CopyResource(color_copy.Get(),color.Get());list->CopyResource(depth_copy.Get(),depth.Get());
+@@ -272,6 +312,10 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+             list->ExecuteIndirect(changing_signature.Get(),1,changing_args.Get(),0,nullptr,0);
+             for(auto& barrier:reads)std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(2,reads);
+         }
++        if(mrt){
++            const auto aux_end=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
++            list->ResourceBarrier(1,&aux_end);
++        }
+         D3D12_RESOURCE_BARRIER finish[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COMMON)};list->ResourceBarrier(2,finish);CHECK(SUCCEEDED(list->Close()));
+         ID3D12CommandList* lists[]={scene.list.Get(),tail.list.Get()};const UINT count=split?2:1;
+         const auto copies_before=na::scale::GetAutomaticSceneStats().constant_copies;
+@@ -415,7 +459,7 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+         const auto operations=recovered.operations;na::settings::Get().j2_scale_mode.store(0);frame(false);
+         CHECK(na::scale::GetAutomaticSceneStats().operations==operations);REQUIRE(pixels(d,color.Get(),float(w)+.5f,float(h))==0);
+     }else{
+-    CHECK(status.plans>0&&status.members==4&&status.redirected>0);
++    CHECK(status.plans>0&&status.members==(mrt?5u:4u)&&status.redirected>0);
+     if(repeat)CHECK(replayed&&status.constant_reuses>status.constant_copies);
+     if(materials){const auto attempts=status.poll_builds,snapshots=status.snapshots,misses=status.misses;
+         for(int i=0;i<24;++i){frame(false);REQUIRE(pixels(d,color_copy.Get(),float(status.render_w),float(status.render_h),9+material_value)==0);}
+@@ -441,6 +485,27 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
+     CHECK(status.generation==learned_generation&&status.group_builds==learned_builds);
+     REQUIRE(pixels(d,color.Get(),float(boundary?w:status.render_w)+.5f,float(boundary?h:status.render_h))==0);
+     REQUIRE(pixels(d,color_copy.Get(),float(boundary?w:status.render_w),float(boundary?h:status.render_h),9+material_value)==0);
++    if(mrt){
++        // Also check the integer bits promoted for a later, fully native reader.
++        const na::observe::HostWorkScope host;
++        auto read=test::CreateBuffer(dev,256,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
++        test::List copy;REQUIRE(read&&copy.Create(dev));
++        auto barrier=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
++        copy.list->ResourceBarrier(1,&barrier);
++        D3D12_TEXTURE_COPY_LOCATION source{},target{};
++        source.pResource=auxiliary.Get();source.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        target.pResource=read.Get();target.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        target.PlacedFootprint.Footprint={DXGI_FORMAT_R32_UINT,1,1,1,256};
++        const D3D12_BOX pixel{w/2,h/2,0,w/2+1,h/2+1,1};
++        copy.list->CopyTextureRegion(&target,0,0,0,&source,&pixel);
++        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);copy.list->ResourceBarrier(1,&barrier);
++        REQUIRE(SUCCEEDED(copy.list->Close()));
++        ID3D12CommandList* lists[]{copy.list.Get()};d.queue->ExecuteCommandLists(1,lists);d.WaitIdle();
++        void* mapped_tag=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,&mapped_tag)));
++        const auto tag=*static_cast<const uint32_t*>(mapped_tag);read->Unmap(0,nullptr);
++        std::printf("native MRT integer tag: 0x%08x\n",tag);
++        CHECK(tag==0x12345678u);
++    }
+     CHECK(status.fast_hits>0);
+     if(boundary){const auto redirected=status.redirected,misses=status.misses;frame(false);frame(false);
+         CHECK(na::scale::GetAutomaticSceneStats().redirected==redirected&&na::scale::GetAutomaticSceneStats().misses==misses);}
+diff --git a/tests/host/native11/provider_test.cpp b/tests/host/native11/provider_test.cpp
+index 520765800e92addd9dcc29cd446bfd5d81c394cf..bd95b71a403ad29e6c7d0d93f9c80e96e3f3cad0 100644
+--- a/tests/host/native11/provider_test.cpp
++++ b/tests/host/native11/provider_test.cpp
+@@ -161,6 +161,32 @@ LitVertex vs_lightmap(uint id : SV_VertexID) {
+     return v;
+ }
+ float4 ps_world_uv(LitVertex v) : SV_Target { return float4(v.surface, .25, 1); }
++struct WorldMrt { float4 color : SV_Target0; float4 material : SV_Target1; uint tag : SV_Target3; };
++WorldMrt ps_world_mrt(LitVertex v) {
++    WorldMrt r;
++    r.color = ps_world_uv(v);
++    r.material = float4(.25, .5, .75, 1);
++    r.tag = 0x12345678u;
++    return r;
++}
++Texture2D<float4> material_mrt : register(t8);
++Texture2D<uint> tag_mrt : register(t9);
++WorldMrt ps_world_mrt_bad(LitVertex v) {
++    WorldMrt r = ps_world_mrt(v);
++    r.tag = v.p.x > 500 ? r.tag : 0;
++    return r;
++}
++float4 ps_world_mrt_consumer(LitVertex v) : SV_Target {
++    uint w, h;
++    scaled_scene.GetDimensions(w, h);
++    int3 p = int3(uint2(v.surface * float2(w, h)), 0);
++    float4 scene = scaled_scene.Load(p);
++    // The perimeter can be outside the geometry and contains only the clears.
++    if (any(abs(v.surface - .5) > float2(.28,.16))) return scene;
++    float4 material = material_mrt.Load(p);
++    return (abs(material.z - .75) < .02 && tag_mrt.Load(p) == 0x12345678u)
++        ? scene : float4(1, 0, 0, 1);
++}
+ // Reads a full-size picture of the frame at 0..1 of its own size; its pixel position is used for a faint
+ // dither only. Given the corner copy it reads the wrong place.
+ float4 ps_world_surface_read(LitVertex v) : SV_Target {
+@@ -285,7 +311,8 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
+ }
+ 
+ struct Game {
+-    bool world_uav = false;
++    bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
++    ComPtr<ID3D11RenderTargetView> world_material, world_tag;
+     ComPtr<ID3D11Device> device;
+     ComPtr<ID3D11DeviceContext> ctx;
+     ComPtr<IDXGISwapChain> swap;
+@@ -579,10 +606,17 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
+     UploadCamera(c, g, no_pose ? na::camera::Matrix{} : MainVp(frame), true);
+     ID3D11RenderTargetView* rt = g.on_screen ? g.back_rtv.Get() : g.color_rtv.Get();
+     ID3D11RenderTargetView* layers[2] = {g.layer_rtv.Get(), g.layer2_rtv.Get()};
+-    if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
++    ID3D11RenderTargetView* mrt[]{rt, g.world_material.Get(), nullptr, g.world_tag.Get()};
++    if (g.world_mrt) c->OMSetRenderTargets(4, mrt, g.dsv.Get());
++    else if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
+     else c->OMSetRenderTargets(1, &rt, g.dsv.Get());
+     const float clear[4] = {0.1f, 0.2f, 0.3f, 1.f};
+     c->ClearRenderTargetView(rt, clear);
++    if (g.world_mrt) {
++        constexpr float empty[4]{};
++        c->ClearRenderTargetView(g.world_material.Get(), empty);
++        c->ClearRenderTargetView(g.world_tag.Get(), empty);
++    }
+     c->ClearDepthStencilView(g.dsv.Get(), g.shader_depth ? D3D11_CLEAR_DEPTH : D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+     Viewport(c, g.w, g.h);
+     if (g.names && g.ps_map) { // the names fixture: one depth-tested map draw (the objects after it fail the depth test)
+@@ -633,6 +667,10 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
+                 c1->VSSetConstantBuffers1(2, 1, &ring, &first, &count);
+             }
+         }
++        if (g.world_mrt_shared_depth && i == 20) {
++            mrt[0] = nullptr;
++            c->OMSetRenderTargets(4, mrt, g.dsv.Get());
++        }
+         SetObject(c, g, i);
+         if (replay_mesh && i == 39) {
+             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+@@ -1358,7 +1396,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+             staging.Format = DXGI_FORMAT_R24G8_TYPELESS; staging.BindFlags = 0; staging.Usage = D3D11_USAGE_STAGING; staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+             if (FAILED(game.device->CreateTexture2D(&staging,nullptr,&stencil_snapshot))) return 1;
+         }
+-        auto ps_world = Compile("ps_world_uv", "ps_5_0");
++        auto ps_world = Compile(game.world_mrt ? "ps_world_mrt" : "ps_world_uv", "ps_5_0");
+         auto vs_world = Compile("vs_world_uv", "vs_5_0");
+         game.vs.Reset();
+         if (!ps_world || !vs_world ||
+@@ -1385,6 +1423,24 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+         strip_desc.Height = 64;
+         if (FAILED(game.device->CreateTexture2D(&strip_desc, nullptr, &color_strip))) return 1;
+     }
++    ComPtr<ID3D11ShaderResourceView> mrt_reads[2];
++    ComPtr<ID3D11PixelShader> mrt_consumer;
++    if (game.world_mrt) {
++        D3D11_TEXTURE2D_DESC ext{};
++        game.color->GetDesc(&ext);
++        ext.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++        for (unsigned i = 0; i < 2; ++i) {
++            ext.Format = i == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_UINT;
++            ComPtr<ID3D11Texture2D> texture;
++            auto& rtv = i == 0 ? game.world_material : game.world_tag;
++            if (FAILED(game.device->CreateTexture2D(&ext, nullptr, &texture)) ||
++                FAILED(game.device->CreateRenderTargetView(texture.Get(), nullptr, &rtv)) ||
++                FAILED(game.device->CreateShaderResourceView(texture.Get(), nullptr, &mrt_reads[i]))) return 1;
++        }
++        const auto code = Compile("ps_world_mrt_consumer", "ps_5_0");
++        if (!code || FAILED(game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
++                                                           &mrt_consumer))) return 1;
++    }
+     // Exercise native writes after the last world draw and before the proved reader.
+     enum class WorldWrite { None, ClearFloat, ClearUint, Dispatch, DispatchIndirect, Pixel, Deferred };
+     WorldWrite world_write = WorldWrite::None;
+@@ -1430,7 +1486,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+         }
+     }
+     uint64_t scene_pixels = 0;
+-    unsigned sample_ordinal = 0;
++    unsigned sample_ordinal = 0, mrt_wrong = 0;
++    bool deliberately_bad_mrt = false;
+     auto frame = [&](bool show, bool overwrite_post = false) {
+         Pump();
+         if (swap_context) {
+@@ -1489,8 +1546,16 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+                 ctx->OMSetRenderTargets(1, post_target.GetAddressOf(), nullptr);
+                 Viewport(ctx, game.w, game.h);
+                 ctx->PSSetShaderResources(slot, 1, &view);
+-                ctx->PSSetShader(ps.Get(), nullptr, 0);
++                if (mrt_consumer) {
++                    ID3D11ShaderResourceView* inputs[]{mrt_reads[0].Get(), mrt_reads[1].Get()};
++                    ctx->PSSetShaderResources(8, 2, inputs);
++                }
++                ctx->PSSetShader(mrt_consumer ? mrt_consumer.Get() : ps.Get(), nullptr, 0);
+                 ctx->Draw(4, 0);
++                if (mrt_consumer) {
++                    ID3D11ShaderResourceView* empty[2]{};
++                    ctx->PSSetShaderResources(8, 2, empty);
++                }
+                 if (overwrite_post) ctx->ClearRenderTargetView(post_target.Get(), black);
+                 ctx->OMSetRenderTargets(1, decoy_rtv.GetAddressOf(), nullptr);
+                 Viewport(ctx, d.Width, d.Height);
+@@ -1540,8 +1605,11 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+                 };
+                 if (live_world) {
+                     const int expected = world_write == WorldWrite::None ? 127 : world_write == WorldWrite::ClearUint ? 0 : 64;
+-                    displayed = read_red(2) == 255 && read_red(1) < 100 && read_red(3) < 100 &&
+-                        std::abs(read_red(game.w/2, game.h/2) - expected) < 18;
++                    const int hud = read_red(2), left = read_red(1), right = read_red(3);
++                    const int center = read_red(game.w/2, game.h/2);
++                    displayed = hud == 255 && left < 100 && right < 100 && std::abs(center - expected) < 18;
++                    if (game.world_mrt && !deliberately_bad_mrt && !displayed && mrt_wrong++ < 3)
++                        std::printf("MRT screen mismatch: center=%d expected=%d HUD=%d edges=%d/%d\n", center, expected, hud, left, right);
+                     if (check_native_strip) {
+                         const UINT x = game.w / 2, y = game.h / 2 - 32;
+                         const D3D11_BOX strip{x,y,0,x+1,y+64,1};
+@@ -1620,7 +1688,37 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
+             }
+             expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
+         }
+-        expect(!wrong_small, "no smaller picture of the plain world came out wrong");
++        expect(!wrong_small, "no smaller picture of the world came out wrong");
++        if (game.world_mrt) {
++            for (unsigned level : {1u, 2u, 3u}) {
++                const double area = double(dimensions[level]) * consumer.height[level] / (game.w * game.h);
++                expect(invocations[0] && std::abs(double(invocations[level]) / invocations[0] - area) < .04,
++                       "multiple render targets reduce raster work and reach the native lighting reader");
++            }
++            game.world_mrt_shared_depth = true;
++            na::settings::Get().j2_fold_mode.store(1);
++            expect(small_pictures(1, 180, 4) == 4,
++                   "a companion-only batch can share the scene depth and reach native lighting");
++            game.world_mrt_shared_depth = false;
++            deliberately_bad_mrt = true;
++            const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
++            if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
++                                                             &game.ps_scene_main))) return 1;
++            // Only the auxiliary output changes. A check of DLSS's input alone would approve this.
++            na::settings::Get().j2_fold_mode.store(2);
++            using RouteState = na::native11::WorldRouteStatus::State;
++            const auto start = na::native11::WorldRoute().small_frames;
++            for (unsigned i = 0; i < 180; ++i) {
++                frame(true);
++                const auto status = na::native11::WorldRoute();
++                if (status.state == RouteState::Held && status.why == na::native11::WorldHold::PictureCheck) break;
++            }
++            const auto status = na::native11::WorldRoute();
++            expect(status.small_frames > start && status.state == RouteState::Held &&
++                   status.why == na::native11::WorldHold::PictureCheck,
++                   "Referee rejects a reduced G-buffer whose error only appears in the final lighting pass");
++            return g_failed ? 1 : 0;
++        }
+         measure = false;
+         expect(dimensions[0] == game.w && dimensions[0] > dimensions[1] && dimensions[1] > dimensions[3] &&
+             dimensions[3] > dimensions[2], "native, Quality, Balanced and Performance have four actual raster resolutions");
+@@ -2640,7 +2738,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
+     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
+     const bool world_measured = !std::strcmp(arg1, "--world-measured");
+     const bool world_uav = !std::strcmp(arg1, "--world-uav");
+-    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_uav || world_measured || !std::strcmp(arg1, "--world-post");
++    const bool world_mrt = !std::strcmp(arg1, "--world-mrt");
++    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
+     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
+     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
+     // counts delivered frames from its first call and asks for set-up inside that call.
+@@ -2757,6 +2856,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
+     g.shader_depth = depth_reads;
+ #if defined(NA_TEST_NATIVE_DLAA)
+     g.world_uav = world_uav;
++    g.world_mrt = world_mrt;
+     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
+     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
+ #endif
