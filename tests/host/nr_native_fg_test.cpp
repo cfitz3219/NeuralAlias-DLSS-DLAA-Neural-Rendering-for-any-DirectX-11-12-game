@@ -57,6 +57,18 @@ int32_t __cdecl Eval(void* list,const void*,const void* params,void*) {
     }
     if(fail)return static_cast<int32_t>(NVSDK_NGX_Result_Fail);
     auto* p=static_cast<const test::FakeParams*>(params);
+    const auto& look = na::settings::Get();
+    const float expected = look.nr_intensity.load() / 100.f;
+    for (const char* key : {"DLSSNR.Intensity", "DLSSNR.LocalStructureStrength",
+                            "DLSSNR.LocalToneStrength", "DLSSNR.SkinStructureStrength"}) {
+        float value = -1.f;
+        CHECK(NVSDK_NGX_SUCCEED(p->Get(key, &value)));
+        CHECK(value == expected);
+    }
+    uint32_t style = 0;
+    CHECK(NVSDK_NGX_SUCCEED(p->Get("DLSSNR.Style", &style)));
+    CHECK(style == look.nr_style.load());
+
     p->Get("DLSSNR.Reset",&last_nr_reset);
     auto* l=static_cast<ID3D12GraphicsCommandList*>(list);
     ID3D12Resource *in=nullptr,*out=nullptr,*depth=nullptr;
@@ -439,6 +451,8 @@ int ResizeRetentionAudit(bool enabled){
     chain.Reset();DestroyWindow(window);return 0;
 }
 int main(){
+    na::settings::Get().nr_intensity = 37;
+    na::settings::Get().nr_style = 2;
     CHECK(na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_COMMON));
     CHECK(na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
     CHECK(!na::nr::states::CanTransitionOn(D3D12_COMMAND_LIST_TYPE_COMPUTE,D3D12_RESOURCE_STATE_RENDER_TARGET));

@@ -64,7 +64,7 @@ int main() {
     s.j2_level_shown=3;CHECK(na::settings::LodBiasX100(s)==-200);
     s.j2_level_shown=2;CHECK(na::settings::LodBiasX100(s)==-225 && na::settings::DlaaMipBiasX100(s)==-100);
     s.j2_texture_detail_x100=-50;CHECK(na::settings::LodBiasX100(s)==-50); // a hand pick holds at any level
-    s.j2_texture_detail_x100=-900;CHECK(na::settings::LodBiasX100(s)==-225);
+    s.j2_texture_detail_x100=-900;CHECK(na::settings::LodBiasX100(s)==-300); // a hand-picked total stops at -3.00
     s.j2_level_shown=0;
     s.j2_texture_detail_x100=na::settings::kTextureDetailAuto;CHECK(na::settings::Save());
     WritePrivateProfileStringW(L"fg",L"preset",L"99",na::settings::UserIniPath());

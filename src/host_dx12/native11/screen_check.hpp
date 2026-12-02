@@ -184,6 +184,26 @@ public:
     uint64_t Confirmed() const { return confirmed_; }
     uint64_t Refuted() const { return refuted_; }
     uint64_t Paired() const { return paired_; }
+    // Why samples of the screen were or were not read: every way a marked frame can end without a pair is counted,
+    // so a proof that never completes names its reason in the log.
+    struct Why {
+        uint64_t no_picture = 0;    // marked, but the picture on its way to the screen could not be fetched
+        uint64_t no_slot = 0;       // every sample slot was still waiting
+        uint64_t unreadable = 0;    // the screen's format, size or sample count cannot be read
+        uint64_t declined = 0;      // the present of a marked frame was not reported as shown
+        uint64_t still_drawing = 0; // a sample was not back from the graphics card yet
+        uint64_t map_failed = 0;
+        uint32_t format = 0;        // the screen's format at the last marked frame
+        uint32_t issued = 0, waiting_result = 0, pending = 0; // filled by WhyNow
+    };
+    Why WhyNow() const
+    {
+        Why w = why_;
+        w.issued = last_issued_;
+        w.pending = last_pending_;
+        w.waiting_result = last_waiting_;
+        return w;
+    }
     uint64_t Delivered() const { return delivered_; }
 
     Mark Begin(ID3D11DeviceContext* context, Reader reader, ID3D11Texture2D* source,
@@ -279,7 +299,7 @@ public:
         for (auto& slot : slots_) {
             if (!slot.pending || slot.frame != frame) continue;
             if (accepted) slot.awaiting_result = false;
-            else slot.pending = false;
+            else { slot.pending = false; ++why_.declined; }
         }
     }
 
@@ -365,10 +385,14 @@ public:
             return finish("intermittent");
         }
         if (context) Collect(context);
+        if (marked_ && scene_draws && !(context && screen)) ++why_.no_picture;
         if (marked_ && scene_draws && context && screen) {
             D3D11_TEXTURE2D_DESC desc{};
             screen->GetDesc(&desc);
             auto slot = std::find_if(slots_.begin(), slots_.end(), [](const auto& s) { return !s.pending; });
+            why_.format = uint32_t(desc.Format);
+            if (slot == slots_.end()) ++why_.no_slot;
+            else if (desc.Width < 8 || desc.Height < 8 || desc.SampleDesc.Count != 1 || !Bytes(desc.Format)) ++why_.unreadable;
             if (slot != slots_.end() && desc.Width >= 8 && desc.Height >= 8 &&
                 desc.SampleDesc.Count == 1 && Bytes(desc.Format)) {
                 if (!SameFormat(slot->image.Get(), desc.Format)) {
@@ -466,10 +490,13 @@ private:
     static UINT Bytes(DXGI_FORMAT format)
     {
         switch (format) {
-        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
-        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
+        // The TYPELESS members too: when the game's chain is presented through our queue its back buffer is
+        // the typeless family (both sRGB and UNORM views work on it). Without them no sample of the screen was
+        // ever read there and the proof could not complete (Crusader Kings III, 2026-12-01).
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: return 8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS: return 4;
         default: return 0;
         }
     }
@@ -543,9 +570,9 @@ private:
             if (!next || next->awaiting_result) return;
             D3D11_MAPPED_SUBRESOURCE map{};
             const HRESULT hr = context->Map(next->image.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
-            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) { ++why_.still_drawing; return; }
             next->pending = false;
-            if (FAILED(hr)) continue;
+            if (FAILED(hr)) { ++why_.map_failed; continue; }
             const auto* data = static_cast<const uint8_t*>(map.pData);
             const UINT stride = Bytes(next->format);
             for (UINT i = 0; i <= next->layouts; ++i) {
@@ -595,9 +622,12 @@ private:
     void ResetAttempt()
     {
         candidate_ = {};
+        last_pending_ = last_waiting_ = 0;
+        for (const auto& slot : slots_) { last_pending_ += slot.pending; last_waiting_ += slot.pending && slot.awaiting_result; }
         slots_ = {};
         original_.Reset();
         marker_view_.Reset();
+        last_issued_ = issued_;
         issued_ = recent_miss_ = 0;
         samples_ = 0;
         votes_ = {};
@@ -632,6 +662,8 @@ private:
     bool marked_ = false, seen_ = false;
     bool delivered_this_frame_ = false, ordinary_this_frame_ = false;
     uint64_t confirmed_ = 0, refuted_ = 0, paired_ = 0, delivered_ = 0;
+    Why why_{};
+    uint32_t last_issued_ = 0, last_pending_ = 0, last_waiting_ = 0; // the attempt that ended last: marks made, samples still out
 };
 
 } // namespace na::native11

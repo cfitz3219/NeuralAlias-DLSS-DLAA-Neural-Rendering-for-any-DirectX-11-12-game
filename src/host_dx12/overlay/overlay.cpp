@@ -30,6 +30,8 @@
 #include "host_dx12/overlay/usage_sampler.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/overlay/menu_textures.hpp"
+#include "host_dx12/overlay/glass/glass_bridge.hpp"
+#include "host_dx12/overlay/glass/glass_menu.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
@@ -119,7 +121,7 @@ constexpr uint32_t kFactoryCreateSwapChainSlot = 10;
 constexpr uint32_t kFactory2CreateForHwndSlot = 15;
 constexpr uint32_t kFactory2CreateForCoreWindowSlot = 16;
 constexpr uint32_t kFactory2CreateForCompositionSlot = 24;
-constexpr uint32_t kSrvHeapSize = 64;
+constexpr uint32_t kSrvHeapSize = 96; // the earlier menu's font images, plus the glass menu's (about a dozen)
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT,
@@ -425,6 +427,11 @@ HRESULT STDMETHODCALLTYPE DetourCreateForComposition(IDXGIFactory2* f, IUnknown*
 // Published separately so the upload cannot become the observed game queue.
 std::atomic<ID3D12CommandQueue*> g_texture_queue{nullptr};
 std::atomic<bool> g_open{false};
+// The glass Home menu (overlay/glass). Hidden switch, read once at start: [overlay] menu=glass.
+// Off: nothing of it is created and Home opens the menu it always has.
+std::atomic<bool> g_glass_wanted{false};
+std::atomic<bool> g_glass_frost{true}; // hidden switch [overlay] frost=0: plain glass, to compare the cost
+std::atomic<uint64_t> g_glass_frames{0};
 std::atomic<uint64_t> g_frames{0}, g_presents{0};
 std::atomic<uint64_t> g_menu_draw_marker{0};
 struct MenuDrawSkips {
@@ -922,26 +929,30 @@ void write_fglive_line()
         char why[160] = {};
         const bool can = na::fg::Available(why, sizeof why);
         char fl[6144];
+        char fg_choice[8] = "Off"; // the multiplier chosen (x2, x3), not a fixed word
+        if (fg.enabled) snprintf(fg_choice, sizeof fg_choice, "x%u", fg.multiplier < 2 ? 2u : fg.multiplier);
         const int fn = snprintf(fl, sizeof fl,
             "fglive on=%u choice=%s can_run=%u active=%u real_fps=%.1f shown_fps=%.1f generated_shown=%llu real_frames=%llu inline_frames=%llu presenter_frames=%llu "
-            "skipped{no_hudfree=%llu menu=%llu preparing=%llu runtime_veto=%llu runtime=%llu gen_dropped=%llu late=%llu} resets{cut=%llu other=%llu} "
-            "hud{learned=%u method=\"%s\" grabs=%llu redraws=%llu skipped=%llu blended=%llu last_skip=\"%s\" verdict=\"%s\" submitted=%llu relearns=%llu skip_counts=\"%s\"} "
+            "skipped{no_hudfree=%llu hud_search=%llu menu=%llu preparing=%llu runtime_veto=%llu runtime=%llu gen_dropped=%llu late=%llu} resets{cut=%llu other=%llu} "
+            "hud{learned=%u method=\"%s\" grabs=%llu redraws=%llu skipped=%llu blended=%llu last_skip=\"%s\" verdict=\"%s\" submitted=%llu relearns=%llu cover{judged=%llu share_pct=%.1f dropped=%llu} split{state=%u skip=%u run=%u trials=%u} skip_counts=\"%s\"} "
             "ms{off=%.3f/%.3f fg_eval=%.3f/%.3f hud=%.3f/%.3f grab=%.3f redraw=%.3f hudcopy=%.3f paste=%.3f presenter=%.3f/%.3f total=%.3f/%.3f} "
             "vram_mb{budget=%llu usage=%llu extra=%llu} dlssg{path=\"%s\" version=%s loaded=%u} prepare=\"%s\" reason=\"%s\" why_not=\"%s\" waiting_ms=%u waiting=\"%s\" "
             "steady{setting=%s ready=%u corrected=%llu off_frames=%llu share_pct=%.2f ms=%.3f/%.3f dropped{gap=%llu reset=%llu no_motion=%llu relearn=%llu resize=%llu refused=%llu} why=\"%s\"} "
             "hud_move{variant=%s ready=%u frames=%llu pictures=%llu tiles{moving=%llu fixed=%llu} pixels{moving=%llu fixed=%llu} shift_px=%.2f "
             "pasted_t2{pair=%llu reset=%llu motion=%llu off=%llu size=%llu}} "
             "display{reported_hz=%.0f max_hz=%.0f dynamic=\"%s\" skipped_above_max=%llu} capture=\"%s\"\r\n",
-            fg.enabled, fg.enabled ? "x2" : "Off", can ? 1u : 0u, fg.active, pr.base_fps, pr.shown_fps,
+            fg.enabled, fg_choice, can ? 1u : 0u, fg.active, pr.base_fps, pr.shown_fps,
             static_cast<unsigned long long>(pr.generated_shown), static_cast<unsigned long long>(fg.real_frames),
             static_cast<unsigned long long>(lv.frames_inline), static_cast<unsigned long long>(lv.frames_worker),
-            static_cast<unsigned long long>(lv.skipped_no_hudfree), static_cast<unsigned long long>(lv.skipped_menu),
+            static_cast<unsigned long long>(lv.skipped_no_hudfree), static_cast<unsigned long long>(lv.skipped_hud_search), static_cast<unsigned long long>(lv.skipped_menu),
             static_cast<unsigned long long>(lv.skipped_preparing), static_cast<unsigned long long>(lv.skipped_veto),
             static_cast<unsigned long long>(fg.skipped), static_cast<unsigned long long>(pr.generated_dropped), static_cast<unsigned long long>(pr.late),
             static_cast<unsigned long long>(fg.resets_cut), static_cast<unsigned long long>(fg.resets_other),
             hud.learned, hud.method, static_cast<unsigned long long>(hud.grabs), static_cast<unsigned long long>(hud.redraws),
             static_cast<unsigned long long>(hud.skipped), static_cast<unsigned long long>(hud.blended_backgrounds), hud.last_skip, hud.verdict,
-            static_cast<unsigned long long>(hud.submitted), static_cast<unsigned long long>(hud.relearns), hud.skip_counts,
+            static_cast<unsigned long long>(hud.submitted), static_cast<unsigned long long>(hud.relearns),
+            static_cast<unsigned long long>(hud.cover_judged), double(hud.cover_share) * 100.0, static_cast<unsigned long long>(hud.cover_dropped),
+            hud.split_state, hud.split_skip, hud.split_run, hud.split_trials, hud.skip_counts,
             lv.off_ms, lv.off_avg, lv.eval_ms, lv.eval_avg, hud_last, hud_avg, hud.grab_avg, hud.redraw_avg, lv.hudcopy_avg, lv.paste_avg,
             lv.copy_ms, lv.copy_avg, lv.eval_ms + hud_last + lv.copy_ms, lv.eval_avg + hud_avg + lv.copy_avg,
             static_cast<unsigned long long>(lv.vram_budget_mb), static_cast<unsigned long long>(lv.vram_usage_mb), static_cast<unsigned long long>(lv.extra_mb),
@@ -1961,6 +1972,14 @@ struct State {
     UINT backbuffer_count = 0;
     uint64_t imgui_draws = 0;
     std::vector<UINT64> imgui_slot_fences;
+    // Glass menu (all under `mutex`). Its draws take their slots from their own count, so the earlier
+    // menu's backend keeps its one-draw-one-slot order whichever menu drew the frames in between.
+    uint64_t glass_draws = 0;
+    bool glass_failed = false;   // it could not start: Home opens the earlier menu for the rest of the run
+    bool glass_full = false;     // "Full menu" was chosen: the earlier menu until Home closes it
+    DXGI_FORMAT glass_format = DXGI_FORMAT_UNKNOWN;
+    size_t glass_slots = 0;
+    bool last_draw_glass = false; // which menu drew last: the other one starts only once those draws have finished
     UINT rtv_stride = 0, srv_stride = 0;
     std::vector<bool> srv_used;
     HWND hwnd = nullptr;
@@ -2713,6 +2732,7 @@ bool acquire_back_buffer_locked(IDXGISwapChain* sc, UINT idx, D3D12_CPU_DESCRIPT
 
 // Only called before any menu draw, or after all old draws retired. Core
 // device/queue ownership survives a failed menu allocation/backend startup.
+void glass_stop_locked();
 void discard_menu_init_locked()
 {
     if(g_state.imgui_context_created){
@@ -2725,6 +2745,7 @@ void discard_menu_init_locked()
         SetWindowLongPtrW(g_state.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(g_state.orig_wndproc));
     g_state.orig_wndproc=nullptr;g_state.hwnd=nullptr;g_state.swapchain=nullptr;
     g_state.imgui_ready=false;g_state.buffers_ready=false;
+    glass_stop_locked();
     g_state.frames.clear();g_state.imgui_slot_fences.clear();g_state.list.Reset();
     g_state.rtv_heap.Reset();g_state.srv_heap.Reset();
     if(g_state.fence_event)CloseHandle(g_state.fence_event);
@@ -3123,48 +3144,196 @@ void draw_panel(bool just_opened)
     if (close) {g_open.store(false, std::memory_order_release);request_cursor_sync(g_state.hwnd);}
 }
 
-void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame = nullptr)
+// ---- Glass Home menu (overlay/glass): the hidden-switch alternative to draw_panel ----
+bool GlassSrvAlloc(D3D12_CPU_DESCRIPTOR_HANDLE* cpu, D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
 {
-    if (just_opened) menu_note("menu_open: render entry\r\n");
-    g_render_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    // Only the overlay's own input reads (apply_input, the ImGui Win32 backend)
-    // pass the input lock; the game's reads on this same thread do not.
-    struct OverlayInputScope {
-        bool prev = t_overlay_input;
-        OverlayInputScope() { t_overlay_input = true; }
-        ~OverlayInputScope() { t_overlay_input = prev; }
-    } overlay_input_scope;
-    UINT idx = frame ? 0 : real_index(sc);
-    if (!frame && idx >= g_state.backbuffer_count) {
-        g_menu_skips.buffer.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    if (g_state.imgui_slot_fences.empty()) {
-        g_menu_skips.not_ready.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    const size_t imgui_slot = g_state.imgui_draws % g_state.imgui_slot_fences.size();
-    FrameCtx& f = g_state.frames[imgui_slot];
-    // Never wait for game-queue work from inside its Present callback. A
-    // driver/engine may release that work only after the callback returns.
-    // If this allocator is still in use, skip this overlay draw and retry.
-    if (!f.Complete()) {
-        g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    na::on12::Borrowed borrowed; // returned to 11on12 when this function ends (after our submit)
-    ComPtr<ID3D12Resource> back_buffer; // A71: this frame only
-    if (frame) {
-        back_buffer = frame;
-        D3D12_RENDER_TARGET_VIEW_DESC rtv{};
-        rtv.Format = g_state.format;
-        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        g_state.device->CreateRenderTargetView(frame, &rtv, f.rtv);
-    } else if (!acquire_back_buffer_locked(sc, idx, f.rtv, back_buffer, queue, &borrowed)) {
-        g_menu_skips.buffer.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
+    SrvAlloc(nullptr, cpu, gpu);
+    return cpu->ptr != 0;
+}
+void GlassSrvFree(D3D12_CPU_DESCRIPTOR_HANDLE cpu, D3D12_GPU_DESCRIPTOR_HANDLE gpu)
+{
+    if (g_state.srv_heap) SrvFree(nullptr, cpu, gpu);
+}
+void glass_log(const char* text) { na::eventlog::Emit("glass_menu", "%s", text); }
+void glass_open_full_menu() { g_state.glass_full = true; na::eventlog::Emit("glass_menu", "action=full_menu"); }
+void glass_close()
+{
+    g_open.store(false, std::memory_order_release);
+    request_cursor_sync(g_state.hwnd);
+    na::eventlog::Emit("menu_home", "open=0 by=glass_menu");
+}
 
+// Only when no menu draw is in flight (the callers already hold that proof).
+void glass_stop_locked()
+{
+    na::glass::Stop();
+    g_state.glass_format = DXGI_FORMAT_UNKNOWN;
+    g_state.glass_slots = 0;
+}
+
+// Does the glass menu draw this frame? Starts it on first use and follows a new screen format or
+// slot count. A failure is logged once with its reason and Home opens the earlier menu instead.
+bool glass_ready_locked(bool just_opened, bool& skip_frame)
+{
+    skip_frame = false;
+    if (just_opened) g_state.glass_full = false;
+    if (!g_glass_wanted.load(std::memory_order_relaxed) || g_state.glass_failed || g_state.glass_full) return false;
+    if (!na::glass::Applies()) return false;
+    if (!na::glass::Started()) {
+        na::glass::MenuHost host{};
+        host.device = g_state.device.Get();
+        host.upload_queue = g_state.texture_queue.Get();
+        host.format = g_state.format;
+        host.slots = static_cast<uint32_t>(g_state.frames.size());
+        host.alloc_srv = &GlassSrvAlloc;
+        host.free_srv = &GlassSrvFree;
+        host.log = &glass_log;
+        char why[300]{};
+        LARGE_INTEGER t0, t1;
+        QueryPerformanceCounter(&t0);
+        if (!na::glass::Start(host, why, sizeof why)) {
+            g_state.glass_failed = true;
+            na::eventlog::Emit("glass_menu", "started=0 why=\"%s\" result=\"Home opens the earlier menu\"", why);
+            return false;
+        }
+        QueryPerformanceCounter(&t1);
+        g_state.glass_format = g_state.format;
+        g_state.glass_slots = g_state.frames.size();
+        na::eventlog::Emit("glass_menu", "started=1 start_ms=%.1f format=%u slots=%zu",
+                       g_state.qpc_freq.QuadPart ? 1000.0 * double(t1.QuadPart - t0.QuadPart) / double(g_state.qpc_freq.QuadPart) : 0.0,
+                       unsigned(g_state.format), g_state.frames.size());
+    }
+    if (g_state.glass_format != g_state.format || g_state.glass_slots != g_state.frames.size()) {
+        if (!menu_draws_complete()) { skip_frame = true; return true; } // retry next frame; never wait in Present
+        if (!na::glass::Reconfigure(g_state.format, static_cast<uint32_t>(g_state.frames.size()))) {
+            g_state.glass_failed = true;
+            na::eventlog::Emit("glass_menu", "started=0 why=\"it could not follow the new screen format\" result=\"Home opens the earlier menu\"");
+            return false;
+        }
+        g_state.glass_format = g_state.format;
+        g_state.glass_slots = g_state.frames.size();
+    }
+    return true;
+}
+
+// Render thread: the same recorded input apply_input gives the earlier menu, for the glass menu.
+na::glass::MenuInput glass_input(bool just_opened)
+{
+    na::glass::MenuInput in{};
+    in.just_opened = just_opened;
+    XINPUT_GAMEPAD fresh_pad{};
+    const auto now = GetTickCount64();
+    if (now >= g_pad_retry_after) {
+        bool connected = false;
+        fresh_pad = input::FreshPad(g_menu_xinput.load(std::memory_order_acquire), &connected);
+        g_pad_retry_after = connected ? 0 : now + 1000;
+    }
+    std::lock_guard<std::mutex> lock(g_in.m);
+    GetClientRect(g_state.hwnd, &g_in.client);
+    if (just_opened) {
+        g_in.wheel = 0;
+        g_in.keys.clear();
+    }
+    POINT cp{};
+    if (real_get_cursor_pos(&cp) && ScreenToClient(g_state.hwnd, &cp)) {
+        const float w = static_cast<float>(g_in.client.right - g_in.client.left);
+        const float h = static_cast<float>(g_in.client.bottom - g_in.client.top);
+        g_in.mouse_x = (std::max)(0.0f, static_cast<float>(cp.x));
+        g_in.mouse_y = (std::max)(0.0f, static_cast<float>(cp.y));
+        if (w > 0 && g_in.mouse_x > w - 1) g_in.mouse_x = w - 1;
+        if (h > 0 && g_in.mouse_y > h - 1) g_in.mouse_y = h - 1;
+        g_in.have_mouse = true;
+    }
+    in.have_mouse = g_in.have_mouse;
+    in.mouse_x = g_in.mouse_x;
+    in.mouse_y = g_in.mouse_y;
+    if (g_in.have_mouse) {
+        g_mouse_x.store(g_in.mouse_x);
+        g_mouse_y.store(g_in.mouse_y);
+    }
+    const int vks[3] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON};
+    for (int b = 0; b < 3; ++b) {
+        const bool down = (real_get_async_key_state(vks[b]) & 0x8000) != 0;
+        in.buttons[b] = g_in.mouse_handover[b].Update(down, just_opened);
+    }
+    in.wheel = g_in.wheel;
+    g_in.wheel = 0.0f;
+    for (const InputState::Key& k : g_in.keys)
+        if (k.vk == VK_ESCAPE && k.down) in.escape = true;
+    g_in.keys.clear();
+    if (!g_in.pad_handover.Update(input::Navigating(fresh_pad), just_opened)) fresh_pad = {};
+    const XINPUT_GAMEPAD& g = fresh_pad;
+    const SHORT dead = XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE * 2; // a clear push, not a resting stick
+    if ((g.wButtons & XINPUT_GAMEPAD_DPAD_UP) || g.sThumbLY > dead) in.pad |= na::glass::kPadUp;
+    if ((g.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) || g.sThumbLY < -dead) in.pad |= na::glass::kPadDown;
+    if ((g.wButtons & XINPUT_GAMEPAD_DPAD_LEFT) || g.sThumbLX < -dead) in.pad |= na::glass::kPadLeft;
+    if ((g.wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) || g.sThumbLX > dead) in.pad |= na::glass::kPadRight;
+    if (g.wButtons & XINPUT_GAMEPAD_A) in.pad |= na::glass::kPadAccept;
+    if (g.wButtons & XINPUT_GAMEPAD_B) in.pad |= na::glass::kPadBack;
+    if (g.wButtons & XINPUT_GAMEPAD_LEFT_SHOULDER) in.pad |= na::glass::kPadPrevious;
+    if (g.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) in.pad |= na::glass::kPadNext;
+    return in;
+}
+
+// Input, clicks and layout for one glass menu frame. False: nothing to draw this frame.
+// How the screen reads the picture the menu is drawn onto (SDR, HDR10 or scRGB).
+na::color::Encoding glass_screen_locked(DXGI_FORMAT target)
+{
+    return na::color::Classify(target, static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire)));
+}
+
+bool glass_frame_locked(bool just_opened, bool frost)
+{
+    na::glass::MenuInput in = glass_input(just_opened);
+    in.frost = frost;
+    {
+        // The hardware cursor is the menu's pointer; if the game hid it again the menu draws its own,
+        // and a pointer the game locked to one spot is freed so it can reach the menu (as draw_panel's path).
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        in.draw_pointer = !(GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0);
+        RECT clip{};
+        if (GetClipCursor(&clip) && (clip.right - clip.left) < 8 && (clip.bottom - clip.top) < 8)
+            ClipCursor(nullptr);
+    }
+    const float w = static_cast<float>(g_in.client.right - g_in.client.left);
+    const float h = static_cast<float>(g_in.client.bottom - g_in.client.top);
+    if (w < 1 || h < 1) {
+        g_menu_skips.empty.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    // Designed on a 1080-line screen at the default menu scale; follows [overlay] scale and the
+    // screen like the earlier menu (same size on screen up to 1440 lines, no larger above).
+    const float scale = (na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
+    static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
+    na::glass::FillSnapshot(snapshot, g_game_name);
+    // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.
+    if (na::color::IsHdr(glass_screen_locked(g_state.format))) snapshot.nr_hdr = true;
+    {
+        na::eventlog::ScopedSource source("panel"); // settings changed by the menu are the user's
+        na::glass::Update(in, snapshot, na::glass::HostActions(&glass_open_full_menu, &glass_close), w, h, scale);
+        na::settings::WatchChanges();
+    }
+    return !g_state.glass_full; // handed over: the earlier menu draws from the next frame
+}
+
+// What the glass menu costs, in the log (Cort asked 2026-12-01): at the first frame after opening
+// has settled and then every few seconds while it stays open.
+void glass_note_cost()
+{
+    const na::glass::MenuStats st = na::glass::Stats();
+    if (st.frames != 120 && st.frames % 600 != 0) return;
+    na::eventlog::Emit("glass_menu", "cost frames=%llu layout_ms{last=%.3f avg=%.3f max=%.3f} record_ms{last=%.3f avg=%.3f max=%.3f} draws=%u triangles=%u frame_bytes=%u textures=%u waiting=%u uploads=%llu failures=%llu frost=%d frost_picture=%ux%u frost_why=\"%s\" colours_follow_game=%d game_hue=%.0f screen=%s menu_white_nits=%.0f",
+                   static_cast<unsigned long long>(st.frames), st.update_ms, st.update_ms_avg, st.update_ms_max,
+                   st.record_ms, st.record_ms_avg, st.record_ms_max, st.draws, st.triangles, st.upload_bytes, st.textures, st.waiting,
+                   static_cast<unsigned long long>(st.texture_uploads), static_cast<unsigned long long>(st.failures),
+                   st.frost ? 1 : 0, st.frost_w, st.frost_h, st.frost_why ? st.frost_why : "", st.tint ? 1 : 0, st.game_hue,
+                   st.screen == 2 ? "hdr_scrgb" : st.screen == 1 ? "hdr10" : "sdr", st.screen_white);
+}
+
+// The earlier menu's frame: input, the panel, and its font images made safe to draw. False: no draw this frame.
+bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawData*& draw)
+{
     apply_input(just_opened);
     if (just_opened) menu_note("menu_open: input applied\r\n");
     // A42: the hardware cursor is the menu cursor. A43 safety nets, checked
@@ -3197,10 +3366,10 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     ImGui::Render();
     if (just_opened) menu_note("menu_open: draw data built\r\n");
 
-    ImDrawData* draw = ImGui::GetDrawData();
+    draw = ImGui::GetDrawData();
     if (draw->DisplaySize.x <= 0 || draw->DisplaySize.y <= 0) {
         g_menu_skips.empty.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return false;
     }
     // ImGui's Win32 coordinates follow the client, while this texture can be
     // larger (borderless scaling, a presenter, or a resized game window).
@@ -3232,7 +3401,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
                 na::eventlog::Emit("menu_texture", "action=skip_draw why=\"%s\" in_flight=%zu detached=%zu skips=%llu",
                                unreadable ? "an earlier menu draw's completion cannot be read" : "too many font images still in use by earlier draws",
                                in_flight.size(), g_menu_textures.Pending(), static_cast<unsigned long long>(skips + 1));
-            return;
+            return false;
         }
         const uint64_t copies = g_menu_textures.GetStats().fresh_copies.load(std::memory_order_relaxed) - copies_before;
         const uint64_t detached = g_menu_textures.GetStats().detached.load(std::memory_order_relaxed) - detached_before;
@@ -3240,6 +3409,76 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
             na::eventlog::Emit("menu_texture", "action=fresh_image fresh_copies=%llu retired=%llu in_flight=%zu waiting=%zu why=\"new menu text while earlier menu draws were on the GPU; the menu is drawn this frame\"",
                                static_cast<unsigned long long>(copies), static_cast<unsigned long long>(detached - copies),
                                in_flight.size(), g_menu_textures.Pending());
+    }
+    return true;
+}
+
+void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame = nullptr)
+{
+    if (just_opened) menu_note("menu_open: render entry\r\n");
+    g_render_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    // Only the overlay's own input reads (apply_input, the ImGui Win32 backend)
+    // pass the input lock; the game's reads on this same thread do not.
+    struct OverlayInputScope {
+        bool prev = t_overlay_input;
+        OverlayInputScope() { t_overlay_input = true; }
+        ~OverlayInputScope() { t_overlay_input = prev; }
+    } overlay_input_scope;
+    UINT idx = frame ? 0 : real_index(sc);
+    if (!frame && idx >= g_state.backbuffer_count) {
+        g_menu_skips.buffer.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (g_state.imgui_slot_fences.empty()) {
+        g_menu_skips.not_ready.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    bool glass_skip = false;
+    const bool glass = glass_ready_locked(just_opened, glass_skip);
+    if (glass_skip || (glass != g_state.last_draw_glass && !menu_draws_complete())) {
+        g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const size_t imgui_slot = (glass ? g_state.glass_draws : g_state.imgui_draws) % g_state.imgui_slot_fences.size();
+    FrameCtx& f = g_state.frames[imgui_slot];
+    // Never wait for game-queue work from inside its Present callback. A
+    // driver/engine may release that work only after the callback returns.
+    // If this allocator is still in use, skip this overlay draw and retry.
+    if (!f.Complete()) {
+        g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    na::on12::Borrowed borrowed; // returned to 11on12 when this function ends (after our submit)
+    ComPtr<ID3D12Resource> back_buffer; // A71: this frame only
+    if (frame) {
+        back_buffer = frame;
+        D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+        rtv.Format = g_state.format;
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        g_state.device->CreateRenderTargetView(frame, &rtv, f.rtv);
+    } else if (!acquire_back_buffer_locked(sc, idx, f.rtv, back_buffer, queue, &borrowed)) {
+        g_menu_skips.buffer.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    // Frosted glass and colours that follow the game need the game's picture: the render target
+    // itself, or, when the menu is drawn on its own sheet (native DX11), the copy handed over with it.
+    na::glass::MenuBackdrop picture{};
+    if (glass && g_glass_frost.load(std::memory_order_relaxed)) {
+        if (!borrowed.clear) {
+            picture.source = back_buffer.Get();
+            picture.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        } else if (borrowed.backdrop) {
+            picture.source = borrowed.backdrop;
+            picture.state = D3D12_RESOURCE_STATE_COMMON;
+        }
+        picture.target_rtv = f.rtv;
+    }
+    ImDrawData* draw = nullptr;
+    if (glass) {
+        if (!glass_frame_locked(just_opened, picture.source != nullptr)) return;
+    } else if (!imgui_frame_locked(just_opened, back_buffer.Get(), draw)) {
+        return;
     }
     if (FAILED(f.allocator->Reset()) || FAILED(g_state.list->Reset(f.allocator.Get(), nullptr))) {
         g_menu_skips.command.fetch_add(1, std::memory_order_relaxed);
@@ -3260,11 +3499,26 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     ID3D12DescriptorHeap* heaps[] = {g_state.srv_heap.Get()};
     g_state.list->SetDescriptorHeaps(1, heaps);
-    {
+    if (glass) {
+        const na::diag::crumbs::Scope crumb(g_state.list.Get(), "NeuralAlias glass menu");
+        bool earlier_complete = true; // every other slot's draw has finished (this slot's has: checked above)
+        for (const FrameCtx& slot : g_state.frames) if (&slot != &f && !slot.Complete()) earlier_complete = false;
+        const auto target = back_buffer->GetDesc();
+        // The menu's white follows the HDR brightness reference, up to 400 nits: a reference turned far up
+        // for another purpose must not make the menu glare.
+        na::glass::SetScreen(static_cast<uint32_t>(glass_screen_locked(g_state.format)), (std::min)(400.0f, static_cast<float>(na::settings::Get().nr_paper_white.load())));
+        if (na::glass::Draw(g_state.list.Get(), static_cast<uint32_t>(imgui_slot), static_cast<uint32_t>(target.Width), target.Height, earlier_complete, &picture)) {
+            g_glass_frames.fetch_add(1, std::memory_order_relaxed);
+            glass_note_cost();
+        }
+        ++g_state.glass_draws; // this slot's frame data is now tied to this submission
+        g_state.last_draw_glass = true;
+    } else {
         const na::diag::crumbs::Scope crumb(g_state.list.Get(), "NeuralAlias overlay menu");
         ImGui_ImplDX12_RenderDrawData(draw, g_state.list.Get());
+        ++g_state.imgui_draws; // backend advances once per RenderDrawData, even if submission fails
+        g_state.last_draw_glass = false;
     }
-    ++g_state.imgui_draws; // backend advances once per RenderDrawData, even if submission fails
     if (just_opened) menu_note("menu_open: GPU draw recorded\r\n");
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -3321,7 +3575,9 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
     na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
-    na::nr::OnPresent(queue, frame, cs);      // live Neural Rendering (before capture and the menu)
+    // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
+    // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
+    na::present::NeuralRendering(queue, frame, cs);
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -3824,6 +4080,7 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     a.pp = pp;
     a.queue = queue;
     g_presented_format.store(uint32_t(picture_desc.BufferDesc.Format), std::memory_order_relaxed);
+    a.color_space = static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire));
     a.hdr = na::color::IsHdr(na::color::Classify(picture_desc.BufferDesc.Format, static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire)))); // A60
     bool open = g_open.load(std::memory_order_acquire);
     a.menu_open = open || g_state.was_open; // closing frame still processes cursor restoration
@@ -3836,6 +4093,17 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     HRESULT hr = na::present::Present(a);
     g_present_result.store(hr);
     g_present_returns.fetch_add(1);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && !(flags & DXGI_PRESENT_DO_NOT_WAIT)) {
+        // "Still drawing" is only a legal answer to a Present that asked not to wait. A game that did not ask
+        // treats it as fatal (Call of Duty WWII 0bd0894b, 2026-12-02: its error box, then it closed). The frame
+        // was not shown; the game is told its Present went through and carries on.
+        static std::atomic<uint64_t> swallowed{0};
+        const uint64_t n = swallowed.fetch_add(1) + 1;
+        if (n == 1 || n % 60 == 0)
+            na::eventlog::Emit("present", "a frame could not be handed to the presenter in time (%llu so far); the game is not given the 'still drawing' error it did not ask for",
+                               static_cast<unsigned long long>(n));
+        hr = S_OK;
+    }
     return hr;
 }
 
@@ -3921,7 +4189,11 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
 {
     if ((flags & DXGI_PRESENT_TEST) || !na::on12::NativeProxy(sc)) return false;
     const bool live = na::present::LiveFrameGeneration();
-    if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0);
+    // Wanted by Frame Generation (its back buffer) and by Neural Rendering (it works on the picture without the interface).
+    if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 ||
+                                               na::settings::Get().nr_enabled.load(std::memory_order_relaxed) != 0);
+    else if (na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
+        na::nr::NoteWaiting("Neural Rendering needs NeuralAlias's own presentation, which is not active for this game's picture.");
     return live && na::present::Enabled();
 }
 
@@ -4835,6 +5107,7 @@ bool Stop()
             }
         }
         g_menu_textures.Collect(true);
+        glass_stop_locked();
         ImGui_ImplDX12_Shutdown();
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
@@ -4940,6 +5213,17 @@ void SetStatusLogPath(const wchar_t* path, const wchar_t* build)
 }
 
 void SetMenuDiagnostics(bool enabled) { g_menu_diagnostics = enabled; }
+void SetGlassMenu(bool wanted)
+{
+    g_glass_wanted.store(wanted, std::memory_order_relaxed);
+    na::on12::SetMenuBackdropWanted(wanted && g_glass_frost.load(std::memory_order_relaxed));
+}
+void SetGlassFrost(bool wanted)
+{
+    g_glass_frost.store(wanted, std::memory_order_relaxed);
+    na::on12::SetMenuBackdropWanted(wanted && g_glass_wanted.load(std::memory_order_relaxed));
+}
+uint64_t GlassMenuFrames() { return g_glass_frames.load(std::memory_order_relaxed); }
 void DrawMenuForTests(ID3D12CommandQueue* queue,ID3D12Resource* frame) {
     std::lock_guard<std::mutex> lock(g_state.mutex);
     if (!queue || !frame || !g_state.imgui_ready || !g_open.load()) return;

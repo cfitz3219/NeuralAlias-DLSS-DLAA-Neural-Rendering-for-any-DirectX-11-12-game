@@ -32,6 +32,7 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
@@ -49,6 +50,7 @@
 #include "core/projection_window.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/fsr316/projection.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
@@ -545,15 +547,46 @@ struct HudSheetGrab {
     uint64_t list_id=0,recording=0; // the recording that holds the latest copy (the sheet was its bound render target there)
     std::vector<std::pair<ComPtr<ID3D12Resource>,uint64_t>> retired; // a replaced copy lives on until this present count
     const char* last_refusal="the HUD sheet was not copied before its first HUD draw"; // why the last copy did not happen (static text)
+    // hudfree/sheet-after-scene (the sheet also carries the scene): where the interface run starts, followed draw by
+    // draw in one recording at a time (core/live_frame_gen.hpp RunEdge). The copy is taken again at every start.
+    na::fglive::RunEdge edge;
+    uint64_t edge_list=0,edge_recording=0;
+    uint32_t edge_copies=0; // copies in that recording
+    na::fglive::StreakCopy streak; // the copy is taken `g_hud_sheet_skip` draws into the run (found on the picture)
 } g_hud_sheet;
+std::atomic<uint32_t> g_hud_sheet_skip{0};
 std::atomic<uint64_t> g_hud_sheet_id{0};
 std::atomic<bool> g_hud_sheet_taken{false};
+std::atomic<bool> g_hud_sheet_late{false}; // hudfree/sheet-after-scene is the learned variant
 void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
 {
     try{
         std::lock_guard<std::mutex> lock(g_hud_sheet.m);
         const uint64_t list_id=uint64_t(na::observe::IdOf(l)),recording=na::observe::ListRecording(l);
-        if(g_hud_sheet.refused||(list_id&&list_id==g_hud_sheet.list_id&&recording==g_hud_sheet.recording))return; // once per recording
+        if(g_hud_sheet.refused)return;
+        if(g_hud_sheet_late.load(std::memory_order_relaxed)){
+            if(list_id!=g_hud_sheet.edge_list||recording!=g_hud_sheet.edge_recording){
+                g_hud_sheet.edge.Reset();g_hud_sheet.edge_list=list_id;g_hud_sheet.edge_recording=recording;g_hud_sheet.edge_copies=0;
+            }
+            // Interface-like exactly as the traced frame was read (trace_op): blended, no depth test.
+            na::observe::DrawInfo di{};
+            const bool known=na::observe::ListDrawState(l,di);
+            const bool interface_like=known&&di.blend_mask!=0&&di.blend_mask!=NA_UNKNOWN_U32&&di.depth_enable!=1;
+            if(g_hud_sheet.edge.Draw(interface_like)){ // a new run: an older copy of this recording is not this run's
+                g_hud_sheet.streak.Begin();
+                if(g_hud_sheet.list_id==list_id&&g_hud_sheet.recording==recording){
+                    g_hud_sheet.list_id=g_hud_sheet.recording=0;
+                    g_hud_sheet.last_refusal="the interface run was shorter than its learned copy point this frame";
+                }
+            }
+            if(!interface_like||!g_hud_sheet.streak.Draw(g_hud_sheet_skip.load(std::memory_order_relaxed)))return;
+            if(g_hud_sheet.edge_copies>=na::fglive::kMaxRunCopies){ // not an interface layout: this recording gives no picture
+                if(g_hud_sheet.list_id==list_id&&g_hud_sheet.recording==recording)g_hud_sheet.list_id=g_hud_sheet.recording=0;
+                g_hud_sheet.last_refusal="the picture switches between scene and interface draws too often in one command list to copy it each time";
+                return;
+            }
+            ++g_hud_sheet.edge_copies;
+        }else if(list_id&&list_id==g_hud_sheet.list_id&&recording==g_hud_sheet.recording)return; // once per recording
         if(na::observe::ListInRenderPass(l)){g_hud_sheet.last_refusal="the HUD is drawn inside a render pass, where no copy may be recorded";return;}
         ComPtr<ID3D12Resource> r;r.Attach(na::observe::AcquireResource(static_cast<na_object_id>(sheet)));
         if(!r)return;
@@ -585,7 +618,14 @@ void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
 }
 // ---- Route B live Frame Generation: the HUD-free picture (see live_dlaa.hpp) ----------------
 std::atomic<bool> g_live_fg{false};
-bool live_fg_on() { return g_live_fg.load(std::memory_order_relaxed) && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0; }
+// The HUD-free picture is wanted: by Frame Generation (its back buffer) or by Neural Rendering (it works on the
+// picture without the interface, which is then put back exactly).
+bool live_fg_on()
+{
+    const auto& st = na::settings::Get();
+    return g_live_fg.load(std::memory_order_relaxed) &&
+           (st.fg_enabled.load(std::memory_order_relaxed) != 0 || st.nr_enabled.load(std::memory_order_relaxed) != 0);
+}
 struct LiveHud {
     std::mutex m;
     ComPtr<ID3D12Resource> save;   // the sheet as the game's HUD left it (COPY_DEST at rest)
@@ -612,7 +652,7 @@ struct LiveHud {
     bool barrier_logged = false, first_ok_logged = false, first_submit_logged = false;
     struct Why { char text[112]; uint64_t n; };
     Why whys[10]{};                // skips counted by reason (RESULTS)
-    char verdict[160] = "The HUD sheet has not been looked for yet (it is learned when Frame Generation is first on).";
+    char verdict[320] = "The HUD sheet has not been looked for yet (it is learned when Frame Generation or Neural Rendering is first on).";
     char why[112] = "The HUD-free picture is not ready yet.";
     char method[128] = "none yet";
     // hudfree/snapshot-before-interface (interface drawn on the shown picture): the copy point and per-recording draw counts.
@@ -620,6 +660,12 @@ struct LiveHud {
     uint64_t snapshots = 0;        // copies taken (the "sheet copies" of this variant)
     struct Count { uint64_t list = 0, recording = 0; uint32_t draws = 0; };
     Count counts[16]{};
+    // hudfree/sheet-after-scene: the judgement on the picture (LiveHudJudgeCover), and until when the variant stays dropped.
+    na::fglive::CoverJudge cover;
+    uint64_t cover_barred_until = 0; // presents
+    bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
+    na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
+    uint32_t known_skip = 0, known_run = 0, researches = 0;
 } g_live_hud;
 // hudfree/snapshot-before-interface active: the k-th draw into the shown picture in a recording is the first interface draw (-1 = off).
 std::atomic<int64_t> g_live_snapshot_k{-1};
@@ -825,8 +871,11 @@ void live_hud_redraw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall
             na::eventlog::Emit("fg_hud", "FIRST SUCCESS HUD-free draw recorded (sheet state 0x%X from the %s; %s background; render target restored)",
                                resolved.state, resolved.source, blended ? "copied" : "no");
         }
-        snprintf(g_live_hud.method, sizeof g_live_hud.method, "hudfree/sheet-redraw: the HUD-free picture by running the game's final draw again%s",
-                 blended ? " (over its background)" : "");
+        if (g_live_hud.variant == static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene))
+            snprintf(g_live_hud.method, sizeof g_live_hud.method, "%s", na::fglive::HudVariantName(na::fglive::HudVariant::SheetAfterScene));
+        else
+            snprintf(g_live_hud.method, sizeof g_live_hud.method, "hudfree/sheet-redraw: the HUD-free picture by running the game's final draw again%s",
+                     blended ? " (over its background)" : "");
     } catch (...) {}
 }
 // hudfree/snapshot-before-interface: just before the first interface draw on the shown picture (its bound render target, so in
@@ -928,6 +977,20 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         if (g_live_hud.retired[i].second <= g_live_hud.presents) g_live_hud.retired.erase(g_live_hud.retired.begin() + static_cast<std::ptrdiff_t>(i)); else ++i;
     if (shown && !live_hud_is_shown(shown)) { g_live_hud.shown[2] = g_live_hud.shown[1]; g_live_hud.shown[1] = g_live_hud.shown[0]; g_live_hud.shown[0] = shown; }
     if (!g_live_hud.learned) return false;
+    if (g_live_hud.cover_drop) { // judged on the picture: not an interface. Real frames only; looked for again later.
+        g_live_hud.cover_drop = false;
+        na::present::NoteHudRelearn();
+        g_live_hud.frames_without_copy = g_live_hud.frames_without_final = 0;
+        g_live_hud.learned = 0;
+        g_live_hud.variant = 0;
+        g_live_hud.refused = false;
+        g_live_hud.cover_barred_until = g_live_hud.presents + 1800;
+        g_live_hud.learn_after = g_live_hud.presents + 600;
+        snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
+                 double(g_live_hud.cover.last_share) * 100.0);
+        snprintf(g_live_hud.method, sizeof g_live_hud.method, "none: HUD not separable, real frames only");
+        return true;
+    }
     const bool copied = sheet_copies != g_live_hud.copies_at_present;
     g_live_hud.copies_at_present = sheet_copies;
     const bool final_seen = g_live_hud.attempts_at_present != 0;
@@ -2603,7 +2666,7 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 // (FSR_RCAS_DENOISE) so flat noisy areas are not amplified. Runs on the DLAA
 // result before the game's tonemap and HUD, in a Reinhard-compressed copy of the
 // HDR values (RCAS expects 0..1), expanded back afterwards. 100 is RCAS at full strength
-// (0 stops); 0 skips the pass. Gain doubles every 50 shader units up to 150 (2x standard).
+// (0 stops); 0 skips the pass. The displayed slider tops out at 150 shader units (2.6x base detail gain).
 struct RcasPass {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
@@ -2611,94 +2674,10 @@ struct RcasPass {
     UINT inc = 0;
     bool tried = false, ok = false;
 } g_rcas;
-// Depth awareness (Cort 2026-11-04): RCAS's lobe eases off at depth edges (a relative 1/z
-// jump to a 4-neighbour), so silhouettes do not get bright outlines. Without depth it is
-// neutral. (The clarity term tried in 7eb7adb was removed at Cort's request: it haloed.)
-constexpr char kRcasHlsl[] = R"(
-Texture2D<float4> t_in : register(t0);
-Texture2D<float>  t_depth : register(t1);
-RWTexture2D<float4> u_out : register(u0);
-cbuffer C : register(b0) {
-    float gain; uint w; uint h; float open;
-    uint has_depth; uint reversed; uint dw; uint dh;
-};
-float3 fwd(float3 x) { x = max(x, 0.0); return x / (1.0 + x); }
-float3 inv(float3 t) { t = min(t, 0.99990); return t / (1.0 - t); }
-float3 tap(int2 p) { p = clamp(p, int2(0, 0), int2(w - 1, h - 1)); return fwd(t_in[p].rgb); }
-float min3(float a, float b, float c) { return min(a, min(b, c)); }
-float max3(float a, float b, float c) { return max(a, max(b, c)); }
-// Depth as a quantity that grows towards the camera for both conventions (reversed: d; standard:
-// 1 - d; both affine in 1/z), compared relatively: an edge heuristic, not a metric distance.
-float dlin(int2 q) { q = clamp(q, int2(0, 0), int2(dw - 1, dh - 1)); const float d = t_depth[q]; return reversed != 0 ? d : 1.0 - d; }
-float rel(float a, float b) { return abs(a - b) / max(max(a, b), 1e-7); }
-int2 to_depth(float2 full) { return int2(full * float2(dw, dh) / float2(w, h)); }
-
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= w || id.y >= h) return;
-    int2 p = int2(id.xy);
-    //    b
-    //  d e f
-    //    h
-    float3 b = tap(p + int2(0, -1)), d = tap(p + int2(-1, 0)), e = tap(p), f = tap(p + int2(1, 0)), hh = tap(p + int2(0, 1));
-    float alpha = t_in[p].a;
-    // Depth edge (relative 1/z jump to any 4-neighbour of the depth texel): 0 flat .. 1 edge.
-    float edge = 0;
-    if (has_depth != 0) {
-        const int2 q = to_depth(float2(p) + 0.5);
-        const float z = dlin(q);
-        const float r = max(max(rel(dlin(q + int2(1, 0)), z), rel(dlin(q - int2(1, 0)), z)),
-                            max(rel(dlin(q + int2(0, 1)), z), rel(dlin(q - int2(0, 1)), z)));
-        edge = smoothstep(0.01, 0.04, r);
-    }
-    // Luma times 2 (FSR1) for noise detection.
-    float bL = b.b * 0.5 + (b.r * 0.5 + b.g), dL = d.b * 0.5 + (d.r * 0.5 + d.g), eL = e.b * 0.5 + (e.r * 0.5 + e.g);
-    float fL = f.b * 0.5 + (f.r * 0.5 + f.g), hL = hh.b * 0.5 + (hh.r * 0.5 + hh.g);
-    float nz = 0.25 * bL + 0.25 * dL + 0.25 * fL + 0.25 * hL - eL;
-    float range = max3(max3(bL, dL, eL), fL, hL) - min3(min3(bL, dL, eL), fL, hL);
-    nz = saturate(abs(nz) / max(range, 1e-6));
-    nz = -0.5 * nz + 1.0;
-    float3 mn4 = min(min(min(b, d), f), hh), mx4 = max(max(max(b, d), f), hh);
-    float2 peakC = float2(1.0, -1.0 * 4.0);
-    float3 hitMin = min(mn4, e) / max(4.0 * mx4, 1e-6);
-    float3 hitMax = (peakC.x - max(mx4, e)) / (4.0 * mn4 + peakC.y);
-    float3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = max(-3.0 / 16.0, min(max3(lobeRGB.r, lobeRGB.g, lobeRGB.b), 0.0));
-    lobe *= nz;
-    lobe *= lerp(1.0, 0.35, edge);
-    // Strength (Cort 2026-11-04: the same rate over the whole slider): RCAS at 100 % adds
-    // g1 = 4a/(1-4a) times (centre - cross mean); the slider multiplies that gain, doubling it
-    // every 50 % (x1/4 at 0+, x1 at 100 %, x4 at 200 %), and the lobe is solved back from it,
-    // so it stays below 1/4 (finite) at any strength. 100 % is RCAS unchanged.
-    if (gain != 1.0) {
-        const float a1 = -lobe, g = gain * 4.0 * a1 / (1.0 - 4.0 * a1);
-        lobe = -g / (4.0 * (1.0 + g));
-    }
-    float rcpL = 1.0 / (4.0 * lobe + 1.0);
-    float3 o = (lobe * b + lobe * d + lobe * hh + lobe * f + e) * rcpL;
-    // Soft halo control (the idea of separate soft bright/dark overshoot limits is from
-    // bacondither's Adaptive-sharpen, BSD-2; this is our own formulation): where the centre lies
-    // inside its cross's range (an edge or gradient, where halos form), overshoot beyond that
-    // range is compressed smoothly towards a small ceiling, tighter for bright halos (4 % of the
-    // local range) than dark ones (6 %). A centre that is itself the local peak or trough is
-    // fine detail and keeps up to half the range. Flat areas are untouched. Per channel, in the
-    // compressed 0..1 domain RCAS works in. Above 100 % the ceilings open up with the extra
-    // strength (open 0..1), reaching eight times the range at 200 %. Half the range (the earlier top)
-    // held the whole slider to about twice the unsharpened fine detail on WWII p37752, with 100 %
-    // reading as "almost like 0-25 %" (Cort 2026-11-10); the ceilings were the limiter, not the gain,
-    // depth easing or the noise term. 100 % and below are unchanged.
-    {
-        const float x = open;
-        const float3 lo = min(mn4, e), hi = max(mx4, e), rng = hi - lo;
-        const float3 peak = saturate(step(mx4, e) + step(e, mn4));
-        const float top = max(0.5, 8.0 * x);
-        const float3 kb = rng * lerp(0.04 + 7.96 * x, top, peak) + 1e-6, kd = rng * lerp(0.06 + 7.94 * x, top, peak) + 1e-6;
-        const float3 ov = max(o - hi, 0.0), un = max(lo - o, 0.0);
-        o = o - ov + ov * kb / (kb + ov);
-        o = o + un - un * kd / (kd + un);
-    }
-    u_out[p] = float4(inv(o), alpha);
-})";
+// The RCAS pass names remain as internal host entry points for both render paths.
+constexpr char kRcasHlsl[] =
+#include "rcas_edge_shader.inc"
+;
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
     if (pass.tried) return pass.ok;
@@ -2714,8 +2693,14 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
     p[0].DescriptorTable.NumDescriptorRanges = 2;
     p[0].DescriptorTable.pDescriptorRanges = r;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants.Num32BitValues = 8;
-    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    p[1].Constants.Num32BitValues = 12;
+    D3D12_STATIC_SAMPLER_DESC point_clamp{};
+    point_clamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    point_clamp.AddressU = point_clamp.AddressV = point_clamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    point_clamp.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    point_clamp.MaxAnisotropy = 1;
+    point_clamp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &point_clamp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
@@ -2735,7 +2720,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
     pass.ok = true;
     return true;
 }
-// RCAS from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
+// NeuralAlias sharpening from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
 // depth: optional R32_FLOAT dw x dh, NON_PIXEL_SHADER_RESOURCE (same picture, any size).
 bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
                    DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, RcasPass& pass = g_rcas)
@@ -2765,17 +2750,27 @@ bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resou
     l->SetPipelineState(pass.pso.Get());
     l->SetComputeRootDescriptorTable(0, gh);
     const uint32_t pc = (std::min)(percent, na::settings::kMaxRcasStrength);
-    // Preserve the standard range. Ease the extra 30% detail gain into the upper third
-    // of the displayed slider, reaching 2.6x standard at the existing 100% stop.
-    const float upper = pc > 100 ? static_cast<float>(pc - 100) / 50.0f : 0.0f;
-    const float gain = std::exp2((static_cast<float>(pc) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
-    const float open = 0.5f * upper;  // the extra gain uses the same halo limits as before
-    const float con = gain, limit = open;
-    uint32_t c[8] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh};
-    std::memcpy(&c[0], &con, 4);
-    std::memcpy(&c[3], &limit, 4);
-    l->SetComputeRoot32BitConstants(1, 8, c, 0);
-    l->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+    const float halo_opening = pc > 100 ? static_cast<float>(pc - 100) / 100.0f : 0.0f;
+    const float color_strength = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const auto detail_strength = na::settings::ClarityDetailStrength(pc);
+    const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
+    const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f)
+                            * (1.0f + 0.30f * upper * upper);
+    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxRcasStrength;
+    const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                       fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
+    float max_output = D3D12_FLOAT32_MAX;
+    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) max_output = 65504.0f;
+    if (fmt == DXGI_FORMAT_R11G11B10_FLOAT) max_output = 64512.0f;
+    uint32_t constants[12] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0,
+                              unorm ? 1u : 0u, 0, 0};
+    std::memcpy(&constants[0], &max_output, sizeof(max_output));
+    std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
+    std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
+    std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
+    std::memcpy(&constants[11], &wide_strength, sizeof(wide_strength));
+    l->SetComputeRoot32BitConstants(1, 12, constants, 0);
+    l->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     return true;
 }
 
@@ -3062,6 +3057,7 @@ bool dlss_on()
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
+    na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     {
         static unsigned said = 0;
@@ -5329,14 +5325,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // submitted right before this list; the flow pairs with the frame the camera
     // history pairs with. Any failure leaves this frame camera-only.
     // Flow works on the whole colour at DLAA size; upscaled frames stay camera-only for now.
-    // Measured motion (no camera) takes NVIDIA's vectors first too (Cort 2026-11-28: NVIDIA's optical
-    // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
+    // When DLSS needs measured motion, it prefers NVIDIA's vectors. FSR uses the AMD search.
+    // With a compatible NVIDIA ticket, compute_flow reads that grid in place
     // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
     // or corner frame, engine missing or latched off), the AMD search runs as before.
     // An upscaled frame (the world drawn small, Layer2) is measured on its own small picture, exactly as
     // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
     // camera-only, as before.
-    if (flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
+    const bool fsr = na::dlss::UsingFsr316();
+    if (!fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
         na::j2::flow::Source fs;
         fs.color = color.Get();
@@ -5631,6 +5628,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
                 const char* why = frame.engine_grid ? "" :
+                    fsr ? "FSR selects AMD optical flow" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
                     color_msaa ? "the scene colour is multisampled" :
@@ -5644,6 +5642,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
                     last_why = why; last_change = g.frame;
                     if (!why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                    else if (fsr) na::eventlog::Emit("flow_engine", "api=dx12 FSR selects AMD optical flow for measured motion");
                     else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
                 }
             }
@@ -5954,6 +5953,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     e.hdr = is_float_color(cf);
     e.depth_inverted = reversed;
+    if (fsr && cam.valid) na::fsr316::SetPerspective(e, cam.view_proj_current_row);
     g.stats.depth_reversed = reversed;
     e.auto_exposure = true;
     {
@@ -6129,7 +6129,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
         // frame the new one is shown, and the next mode's feature is started now, right after this Evaluate.
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
-        if (!evaluated && fold_shown != na::fold::Mode::Off) {
+        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        if (!evaluated && fold_shown != na::fold::Mode::Off && !na::dlss::UpscalerSwitchPending()) {
             g_fold.pass.hand.Refuse(fold_shown);
             fold_why("DLSS did not accept the folded picture");
             na::eventlog::Emit("fold", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",
@@ -6146,6 +6147,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
         na::fg::EvalInputs fin{};
+        fin.engine_frame = g.frame;
         fin.depth = e.depth;
         fin.motion = e.motion;
         fin.render_w = e.render_w;
@@ -6161,8 +6163,27 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.mv_jittered = e.mv_jittered ? 1u : 0u;
         fin.reset = e.reset ? 1u : 0u;
         fin.reset_reason = !e.reset ? 0u : (measured_cut ? 1u : 2u);
+        fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
+        fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
         na::fg::OnEvaluate(l, fin);
+    }
+    if (evaluated && na::nr::WantsInputs()) {
+        // Neural Rendering on the route where NeuralAlias adds DLSS: the depth and motion DLSS just used
+        // (NVIDIA's model needs no camera). Copied on this list, published when it is submitted.
+        na::nr::EvalInputs nin{};
+        nin.depth = e.depth;
+        nin.motion = e.motion;
+        nin.render_w = e.render_w;
+        nin.render_h = e.render_h;
+        nin.out_w = e.out_w;
+        nin.out_h = e.out_h;
+        nin.mv_scale_x = e.mv_scale_x;
+        nin.mv_scale_y = e.mv_scale_y;
+        nin.mv_low_res = e.mv_display_res ? 0u : 1u;
+        nin.depth_inverted = e.depth_inverted ? 1u : 0u;
+        nin.reset = e.reset ? 1u : 0u;
+        na::nr::OnEvaluate(l, nin);
     }
     {   // Cort saw a flash of colour bars at a switch to Performance (f98ae48c) and the log held nothing
         // about that moment: every frame from a switch on, for a short while, says what DLSS was given.
@@ -9185,6 +9206,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                   g_small.applied_jitter_epoch != g_small.final_jitter.Epoch();
         e.hdr = separate_scene?is_float_color(e.color->GetDesc().Format):hdr;
         e.depth_inverted = d.reversed;
+        if (na::dlss::UsingFsr316()) na::fsr316::SetPerspective(e, d.vp_cur);
         e.auto_exposure = true;
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
@@ -9740,11 +9762,16 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     run<4?"not taken: fewer than 4 draws in the run":"copied at its first draw of each frame while the capture runs (hud_sheet_before_prev)");
                 // Live Frame Generation: the same frame, judged by the shape rule (core/live_frame_gen.hpp),
                 // which also needs the write to the shown picture to be a draw that can be run again.
-                bool live_found=false;
+                bool live_found=false,live_late=false;
                 if(live_fg_on()){
                     na::fglive::Sheet learned;na::fglive::Snapshot snap;
                     const auto variant=na::fglive::ChooseHudVariant(g_trace.frame,shown,shown_size.ow,shown_size.oh,&learned,&snap);
-                    live_found=variant==na::fglive::HudVariant::SheetRedraw;
+                    bool late=variant==na::fglive::HudVariant::SheetAfterScene; // the sheet also carries the scene
+                    const char* late_why=nullptr;
+                    if(late&&!learned.edge_visible){late=false;late_why="a copy or compute pass fills the picture right before its interface draws, after earlier interface-like draws in the same command list";}
+                    if(late){std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
+                        if(g_live_hud.presents<g_live_hud.cover_barred_until){late=false;late_why="what was separated as interface covered most of the screen, so it is not an interface (looked for again later)";}}
+                    live_found=variant==na::fglive::HudVariant::SheetRedraw||late;
                     // The proof of the sheet's state at the final draw needs the HUD run and the final draw in
                     // one recording (core/live_frame_gen.hpp ResolveSheetState): the shape must show it.
                     const char* same_list_why=nullptr;
@@ -9756,7 +9783,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                             if(op.list!=fin.list||op.recording!=fin.recording)same_list_why="the HUD is drawn in another command list than the final draw (not supported: its state there cannot be proven)";
                             break;
                         }
-                        if(same_list_why)live_found=false;
+                        if(same_list_why){if(late)late_why=same_list_why;live_found=false;late=false;}
                     }
                     // hudfree/snapshot-before-interface when the frame has no separate sheet (or its sheet's state cannot be proven) but
                     // draws its interface straight onto the shown picture.
@@ -9765,7 +9792,17 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     const bool snapshot=!live_found&&snap.verdict==na::fglive::SnapshotVerdict::Found;
                     std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
                     ++g_live_hud.learn_attempts;
-                    g_live_hud.variant=static_cast<uint32_t>(live_found?na::fglive::HudVariant::SheetRedraw:snapshot?na::fglive::HudVariant::Snapshot:na::fglive::HudVariant::None);
+                    if(!live_found&&!snapshot&&(g_live_hud.learn_attempts<=3||g_live_hud.learn_attempts%10==0)){ // the shape that fitted no variant, in full (as native11/hud_free.cpp)
+                        char shape[300];
+                        na::fglive::ShapeSheet(g_trace.frame,learned,shown,shape,sizeof shape);
+                        char* order=std::strstr(shape," order{"); // two lines: the event log cuts long ones
+                        if(order)*order++=0;
+                        na::eventlog::Emit("hud_shape","attempt=%llu sheet_verdict=%d snapshot_verdict=%d %s",(unsigned long long)g_live_hud.learn_attempts,int(learned.verdict),int(snap.verdict),shape);
+                        if(order)na::eventlog::Emit("hud_shape","attempt=%llu %s",(unsigned long long)g_live_hud.learn_attempts,order);
+                        na::fglive::ShapeTail(g_trace.frame,shown,learned.sheet,9,shape,sizeof shape);
+                        na::eventlog::Emit("hud_shape","attempt=%llu shown=%ux%u last_writes: %s",(unsigned long long)g_live_hud.learn_attempts,shown_size.ow,shown_size.oh,shape);
+                    }
+                    g_live_hud.variant=static_cast<uint32_t>(live_found?(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw):snapshot?na::fglive::HudVariant::Snapshot:na::fglive::HudVariant::None);
                     g_live_snapshot_k.store(snapshot?int64_t(snap.draws_before):-1,std::memory_order_release);
                     if(snapshot){
                         for(auto& c:g_live_hud.counts)c={};
@@ -9788,20 +9825,29 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"none: HUD not separable, real frames only");
                     }else{
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
-                        snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(na::fglive::HudVariant::SheetRedraw));
+                        snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
+                        if(late){
+                            const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
+                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0);g_live_hud.researches=0;
+                            g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
+                        }
+                        if(late){g_live_hud.cover.Reset();snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (%u interface draws)",na::fglive::SheetAfterSceneWhy(learned),learned.run);}
                     }
-                    if(!live_found){ // both variants' reasons in the verdict
+                    if(!live_found){ // every variant's reason in the verdict
                         const size_t n=strlen(g_live_hud.verdict);
-                        snprintf(g_live_hud.verdict+n,sizeof g_live_hud.verdict-n,"; interface on the shown picture: %s",na::fglive::SnapshotWhy(snap.verdict));
+                        snprintf(g_live_hud.verdict+n,sizeof g_live_hud.verdict-n,"; interface on the shown picture: %s; over the scene: %s",na::fglive::SnapshotWhy(snap.verdict),
+                                 late_why?late_why:na::fglive::SheetAfterSceneWhy(learned));
                     }
-                    na::eventlog::Emit("fg_hud","learn attempt %llu: %s sheet=#%llu run=%u other=%u final_op=%zu -> %s",
-                        (unsigned long long)g_live_hud.learn_attempts,live_found?"variant hudfree/sheet-redraw":"no variant",(unsigned long long)learned.sheet,learned.run,learned.other,learned.final_op,
-                        g_live_hud.verdict);
+                    na::eventlog::Emit("fg_hud","learn attempt %llu: %s sheet=#%llu run=%u other=%u other_in_run=%u run_start=%zu final_op=%zu -> %s",
+                        (unsigned long long)g_live_hud.learn_attempts,live_found?(late?"variant hudfree/sheet-after-scene":"variant hudfree/sheet-redraw"):"no variant",(unsigned long long)learned.sheet,learned.run,learned.other,
+                        learned.other_after,learned.run_start,learned.final_op,g_live_hud.verdict);
+                    live_late=live_found&&late;
                     }
                 }
                 g_trace.armed.store(false);g_capture_frame_record.store(false,std::memory_order_release);
                 g_trace.recs.clear();g_trace.frame.clear();
                 g_hud_sheet_taken.store(false,std::memory_order_release);
+                g_hud_sheet_late.store(live_late,std::memory_order_release);
                 g_hud_sheet_id.store(live_found||(capture_armed&&sheet&&run>=4)?sheet:0,std::memory_order_release);
                 g_record_stage=3;
                 return;
@@ -9897,12 +9943,12 @@ bool Paused() { return g.paused.load(); }
 bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
-                      uint32_t slot, bool reversed)
+                      uint32_t slot, bool reversed, uint32_t depth_w, uint32_t depth_h)
 {
     // This route is exclusive with translated J2. Its caller serializes
     // recording and retires a slot before replacing its descriptors.
     static auto* pass = new RcasPass;
-    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, w, h, reversed, device, *pass);
+    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
 }
 bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt)
@@ -10926,6 +10972,50 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 
 void SetLiveFrameGeneration(bool on) { g_live_fg.store(on, std::memory_order_release); }
 
+uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+{
+    using na::fglive::SplitSearch;
+    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
+    std::lock_guard<std::mutex> lock(g_live_hud.m);
+    if (!g_live_hud.learned || g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) return kCoverShow;
+    if (g_live_hud.cover_drop) return kCoverDropped;
+    auto& split = g_live_hud.split;
+    if (split.state == SplitSearch::State::Trying) {
+        bool decided = false;
+        const uint32_t tried = split.skip;
+        const auto step = split.Feed(interface_px, total_px, frames, &decided);
+        g_hud_sheet_skip.store(split.skip, std::memory_order_release);
+        if (decided)
+            na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
+                               split.trials, tried, split.run, double(split.last_share) * 100.0, double(split.limit) * 100.0,
+                               step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", split.skip);
+        if (step == SplitSearch::Step::Fail) {
+            ++g_live_hud.cover.dropped;
+            g_live_hud.cover.last_share = split.last_share;
+            g_live_hud.cover_drop = true;
+            na::eventlog::Emit("fg_hud", "hudfree/sheet-after-scene dropped by the picture: no copy point inside the run of %u draws leaves an interface over less than %.0f%% of the screen",
+                               split.run, double(split.limit) * 100.0);
+            return kCoverDropped;
+        }
+        if (step == SplitSearch::Step::Show) { g_live_hud.known_skip = split.skip; g_live_hud.known_run = split.run; g_live_hud.cover.Reset(); }
+        return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
+    }
+    if (!g_live_hud.cover.Feed(interface_px, total_px, frames)) return kCoverShow;
+    if (++g_live_hud.researches <= 2) { // the layout changed under a settled split: look again before giving up
+        na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
+                           split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
+        split.Start(split.run);
+        g_hud_sheet_skip.store(split.skip, std::memory_order_release);
+        return kCoverHold;
+    }
+    g_live_hud.cover_drop = true;
+    na::eventlog::Emit("fg_hud", "hudfree/sheet-after-scene dropped by the picture: the separated layer covered %.0f%% of the screen for %u frames in a row, after %u searches for a copy point "
+                       "(an interface leaves most of the screen alone); judged %llu frames, dropped %llu times",
+                       double(g_live_hud.cover.last_share) * 100.0, g_live_hud.cover.need, g_live_hud.researches, static_cast<unsigned long long>(g_live_hud.cover.judged),
+                       static_cast<unsigned long long>(g_live_hud.cover.dropped));
+    return kCoverDropped;
+}
+
 ID3D12Resource* LiveHudFree(const char** why)
 {
     thread_local char t_why[112];
@@ -10949,6 +11039,8 @@ LiveHudStats GetLiveHudStatsAnyApi()
     s.grabs = s.redraws = s.submitted = h.pictures;
     s.skipped = h.skipped;
     s.relearns = h.relearns;
+    s.cover_judged = h.cover_judged; s.cover_dropped = h.cover_dropped; s.cover_share = h.cover_share;
+    s.split_state = h.split_state; s.split_skip = h.split_skip; s.split_run = h.split_run; s.split_trials = h.split_trials;
     strncpy_s(s.verdict, h.verdict, _TRUNCATE);
     strncpy_s(s.last_skip, h.last_skip, _TRUNCATE);
     strncpy_s(s.method, h.method, _TRUNCATE);
@@ -10973,6 +11065,8 @@ LiveHudStats GetLiveHudStats()
         strncpy_s(s.method, g_live_hud.method, _TRUNCATE);
         s.submitted = g_live_hud.submitted;
         s.relearns = g_live_hud.relearns;
+        s.cover_judged = g_live_hud.cover.judged; s.cover_dropped = g_live_hud.cover.dropped; s.cover_share = g_live_hud.cover.last_share;
+        s.split_state = static_cast<uint32_t>(g_live_hud.split.state); s.split_skip = g_live_hud.split.skip; s.split_run = g_live_hud.split.run; s.split_trials = g_live_hud.split.trials;
         size_t used = 0;
         for (const auto& w : g_live_hud.whys) {
             if (!w.n || used + 140 >= sizeof s.skip_counts) break;

@@ -41,6 +41,7 @@
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fg/preset_profile.hpp"
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/fold_shading.hpp"
@@ -160,6 +161,32 @@ LitVertex vs_lightmap(uint id : SV_VertexID) {
     return v;
 }
 float4 ps_world_uv(LitVertex v) : SV_Target { return float4(v.surface, .25, 1); }
+struct WorldMrt { float4 color : SV_Target0; float4 material : SV_Target1; uint tag : SV_Target3; };
+WorldMrt ps_world_mrt(LitVertex v) {
+    WorldMrt r;
+    r.color = ps_world_uv(v);
+    r.material = float4(.25, .5, .75, 1);
+    r.tag = 0x12345678u;
+    return r;
+}
+Texture2D<float4> material_mrt : register(t8);
+Texture2D<uint> tag_mrt : register(t9);
+WorldMrt ps_world_mrt_bad(LitVertex v) {
+    WorldMrt r = ps_world_mrt(v);
+    r.tag = v.p.x > 500 ? r.tag : 0;
+    return r;
+}
+float4 ps_world_mrt_consumer(LitVertex v) : SV_Target {
+    uint w, h;
+    scaled_scene.GetDimensions(w, h);
+    int3 p = int3(uint2(v.surface * float2(w, h)), 0);
+    float4 scene = scaled_scene.Load(p);
+    // The perimeter can be outside the geometry and contains only the clears.
+    if (any(abs(v.surface - .5) > float2(.28,.16))) return scene;
+    float4 material = material_mrt.Load(p);
+    return (abs(material.z - .75) < .02 && tag_mrt.Load(p) == 0x12345678u)
+        ? scene : float4(1, 0, 0, 1);
+}
 // Reads a full-size picture of the frame at 0..1 of its own size; its pixel position is used for a faint
 // dither only. Given the corner copy it reads the wrong place.
 float4 ps_world_surface_read(LitVertex v) : SV_Target {
@@ -284,6 +311,8 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 }
 
 struct Game {
+    bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    ComPtr<ID3D11RenderTargetView> world_material, world_tag;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGISwapChain> swap;
@@ -376,11 +405,17 @@ bool MakeTargets(Game& g)
         d.Format = DXGI_FORMAT_R32_TYPELESS;
         d.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
     }
+    if (g.world_uav) {
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        d.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
+        depth_view.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    }
     if (FAILED(g.device->CreateTexture2D(&d, nullptr, &g.depth)) ||
-        FAILED(g.device->CreateDepthStencilView(g.depth.Get(), g.shader_depth ? &depth_view : nullptr, &g.dsv))) return false;
+        FAILED(g.device->CreateDepthStencilView(g.depth.Get(), (g.shader_depth || g.world_uav) ? &depth_view : nullptr, &g.dsv))) return false;
     d.Format = g.padded_hdr ? DXGI_FORMAT_R16G16B16A16_TYPELESS : kSceneFormat;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     D3D11_RENDER_TARGET_VIEW_DESC rv{};
+    if (g.world_uav) d.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
     rv.Format = g.padded_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : kSceneFormat;
     rv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
@@ -571,10 +606,17 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
     UploadCamera(c, g, no_pose ? na::camera::Matrix{} : MainVp(frame), true);
     ID3D11RenderTargetView* rt = g.on_screen ? g.back_rtv.Get() : g.color_rtv.Get();
     ID3D11RenderTargetView* layers[2] = {g.layer_rtv.Get(), g.layer2_rtv.Get()};
-    if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
+    ID3D11RenderTargetView* mrt[]{rt, g.world_material.Get(), nullptr, g.world_tag.Get()};
+    if (g.world_mrt) c->OMSetRenderTargets(4, mrt, g.dsv.Get());
+    else if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
     else c->OMSetRenderTargets(1, &rt, g.dsv.Get());
     const float clear[4] = {0.1f, 0.2f, 0.3f, 1.f};
     c->ClearRenderTargetView(rt, clear);
+    if (g.world_mrt) {
+        constexpr float empty[4]{};
+        c->ClearRenderTargetView(g.world_material.Get(), empty);
+        c->ClearRenderTargetView(g.world_tag.Get(), empty);
+    }
     c->ClearDepthStencilView(g.dsv.Get(), g.shader_depth ? D3D11_CLEAR_DEPTH : D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
     Viewport(c, g.w, g.h);
     if (g.names && g.ps_map) { // the names fixture: one depth-tested map draw (the objects after it fail the depth test)
@@ -624,6 +666,10 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
                 c1->PSSetConstantBuffers1(0, 1, &ring, &first, &count);
                 c1->VSSetConstantBuffers1(2, 1, &ring, &first, &count);
             }
+        }
+        if (g.world_mrt_shared_depth && i == 20) {
+            mrt[0] = nullptr;
+            c->OMSetRenderTargets(4, mrt, g.dsv.Get());
         }
         SetObject(c, g, i);
         if (replay_mesh && i == 39) {
@@ -1350,7 +1396,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             staging.Format = DXGI_FORMAT_R24G8_TYPELESS; staging.BindFlags = 0; staging.Usage = D3D11_USAGE_STAGING; staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(game.device->CreateTexture2D(&staging,nullptr,&stencil_snapshot))) return 1;
         }
-        auto ps_world = Compile("ps_world_uv", "ps_5_0");
+        auto ps_world = Compile(game.world_mrt ? "ps_world_mrt" : "ps_world_uv", "ps_5_0");
         auto vs_world = Compile("vs_world_uv", "vs_5_0");
         game.vs.Reset();
         if (!ps_world || !vs_world ||
@@ -1377,8 +1423,71 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         strip_desc.Height = 64;
         if (FAILED(game.device->CreateTexture2D(&strip_desc, nullptr, &color_strip))) return 1;
     }
+    ComPtr<ID3D11ShaderResourceView> mrt_reads[2];
+    ComPtr<ID3D11PixelShader> mrt_consumer;
+    if (game.world_mrt) {
+        D3D11_TEXTURE2D_DESC ext{};
+        game.color->GetDesc(&ext);
+        ext.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        for (unsigned i = 0; i < 2; ++i) {
+            ext.Format = i == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_UINT;
+            ComPtr<ID3D11Texture2D> texture;
+            auto& rtv = i == 0 ? game.world_material : game.world_tag;
+            if (FAILED(game.device->CreateTexture2D(&ext, nullptr, &texture)) ||
+                FAILED(game.device->CreateRenderTargetView(texture.Get(), nullptr, &rtv)) ||
+                FAILED(game.device->CreateShaderResourceView(texture.Get(), nullptr, &mrt_reads[i]))) return 1;
+        }
+        const auto code = Compile("ps_world_mrt_consumer", "ps_5_0");
+        if (!code || FAILED(game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                           &mrt_consumer))) return 1;
+    }
+    // Exercise native writes after the last world draw and before the proved reader.
+    enum class WorldWrite { None, ClearFloat, ClearUint, Dispatch, DispatchIndirect, Pixel, Deferred };
+    WorldWrite world_write = WorldWrite::None;
+    ComPtr<ID3D11UnorderedAccessView> world_uav;
+    ComPtr<ID3D11ComputeShader> paint;
+    ComPtr<ID3D11PixelShader> paint_pixel;
+    ComPtr<ID3D11Buffer> dispatch_args;
+    ComPtr<ID3D11CommandList> deferred_write;
+    if (game.world_uav) {
+        constexpr char cs[] = "RWTexture2D<float4> dst : register(u0); [numthreads(8,8,1)] "
+                              "void main(uint3 id : SV_DispatchThreadID) { dst[id.xy] = float4(.25,0,0,1); }";
+        constexpr char pixel_program[] = "RWTexture2D<float4> dst : register(u1); "
+                              "void main(float4 pos : SV_Position) { dst[uint2(pos.xy)] = float4(.25,0,0,1); }";
+        ComPtr<ID3DBlob> code, pixel_code;
+        if (FAILED(D3DCompile(pixel_program, sizeof pixel_program, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &pixel_code, nullptr)) ||
+            FAILED(game.device->CreatePixelShader(pixel_code->GetBufferPointer(), pixel_code->GetBufferSize(), nullptr, &paint_pixel)) ||
+            FAILED(game.device->CreateUnorderedAccessView(game.color.Get(), nullptr, &world_uav)) ||
+            FAILED(D3DCompile(cs, sizeof cs, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, nullptr)) ||
+            FAILED(game.device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &paint))) return 1;
+        const UINT groups[]{(game.w + 7) / 8, (game.h + 7) / 8, 1};
+        D3D11_BUFFER_DESC args{};
+        args.ByteWidth = sizeof groups;
+        args.Usage = D3D11_USAGE_DEFAULT;
+        args.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+        D3D11_SUBRESOURCE_DATA initial{groups, 0, 0};
+        const HRESULT args_hr = game.device->CreateBuffer(&args, &initial, &dispatch_args);
+        if (FAILED(args_hr)) {
+            std::printf("FAIL indirect dispatch arguments: 0x%08x\n", unsigned(args_hr));
+            return 1;
+        }
+        ComPtr<ID3D11DeviceContext> deferred;
+        const HRESULT deferred_hr = game.device->CreateDeferredContext(0, &deferred);
+        if (FAILED(deferred_hr)) {
+            std::printf("FAIL deferred UAV context: 0x%08x\n", unsigned(deferred_hr));
+            return 1;
+        }
+        const float color[]{.25f, 0, 0, 1};
+        deferred->ClearUnorderedAccessViewFloat(world_uav.Get(), color);
+        const HRESULT record_hr = deferred->FinishCommandList(FALSE, &deferred_write);
+        if (FAILED(record_hr)) {
+            std::printf("FAIL deferred UAV write recording: 0x%08x\n", unsigned(record_hr));
+            return 1;
+        }
+    }
     uint64_t scene_pixels = 0;
-    unsigned sample_ordinal = 0;
+    unsigned sample_ordinal = 0, mrt_wrong = 0;
+    bool deliberately_bad_mrt = false;
     auto frame = [&](bool show, bool overwrite_post = false) {
         Pump();
         if (swap_context) {
@@ -1390,6 +1499,33 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         if (stencil_write) game.ctx->OMSetDepthStencilState(stencil_write.Get(), reference);
         auto* ctx = game.ctx.Get();
         Scene(ctx, game, 0);
+        if (world_write == WorldWrite::ClearFloat) {
+            const float value[4]{.25f, 0, 0, 1};
+            ctx->ClearUnorderedAccessViewFloat(world_uav.Get(), value);
+        } else if (world_write == WorldWrite::ClearUint) {
+            const UINT zero[4]{};
+            ctx->ClearUnorderedAccessViewUint(world_uav.Get(), zero);
+        } else if (world_write == WorldWrite::Dispatch || world_write == WorldWrite::DispatchIndirect) {
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->CSSetShader(paint.Get(), nullptr, 0);
+            ctx->CSSetUnorderedAccessViews(0, 1, world_uav.GetAddressOf(), nullptr);
+            if (world_write == WorldWrite::DispatchIndirect) ctx->DispatchIndirect(dispatch_args.Get(), 0);
+            else ctx->Dispatch((game.w + 7) / 8, (game.h + 7) / 8, 1);
+            ID3D11UnorderedAccessView* unbound = nullptr;
+            ctx->CSSetUnorderedAccessViews(0, 1, &unbound, nullptr);
+            ctx->CSSetShader(nullptr, nullptr, 0);
+        } else if (world_write == WorldWrite::Pixel) {
+            ctx->OMSetRenderTargetsAndUnorderedAccessViews(1, decoy_rtv.GetAddressOf(), nullptr, 1, 1, world_uav.GetAddressOf(), nullptr);
+            Viewport(ctx, game.w, game.h);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx->VSSetShader(post.Get(), nullptr, 0);
+            ctx->PSSetShader(paint_pixel.Get(), nullptr, 0);
+            ctx->Draw(4, 0);
+            ID3D11UnorderedAccessView* unbound = nullptr;
+            ctx->OMSetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 1, 1, &unbound, nullptr);
+        } else if (world_write == WorldWrite::Deferred) {
+            ctx->ExecuteCommandList(deferred_write.Get(), FALSE);
+        }
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         ctx->VSSetShader(post.Get(), nullptr, 0);
         auto* rt = decoy_rtv.Get();
@@ -1410,8 +1546,16 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 ctx->OMSetRenderTargets(1, post_target.GetAddressOf(), nullptr);
                 Viewport(ctx, game.w, game.h);
                 ctx->PSSetShaderResources(slot, 1, &view);
-                ctx->PSSetShader(ps.Get(), nullptr, 0);
+                if (mrt_consumer) {
+                    ID3D11ShaderResourceView* inputs[]{mrt_reads[0].Get(), mrt_reads[1].Get()};
+                    ctx->PSSetShaderResources(8, 2, inputs);
+                }
+                ctx->PSSetShader(mrt_consumer ? mrt_consumer.Get() : ps.Get(), nullptr, 0);
                 ctx->Draw(4, 0);
+                if (mrt_consumer) {
+                    ID3D11ShaderResourceView* empty[2]{};
+                    ctx->PSSetShaderResources(8, 2, empty);
+                }
                 if (overwrite_post) ctx->ClearRenderTargetView(post_target.Get(), black);
                 ctx->OMSetRenderTargets(1, decoy_rtv.GetAddressOf(), nullptr);
                 Viewport(ctx, d.Width, d.Height);
@@ -1460,9 +1604,12 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                     return red;
                 };
                 if (live_world) {
-                    const int expected = 127; // the middle of the screen, at every size the world is drawn in
-                    displayed = read_red(2) == 255 && read_red(1) < 100 && read_red(3) < 100 &&
-                        std::abs(read_red(game.w/2, game.h/2) - expected) < 18;
+                    const int expected = world_write == WorldWrite::None ? 127 : world_write == WorldWrite::ClearUint ? 0 : 64;
+                    const int hud = read_red(2), left = read_red(1), right = read_red(3);
+                    const int center = read_red(game.w/2, game.h/2);
+                    displayed = hud == 255 && left < 100 && right < 100 && std::abs(center - expected) < 18;
+                    if (game.world_mrt && !deliberately_bad_mrt && !displayed && mrt_wrong++ < 3)
+                        std::printf("MRT screen mismatch: center=%d expected=%d HUD=%d edges=%d/%d\n", center, expected, hud, left, right);
                     if (check_native_strip) {
                         const UINT x = game.w / 2, y = game.h / 2 - 32;
                         const D3D11_BOX strip{x,y,0,x+1,y+64,1};
@@ -1541,7 +1688,37 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
             expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
         }
-        expect(!wrong_small, "no smaller picture of the plain world came out wrong");
+        expect(!wrong_small, "no smaller picture of the world came out wrong");
+        if (game.world_mrt) {
+            for (unsigned level : {1u, 2u, 3u}) {
+                const double area = double(dimensions[level]) * consumer.height[level] / (game.w * game.h);
+                expect(invocations[0] && std::abs(double(invocations[level]) / invocations[0] - area) < .04,
+                       "multiple render targets reduce raster work and reach the native lighting reader");
+            }
+            game.world_mrt_shared_depth = true;
+            na::settings::Get().j2_fold_mode.store(1);
+            expect(small_pictures(1, 180, 4) == 4,
+                   "a companion-only batch can share the scene depth and reach native lighting");
+            game.world_mrt_shared_depth = false;
+            deliberately_bad_mrt = true;
+            const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
+            if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
+                                                             &game.ps_scene_main))) return 1;
+            // Only the auxiliary output changes. A check of DLSS's input alone would approve this.
+            na::settings::Get().j2_fold_mode.store(2);
+            using RouteState = na::native11::WorldRouteStatus::State;
+            const auto start = na::native11::WorldRoute().small_frames;
+            for (unsigned i = 0; i < 180; ++i) {
+                frame(true);
+                const auto status = na::native11::WorldRoute();
+                if (status.state == RouteState::Held && status.why == na::native11::WorldHold::PictureCheck) break;
+            }
+            const auto status = na::native11::WorldRoute();
+            expect(status.small_frames > start && status.state == RouteState::Held &&
+                   status.why == na::native11::WorldHold::PictureCheck,
+                   "Referee rejects a reduced G-buffer whose error only appears in the final lighting pass");
+            return g_failed ? 1 : 0;
+        }
         measure = false;
         expect(dimensions[0] == game.w && dimensions[0] > dimensions[1] && dimensions[1] > dimensions[3] &&
             dimensions[3] > dimensions[2], "native, Quality, Balanced and Performance have four actual raster resolutions");
@@ -1672,6 +1849,14 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         na::settings::Get().j2_fold_mode.store(2);
         wrong_small = 0;
         expect(small_pictures(2, 240, 4) == 4 && !wrong_small, "with that draw gone, another level brings the smaller picture back");
+        if (game.world_uav) {
+            for (const auto write : {WorldWrite::ClearFloat, WorldWrite::ClearUint, WorldWrite::Dispatch,
+                                     WorldWrite::DispatchIndirect, WorldWrite::Pixel, WorldWrite::Deferred}) {
+                world_write = write;
+                expect(small_pictures(2, 100, 4) == 4,
+                       "native UAV writes after the last small draw reach the displayed picture");
+            }
+        }
         for (unsigned level : {1u, 2u, 3u}) {
             const double grid = double(dimensions[level])*consumer.height[level] / (game.w*game.h);
             expect(invocations[0] && std::abs(double(invocations[level])/invocations[0] - grid) < .04,
@@ -2552,7 +2737,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         (argc > 1 && std::strcmp(argv[1], "--lit-role-trial") == 0);
     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
     const bool world_measured = !std::strcmp(arg1, "--world-measured");
-    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_measured || !std::strcmp(arg1, "--world-post");
+    const bool world_uav = !std::strcmp(arg1, "--world-uav");
+    const bool world_mrt = !std::strcmp(arg1, "--world-mrt");
+    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
     // counts delivered frames from its first call and asks for set-up inside that call.
@@ -2574,7 +2761,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool fg_names = names_arg != nullptr;
     const bool names_t2 = fg_names && std::strstr(names_arg, "-t2") != nullptr;
     const float names_pan = !fg_names ? 0.f : std::strstr(names_arg, "-slow") ? 1.5f : std::strstr(names_arg, "-fast") ? 16.f : 5.f;
-    const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
+    // --fg-x3-model[-menu]: x3 runs, the player picks the other Frame Gen model (with -menu: while the Home menu is
+    // open, closed again some seconds later), Frame Generation is made again and must keep running: no frame may
+    // stall (Call of Duty WWII 0bd0894b, 2026-12-02: the picture stopped 6 frames after the first use of the new model).
+    const int fg_model_case = !std::strcmp(arg1, "--fg-x3-model") ? 1 : !std::strcmp(arg1, "--fg-x3-model-menu") ? 2 : 0;
+    const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
     // shared fold pass, the waiting period with DLAA on screen).
@@ -2620,6 +2811,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         !set(L"j2", L"camera", (camera_off_start || fg_x2 || adaptive || rotating_lights || fold_measured || overlay_level >= 0) ? L"0" : L"2") ||
         (fg_x2 && (!set(L"fg", L"live", L"1") || !set(L"fg", L"search_path", fg_folder))) ||
         (GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) && !set(L"present", L"dx11_proxy", L"0")) ||
+        // As every package with Frame Generation installs it: the game's DX11 chain presented through our D3D12 queue.
+        (GetEnvironmentVariableW(L"NA_TEST_PROXY_ON", nullptr, 0) && (!set(L"present", L"dx11_proxy", L"1") || !set(L"fg", L"live", L"1"))) ||
 
         !na::host::StartFromIni(GetModuleHandleW(nullptr), ini_name.c_str(), "NATIVE DX11 TEST")) return 1;
     na::host::WaitForObserveInstall();
@@ -2634,7 +2827,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     Game g;
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
-    if (fg_x2_hdr) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
@@ -2662,6 +2855,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool depth_reads = depth_warp || depth_debug || (argc > 1 && std::strcmp(argv[1], "--depth-reads") == 0);
     g.shader_depth = depth_reads;
 #if defined(NA_TEST_NATIVE_DLAA)
+    g.world_uav = world_uav;
+    g.world_mrt = world_mrt;
     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
 #endif
@@ -2876,6 +3071,17 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             na::native_d3d11::FoldStatus(fs11, sizeof fs11);
             return std::string(fs11).find(std::string("On screen: ") + fold_name) != std::string::npos;
         };
+        if (fg_model_case) {
+            // By default the driver's settings are not written from a test. NA_TEST_REAL_MODEL=1: the request really goes to
+            // the driver's per-application entry of this test program, so NVIDIA's runtime really loads the other model.
+            const bool real_model = GetEnvironmentVariableW(L"NA_TEST_REAL_MODEL", nullptr, 0) != 0;
+            na::fg::preset::SetTestStore(!real_model);
+            if (GetEnvironmentVariableW(L"NA_TEST_NR", nullptr, 0)) st.nr_enabled.store(1);
+            std::printf("  model change fixture: %s, back buffer %s, Neural Rendering %s\n", real_model ? "the driver entry is really written" : "driver entry not written (request counted as stored)",
+                        g.back_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "FP16 (HDR)" : "8-bit", st.nr_enabled.load() ? "on" : "off");
+            st.fg_multiplier.store(3);
+            st.fg_model.store(na::fglive::kModelFast);
+        }
         bool asked = false;
         static std::atomic<ULONGLONG> last_frame_at{GetTickCount64()};
         std::thread([] { // a frame that never returns: say where everything stood, then stop
@@ -2887,6 +3093,67 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 ExitProcess(3);
             }
         }).detach();
+        if (fg_model_case) {
+            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until it is applied;
+            // 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            int phase = 0, phase_frame = 0;
+            uint64_t shown_at_change = 0, shown_before_change = 0;
+            ULONGLONG worst_after = 0, worst_before = 0;
+            int failures_hr = 0;
+            for (int frame = 0; frame < 2400 && phase < 4; ++frame) {
+                last_frame_at.store(GetTickCount64());
+                const ULONGLONG t0 = GetTickCount64();
+                Pump();
+                Scene(g.ctx.Get(), g, frame);
+                Post(g.ctx.Get(), g, true);
+                const HRESULT phr = g.swap->Present(0, 0);
+                if (phr != S_OK) { if (!failures_hr) std::printf("  frame %d: Present returned 0x%08X\n", frame, unsigned(phr)); ++failures_hr; }
+                const ULONGLONG took = GetTickCount64() - t0;
+                if (took > 200) std::printf("  frame %d (phase %d) took %llu ms\n", frame, phase, took);
+                const auto pr = na::present::GetStats();
+                const auto model = na::present::GetFrameGenModel();
+                if (phase == 0) {
+                    worst_before = (std::max)(worst_before, took);
+                    if (pr.generated_shown >= 60) {
+                        shown_before_change = pr.generated_shown;
+                        if (fg_model_case == 2) na::overlay::SetOpen(true);
+                        na::present::SetFrameGenModel(na::fglive::kModelQuality);
+                        std::printf("  frame %d: Quality asked for after %llu generated pictures%s\n", frame, static_cast<unsigned long long>(pr.generated_shown),
+                                    fg_model_case == 2 ? " (Home menu open)" : "");
+                        phase = 1; phase_frame = frame;
+                    }
+                } else if (phase == 1) {
+                    if (model.state == 2) { std::printf("  frame %d: model applied (%d frames after it was asked for)\n", frame, frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                    else if (model.state == 3 || frame - phase_frame > 900) { std::printf("  frame %d: model not applied, state=%u why=\"%s\"\n", frame, model.state, model.why); break; }
+                } else if (phase == 2) {
+                    if (frame - phase_frame >= 240) { na::overlay::SetOpen(false); std::printf("  frame %d: Home menu closed\n", frame); phase = 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                } else if (phase == 3) {
+                    worst_after = (std::max)(worst_after, took);
+                    if (pr.generated_shown >= shown_at_change + 200) phase = 4;
+                    else if (frame - phase_frame > 900) break;
+                }
+            }
+            Sleep(300);
+            const auto pr = na::present::GetStats();
+            const auto fs = na::fg::GetStats();
+            const auto lv = na::present::GetLiveStats();
+            const auto model = na::present::GetFrameGenModel();
+            std::printf("x3 with a model change (%s): phase reached %d of 4, generated before %llu, at the change %llu, now %llu; worst frame before %llu ms, after %llu ms; "
+                        "Present failures %d; model state %u; fg \"%s\"; waiting \"%s\"\n",
+                        fg_model_case == 2 ? "menu open" : "menu closed", phase, static_cast<unsigned long long>(shown_before_change),
+                        static_cast<unsigned long long>(shown_at_change), static_cast<unsigned long long>(pr.generated_shown),
+                        worst_before, worst_after, failures_hr, model.state, fs.reason, lv.waiting);
+            expect(shown_before_change >= 60, "x3 ran before the model change");
+            expect(model.state == 2, "the model change was applied with no restart");
+            expect(phase == 4, "Frame Generation runs again after the model change (200 more generated pictures)");
+            expect(worst_after < 1000, "no frame stalls after the model change");
+            expect(failures_hr == 0, "every Present the game makes succeeds");
+            expect(pr.device_hr == S_OK, "no device removal");
+            DeleteFileW(ini.c_str());
+            std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: x3 keeps running through a model change\n", g_failed);
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
+        }
         for (int frame = 0; frame < 400; ++frame) {
             last_frame_at.store(GetTickCount64());
             const ULONGLONG t0 = GetTickCount64();
@@ -4081,6 +4348,27 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const char* draws = std::strstr(menu_status, "menu{draws=");
     expect(na::overlay::GetStats().open && draws && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= 8 &&
            std::strstr(draws, " failures=0}") != nullptr, "Home is composited repeatedly on native DX11 without failures");
+    {
+        // The glass menu's frosted glass needs the game's picture on this route: the game's context
+        // copies the back buffer into a second shared image before each menu draw.
+        const unsigned long long draws_before = std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10);
+        na::overlay::SetGlassMenu(true);
+        for (unsigned i = 0; i < 30; ++i) { // the change of menu waits for the earlier menu's draws to finish
+            Scene(g.ctx.Get(), g, frame++);
+            Post(g.ctx.Get(), g, true);
+            expect(SUCCEEDED(g.swap->Present(0, 0)), "native Present with Home open and the game's picture handed to the menu");
+            Pump();
+        }
+        na::on12::FormatStatus(menu_status, sizeof menu_status);
+        std::printf("%s\nglass menu frames drawn: %llu\n", menu_status, static_cast<unsigned long long>(na::overlay::GlassMenuFrames()));
+        draws = std::strstr(menu_status, "menu{draws=");
+        const char* pictures = draws ? std::strstr(draws, "game_pictures=") : nullptr;
+        expect(draws && pictures && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= draws_before + 8 &&
+               std::strtoull(pictures + std::strlen("game_pictures="), nullptr, 10) >= 8 && std::strstr(draws, " failures=0}") != nullptr,
+               "the game's picture is handed to the menu on native DX11, frame after frame, without failures");
+        expect(g.device->GetDeviceRemovedReason() == S_OK, "the game's device is still there after the menu read its picture");
+        na::overlay::SetGlassMenu(false);
+    }
     SendMessageW(g.wnd, WM_KEYDOWN, VK_HOME, 1);
     g.swap->Present(0, 0);
     expect(!na::overlay::GetStats().open, "Home closes on the native swap chain");

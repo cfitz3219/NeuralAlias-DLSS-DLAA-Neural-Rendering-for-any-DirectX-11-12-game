@@ -1,5 +1,6 @@
 #include "host_dx12/nr/sl_consumer.hpp"
 #include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/nr/queue_trace.hpp"
 #include <atomic>
 namespace na::nr::native {
@@ -252,7 +253,7 @@ void SetRegion(NVSDK_NGX_Parameter* p,const char* name,const FgRegion& r) {
     for(int i=0;i<4;++i){snprintf(key,sizeof(key),"DLSSNR.%sSubrect%s",name,ends[i]);p->Set(key,values[i]);}
 }
 bool MakeFeature(ID3D12GraphicsCommandList* list,ID3D12Device* device,const Runtime& rt,
-    FgContract& f,uint32_t mode,std::shared_ptr<Feature>& feature) {
+    FgContract& f,uint32_t mode,const Look& look,std::shared_ptr<Feature>& feature) {
     auto& n=*feature; n.rt=rt; n.w=f.color.region.width; n.h=f.color.region.height; n.mode=mode;
     n.device=device;n.format=f.hudless.resource->GetDesc().Format;
     n.model=settings::Get().nr_model.load();
@@ -267,7 +268,8 @@ bool MakeFeature(ID3D12GraphicsCommandList* list,ID3D12Device* device,const Runt
     p->Set("Width",n.w);p->Set("Height",n.h);p->Set("OutWidth",n.w);p->Set("OutHeight",n.h);
     p->Set("DLSSNR.Width",n.w);p->Set("DLSSNR.Height",n.h);p->Set("DLSSNR.Enabled",1u);
     p->Set("DLSSNR.Hint.Render.Preset",n.model==1?1u:2u);p->Set("DLSSNR.UseAutoMask",1u);
-    p->Set("DLSSNR.UICorrection",0u);p->Set("DLSSNR.Style",0u);
+    p->Set("DLSSNR.UICorrection",0u);
+    look.Apply(p);
     return Good(reinterpret_cast<CreateFn>(rt.create_feature)(list,18,p,&n.handle)) && n.handle;
 }
 void CopyRegion(ID3D12GraphicsCommandList* list,ID3D12Resource* source,FgSurface dest) {
@@ -565,17 +567,17 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     const auto fmt=f.hudless.resource->GetDesc().Format;
     const uint32_t mode=f.hdr ? (fmt==DXGI_FORMAT_R16G16B16A16_FLOAT?2u:1u):0u;
     if(mode==1 && fmt!=DXGI_FORMAT_R10G10B10A2_UNORM){Reason("Neural Rendering needs a supported HDR encoding.");return false;}
+    const Look look = ReadLook(settings::Get());
     if(!ctx->feature || ctx->feature->w!=f.color.region.width || ctx->feature->h!=f.color.region.height ||
         ctx->feature->mode!=mode || ctx->feature->format!=fmt || ctx->feature->device.Get()!=device.Get() ||
         ctx->feature->model!=settings::Get().nr_model.load()) {
         packet->feature=std::make_shared<Feature>();
         packet->feature->core=core;
-        if(!MakeFeature(list,device.Get(),runtime,f,mode,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
+        if(!MakeFeature(list,device.Get(),runtime,f,mode,look,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
         ctx->feature=packet->feature;
     } else packet->feature=ctx->feature;
-    auto& n=*packet->feature; auto* p=n.params;const auto& st=settings::Get();
-    const uint64_t signature=st.nr_intensity.load() | (uint64_t(st.nr_structure.load())<<8) |
-        (uint64_t(st.nr_tone.load())<<16) | (uint64_t(st.nr_skin.load())<<24) | (uint64_t(st.nr_paper_white.load())<<32);
+    auto& n=*packet->feature; auto* p=n.params;
+    const uint64_t signature = look.Signature();
     // A skipped real image or changed reconstruction settings invalidates NR's
     // temporal history even when the game's own FG history did not reset.
     n.reset=n.reset || signature!=n.signature || f.frame_id-n.last_frame!=1;
@@ -591,18 +593,17 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     }
     if(packet->queries && packet->timestamps)list->EndQuery(packet->queries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
     CompositionSurface original{f.hudless.resource,f.hudless.region.x,f.hudless.region.y};
-    if(mode && !packet->input.Record(list,false,original,nullptr,nullptr,n.color.Get(),mode,static_cast<float>(st.nr_paper_white.load())))return false;
+    if(mode && !packet->input.Record(list,false,original,nullptr,nullptr,n.color.Get(),mode,static_cast<float>(look.paper_white)))return false;
     p->Set("DLSSNR.Color",mode?n.color.Get():f.hudless.resource);p->Set("DLSSNR.Depth",f.depth.resource);
     p->Set("DLSSNR.MVec",f.motion.resource);p->Set("DLSSNR.Output",n.nr.Get());p->Set("DLSSNR.Reset",n.reset||f.reset?1u:0u);
     p->Set("DLSSNR.DepthInverted",f.depth_inverted);p->Set("DLSSNR.MVecScaleX",f.motion_x*n.w);p->Set("DLSSNR.MVecScaleY",f.motion_y*n.h);
-    p->Set("DLSSNR.Intensity",st.nr_intensity.load()/100.f);p->Set("DLSSNR.LocalStructureStrength",st.nr_structure.load()/100.f);
-    p->Set("DLSSNR.LocalToneStrength",st.nr_tone.load()/100.f);p->Set("DLSSNR.SkinStructureStrength",st.nr_skin.load()/100.f);
+    look.Apply(p);
     const FgRegion compact{0,0,n.w,n.h,15};SetRegion(p,"Color",mode?compact:f.hudless.region);
     SetRegion(p,"Depth",f.depth.region);SetRegion(p,"MVec",f.motion.region);SetRegion(p,"Output",compact);
     if(!Good(reinterpret_cast<EvaluateFn>(n.rt.evaluate_feature)(list,n.handle,p,nullptr))){n.reset=true;ctx->feature.reset();Reason("Neural Rendering pre-FG evaluation failed.");return false;}
     n.reset=false;n.last_frame=f.frame_id;++status.evaluates;
     Barrier(list,n.nr.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    const bool converted=!mode || packet->output.Record(list,true,original,n.nr.Get(),n.color.Get(),n.enhanced.Get(),mode,static_cast<float>(st.nr_paper_white.load()));
+    const bool converted=!mode || packet->output.Record(list,true,original,n.nr.Get(),n.color.Get(),n.enhanced.Get(),mode,static_cast<float>(look.paper_white));
     const auto alpha=declared?(f.alpha.resource?f.alpha:f.ui):FgSurface{};
     const auto composition_mode=alpha.resource?(f.alpha.resource?UiComposition::AlphaRed:UiComposition::UiAlpha):
         (declared && declared->preserve_additive_ui?UiComposition::AdditiveResidual:UiComposition::EqualPixels);

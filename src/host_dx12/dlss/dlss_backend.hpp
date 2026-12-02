@@ -45,6 +45,8 @@
 
 #include <d3d12.h>
 
+#include "core/upscaler_choice.hpp"
+
 #include <cstdint>
 
 namespace abundance {
@@ -146,6 +148,10 @@ struct EvalDesc {
     bool mv_jittered = false;    // motion includes the jitter delta
     bool mv_display_res = false; // motion is at output resolution (MVLowRes off)
     bool auto_exposure = false;  // let DLSS compute exposure (ignored when exposure given)
+    // Perspective defaults for camera-free reconstruction. A source with measured projection
+    // data supplies its actual finite planes and vertical FOV (radians).
+    float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
+    bool infinite_depth = false;
 };
 
 // Returns nullptr when the description is usable, else a plain-language reason.
@@ -168,6 +174,36 @@ bool FromFrame(const abundance::Frame& f, const FrameResources& r, Quality q, Ev
 // Our own NGX instance on `device` (games with no DLSS of their own). Needs a
 // build with the NGX static library (NA_HAVE_NGX_LIB); otherwise returns false
 // with a reason. `data_path` is a writable folder for NGX logs/cache.
+bool UsingFsr316();
+bool Fsr316GenerationAvailable();
+
+// ---- DLSS | FSR 3.1: the player's choice (core/upscaler_choice.hpp) -----------------------------
+// The family asked for ([j2] upscaler). Before the backend starts it decides what InitOwn starts.
+// While our own DLSS or FSR runs, a different usable family is switched to WITH NO RESTART. The old
+// family keeps rebuilding the picture while NVIDIA's runtime is started ahead on a thread of its own
+// (towards DLSS) and while Frame Generation / Neural Rendering still hold their work (the hold probe).
+// Then Evaluate refuses frames (records nothing) for the moment it takes the graphics card to finish
+// the old family's last uses, lets the old family go and starts the other on the same device. A switch that cannot
+// be made within kUpscalerSwitchGiveUpMs is called off with its reason in the log; a family that
+// fails to start is given up for this run and the one that worked is started again.
+constexpr uint64_t kUpscalerSwitchGiveUpMs = 2500;
+void SetUpscalerWanted(na::upscaler::Family family);
+// A switch was asked for and is not made yet (Evaluate returns false meanwhile: not a failure).
+bool UpscalerSwitchPending();
+// NVIDIA's other products (Frame Generation by DLSS, Neural Rendering) must not run: FSR is the family
+// in use or a switch is on its way.
+bool NvidiaProductsHeld();
+// True while something outside this module still holds work made with the family in use.
+void SetUpscalerHoldProbe(bool (*holds)());
+struct UpscalerMenu {
+    bool offered = false;      // the choice exists here (our own DLSS / FSR, card known)
+    bool dlss_offered = false, fsr_offered = false;
+    na::upscaler::Family family = na::upscaler::Family::Dlss; // in use now
+    bool pending = false;
+};
+UpscalerMenu GetUpscalerMenu();
+// Tests: the facts InitOwn would read from the card and the folder.
+void SetUpscalerFactsForTests(const na::upscaler::Facts* facts);
 bool InitOwn(ID3D12Device* device, const wchar_t* data_path);
 // Route B live Frame Generation: one extra folder NVIDIA's runtime searches (read-only) for its
 // feature files (nvngx_dlssg.dll), given to our own NGX instance at start-up. Empty = none.

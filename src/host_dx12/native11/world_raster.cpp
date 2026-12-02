@@ -1,5 +1,7 @@
+#include <cstdio>
 #include "world_raster.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/raster_color_format.hpp"
 #include <d3d11_3.h>
 #include <d3dcompiler.h>
 #include <algorithm>
@@ -33,6 +35,14 @@ Result ps(Vertex v) {
     r.s = stencil.Load(at).y;
 #endif
     return r;
+}
+#ifndef COLOR_TYPE
+#define COLOR_TYPE float4
+#endif
+Texture2D<COLOR_TYPE> attachment : register(t3);
+COLOR_TYPE ps_color(Vertex v) : SV_Target {
+    uint w, h; attachment.GetDimensions(w,h);
+    return attachment.Load(int3(min(uint2(v.uv * float2(w,h)), uint2(w-1,h-1)), 0));
 }
 // The stencil SRV exposes its value in the green component. One fixed-function
 // write-mask pass per bit works on devices without shader stencil reference export.
@@ -96,14 +106,25 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
   depth->GetDesc(&dv);
   const auto df = Formats(dv.Format);
-  if (!df.base || c.Width != d.Width || c.Height != d.Height || w >= c.Width ||
-      h >= c.Height || c.ArraySize != 1 || d.ArraySize != 1 ||
-      c.MipLevels != 1 || d.MipLevels != 1 || c.SampleDesc.Count != 1 ||
-      d.SampleDesc.Count != 1 ||
-      cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
-      dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || dv.Flags ||
-      c.Usage != D3D11_USAGE_DEFAULT || d.Usage != D3D11_USAGE_DEFAULT ||
-      (c.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || c.MiscFlags || d.MiscFlags)
+  // Which property has no small twin, by name, with the pictures as the game made them.
+  const char *why =
+      !df.base ? "depth format" :
+      c.Width != d.Width || c.Height != d.Height ? "colour and depth differ in size" :
+      w >= c.Width || h >= c.Height ? "the small size is not smaller" :
+      c.ArraySize != 1 || d.ArraySize != 1 ? "a picture with several layers" :
+      c.MipLevels != 1 || d.MipLevels != 1 ? "a picture with smaller copies of itself (mip levels)" :
+      c.SampleDesc.Count != 1 || d.SampleDesc.Count != 1 ? "several samples per pixel" :
+      cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ? "an unusual view" :
+      dv.Flags ? "a read-only depth view" :
+      c.Usage != D3D11_USAGE_DEFAULT || d.Usage != D3D11_USAGE_DEFAULT ? "an unusual memory kind" :
+      c.MiscFlags ? "the colour picture has special flags" :
+      d.MiscFlags ? "the depth picture has special flags" : nullptr;
+  std::snprintf(description_, sizeof description_,
+                "colour{format=%u view=%u %ux%u mips=%u layers=%u samples=%u usage=%u bind=0x%x misc=0x%x} depth{format=%u view=%u %ux%u mips=%u layers=%u samples=%u usage=%u bind=0x%x misc=0x%x}",
+                unsigned(c.Format), unsigned(cv.Format), c.Width, c.Height, c.MipLevels, c.ArraySize, c.SampleDesc.Count, unsigned(c.Usage), c.BindFlags, c.MiscFlags,
+                unsigned(d.Format), unsigned(dv.Format), d.Width, d.Height, d.MipLevels, d.ArraySize, d.SampleDesc.Count, unsigned(d.Usage), d.BindFlags, d.MiscFlags);
+  refusal_ = why ? why : "one of its own programs or pictures could not be made";
+  if (why)
     return false;
   const bool stencil = df.stencil != DXGI_FORMAT_UNKNOWN;
   bool stencil_export = false;
@@ -196,13 +217,30 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   native_height = c.Height;
   width = w;
   height = h;
+  const auto depth_views = [&](ID3D11Texture2D *texture,
+                               ComPtr<ID3D11ShaderResourceView> &z,
+                               ComPtr<ID3D11ShaderResourceView> &s) {
+    return ReadView(device.Get(), texture, df.depth, z) &&
+           (!stencil || ReadView(device.Get(), texture, df.stencil, s));
+  };
+  ComPtr<ID3D11ShaderResourceView> seed_rgba, seed_z, seed_s;
+  const bool read_native_color = (c.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+      ReadView(device.Get(), original_color.Get(), cv.Format, seed_rgba);
+  const bool read_native_depth = (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+      depth_views(original_depth.Get(), seed_z, seed_s);
+
+  // Sample the native textures directly when the views are available. Keep
+  // the compatible copies for resources created without shader-read access.
   ComPtr<ID3D11Texture2D> seed_color, seed_depth;
-  // A DSV-only resource cannot be sampled. Copy to a compatible typeless
-  // texture first.
   c.BindFlags = d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
   d.Format = df.base;
-  if (FAILED(device->CreateTexture2D(&c, nullptr, &seed_color)) ||
-      FAILED(device->CreateTexture2D(&d, nullptr, &seed_depth)))
+  if (!read_native_color &&
+      (FAILED(device->CreateTexture2D(&c, nullptr, &seed_color)) ||
+       !ReadView(device.Get(), seed_color.Get(), cv.Format, seed_rgba)))
+    return false;
+  if (!read_native_depth &&
+      (FAILED(device->CreateTexture2D(&d, nullptr, &seed_depth)) ||
+       !depth_views(seed_depth.Get(), seed_z, seed_s)))
     return false;
   c.Width = d.Width = w;
   c.Height = d.Height = h;
@@ -219,28 +257,30 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
     if (FAILED(device->CreateDepthStencilState(&state, &depth_only_state)))
       return false;
   }
-  // The common path never changes stencil. Leave the game's native stencil
-  // exactly as it is.
-  for (unsigned transfer = 0; transfer < (stencil ? 3u : 2u); ++transfer) {
-    const bool seed = transfer == 0, depth_only = transfer == 2;
+  // A depth-only batch must leave the game's native colour untouched.
+  // Stencil is restored only when a redirected draw could have changed it.
+  for (unsigned transfer = 0; transfer < 5; ++transfer) {
+    const bool seed = transfer == 0, write_color = transfer <= 2;
+    const bool write_stencil = stencil && (seed || transfer % 2 == 0);
+    if (!stencil && transfer && transfer % 2 == 0) continue;
     ComPtr<ID3D11DeviceContext> dc;
     if (FAILED(device->CreateDeferredContext(0, &dc)))
       return false;
-    auto *input_z = seed ? seed_depth.Get() : depth_.Get();
     ComPtr<ID3D11ShaderResourceView> rgba, z, s;
-    if (!ReadView(device.Get(), seed ? seed_color.Get() : color_.Get(),
-                  cv.Format, rgba) ||
-        !ReadView(device.Get(), input_z, df.depth, z) ||
-        (stencil && !ReadView(device.Get(), input_z, df.stencil, s)))
-      return false;
     if (seed) {
-      dc->CopyResource(seed_color.Get(), original_color.Get());
-      dc->CopyResource(seed_depth.Get(), original_depth.Get());
+      rgba = seed_rgba;
+      z = seed_z;
+      s = seed_s;
+      if (seed_color) dc->CopyResource(seed_color.Get(), original_color.Get());
+      if (seed_depth) dc->CopyResource(seed_depth.Get(), original_depth.Get());
+    } else if (!ReadView(device.Get(), color_.Get(), cv.Format, rgba) ||
+               !depth_views(depth_.Get(), z, s)) {
+      return false;
     }
     auto *dest = seed ? rtv_.Get() : color;
-    dc->OMSetRenderTargets(1, &dest, seed ? dsv_.Get() : depth);
-    dc->OMSetDepthStencilState(
-        depth_only ? depth_only_state.Get() : zstate.Get(), 0);
+    dc->OMSetRenderTargets(write_color ? 1 : 0, write_color ? &dest : nullptr,
+                           seed ? dsv_.Get() : depth);
+    dc->OMSetDepthStencilState(stencil && !write_stencil ? depth_only_state.Get() : zstate.Get(), 0);
     dc->RSSetState(rs.Get());
     const D3D11_VIEWPORT vp{
         0, 0, float(seed ? w : native_width), float(seed ? h : native_height),
@@ -252,7 +292,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
     ID3D11ShaderResourceView *views[]{rgba.Get(), z.Get(), s.Get()};
     dc->PSSetShaderResources(0, stencil ? 3 : 2, views);
     dc->Draw(3, 0);
-    if (bit_shader && !depth_only) {
+    if (bit_shader && write_stencil) {
       auto *dest_depth = seed ? dsv_.Get() : depth;
       dc->OMSetRenderTargets(0, nullptr, dest_depth);
       dc->ClearDepthStencilView(dest_depth, D3D11_CLEAR_STENCIL, 0, 0);
@@ -263,15 +303,20 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
         dc->Draw(3, 0);
       }
     }
-    auto &list = seed ? seed_ : depth_only ? restore_depth_only_ : restore_;
+    auto &list = seed ? seed_ : (write_color ? restore_ : restore_depth_)[write_stencil ? 1 : 0];
     if (FAILED(dc->FinishCommandList(FALSE, &list)))
       return false;
+  }
+  if (!stencil) {
+    restore_[1] = restore_[0];
+    restore_depth_[1] = restore_depth_[0];
   }
   na::eventlog::Emit("native11_world_transfer", "depth=%u stencil=%s",
                      unsigned(dv.Format),
                      !stencil         ? "none"
                      : stencil_export ? "shader_export"
                                       : "masked_copy");
+  refusal_ = "";
   return true;
 }
 
@@ -289,6 +334,82 @@ ID3D11DepthStencilView *WorldRaster::DepthView(UINT flags) {
       dsv_flags_[flags].Reset();
   }
   return dsv_flags_[flags].Get();
+}
+
+const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_w,
+                                    UINT native_h, UINT w, UINT h) {
+  ComPtr<ID3D11Texture2D> native;
+  if (!TextureOf(view, native)) return "not a 2D picture";
+  D3D11_TEXTURE2D_DESC desc{};
+  D3D11_RENDER_TARGET_VIEW_DESC rv{};
+  native->GetDesc(&desc);
+  view->GetDesc(&rv);
+  if (rv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || rv.Texture2D.MipSlice ||
+      desc.Width != native_w || desc.Height != native_h || desc.MipLevels != 1 ||
+      desc.ArraySize != 1 || desc.SampleDesc.Count != 1 ||
+      desc.Usage != D3D11_USAGE_DEFAULT || desc.MiscFlags)
+    return "unsupported extent, subresource or resource flags";
+
+  ComPtr<ID3D11Device> device;
+  native->GetDevice(&device);
+  UINT support = 0;
+  constexpr UINT transfer_support = D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_RENDER_TARGET;
+  if (FAILED(device->CheckFormatSupport(rv.Format, &support)) ||
+      (support & transfer_support) != transfer_support)
+    return "format cannot be loaded and drawn without conversion";
+
+  ComPtr<ID3D11ShaderResourceView> source, small_view;
+  ComPtr<ID3D11Texture2D> copy, low;
+  const bool direct = (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+                      ReadView(device.Get(), native.Get(), rv.Format, source);
+  desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (!direct && (FAILED(device->CreateTexture2D(&desc, nullptr, &copy)) ||
+                  !ReadView(device.Get(), copy.Get(), rv.Format, source)))
+    return "could not prepare the native read";
+  desc.Width = w;
+  desc.Height = h;
+  desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &low)) ||
+      FAILED(device->CreateRenderTargetView(low.Get(), &rv, &low_)) ||
+      !ReadView(device.Get(), low.Get(), rv.Format, small_view))
+    return "could not prepare the reduced picture";
+
+  const char* integer_type = na::raster::IntegerValueType(rv.Format);
+  const D3D_SHADER_MACRO macros[]{{"COLOR_TYPE", integer_type ? integer_type : "float4"}, {nullptr, nullptr}};
+  ComPtr<ID3DBlob> vb, pb;
+  ComPtr<ID3D11VertexShader> vs;
+  ComPtr<ID3D11PixelShader> ps;
+  ComPtr<ID3D11RasterizerState> rs;
+  D3D11_RASTERIZER_DESC raster{};
+  raster.FillMode = D3D11_FILL_SOLID;
+  raster.CullMode = D3D11_CULL_NONE;
+  raster.DepthClipEnable = TRUE;
+  if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
+      FAILED(D3DCompile(program, sizeof program, nullptr, macros, nullptr, "ps_color", "ps_5_0", 0, 0, &pb, nullptr)) ||
+      FAILED(device->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &vs)) ||
+      FAILED(device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &ps)) ||
+      FAILED(device->CreateRasterizerState(&raster, &rs)))
+    return "could not prepare the transfer shaders";
+
+  for (bool seed : {true, false}) {
+    ComPtr<ID3D11DeviceContext> dc;
+    if (FAILED(device->CreateDeferredContext(0, &dc))) return "could not record transfers";
+    if (seed && copy) dc->CopyResource(copy.Get(), native.Get());
+    auto *target = seed ? low_.Get() : view;
+    auto *input = seed ? source.Get() : small_view.Get();
+    dc->OMSetRenderTargets(1, &target, nullptr);
+    dc->RSSetState(rs.Get());
+    const D3D11_VIEWPORT vp{0, 0, float(seed ? w : native_w), float(seed ? h : native_h), 0, 1};
+    dc->RSSetViewports(1, &vp);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    dc->VSSetShader(vs.Get(), nullptr, 0);
+    dc->PSSetShader(ps.Get(), nullptr, 0);
+    dc->PSSetShaderResources(3, 1, &input);
+    dc->Draw(3, 0);
+    if (FAILED(dc->FinishCommandList(FALSE, seed ? &seed_ : &restore_)))
+      return "could not finish recording transfers";
+  }
+  return nullptr;
 }
 
 namespace {

@@ -106,6 +106,19 @@ jobs:
         run: |
           ctest --test-dir build -C Release --output-on-failure -R host_menu_texture_test --timeout 120 2>&1 | Select-Object -Last 30
           exit $LASTEXITCODE
+      - name: Glass Home menu on the software device (draws it, clicks it, keeps the picture)
+        if: always()
+        shell: pwsh
+        run: |
+          ctest --test-dir build -C Release --output-on-failure -R host_glass_menu_test --timeout 180 --verbose 2>&1 | Select-Object -Last 40
+          exit $LASTEXITCODE
+      - name: Keep the glass menu picture for a person to look at
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: glass-menu-picture
+          path: build/tests/host/glass-menu*.ppm
+          if-no-files-found: warn
       - name: DLAA companion handoff on the software device (informational)
         shell: pwsh
         run: |

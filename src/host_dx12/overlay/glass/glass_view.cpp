@@ -1,0 +1,565 @@
+#include "glass_view.hpp"
+
+#include "core/upscaler_choice.hpp"
+
+#include <cstdio>
+
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#include <RmlUi/Core.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+namespace na::glass {
+namespace {
+
+template <typename T>
+bool Assign(T& slot, const T& value)
+{
+    if (slot == value) return false;
+    slot = value;
+    return true;
+}
+
+} // namespace
+
+bool View::Create(Rml::Context* context, const std::string& rml, std::string& error)
+{
+    Destroy();
+    context_ = context;
+    Rml::DataModelConstructor c = context->CreateDataModel("na");
+    if (!c) { error = "the menu's data model could not be created"; return false; }
+    if (auto row = c.RegisterStruct<LevelRow>()) {
+        row.RegisterMember("name", &LevelRow::name);
+        row.RegisterMember("offered", &LevelRow::offered);
+    }
+    c.RegisterArray<Rml::Vector<LevelRow>>();
+    if (auto row = c.RegisterStruct<DebugRow>()) {
+        row.RegisterMember("id", &DebugRow::id);
+        row.RegisterMember("label", &DebugRow::label);
+        row.RegisterMember("button", &DebugRow::button);
+        row.RegisterMember("on", &DebugRow::on);
+        row.RegisterMember("available", &DebugRow::available);
+    }
+    c.RegisterArray<Rml::Vector<DebugRow>>();
+    c.Bind("debug_capture", &debug_capture_);
+    c.Bind("debug_diagnose", &debug_diagnose_);
+    c.Bind("debug_note", &debug_note_);
+    c.Bind("debug_open", &debug_open_);
+    c.Bind("lod_can", &lod_can_);
+    c.Bind("lod_word", &lod_word_);
+    c.Bind("lod_text", &lod_text_);
+    // LOD Bias: the number is a button; pressing it opens a short list of totals (Cort's list).
+    if (auto row = c.RegisterStruct<LodOption>()) {
+        row.RegisterMember("x100", &LodOption::x100);
+        row.RegisterMember("text", &LodOption::text);
+    }
+    c.RegisterArray<Rml::Vector<LodOption>>();
+    c.RegisterArray<std::vector<int>>();
+    lod_options_ = {{0, "0"}, {100, "-1"}, {158, "-1.58"}, {200, "-2"}, {225, "-2.25"}};
+    c.Bind("lod_options", &lod_options_);
+    c.Bind("lod", &lod_);
+    c.Bind("lod_open", &lod_open_);
+    c.BindEventCallback("toggle_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        SetLodOpen(!lod_open_ && lod_can_);
+    });
+    c.BindEventCallback("pick_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !lod_open_ || !lod_can_) return;
+        const int v = args[0].Get<int>(-1);
+        SetLodOpen(false);
+        for (const LodOption& o : lod_options_) {
+            if (o.x100 != v) continue;
+            if (Assign(lod_, v) && model_) model_.DirtyVariable("lod");
+            SetLodText();
+            if (actions_.set_lod) actions_.set_lod(v);
+            return;
+        }
+    });
+    // A press anywhere outside the LOD number and its list puts the list away.
+    c.BindEventCallback("body_down", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
+        if (!lod_open_) return;
+        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode())
+            if (e->GetId() == "lodbox") return;
+        SetLodOpen(false);
+    });
+    c.Bind("enabled", &enabled_);
+    c.Bind("state", &state_);
+    c.Bind("word", &word_);
+    c.Bind("reason", &reason_);
+    c.Bind("levels", &levels_);
+    c.Bind("level", &level_);
+    c.Bind("level_word", &level_word_);
+    c.Bind("fg_offered", &fg_offered_);
+    c.Bind("fg_can", &fg_can_);
+    c.Bind("fg_count", &fg_count_);
+    c.Bind("fg_x3", &fg_x3_);
+    c.Bind("fg_model", &fg_model_);
+    c.Bind("dlss_model", &dlss_model_);
+    c.Bind("fg_model_note", &fg_model_note_);
+    c.Bind("nr_offered", &nr_offered_);
+    c.Bind("nr_can", &nr_can_);
+    c.Bind("nr_on", &nr_on_);
+    c.Bind("nr_model", &nr_model_);
+    c.Bind("upscaler_offered", &upscaler_offered_);
+    c.Bind("upscaler", &upscaler_);
+    c.Bind("dlss_offered", &dlss_offered_);
+    c.Bind("fsr_offered", &fsr_offered_);
+    c.Bind("fsr", &fsr_);
+    c.Bind("more_open", &more_open_);
+    c.Bind("jitter_name", &jitter_name_);
+    c.Bind("game", &game_);
+    // The slider writes here while it is dragged; the program is told at once so the picture follows.
+    c.BindFunc("sharpness",
+        [this](Rml::Variant& out) { out = sharpness_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(sharpness_);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            if (v == sharpness_) return;
+            sharpness_ = v;
+            sharpness_dirty_ = true;
+            if (actions_.set_sharpness) actions_.set_sharpness(v);
+        });
+    c.Bind("nr_hdr", &nr_hdr_);
+    c.Bind("nr_style", &nr_style_);
+    c.Bind("nr_style_count", &nr_style_count_);
+    c.Bind("nr_styles", &nr_styles_);
+    c.BindEventCallback("set_nr_style", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int i = args[0].Get<int>(-1);
+        if (i < 0 || i >= nr_style_count_ || i == nr_style_) return;
+        if (actions_.set_nr_style) actions_.set_nr_style(i);
+    });
+    c.BindFunc("nr_strength",
+        [this](Rml::Variant& out) { out = nr_strength_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(nr_strength_);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            if (v == nr_strength_) return;
+            nr_strength_ = v;
+            nr_strength_dirty_ = true;
+            if (actions_.set_nr_strength) actions_.set_nr_strength(v);
+        });
+    c.BindFunc("nr_paper_white",
+        [this](Rml::Variant& out) { out = nr_paper_white_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(nr_paper_white_);
+            if (v < 80) v = 80;
+            if (v > 1000) v = 1000;
+            if (v == nr_paper_white_ || !nr_hdr_) return; // greyed out on an SDR picture: it changes nothing there
+            nr_paper_white_ = v;
+            nr_paper_white_dirty_ = true;
+            if (actions_.set_nr_paper_white) actions_.set_nr_paper_white(v);
+        });
+    c.BindEventCallback("set_level", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int i = args[0].Get<int>(-1);
+        if (i < 0 || i >= static_cast<int>(levels_.size()) || !levels_[static_cast<size_t>(i)].offered) return;
+        if (actions_.set_level) actions_.set_level(i);
+    });
+    c.BindEventCallback("toggle_enabled", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.set_enabled) actions_.set_enabled(!enabled_);
+    });
+    // Frame Generation: Off, x2 or x3 (argument: generated pictures per rendered frame).
+    c.BindEventCallback("set_fg", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int n = args[0].Get<int>(-1);
+        if (n < 0 || n > 2 || n == fg_count_) return;
+        if (n > 0 && !fg_can_ && fg_count_ == 0) return; // switching off is always allowed
+        if (n == 2 && !fg_x3_) return;                  // greyed: the card makes one extra picture at most
+        if (actions_.set_frame_generation) actions_.set_frame_generation(n);
+    });
+    c.BindEventCallback("toggle_nr", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (!nr_on_ && !nr_can_) return; // switching off is always allowed
+        if (actions_.set_neural_rendering) actions_.set_neural_rendering(!nr_on_);
+    });
+    // Neural Rendering Models: Fast (0) or Quality (1).
+    c.BindEventCallback("set_nr_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 0 && m != 1) || m == nr_model_) return;
+        if (actions_.set_nr_model) actions_.set_nr_model(m);
+    });
+    // Frame Gen Models: Quality (2) or Fast (3).
+    c.BindEventCallback("set_fg_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 2 && m != 3) || m == fg_model_) return;
+        if (actions_.set_frame_gen_model) actions_.set_frame_gen_model(m);
+    });
+    // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
+    c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 255 && (m < 10 || m > 13)) || m == dlss_model_) return;
+        if (actions_.set_dlss_model) actions_.set_dlss_model(m);
+    });
+    // DLSS | FSR 3.1 (Cort 2026-12-02): every menu ducks under the bottom of the screen, the program switches
+    // while nothing of the menu is seen, and the strip slides back out with the other family's controls.
+    c.BindEventCallback("set_upscaler", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || swap_wanted_ >= 0) return;
+        const int family = args[0].Get<int>(-1);
+        if ((family != 0 && family != 1) || family == upscaler_) return;
+        if (family == 1 ? !fsr_offered_ : !dlss_offered_) return; // greyed out: not installed / not this card
+        swap_wanted_ = family;
+        swap_asked_at_ = Rml::GetSystemInterface()->GetElapsedTime();
+        swap_told_ = false;
+        SetMoreOpen(false);
+        if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
+    });
+    c.BindEventCallback("toggle_jitter", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.set_jitter_r2) actions_.set_jitter_r2(!jitter_r2_);
+    });
+    c.BindEventCallback("debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int id = args[0].Get<int>(-1);
+        for (const auto* rows : {&debug_capture_, &debug_diagnose_})
+            for (const DebugRow& r : *rows)
+                if (r.id == id && r.available && actions_.debug) { actions_.debug(id); return; }
+    });
+    c.BindEventCallback("toggle_debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (Assign(debug_open_, !debug_open_) && model_) model_.DirtyVariable("debug_open");
+        SetLodOpen(false);
+    });
+    c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        SetMoreOpen(!more_open_);
+    });
+    c.BindEventCallback("full_menu", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.open_full_menu) actions_.open_full_menu();
+    });
+    c.BindEventCallback("close", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (actions_.close) actions_.close();
+    });
+    model_ = c.GetModelHandle();
+    jitter_name_ = "R2";
+
+    document_ = context->LoadDocumentFromMemory(rml, "glass menu");
+    if (!document_) {
+        error = "the menu document did not load (see the RmlUi messages in the log)";
+        context->RemoveDataModel("na");
+        model_ = {};
+        return false;
+    }
+    document_->Show();
+    return true;
+}
+
+void View::Destroy()
+{
+    if (context_ && document_) {
+        document_->Close();
+        context_->Update();
+    }
+    if (context_ && model_) context_->RemoveDataModel("na");
+    document_ = nullptr;
+    model_ = {};
+    context_ = nullptr;
+    hl_left_ = hl_width_ = -1;
+    pointer_shown_ = false;
+    frosted_ = false;
+}
+
+void View::ResetHighlights()
+{
+    hl_left_ = hl_width_ = -1;
+    for (float* cache : {fg_hl_, fm_hl_, nm_hl_, ns_hl_, up_hl_}) cache[0] = cache[1] = -1;
+}
+
+// The swap between DLSS and FSR 3.1, one step per menu frame.
+void View::StepSwap(const Snapshot& s)
+{
+    if (swap_wanted_ < 0) return;
+    const double since = Rml::GetSystemInterface()->GetElapsedTime() - swap_asked_at_;
+    const na::upscaler::Swap stage = na::upscaler::SwapStage(since, swap_told_ && s.upscaler == swap_wanted_);
+    if (stage == na::upscaler::Swap::Down) return;
+    if (!swap_told_) {
+        // Out of sight: now the program is asked, so nothing is seen changing piece by piece.
+        swap_told_ = true;
+        if (actions_.set_upscaler) actions_.set_upscaler(swap_wanted_);
+        return;
+    }
+    if (stage != na::upscaler::Swap::Up) return;
+    // Back out with whatever the program now reports: the ordinary entrance, from the closed look.
+    swap_wanted_ = -1;
+    Opened();
+}
+
+void View::Opened()
+{
+    if (!document_) return;
+    // "snap" switches the transitions off, so the closed look is taken at once instead of animated towards.
+    document_->SetClass("snap", true);
+    if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
+    SetMoreOpen(false);
+    open_stage_ = 1;
+}
+
+void View::SetMoreOpen(bool open)
+{
+    if (Assign(more_open_, open) && model_) model_.DirtyVariable("more_open");
+    // More always opens on its own two cards; the Debug menu is one press further.
+    if (!open && Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
+    if (!open) SetLodOpen(false);
+}
+
+void View::SetLodOpen(bool open)
+{
+    if (Assign(lod_open_, open) && model_) model_.DirtyVariable("lod_open");
+}
+
+void View::SetLodText()
+{
+    char text[16];
+    std::snprintf(text, sizeof text, lod_ ? "-%d.%02d" : "%d.%02d", lod_ / 100, lod_ % 100);
+    lod_text_ = text;
+    if (model_) model_.DirtyVariable("lod_text");
+}
+
+bool View::SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items)
+{
+    bool changed = rows.size() != items.size();
+    for (size_t i = 0; !changed && i < rows.size(); ++i)
+        changed = rows[i].id != items[i].id || rows[i].on != items[i].on || rows[i].available != items[i].available ||
+                  rows[i].label != items[i].label || rows[i].button != items[i].button;
+    if (!changed) return false;
+    rows.clear();
+    for (const DebugItem& it : items) rows.push_back({it.id, Rml::String(it.label), Rml::String(it.button), it.on, it.available});
+    return true;
+}
+
+void View::Update(const Snapshot& s, const Actions& actions)
+{
+    actions_ = actions;
+    if (!document_ || !model_) return;
+    // The closed look has had one update to take hold; now start the entrance.
+    if (open_stage_ == 2) {
+        document_->SetClass("snap", false);
+        if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", true);
+        open_stage_ = 0;
+    } else if (open_stage_ == 1) {
+        open_stage_ = 2;
+    }
+    const auto dirty = [this](const char* name) { model_.DirtyVariable(name); };
+    StepSwap(s);
+    if (Assign(upscaler_offered_, s.upscaler_offered)) dirty("upscaler_offered");
+    if (Assign(dlss_offered_, s.dlss_offered)) dirty("dlss_offered");
+    if (Assign(fsr_offered_, s.fsr_offered)) dirty("fsr_offered");
+    if (Assign(upscaler_, s.upscaler == 1 ? 1 : 0)) {
+        dirty("upscaler");
+        fsr_ = upscaler_ == 1;
+        dirty("fsr");
+        ResetHighlights(); // other choices in the bars: every highlight is placed again
+    }
+    if (Assign(enabled_, s.enabled)) dirty("enabled");
+    if (Assign(state_, static_cast<int>(s.state))) dirty("state");
+    if (Assign(word_, Rml::String(s.word))) {
+        dirty("word");
+        // The new word rises into place: two classes with the same short animation, swapped to restart it.
+        if (Rml::Element* word = document_->GetElementById("word")) {
+            word_flip_ ^= 1;
+            word->SetClass("in0", word_flip_ == 0);
+            word->SetClass("in1", word_flip_ == 1);
+        }
+    }
+    if (Assign(reason_, Rml::String(s.reason))) dirty("reason");
+    if (Assign(level_, s.level)) dirty("level");
+    if (Assign(level_word_, Rml::String(s.level_word))) dirty("level_word");
+    if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
+    if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
+    if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
+    if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
+    if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
+    if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");
+    if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
+    if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");
+    if (Assign(nr_can_, s.nr_can)) dirty("nr_can");
+    if (Assign(nr_on_, s.nr_on)) dirty("nr_on");
+    if (Assign(nr_model_, s.nr_model)) dirty("nr_model");
+    if (Assign(game_, Rml::String(s.game))) dirty("game");
+    if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
+        jitter_name_ = jitter_r2_ ? "R2" : "Halton";
+        dirty("jitter_name");
+    }
+    if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
+    if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
+    if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");
+    if (SyncDebug(debug_diagnose_, s.debug_diagnose)) dirty("debug_diagnose");
+    if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");
+    if (Assign(lod_, s.lod_x100 < 0 ? 0 : s.lod_x100 > 300 ? 300 : s.lod_x100) || lod_text_.empty()) { dirty("lod"); SetLodText(); }
+    if (!lod_can_) SetLodOpen(false);
+    bool levels_changed = levels_.size() != s.levels.size();
+    for (size_t i = 0; !levels_changed && i < levels_.size(); ++i)
+        levels_changed = levels_[i].name != s.levels[i].name || levels_[i].offered != s.levels[i].offered;
+    if (levels_changed) {
+        levels_.clear();
+        for (const Level& l : s.levels) levels_.push_back({Rml::String(l.name), l.offered});
+        dirty("levels");
+        hl_left_ = hl_width_ = -1;
+    }
+    // While the slider is held the menu owns the number; otherwise the program does.
+    Rml::Element* sharp = document_->GetElementById("sharp");
+    const bool held = sharp && sharp->IsPseudoClassSet("active");
+    if (!held) {
+        if (sharpness_dirty_) {
+            sharpness_dirty_ = false;
+            if (actions_.commit) actions_.commit();
+        }
+        if (Assign(sharpness_, s.sharpness)) dirty("sharpness");
+    }
+    // Neural Rendering's two sliders follow the same rule.
+    if (Assign(nr_hdr_, s.nr_hdr)) dirty("nr_hdr");
+    if (Assign(nr_style_, s.nr_style)) dirty("nr_style");
+    if (Assign(nr_style_count_, s.nr_style_count)) {
+        nr_styles_.clear();
+        for (int i = 1; i <= nr_style_count_; ++i) nr_styles_.push_back(i);
+        dirty("nr_style_count");
+        dirty("nr_styles");
+    }
+    const auto follow = [&](const char* id, const char* name, int& mine, int theirs, bool& changed) {
+        Rml::Element* e = document_->GetElementById(id);
+        if (e && e->IsPseudoClassSet("active")) return;
+        if (changed) {
+            changed = false;
+            if (actions_.commit) actions_.commit();
+        }
+        if (Assign(mine, theirs)) dirty(name);
+    };
+    follow("nrstrength", "nr_strength", nr_strength_, s.nr_strength, nr_strength_dirty_);
+    follow("nrpaper", "nr_paper_white", nr_paper_white_, s.nr_paper_white, nr_paper_white_dirty_);
+}
+
+// One sliding bar: the highlight (and its glow) of bar `seg_id` is placed over its `chosen`-th choice; the
+// stylesheet's transition makes it glide there. `cache` holds where it was last put.
+void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2])
+{
+    Rml::Element* seg = document_->GetElementById(seg_id);
+    Rml::Element* hl = document_->GetElementById(hl_id);
+    Rml::Element* glow = document_->GetElementById(glow_id);
+    if (!seg || !hl) return;
+    Rml::Element* chosen = nullptr;
+    int index = 0;
+    for (int i = 0; i < seg->GetNumChildren(); ++i) {
+        Rml::Element* child = seg->GetChild(i);
+        if (!child->IsClassSet("opt")) continue;
+        if (index++ == chosen_index) { chosen = child; break; }
+    }
+    const bool show = chosen != nullptr && show_any;
+    hl->SetProperty(Rml::PropertyId::Visibility, Rml::Property(show ? Rml::Style::Visibility::Visible : Rml::Style::Visibility::Hidden));
+    if (glow) glow->SetProperty(Rml::PropertyId::Visibility, Rml::Property(show ? Rml::Style::Visibility::Visible : Rml::Style::Visibility::Hidden));
+    if (!chosen) return;
+    const float left = chosen->GetOffsetLeft(), width = chosen->GetOffsetWidth();
+    const float top = chosen->GetOffsetTop(), height = chosen->GetOffsetHeight();
+    if (left == cache[0] && width == cache[1]) return;
+    cache[0] = left;
+    cache[1] = width;
+    const auto place = [](Rml::Element* e, float x, float y, float w, float h) {
+        e->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Width, Rml::Property(w, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Height, Rml::Property(h, Rml::Unit::PX));
+    };
+    place(hl, left, top, width, height);
+    // The glow is the same soft image as the shadows; it reaches a little past the highlight.
+    const float pad = height * 0.326f;
+    if (glow) place(glow, left - pad, top - pad, width + 2 * pad, height + 2 * pad);
+}
+
+// The floating highlight: one white outline (no glow) that glides to the control under the pointer and fades away when
+// the pointer is over none. A dimmed control (class "na") gets none: it cannot be used.
+void View::PlaceHover()
+{
+    Rml::Element* ring = document_->GetElementById("hov");
+    if (!ring) return;
+    Rml::Element* target = nullptr;
+    for (Rml::Element* e = context_->GetHoverElement(); e && e != document_; e = e->GetParentNode()) {
+        const bool control = e->IsClassSet("opt") || e->IsClassSet("pi") || e->IsClassSet("val") || e->IsClassSet("sw") ||
+                             e->IsClassSet("more") || e->IsClassSet("closebtn") || e->GetTagName() == "input";
+        if (!control) continue;
+        if (!e->IsClassSet("na") && !(e->GetParentNode() && e->GetParentNode()->IsClassSet("na"))) target = e;
+        break;
+    }
+    const bool was_shown = hover_target_ != nullptr;
+    if (!target) {
+        if (was_shown) ring->SetClass("show", false);
+        hover_target_ = nullptr;
+        return;
+    }
+    const Rml::Vector2f at = target->GetAbsoluteOffset(Rml::BoxArea::Border) - document_->GetAbsoluteOffset(Rml::BoxArea::Border);
+    const float h = target->GetOffsetHeight(), w = target->GetOffsetWidth();
+    const float pad = 3.0f, box[4] = {at.x - pad, at.y - pad, w + 2 * pad, h + 2 * pad};
+    if (target == hover_target_ && box[0] == hover_box_[0] && box[1] == hover_box_[1] && box[2] == hover_box_[2] && box[3] == hover_box_[3]) return;
+    const auto place = [](Rml::Element* e, float x, float y, float bw, float bh) {
+        e->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Width, Rml::Property(bw, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Height, Rml::Property(bh, Rml::Unit::PX));
+    };
+    // Appearing: it is put where the pointer is at once and fades in; from then on it glides.
+    ring->SetClass("jump", !was_shown);
+    place(ring, box[0], box[1], box[2] - 4.0f, box[3] - 4.0f); // the 2-pixel line is drawn outside this size
+    ring->SetClass("show", true);
+    hover_target_ = target;
+    for (int i = 0; i < 4; ++i) hover_box_[i] = box[i];
+}
+
+void View::AfterLayout()
+{
+    if (!document_) return;
+    float level_cache[2] = {hl_left_, hl_width_};
+    PlaceHighlight("seg", "hl", "hlglow", level_, enabled_, level_cache);
+    hl_left_ = level_cache[0];
+    hl_width_ = level_cache[1];
+    PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
+    PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
+    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
+    PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
+    PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
+    PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
+    PlaceHover();
+}
+
+bool View::Animating() const
+{
+    return context_ && context_->GetNextUpdateDelay() == 0.0;
+}
+
+void View::SetPointer(bool show, float x, float y)
+{
+    if (!document_) return;
+    Rml::Element* pointer = document_->GetElementById("cursor");
+    if (!pointer) return;
+    if (show != pointer_shown_) {
+        pointer->SetProperty(Rml::PropertyId::Display, Rml::Property(show ? Rml::Style::Display::Block : Rml::Style::Display::None));
+        pointer_shown_ = show;
+    }
+    if (show) {
+        pointer->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
+        pointer->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
+    }
+}
+
+void View::SetFrosted(bool frosted)
+{
+    if (!document_ || frosted == frosted_) return;
+    frosted_ = frosted;
+    document_->SetClass("frosted", frosted);
+}
+
+bool View::SliderFocused() const
+{
+    if (!document_) return false;
+    Rml::Element* slider = document_->GetElementById("sharp");
+    for (Rml::Element* e = document_->GetFocusLeafNode(); e && slider; e = e->GetParentNode())
+        if (e == slider) return true;
+    return false;
+}
+
+bool View::ControlFocused() const
+{
+    return document_ && document_->GetFocusLeafNode() != document_;
+}
+
+} // namespace na::glass

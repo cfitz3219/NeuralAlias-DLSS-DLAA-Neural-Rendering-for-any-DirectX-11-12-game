@@ -85,6 +85,8 @@ if(NA_HAVE_NGX_SDK)
   add_test(NAME host_auto_scene_render_ahead_test COMMAND auto_scene_test --render-ahead)
   set_tests_properties(host_auto_scene_render_ahead_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   add_test(NAME host_auto_scene_proxy_present_test COMMAND auto_scene_test --proxy-present)
+  add_test(NAME host_auto_scene_mrt_test COMMAND auto_scene_test --mrt)
+  set_tests_properties(host_auto_scene_mrt_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   add_test(NAME host_auto_scene_world_levels_test COMMAND auto_scene_test --world-route)
   add_test(NAME host_auto_scene_world_reject_test COMMAND auto_scene_test --world-reject)
   add_test(NAME host_auto_scene_world_proxy_reject_test COMMAND auto_scene_test --world-proxy-reject)
@@ -221,6 +223,9 @@ na_host_test(capture_test SOURCES capture_test.cpp LIBS host_capture
              ARGS "${CMAKE_CURRENT_BINARY_DIR}/capture-test-out")
 
 na_host_test(overlay_test SOURCES overlay_test.cpp ${NA_UI_RESOURCES} LIBS host_dx12 user32)
+# The glass Home menu drawn by its own renderer on the software device, with clicks; keeps its picture.
+na_host_test(glass_menu_test SOURCES glass_menu_test.cpp ${NA_UI_RESOURCES} LIBS host_glass d3d12 dxgi
+             ARGS "${CMAKE_CURRENT_BINARY_DIR}/glass-menu.ppm")
 na_host_test(overlay_bootstrap_test SOURCES overlay_bootstrap_test.cpp LIBS host_dx12 user32 d3d11)
 # One presenter for both APIs, stage 2: native DX11 chains presented through our D3D12 queue (Off path, bit-exact).
 na_host_test(dx11_proxy_chain_test SOURCES dx11_proxy_chain_test.cpp LIBS host_dx12 user32 d3d11 d3d12 dxgi LABELS gpu)
@@ -253,6 +258,8 @@ if(NA_HAVE_NGX_SDK)
   na_host_test(ngx_params_test SOURCES ngx_params_test.cpp LIBS host_dx12)
   na_host_test(ngx_optimal_test SOURCES ngx_optimal_test.cpp LIBS host_dx12)
   na_host_test(nr_queue_test SOURCES nr_queue_test.cpp LIBS host_dx12)
+  # Neural Rendering on the HUD-free picture: interface put back exactly, whole picture without one, with FG on.
+  na_host_test(nr_hudfree_split_test SOURCES nr_hudfree_split_test.cpp LIBS host_dx12)
   na_host_test(nr_native_fg_test SOURCES nr_native_fg_test.cpp LIBS host_dx12 d3dcompiler)
   na_host_test(nr_runtime_probe SOURCES nr_runtime_probe.cpp LIBS host_dx12 LABELS nvidia)
   add_test(NAME host_nr_retry_init_test COMMAND nr_queue_test --retry-init)
@@ -295,10 +302,14 @@ if(NA_HAVE_NGX_SDK)
   na_host_test(dlss_backend_test SOURCES dlss_backend_test.cpp LIBS host_dlss dxgi)
   # J2 live DLAA end to end (discovery picks -> inserted DLAA list) on the fake runtime.
   na_host_test(j2_live_test SOURCES j2_live_test.cpp LIBS host_dx12 dxgi)
-  # The HUD-free picture on DX12 end to end through the real hooks: both shapes learned and exact.
+  # The HUD-free picture on DX12 end to end through the real hooks: every shape learned and exact.
   na_host_test(fg_hud_free12_test SOURCES fg_hud_free12_test.cpp LIBS host_dx12 dxgi d3dcompiler LABELS gpu)
   add_test(NAME host_fg_hud_free12_sheet_test COMMAND fg_hud_free12_test --sheet)
   set_tests_properties(host_fg_hud_free12_sheet_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+  add_test(NAME host_fg_hud_free12_over_scene_test COMMAND fg_hud_free12_test --over-scene)
+  add_test(NAME host_fg_hud_free12_over_scene_layers_test COMMAND fg_hud_free12_test --over-scene-layers)
+  set_tests_properties(host_fg_hud_free12_over_scene_layers_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+  set_tests_properties(host_fg_hud_free12_over_scene_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   # The same host with no scene camera: never looked for, lost mid-play, required (fake runtime, WARP-capable).
   na_host_test(j2_no_camera_test SOURCES j2_no_camera_test.cpp LIBS host_dx12 dxgi d3dcompiler)
   # Only recordings the queue was really given prove the depth direction (never submitted, Reset,
@@ -500,6 +511,25 @@ if(NA_HAVE_NGX_LIB)
     add_custom_command(TARGET dlss_switch_test POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:dlss_switch_test>")
   endif()
+  # DLSS | FSR 3.1 switched while frames keep coming (More's choice; no restart): real NVIDIA runtime and
+  # AMD's real FSR 3.1.6 files. Skips without the files (NA_FSR316_RUNTIME_DIR).
+  na_host_test(upscaler_family_switch_test SOURCES upscaler_family_switch_test.cpp LIBS host_dlss dxgi
+               ARGS "${CMAKE_CURRENT_BINARY_DIR}/upscaler-family-switch-test" LABELS "gpu;nvidia")
+  if(TEST host_upscaler_family_switch_test)
+    set_tests_properties(host_upscaler_family_switch_test PROPERTIES TIMEOUT 300)
+  endif()
+  if(NA_DLSS_DLL)
+    add_custom_command(TARGET upscaler_family_switch_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:upscaler_family_switch_test>")
+  endif()
+  if(NA_FSR316_RUNTIME_DIR)
+    add_custom_command(TARGET upscaler_family_switch_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:upscaler_family_switch_test>/fsr316"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_upscaler_dx12.dll"
+              "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_framegeneration_dx12.dll"
+              "$<TARGET_FILE_DIR:upscaler_family_switch_test>/fsr316")
+  endif()
 endif()
 
 if(NA_HAVE_NGX_LIB)
@@ -604,6 +634,9 @@ if(TARGET host_native11)
     endforeach()
     # The same in the automatic-API mode (graphics API found at the first present, proxy from chain creation),
     # an interface drawn through deferred contexts (x2 waits with the plain reason), and a chain made before the takeover.
+    add_test(NAME host_native11_fg_x3_model_test COMMAND native11_dlaa_test --fg-x3-model)
+    add_test(NAME host_native11_fg_x3_model_menu_test COMMAND native11_dlaa_test --fg-x3-model-menu)
+    set_tests_properties(host_native11_fg_x3_model_test host_native11_fg_x3_model_menu_test PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_fg_x2_auto_test COMMAND native11_dlaa_test --fg-x2-auto)
     add_test(NAME host_native11_fg_x2_auto_deferred_hud_test COMMAND native11_dlaa_test --fg-x2-auto-deferred-hud)
     add_test(NAME host_native11_fg_x2_auto_deferred_hud_mixed_test COMMAND native11_dlaa_test --fg-x2-auto-deferred-hud-mixed)
@@ -622,9 +655,13 @@ if(TARGET host_native11)
     add_test(NAME host_native11_dlaa_camera_off_start_nvidia_flow_test COMMAND native11_dlaa_test --camera-off-start-nvidia)
     set_tests_properties(host_native11_dlaa_first_setup_nvidia_flow_test host_native11_dlaa_camera_off_start_nvidia_flow_test
       PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
-    foreach(layout direct post measured)
+    foreach(layout direct post measured uav mrt)
       add_test(NAME host_native11_world_${layout}_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+      # The same with the game's chain presented through our queue, as packages with Frame Generation install it
+      # (Crusader Kings III, 2026-12-01: the screen proof never completed there and every level fell to the Fold).
+      add_test(NAME host_native11_world_${layout}_proxy_test COMMAND native11_dlaa_test --world-${layout})
+      set_tests_properties(host_native11_world_${layout}_proxy_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia" ENVIRONMENT "NA_TEST_PROXY_ON=1")
     endforeach()
     add_test(NAME host_native11_dlaa_adaptive_screen_test COMMAND native11_dlaa_test --adaptive-screen)
     add_test(NAME host_native11_dlaa_rotating_lighting_test COMMAND native11_dlaa_test --lit-role)
@@ -757,6 +794,9 @@ na_host_test(fg_hud_move_test SOURCES fg_hud_move_test.cpp LIBS host_dx12 d3d12 
 na_host_test(fg_steady_pass_test SOURCES fg_steady_pass_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
 # Live Frame Generation: the HUD sheet state at the final draw from same-recording barriers only (WARP).
 na_host_test(fg_sheet_state_test SOURCES fg_sheet_state_test.cpp LIBS host_dx12 d3d12 dxgi)
+# Frame Generation's depth and motion copies are released only once the graphics card finished the lists
+# using them (another count or model chosen while it is on; CK3 0cd3a02b device removal).
+na_host_test(fg_input_release_test SOURCES fg_input_release_test.cpp LIBS host_dx12 d3d12 dxgi LABELS "gpu")
 na_host_test(display_independent_present_test SOURCES display_independent_present_test.cpp LIBS host_dx12 user32)
 na_host_test(fullscreen_resize_test SOURCES fullscreen_resize_test.cpp LIBS host_dx12 user32 na_native_present_foreign)
 add_custom_command(TARGET fullscreen_resize_test POST_BUILD
