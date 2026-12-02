@@ -397,7 +397,35 @@ DWORD WINAPI InitThread(LPVOID)
             GetPrivateProfileStringW(L"fg", L"search_path", L"", folder, MAX_PATH, g_ini);
             na::dlss::SetOwnSearchFolder(folder);
             na::fg::SetRuntimeFolder(folder);
+            // Neural Rendering where NeuralAlias adds DLSS: the same NVIDIA runtime makes it, and it needs NVIDIA's
+            // own file where that runtime looks (the search folder, NeuralAlias's DLSS folder or beside the game).
+            // Without the file the menu does not offer it, and the log says where it was looked for.
+            static bool nr_file_found = false;
+            {
+                wchar_t beside[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, beside, MAX_PATH);
+                if (wchar_t* slash = wcsrchr(beside, L'\\')) *slash = 0;
+                const wchar_t* places[] = {folder, na::dlss::OwnDlssFolder(), beside};
+                for (const wchar_t* place : places) {
+                    if (!place || !place[0]) continue;
+                    wchar_t file[MAX_PATH] = {};
+                    swprintf_s(file, L"%s\\nvngx_dlssnr.dll", place);
+                    if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES) { nr_file_found = true; break; }
+                }
+                boot_log(nr_file_found ? "neural rendering: NVIDIA's file nvngx_dlssnr.dll found; offered in the menu once the DLSS connection is made"
+                                       : "neural rendering: NOT offered in the menu (nvngx_dlssnr.dll is not in [fg] search_path, NeuralAlias-DLSS or beside the game)");
+            }
             na::dlss::SetOwnAttachedListener([](const na::dlss::Api& api) {
+                if (nr_file_found) {
+                    na::nr::Runtime nr;
+                    nr.create_feature = api.create_feature;
+                    nr.evaluate_feature = api.evaluate_feature;
+                    nr.release_feature = api.release_feature;
+                    nr.allocate_parameters = api.allocate_parameters;
+                    nr.destroy_parameters = api.destroy_parameters;
+                    nr.get_capability_parameters = api.get_capability_parameters;
+                    na::nr::SetRuntime(nr);
+                }
                 na::fg::Runtime fr;
                 fr.create_feature = api.create_feature;
                 fr.evaluate_feature = api.evaluate_feature;

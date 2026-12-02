@@ -781,6 +781,9 @@ na_host_test(fg_hud_move_test SOURCES fg_hud_move_test.cpp LIBS host_dx12 d3d12 
 na_host_test(fg_steady_pass_test SOURCES fg_steady_pass_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
 # Live Frame Generation: the HUD sheet state at the final draw from same-recording barriers only (WARP).
 na_host_test(fg_sheet_state_test SOURCES fg_sheet_state_test.cpp LIBS host_dx12 d3d12 dxgi)
+# Frame Generation's depth and motion copies are released only once the graphics card finished the lists
+# using them (another count or model chosen while it is on; CK3 0cd3a02b device removal).
+na_host_test(fg_input_release_test SOURCES fg_input_release_test.cpp LIBS host_dx12 d3d12 dxgi LABELS "gpu")
 na_host_test(display_independent_present_test SOURCES display_independent_present_test.cpp LIBS host_dx12 user32)
 na_host_test(fullscreen_resize_test SOURCES fullscreen_resize_test.cpp LIBS host_dx12 user32 na_native_present_foreign)
 add_custom_command(TARGET fullscreen_resize_test POST_BUILD

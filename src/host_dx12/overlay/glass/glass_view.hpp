@@ -87,6 +87,9 @@ private:
     void StepSwap(const Snapshot& snapshot);
     void ResetHighlights();
     void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2]);
+    void PlaceHover(); // the floating highlight follows the control under the pointer
+    Rml::Element* hover_target_ = nullptr;
+    float hover_box_[4] = {-1, -1, -1, -1};
     bool pointer_shown_ = false;
     bool frosted_ = false;
 };

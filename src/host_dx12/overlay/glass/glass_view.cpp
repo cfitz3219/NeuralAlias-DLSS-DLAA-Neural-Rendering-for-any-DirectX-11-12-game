@@ -458,6 +458,49 @@ void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glo
     if (glow) place(glow, left - pad, top - pad, width + 2 * pad, height + 2 * pad);
 }
 
+// The floating highlight: one lit outline that glides to the control under the pointer and fades away when
+// the pointer is over none. A dimmed control (class "na") gets none: it cannot be used.
+void View::PlaceHover()
+{
+    Rml::Element* ring = document_->GetElementById("hov");
+    Rml::Element* glow = document_->GetElementById("hovglow");
+    if (!ring) return;
+    Rml::Element* target = nullptr;
+    for (Rml::Element* e = context_->GetHoverElement(); e && e != document_; e = e->GetParentNode()) {
+        const bool control = e->IsClassSet("opt") || e->IsClassSet("pi") || e->IsClassSet("val") || e->IsClassSet("sw") ||
+                             e->IsClassSet("more") || e->IsClassSet("closebtn") || e->GetTagName() == "input";
+        if (!control) continue;
+        if (!e->IsClassSet("na") && !(e->GetParentNode() && e->GetParentNode()->IsClassSet("na"))) target = e;
+        break;
+    }
+    const bool was_shown = hover_target_ != nullptr;
+    if (!target) {
+        if (was_shown) { ring->SetClass("show", false); if (glow) glow->SetClass("show", false); }
+        hover_target_ = nullptr;
+        return;
+    }
+    const Rml::Vector2f at = target->GetAbsoluteOffset(Rml::BoxArea::Border) - document_->GetAbsoluteOffset(Rml::BoxArea::Border);
+    const float h = target->GetOffsetHeight(), w = target->GetOffsetWidth();
+    const float pad = 3.0f, box[4] = {at.x - pad, at.y - pad, w + 2 * pad, h + 2 * pad};
+    if (target == hover_target_ && box[0] == hover_box_[0] && box[1] == hover_box_[1] && box[2] == hover_box_[2] && box[3] == hover_box_[3]) return;
+    const auto place = [](Rml::Element* e, float x, float y, float bw, float bh) {
+        e->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Width, Rml::Property(bw, Rml::Unit::PX));
+        e->SetProperty(Rml::PropertyId::Height, Rml::Property(bh, Rml::Unit::PX));
+    };
+    // Appearing: it is put where the pointer is at once and fades in; from then on it glides.
+    ring->SetClass("jump", !was_shown);
+    if (glow) glow->SetClass("jump", !was_shown);
+    place(ring, box[0], box[1], box[2] - 4.0f, box[3] - 4.0f); // the 2-pixel line is drawn outside this size
+    const float reach = h * 0.3f;
+    if (glow) place(glow, box[0] - reach, box[1] - reach, box[2] + 2 * reach, box[3] + 2 * reach);
+    ring->SetClass("show", true);
+    if (glow) glow->SetClass("show", true);
+    hover_target_ = target;
+    for (int i = 0; i < 4; ++i) hover_box_[i] = box[i];
+}
+
 void View::AfterLayout()
 {
     if (!document_) return;
@@ -470,6 +513,7 @@ void View::AfterLayout()
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
+    PlaceHover();
 }
 
 bool View::Animating() const

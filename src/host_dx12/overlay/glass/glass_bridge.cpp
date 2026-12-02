@@ -317,7 +317,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fsr_offered = choice.fsr_offered;
     }
     s.fg_offered = na::present::LiveFrameGeneration();
-    // Neural Rendering is offered where NVIDIA's runtime for it exists on this route (today: games that ship DLSS).
+    // Neural Rendering is offered where NVIDIA's runtime for it exists on this route: games that ship DLSS, and games NeuralAlias adds DLSS to when NVIDIA's file for it is installed.
     s.nr_offered = !fsr && na::nr::HasRuntime(); // NVIDIA's product: not shown while FSR 3.1 is the family in use
     s.nr_on = st.nr_enabled.load() != 0;
     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
