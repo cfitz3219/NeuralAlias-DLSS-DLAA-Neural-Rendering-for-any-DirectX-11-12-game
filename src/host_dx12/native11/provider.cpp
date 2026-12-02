@@ -496,6 +496,15 @@ struct WorldRouteState { // under g_mu
     uint64_t job_color = 0, job_depth = 0, job_proof = 0;
     uint32_t job_level = 0;
 } g_route;
+// What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
+referee::WorldLevels g_route_levels;
+uint64_t WorldScope(uint64_t color, uint64_t depth) { return color * 0x9E3779B97F4A7C15ull ^ depth; }
+// The level the books are open for is being left (another level, levels off, another world).
+void LeaveWorldLevel(WorldRouteState& r, uint64_t frame)
+{
+    if (r.job_level) g_route_levels.Leave(r.job_level, WorldScope(r.job_color, r.job_depth), r.check, r.rehearsal, frame);
+    r.job_level = 0; r.job_color = r.job_depth = r.job_proof = 0;
+}
 bool g_was_discovering_scale = false;
 std::atomic<bool> g_adaptive_scene{false}; // skip writer tagging on stable frames
 std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
@@ -3603,6 +3612,7 @@ void WorldRouteFrame(uint64_t ended)
         if (st.state != State::Off) {
             na::eventlog::Emit("native11_world_route", "state=off small_frames=%llu comparison_frames=%llu held_frames=%llu looks=%u",
                 (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames, (unsigned long long)st.held_frames, r.check.Looks());
+            LeaveWorldLevel(r, ended);
             r = {};
         }
         g_world_live.store(false, std::memory_order_relaxed);
@@ -3613,11 +3623,17 @@ void WorldRouteFrame(uint64_t ended)
     for (auto& entry : g_ctx)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
     const auto* job = owner ? owner->world.get() : nullptr;
-    // Another level, another world or another proven reader: counted and looked at afresh.
-    if (st.level != asked || !r.asked_frame) { r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
+    // Another level, another world or another proven reader: counted and looked at afresh. What the level
+    // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
+    // levels and back does not try a world that just failed again at once.
+    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
-        r.check.Reset(); r.rehearsal.Reset(); r.live = false;
+        LeaveWorldLevel(r, ended);
+        r.live = false;
         r.job_color = job->color; r.job_depth = job->depth; r.job_proof = job->proof; r.job_level = job->level;
+        if (g_route_levels.Enter(job->level, WorldScope(job->color, job->depth), r.check, r.rehearsal, ended))
+            na::eventlog::Emit("native11_world_levels", "level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
+                job->level, r.check.Failed() ? 1 : 0, r.check.RestFrames(), r.check.Rested(), r.rehearsal.Needed());
     }
     WorldHold why = WorldHold::None;
     bool clean = false;

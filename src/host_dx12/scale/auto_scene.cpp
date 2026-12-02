@@ -177,6 +177,7 @@ public:
     std::atomic<uint32_t> delivered_level{0};
     referee::WorldCheck check;
     referee::WorldRehearsal rehearsal;
+    referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
         const auto requested = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
@@ -773,12 +774,19 @@ static void WorldPresent(Automatic& a) {
     s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
     a.delivered_level.store(s.delivered_level,std::memory_order_relaxed);
     if(changed) {
+        // Another level: the one being left keeps what it learned about waiting (referee::WorldLevels, as
+        // on DX11), named by the game's own scene pictures so another world starts from nothing. A change of
+        // the scene's model on the same level is looked at afresh, as before.
+        const uint64_t scope=a.color*0x9E3779B97F4A7C15ull^a.depth;
+        const bool other_level=a.level!=requested;
+        if(other_level)a.levels.Leave(a.level,scope,a.check,a.rehearsal,a.epoch,a.unavailable_until);
         a.level=requested;
         a.checked_model=a.model;
-        a.check.Reset();
-        a.rehearsal.Reset();
         a.unsampled=0;
-        a.unavailable_until=0;
+        if(!other_level){a.check.Reset();a.rehearsal.Reset();a.unavailable_until=0;}
+        else if(a.levels.Enter(requested,scope,a.check,a.rehearsal,a.epoch,&a.unavailable_until))
+            na::eventlog::Emit("dx12_world_levels","level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
+                requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
     }
     const char* why=nullptr;
     const bool ready=a.built&&a.built->probe&&a.built->ready&&a.built->mode==a.mode()&&

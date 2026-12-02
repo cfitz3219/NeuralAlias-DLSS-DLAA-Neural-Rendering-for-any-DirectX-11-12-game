@@ -152,4 +152,48 @@ int main() { return test::run({
         q.Frame(true); q.Frame(false);
         CHECK(q.Needed() == WorldRehearsal::kFirst);
     }},
+    {"levels: a world that failed every way keeps resting when the player leaves the level and comes back", [] {
+        WorldCheck c; WorldRehearsal r; WorldLevels levels; uint64_t tag = 0;
+        c.Begin();
+        WorldCheck::Verdict v = WorldCheck::Verdict::None;
+        for (int i = 0; i < 64 && v != WorldCheck::Verdict::Failed; ++i) v = Look(c, tag, Scene(), Scene(), Wrong(Scene()));
+        CHECK(v == WorldCheck::Verdict::Failed && c.Failed());
+        for (uint32_t i = 0; i < 100; ++i) CHECK(!c.Rest());
+        levels.Leave(1, 7, c, r, 1000);
+        // On another level nothing of level 1 is used.
+        CHECK(!levels.Enter(2, 7, c, r, 1000) && !c.Failed());
+        levels.Leave(2, 7, c, r, 1200);
+        // Back on level 1 after 200 frames: still failed, and the 200 frames away count as rest.
+        CHECK(levels.Enter(1, 7, c, r, 1200) && c.Failed() && c.Rested() == 300 && c.RestFrames() == WorldCheck::kFirstRest);
+        uint32_t more = 0;
+        while (!c.Rest()) ++more;
+        CHECK(more + 1 == WorldCheck::kFirstRest - 300 && !c.Failed() && c.RestFrames() == WorldCheck::kFirstRest * 4);
+        // The longer next rest is kept across another round trip, and a fresh look is still needed.
+        levels.Leave(1, 7, c, r, 5000);
+        CHECK(levels.Enter(1, 7, c, r, 5001) && !c.Failed() && !c.Steady() && c.RestFrames() == WorldCheck::kFirstRest * 4);
+        // A long time away never ends the rest by itself: Rest() does, on the level.
+        c.Begin(); v = WorldCheck::Verdict::None;
+        for (int i = 0; i < 64 && v != WorldCheck::Verdict::Failed; ++i) v = Look(c, tag, Scene(), Scene(), Wrong(Scene()));
+        levels.Leave(1, 7, c, r, 6000);
+        CHECK(levels.Enter(1, 7, c, r, 6000 + 10000000ull) && c.Failed());
+        CHECK(c.Rest() && !c.Failed());
+    }},
+    {"levels: the clean run asked for is kept, another world starts from nothing", [] {
+        WorldCheck c; WorldRehearsal r; WorldLevels levels;
+        for (uint32_t i = 0; i < WorldRehearsal::kFirst; ++i) r.Frame(true);
+        r.Frame(false);
+        CHECK(r.Needed() == WorldRehearsal::kFirst * 8);
+        uint64_t hold = 0;
+        levels.Leave(3, 11, c, r, 50, 900);
+        CHECK(levels.Enter(3, 11, c, r, 60, &hold) && r.Needed() == WorldRehearsal::kFirst * 8 && !r.Live() && hold == 900);
+        // Another world (other pictures of the game) on the same level: nothing kept is used.
+        levels.Leave(3, 11, c, r, 70, 900);
+        CHECK(!levels.Enter(3, 12, c, r, 80, &hold) && r.Needed() == WorldRehearsal::kFirst && hold == 0);
+        // Levels off (0) and out-of-range levels keep nothing.
+        levels.Leave(0, 11, c, r, 90);
+        CHECK(!levels.Enter(0, 11, c, r, 91) && !levels.Enter(WorldLevels::kLevels, 11, c, r, 91));
+        levels.Leave(3, 11, c, r, 100);
+        levels.Forget();
+        CHECK(!levels.Enter(3, 11, c, r, 101));
+    }},
 }); }

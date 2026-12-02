@@ -89,6 +89,16 @@ public:
         return true;
     }
     uint32_t RestFrames() const { return rest_; }
+    uint32_t Rested() const { return rested_; }
+    // Coming back to a level that was left (WorldLevels below): a fresh look, but what the earlier stay
+    // learned about waiting is kept. A world that had failed every way goes on resting where it stopped
+    // (the frames spent away count as rest), and the next rest keeps its length.
+    void Resume(bool failed, uint32_t rest, uint32_t rested)
+    {
+        *this = {};
+        rest_ = rest < kFirstRest ? kFirstRest : rest > kLongestRest ? kLongestRest : rest;
+        if (failed) { phase_ = Phase::Failed; rested_ = rested < rest_ ? rested : rest_ - 1; }
+    }
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
@@ -185,9 +195,55 @@ public:
     uint32_t Clean() const { return clean_; }
     uint32_t Needed() const { return need_; }
     void Reset() { *this = {}; }
+    // Coming back to a level that was left: counting starts again, the clean run asked for is kept.
+    void Resume(uint32_t need) { clean_ = 0; need_ = need < kFirst ? kFirst : need > kLongest ? kLongest : need; }
 
 private:
     uint32_t clean_ = 0, need_ = kFirst;
+};
+
+// What each level learned about waiting, kept while the player is on another level (or has the levels off).
+// Before, a change of level started every count from nothing, so going Quality -> Balanced -> Quality tried a
+// world that had just failed every way again at once, and a game that kept slipping out of the small picture
+// got its short first clean run back each time. Only the waiting is kept: the picture check itself always
+// looks afresh on the way back, so a level is never trusted on memory alone. `scope` names the world (the
+// game's own pictures); what was learned about another world is not used.
+class WorldLevels {
+public:
+    static constexpr uint32_t kLevels = 8;
+    void Leave(uint32_t level, uint64_t scope, const WorldCheck& check, const WorldRehearsal& rehearsal, uint64_t frame,
+               uint64_t hold_until = 0)
+    {
+        if (!level || level >= kLevels) return;
+        auto& m = kept_[level];
+        m = {true, check.Failed(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
+    }
+    // True when something was kept for this level and world. `hold_until`: the caller's own wait, if it has one.
+    bool Enter(uint32_t level, uint64_t scope, WorldCheck& check, WorldRehearsal& rehearsal, uint64_t frame,
+               uint64_t* hold_until = nullptr)
+    {
+        check.Reset();
+        rehearsal.Reset();
+        if (hold_until) *hold_until = 0;
+        if (!level || level >= kLevels) return false;
+        const auto& m = kept_[level];
+        if (!m.known || m.scope != scope || frame < m.left) return false;
+        const uint64_t away = frame - m.left;
+        const uint64_t rested = m.rested + away;
+        check.Resume(m.failed, m.rest, rested > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(rested));
+        rehearsal.Resume(m.need);
+        if (hold_until) *hold_until = m.hold_until;
+        return true;
+    }
+    void Forget() { *this = {}; }
+
+private:
+    struct Kept {
+        bool known = false, failed = false;
+        uint32_t rest = WorldCheck::kFirstRest, rested = 0, need = WorldRehearsal::kFirst;
+        uint64_t scope = 0, left = 0, hold_until = 0;
+    };
+    std::array<Kept, kLevels> kept_{};
 };
 
 } // namespace na::referee
