@@ -10,6 +10,7 @@
 //    of blended, depth-less draws ends right before the one draw into the shown buffer.
 #pragma once
 
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -270,6 +271,72 @@ HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, ui
     const Snapshot b = LearnSnapshot(ops, shown);
     if (snap) *snap = b;
     return b.verdict == SnapshotVerdict::Found ? HudVariant::Snapshot : HudVariant::None;
+}
+
+// ---- The end of the frame in words (log) -----------------------------------------------------
+// When no variant fits, the log must show the shape that did not fit, or the next variant is a
+// guess. ShapeSheet: every write to the candidate sheet, sorted by kind and by where it falls
+// against the run of interface-like draws that ends before the final draw. ShapeTail: the last
+// `count` operations that write a picture, oldest first, one token each:
+//   D draw, C copy, K compute; target S = the shown picture, T = the sheet, else its size;
+//   b1 blended, z1 depth test on.   e.g.  "D T b1 z0"
+template <class Ops>
+int ShapeSheet(const Ops& ops, const Sheet& s, uint64_t shown, char* out, size_t cap)
+{
+    if (!s.sheet) return std::snprintf(out, cap, "no candidate sheet (final_op=%zu of %zu)", s.final_op, ops.size());
+    size_t run_start = s.final_op;
+    {
+        uint32_t left = s.run;
+        for (size_t i = s.final_op; i-- > 0 && left;) {
+            const auto& op = ops[i];
+            if (op.compute || op.transfer || op.out.empty() || op.out[0].id != s.sheet) continue;
+            run_start = i; --left;
+        }
+    }
+    uint32_t hud = 0, opaque = 0, depth = 0, copies = 0, computes = 0, extra = 0, switches = 0, after = 0, w = 0, h = 0;
+    size_t first = ops.size(), last_other = ops.size();
+    bool previous_other = true;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        bool writes = false, first_out = false;
+        for (size_t k = 0; k < op.out.size(); ++k) if (op.out[k].id == s.sheet) { writes = true; first_out = k == 0; if (op.out[k].w) { w = op.out[k].w; h = op.out[k].h; } }
+        if (!writes) continue;
+        if (first == ops.size()) first = i;
+        const bool interface_like = !op.compute && !op.transfer && first_out && op.blend && !op.depth;
+        if (interface_like) { ++hud; if (previous_other) ++switches; }
+        else {
+            if (op.transfer) ++copies; else if (op.compute) ++computes; else if (!first_out) ++extra; else if (op.depth) ++depth; else ++opaque;
+            last_other = i;
+            if (i > run_start) ++after;
+        }
+        previous_other = !interface_like;
+    }
+    bool final_reads_only = true; // the final draw's first output is the shown picture
+    if (s.final_op < ops.size() && (ops[s.final_op].out.empty() || ops[s.final_op].out[0].id != shown)) final_reads_only = false;
+    return std::snprintf(out, cap,
+        "sheet=%ux%u writes{interface_like=%u opaque_draws=%u depth_draws=%u copies=%u computes=%u as_second_target=%u} order{first=%zu last_other=%zu run_start=%zu run=%u final=%zu ops=%zu} "
+        "other_after_run_start=%u interface_runs=%u final{blend=%d depth=%d to_shown=%d}",
+        w, h, hud, opaque, depth, copies, computes, extra, first, last_other == ops.size() ? size_t(0) : last_other, run_start, s.run, s.final_op, ops.size(),
+        after, switches, s.final_op < ops.size() ? int(ops[s.final_op].blend) : -1, s.final_op < ops.size() ? int(ops[s.final_op].depth) : -1, int(final_reads_only));
+}
+template <class Ops>
+int ShapeTail(const Ops& ops, uint64_t shown, uint64_t sheet, size_t count, char* out, size_t cap)
+{
+    if (!cap) return 0;
+    out[0] = 0;
+    size_t start = ops.size(), seen = 0;
+    for (size_t i = ops.size(); i-- > 0 && seen < count;) if (!ops[i].out.empty()) { start = i; ++seen; }
+    int n = 0;
+    for (size_t i = start; i < ops.size() && n >= 0 && size_t(n) + 24 < cap; ++i) {
+        const auto& op = ops[i];
+        if (op.out.empty()) continue;
+        const auto& o = op.out[0];
+        const char kind = op.transfer ? 'C' : op.compute ? 'K' : 'D';
+        if (o.id == shown) n += std::snprintf(out + n, cap - size_t(n), "%c S b%d z%d | ", kind, int(op.blend), int(op.depth));
+        else if (sheet && o.id == sheet) n += std::snprintf(out + n, cap - size_t(n), "%c T b%d z%d | ", kind, int(op.blend), int(op.depth));
+        else n += std::snprintf(out + n, cap - size_t(n), "%c %ux%u b%d z%d | ", kind, o.w, o.h, int(op.blend), int(op.depth));
+    }
+    return n;
 }
 
 // ---- The sheet's state at the final draw -----------------------------------------------------

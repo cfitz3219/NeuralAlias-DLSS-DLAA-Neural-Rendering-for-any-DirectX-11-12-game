@@ -9733,6 +9733,16 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     const bool snapshot=!live_found&&snap.verdict==na::fglive::SnapshotVerdict::Found;
                     std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
                     ++g_live_hud.learn_attempts;
+                    if(!live_found&&!snapshot&&(g_live_hud.learn_attempts<=3||g_live_hud.learn_attempts%10==0)){ // the shape that fitted no variant, in full (as native11/hud_free.cpp)
+                        char shape[300];
+                        na::fglive::ShapeSheet(g_trace.frame,learned,shown,shape,sizeof shape);
+                        char* order=std::strstr(shape," order{"); // two lines: the event log cuts long ones
+                        if(order)*order++=0;
+                        na::eventlog::Emit("hud_shape","attempt=%llu sheet_verdict=%d snapshot_verdict=%d %s",(unsigned long long)g_live_hud.learn_attempts,int(learned.verdict),int(snap.verdict),shape);
+                        if(order)na::eventlog::Emit("hud_shape","attempt=%llu %s",(unsigned long long)g_live_hud.learn_attempts,order);
+                        na::fglive::ShapeTail(g_trace.frame,shown,learned.sheet,9,shape,sizeof shape);
+                        na::eventlog::Emit("hud_shape","attempt=%llu shown=%ux%u last_writes: %s",(unsigned long long)g_live_hud.learn_attempts,shown_size.ow,shown_size.oh,shape);
+                    }
                     g_live_hud.variant=static_cast<uint32_t>(live_found?na::fglive::HudVariant::SheetRedraw:snapshot?na::fglive::HudVariant::Snapshot:na::fglive::HudVariant::None);
                     g_live_snapshot_k.store(snapshot?int64_t(snap.draws_before):-1,std::memory_order_release);
                     if(snapshot){

@@ -463,6 +463,17 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
         na::eventlog::Emit("hud_free11", "learn attempt %llu over %zu ops: %s -> %s", static_cast<unsigned long long>(g.learn_attempts), g.ops.size(),
                            g.method, g.verdict);
+        if (!g.learned && !deferred && (g.learn_attempts <= 3 || g.learn_attempts % 10 == 0)) { // the shape that fitted no variant, in full
+            char shape[300];
+            na::fglive::ShapeSheet(g.ops, sheet, shown, shape, sizeof shape);
+            char* order = std::strstr(shape, " order{"); // two lines: the event log cuts long ones
+            if (order) *order++ = 0;
+            na::eventlog::Emit("hud_shape", "attempt=%llu sheet_verdict=%d snapshot_verdict=%d %s", static_cast<unsigned long long>(g.learn_attempts),
+                               int(sheet.verdict), int(snap.verdict), shape);
+            if (order) na::eventlog::Emit("hud_shape", "attempt=%llu %s", static_cast<unsigned long long>(g.learn_attempts), order);
+            na::fglive::ShapeTail(g.ops, shown, sheet.sheet, 9, shape, sizeof shape);
+            na::eventlog::Emit("hud_shape", "attempt=%llu shown=%ux%u last_writes: %s", static_cast<unsigned long long>(g.learn_attempts), shown_w, shown_h, shape);
+        }
         g.ops.clear();
         g.frames_without = 0;
     } else if (g.learned) { // a learned frame: was the picture taken?
