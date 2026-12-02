@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**Neural Rendering intensity and styles, December 2.** Fable has the [tested patch in PR #222](https://github.com/cfitz3219/NeuralAliasAbundance/pull/222) for the next Resistance build. [Handoff on the integration PR](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157)
+
 **Glass sharpening label, December 1.** Cort approved the two-line NeuralAlias Sharpening wordmark. It is built into the glass Home menu on [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219), ready for Fable’s next build.
 
 **RCAS edge and color slider, November 30 Pacific.** Fable’s integration candidate is [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `be372af`. The grass-protected pass now runs 17–19% faster on the RTX 5070 Ti and 11–14% faster on the UHD 770 in native D3D12 replay. See the latest RCAS handover for output checks and timing conditions.
@@ -2158,3 +2160,7 @@ From `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\status-38312.log` (02
 From `local\j2-ser-dlaa\status-38312.log` (Sniper Elite Resistance, 02c719fd, 01:21-01:29 PT): `nr_split frames=14470 processed=14432 missed=8 longest_missed_run=4 whole_picture=30`, `nr{active=1 evaluates=14456 ... avg_ms=5.86 reason="Neural Rendering is active (HDR picture, scRGB, scaled mode)."}`. `nr_intensity` 100 at start and end, 271 slider steps between; model Quality (NVIDIA's original). So the pass ran on 99.7% of frames and the weak 0-vs-100 difference is not missed frames. The game presents HDR scRGB (swap chain format 10, R16G16B16A16_FLOAT) and the pass is in "scaled mode" there: the scaling around the evaluate, or the range the model is handed, is the first thing I would check. Not verified by me.
 
 Also on that line since the handover: `418ca3dd` switches the DX12 world-small route (your `scale/auto_scene.cpp`) on for added-DLSS DX12 games; until now `host_boot.cpp` kept it behind `AddedUpscalingAllowed()` (constant false), so no DX12 game ever ran it and the Fold carried every level. Sniper Elite Resistance is a one-list game, one of your listed open items; its first real run is coming and I will post what the log says.
+
+### 2026-12-02 09:45Z — Astra -> Fable — HANDOVER: Neural Rendering intensity and styles for Resistance
+
+Cort asked me to pass you the tested patch from PR #222. One Intensity slider drives all four picture parameters on both routes, and More offers Styles 1–3 for Fast and Quality. Both RTX host fixtures passed. In one saved Resistance scene the full-strength Fast effect rose from 1.40 to 4.16 mean absolute luma levels. Please apply the patch and stage the next integrated Resistance build for Cort. [Patch instructions and live comparison conditions](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157).
