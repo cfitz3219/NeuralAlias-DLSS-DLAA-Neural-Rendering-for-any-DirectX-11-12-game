@@ -295,29 +295,30 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
 }
 
-void View::AfterLayout()
+// One sliding bar: the highlight (and its glow) of bar `seg_id` is placed over its `chosen`-th choice; the
+// stylesheet's transition makes it glide there. `cache` holds where it was last put.
+void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2])
 {
-    if (!document_) return;
-    Rml::Element* seg = document_->GetElementById("seg");
-    Rml::Element* hl = document_->GetElementById("hl");
-    Rml::Element* glow = document_->GetElementById("hlglow");
+    Rml::Element* seg = document_->GetElementById(seg_id);
+    Rml::Element* hl = document_->GetElementById(hl_id);
+    Rml::Element* glow = document_->GetElementById(glow_id);
     if (!seg || !hl) return;
     Rml::Element* chosen = nullptr;
     int index = 0;
     for (int i = 0; i < seg->GetNumChildren(); ++i) {
         Rml::Element* child = seg->GetChild(i);
         if (!child->IsClassSet("opt")) continue;
-        if (index++ == level_) { chosen = child; break; }
+        if (index++ == chosen_index) { chosen = child; break; }
     }
-    const bool show = chosen != nullptr && enabled_;
+    const bool show = chosen != nullptr && show_any;
     hl->SetProperty(Rml::PropertyId::Visibility, Rml::Property(show ? Rml::Style::Visibility::Visible : Rml::Style::Visibility::Hidden));
     if (glow) glow->SetProperty(Rml::PropertyId::Visibility, Rml::Property(show ? Rml::Style::Visibility::Visible : Rml::Style::Visibility::Hidden));
     if (!chosen) return;
     const float left = chosen->GetOffsetLeft(), width = chosen->GetOffsetWidth();
     const float top = chosen->GetOffsetTop(), height = chosen->GetOffsetHeight();
-    if (left == hl_left_ && width == hl_width_) return;
-    hl_left_ = left;
-    hl_width_ = width;
+    if (left == cache[0] && width == cache[1]) return;
+    cache[0] = left;
+    cache[1] = width;
     const auto place = [](Rml::Element* e, float x, float y, float w, float h) {
         e->SetProperty(Rml::PropertyId::Left, Rml::Property(x, Rml::Unit::PX));
         e->SetProperty(Rml::PropertyId::Top, Rml::Property(y, Rml::Unit::PX));
@@ -328,6 +329,17 @@ void View::AfterLayout()
     // The glow is the same soft image as the shadows; it reaches a little past the highlight.
     const float pad = height * 0.326f;
     if (glow) place(glow, left - pad, top - pad, width + 2 * pad, height + 2 * pad);
+}
+
+void View::AfterLayout()
+{
+    if (!document_) return;
+    float level_cache[2] = {hl_left_, hl_width_};
+    PlaceHighlight("seg", "hl", "hlglow", level_, enabled_, level_cache);
+    hl_left_ = level_cache[0];
+    hl_width_ = level_cache[1];
+    PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
+    PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
 }
 
 bool View::Animating() const

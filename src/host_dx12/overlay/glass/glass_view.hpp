@@ -71,6 +71,8 @@ private:
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
+    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1};
+    void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2]);
     bool pointer_shown_ = false;
     bool frosted_ = false;
 };

@@ -147,8 +147,11 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .sharpening-caption { align-items: center; }
 #sharpening-name { color: #DFF5E6; margin-right: 0.45em; }
 #sharpening-name.wordmark { font-family: NeuralAliasSharpening; font-size: 2.25em; line-height: 1em; margin-right: 0.13em; }
-.sharpening-value { flex-shrink: 0; }
-input.range { display: block; width: 100%; height: 1.5em; }
+/* the percentage sits at the end of the slider's own line, in a box wide enough for "100%", so the wordmark
+   above can never cover it and the line does not change length as the number changes (Cort, 2026-12-01) */
+.sharp-line { display: flex; align-items: center; }
+.sharpening-value { flex: 0 0 auto; width: 2.9em; text-align: right; color: #B8C2BB; font-size: 0.85em; }
+input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
 input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
 /* the lit line runs on to the middle of the knob (the padding), so it ends under the white circle and no
@@ -167,11 +170,15 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card (Cort saw "Capture", "Off", "Start" floating). */
 #bar.open .sw.na { opacity: 0.4; }
-/* a choice of two or three buttons side by side (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality) */
-.pick { display: flex; align-items: center; }
-.pick .val { margin-left: 0.35em; padding: 0.35em 0.85em; }
-.pick .val:first-child { margin-left: 0; }
-#bar.open .pick .val.na { opacity: 0.4; }
+/* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
+   look and glide, sized to sit under a caption or in a card row */
+.seg.small { padding: 0.22em; border-radius: 0.7em; }
+.seg.small .opt { padding: 0.3em 0.75em; }
+.seg.small .hl { border-radius: 0.5em; }
+/* the card's bar takes the focus only while More is open, like the card's buttons */
+#sheet .opt { tab-index: none; nav: none; }
+#sheet.open #main .opt { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .opt { tab-index: none; nav: none; }
 /* the main on/off switch: first thing on the strip, larger than the others */
 .pw { flex: 0 0 auto; text-align: center; }
 .row > div.pw { margin-right: 1.1em; }
@@ -298,9 +305,10 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					</div>
 					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 					<div class="rowl" data-if="fg_offered"><span>Frame Gen Models</span>
-						<div class="pick">
-							<div class="val" data-class-lit="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
-							<div class="val" data-class-lit="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
+						<div class="seg small" id="fmseg">
+							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
+							<div class="opt" data-class-on="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
+							<div class="opt" data-class-on="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
 						</div>
 					</div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
@@ -352,15 +360,19 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				</div>
 			</div>
 			<div class="c grow stg d2">
-				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span><span class="sharpening-value">{{sharpness}}%</span></div>
-				<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
+				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span></div>
+				<div class="sharp-line">
+					<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
+					<span class="sharpening-value">{{sharpness}}%</span>
+				</div>
 			</div>
 			<div class="c stg d3" data-if="fg_offered">
 				<div class="cap"><span>Frame Generation</span></div>
-				<div class="pick">
-					<div class="val" data-class-lit="fg_count == 0" data-event-click="set_fg(0)">Off</div>
-					<div class="val" data-class-lit="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
-					<div class="val" data-class-lit="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
+				<div class="seg small" id="fgseg">
+					<div class="hlglow" id="fghlglow"/><div class="hl" id="fghl"/>
+					<div class="opt" data-class-on="fg_count == 0" data-event-click="set_fg(0)">Off</div>
+					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
+					<div class="opt" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
 				</div>
 			</div>
 			<div class="more stg d4" data-event-click="toggle_more">More</div>
