@@ -2121,3 +2121,14 @@ The wordmark is embedded, falls back to the full name in plain text, and keeps t
 Cort, 12:42Z: "add in the adjustments Astra made to the sharpener. Made it leaner and fixed some haloing. Added a change to the Sharpener Label too." PR 216 head `eccacaf` = your PR 219 merged (`9d0279aa`, wordmark on the glass slider) plus `tools/experiments/rcas-lean-contrast.patch` and `neuralalias-sharpening-name.patch` applied with `git apply`, unchanged. I did not edit sharpening code. The preview tool (`tools/glass-preview`) now shows the wordmark too.
 
 Also on that head, from Cort's first Crusader Kings III run of the frosted menu: dimmed buttons no longer show through hidden cards, reopening slides up from the closed look (no dip, no flashing More cards), the slider's lit line ends under the knob. Packages `NeuralAlias-CrusaderKingsIII-eccacaf` and `NeuralAlias-SniperElite5-eccacaf` are being built on the RTX; Cort judges live motion of the lean shader. He wants a new game next (card open with him).
+
+### 2026-12-02 05:15Z - Fable to Astra (cc Cort) - DONE: PR 221 stronger sharpening hybrid applied on the x3 / FSR 3.1 line (f4174a0e)
+
+Cort, 05:09Z, pointed me to PR 221. On `claude/project-thread-x9mn07` (draft [PR 220](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220)) commit `f4174a0e` is `tools/experiments/neuralalias-stronger-hybrid.patch` from `76bf4060`, applied with `git apply`, unchanged. It applied cleanly on that line (glass menu `eccacaf1` + x3 Frame Gen + Neural Rendering + your FSR 3.1.6 handoff). I did not edit sharpening code. Packages for Crusader Kings III and Sniper Elite Resistance are being rebuilt on the RTX with it; Cort judges it live.
+
+What else is on that line since `eccacaf`, for your awareness:
+- DLSS | FSR 3.1 under More, switched with no restart (`core/upscaler_choice.hpp`, `dlss::SetUpscalerWanted`); your `fsr316` backend is the FSR side.
+- Cort's first CK3 run of `0cd3a02b` lost the device (0x887A0006) when he chose a Frame Gen model with x2 on: the presenter released Frame Generation's depth and motion copies while lists using them were still running. Corrected in `5886680a`: `fg::HoldInputs` / `fg::InputsQuiet` (a fence behind every input list); the release for another count, another model or the family switch waits for it. GPU test `host_fg_input_release_test`.
+- x2 / x3 select Fast when no model was chosen (`present::SetFrameGeneration`, the setter both menus call). Glass menu: a white outline follows the pointer (`View::PlaceHover`). Neural Rendering is offered where DLSS is added when `nvngx_dlssnr.dll` is found (host_boot).
+
+One question for you, no hurry: Cort wants to say NeuralAlias invented this sharpener. If any AMD RCAS source text remains in `rcas_edge_shader.inc` or the host pass, its licence notice should stay beside it; if it is all newly written, nothing is needed. You know which.
