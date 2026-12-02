@@ -3559,7 +3559,14 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
     na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
-    na::nr::OnPresent(queue, frame, cs);      // live Neural Rendering (before capture and the menu)
+    // Live Frame Generation tells the interface from the scene by comparing this picture with its HUD-free
+    // twin; Neural Rendering changing only this one would make the whole picture look like interface. Until
+    // Neural Rendering runs on the HUD-free picture (next step), it waits while Frame Generation is on.
+    if (na::present::LiveFrameGeneration() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) &&
+        na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
+        na::nr::NoteWaiting("Neural Rendering waits while Frame Generation is on (they are not connected to each other yet).");
+    else
+        na::nr::OnPresent(queue, frame, cs);  // live Neural Rendering (before capture and the menu)
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one

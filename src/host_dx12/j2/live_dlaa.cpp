@@ -32,6 +32,7 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
@@ -6182,6 +6183,23 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.reset_reason = !e.reset ? 0u : (measured_cut ? 1u : 2u);
         fin.camera_free = true;
         na::fg::OnEvaluate(l, fin);
+    }
+    if (evaluated && na::nr::WantsInputs()) {
+        // Neural Rendering on the route where NeuralAlias adds DLSS: the depth and motion DLSS just used
+        // (NVIDIA's model needs no camera). Copied on this list, published when it is submitted.
+        na::nr::EvalInputs nin{};
+        nin.depth = e.depth;
+        nin.motion = e.motion;
+        nin.render_w = e.render_w;
+        nin.render_h = e.render_h;
+        nin.out_w = e.out_w;
+        nin.out_h = e.out_h;
+        nin.mv_scale_x = e.mv_scale_x;
+        nin.mv_scale_y = e.mv_scale_y;
+        nin.mv_low_res = e.mv_display_res ? 0u : 1u;
+        nin.depth_inverted = e.depth_inverted ? 1u : 0u;
+        nin.reset = e.reset ? 1u : 0u;
+        na::nr::OnEvaluate(l, nin);
     }
     {   // Cort saw a flash of colour bars at a switch to Performance (f98ae48c) and the log held nothing
         // about that moment: every frame from a switch on, for a short while, says what DLSS was given.

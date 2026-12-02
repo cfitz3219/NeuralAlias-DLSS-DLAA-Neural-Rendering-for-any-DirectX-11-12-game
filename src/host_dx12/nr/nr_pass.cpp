@@ -1206,6 +1206,16 @@ Stats GetStats()
     return s;
 }
 
+void NoteWaiting(const char* reason)
+{
+    std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    g.reset_pending = true;
+    g.active.store(0, std::memory_order_release);
+    g.skipped.fetch_add(1, std::memory_order_relaxed);
+    if (reason && !g.latched.load(std::memory_order_acquire)) set_reason(reason);
+}
+
 void ResetLatch()
 {
     std::lock_guard<std::mutex> lock(g.m);

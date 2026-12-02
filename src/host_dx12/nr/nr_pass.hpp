@@ -84,6 +84,9 @@ struct Stats {
     char reason[96];            // plain-language reason when not active
 };
 Stats GetStats();
+// The host holds the pass back this frame for a reason of its own (plain words, shown in the menu): the
+// picture passes untouched and Neural Rendering's history restarts when it resumes. Not a failure.
+void NoteWaiting(const char* reason);
 // Clears a latch so the pass may try again (e.g. after the user re-enables).
 void ResetLatch();
 // Test-only failure after partial device allocation, before any GPU recording.

@@ -33,6 +33,7 @@
 #include "host_dx12/settings.hpp"
 #include "dlaa_remote/client.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
 #include "core/fold_shading.hpp"
@@ -1560,6 +1561,23 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         fi.mv_jittered = eval.mv_jittered ? 1u : 0u;
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
+    }
+    if (evaluated && nr::WantsInputs()) {
+        // Neural Rendering, as on the DX12 route (API parity): this frame's depth and motion, copied on this
+        // list of our own D3D12 device and published when it is submitted (the hooked ExecuteCommandLists).
+        nr::EvalInputs ni{};
+        ni.depth = eval.depth;
+        ni.motion = eval.motion;
+        ni.render_w = eval.render_w;
+        ni.render_h = eval.render_h;
+        ni.out_w = eval.out_w;
+        ni.out_h = eval.out_h;
+        ni.mv_scale_x = eval.mv_scale_x;
+        ni.mv_scale_y = eval.mv_scale_y;
+        ni.mv_low_res = 1;
+        ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
+        ni.reset = eval.reset ? 1u : 0u;
+        nr::OnEvaluate(list, ni);
     }
     uint32_t capture_token = 0;
     const bool capture_armed = evaluated && capture::j2::Armed();
