@@ -2620,109 +2620,10 @@ struct RcasPass {
     UINT inc = 0;
     bool tried = false, ok = false;
 } g_rcas;
-// Depth awareness (Cort 2026-11-04): RCAS's lobe eases off at depth edges (a relative 1/z
-// jump to a 4-neighbour), so silhouettes do not get bright outlines. Without depth it is
-// neutral. (The clarity term tried in 7eb7adb was removed at Cort's request: it haloed.)
-constexpr char kRcasHlsl[] = R"(
-Texture2D<float4> t_in : register(t0);
-Texture2D<float>  t_depth : register(t1);
-RWTexture2D<float4> u_out : register(u0);
-cbuffer C : register(b0) {
-    float gain; uint w; uint h; float open;
-    uint has_depth; uint reversed; uint dw; uint dh;
-    float amount; uint unormOutput;
-};
-float3 fwd(float3 x) { x = max(x, 0.0); return x / (1.0 + x); }
-float3 inv(float3 t) { t = min(t, 0.99990); return t / (1.0 - t); }
-float3 tap(int2 p) { p = clamp(p, int2(0, 0), int2(w - 1, h - 1)); return fwd(t_in[p].rgb); }
-float min3(float a, float b, float c) { return min(a, min(b, c)); }
-float max3(float a, float b, float c) { return max(a, max(b, c)); }
-// Depth as a quantity that grows towards the camera for both conventions (reversed: d; standard:
-// 1 - d; both affine in 1/z), compared relatively: an edge heuristic, not a metric distance.
-float dlin(int2 q) { q = clamp(q, int2(0, 0), int2(dw - 1, dh - 1)); const float d = t_depth[q]; return reversed != 0 ? d : 1.0 - d; }
-float rel(float a, float b) { return abs(a - b) / max(max(a, b), 1e-7); }
-int2 to_depth(float2 full) { return int2(full * float2(dw, dh) / float2(w, h)); }
-
-)"
+// The RCAS pass names remain as internal host entry points for both render paths.
+constexpr char kRcasHlsl[] =
 #include "rcas_edge_shader.inc"
-R"(
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= w || id.y >= h) return;
-    int2 p = int2(id.xy);
-    //    b
-    //  d e f
-    //    h
-    float4 centerColor = t_in[p];
-    float3 b = tap(p + int2(0, -1)), d = tap(p + int2(-1, 0)), e = fwd(centerColor.rgb), f = tap(p + int2(1, 0)), hh = tap(p + int2(0, 1));
-    float alpha = centerColor.a;
-    // Depth edge (relative 1/z jump to any 4-neighbour of the depth texel): 0 flat .. 1 edge.
-    float edge = 0;
-    if (has_depth != 0) {
-        const int2 q = to_depth(float2(p) + 0.5);
-        const float z = dlin(q);
-        const float zEast = dlin(q+int2(1,0)), zWest = dlin(q-int2(1,0));
-        const float zNorth = dlin(q-int2(0,1)), zSouth = dlin(q+int2(0,1));
-        float lowDepth=min(min(zEast,zWest),min(zNorth,zSouth));
-        float highDepth=max(max(zEast,zWest),max(zNorth,zSouth));
-        float r=max(rel(min(lowDepth,z),z),rel(max(highDepth,z),z));
-        edge=smoothstep(.01,.04,r);
-
-    }
-    // Luma times 2 (FSR1) for noise detection.
-    float bL = b.b * 0.5 + (b.r * 0.5 + b.g), dL = d.b * 0.5 + (d.r * 0.5 + d.g), eL = e.b * 0.5 + (e.r * 0.5 + e.g);
-    float fL = f.b * 0.5 + (f.r * 0.5 + f.g), hL = hh.b * 0.5 + (hh.r * 0.5 + hh.g);
-    float nz = 0.25 * bL + 0.25 * dL + 0.25 * fL + 0.25 * hL - eL;
-    float range = max3(max3(bL, dL, eL), fL, hL) - min3(min3(bL, dL, eL), fL, hL);
-    nz = saturate(abs(nz) / max(range, 1e-6));
-    nz = -0.5 * nz + 1.0;
-    float3 mn4 = min(min(min(b, d), f), hh), mx4 = max(max(max(b, d), f), hh);
-    float2 peakC = float2(1.0, -1.0 * 4.0);
-    float3 hitMin = min(mn4, e) / max(4.0 * mx4, 1e-6);
-    float3 hitMax = (peakC.x - max(mx4, e)) / (4.0 * mn4 + peakC.y);
-    float3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = max(-3.0 / 16.0, min(max3(lobeRGB.r, lobeRGB.g, lobeRGB.b), 0.0));
-    lobe *= nz;
-    lobe *= lerp(1.0, 0.35, edge);
-    // Strength (Cort 2026-11-04: the same rate over the whole slider): RCAS at 100 % adds
-    // g1 = 4a/(1-4a) times (centre - cross mean); the slider multiplies that gain, doubling it
-    // every 50 % (x1/4 at 0+, x1 at 100 %, x4 at 200 %), and the lobe is solved back from it,
-    // so it stays below 1/4 (finite) at any strength. 100 % is RCAS unchanged.
-    // Factor RCAS gain directly into the difference from the four-neighbor average.
-    float a = -lobe;
-    float k = gain * a / (1 - 4 * a);
-    float3 o = e + k * (4*e - (b+d+f+hh));
-    // Soft halo control (the idea of separate soft bright/dark overshoot limits is from
-    // bacondither's Adaptive-sharpen, BSD-2; this is our own formulation): where the centre lies
-    // inside its cross's range (an edge or gradient, where halos form), overshoot beyond that
-    // range is compressed smoothly towards a small ceiling, tighter for bright halos (4 % of the
-    // local range) than dark ones (6 %). A centre that is itself the local peak or trough is
-    // fine detail and keeps up to half the range. Flat areas are untouched. Per channel, in the
-    // compressed 0..1 domain RCAS works in. Above 100 % the ceilings open up with the extra
-    // strength (open 0..1), reaching eight times the range at 200 %. Half the range (the earlier top)
-    // held the whole slider to about twice the unsharpened fine detail on WWII p37752, with 100 %
-    // reading as "almost like 0-25 %" (Cort 2026-11-10); the ceilings were the limiter, not the gain,
-    // depth easing or the noise term. 100 % and below are unchanged.
-    {
-        const float x = open;
-        const float3 lo = min(mn4, e), hi = max(mx4, e), rng = hi - lo;
-        const float3 peak = saturate(step(mx4, e) + step(e, mn4));
-        const float top = max(0.5, 8.0 * x);
-        float3 clipped = clamp(o, lo, hi);
-        float3 overshoot = o - clipped;
-        float3 limit = lerp(0.06 + 7.94 * x, 0.04 + 7.96 * x, step(0, overshoot));
-        float3 knee = rng * lerp(limit, top, peak) + 1e-6;
-        o = clipped + overshoot * knee / (knee + abs(overshoot));
-    }
-    float center = tone(centerColor.rgb);
-    float change = contrastChange(p, center, edge);
-    float3 rc = inv(o);
-    if (unormOutput != 0) {
-        // Single expression below uses the available maximum-channel headroom.
-        change = min(change, max(0.0, 1.0 / max(max3(rc.r,rc.g,rc.b),1e-6) - 1.0));
-    }
-    u_out[p] = float4(addVibrance(rc * (1 + change)), alpha);
-})";
+;
 bool rcas_init(ID3D12Device* device, RcasPass& pass)
 {
     if (pass.tried) return pass.ok;
@@ -2738,8 +2639,14 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
     p[0].DescriptorTable.NumDescriptorRanges = 2;
     p[0].DescriptorTable.pDescriptorRanges = r;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants.Num32BitValues = 10;
-    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    p[1].Constants.Num32BitValues = 12;
+    D3D12_STATIC_SAMPLER_DESC point_clamp{};
+    point_clamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    point_clamp.AddressU = point_clamp.AddressV = point_clamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    point_clamp.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    point_clamp.MaxAnisotropy = 1;
+    point_clamp.MaxLOD = D3D12_FLOAT32_MAX;
+    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &point_clamp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
@@ -2759,7 +2666,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
     pass.ok = true;
     return true;
 }
-// RCAS from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
+// NeuralAlias sharpening from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
 // depth: optional R32_FLOAT dw x dh, NON_PIXEL_SHADER_RESOURCE (same picture, any size).
 bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
                    DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, RcasPass& pass = g_rcas)
@@ -2789,20 +2696,26 @@ bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resou
     l->SetPipelineState(pass.pso.Get());
     l->SetComputeRootDescriptorTable(0, gh);
     const uint32_t pc = (std::min)(percent, na::settings::kMaxRcasStrength);
-    // Preserve the standard range. Ease the extra 30% detail gain into the upper third
-    // of the displayed slider, reaching 2.6x standard at the existing 100% stop.
-    const float upper = pc > 100 ? static_cast<float>(pc - 100) / 50.0f : 0.0f;
-    const float gain = std::exp2((static_cast<float>(pc) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
-    const float open = 0.5f * upper;  // the extra gain uses the same halo limits as before
-    const float con = gain, limit = open;
-    const float amount = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const float halo_opening = pc > 100 ? static_cast<float>(pc - 100) / 100.0f : 0.0f;
+    const float color_strength = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const auto detail_strength = na::settings::ClarityDetailStrength(pc);
+    const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
+    const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f)
+                            * (1.0f + 0.30f * upper * upper);
+    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxRcasStrength;
     const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
                        fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
-    uint32_t c[10] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0, unorm ? 1u : 0u};
-    std::memcpy(&c[0], &con, 4);
-    std::memcpy(&c[3], &limit, 4);
-    std::memcpy(&c[8], &amount, sizeof(amount));
-    l->SetComputeRoot32BitConstants(1, 10, c, 0);
+    float max_output = D3D12_FLOAT32_MAX;
+    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) max_output = 65504.0f;
+    if (fmt == DXGI_FORMAT_R11G11B10_FLOAT) max_output = 64512.0f;
+    uint32_t constants[12] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0,
+                              unorm ? 1u : 0u, 0, 0};
+    std::memcpy(&constants[0], &max_output, sizeof(max_output));
+    std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
+    std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
+    std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
+    std::memcpy(&constants[11], &wide_strength, sizeof(wide_strength));
+    l->SetComputeRoot32BitConstants(1, 12, constants, 0);
     l->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     return true;
 }

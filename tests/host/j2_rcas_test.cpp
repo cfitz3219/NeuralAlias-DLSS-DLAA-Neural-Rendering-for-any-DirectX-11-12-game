@@ -183,7 +183,7 @@ int main()
                 // A flat muted swatch isolates vibrance from both edge operations.
                 const float amount = float(percent < 150 ? percent : 150) / 150.0f;
                 const float chromaSpan = single(rgba[0]) - single(rgba[2]);
-                CHECK(std::fabs(chromaSpan - .125f * (1 + .045f * amount)) < .00065f);
+                CHECK(std::fabs(chromaSpan - .125f * (1 + .05f * amount)) < .00038f);
             }
             for (int channel = 0; channel < 3; ++channel)
                 CHECK(std::isfinite(single(rgba[channel])) && single(rgba[channel]) >= 0.0f);
