@@ -58,6 +58,9 @@ private:
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
+    int nr_style_ = 0, nr_style_count_ = 1;
+    std::vector<int> nr_styles_; // 1, 2, 3 ...
+    float ns_hl_[2] = {-1.f, -1.f};
     bool nr_hdr_ = false, nr_strength_dirty_ = false, nr_paper_white_dirty_ = false;
     struct DebugRow { int id = 0; Rml::String label, button; bool on = false, available = true; };
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;

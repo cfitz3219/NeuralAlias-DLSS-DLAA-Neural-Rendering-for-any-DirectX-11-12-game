@@ -53,6 +53,8 @@ struct Snapshot {
     int upscaler = 0;              // the family in use: 0 DLSS, 1 FSR 3.1 (na::upscaler::Family)
     bool dlss_offered = true;      // false: greyed out, this graphics card cannot have DLSS
     bool fsr_offered = false;      // false: greyed out, FSR 3.1 was not installed
+    int nr_style = 0;           // 0-based; shown as 1, 2, 3 ...
+    int nr_style_count = 1;     // how many styles NVIDIA's file offers (the row shows from 2 up)
     int nr_strength = 100;      // 0..100: the ONE strength control; everything Neural Rendering does follows it (Cort, 2026-12-01)
     bool nr_hdr = false;        // the shown picture is HDR: only then does the HDR brightness reference apply
     int nr_paper_white = 200;   // nits, 80..1000 (HDR pictures only; greyed out on SDR)
@@ -77,6 +79,7 @@ struct Actions {
     void (*set_neural_rendering)(bool on) = nullptr;
     void (*set_nr_model)(int model) = nullptr;            // 0 Fast, 1 Quality
     void (*set_upscaler)(int family) = nullptr;           // 0 DLSS, 1 FSR 3.1; called while the menu is out of sight
+    void (*set_nr_style)(int index) = nullptr;            // 0-based
     void (*set_nr_strength)(int percent) = nullptr;       // called while dragging; commit() when the drag ends
     void (*set_nr_paper_white)(int nits) = nullptr;       // called while dragging; commit() when the drag ends
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58

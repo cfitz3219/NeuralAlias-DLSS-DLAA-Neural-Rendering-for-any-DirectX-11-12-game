@@ -157,6 +157,11 @@ input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 /* Neural Rendering: its switch and its one strength slider share a line; the HDR brightness line under More */
 .rowl.na input.range { opacity: 0.35; }
 .rowl.na { color: #62675F; }
+.card h4.second { margin-top: 1.1em; }
+/* one small button in the card's corner closes the menu (Cort, 2026-12-01: less clutter than a row of its own) */
+.card .body { position: relative; }
+.closebtn { position: absolute; right: 2.1em; top: 0.75em; padding-top: 0.2em; padding-bottom: 0.2em; padding: 0.3em 0.8em; border-radius: 0.6em; font-size: 0.8em; color: #DFF5E6; background-color: #FFFFFF14; }
+.closebtn:hover { background-color: #FFFFFF26; }
 .nr-paper { width: 12em; }
 .sharpening-value.wide { width: 4.6em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
@@ -317,7 +322,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
-					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Models</span>
+					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Model</span>
 						<div class="seg small" id="fmseg">
 							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
 							<div class="opt" data-class-on="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
@@ -325,36 +330,40 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 						</div>
 					</div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
-					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Neural Rendering Strength</span>
-						<div class="sharp-line nr-paper">
-							<input id="nrstrength" type="range" aria-label="Neural Rendering Strength" min="0" max="100" step="1" data-value="nr_strength"/>
-							<span class="sharpening-value wide">{{nr_strength}}%</span>
-						</div>
-					</div>
-					<div class="rowl" data-if="nr_offered"><span>Neural Rendering Models</span>
-						<div class="seg small" id="nmseg">
-							<div class="hlglow" id="nmhlglow"/><div class="hl" id="nmhl"/>
-							<div class="opt" data-class-on="nr_model == 0" data-event-click="set_nr_model(0)">Fast</div>
-							<div class="opt" data-class-on="nr_model == 1" data-event-click="set_nr_model(1)">Quality</div>
-						</div>
-					</div>
-					<div class="rowl" data-if="nr_offered"><span>Neural Rendering Style</span>
-						<div class="val">Default</div>
-					</div>
-					<div class="rowl" data-if="nr_offered" data-class-na="!nr_hdr"><span>Neural Rendering HDR Brightness</span>
-						<div class="sharp-line nr-paper">
-							<input id="nrpaper" type="range" aria-label="Neural Rendering HDR brightness" min="80" max="1000" step="10" data-value="nr_paper_white"/>
-							<span class="sharpening-value wide">{{nr_paper_white}} nits</span>
-						</div>
-					</div>
 				</div>
 			</div>
 			<div class="card last">
 				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>SUPPORT</h4>
+					<div class="closebtn" data-event-click="close">Close Menu</div>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
-					<div class="rowl"><span>This menu</span><div class="val" data-event-click="close">Close</div></div>
+					<h4 class="second" data-if="nr_offered">NEURAL RENDERING SETTINGS</h4>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Intensity</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrstrength" type="range" aria-label="Neural Rendering Intensity" min="0" max="100" step="1" data-value="nr_strength"/>
+							<span class="sharpening-value wide">{{nr_strength}}%</span>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered"><span>Model</span>
+						<div class="seg small" id="nmseg">
+							<div class="hlglow" id="nmhlglow"/><div class="hl" id="nmhl"/>
+							<div class="opt" data-class-on="nr_model == 0" data-event-click="set_nr_model(0)">Fast</div>
+							<div class="opt" data-class-on="nr_model == 1" data-event-click="set_nr_model(1)">Quality</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered &amp;&amp; nr_style_count > 1"><span>Style</span>
+						<div class="seg small" id="nsseg">
+							<div class="hlglow" id="nshlglow"/><div class="hl" id="nshl"/>
+							<div class="opt" data-for="st, i : nr_styles" data-class-on="i == nr_style" data-event-click="set_nr_style(i)">{{st}}</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_hdr"><span>HDR Brightness</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrpaper" type="range" aria-label="Neural Rendering HDR Brightness" min="80" max="1000" step="10" data-value="nr_paper_white"/>
+							<span class="sharpening-value wide">{{nr_paper_white}} nits</span>
+						</div>
+					</div>
 				</div>
 			</div>
 		</div>

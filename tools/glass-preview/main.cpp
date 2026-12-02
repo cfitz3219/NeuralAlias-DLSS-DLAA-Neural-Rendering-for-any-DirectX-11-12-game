@@ -149,6 +149,7 @@ int main(int argc, char** argv)
     snap.nr_offered = snap.nr_can = snap.nr_on = true;
     snap.nr_model = 0;
     snap.nr_strength = 50;
+    snap.nr_style_count = 3;
     snap.nr_hdr = false;
     snap.lod_x100 = 158;
     snap.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
@@ -158,6 +159,7 @@ int main(int argc, char** argv)
     static na::glass::Snapshot* g_snap = &snap;
     na::glass::Actions actions;
     actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
+    actions.set_nr_style = [](int v) { g_snap->nr_style = v; };
     actions.set_nr_strength = [](int v) { g_snap->nr_strength = v; };
     actions.set_nr_paper_white = [](int v) { g_snap->nr_paper_white = v; };
     actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };

@@ -577,7 +577,7 @@ void DrawNeuralRenderingRows()
         // DLSSNR.Hint.Render.Preset: 2 = the newer default, 1 = the original.
         static const char* kModels[] = {"Fast", "Quality"}; // Fast: NVIDIA's newer model (faster, subtler). Quality: its original model (stronger, about twice the time)
         int model = static_cast<int>(st.nr_model.load());
-        BeginRow("Neural Rendering Models", "Fast changes the picture a little less and costs about half the time of Quality. Switches at once, no restart.",
+        BeginRow("Neural Rendering Model", "Fast changes the picture a little less and costs about half the time of Quality. Switches at once, no restart.",
                  DropdownWidth());
         if (Combo("nrmodel", &model, kModels, 2, DropdownWidth())) {
             st.nr_model.store(static_cast<uint32_t>(model));
@@ -1494,11 +1494,11 @@ static void DrawLiveFrameGeneration()
     ImGui::EndDisabled();
     EndRow();
     if (offered < static_cast<int>(na::fglive::kChoices)) Hint("x3 is not offered: this graphics card's Frame Generation makes one extra picture per frame at most.");
-    {   // Frame Gen Models: the same setting as the glass menu's More card (one control per setting).
+    {   // Frame Gen Model: the same setting as the glass menu's More card (one control per setting).
         const auto model = na::present::GetFrameGenModel();
         static const char* kModels[] = {"NVIDIA default", "Fast", "Quality"};
         int mi = model.chosen == na::fglive::kModelFast ? 1 : model.chosen == na::fglive::kModelQuality ? 2 : 0;
-        BeginRow("Frame Gen Models", "Fast makes each extra picture in less graphics-card time; Quality spends more on it. Switches at once, no restart.", DropdownWidth());
+        BeginRow("Frame Gen Model", "Fast makes each extra picture in less graphics-card time; Quality spends more on it. Switches at once, no restart.", DropdownWidth());
         const int was = mi;
         if (Combo("fgmodel", &mi, kModels, 3, DropdownWidth()) && mi != was && mi > 0)
             na::present::SetFrameGenModel(mi == 1 ? na::fglive::kModelFast : na::fglive::kModelQuality);

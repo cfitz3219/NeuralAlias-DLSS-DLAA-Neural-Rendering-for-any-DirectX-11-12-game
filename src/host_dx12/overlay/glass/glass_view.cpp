@@ -57,6 +57,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         row.RegisterMember("text", &LodOption::text);
     }
     c.RegisterArray<Rml::Vector<LodOption>>();
+    c.RegisterArray<std::vector<int>>();
     lod_options_ = {{0, "0"}, {100, "-1"}, {158, "-1.58"}, {200, "-2"}, {225, "-2.25"}};
     c.Bind("lod_options", &lod_options_);
     c.Bind("lod", &lod_);
@@ -121,6 +122,15 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
             if (actions_.set_sharpness) actions_.set_sharpness(v);
         });
     c.Bind("nr_hdr", &nr_hdr_);
+    c.Bind("nr_style", &nr_style_);
+    c.Bind("nr_style_count", &nr_style_count_);
+    c.Bind("nr_styles", &nr_styles_);
+    c.BindEventCallback("set_nr_style", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int i = args[0].Get<int>(-1);
+        if (i < 0 || i >= nr_style_count_ || i == nr_style_) return;
+        if (actions_.set_nr_style) actions_.set_nr_style(i);
+    });
     c.BindFunc("nr_strength",
         [this](Rml::Variant& out) { out = nr_strength_; },
         [this](const Rml::Variant& in) {
@@ -392,6 +402,13 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     // Neural Rendering's two sliders follow the same rule.
     if (Assign(nr_hdr_, s.nr_hdr)) dirty("nr_hdr");
+    if (Assign(nr_style_, s.nr_style)) dirty("nr_style");
+    if (Assign(nr_style_count_, s.nr_style_count)) {
+        nr_styles_.clear();
+        for (int i = 1; i <= nr_style_count_; ++i) nr_styles_.push_back(i);
+        dirty("nr_style_count");
+        dirty("nr_styles");
+    }
     const auto follow = [&](const char* id, const char* name, int& mine, int theirs, bool& changed) {
         Rml::Element* e = document_->GetElementById(id);
         if (e && e->IsPseudoClassSet("active")) return;
@@ -451,6 +468,7 @@ void View::AfterLayout()
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
+    PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
 }
 
