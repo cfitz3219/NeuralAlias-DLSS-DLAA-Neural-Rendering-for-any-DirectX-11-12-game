@@ -55,6 +55,7 @@ private:
 class SharedFences final {
 public:
     SharedFences() = default;
+    ~SharedFences();
     SharedFences(const SharedFences&) = delete;
     SharedFences& operator=(const SharedFences&) = delete;
     HRESULT Create(ID3D11Device* native, ID3D12Device* effects, ID3D12CommandQueue* queue);
@@ -63,6 +64,11 @@ public:
     HRESULT SignalEffects(uint64_t* value);
     HRESULT WaitNative(uint64_t effects_value);
     bool Retired(uint64_t native_value, uint64_t effects_value) const;
+    // The game's thread is ahead of the graphics card and every frame slot is still in use: waits, at most
+    // `timeout_ms`, for a slot whose signals were ALL submitted already (the caller's oldest slot) to retire.
+    // Only the graphics card's own progress is waited for; a timeout or a failure answers false and the
+    // caller goes on as before. Never call it for the newest slot: its retire signal may not be submitted yet.
+    bool WaitRetired(uint64_t native_value, uint64_t effects_value, uint32_t timeout_ms);
     HRESULT Failure() const { return failure_; }
     ID3D12Fence* EffectsFence() const { return effects12_.Get(); } // signalled by SignalEffects on the effects queue
     ID3D11DeviceContext4* NativeContext() const { return context_.Get(); }
@@ -74,6 +80,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> native12_, effects12_;
     uint64_t native_value_ = 0, native_submitted_ = 0, effects_value_ = 0;
     HRESULT failure_ = S_OK;
+    void* retire_event_ = nullptr; // HANDLE; made at first use
 };
 
 // Must also be used before reusing a frame slot, including after failed output

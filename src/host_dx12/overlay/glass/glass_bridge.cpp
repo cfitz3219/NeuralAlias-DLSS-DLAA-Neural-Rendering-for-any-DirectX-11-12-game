@@ -157,7 +157,10 @@ void DebugAction(int id)
     const bool native11 = na::on12::NativeRoute();
     switch (id) {
     case kDbgCaptureDlaa:
-        if (!na::j2::Paused() && !na::capture::j2::Armed()) na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load());
+        if (!na::j2::Paused() && !na::capture::j2::Armed()) {
+            na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load(), 1500); // starts once the menu has gone
+            if (g_close_menu) g_close_menu(); // both capture buttons take the menu out of view (Cort 2026-12-01)
+        }
         break;
     case kDbgCapturePresents: {
         wchar_t dir[MAX_PATH];

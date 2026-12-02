@@ -109,5 +109,46 @@ int main()
         }
     }
     std::printf("PASS native DX11 -> shared DX12 -> native DX11 current pixels, 12 frames and resize\n");
+
+    // The product's wait for a frame slot (WaitRetired): the game's thread is ahead of the graphics card and
+    // waits for the oldest slot instead of skipping the frame (Crusader Kings III f4174a0e: skipped frames
+    // flickered with Neural Rendering on). Heavy work on the effects queue keeps a frame in flight here.
+    {
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td{}; td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = 4096; td.Height = 4096;
+        td.DepthOrArraySize = 1; td.MipLevels = 1; td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        ComPtr<ID3D12Resource> big_a, big_b;
+        REQUIRE(SUCCEEDED(d12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_SOURCE, nullptr, IID_PPV_ARGS(&big_a))));
+        REQUIRE(SUCCEEDED(d12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&big_b))));
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        REQUIRE(SUCCEEDED(d12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+        REQUIRE(SUCCEEDED(d12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+        for (int i = 0; i != 1500; ++i) list->CopyResource(big_b.Get(), big_a.Get());
+        REQUIRE(SUCCEEDED(list->Close()));
+        uint64_t ready = 0, done = 0, retired = 0, later = 0;
+        REQUIRE(SUCCEEDED(handoff.SignalNative(&ready)));
+        REQUIRE(SUCCEEDED(handoff.WaitEffects(ready)));
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        REQUIRE(SUCCEEDED(handoff.SignalEffects(&done)));
+        REQUIRE(SUCCEEDED(handoff.WaitNative(done)));
+        REQUIRE(SUCCEEDED(handoff.SignalNative(&retired))); // submitted: the oldest slot's state in the product
+        REQUIRE(SUCCEEDED(handoff.SignalNative(&later, false))); // the newest slot: its retire signal is not submitted yet
+        const bool at_once = handoff.Retired(retired, done);
+        REQUIRE(!handoff.WaitRetired(later, done, 5000)); // refused at once: nothing may wait for an unsubmitted signal
+        const ULONGLONG from = GetTickCount64();
+        const bool freed = handoff.WaitRetired(retired, done, 20000);
+        std::printf("slot wait: still in use when asked=%d, freed=%d after %llu ms\n", at_once ? 0 : 1, freed ? 1 : 0,
+                    static_cast<unsigned long long>(GetTickCount64() - from));
+        REQUIRE(!at_once); // the graphics card was still working: the product used to skip the frame here
+        REQUIRE(freed && handoff.Retired(retired, done));
+        REQUIRE(handoff.WaitRetired(retired, done, 0)); // already retired: answers at once
+        context->Flush();
+        const auto deadline = GetTickCount64() + 3000;
+        while (!handoff.Retired(later, done) && GetTickCount64() < deadline) Sleep(1);
+        REQUIRE(handoff.Retired(later, done));
+        std::printf("PASS a frame slot in use is waited for, never an unsubmitted one\n");
+    }
     return 0;
 }

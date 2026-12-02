@@ -54,6 +54,7 @@ namespace na::native_d3d11 {
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT kSlots = 3;
+constexpr uint32_t kSlotWaitMs = 100; // longest the game's thread waits for the graphics card to free a frame slot (four frames at the 40 fps floor)
 constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
@@ -154,6 +155,7 @@ std::atomic<int> g_first_setup{0};
 constexpr char kGettingReady[] = "DLAA is getting ready (first-time set-up runs beside the game; the game keeps drawing).";
 std::atomic<const char*> reason{"Waiting for a native scene."};
 std::atomic<uint64_t> delivered{0}, busy{0}, rejected{0};
+std::atomic<uint64_t> slot_waits{0}, slot_wait_ms{0}; // all slots in use: waited for the graphics card and delivered; time waited in all
 // WHY log: frames on which DLSS was told to drop its history, by cause. A reset on every frame
 // leaves nothing to accumulate, and the output is then just the jittered frame.
 std::atomic<uint64_t> resets_cut{0}, resets_changed{0}, resets_gap{0}, resets_jitter_switch{0};
@@ -758,8 +760,21 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!slot || s.fences.Retired(slot->native_done, slot->effects_done)) break;
     }
     if (index == kSlots) {
-        busy.fetch_add(1, std::memory_order_relaxed);
-        return Skip("Waiting for a free native frame slot.");
+        // The game's thread is ahead of the graphics card (it happens whenever the card is the limit, e.g. with
+        // Neural Rendering on): skipping here showed the game's raw picture for a frame and restarted DLAA's
+        // history, about six times a second in Crusader Kings III (f4174a0e, 2026-12-01: a hard flicker).
+        // Instead the thread waits a moment for the oldest slot, as a Present would make it wait.
+        UINT oldest = 0;
+        for (UINT i = 1; i < kSlots; ++i) if (s.slots[i]->native_done < s.slots[oldest]->native_done) oldest = i;
+        const ULONGLONG wait_from = GetTickCount64();
+        const bool freed = s.fences.WaitRetired(s.slots[oldest]->native_done, s.slots[oldest]->effects_done, kSlotWaitMs);
+        slot_wait_ms.fetch_add(GetTickCount64() - wait_from, std::memory_order_relaxed);
+        if (!freed) {
+            busy.fetch_add(1, std::memory_order_relaxed);
+            return Skip("Waiting for a free native frame slot.");
+        }
+        slot_waits.fetch_add(1, std::memory_order_relaxed);
+        index = oldest;
     }
     auto& owned = s.slots[index];
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
@@ -2033,11 +2048,12 @@ int FormatStatus(char* out, size_t capacity)
     // resets (the first picture of a pair, with the last reason code of compute_flow's Ticket::no_pair;
     // a measured scene cut), frames left alone because nothing could be measured, and jitter samples
     // kept in sequence after a frame that was not delivered.
-    int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
+    int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu slot_waits=%llu slot_wait_ms=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
                          "camera_cuts{reported=%llu measured_instead=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
                          "restart_ramp{frames=%u ramped=%llu} \"%s\"",
                          static_cast<unsigned long long>(delivered.load()), last_ms,
                          static_cast<unsigned long long>(busy.load()),
+                         static_cast<unsigned long long>(slot_waits.load()), static_cast<unsigned long long>(slot_wait_ms.load()),
                          static_cast<unsigned long long>(rejected.load()), applied_preset.load(), applied_sharpness.load(),
                          raster_slot.load(), static_cast<unsigned long long>(resets_cut.load()),
                          static_cast<unsigned long long>(resets_changed.load()), static_cast<unsigned long long>(resets_gap.load()),
