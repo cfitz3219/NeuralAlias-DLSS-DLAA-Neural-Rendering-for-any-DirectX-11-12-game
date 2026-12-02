@@ -1292,8 +1292,31 @@ struct NrSplit {
     char why[112] = "";
     int scope_kind = -1;
     char scope[200] = "";
+    // How often each outcome happened (question: does Neural Rendering miss frames, and why?). Logged every
+    // kLogEvery frames while it is on, and whenever the reason of a missed frame changes.
+    static constexpr uint64_t kLogEvery = 600;
+    uint64_t n_processed = 0, n_missed = 0, n_whole = 0, n_waiting = 0, n_not_shown = 0, logged_at = 0;
+    uint64_t run_missed = 0, longest_missed_run = 0; // missed frames in a row (each shows the unprocessed picture)
+    char miss_why[96] = "";
 };
 NrSplit g_nr;
+
+// One line with every outcome's count; `force` when a missed frame's reason changed.
+void nr_split_log(NrSplit& g, bool force)
+{
+    if (!force && g.frames - g.logged_at < NrSplit::kLogEvery) return;
+    g.logged_at = g.frames;
+    const na::nr::Stats st = na::nr::GetStats();
+    na::eventlog::Emit("nr_split",
+        "frames=%llu processed=%llu missed=%llu longest_missed_run=%llu whole_picture=%llu waiting=%llu not_shown=%llu last_miss=\"%s\" "
+        "nr{active=%u evaluates=%llu skipped=%llu inputs_seen=%llu missing_inputs=%llu busy_slots=%llu cross_queue_waits=%llu gpu=%llu/%llu avg_ms=%.2f reason=\"%s\"}",
+        static_cast<unsigned long long>(g.frames), static_cast<unsigned long long>(g.n_processed), static_cast<unsigned long long>(g.n_missed),
+        static_cast<unsigned long long>(g.longest_missed_run), static_cast<unsigned long long>(g.n_whole), static_cast<unsigned long long>(g.n_waiting),
+        static_cast<unsigned long long>(g.n_not_shown), g.miss_why, st.active, static_cast<unsigned long long>(st.evaluates),
+        static_cast<unsigned long long>(st.skipped), static_cast<unsigned long long>(st.inputs_seen), static_cast<unsigned long long>(st.missing_inputs),
+        static_cast<unsigned long long>(st.busy_slots), static_cast<unsigned long long>(st.cross_queue_waits),
+        static_cast<unsigned long long>(st.gpu_completed), static_cast<unsigned long long>(st.gpu_submitted), st.avg_ms, st.reason);
+}
 
 DXGI_FORMAT plain_format(DXGI_FORMAT f)
 {
@@ -1439,10 +1462,14 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
             // whole picture look like interface to it.
             nr_scope(g, 2, "Neural Rendering waits while Frame Generation is on", cannot);
             na::nr::NoteWaiting("Neural Rendering waits while Frame Generation is on: the picture without the interface cannot be used for it.");
+            ++g.n_waiting;
+            nr_split_log(g, false);
             return;
         }
         nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
         na::nr::OnPresent(queue, frame, cs);
+        ++g.n_whole;
+        nr_split_log(g, false);
         return;
     }
     // 1: this frame's HUD-free picture into our own working picture (the game's own target is never written).
@@ -1460,7 +1487,18 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     nr_split_submit(g, queue);
     const uint64_t before = na::nr::Evaluates();
     na::nr::OnPresent(queue, g.n.Get(), cs); // PRESENT and COMMON are the same state
-    if (na::nr::Evaluates() == before) return; // not this frame (its own reason is shown): the picture stays as the game drew it
+    if (na::nr::Evaluates() == before) {
+        // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
+        // a missed frame between processed ones shows as a flicker.
+        ++g.n_missed;
+        if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
+        const na::nr::Stats st = na::nr::GetStats();
+        const bool changed = strcmp(g.miss_why, st.reason) != 0;
+        strncpy_s(g.miss_why, st.reason, _TRUNCATE);
+        nr_split_log(g, changed);
+        return;
+    }
+    g.run_missed = 0;
     // 2: the frame's interface, exactly, onto the processed picture; the result becomes the shown picture.
     l = nr_split_begin(g);
     if (!l) return;
@@ -1498,11 +1536,15 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     nr_split_submit(g, queue);
     if (!pasted) { // the shown picture stays as the game drew it this frame; Frame Generation keeps the game's HUD-free picture
         nr_scope(g, 3, "Neural Rendering's picture was not shown", "the paste pass has no variant for this picture format");
+        ++g.n_not_shown;
+        nr_split_log(g, false);
         return;
     }
     nr_scope(g, 0, fg_wanted ? "Neural Rendering works on the picture without the interface; the interface is put back exactly; Frame Generation gets the processed picture"
                              : "Neural Rendering works on the picture without the interface; the interface is put back exactly", nullptr);
     if (fg_wanted) { g.hf = g.n; g.hf_state = D3D12_RESOURCE_STATE_COMMON; }
+    ++g.n_processed;
+    nr_split_log(g, false);
 }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
 // DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
