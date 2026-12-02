@@ -146,6 +146,10 @@ struct EvalDesc {
     bool mv_jittered = false;    // motion includes the jitter delta
     bool mv_display_res = false; // motion is at output resolution (MVLowRes off)
     bool auto_exposure = false;  // let DLSS compute exposure (ignored when exposure given)
+    // Perspective defaults for camera-free reconstruction. A source with measured projection
+    // data supplies its actual finite planes and vertical FOV (radians).
+    float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
+    bool infinite_depth = false;
 };
 
 // Returns nullptr when the description is usable, else a plain-language reason.
@@ -168,6 +172,8 @@ bool FromFrame(const abundance::Frame& f, const FrameResources& r, Quality q, Ev
 // Our own NGX instance on `device` (games with no DLSS of their own). Needs a
 // build with the NGX static library (NA_HAVE_NGX_LIB); otherwise returns false
 // with a reason. `data_path` is a writable folder for NGX logs/cache.
+bool UsingFsr316();
+bool Fsr316GenerationAvailable();
 bool InitOwn(ID3D12Device* device, const wchar_t* data_path);
 // Route B live Frame Generation: one extra folder NVIDIA's runtime searches (read-only) for its
 // feature files (nvngx_dlssg.dll), given to our own NGX instance at start-up. Empty = none.

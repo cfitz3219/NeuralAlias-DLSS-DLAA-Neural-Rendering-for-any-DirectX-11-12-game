@@ -1,0 +1,41 @@
+#pragma once
+
+#include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/fg/frame_gen.hpp"
+
+namespace na::fsr316 {
+// AMD's signed x64 effect libraries live in fsr316/ beside the host module.
+// The DX11 bridge passes its same-adapter DX12 device to these same functions.
+bool SelectFor(ID3D12Device* device);
+bool ProbeUpscale(ID3D12Device* device);
+bool ProbeGeneration(ID3D12Device* device);
+uint64_t EstimateGenerationMemory(ID3D12Device* device, uint32_t width, uint32_t height, DXGI_FORMAT format);
+fg::RuntimeFile GenerationFile();
+const char* ValidatePlanes(ID3D12Device* device, const dlss::EvalDesc& frame);
+uint32_t UpscaleFlags(const dlss::EvalDesc& frame);
+void* CreateUpscale(ID3D12Device* device, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t flags);
+void DestroyUpscale(void* handle);
+bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& frame, bool reset);
+bool Optimal(uint32_t w, uint32_t h, dlss::Quality quality, dlss::OptimalSettings* out);
+
+// The caller serializes generation, submission receipts and destruction and
+// supplies the presenter's actual completion fence for each recorded use.
+class Generation {
+public:
+    bool Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const fg::FrameInfo& frame,
+                const fg::EvalInputs& inputs, ID3D12Resource* depth, ID3D12Resource* motion,
+                ID3D12Resource* output, bool reset, bool* show, const char** why);
+    void Submitted(ID3D12GraphicsCommandList* list, ID3D12Fence* fence, uint64_t value);
+    void Retry() { retry_ = failure_ != nullptr; }
+    bool Shutdown(); // refuses while recorded work lacks a completed submission
+private:
+    void* context_ = nullptr;
+    ID3D12CommandQueue* queue_ = nullptr;
+    ID3D12GraphicsCommandList* pending_ = nullptr;
+    ID3D12Fence* fence_ = nullptr;
+    uint64_t fence_value_ = 0, last_frame_ = UINT64_MAX, last_source_ = 0;
+    uint32_t rw_ = 0, rh_ = 0, ow_ = 0, oh_ = 0, flags_ = 0, format_ = 0;
+    const char* failure_ = nullptr;
+    bool retry_ = false;
+};
+} // namespace na::fsr316

@@ -58,6 +58,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/overlay/menu.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/overlay/na_style.hpp"
 #include "host_dx12/overlay/sharpness_preview.hpp"
 #include "host_dx12/overlay/overlay.hpp"
@@ -947,9 +948,10 @@ void DrawLiveDlaa()
     // improved" only confused (Cort, Phantom Blade Zero): draw nothing there.
     if (!na::j2::Configured()) return;
     const na::j2::Stats st = na::j2::GetStats();
-    BeginGroupBox("Live DLAA");
+    const bool fsr = na::dlss::UsingFsr316();
+    BeginGroupBox(fsr ? "FSR 3.1.6" : "Live DLAA");
     bool on = !na::j2::Paused();
-    BeginRow("NeuralAlias DLAA", "NVIDIA DLSS at full resolution on this game's 3D picture. Switch off to compare.", SwitchWidth());
+    BeginRow(fsr ? "FSR Native AA" : "NeuralAlias DLAA", fsr ? "Rebuild the game's 3D scene with FSR 3.1.6." : "NVIDIA DLSS at full resolution on this game's 3D picture. Switch off to compare.", SwitchWidth());
     if (Switch("j2", &on)) {
         na::j2::SetPaused(!on);
         const auto mip = na::observe::GetMipLiveStats();
@@ -964,7 +966,7 @@ void DrawLiveDlaa()
         // watches. When that cannot be had, the Fold (shading in blocks, core/fold_shading.hpp) carries Quality
         // and Performance, and Balanced stays in the list but cannot be chosen (Cort 2026-11-28). DLAA stays on
         // screen until a chosen level has proven itself. Not saved: every launch starts on DLAA.
-        static const char* kLevels[] = {"DLAA", "Quality", "Balanced", "Performance"};
+        const char* kLevels[] = {fsr ? "FSR Native AA" : "DLAA", "Quality", "Balanced", "Performance"};
         constexpr uint32_t storage[]{0, 1, 3, 2}; // the setting's values in the list's order (Balanced was added last)
         na::settings::Settings& fs = na::settings::Get();
         const bool native = na::on12::NativeRoute();
@@ -994,7 +996,7 @@ void DrawLiveDlaa()
         // Balanced has no Fold: until its smaller picture is on screen the word is "Preparing", never the Fold's.
         const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
             : saved != na::fold::kLevelBalanced && fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
-        BeginRow("DLSS level", "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
+        BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
             for (int i = 0; i < 4; ++i) {
@@ -1127,7 +1129,7 @@ void DrawLiveDlaa()
         else
             Hint("Checking automatic HUD separation; DLSS keeps running during the checks.");
     }
-    {
+    if (!fsr) {
         // DLSS render preset. NGX values: J 10, K 11, L 12, M 13; 0 = NVIDIA's default;
         // Automatic (Cort 2026-11-04): L for DLAA/Quality, M for Balanced/Performance.
         static const char* kLivePresets[] = {"Automatic (L / M)", "L (all modes)", "M (all modes)", "K", "J", "NVIDIA default"};
@@ -1444,7 +1446,7 @@ static void DrawExperimentalGpu();
 static void DrawDonutLighting();
 static void DrawAmbientOcclusion();
 
-// Route B live Frame Generation (2026-11-26): one control, Off / x2, live with no restart and
+// Route B live Frame Generation: one control, Off / On, live with no restart and
 // remembered for this game. When it cannot run, the row says why in plain words.
 static void DrawLiveFrameGeneration()
 {
@@ -1515,7 +1517,7 @@ static void DrawLiveFrameGeneration()
         static const char* kSteady[] = {"On", "Off"};
         BeginRow("Still-area steadying",
                  "Where the picture is still, the generated picture is steadied toward the two real frames around it (less shimmer on thin wires and edges "
-                 "when you hold still). Moving parts keep the generated picture. x2 stays on either way; switch to compare.",
+                 "when you hold still). Moving parts keep the generated picture.",
                  DropdownWidth());
         if (Combo("fgsteady", &steady, kSteady, 2, DropdownWidth())) {
             st.fg_steady.store(steady == 0 ? 1u : 0u);

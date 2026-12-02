@@ -5,6 +5,7 @@
 #include "host_dx12/dlss/call_origin.hpp"
 
 #include "core/frame_contract.hpp"
+#include "host_dx12/fsr316/backend.hpp"
 
 #include <wrl/client.h>
 
@@ -204,6 +205,7 @@ struct State {
     ComPtr<ID3D12Device> device;
     Api api{};
     bool attached = false, own = false, latched = false;
+    bool fsr = false;
     void* cap_params = nullptr;  // from GetCapabilityParameters (owned: destroyed at Shutdown)
     void* eval_params = nullptr; // allocated once, reused for create + evaluate
     Capabilities caps{};
@@ -255,7 +257,8 @@ std::atomic<bool> g_inline_for_tests{false}; // SetInlineForTests
 
 void set_reason(char* dst, const char* text) { std::snprintf(dst, 128, "%s", text ? text : ""); }
 
-#if defined(NA_HAVE_NGX_SDK)
+std::atomic<bool> fsr_selected{false}, fsr_generation{false};
+
 void latch(const char* why)
 {
     g.latched = true;
@@ -264,6 +267,7 @@ void latch(const char* why)
     set_reason(g.stats.reason, why);
 }
 
+#if defined(NA_HAVE_NGX_SDK)
 NVSDK_NGX_Parameter* EP() { return static_cast<NVSDK_NGX_Parameter*>(g.eval_params); }
 NVSDK_NGX_Parameter* CP() { return static_cast<NVSDK_NGX_Parameter*>(g.cap_params); }
 
@@ -303,6 +307,16 @@ void free_record(Record& r)
     r.next_value = next;
 }
 
+bool create_completion_fences(ID3D12Device* device)
+{
+    for (Record& rec : g.recs) {
+        if (SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&rec.fence)))) continue;
+        for (Record& allocated : g.recs) allocated.fence.Reset();
+        return false;
+    }
+    return true;
+}
+
 // A tracked use of feature slot `f` finished (done) or can never be proven (lost).
 void use_ended(int f, bool done)
 {
@@ -332,8 +346,9 @@ void collect_locked()
     for (Feature& f : g.features) {
         if (!f.handle || !f.retired || f.tainted || f.outstanding) continue;
         if (f.made_fence && f.made_fence->GetCompletedValue() < f.made_value) continue; // its creation still runs on the GPU
+        if (g.fsr) fsr316::DestroyUpscale(f.handle);
 #if defined(NA_HAVE_NGX_SDK)
-        g.to_release.push_back(f.handle); // released by release_thread (kick_release_locked), never on this thread
+        else g.to_release.push_back(f.handle); // released by release_thread (kick_release_locked), never on this thread
 #endif
         f = Feature{};
         ++g.stats.features_released;
@@ -432,7 +447,6 @@ int find_view_locked(uint64_t id, bool create)
     return -1;
 }
 
-#if defined(NA_HAVE_NGX_SDK)
 int free_feature_slot_locked()
 {
     for (int i = 0; i < static_cast<int>(kFeatures); ++i)
@@ -442,12 +456,15 @@ int free_feature_slot_locked()
 
 uint32_t flags_for(const EvalDesc& d)
 {
+    if (g.fsr) return fsr316::UpscaleFlags(d);
     uint32_t f = 0;
+#if defined(NA_HAVE_NGX_SDK)
     if (d.hdr) f |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
     if (!d.mv_display_res) f |= NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     if (d.mv_jittered) f |= NVSDK_NGX_DLSS_Feature_Flags_MVJittered;
     if (d.depth_inverted) f |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     if (d.auto_exposure && !d.exposure) f |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
+#endif
     return f;
 }
 
@@ -461,7 +478,7 @@ Key key_of(const EvalDesc& d)
     k.ow = d.out_w;
     k.oh = d.out_h;
     k.flags = flags_for(d);
-    k.preset = d.preset;
+    k.preset = g.fsr ? 0u : d.preset;
     k.q = d.quality;
     return k;
 }
@@ -469,6 +486,7 @@ Key key_of(const EvalDesc& d)
 // The off-frame creation (PrepareFeature), on its own thread. NVIDIA makes the feature under g_ngx alone
 // (its slot reserved under g.m first), so the game's frames are not held while it does; the command list
 // and queue are its own.
+#if defined(NA_HAVE_NGX_SDK)
 void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
 {
     if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
@@ -815,17 +833,14 @@ bool Attach(ID3D12Device* device, const Api& api)
         return false;
     }
     g.eval_params = ep;
-    for (Record& rec : g.recs) {
-        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&rec.fence)))) {
-            set_reason(g.caps.reason, "Could not create the GPU fences DLSS needs for safe cleanup.");
-            reinterpret_cast<PfnDestroy>(api.destroy_parameters)(ep);
-            reinterpret_cast<PfnDestroy>(api.destroy_parameters)(cap);
-            g.eval_params = g.cap_params = nullptr;
-            for (Record& x : g.recs) x.fence.Reset();
-            g.device.Reset();
-            g.api = Api{};
-            return false;
-        }
+    if (!create_completion_fences(device)) {
+        set_reason(g.caps.reason, "Could not create the GPU fences DLSS needs for safe cleanup.");
+        reinterpret_cast<PfnDestroy>(api.destroy_parameters)(ep);
+        reinterpret_cast<PfnDestroy>(api.destroy_parameters)(cap);
+        g.eval_params = g.cap_params = nullptr;
+        g.device.Reset();
+        g.api = Api{};
+        return false;
     }
     g.attached = true;
     g.caps.attached = true;
@@ -838,9 +853,35 @@ bool Attach(ID3D12Device* device, const Api& api)
 #endif
 }
 
+bool UsingFsr316() { return fsr_selected.load(std::memory_order_acquire); }
+bool Fsr316GenerationAvailable() { return fsr_generation.load(std::memory_order_acquire); }
+
 bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.attached) return g.device.Get() == device && g.caps.available && !g.latched;
+    }
+    const bool use_fsr = fsr316::SelectFor(device);
+    fsr_selected.store(use_fsr, std::memory_order_release);
+    fsr_generation.store(false, std::memory_order_release);
+    if (use_fsr) {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!fsr316::ProbeUpscale(device)) {
+            set_reason(g.caps.reason, "FSR Native AA and upscaling require a compatible device and the bundled 3.1.6 upscaler.");
+            return false;
+        }
+        if (!create_completion_fences(device)) {
+            set_reason(g.caps.reason, "FSR could not allocate its GPU completion fences.");
+            return false;
+        }
+        g.device = device;
+        g.fsr = g.attached = g.caps.attached = g.caps.available = g.caps.optimal_settings = true;
+        fsr_generation.store(fsr316::ProbeGeneration(device), std::memory_order_release);
+        g_any_attached.store(true, std::memory_order_release);
+        return true;
+    }
 #if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
     {
         std::lock_guard<std::mutex> lock(g.m);
@@ -882,6 +923,19 @@ void Shutdown()
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     g_tried_device.Reset();
     std::unique_lock<std::mutex> lock(g.m);
+    if (g.fsr) {
+        g.attached = false; // no new evaluations or preparation while the worker exits
+        g.prep = State::Prep{}; // discard a size still being prepared off the frame
+        ++g.prep_gen;
+        g_prep_cv.wait(lock, [] { return g.creating == 0; });
+        for (auto& feature : g.features) {
+            if (feature.handle) fsr316::DestroyUpscale(feature.handle);
+            feature = Feature{};
+        }
+    }
+    g.fsr = false;
+    fsr_selected.store(false, std::memory_order_release);
+    fsr_generation.store(false, std::memory_order_release);
 #if defined(NA_HAVE_NGX_SDK)
     // The start-up warm-up releases its features while NVIDIA is attached: waited for (its GPU work is short).
     if (g.warming) g_prep_cv.wait_for(lock, std::chrono::seconds(6), [] { return !g.warming; });
@@ -951,6 +1005,7 @@ bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* ou
     if (!out) return false;
     *out = OptimalSettings{};
     std::lock_guard<std::mutex> lock(g.m);
+    if (g.fsr) return fsr316::Optimal(out_w, out_h, q, out);
 #if defined(NA_HAVE_NGX_SDK)
     if (!g.attached || !g.caps.available || !out_w || !out_h) return false;
     if (q == Quality::DLAA) { // native resolution by definition
@@ -986,6 +1041,95 @@ bool QueryOptimal(uint32_t out_w, uint32_t out_h, Quality q, OptimalSettings* ou
 #endif
 }
 
+#if defined(NA_HAVE_NGX_SDK)
+static void* create_ngx_locked(ID3D12GraphicsCommandList* list, const EvalDesc& d, uint32_t create_w, uint32_t create_h, uint32_t flags)
+{
+    auto* p = EP();
+    p->Reset();
+    p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+    p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+    p->Set(NVSDK_NGX_Parameter_Width, create_w);
+    p->Set(NVSDK_NGX_Parameter_Height, create_h);
+    p->Set(NVSDK_NGX_Parameter_OutWidth, d.out_w);
+    p->Set(NVSDK_NGX_Parameter_OutHeight, d.out_h);
+    p->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(d.quality));
+    p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<int>(flags));
+    p->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 0);
+    {   // Every mode's hint: NGX reads the one matching PerfQualityValue.
+        const unsigned int pr = d.preset ? d.preset : static_cast<unsigned int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, pr);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, pr);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, pr);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, pr);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, pr);
+        p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, pr);
+    }
+    NVSDK_NGX_Handle* h = nullptr;
+    NVSDK_NGX_Result r;
+    {
+        std::lock_guard<std::recursive_mutex> ngx(g_ngx);
+        r = reinterpret_cast<PfnCreate>(g.api.create_feature)(list, NVSDK_NGX_Feature_SuperSampling, p, &h);
+    }
+    g.stats.last_ngx_result = static_cast<int32_t>(r);
+    if (NVSDK_NGX_FAILED(r) || !h) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DLSS could not start at %ux%u -> %ux%u (NVIDIA code 0x%08X).", d.render_w,
+                      d.render_h, d.out_w, d.out_h, static_cast<unsigned>(r));
+        latch(buf);
+        return nullptr;
+    }
+    return h;
+}
+static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, const EvalDesc& d, bool reset)
+{
+    auto* p = EP();
+    // Every key is written every frame: the object is shared with creation and
+    // stale optional resources must never leak into a later evaluation.
+    p->Set(NVSDK_NGX_Parameter_Color, d.color);
+    p->Set(NVSDK_NGX_Parameter_Depth, d.depth);
+    p->Set(NVSDK_NGX_Parameter_MotionVectors, d.motion);
+    p->Set(NVSDK_NGX_Parameter_Output, d.output);
+    p->Set(NVSDK_NGX_Parameter_ExposureTexture, d.exposure);
+    p->Set(NVSDK_NGX_Parameter_TransparencyMask, static_cast<ID3D12Resource*>(nullptr));
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, d.bias_current_color);
+    p->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, d.jitter_x);
+    p->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, d.jitter_y);
+    p->Set(NVSDK_NGX_Parameter_MV_Scale_X, d.mv_scale_x);
+    p->Set(NVSDK_NGX_Parameter_MV_Scale_Y, d.mv_scale_y);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, d.pre_exposure);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, d.exposure_scale);
+    p->Set(NVSDK_NGX_Parameter_Reset, reset ? 1 : 0);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, d.render_w);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, d.render_h);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0u);
+#ifdef NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X, 0u);
+    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y, 0u);
+#endif
+    NVSDK_NGX_Result r;
+    {
+        std::lock_guard<std::recursive_mutex> ngx(g_ngx);
+        r = reinterpret_cast<PfnEvaluate>(g.api.evaluate_feature)(list, static_cast<NVSDK_NGX_Handle*>(handle), p, nullptr);
+    }
+    g.stats.last_ngx_result = static_cast<int32_t>(r);
+    if (NVSDK_NGX_FAILED(r)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DLSS stopped while upscaling (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
+        // The failed call may still have recorded work: its use can't be tracked.
+        latch(buf);
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_reset)
 {
     if (history_reset) *history_reset = false;
@@ -1013,7 +1157,6 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         set_reason(g.stats.reason, bad);
         return false;
     }
-#if defined(NA_HAVE_NGX_SDK)
     if (!g.attached) {
         set_reason(g.stats.reason, g.caps.reason[0] ? g.caps.reason : "DLSS is not connected to an NVIDIA runtime.");
         return false;
@@ -1038,6 +1181,13 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
             return false;
         }
     }
+    if (g.fsr) {
+        if (const char* why = fsr316::ValidatePlanes(g.device.Get(), d)) {
+            ++g.stats.rejected;
+            set_reason(g.stats.reason, why);
+            return false;
+        }
+    }
     const int vi = find_view_locked(d.view_id, true);
     if (vi < 0) {
         ++g.stats.rejected;
@@ -1045,16 +1195,18 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         return false;
     }
     View& view = g.views[vi];
-    const uint32_t flags = flags_for(d);
+    const Key key = key_of(d);
+    const uint32_t flags = key.flags;
+    const uint32_t preset = key.preset;
     // Dynamic resolution: a smaller render size fits the view's existing feature.
     const Feature* cur = view.feature >= 0 ? &g.features[view.feature] : nullptr;
     // ARGON-G2-001: create at the source's maximum render size, so dynamic
     // resolution anywhere up to it keeps the same feature and history.
-    const uint32_t create_w = d.max_render_w ? d.max_render_w : d.render_w;
-    const uint32_t create_h = d.max_render_h ? d.max_render_h : d.render_h;
+    const uint32_t create_w = key.w;
+    const uint32_t create_h = key.h;
     bool fits = cur && !cur->tainted && !cur->recreate && cur->ordered_group == d.ordered_feature_group &&
                       cur->out_w == d.out_w && cur->out_h == d.out_h && cur->flags == flags &&
-                      cur->quality == d.quality && cur->preset == d.preset && create_w <= cur->render_w && create_h <= cur->render_h;
+                      cur->quality == d.quality && cur->preset == preset && create_w <= cur->render_w && create_h <= cur->render_h;
     // A submitted predecessor supplies a fence dependency. A predecessor on
     // this same list is ordered by the list itself. Separate unsubmitted lists
     // may execute in either order: give the new recording independent history
@@ -1081,8 +1233,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         set_reason(g.stats.reason, "DLSS completion tracking is full; this frame uses the game's upscaler.");
         return false;
     }
-    NVSDK_NGX_Parameter* p = EP();
-    if (!fits && g.prep.state == Prepared::Ready && g.prep.slot >= 0 && g.prep.key == key_of(d)) {
+    if (!fits && g.prep.state == Prepared::Ready && g.prep.slot >= 0 && g.prep.key == key) {
         // Made off the frame for exactly this (PrepareFeature): adopted, nothing is made on this frame.
         const int slot = g.prep.slot;
         Feature& nf = g.features[slot];
@@ -1133,39 +1284,15 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
             set_reason(g.stats.reason, "Older DLSS work is still on the GPU; this frame is left to the game's own upscaler.");
             return false;
         }
-        p->Reset();
-        p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-        p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-        p->Set(NVSDK_NGX_Parameter_Width, create_w);
-        p->Set(NVSDK_NGX_Parameter_Height, create_h);
-        p->Set(NVSDK_NGX_Parameter_OutWidth, d.out_w);
-        p->Set(NVSDK_NGX_Parameter_OutHeight, d.out_h);
-        p->Set(NVSDK_NGX_Parameter_PerfQualityValue, static_cast<int>(d.quality));
-        p->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, static_cast<int>(flags));
-        p->Set(NVSDK_NGX_Parameter_DLSS_Enable_Output_Subrects, 0);
-        {   // Every mode's hint: NGX reads the one matching PerfQualityValue.
-            const unsigned int pr = d.preset ? d.preset : static_cast<unsigned int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, pr);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, pr);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, pr);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance, pr);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, pr);
-            p->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality, pr);
+        void* h = nullptr;
+        if (g.fsr) {
+            h = fsr316::CreateUpscale(g.device.Get(), create_w, create_h, d.out_w, d.out_h, flags);
+            if (!h) latch("FSR could not create the exact 3.1.6 reconstruction context.");
         }
-        NVSDK_NGX_Handle* h = nullptr;
-        NVSDK_NGX_Result r;
-        {
-            std::lock_guard<std::recursive_mutex> ngx(g_ngx);
-            r = reinterpret_cast<PfnCreate>(g.api.create_feature)(list, NVSDK_NGX_Feature_SuperSampling, p, &h);
-        }
-        g.stats.last_ngx_result = static_cast<int32_t>(r);
-        if (NVSDK_NGX_FAILED(r) || !h) {
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "DLSS could not start at %ux%u -> %ux%u (NVIDIA code 0x%08X).", d.render_w,
-                          d.render_h, d.out_w, d.out_h, static_cast<unsigned>(r));
-            latch(buf);
-            return false;
-        }
+#if defined(NA_HAVE_NGX_SDK)
+        else h = create_ngx_locked(list, d, create_w, create_h, flags);
+#endif
+        if (!h) return false;
         Feature& nf = g.features[slot];
         nf = Feature{};
         nf.handle = h;
@@ -1175,7 +1302,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         nf.out_h = d.out_h;
         nf.flags = flags;
         nf.quality = d.quality;
-        nf.preset = d.preset;
+        nf.preset = preset;
         nf.ordered_group = d.ordered_feature_group;
         if (nf.ordered_group) {
             // Reproduced on an HDR Resistance replay with independent resources for the two views.
@@ -1199,55 +1326,25 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         g.stats.feature_preset = d.preset;
         {
             auto& c = g.stats.creates[g.stats.create_seq % 8];
-            c = {++g.stats.create_seq, d.view_id, flags, d.preset, static_cast<uint32_t>(d.quality), create_w, create_h, d.out_w, d.out_h};
+            c = {++g.stats.create_seq, d.view_id, flags, preset, static_cast<uint32_t>(d.quality), create_w, create_h, d.out_w, d.out_h};
         }
         collect_locked(); // the retired feature may already be free of uses
-        note_dlss_vram_locked("a DLSS feature was made on the frame");
+#if defined(NA_HAVE_NGX_SDK)
+        if (!g.fsr) note_dlss_vram_locked("a DLSS feature was made on the frame");
+#endif
     }
     Feature& ft = g.features[view.feature];
-    // Every key is written every frame: the object is shared with creation and
-    // stale optional resources must never leak into a later evaluation.
-    p->Set(NVSDK_NGX_Parameter_Color, d.color);
-    p->Set(NVSDK_NGX_Parameter_Depth, d.depth);
-    p->Set(NVSDK_NGX_Parameter_MotionVectors, d.motion);
-    p->Set(NVSDK_NGX_Parameter_Output, d.output);
-    p->Set(NVSDK_NGX_Parameter_ExposureTexture, d.exposure);
-    p->Set(NVSDK_NGX_Parameter_TransparencyMask, static_cast<ID3D12Resource*>(nullptr));
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, d.bias_current_color);
-    p->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, d.jitter_x);
-    p->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, d.jitter_y);
-    p->Set(NVSDK_NGX_Parameter_MV_Scale_X, d.mv_scale_x);
-    p->Set(NVSDK_NGX_Parameter_MV_Scale_Y, d.mv_scale_y);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Pre_Exposure, d.pre_exposure);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Exposure_Scale, d.exposure_scale);
     const bool reset = d.reset || view.needs_reset;
-    p->Set(NVSDK_NGX_Parameter_Reset, reset ? 1 : 0);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, d.render_w);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, d.render_h);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_X, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Color_Subrect_Base_Y, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_X, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Output_Subrect_Base_Y, 0u);
-#ifdef NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_X, 0u);
-    p->Set(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_SubrectBase_Y, 0u);
-#endif
-    NVSDK_NGX_Result r;
-    {
-        std::lock_guard<std::recursive_mutex> ngx(g_ngx);
-        r = reinterpret_cast<PfnEvaluate>(g.api.evaluate_feature)(list, static_cast<NVSDK_NGX_Handle*>(ft.handle), p, nullptr);
+    bool ok = false;
+    if (g.fsr) {
+        ok = fsr316::Upscale(ft.handle, list, d, reset);
+        if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.");
     }
-    g.stats.last_ngx_result = static_cast<int32_t>(r);
-    if (NVSDK_NGX_FAILED(r)) {
-        char buf[128];
-        std::snprintf(buf, sizeof(buf), "DLSS stopped while upscaling (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
-        // The failed call may still have recorded work: its use can't be tracked.
-        ft.tainted = true;
-        latch(buf);
+#if defined(NA_HAVE_NGX_SDK)
+    else ok = dispatch_ngx_locked(ft.handle, list, d, reset);
+#endif
+    if (!ok) {
+        ft.tainted = true; // a failed SDK call may already have recorded work
         return false;
     }
     view.needs_reset = false;
@@ -1285,10 +1382,6 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     if (history_reset) *history_reset = reset;
     set_reason(g.stats.reason, "");
     return true;
-#else
-    set_reason(g.stats.reason, "This build has no NVIDIA DLSS support (SDK headers were not found).");
-    return false;
-#endif
 }
 
 static void on_executed_locked(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList* const* lists);
@@ -1437,7 +1530,7 @@ bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)
 {
 #if defined(NA_HAVE_NGX_SDK)
     std::lock_guard<std::mutex> lock(g.m);
-    if (!g.attached || g.latched || !g.caps.available || !g.device || g.warming || g_inline_for_tests.load(std::memory_order_relaxed)) return false;
+    if (g.fsr || !g.attached || g.latched || !g.caps.available || !g.device || g.warming || g_inline_for_tests.load(std::memory_order_relaxed)) return false;
     const std::array<Key, 2> keys{key_of(quality), key_of(performance)};
     if (g.warmed_keys == keys) return false; // these exact features were warmed already
     g.warmed_keys = keys;
@@ -1456,7 +1549,6 @@ bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)
 #endif
 }
 
-#if defined(NA_HAVE_NGX_SDK)
 // The view of `k` already has a feature that serves it (nothing to make).
 bool view_has_locked(const Key& k)
 {
@@ -1466,24 +1558,41 @@ bool view_has_locked(const Key& k)
     return f.handle && !f.tainted && !f.recreate && f.ordered_group == k.group && f.out_w == k.ow && f.out_h == k.oh &&
            f.flags == k.flags && f.quality == k.q && f.preset == k.preset && k.w <= f.render_w && k.h <= f.render_h;
 }
-#endif
 
 Prepared PreparedState(const EvalDesc& d)
 {
-#if defined(NA_HAVE_NGX_SDK)
     std::lock_guard<std::mutex> lock(g.m);
     const Key k = key_of(d);
     if (g.prep.state != Prepared::None && g.prep.key == k) return g.prep.state;
     return view_has_locked(k) ? Prepared::Ready : Prepared::None;
-#else
-    (void)d;
-    return Prepared::None;
-#endif
+}
+
+static void prepare_fsr(Key k, uint64_t gen, ComPtr<ID3D12Device> device)
+{
+    if (auto init = g_thread_init.load(std::memory_order_acquire)) init();
+    void* context = fsr316::CreateUpscale(device.Get(), k.w, k.h, k.ow, k.oh, k.flags);
+    std::unique_lock<std::mutex> lock(g.m);
+    if (g.fsr && g.prep.gen == gen && g.prep.state == Prepared::Making) {
+        const int slot = free_feature_slot_locked();
+        if (context && slot >= 0) {
+            Feature& f = g.features[slot];
+            f.handle = context; f.prepared = true; f.render_w = k.w; f.render_h = k.h;
+            f.out_w = k.ow; f.out_h = k.oh; f.quality = k.q; f.flags = k.flags;
+            f.preset = k.preset; f.ordered_group = k.group;
+            g.prep.slot = slot;
+            g.prep.state = Prepared::Ready;
+            context = nullptr;
+        } else g.prep.state = Prepared::Failed;
+    }
+    lock.unlock();
+    fsr316::DestroyUpscale(context);
+    lock.lock();
+    --g.creating;
+    g_prep_cv.notify_all();
 }
 
 Prepared PrepareFeature(const EvalDesc& d)
 {
-#if defined(NA_HAVE_NGX_SDK)
     std::lock_guard<std::mutex> lock(g.m);
     if (!g.attached || g.latched || !g.caps.available || !g.device) return Prepared::None;
     const Key k = key_of(d);
@@ -1498,6 +1607,18 @@ Prepared PrepareFeature(const EvalDesc& d)
     g.prep = State::Prep{};
     g.prep.gen = ++g.prep_gen;
     g.prep.key = k;
+    if (g.fsr) {
+        g.prep.state = Prepared::Making;
+        ++g.creating;
+        try {
+            std::thread(prepare_fsr, k, g.prep.gen, g.device).detach();
+        } catch (...) {
+            --g.creating;
+            g.prep.state = Prepared::Failed;
+        }
+        return g.prep.state;
+    }
+#if defined(NA_HAVE_NGX_SDK)
     g.prep.state = Prepared::Making;
     try {
         std::thread(make_prepared, k, g.prep.gen, g.device).detach();
@@ -1506,7 +1627,6 @@ Prepared PrepareFeature(const EvalDesc& d)
     }
     return g.prep.state;
 #else
-    (void)d;
     return Prepared::None;
 #endif
 }
@@ -1514,7 +1634,6 @@ Prepared PrepareFeature(const EvalDesc& d)
 Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)
 {
     if (waited_ms) *waited_ms = 0;
-#if defined(NA_HAVE_NGX_SDK)
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(g.m);
     const Key k = key_of(d);
@@ -1522,15 +1641,10 @@ Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)
     g_prep_cv.wait_for(lock, std::chrono::seconds(2), [&] { return g.prep.state != Prepared::Making || !(g.prep.key == k); });
     if (waited_ms) *waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return g.prep.key == k ? g.prep.state : Prepared::None;
-#else
-    (void)d;
-    return Prepared::None;
-#endif
 }
 
 void CancelPrepared()
 {
-#if defined(NA_HAVE_NGX_SDK)
     std::lock_guard<std::mutex> lock(g.m);
     if (g.prep.state == Prepared::Ready && g.prep.slot >= 0) {
         g.features[g.prep.slot].prepared = false;
@@ -1542,7 +1656,6 @@ void CancelPrepared()
         g.prep.gen = ++g.prep_gen;
     }
     collect_locked();
-#endif
 }
 
 PrepareStats GetPrepareStats()

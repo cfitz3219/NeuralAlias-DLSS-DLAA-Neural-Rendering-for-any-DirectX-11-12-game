@@ -2662,3 +2662,22 @@ Cort saw a blurred-looking outline around the cables in the Sniper Elite: Resist
 The tuning frame's average additional darkening versus project baseline RCAS fell from 4.289 to 0.093 levels on the yellow cable and 3.140 to 0.252 on the gray cable (8-bit preview luma). Yellow cable-to-wall contrast was 62.378 baseline, 70.928 previous, 70.115 trial. The grass and CK3 map metrics matched the previous formula to reported precision. The bridge measured 8.001 previously and 7.996 in the trial. At 3440 × 1440 the median isolated sharpening pass on the Sniper frame at 75% was 0.400 to 0.421 ms on RTX 5070 Ti and 21.729 to 23.909 ms on UHD 770.
 
 The two shaders were compared at 21 displayed stops in three real saved frames. The self-contained inspector is in local/RCAS-Comparison-Viewer/Cable-Halo-Comparison.html on Cort's machine. The two inputs at 0% are identical. Offline only. A captured sequence shows repeatability for this camera view. Motion and live gameplay remain unqualified.
+
+
+### 2026-12-01 (Pacific) — FSR 3.1.6 source handoff
+
+Cort requested AMD Native AA, upscaling and x2 for non-NVIDIA adapters on both graphics APIs, with local delivery to Fable. The implementation is on `astra/fsr316-fable`, based on `eccacaf1`. The off-game UHD 770 pixel fixture passed on native DX12 and same-adapter DX11 shared textures for Native AA, Quality, Balanced, Performance and x2. A moving object's generated centre was exactly halfway between consecutive real frames on each path. Each AMD context confirmed its pinned provider after creation. The modified host received syntax-only checks with and without NVIDIA support. Fable retains the first project build and in-game qualification. See `docs/FSR316-FABLE.md` for exact inputs, limits, results and the package layout.
+
+### 2026-12-01 (Pacific) — FSR Frame Generation menu wording
+
+Cort chose On and Off as the only player-facing choices for Frame Generation. The glass menu displays the switch state. The detailed menu, FSR availability messages and shared DX11/DX12 presenter messages use the same wording. Existing per-game profiles retain their stored values. The source handoff includes this change for Fable.
+
+### 2026-12-01 (Pacific) — FSR 3.1.6 source review
+
+Audited the work from the glass-menu base through the Frame Generation wording change. Removed NVIDIA veto clears, readback copies and maps from FSR presentation while preserving the producer fence. Fixed the prepared-motion texture never reaching AMD. Added fence-guarded context recovery after an Off/On retry. Kept pending work owned after a failed submission signal. Reconstruction now shares fence allocation and ignores NVIDIA model presets when deciding whether to replace an FSR context. The GPU allocation check now asks the pinned provider for its size estimate. The packaged AMD binaries again passed the same UHD 770 pixel fixture through DX12 and DX11 shared textures. The integrated host, HDR scenes and Radeon remain for Fable's validation.
+
+### 2026-12-01 (Pacific) — Optical-flow selection for FSR and DLSS
+
+Cort requested AMD optical flow for FSR and a preference for NVIDIA optical flow with DLSS. The pinned AMD frame generator already dispatches its own optical flow. The host now keeps FSR input motion estimation on AMD compute on both APIs. DLSS keeps NVIDIA first for supported image pairs. Native DX11 can now try the existing NVIDIA pair path for camera-guided object motion when its jitter sample is confirmed, using the same AMD fallback as the camera-free path. Source checks cover these branches. Live provider selection remains for Fable's integration run.
+
+Cort clarified that the handoff uses measured motion only. Removed the DX11 extension for camera-guided object motion and made `[j2] camera=0` explicit in the handoff profile. FSR uses AMD for measured motion. DLSS tries NVIDIA first on compatible measured pairs, with AMD as the fallback. The earlier entry describes the superseded revision.

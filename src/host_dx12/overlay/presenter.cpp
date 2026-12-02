@@ -16,11 +16,13 @@
 #include <vector>
 
 #include "host_dx12/color/color_space.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/preset_profile.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
 #include "host_dx12/fg/hud_move.hpp"
 #include "host_dx12/fg/steady_pass.hpp"
+#include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
@@ -29,7 +31,7 @@
 
 #include <string>
 
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <thread>
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
@@ -199,6 +201,7 @@ struct Capture {
 struct Job {
     uint32_t slot = 0;
     uint32_t count = 0;
+    bool read_runtime_veto = false;
     uint64_t engine_frame = 0;
     UINT sync = 0;
     UINT flags = 0;
@@ -260,6 +263,7 @@ struct Chain {
     bool orphaned = false;              // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
     uint32_t hitch_skips = 0;
     float display_hz = 0.f;                // x2's ceiling: the display's maximum refresh (else the reported rate)
+    float min_luminance = 0.f, max_luminance = 1000.f;
     float display_reported_hz = 0.f, display_max_hz = 0.f;
     // Still-area steadying: the frame whose HUD-free picture the previous slot holds (UINT64_MAX none),
     // the HUD epoch it was made in, and a resize since (the slot textures were made again).
@@ -399,6 +403,17 @@ bool ensure_proxies_locked(Chain& c)
     // Display (Cort 2026-11-26: dynamic refresh raises the rate in game; the desktop reads 60 Hz). The
     // ceiling is the display's maximum refresh, never the reported desktop mode. Windows does not tell a
     // program whether its dynamic refresh is on, so that is logged as not readable.
+    ComPtr<IDXGIOutput> output;
+    ComPtr<IDXGIOutput6> hdr_output;
+    DXGI_OUTPUT_DESC1 display{};
+    c.min_luminance = 0.f;
+    c.max_luminance = 1000.f;
+    if (c.sc && SUCCEEDED(c.sc->GetContainingOutput(&output)) && SUCCEEDED(output.As(&hdr_output)) &&
+        SUCCEEDED(hdr_output->GetDesc1(&display)) && std::isfinite(display.MaxLuminance) &&
+        display.MinLuminance >= 0.f && display.MaxLuminance > display.MinLuminance) {
+        c.min_luminance = display.MinLuminance;
+        c.max_luminance = display.MaxLuminance;
+    }
     c.display_reported_hz = refresh_hz_for(c.desc.OutputWindow, &c.display_max_hz);
     c.display_hz = c.display_max_hz > 0.f ? c.display_max_hz : c.display_reported_hz;
     g_display_hz.store(c.display_hz);
@@ -441,7 +456,11 @@ UINT64 signal_progress(Chain& c, ID3D12CommandQueue* queue)
     std::lock_guard<std::mutex> lock(c.signal_mutex);
     UINT64 value = c.fence_next++;
     HRESULT hr = queue->Signal(c.fence.Get(), value);
-    if (FAILED(hr)) { c.last_hr.store(hr); return UINT64_MAX; }
+    if (FAILED(hr)) {
+        c.last_hr.store(hr);
+        c.last_signal.store(UINT64_MAX, std::memory_order_release);
+        return UINT64_MAX;
+    }
     c.last_signal.store(value, std::memory_order_release);
     return value;
 }
@@ -659,7 +678,7 @@ bool release_size_dependent_locked(Chain& c)
         s.gen_fence = 0;
         s.owned = false;
     }
-    na::vram::Set("x2_textures", 0, "the picture size changed: x2's textures are made again at the new size");
+    na::vram::Set("x2_textures", 0, "Frame Generation recreates its textures at the new picture size");
     c.ready = false;
     c.queues_bound=false;
     c.proxy_reads.clear();
@@ -721,11 +740,13 @@ void prepare_live_locked(Chain& c)
     if (video_memory(c.device.Get(), &budget, &usage)) {
         g_vram_budget_mb.store(budget >> 20);
         g_vram_usage_mb.store(usage >> 20);
-        constexpr uint64_t kMargin = 256ull << 20; // what Frame Generation's own feature needs, roughly
-        if (usage + need + kMargin > budget) {
+        constexpr uint64_t kFallbackMargin = 256ull << 20;
+        const uint64_t fsr_bytes = dlss::UsingFsr316() ? fsr316::EstimateGenerationMemory(c.device.Get(), w, h, fmt) : 0;
+        const uint64_t extra = need + (fsr_bytes ? fsr_bytes : kFallbackMargin);
+        if (usage + extra > budget) {
             char why[112];
             snprintf(why, sizeof why, "Frame Generation is off: it needs about %llu MB more graphics memory (%llu of %llu MB in use).",
-                     static_cast<unsigned long long>((need + kMargin) >> 20), static_cast<unsigned long long>(usage >> 20),
+                     static_cast<unsigned long long>(extra >> 20), static_cast<unsigned long long>(usage >> 20),
                      static_cast<unsigned long long>(budget >> 20));
             set_live_text(g_prepare_text, why);
             fg::NotePaused(why);
@@ -1035,7 +1056,7 @@ DWORD WINAPI present_thread(LPVOID p)
         if (c.cap.state == 1 && c.cap.failed.load(std::memory_order_acquire)) { if (c.cap.maker.joinable()) c.cap.maker.join(); c.cap.shots.clear(); c.cap.state = 0; }
         if (c.cap.state == 2 && (!g_live.load(std::memory_order_relaxed) || c.cap.w != c.desc.BufferDesc.Width || c.cap.h != c.desc.BufferDesc.Height)) {
             c.cap.shots.clear(); c.cap.state = 0; // x2 went away or the picture size changed while the buffers were made
-            set_live_text(g_cap_text, "Presented-picture capture stopped before it began (x2 off or the picture size changed).", sizeof g_cap_text);
+            set_live_text(g_cap_text, "Presented-picture capture stopped before it began (Frame Generation off or the picture size changed).", sizeof g_cap_text);
         }
         if (c.cap.state == 1 && c.cap.made.load(std::memory_order_acquire)) c.cap.state = 2;
         // Rendering does not wait for presentation. Separate fences prevent
@@ -1066,7 +1087,7 @@ DWORD WINAPI present_thread(LPVOID p)
             }
             void* m = nullptr;
             D3D12_RANGE rr{0, 4};
-            if (s.veto_readback && SUCCEEDED(s.veto_readback->Map(0, &rr, &m))) {
+            if (job.read_runtime_veto && s.veto_readback && SUCCEEDED(s.veto_readback->Map(0, &rr, &m))) {
                 uint8_t flag = *static_cast<const uint8_t*>(m);
                 D3D12_RANGE none{0, 0};
                 s.veto_readback->Unmap(0, &none);
@@ -1859,6 +1880,8 @@ HRESULT Present(const PresentArgs& a)
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
     }
     uint32_t count = 0;
+    const bool use_fsr = want_fg && dlss::UsingFsr316();
+    const bool read_runtime_veto = want_fg && !use_fsr;
     if (want_fg) {
         fg::FrameInfo fi;
         fi.engine_frame=engine_frame;
@@ -1867,16 +1890,17 @@ HRESULT Present(const PresentArgs& a)
         fi.width = c->desc.BufferDesc.Width;
         fi.height = c->desc.BufferDesc.Height;
         fi.hdr = a.hdr;
+        fi.min_luminance = c->min_luminance; fi.max_luminance = c->max_luminance;
         fi.base_frame_ms = c->render_ms > 0.f ? c->render_ms : c->frame_ms; // A74 review: the game's own time, not our blocking
         float hz_override = g_display_hz_override.load(std::memory_order_relaxed);
         fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz;
         fi.frame_id = c->frame_id;
         fi.queue = a.queue;
-        fi.disable_flag = s.veto.Get();
+        fi.disable_flag = read_runtime_veto ? s.veto.Get() : nullptr;
         ID3D12Resource* outs[kMaxGenerated];
         for (uint32_t i = 0; i < kMaxGenerated; ++i) outs[i] = s.interp[i].Get();
-        // Clear the veto (a runtime that never writes it must not veto by accident), then generate.
-        {
+        // NGX can veto a generated picture. The FSR provider has no such output.
+        if (read_runtime_veto) {
             D3D12_RESOURCE_BARRIER b0 = transition(s.veto.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             c->list_gen->ResourceBarrier(1, &b0);
             // One 32-bit zero written by the command list itself (no upload heap needed).
@@ -1969,7 +1993,7 @@ HRESULT Present(const PresentArgs& a)
                 g_last_generated_tick.store(GetTickCount64(), std::memory_order_relaxed);
             }
         }
-        if (count) { // copy the runtime's answer out for the present thread
+        if (count && read_runtime_veto) { // copy NGX's answer out for the present thread
             D3D12_RESOURCE_BARRIER b3 = transition(s.veto.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             c->list_gen->ResourceBarrier(1, &b3);
             c->list_gen->CopyBufferRegion(s.veto_readback.Get(), 0, s.veto.Get(), 0, 16);
@@ -1999,7 +2023,9 @@ HRESULT Present(const PresentArgs& a)
     ID3D12CommandList* lists[] = {c->list_gen.Get()};
     a.queue->ExecuteCommandLists(1, lists);
     UINT64 gen_value = signal_progress(*c, a.queue);
+    if (use_fsr) fg::SubmittedGeneration(c->list_gen.Get(), c->fence.Get(), gen_value);
     s.gen_fence.store(gen_value, std::memory_order_release);
+    if (gen_value == UINT64_MAX) return c->last_hr.load();
     c->frame_id++;
     const HRESULT reuse=advance_proxy(*c,a.queue);
 
@@ -2011,6 +2037,7 @@ HRESULT Present(const PresentArgs& a)
     job.engine_frame = engine_frame;
     job.slot = si;
     job.count = count;
+    job.read_runtime_veto = read_runtime_veto;
     job.sync = a.sync;
     job.flags = a.flags;
     job.arrival = now.QuadPart;

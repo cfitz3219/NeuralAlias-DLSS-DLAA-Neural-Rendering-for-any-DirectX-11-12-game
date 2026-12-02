@@ -50,6 +50,7 @@
 #include "core/projection_window.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
+#include "host_dx12/fsr316/projection.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
@@ -5349,14 +5350,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // submitted right before this list; the flow pairs with the frame the camera
     // history pairs with. Any failure leaves this frame camera-only.
     // Flow works on the whole colour at DLAA size; upscaled frames stay camera-only for now.
-    // Measured motion (no camera) takes NVIDIA's vectors first too (Cort 2026-11-28: NVIDIA's optical
-    // flow first, AMD's when NVIDIA's cannot run): the same ticket, read by compute_flow below in place
+    // When DLSS needs measured motion, it prefers NVIDIA's vectors. FSR uses the AMD search.
+    // With a compatible NVIDIA ticket, compute_flow reads that grid in place
     // of the AMD search. Where this ticket has no pair (inline route, multisampled colour, an upscaled
     // or corner frame, engine missing or latched off), the AMD search runs as before.
     // An upscaled frame (the world drawn small, Layer2) is measured on its own small picture, exactly as
     // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
     // camera-only, as before.
-    if (flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
+    const bool fsr = na::dlss::UsingFsr316();
+    if (!fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
         na::j2::flow::Source fs;
         fs.color = color.Get();
@@ -5651,6 +5653,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             }
             if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
                 const char* why = frame.engine_grid ? "" :
+                    fsr ? "FSR selects AMD optical flow" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
                     color_msaa ? "the scene colour is multisampled" :
@@ -5664,6 +5667,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
                     last_why = why; last_change = g.frame;
                     if (!why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                    else if (fsr) na::eventlog::Emit("flow_engine", "api=dx12 FSR selects AMD optical flow for measured motion");
                     else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
                 }
             }
@@ -5974,6 +5978,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     e.hdr = is_float_color(cf);
     e.depth_inverted = reversed;
+    if (fsr && cam.valid) na::fsr316::SetPerspective(e, cam.view_proj_current_row);
     g.stats.depth_reversed = reversed;
     e.auto_exposure = true;
     {
@@ -6166,6 +6171,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
         na::fg::EvalInputs fin{};
+        fin.engine_frame = g.frame;
         fin.depth = e.depth;
         fin.motion = e.motion;
         fin.render_w = e.render_w;
@@ -6181,6 +6187,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.mv_jittered = e.mv_jittered ? 1u : 0u;
         fin.reset = e.reset ? 1u : 0u;
         fin.reset_reason = !e.reset ? 0u : (measured_cut ? 1u : 2u);
+        fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
+        fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
         na::fg::OnEvaluate(l, fin);
     }
@@ -9222,6 +9230,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                   g_small.applied_jitter_epoch != g_small.final_jitter.Epoch();
         e.hdr = separate_scene?is_float_color(e.color->GetDesc().Format):hdr;
         e.depth_inverted = d.reversed;
+        if (na::dlss::UsingFsr316()) na::fsr316::SetPerspective(e, d.vp_cur);
         e.auto_exposure = true;
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;

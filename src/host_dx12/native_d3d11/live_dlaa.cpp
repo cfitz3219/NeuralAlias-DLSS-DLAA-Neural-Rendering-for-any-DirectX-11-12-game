@@ -1,5 +1,6 @@
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
+#include "host_dx12/fsr316/projection.hpp"
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/temporal_jitter.hpp"
 #include "core/referee_companion.hpp"
@@ -941,15 +942,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     j2::compute_flow::Ticket flow;
     ID3D12Resource* screen_model = nullptr; // the measured supplier's fitted screen motion (what replay learns movers against)
-    // NVIDIA's optical flow first (Cort 2026-11-28), AMD's when NVIDIA's cannot run: this route owns its
-    // queue, so the engine runs between a small list of its own (the picture's encode) and this
-    // frame's list. A ticket not submitted on any way out of this function is given back.
+    // For measured motion, FSR uses the AMD search and DLSS prefers NVIDIA's flow on compatible pairs.
+    // This route can run the engine between the picture's encode and the effects list.
+    const bool fsr = dlss::UsingFsr316();
     struct NvidiaFlow {
         j2::flow::Ticket ticket; ID3D12CommandQueue* queue = nullptr;
         ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
     } nvidia_flow;
     nvidia_flow.queue = s.queue.Get();
-    const char* nvidia_why = "";
     if (measured || j2::flow::Enabled()) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
@@ -1019,9 +1019,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
         if (measured && !folded_flow) {
-            nvidia_why = !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
-                         (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
-                         !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
+            const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
+                !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
+                !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;
                 fs.color = slot.color.Effects(); fs.subresource = 0; fs.state = static_cast<uint32_t>(kCommon); // this frame's list has not run yet
@@ -1041,8 +1042,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             static uint64_t last_change = 0;
             if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
                 last_why = nvidia_why; last_change = frame.frame;
-                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
-                else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", nvidia_why, j2::flow::GetStats().reason);
+                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 measured motion: NVIDIA optical flow supplies the vectors");
+                else if (fsr) na::eventlog::Emit("flow_engine", "api=dx11 FSR selects AMD optical flow for measured motion");
+                else na::eventlog::Emit("flow_engine", "api=dx11 measured motion: AMD optical flow supplies the vectors, because %s (%s)",
+                                        nvidia_why, j2::flow::GetStats().reason);
             }
         }
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
@@ -1287,6 +1290,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     eval.quality = physical ? quality(frame.world_level) : dlss::Quality::DLAA;
     eval.hdr = eval.auto_exposure = hdr;
     eval.depth_inverted = frame.reversed_depth;
+    if (fsr && cam.valid) fsr316::SetPerspective(eval, cam.view_proj_current_row);
     const auto declared = debug_jitter.Declared(in.jitter_current_px[0], in.jitter_current_px[1]);
     eval.jitter_x = declared.x;
     eval.jitter_y = declared.y;
@@ -1559,6 +1563,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         fi.reset_reason = eval.reset ? (!measured && cam.camera_cut ? 1u : 2u) : 0u;
         fi.depth_inverted = eval.depth_inverted ? 1u : 0u;
         fi.mv_jittered = eval.mv_jittered ? 1u : 0u;
+        fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
+        fi.vertical_fov = eval.vertical_fov; fi.infinite_depth = eval.infinite_depth;
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
     }

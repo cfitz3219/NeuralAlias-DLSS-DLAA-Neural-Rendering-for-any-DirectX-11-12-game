@@ -65,6 +65,8 @@ struct EvalInputs {
     // Why `reset` is set (counted for the results log): 1 our confirmed scene cut, 2 any other
     // DLSS history restart (resize, mode change, first frame of a pair, resume).
     uint32_t reset_reason = 0;
+    float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
+    bool infinite_depth = false;
 };
 // Route B: where the package keeps NVIDIA's Frame Generation file (read-only; nothing is copied).
 // Used for the plain-words reason when the runtime is missing or too old.
@@ -108,6 +110,7 @@ struct FrameInfo {
     // ui_alpha: one channel, 0..1. Either is enough. Both NON_PIXEL_SHADER_RESOURCE, back-buffer size.
     ID3D12Resource* ui = nullptr;
     ID3D12Resource* ui_alpha = nullptr;
+    float min_luminance = 0.f, max_luminance = 1000.f; // display nits when available
 };
 
 // Records the generated frames for `f` on `list` (open, ours, executed by
@@ -153,6 +156,7 @@ Stats GetStats();
 // the last Generate did not use prepared motion (Route A, or the format has no typed UAV stores).
 struct UsedMotion { ID3D12Resource* filled; float mv_scale_x, mv_scale_y; uint32_t reset; uint64_t frame_id; };
 UsedMotion LastUsedMotion(); // call on the presenter's thread right after Generate (same lock order)
+void SubmittedGeneration(ID3D12GraphicsCommandList*, ID3D12Fence*, uint64_t value);
 void ResetLatch();
 // Route B live Frame Generation, the one place both Home menus set it: generated pictures per
 // rendered frame (0 = Off, 1 = x2, 2 = x3), clamped to what this build offers. Applies at once

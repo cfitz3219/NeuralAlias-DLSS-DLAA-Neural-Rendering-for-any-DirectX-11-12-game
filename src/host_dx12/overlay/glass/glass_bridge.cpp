@@ -9,6 +9,7 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
@@ -188,13 +189,14 @@ void FillDebug(Snapshot& s, bool native11)
     const bool smear = !native11 && na::j2::SmearTestRunning();
     const auto info = na::dlss_debug::Query();
     const bool indicator = info.indicator_known && info.indicator;
+    const bool fsr = na::dlss::UsingFsr316();
     s.debug_diagnose = {
-        {kDbgView, "Show what DLAA is given", kViews[view], view != 0, !native11},
+        {kDbgView, fsr ? "Show FSR inputs" : "Show what DLAA is given", kViews[view], view != 0, !native11},
         {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
-        {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true},
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
     };
+    if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
     if (pc.frames_requested) {
@@ -232,7 +234,9 @@ void FillSnapshot(Snapshot& s, const char* game)
     const WorldNow world = ReadWorld(native11, stored);
     s.level = IndexOfStored(stored);
     s.levels.clear();
-    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({kLevelList[i].name, i != kBalancedIndex || world.balanced_offered});
+    const bool fsr = na::dlss::UsingFsr316();
+    const char* native_name = fsr ? "FSR Native AA" : "DLAA";
+    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, i != kBalancedIndex || world.balanced_offered});
 
     // Is DLAA on screen? Each route says it in a sentence; the strip keeps the sentence as the reason.
     char running_text[240]{}, fold_text[320]{};
@@ -260,14 +264,14 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.state = StateKind::Running;
         const char* name = kLevelList[s.level].name;
         if (s.level == 0) {
-            s.word = "DLAA"; s.level_word = "Applied"; s.reason = "Full-size picture, rebuilt by DLSS.";
+            s.word = native_name; s.level_word = "Applied"; s.reason = fsr ? "Full-size picture, rebuilt by FSR 3.1.6." : "Full-size picture, rebuilt by DLSS.";
         } else if (world.small_on_screen) {
             s.word = "Upscaled"; s.level_word = "Upscaled"; s.reason = std::string(name) + ". Drawn small, then rebuilt.";
         } else if (fold_on_screen) {
             s.word = "Upscaled Shading"; s.level_word = "Upscaled Shading";
             s.reason = std::string(name) + ": shaded in blocks, rebuilt to full size.";
         } else {
-            s.word = "DLAA"; s.level_word = "Preparing";
+            s.word = native_name; s.level_word = "Preparing";
             s.reason = world.why[0] ? world.why : fold_text[0] ? fold_text : "Getting the smaller picture ready.";
         }
     } else if (std::strstr(running_text, "in-game anti-aliasing")) {

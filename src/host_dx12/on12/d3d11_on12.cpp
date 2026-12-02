@@ -1950,7 +1950,7 @@ void NotePresentedChain(IDXGISwapChain* chain)
     if (SUCCEEDED(chain->GetPrivateData(kChainSeen, &bytes, &seen))) return; // made through our hook: its creation-time reason stands
     seen = 2; // said once per chain
     chain->SetPrivateData(kChainSeen, sizeof seen, &seen);
-    proxy_note("x2 cannot run: the game's DX11 swap chain was made before NeuralAlias could take it over (or in a way it does not), so the game presents it itself", true);
+    proxy_note("Frame Generation is unavailable. The game's DX11 swap chain was made before NeuralAlias could take it over (or in a way it does not), so the game presents it itself.", true);
 }
 
 void ProxyReason(char* out, size_t n, unsigned long long* refused)
