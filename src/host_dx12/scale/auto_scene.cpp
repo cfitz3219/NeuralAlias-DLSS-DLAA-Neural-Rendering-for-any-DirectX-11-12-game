@@ -801,8 +801,8 @@ static void WorldPresent(Automatic& a) {
             while(a.built->probe->Poll(tag,cells)){
                 const auto verdict=a.check.Sampled(tag,cells);
                 if(verdict==Check::Verdict::None)continue;
-                const char* name=verdict==Check::Verdict::Passed?"right":
-                    verdict==Check::Verdict::Failed?"wrong:every-way":"look-again";
+                const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
+                    verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
                 na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",
                     name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
                 // Unjudged motion cannot qualify this route.

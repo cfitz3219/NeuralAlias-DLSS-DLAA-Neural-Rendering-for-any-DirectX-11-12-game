@@ -50,6 +50,26 @@ inline WorldMismatch CompareWorld(const WorldGrid& a, const WorldGrid& b)
     return {float(differ) / float(kWorldCells), float(sum) / float(kWorldCells) / 255.f};
 }
 
+// The same question asked coarsely, for a view that moves too fast for the cell-by-cell comparison (a racing
+// or flying game moves like that all the time): the picture as 8 x 4 blocks of mean brightness. A fast camera
+// moves things between cells but changes a block's mean little; a draw that read the wrong place of a
+// full-size picture (the wrong half, a wrong scale, black) changes whole blocks.
+constexpr uint32_t kWorldBlocksW = 8, kWorldBlocksH = 4;
+constexpr int kWorldBlockStep = 12;
+inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
+{
+    const uint32_t bw = kWorldGridW / kWorldBlocksW, bh = kWorldGridH / kWorldBlocksH;
+    uint32_t differ = 0;
+    for (uint32_t by = 0; by < kWorldBlocksH; ++by)
+        for (uint32_t bx = 0; bx < kWorldBlocksW; ++bx) {
+            int sa = 0, sb = 0;
+            for (uint32_t y = by * bh; y < (by + 1) * bh; ++y)
+                for (uint32_t x = bx * bw; x < (bx + 1) * bw; ++x) { sa += a[y * kWorldGridW + x]; sb += b[y * kWorldGridW + x]; }
+            if (std::abs(sa - sb) > kWorldBlockStep * int(bw * bh)) ++differ;
+        }
+    return float(differ) / float(kWorldBlocksW * kWorldBlocksH);
+}
+
 class WorldCheck {
 public:
     enum class Frame : uint8_t { Small, Reference };
@@ -61,7 +81,11 @@ public:
     // two comparison pictures differ in.
     static constexpr float kAllowed = 0.05f;
     static constexpr uint32_t kStrikes = 2;      // failures in a row before the inputs are judged wrong
-    static constexpr uint32_t kUnseenTries = 6;  // looks spoiled by motion before the small picture is let through unjudged
+    static constexpr uint32_t kUnseenTries = 6;  // looks spoiled by motion before the coarse comparison decides (or, when
+                                                 // even that cannot tell, the small picture is let through unjudged)
+    // The coarse comparison (CompareWorldCoarse): the two comparison pictures may differ in this share of
+    // blocks for it to say anything, and the small frame in kCoarseAllowed plus twice what they differ in.
+    static constexpr float kCoarseTooMuch = 0.25f, kCoarseAllowed = 0.10f;
     static constexpr uint32_t kAwaitFrames = 40; // frames a look may wait for its pictures to come back
     // Frames a failed world rests at full size before it is looked at again; four times longer after each failure.
     static constexpr uint32_t kFirstRest = 1800, kLongestRest = 108000;
@@ -103,7 +127,8 @@ public:
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
     bool Failed() const { return phase_ == Phase::Failed; }
-    bool Unjudged() const { return unjudged_; } // let through without a verdict (motion): the caller looks again later
+    bool Unjudged() const { return unjudged_; } // let through without the cell-by-cell verdict (motion): the caller looks again later
+    bool Coarse() const { return coarse_; }     // the last pass or failure was decided by the coarse comparison
     WorldInputs Inputs() const { return inputs_; }
     uint32_t Looks() const { return looks_; }
     float LastFraction() const { return last_.fraction; }
@@ -136,24 +161,42 @@ public:
         ++looks_;
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
+        coarse_ = false;
         if (base_.fraction > kTooMuchMotion) {
-            if (++unseen_ >= kUnseenTries) {
-                unseen_ = 0;
-                unjudged_ = true;
-                phase_ = Phase::Steady;
-                return Verdict::PassedUnseen;
+            // The view moves too fast for the cells. Before: six such looks and the small picture went through
+            // unjudged (DX11) or the route was put aside (DX12), for as long as the game kept moving, which a
+            // racing game always does. Now the coarse comparison decides when it can.
+            const float coarse_base = CompareWorldCoarse(grids_[0], grids_[1]);
+            const float coarse_small = CompareWorldCoarse(grids_[1], grids_[2]);
+            const bool can_tell = coarse_base <= kCoarseTooMuch;
+            const bool wrong = can_tell && coarse_small > kCoarseAllowed + 2.f * coarse_base;
+            if (!wrong) {
+                coarse_strikes_ = 0;
+                if (++unseen_ >= kUnseenTries) {
+                    unseen_ = 0;
+                    unjudged_ = true;
+                    coarse_ = can_tell;
+                    phase_ = Phase::Steady;
+                    return can_tell ? Verdict::Passed : Verdict::PassedUnseen;
+                }
+                Begin();
+                return Verdict::Retry;
             }
-            Begin();
-            return Verdict::Retry;
+            if (++coarse_strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
+            coarse_strikes_ = 0;
+            unseen_ = 0;
+            coarse_ = true;
+        } else {
+            unseen_ = 0;
+            coarse_strikes_ = 0;
+            if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
+                strikes_ = 0;
+                unjudged_ = false;
+                phase_ = Phase::Steady;
+                return Verdict::Passed;
+            }
+            if (++strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
         }
-        unseen_ = 0;
-        if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
-            strikes_ = 0;
-            unjudged_ = false;
-            phase_ = Phase::Steady;
-            return Verdict::Passed;
-        }
-        if (++strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
         const auto next = static_cast<WorldInputs>(static_cast<uint8_t>(inputs_) + 1);
@@ -174,8 +217,8 @@ private:
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};
     WorldMismatch base_{}, last_{};
-    uint32_t strikes_ = 0, unseen_ = 0, waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
-    bool policy_matters_ = false, unjudged_ = false;
+    uint32_t strikes_ = 0, coarse_strikes_ = 0, unseen_ = 0, waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
+    bool policy_matters_ = false, unjudged_ = false, coarse_ = false;
 };
 
 // When redirecting may start, and when it must stop: the world's draws are first only COUNTED for a few

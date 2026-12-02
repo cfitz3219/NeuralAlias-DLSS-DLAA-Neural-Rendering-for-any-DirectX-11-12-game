@@ -1535,7 +1535,7 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
     if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
     na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
         (unsigned long long)g_frame,
-        verdict == V::Passed ? "right" : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
+        verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
         verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
         referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
 }

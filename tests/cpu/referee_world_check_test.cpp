@@ -11,6 +11,15 @@ WorldGrid Scene(int shift = 0)
         for (uint32_t x = 0; x < kWorldGridW; ++x) g[y * kWorldGridW + x] = uint8_t(40 + ((x + uint32_t(shift)) * 3 + y * 5) % 160);
     return g;
 }
+// A fast-moving view: a bright upper half over a darker lower half (the coarse layout stays), with fine
+// detail that slides by `shift` cells, so nearly every cell changes from frame to frame.
+WorldGrid Fast(int shift)
+{
+    WorldGrid g{};
+    for (uint32_t y = 0; y < kWorldGridH; ++y)
+        for (uint32_t x = 0; x < kWorldGridW; ++x) g[y * kWorldGridW + x] = uint8_t(40 + (y < kWorldGridH / 2 ? 100 : 0) + ((x + uint32_t(shift) + y) % 4) * 25);
+    return g;
+}
 // The lower half shows the wrong place (what a pixel-addressed read does when given the picture as it is).
 WorldGrid Wrong(const WorldGrid& from)
 {
@@ -104,15 +113,41 @@ int main() { return test::run({
         CHECK(CompareWorld(a, b).fraction > 0.04f);
         CHECK(Look(c, tag, a, b, s) == WorldCheck::Verdict::Passed);
     }},
-    {"a view moving too fast to judge is looked at again, then let through unjudged", [] {
+    {"a view moving too fast for the cells is decided by the coarse comparison (racing, flying)", [] {
         WorldCheck c; uint64_t tag = 0;
         c.Begin();
+        CHECK(CompareWorld(Fast(0), Fast(1)).fraction > WorldCheck::kTooMuchMotion);
         for (uint32_t i = 0; i + 1 < WorldCheck::kUnseenTries; ++i)
-            CHECK(Look(c, tag, Scene(0), Scene(17), Scene(31)) == WorldCheck::Verdict::Retry);
-        CHECK(Look(c, tag, Scene(0), Scene(17), Scene(31)) == WorldCheck::Verdict::PassedUnseen);
-        CHECK(c.Steady() && c.Unjudged());
+            CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Retry);
+        // A judged pass (so both APIs deliver the small picture), still marked for a closer look when the view calms.
+        CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Passed);
+        CHECK(c.Steady() && c.Unjudged() && c.Coarse());
         c.Begin(); // the caller looks again later
-        CHECK(Look(c, tag, Scene(), Scene(), Scene()) == WorldCheck::Verdict::Passed && !c.Unjudged());
+        CHECK(Look(c, tag, Scene(), Scene(), Scene()) == WorldCheck::Verdict::Passed && !c.Unjudged() && !c.Coarse());
+    }},
+    {"a fast view no longer hides a wrong small picture: it moves to the next way and then fails", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Begin();
+        CHECK(CompareWorldCoarse(Fast(1), Wrong(Fast(2))) > WorldCheck::kCoarseAllowed);
+        WorldCheck::Verdict v = WorldCheck::Verdict::None;
+        uint32_t looks = 0, next = 0;
+        for (; looks < 64 && v != WorldCheck::Verdict::Failed; ++looks) {
+            v = Look(c, tag, Fast(0), Fast(1), Wrong(Fast(2)));
+            CHECK(v != WorldCheck::Verdict::Passed && v != WorldCheck::Verdict::PassedUnseen);
+            if (v == WorldCheck::Verdict::NextInputs) ++next;
+        }
+        CHECK(v == WorldCheck::Verdict::Failed && c.Coarse() && next >= 1 && looks == (next + 1) * WorldCheck::kStrikes);
+    }},
+    {"when even the coarse comparison cannot tell (the comparison pictures are different scenes), it is let through unjudged as before", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Begin();
+        WorldGrid bright = Scene(0);
+        for (auto& v : bright) v = uint8_t(v + 50);
+        CHECK(CompareWorldCoarse(Scene(0), bright) > WorldCheck::kCoarseTooMuch);
+        for (uint32_t i = 0; i + 1 < WorldCheck::kUnseenTries; ++i)
+            CHECK(Look(c, tag, Scene(0), bright, Scene(5)) == WorldCheck::Verdict::Retry);
+        CHECK(Look(c, tag, Scene(0), bright, Scene(5)) == WorldCheck::Verdict::PassedUnseen);
+        CHECK(c.Steady() && c.Unjudged() && !c.Coarse());
     }},
     {"a look whose pictures never come back starts again", [] {
         WorldCheck c; uint64_t tag = 0;
