@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "world_raster.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include <d3d11_3.h>
@@ -96,14 +97,26 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
   depth->GetDesc(&dv);
   const auto df = Formats(dv.Format);
-  if (!df.base || c.Width != d.Width || c.Height != d.Height || w >= c.Width ||
-      h >= c.Height || c.ArraySize != 1 || d.ArraySize != 1 ||
-      c.MipLevels != 1 || d.MipLevels != 1 || c.SampleDesc.Count != 1 ||
-      d.SampleDesc.Count != 1 ||
-      cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
-      dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || dv.Flags ||
-      c.Usage != D3D11_USAGE_DEFAULT || d.Usage != D3D11_USAGE_DEFAULT ||
-      (c.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || c.MiscFlags || d.MiscFlags)
+  // Which property has no small twin, by name, with the pictures as the game made them.
+  const char *why =
+      !df.base ? "depth format" :
+      c.Width != d.Width || c.Height != d.Height ? "colour and depth differ in size" :
+      w >= c.Width || h >= c.Height ? "the small size is not smaller" :
+      c.ArraySize != 1 || d.ArraySize != 1 ? "a picture with several layers" :
+      c.MipLevels != 1 || d.MipLevels != 1 ? "a picture with smaller copies of itself (mip levels)" :
+      c.SampleDesc.Count != 1 || d.SampleDesc.Count != 1 ? "several samples per pixel" :
+      cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ? "an unusual view" :
+      dv.Flags ? "a read-only depth view" :
+      c.Usage != D3D11_USAGE_DEFAULT || d.Usage != D3D11_USAGE_DEFAULT ? "an unusual memory kind" :
+      (c.BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? "the colour picture can also be written by compute programs" :
+      c.MiscFlags ? "the colour picture has special flags" :
+      d.MiscFlags ? "the depth picture has special flags" : nullptr;
+  std::snprintf(description_, sizeof description_,
+                "colour{format=%u view=%u %ux%u mips=%u layers=%u samples=%u usage=%u bind=0x%x misc=0x%x} depth{format=%u view=%u %ux%u mips=%u layers=%u samples=%u usage=%u bind=0x%x misc=0x%x}",
+                unsigned(c.Format), unsigned(cv.Format), c.Width, c.Height, c.MipLevels, c.ArraySize, c.SampleDesc.Count, unsigned(c.Usage), c.BindFlags, c.MiscFlags,
+                unsigned(d.Format), unsigned(dv.Format), d.Width, d.Height, d.MipLevels, d.ArraySize, d.SampleDesc.Count, unsigned(d.Usage), d.BindFlags, d.MiscFlags);
+  refusal_ = why ? why : "one of its own programs or pictures could not be made";
+  if (why)
     return false;
   const bool stencil = df.stencil != DXGI_FORMAT_UNKNOWN;
   bool stencil_export = false;
@@ -272,6 +285,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
                      !stencil         ? "none"
                      : stencil_export ? "shader_export"
                                       : "masked_copy");
+  refusal_ = "";
   return true;
 }
 

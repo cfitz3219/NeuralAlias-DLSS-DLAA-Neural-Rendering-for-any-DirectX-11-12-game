@@ -4947,13 +4947,19 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
         D3D11_RENDER_TARGET_VIEW_DESC cv{}; cv.Format = job->color_format; cv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
         D3D11_DEPTH_STENCIL_VIEW_DESC dv{}; dv.Format = job->depth_format; dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11RenderTargetView> rtv; ComPtr<ID3D11DepthStencilView> dsv;
-        const bool pictures = SUCCEEDED(device->CreateRenderTargetView(color.Get(), &cv, &rtv)) &&
-            SUCCEEDED(device->CreateDepthStencilView(depth.Get(), &dv, &dsv)) && job->raster.Prepare(rtv.Get(), dsv.Get(), job->width, job->height);
+        const HRESULT colour_view = device->CreateRenderTargetView(color.Get(), &cv, &rtv);
+        const HRESULT depth_view = SUCCEEDED(colour_view) ? device->CreateDepthStencilView(depth.Get(), &dv, &dsv) : E_FAIL;
+        const bool pictures = SUCCEEDED(colour_view) && SUCCEEDED(depth_view) && job->raster.Prepare(rtv.Get(), dsv.Get(), job->width, job->height);
         // Without the Referee's eye nothing drawn small could be judged: no eye, no small world.
         const bool ok = pictures && job->probe.Prepare(device.Get(), job->raster.Color(), job->color_format);
         job->ready.store(ok, std::memory_order_release);
         job->refused.store(!ok, std::memory_order_release);
-        na::eventlog::Emit("native11_world_raster", "level=%u prepared=%d pictures=%d render=%ux%u", job->level, int(ok), int(pictures), job->width, job->height);
+        const char* why = ok ? "" : FAILED(colour_view) ? "a view of the game's colour picture could not be made" :
+            FAILED(depth_view) ? "a view of the game's depth picture could not be made" :
+            !pictures ? job->raster.Refusal() : "the Referee's reading copy could not be made";
+        na::eventlog::Emit("native11_world_raster", "level=%u prepared=%d pictures=%d render=%ux%u why=\"%s\" asked{colour_view_format=%u depth_view_format=%u colour_view_hr=0x%08x depth_view_hr=0x%08x} %s",
+                           job->level, int(ok), int(pictures), job->width, job->height, why, unsigned(job->color_format), unsigned(job->depth_format),
+                           unsigned(colour_view), unsigned(depth_view), job->raster.Description());
     })) return hold(WorldHold::Preparing);
     FinishWorld(it->first, &x);
     x.world_inputs.scanned = false;

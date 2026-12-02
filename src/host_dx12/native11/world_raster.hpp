@@ -31,8 +31,14 @@ public:
   // tests depth while a shader reads it). Made on first use; null when it cannot be.
   ID3D11DepthStencilView *DepthView(UINT flags);
   UINT width = 0, height = 0, native_width = 0, native_height = 0;
+  // After Prepare: why it returned false (empty when it succeeded), and the game's two
+  // pictures as it made them, for the log.
+  const char *Refusal() const { return refusal_; }
+  const char *Description() const { return description_; }
 
 private:
+  const char *refusal_ = "the game's pictures could not be read";
+  char description_[320] = "";
   template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
   Ptr<ID3D11Texture2D> color_, depth_;
   Ptr<ID3D11RenderTargetView> rtv_;
