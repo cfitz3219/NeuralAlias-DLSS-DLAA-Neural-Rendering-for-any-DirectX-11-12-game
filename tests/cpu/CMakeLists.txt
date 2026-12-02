@@ -79,6 +79,8 @@ na_add_cpu_test(replay_governor)
 na_add_cpu_test(referee)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
+# What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).
+na_add_cpu_test(referee_kind)
 na_add_cpu_test(dxbc_inputs)
 # The Referee's coverage trial: classes of draws left off the jitter tried on the sample, one at a time.
 na_add_cpu_test(referee_coverage)

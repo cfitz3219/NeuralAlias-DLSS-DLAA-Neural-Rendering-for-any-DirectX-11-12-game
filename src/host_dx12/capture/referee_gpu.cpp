@@ -28,6 +28,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "core/referee_mixed_raster.hpp"
 #include "core/referee_parity.hpp"
+#include "core/referee_kind.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -112,6 +113,10 @@ struct State {
         JitterVibration::Estimate reported;
         uint8_t amount = 0;
     } geometry;
+    // What kind of frames this game shows (core/referee_kind.hpp): read from every sample, both APIs.
+    FrameKind kind;
+    std::atomic<uint32_t> kind_traits{0};
+    ULONGLONG kind_logged_at = 0;
     struct JitterControl {
         const void* source = nullptr;
         shadow::Context scene;
@@ -480,6 +485,16 @@ void emit_window(bool force)
     const auto verdicts = na::referee::Judge(g.window);
     na::referee::Format(line, sizeof line, g.window, verdicts);
     na::eventlog::Emit("referee", "%s centered_screen_samples=%u", line, g.centered_in_window);
+    {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
+        const bool changed = g.kind.Close();
+        g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
+        if (changed || now - g.kind_logged_at >= 60000) {
+            char kind[512];
+            g.kind.Format(kind, sizeof kind);
+            na::eventlog::Emit("referee_kind", "%s changed=%d", kind, changed ? 1 : 0);
+            g.kind_logged_at = now;
+        }
+    }
     {   // VARIANT: referee/coverage-trial: one window of the scene on screen.
         const unsigned index = jitter_index(g.captured_context.placement.path);
         auto& control = g.jitter_controls[index];
@@ -586,6 +601,7 @@ void collect_sample()
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
         score = na::referee::Score(observations);
+        g.kind.Add(samples, g.done_screen, g.done_pair, uint32_t(g.img[kInput].desc.Width), uint32_t(g.img[kInput].desc.Height), score);
         shadow::ScreenVote vote = shadow::ScreenVote::Unknown;
         if (g.done_screen && comparable && (!g.padded_layouts || layout || scaled_matches) &&
             (g.trial_adjacent || g.raster_adjacent || (score.local.input && score.local.output))) {
@@ -1698,6 +1714,8 @@ bool SceneStillMeshes(const void* swapchain, shadow::Path path, uint64_t color, 
     if (depth != scene.depth || generation != scene.generation || (color != scene.color && !rotating)) return false;
     return control.dropout.MoveStillMeshes() || control.trial.MoveUnjittered();
 }
+
+uint32_t KindTraits() { return enabled() ? g.kind_traits.load(std::memory_order_acquire) : 0u; }
 
 void InvalidatePresentation(const void* swapchain)
 {
