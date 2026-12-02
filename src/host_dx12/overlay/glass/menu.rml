@@ -155,7 +155,8 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .sharpening-value { flex: 0 0 auto; width: 2.9em; text-align: right; color: #B8C2BB; font-size: 0.85em; }
 input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 /* Neural Rendering: its switch and its one strength slider share a line; the HDR brightness line under More */
-.rowl.na input.range { opacity: 0.35; }
+/* Opacity does not multiply down from the hidden sheet: dimmed only while More is open, or the slider shows through a closed More. */
+#sheet.open .rowl.na input.range { opacity: 0.35; }
 .rowl.na { color: #62675F; }
 .card h4.second { margin-top: 1.1em; }
 /* one small button in the card's corner closes the menu (Cort, 2026-12-01: less clutter than a row of its own) */

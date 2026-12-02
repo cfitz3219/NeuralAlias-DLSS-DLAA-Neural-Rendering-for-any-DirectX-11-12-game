@@ -257,7 +257,7 @@ void View::Destroy()
 void View::ResetHighlights()
 {
     hl_left_ = hl_width_ = -1;
-    for (float* cache : {fg_hl_, fm_hl_, nm_hl_, up_hl_}) cache[0] = cache[1] = -1;
+    for (float* cache : {fg_hl_, fm_hl_, nm_hl_, ns_hl_, up_hl_}) cache[0] = cache[1] = -1;
 }
 
 // The swap between DLSS and FSR 3.1, one step per menu frame.
