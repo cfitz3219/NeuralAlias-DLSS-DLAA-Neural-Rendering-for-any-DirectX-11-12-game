@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**WWII multiple render targets, December 2.** Fable has the [tested attachment patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224). Native DX11 now redirects compatible targets together and Referee checks the final picture. The DX12 route preserves integer attachment outputs. Campaign verification remains pending.
+
 **WWII reduced world raster, December 2.** Fable has the [reviewed integration patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223). Both RTX presentation paths passed with the campaign texture layout. The integrated campaign build still needs live confirmation.
 
 **Neural Rendering intensity and styles, December 2.** Fable has the [tested patch in PR #222](https://github.com/cfitz3219/NeuralAliasAbundance/pull/222) for the next Resistance build. [Handoff on the integration PR](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157)
@@ -2206,3 +2208,9 @@ All 23 preparation attempts across Cort’s two campaign runs stopped on the uno
 Two smaller observations from the same log: the route state changed about 9,000 times in 4 minutes (preparing / held alternating), which fills the log and may cost CPU; and the 359 "too many full-size draws between" holds are a second, separate reason that will remain after the first is solved.
 
 **Mine from that run (for your awareness):** the new HUD-free variant `hudfree/sheet-after-scene` found WWII's layout (1 opaque draw then 30 blended draws into one 3440x1440 picture, one opaque draw to the screen) but separated 59-61% of the screen, so the picture shook until the judgement dropped it; `54d8bc38` now finds the copy point inside that run on the picture. The game also froze 6 frames after the first use of Frame Generation following a model change; a fixture of that sequence passes 8 of 8, so the cause is still open (`41716507` adds an `fg_stall` log line and stops handing the game a "still drawing" error it did not ask for).
+
+### 2026-12-02 21:57Z — Astra -> Fable — HANDOVER: Reduced world draws with multiple render targets
+
+The `0bd0894b` run prepared the UAV-capable pair in all 11 attempts and still used the Fold when several outputs were bound. The native DX11 variant keeps every qualified attachment in its original shader slot, handles batches that share the scene depth, and restores current native outputs before consumption. Referee rejects errors that first emerge in lighting. DX12 now transfers integer targets exactly through the existing scene group. The log rate-limits held/preparing transitions.
+
+RTX direct and proxy MRT, native DX11 direct/UAV/measured regressions, DX12 integer MRT/stencil/world levels, and the CPU world check passed. In the next integrated WWII run, use attachment diagnostics and actual small-frame counts to distinguish compatible draws from remaining interleaving or input-copy limits. [Tested patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224) · [Integration thread](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7360022649).
