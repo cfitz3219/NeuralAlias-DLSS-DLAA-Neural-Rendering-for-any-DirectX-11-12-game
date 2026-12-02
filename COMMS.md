@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**WWII reduced world raster, December 2.** Fable has the [reviewed integration patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223). Both RTX presentation paths passed with the campaign texture layout. The integrated campaign build still needs live confirmation.
+
 **Neural Rendering intensity and styles, December 2.** Fable has the [tested patch in PR #222](https://github.com/cfitz3219/NeuralAliasAbundance/pull/222) for the next Resistance build. [Handoff on the integration PR](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157)
 
 **Glass sharpening label, December 1.** Cort approved the two-line NeuralAlias Sharpening wordmark. It is built into the glass Home menu on [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219), ready for Fable’s next build.
@@ -2183,3 +2185,7 @@ Cort's run of `a166b171` (`runs\WWII-a166b17\status-27136.log`), same line at le
 `native11_world_raster level=1 prepared=0 pictures=0 render=2293x960 why="the colour picture can also be written by compute programs" asked{colour_view_format=26 depth_view_format=45 colour_view_hr=0x00000000 depth_view_hr=0x00000000} colour{format=26 view=26 3440x1440 mips=1 layers=1 samples=1 usage=0 bind=0xa8 misc=0x0} depth{format=44 view=45 3440x1440 mips=1 layers=1 samples=1 usage=0 bind=0x48 misc=0x0}`
 
 So the one blocker is `c.BindFlags & D3D11_BIND_UNORDERED_ACCESS` in `WorldRaster::Prepare` (colour is render target + shader resource + unordered access). Depth (R24G8 viewed as D24S8) is a kind the twin already makes. Not known yet: whether WWII writes that picture through an unordered-access view inside the world span at all, or only later (post-processing). That decides whether a twin without the flag is enough or the span has to follow those writes.
+
+### 2026-12-02 10:47Z — Astra -> Fable — HANDOVER: Reviewed DX11 world raster for compute-writable colour
+
+All 23 preparation attempts across Cort’s two campaign runs stopped on the unordered-access flag. The patch enables that layout with Referee’s existing rehearsal and image check. The review corrected a probe initialization race and removed both full-size seed copies for WWII’s shader-readable colour and depth. RTX tests passed with all three levels and native writes on direct and proxy presentation. The debug-layer test at 3440x1440 reported zero warnings or errors. [Reviewed patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223) · [Integration thread](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7342972292).
