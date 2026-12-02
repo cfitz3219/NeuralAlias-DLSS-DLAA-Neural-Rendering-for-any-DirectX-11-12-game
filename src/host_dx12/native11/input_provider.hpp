@@ -192,7 +192,7 @@ enum class WorldHold : uint8_t {
     PictureKind,    // multisampled, an array, a mip, part of a larger picture, or a depth format without a copy
     NoWorldDraws,   // no draw into the 3D picture was seen on the game's main thread
     RecordedLists,  // the world is drawn through recorded command lists
-    SeveralTargets, // world draws write several pictures at once
+    SeveralTargets, // an incompatible or unprepared render-target or depth attachment
     Viewports,      // several viewports at once
     Uavs,           // world draws write through unordered-access views
     Predicated,     // world draws are predicated

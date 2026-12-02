@@ -17,11 +17,10 @@ public:
   void Seed(ID3D11DeviceContext *ctx) const {
     ctx->ExecuteCommandList(seed_.Get(), TRUE);
   }
-  void Restore(ID3D11DeviceContext *ctx, bool stencil_written) const {
-    auto *list = !stencil_written && restore_depth_only_
-                     ? restore_depth_only_.Get()
-                     : restore_.Get();
-    ctx->ExecuteCommandList(list, TRUE);
+  void Restore(ID3D11DeviceContext *ctx, bool stencil_written,
+               bool color_written = true) const {
+    const auto &lists = color_written ? restore_ : restore_depth_;
+    ctx->ExecuteCommandList(lists[stencil_written ? 1 : 0].Get(), TRUE);
   }
   ID3D11Texture2D *Color() const { return color_.Get(); }
   ID3D11Texture2D *Depth() const { return depth_.Get(); }
@@ -46,7 +45,22 @@ private:
   Ptr<ID3D11DepthStencilView> dsv_flags_[4];
   bool dsv_flags_tried_[4]{};
   D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc_{};
-  Ptr<ID3D11CommandList> seed_, restore_, restore_depth_only_;
+  Ptr<ID3D11CommandList> seed_, restore_[2], restore_depth_[2];
+};
+
+// A companion output of the same raster draw. Transfers preserve its shader
+// value type and leave the game's full-resolution texture bound to its readers.
+class WorldRasterColor {
+public:
+  const char *Prepare(ID3D11RenderTargetView *view, UINT native_w, UINT native_h,
+                      UINT w, UINT h);
+  ID3D11RenderTargetView *Target() const { return low_.Get(); }
+  void Seed(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(seed_.Get(), TRUE); }
+  void Restore(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(restore_.Get(), TRUE); }
+
+private:
+  Microsoft::WRL::ComPtr<ID3D11RenderTargetView> low_;
+  Microsoft::WRL::ComPtr<ID3D11CommandList> seed_, restore_;
 };
 
 // Full-size pictures a world draw reads by pixel position (the frame copied for

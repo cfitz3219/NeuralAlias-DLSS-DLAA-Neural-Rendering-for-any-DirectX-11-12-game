@@ -1,0 +1,23 @@
+#pragma once
+#include <dxgiformat.h>
+
+namespace na::raster {
+inline const char *IntegerValueType(DXGI_FORMAT format) {
+  switch (format) {
+  case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32_UINT:
+  case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R32G32_UINT:
+  case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8G8B8A8_UINT:
+  case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R32_UINT:
+  case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R8_UINT:
+    return "uint4";
+  case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R32G32B32_SINT:
+  case DXGI_FORMAT_R16G16B16A16_SINT: case DXGI_FORMAT_R32G32_SINT:
+  case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16_SINT:
+  case DXGI_FORMAT_R32_SINT: case DXGI_FORMAT_R8G8_SINT:
+  case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R8_SINT:
+    return "int4";
+  default:
+    return nullptr;
+  }
+}
+} // namespace

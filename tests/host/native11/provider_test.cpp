@@ -161,6 +161,32 @@ LitVertex vs_lightmap(uint id : SV_VertexID) {
     return v;
 }
 float4 ps_world_uv(LitVertex v) : SV_Target { return float4(v.surface, .25, 1); }
+struct WorldMrt { float4 color : SV_Target0; float4 material : SV_Target1; uint tag : SV_Target3; };
+WorldMrt ps_world_mrt(LitVertex v) {
+    WorldMrt r;
+    r.color = ps_world_uv(v);
+    r.material = float4(.25, .5, .75, 1);
+    r.tag = 0x12345678u;
+    return r;
+}
+Texture2D<float4> material_mrt : register(t8);
+Texture2D<uint> tag_mrt : register(t9);
+WorldMrt ps_world_mrt_bad(LitVertex v) {
+    WorldMrt r = ps_world_mrt(v);
+    r.tag = v.p.x > 500 ? r.tag : 0;
+    return r;
+}
+float4 ps_world_mrt_consumer(LitVertex v) : SV_Target {
+    uint w, h;
+    scaled_scene.GetDimensions(w, h);
+    int3 p = int3(uint2(v.surface * float2(w, h)), 0);
+    float4 scene = scaled_scene.Load(p);
+    // The perimeter can be outside the geometry and contains only the clears.
+    if (any(abs(v.surface - .5) > float2(.28,.16))) return scene;
+    float4 material = material_mrt.Load(p);
+    return (abs(material.z - .75) < .02 && tag_mrt.Load(p) == 0x12345678u)
+        ? scene : float4(1, 0, 0, 1);
+}
 // Reads a full-size picture of the frame at 0..1 of its own size; its pixel position is used for a faint
 // dither only. Given the corner copy it reads the wrong place.
 float4 ps_world_surface_read(LitVertex v) : SV_Target {
@@ -285,7 +311,8 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 }
 
 struct Game {
-    bool world_uav = false;
+    bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    ComPtr<ID3D11RenderTargetView> world_material, world_tag;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGISwapChain> swap;
@@ -579,10 +606,17 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
     UploadCamera(c, g, no_pose ? na::camera::Matrix{} : MainVp(frame), true);
     ID3D11RenderTargetView* rt = g.on_screen ? g.back_rtv.Get() : g.color_rtv.Get();
     ID3D11RenderTargetView* layers[2] = {g.layer_rtv.Get(), g.layer2_rtv.Get()};
-    if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
+    ID3D11RenderTargetView* mrt[]{rt, g.world_material.Get(), nullptr, g.world_tag.Get()};
+    if (g.world_mrt) c->OMSetRenderTargets(4, mrt, g.dsv.Get());
+    else if (g.layered) c->OMSetRenderTargets(2, layers, g.dsv.Get());
     else c->OMSetRenderTargets(1, &rt, g.dsv.Get());
     const float clear[4] = {0.1f, 0.2f, 0.3f, 1.f};
     c->ClearRenderTargetView(rt, clear);
+    if (g.world_mrt) {
+        constexpr float empty[4]{};
+        c->ClearRenderTargetView(g.world_material.Get(), empty);
+        c->ClearRenderTargetView(g.world_tag.Get(), empty);
+    }
     c->ClearDepthStencilView(g.dsv.Get(), g.shader_depth ? D3D11_CLEAR_DEPTH : D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
     Viewport(c, g.w, g.h);
     if (g.names && g.ps_map) { // the names fixture: one depth-tested map draw (the objects after it fail the depth test)
@@ -632,6 +666,10 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
                 c1->PSSetConstantBuffers1(0, 1, &ring, &first, &count);
                 c1->VSSetConstantBuffers1(2, 1, &ring, &first, &count);
             }
+        }
+        if (g.world_mrt_shared_depth && i == 20) {
+            mrt[0] = nullptr;
+            c->OMSetRenderTargets(4, mrt, g.dsv.Get());
         }
         SetObject(c, g, i);
         if (replay_mesh && i == 39) {
@@ -1358,7 +1396,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             staging.Format = DXGI_FORMAT_R24G8_TYPELESS; staging.BindFlags = 0; staging.Usage = D3D11_USAGE_STAGING; staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(game.device->CreateTexture2D(&staging,nullptr,&stencil_snapshot))) return 1;
         }
-        auto ps_world = Compile("ps_world_uv", "ps_5_0");
+        auto ps_world = Compile(game.world_mrt ? "ps_world_mrt" : "ps_world_uv", "ps_5_0");
         auto vs_world = Compile("vs_world_uv", "vs_5_0");
         game.vs.Reset();
         if (!ps_world || !vs_world ||
@@ -1384,6 +1422,24 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         auto strip_desc = pixel_desc;
         strip_desc.Height = 64;
         if (FAILED(game.device->CreateTexture2D(&strip_desc, nullptr, &color_strip))) return 1;
+    }
+    ComPtr<ID3D11ShaderResourceView> mrt_reads[2];
+    ComPtr<ID3D11PixelShader> mrt_consumer;
+    if (game.world_mrt) {
+        D3D11_TEXTURE2D_DESC ext{};
+        game.color->GetDesc(&ext);
+        ext.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        for (unsigned i = 0; i < 2; ++i) {
+            ext.Format = i == 0 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_UINT;
+            ComPtr<ID3D11Texture2D> texture;
+            auto& rtv = i == 0 ? game.world_material : game.world_tag;
+            if (FAILED(game.device->CreateTexture2D(&ext, nullptr, &texture)) ||
+                FAILED(game.device->CreateRenderTargetView(texture.Get(), nullptr, &rtv)) ||
+                FAILED(game.device->CreateShaderResourceView(texture.Get(), nullptr, &mrt_reads[i]))) return 1;
+        }
+        const auto code = Compile("ps_world_mrt_consumer", "ps_5_0");
+        if (!code || FAILED(game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
+                                                           &mrt_consumer))) return 1;
     }
     // Exercise native writes after the last world draw and before the proved reader.
     enum class WorldWrite { None, ClearFloat, ClearUint, Dispatch, DispatchIndirect, Pixel, Deferred };
@@ -1430,7 +1486,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         }
     }
     uint64_t scene_pixels = 0;
-    unsigned sample_ordinal = 0;
+    unsigned sample_ordinal = 0, mrt_wrong = 0;
+    bool deliberately_bad_mrt = false;
     auto frame = [&](bool show, bool overwrite_post = false) {
         Pump();
         if (swap_context) {
@@ -1489,8 +1546,16 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 ctx->OMSetRenderTargets(1, post_target.GetAddressOf(), nullptr);
                 Viewport(ctx, game.w, game.h);
                 ctx->PSSetShaderResources(slot, 1, &view);
-                ctx->PSSetShader(ps.Get(), nullptr, 0);
+                if (mrt_consumer) {
+                    ID3D11ShaderResourceView* inputs[]{mrt_reads[0].Get(), mrt_reads[1].Get()};
+                    ctx->PSSetShaderResources(8, 2, inputs);
+                }
+                ctx->PSSetShader(mrt_consumer ? mrt_consumer.Get() : ps.Get(), nullptr, 0);
                 ctx->Draw(4, 0);
+                if (mrt_consumer) {
+                    ID3D11ShaderResourceView* empty[2]{};
+                    ctx->PSSetShaderResources(8, 2, empty);
+                }
                 if (overwrite_post) ctx->ClearRenderTargetView(post_target.Get(), black);
                 ctx->OMSetRenderTargets(1, decoy_rtv.GetAddressOf(), nullptr);
                 Viewport(ctx, d.Width, d.Height);
@@ -1540,8 +1605,11 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 };
                 if (live_world) {
                     const int expected = world_write == WorldWrite::None ? 127 : world_write == WorldWrite::ClearUint ? 0 : 64;
-                    displayed = read_red(2) == 255 && read_red(1) < 100 && read_red(3) < 100 &&
-                        std::abs(read_red(game.w/2, game.h/2) - expected) < 18;
+                    const int hud = read_red(2), left = read_red(1), right = read_red(3);
+                    const int center = read_red(game.w/2, game.h/2);
+                    displayed = hud == 255 && left < 100 && right < 100 && std::abs(center - expected) < 18;
+                    if (game.world_mrt && !deliberately_bad_mrt && !displayed && mrt_wrong++ < 3)
+                        std::printf("MRT screen mismatch: center=%d expected=%d HUD=%d edges=%d/%d\n", center, expected, hud, left, right);
                     if (check_native_strip) {
                         const UINT x = game.w / 2, y = game.h / 2 - 32;
                         const D3D11_BOX strip{x,y,0,x+1,y+64,1};
@@ -1620,7 +1688,37 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
             expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
         }
-        expect(!wrong_small, "no smaller picture of the plain world came out wrong");
+        expect(!wrong_small, "no smaller picture of the world came out wrong");
+        if (game.world_mrt) {
+            for (unsigned level : {1u, 2u, 3u}) {
+                const double area = double(dimensions[level]) * consumer.height[level] / (game.w * game.h);
+                expect(invocations[0] && std::abs(double(invocations[level]) / invocations[0] - area) < .04,
+                       "multiple render targets reduce raster work and reach the native lighting reader");
+            }
+            game.world_mrt_shared_depth = true;
+            na::settings::Get().j2_fold_mode.store(1);
+            expect(small_pictures(1, 180, 4) == 4,
+                   "a companion-only batch can share the scene depth and reach native lighting");
+            game.world_mrt_shared_depth = false;
+            deliberately_bad_mrt = true;
+            const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
+            if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
+                                                             &game.ps_scene_main))) return 1;
+            // Only the auxiliary output changes. A check of DLSS's input alone would approve this.
+            na::settings::Get().j2_fold_mode.store(2);
+            using RouteState = na::native11::WorldRouteStatus::State;
+            const auto start = na::native11::WorldRoute().small_frames;
+            for (unsigned i = 0; i < 180; ++i) {
+                frame(true);
+                const auto status = na::native11::WorldRoute();
+                if (status.state == RouteState::Held && status.why == na::native11::WorldHold::PictureCheck) break;
+            }
+            const auto status = na::native11::WorldRoute();
+            expect(status.small_frames > start && status.state == RouteState::Held &&
+                   status.why == na::native11::WorldHold::PictureCheck,
+                   "Referee rejects a reduced G-buffer whose error only appears in the final lighting pass");
+            return g_failed ? 1 : 0;
+        }
         measure = false;
         expect(dimensions[0] == game.w && dimensions[0] > dimensions[1] && dimensions[1] > dimensions[3] &&
             dimensions[3] > dimensions[2], "native, Quality, Balanced and Performance have four actual raster resolutions");
@@ -2640,7 +2738,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
     const bool world_measured = !std::strcmp(arg1, "--world-measured");
     const bool world_uav = !std::strcmp(arg1, "--world-uav");
-    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_uav || world_measured || !std::strcmp(arg1, "--world-post");
+    const bool world_mrt = !std::strcmp(arg1, "--world-mrt");
+    const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
     // counts delivered frames from its first call and asks for set-up inside that call.
@@ -2757,6 +2856,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     g.shader_depth = depth_reads;
 #if defined(NA_TEST_NATIVE_DLAA)
     g.world_uav = world_uav;
+    g.world_mrt = world_mrt;
     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
 #endif
