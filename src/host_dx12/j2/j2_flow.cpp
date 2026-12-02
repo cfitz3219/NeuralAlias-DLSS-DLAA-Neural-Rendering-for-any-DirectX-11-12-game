@@ -289,6 +289,15 @@ struct State {
     ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Fence> ready, done; // ready: pre lists finished; done: engine finished
     uint64_t ready_next = 1, done_next = 1;
+    // Registration: the engine takes each image in on its own queue and signals `reg` when it has.
+    // Until then the game's queue must not touch the image, and the set must not be released.
+    ComPtr<ID3D12Fence> reg;
+    uint64_t reg_next = 1, reg_value = 0;
+    ULONGLONG reg_started = 0;
+    // Tickets handed out by Prepare and not yet Committed or Abandoned. Between Submit and Committed
+    // the list that reads the set is already recorded, perhaps not yet run, and no fence value says so
+    // yet: the set is in use for as long as a ticket is open.
+    uint32_t open_tickets = 0;
     ComPtr<ID3D12Fence> j2_fence;
     // Programs.
     bool programs = false;
@@ -545,6 +554,8 @@ bool set_idle()
     const uint64_t of_done = g.done ? g.done->GetCompletedValue() : 0;
     const uint64_t j2_done = g.j2_fence ? g.j2_fence->GetCompletedValue() : UINT64_MAX;
     const uint64_t rd_done = g.ready ? g.ready->GetCompletedValue() : 0;
+    if (g.open_tickets) return false;
+    if (g.reg && g.reg->GetCompletedValue() < g.reg_value) return false; // the engine is still taking the images in
     for (const Image& im : g.img)
         if (of_done < im.last_of || j2_done < im.last_j2) return false;
     for (const Grid& gr : g.grids)
@@ -608,17 +619,28 @@ bool build_set(uint32_t w, uint32_t h, DXGI_FORMAT f)
         if (cost) ok = ok && texture(g.engine->OutWidth(), g.engine->OutHeight(), DXGI_FORMAT_R8_UINT, false, kCommon, gr.cost);
     }
     if (!ok) { latch("Moving-object motion could not allocate its textures."); release_set(); return false; }
-    // Registration handshake on a value the queue passes right away.
-    const uint64_t hv = g.ready_next++;
-    g.queue->Signal(g.ready.Get(), hv);
-    for (Image& im : g.img) ok = ok && g.engine->RegisterInput(im.tex.Get(), g.ready.Get(), hv, hv, &im.handle);
+    // Registration on a fence of its own. The engine waits on a value that has passed already and
+    // signals a new, rising value for each image once it has taken it in; Prepare uses the set only
+    // after the last of them. (Until 2026-12-02 both values were one value of `ready`: nothing told
+    // when the engine had finished, the first frames could change an image the engine was still
+    // taking in, and a late signal could set `ready` back.)
+    const uint64_t hv = g.reg_next++;
+    g.reg->Signal(hv);
+    uint64_t last = hv;
+    const auto took = [&](bool registered, uint64_t value) { if (registered) last = value; return registered; };
+    for (Image& im : g.img) { const uint64_t v = g.reg_next++; ok = ok && took(g.engine->RegisterInput(im.tex.Get(), g.reg.Get(), hv, v, &im.handle), v); }
     for (Grid& gr : g.grids) {
-        ok = ok && g.engine->RegisterOutput(gr.tex.Get(), g.ready.Get(), hv, hv, &gr.handle);
-        if (ok && cost && !g.engine->RegisterCost(gr.cost.Get(), g.ready.Get(), hv, hv, &gr.cost_handle)) {
-            gr.cost_handle = nullptr; // the engine refused the cost buffer: run without it
-            cost = false;
+        { const uint64_t v = g.reg_next++; ok = ok && took(g.engine->RegisterOutput(gr.tex.Get(), g.reg.Get(), hv, v, &gr.handle), v); }
+        if (ok && cost) {
+            const uint64_t v = g.reg_next++;
+            if (!took(g.engine->RegisterCost(gr.cost.Get(), g.reg.Get(), hv, v, &gr.cost_handle), v)) {
+                gr.cost_handle = nullptr; // the engine refused the cost buffer: run without it
+                cost = false;
+            }
         }
     }
+    g.reg_value = last;
+    g.reg_started = GetTickCount64();
     if (!ok) {
         char b[160];
         std::snprintf(b, sizeof b, "Moving-object motion could not register its images: %.90s", g.engine->LastError());
@@ -668,7 +690,8 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
         g.device = device;
         g.queue = queue;
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.ready))) ||
-            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.done)))) {
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.done))) ||
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.reg)))) {
             latch("Moving-object motion could not create its fences.");
             return false;
         }
@@ -836,6 +859,17 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         if (g.built) release_set();
         if (!build_set(src.width, src.height, src.format)) { g.stats.active = 0; return t; }
     }
+    if (g.reg->GetCompletedValue() < g.reg_value) {
+        if (GetTickCount64() - g.reg_started > (std::max)(2000u, g.watchdog_ms.load())) {
+            latch("Moving-object motion stopped: the optical-flow engine did not confirm taking in its images (motion is measured without it).");
+            g.stats.active = 0;
+            return t;
+        }
+        ++g.stats.skipped_busy;
+        set_reason("Camera-only this frame: the optical-flow engine is taking in its images.");
+        g.last_committed = -1;
+        return t;
+    }
     const uint64_t of_done = g.done->GetCompletedValue();
     const uint64_t j2_done = g.j2_fence ? g.j2_fence->GetCompletedValue() : 0;
     // The image slot to write: never the previous image, never one still read.
@@ -928,6 +962,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     if (FAILED(l->Close())) { latch("Moving-object motion's command list was rejected."); return t; }
     im.committed = false; // being overwritten; becomes a previous image only once submitted
     t.valid = true;
+    ++g.open_tickets;
     t.pre = l;
     t.pre_slot = g.pre_next;
     g.pre_next = (g.pre_next + 1) % kPre;
@@ -1156,6 +1191,7 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
 {
     if (!t.valid) return;
     std::lock_guard<std::mutex> lock(g.m);
+    if (g.open_tickets) --g.open_tickets;
     if (!g.j2_fence && j2_fence) g.j2_fence = j2_fence;
     if (t.epoch != g.epoch) return;
     Image& im = g.img[t.cur];
@@ -1185,6 +1221,7 @@ void Abandon(ID3D12CommandQueue* queue, Ticket& t)
 {
     if (!t.valid) return;
     std::lock_guard<std::mutex> lock(g.m);
+    if (g.open_tickets) --g.open_tickets;
     // Never leave the engine waiting: release its input fence (the image it reads
     // is stale, its output is never read), and never pair with this image.
     if (queue && g.ready) queue->Signal(g.ready.Get(), t.ready_value);
@@ -1209,8 +1246,10 @@ void Shutdown()
     for (Outstanding& o : g.jobs) o = Outstanding{};
     for (auto& v : g.slot_j2) v = 0;
     g.j2_fence.Reset();
-    g.ready.Reset(); g.done.Reset();
-    g.ready_next = g.done_next = 1;
+    g.ready.Reset(); g.done.Reset(); g.reg.Reset();
+    g.ready_next = g.done_next = g.reg_next = 1;
+    g.reg_value = 0;
+    g.open_tickets = 0;
     g.queue.Reset(); g.device.Reset();
     g.available_known = false;
     g.latched = false;

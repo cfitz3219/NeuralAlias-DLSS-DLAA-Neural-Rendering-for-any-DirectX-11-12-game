@@ -115,12 +115,13 @@ public:
     bool CostEnabled() const override { return cost_on; }
     uint32_t OutWidth() const override { return (w + grid_n - 1) / grid_n; }
     uint32_t OutHeight() const override { return (h + grid_n - 1) / grid_n; }
-    bool RegisterInput(ID3D12Resource* r, ID3D12Fence*, uint64_t, uint64_t, void** out) override { *out = r; ++registered; return true; }
-    bool RegisterOutput(ID3D12Resource* r, ID3D12Fence*, uint64_t, uint64_t, void** out) override { *out = r; ++registered; return true; }
-    bool RegisterCost(ID3D12Resource* r, ID3D12Fence*, uint64_t, uint64_t, void** out) override
+    // As the real engine: signals the fence once the image is taken in.
+    bool RegisterInput(ID3D12Resource* r, ID3D12Fence* f, uint64_t, uint64_t v, void** out) override { *out = r; ++registered; if (f) f->Signal(v); return true; }
+    bool RegisterOutput(ID3D12Resource* r, ID3D12Fence* f, uint64_t, uint64_t v, void** out) override { *out = r; ++registered; if (f) f->Signal(v); return true; }
+    bool RegisterCost(ID3D12Resource* r, ID3D12Fence* f, uint64_t, uint64_t v, void** out) override
     {
         if (!cost_on) return false;
-        *out = r; ++registered; return true;
+        *out = r; ++registered; if (f) f->Signal(v); return true;
     }
     bool Unregister(void*) override { if (registered) --registered; ++unregisters; return true; }
     uint32_t Outstanding() const override { return registered; }
