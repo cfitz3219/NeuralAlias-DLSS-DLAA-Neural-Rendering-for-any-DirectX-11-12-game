@@ -71,16 +71,18 @@ ID3D12Resource* EffectsPicture(const char** why);
 // staging copies a frame or more later (never waiting on the GPU). While capturing, learning runs too.
 void CaptureFrames(const wchar_t* dir, uint32_t frames);
 
-// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp CoverJudge), fed by the
-// presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. True: the variant
-// was dropped just now (no HUD-free picture until the frame is learned again).
-bool JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by
+// the presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers what to do
+// with this frame's generated pictures (na::fglive::kCover*): show them; hold them back while the copy point inside
+// the interface run is still being searched for; or the variant was dropped just now.
+uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 
 struct Stats {
     uint32_t wanted = 0, learned = 0, variant = 0; // na::fglive::HudVariant
     uint64_t learn_attempts = 0, pictures = 0, skipped = 0, relearns = 0;
     uint64_t cover_judged = 0, cover_dropped = 0; // hudfree/sheet-after-scene: frames judged on the picture, times dropped by it
     float cover_share = 0.f;                      //   share of the screen last separated as interface
+    uint32_t split_state = 0, split_skip = 0, split_run = 0, split_trials = 0; // SplitSearch: 0 trying, 1 settled, 2 failed
     char verdict[320] = "";
     char method[128] = "";
     char last_skip[112] = "";

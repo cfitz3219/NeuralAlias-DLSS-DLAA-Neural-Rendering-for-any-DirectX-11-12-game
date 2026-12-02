@@ -59,6 +59,9 @@ struct State {
     bool pre_over = false;             //   more starts than kMaxRunCopies: no picture this frame
     na::fglive::CoverJudge cover;      //   the judgement on the picture (JudgeCover)
     uint64_t cover_barred_until = 0;   //   frame until which the variant is not taken again after the judgement dropped it
+    na::fglive::SplitSearch split;     //   where inside the interface run the copy belongs (found on the picture)
+    na::fglive::StreakCopy streak;     //   the run being drawn now
+    uint32_t known_skip = 0, known_run = 0, researches = 0; // the split found before (tried first after a relearn)
     uint64_t shown_id = 0;             // the shown picture (identity), from the last Present
     uint32_t frames_without = 0;
     // GPU objects (immediate context's device)
@@ -319,7 +322,8 @@ void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::D
         // that was not one, so the last copy before the final draw is the picture without its interface.
         if (g.taken) return;
         const bool interface_like = !f.depth && blend_enabled(c);
-        if (!g.edge.Draw(interface_like)) return;
+        if (g.edge.Draw(interface_like)) { g.streak.Begin(); g.pre_taken = false; } // a new run: an older copy is not this run's
+        if (!interface_like || !g.streak.Draw(g.split.skip)) return;                 // the copy is taken `skip` draws into the run
         if (g.pre_copies >= na::fglive::kMaxRunCopies) { g.pre_over = true; g.pre_taken = false; return; }
         ComPtr<ID3D11Resource> sheet = bound_rt0(c);
         ComPtr<ID3D11Texture2D> t;
@@ -507,6 +511,11 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
                 if (!g.ops[i].compute && !g.ops[i].transfer && !g.ops[i].out.empty() && g.ops[i].out[0].id == shown) ++g.final_k;
             }
             g.cover.Reset();
+            {   // the split found before is tried first when the run looks the same
+                const bool same = g.known_run && sheet.run + 4 >= g.known_run && sheet.run <= g.known_run + 4;
+                g.split.Start(sheet.run, same ? g.known_skip : 0);
+                g.researches = 0;
+            }
             snprintf(g.verdict, sizeof g.verdict, "%s (%u interface draws)", na::fglive::SheetAfterSceneWhy(sheet), sheet.run);
         } else if (barred) {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
@@ -592,23 +601,61 @@ ID3D12Resource* EffectsPicture(const char** why)
     return nullptr;
 }
 
-bool JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+namespace {
+// The variant is dropped by the picture. Caller holds g.m.
+void drop_by_picture(const char* what)
 {
-    std::lock_guard<std::mutex> lock(g.m);
-    if (!g.learned || g.variant != na::fglive::HudVariant::SheetAfterScene) return false;
-    if (!g.cover.Feed(interface_px, total_px, frames)) return false;
     g.learned = 0;
     g.variant = na::fglive::HudVariant::None;
     g.sheet_res.Reset();
     g.cover_barred_until = g.frame + 1800; // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
     g.learn_after = g.frame + 600;
     snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
-             "looked for again later", double(g.cover.last_share) * 100.0);
+             "looked for again later", double(g.cover.last_share > g.split.last_share ? g.cover.last_share : g.split.last_share) * 100.0);
     snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
-    na::eventlog::Emit("hud_free11", "hudfree/sheet-after-scene dropped by the picture: the separated layer covered %.0f%% of the screen for %u frames in a row "
-                       "(an interface leaves most of the screen alone); judged %llu frames, dropped %llu times",
-                       double(g.cover.last_share) * 100.0, g.cover.need, static_cast<unsigned long long>(g.cover.judged), static_cast<unsigned long long>(g.cover.dropped));
-    return true;
+    na::eventlog::Emit("hud_free11", "hudfree/sheet-after-scene dropped by the picture: %s (an interface leaves most of the screen alone); judged %llu frames, dropped %llu times",
+                       what, static_cast<unsigned long long>(g.cover.judged), static_cast<unsigned long long>(g.cover.dropped));
+}
+} // namespace
+
+uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+{
+    using na::fglive::SplitSearch;
+    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!g.learned || g.variant != na::fglive::HudVariant::SheetAfterScene) return kCoverShow;
+    if (g.split.state == SplitSearch::State::Trying) {
+        bool decided = false;
+        const uint32_t tried = g.split.skip;
+        const auto step = g.split.Feed(interface_px, total_px, frames, &decided);
+        if (decided)
+            na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
+                               g.split.trials, tried, g.split.run, double(g.split.last_share) * 100.0, double(g.split.limit) * 100.0,
+                               step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", g.split.skip);
+        if (step == SplitSearch::Step::Fail) {
+            ++g.cover.dropped;
+            char what[160];
+            snprintf(what, sizeof what, "no copy point inside the run of %u draws leaves an interface over less than %.0f%% of the screen", g.split.run, double(g.split.limit) * 100.0);
+            drop_by_picture(what);
+            return kCoverDropped;
+        }
+        if (step == SplitSearch::Step::Show) { g.known_skip = g.split.skip; g.known_run = g.split.run; g.cover.Reset(); }
+        return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
+    }
+    if (!g.cover.Feed(interface_px, total_px, frames)) return kCoverShow;
+    if (++g.researches <= 2) { // the layout changed under a settled split: look again before giving up
+        na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
+                           g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
+        const uint32_t again = g.researches;
+        g.split.Start(g.split.run);
+        g.researches = again;
+        return kCoverHold;
+    }
+    char what[160];
+    snprintf(what, sizeof what, "the separated layer covered %.0f%% of the screen for %u frames in a row, after %u searches for a copy point", double(g.cover.last_share) * 100.0,
+             g.cover.need, g.researches);
+    drop_by_picture(what);
+    return kCoverDropped;
 }
 
 Stats GetStats()
@@ -623,6 +670,7 @@ Stats GetStats()
     s.skipped = g.skipped;
     s.relearns = g.relearns;
     s.cover_judged = g.cover.judged; s.cover_dropped = g.cover.dropped; s.cover_share = g.cover.last_share;
+    s.split_state = static_cast<uint32_t>(g.split.state); s.split_skip = g.split.skip; s.split_run = g.split.run; s.split_trials = g.split.trials;
     strncpy_s(s.verdict, g.verdict, _TRUNCATE);
     strncpy_s(s.method, g.method, _TRUNCATE);
     strncpy_s(s.last_skip, g.why, _TRUNCATE);
@@ -633,10 +681,11 @@ int FormatStatus(char* out, size_t capacity)
 {
     const Stats s = GetStats();
     return std::snprintf(out, capacity, "hud_free11{wanted=%u learned=%u method=\"%s\" pictures=%llu skipped=%llu learn_attempts=%llu relearns=%llu "
-                         "cover{judged=%llu share_pct=%.1f dropped=%llu} verdict=\"%s\" last_skip=\"%s\"}",
+                         "cover{judged=%llu share_pct=%.1f dropped=%llu} split{state=%u skip=%u run=%u trials=%u} verdict=\"%s\" last_skip=\"%s\"}",
                          s.wanted, s.learned, s.method, static_cast<unsigned long long>(s.pictures), static_cast<unsigned long long>(s.skipped),
                          static_cast<unsigned long long>(s.learn_attempts), static_cast<unsigned long long>(s.relearns),
-                         static_cast<unsigned long long>(s.cover_judged), double(s.cover_share) * 100.0, static_cast<unsigned long long>(s.cover_dropped), s.verdict, s.last_skip);
+                         static_cast<unsigned long long>(s.cover_judged), double(s.cover_share) * 100.0, static_cast<unsigned long long>(s.cover_dropped),
+                         s.split_state, s.split_skip, s.split_run, s.split_trials, s.verdict, s.last_skip);
 }
 
 void Reset()
@@ -646,6 +695,7 @@ void Reset()
     g.picture.Reset(); g.pre.Reset(); g.save.Reset(); g.picture_rtv.Reset(); g.sheet_res.Reset(); g.shared_picture.reset();
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after = g.frame;
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until = 0;
+    g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0;
 }
 
 } // namespace na::native11::hud_free

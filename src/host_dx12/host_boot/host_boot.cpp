@@ -453,7 +453,7 @@ DWORD WINAPI InitThread(LPVOID)
                 if (state) *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 return na::j2::LiveHudFree(why);
             });
-            na::present::SetHudCoverJudge([](uint64_t interface_px, uint64_t total_px, uint32_t frames) -> bool {
+            na::present::SetHudCoverJudge([](uint64_t interface_px, uint64_t total_px, uint32_t frames) -> uint32_t {
                 return na::on12::NativeRoute() ? na::native11::hud_free::JudgeCover(interface_px, total_px, frames)
                                                : na::j2::LiveHudJudgeCover(interface_px, total_px, frames);
             });

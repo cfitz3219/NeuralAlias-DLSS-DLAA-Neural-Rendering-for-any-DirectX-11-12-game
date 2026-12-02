@@ -10,6 +10,9 @@
 //               screen-size picture, six blended interface draws over it there, then ONE final draw carries that
 //               picture into the shown one. Afterwards the judgement on the picture drops the variant when the
 //               separated layer covers most of the screen.
+//  --over-scene-layers : the same, with two full-screen blended layers (a vignette, a tint) opening the interface run.
+//               The copy point inside the run is found on the picture: the judgement is fed with the share of the
+//               screen really separated each frame, and the HUD-free picture must end as the picture under its layers.
 // Checks: the variant learned; the HUD-free picture equals the picture without interface byte for byte;
 // the paste rule restores every interface pixel of the real frame exactly onto another picture.
 #include "test_support.hpp"
@@ -49,6 +52,8 @@ float4 ps(float4 p : SV_Position) : SV_Target {
 )";
 const D3D12_RECT kHud[6] = {{8, 6, 50, 20}, {60, 10, 120, 24}, {20, 40, 70, 60}, {90, 50, 150, 70}, {5, 75, 40, 90}, {100, 78, 155, 92}};
 const float kHudColor[6][4] = {{0.9f, 0.8f, 0.1f, 0.6f}, {0.1f, 0.9f, 0.3f, 0.5f}, {1, 1, 1, 0.8f}, {0.8f, 0.2f, 0.2f, 0.7f}, {0.2f, 0.4f, 0.9f, 0.6f}, {1, 0.5f, 0, 0.9f}};
+
+const float kVignette[4] = {0.0f, 0.0f, 0.0f, 0.35f}, kTint[4] = {0.6f, 0.1f, 0.1f, 0.25f};
 
 struct K { float color[4]; uint32_t mode; uint32_t pad[3]; };
 
@@ -91,8 +96,9 @@ std::vector<float> floats(const std::vector<uint8_t>& rgba)
 int main(int argc, char** argv)
 {
     const bool sheet_shape = argc > 1 && std::strcmp(argv[1], "--sheet") == 0;
-    const bool over_scene = argc > 1 && std::strcmp(argv[1], "--over-scene") == 0;
-    const char* shape_name = sheet_shape ? "sheet" : over_scene ? "over-scene" : "snapshot";
+    const bool layers = argc > 1 && std::strcmp(argv[1], "--over-scene-layers") == 0;
+    const bool over_scene = layers || (argc > 1 && std::strcmp(argv[1], "--over-scene") == 0);
+    const char* shape_name = sheet_shape ? "sheet" : layers ? "over-scene-layers" : over_scene ? "over-scene" : "snapshot";
     const char* method_name = sheet_shape ? "hudfree/sheet-redraw" : over_scene ? "hudfree/sheet-after-scene" : "hudfree/snapshot-before-interface";
     setvbuf(stdout, nullptr, _IONBF, 0);
     test::Device d;
@@ -188,6 +194,7 @@ int main(int argc, char** argv)
         game.list->ResourceBarrier(1, &b);
         setup(game.list.Get(), rtv_at(2));
         draw(game.list.Get(), opaque.Get(), nullptr, 1, nullptr);
+        if (layers) { draw(game.list.Get(), alpha.Get(), kVignette, 0, nullptr); draw(game.list.Get(), alpha.Get(), kTint, 0, nullptr); }
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         game.list->ResourceBarrier(1, &b);
         game.list->Close();
@@ -199,7 +206,9 @@ int main(int argc, char** argv)
 
     std::vector<uint8_t> real, hudfree;
     bool got = false;
-    for (int frame = 0; frame < 40 && !got; ++frame) {
+    uint32_t held = 0, shown_frames = 0, answer = na::fglive::kCoverHold;
+    double first_share = -1, last_share = 0;
+    for (int frame = 0; frame < (layers ? 700 : 40) && !got; ++frame) {
         game.Reset();
         ID3D12GraphicsCommandList* l = game.list.Get();
         auto bs = test::Transition(shown.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -211,6 +220,7 @@ int main(int argc, char** argv)
             const float glow[4] = {0.5f, 0.5f, 0.5f, 0.5f};
             draw(l, alpha.Get(), glow, 0, nullptr); draw(l, alpha.Get(), glow, 0, &kHud[2]); // a blended effect first: an earlier copy point that must not be the one used
             draw(l, opaque.Get(), nullptr, 1, nullptr);                                      // the picture's finishing pass into the one picture
+            if (layers) { draw(l, alpha.Get(), kVignette, 0, nullptr); draw(l, alpha.Get(), kTint, 0, nullptr); } // full-screen layers open the interface run
             for (int i = 0; i < 6; ++i) draw(l, alpha.Get(), kHudColor[i], 0, &kHud[i]);     // the interface over it, in the same picture
             auto br = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             l->ResourceBarrier(1, &br);
@@ -250,12 +260,30 @@ int main(int argc, char** argv)
         if (ID3D12Resource* hf = na::j2::LiveHudFree(&why)) {
             real = readback(d, shown.Get(), D3D12_RESOURCE_STATE_COMMON);
             hudfree = readback(d, hf, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            got = true;
+            if (!layers) got = true;
+            else { // the judgement gets what was really separated in this frame
+                const auto fr = floats(real), fh = floats(hudfree);
+                uint64_t hud = 0;
+                for (size_t p = 0; p < size_t(W) * H; ++p) hud += na::fglive::HudPixel(&fr[p * 3], &fh[p * 3], na::fglive::kPictureSdr) ? 1u : 0u;
+                last_share = double(hud) / double(size_t(W) * H);
+                if (first_share < 0) first_share = last_share;
+                answer = na::j2::LiveHudJudgeCover(hud, uint64_t(W) * H, 1);
+                if (answer == na::fglive::kCoverHold) ++held;
+                else if (answer == na::fglive::kCoverShow) { if (++shown_frames >= 20) got = true; }
+                else break;
+            }
         } else if (frame % 4 == 0) std::printf("  frame %d: %s\n", frame, why ? why : "?");
     }
     const auto st = na::j2::GetLiveHudStats();
     std::printf("%s: learned=%u method \"%s\"\n  verdict: %s\n", shape_name, st.learned, st.method, st.verdict);
     CHECK(got);
+    if (layers) {
+        std::printf("  separated at first %.1f%% of the screen, after the search %.1f%%; %u trials, copy %u draws into the run of %u; held %u frames\n",
+                    first_share * 100.0, last_share * 100.0, st.split_trials, st.split_skip, st.split_run, held);
+        CHECK(first_share > 0.5);
+        CHECK(answer == na::fglive::kCoverShow && st.split_state == 1 && st.split_skip == 2 && st.split_run == 8);
+        CHECK(last_share > 0.01 && last_share < 0.25);
+    }
     if (got) {
         CHECK(std::strstr(st.method, method_name) != nullptr);
         size_t differ = 0;
@@ -273,21 +301,21 @@ int main(int argc, char** argv)
         CHECK(differ == 0);
         CHECK(hud > 500 && wrong == 0);
     }
-    {   // Judged on the picture: only the third variant is judged; an interface keeps it, a layer over most of the screen drops it.
+    {   // Judged on the picture: only the third variant is judged. A layer over most of the screen wherever the copy is
+        // taken is searched through and then dropped; the next present forgets the picture.
         const uint64_t px = uint64_t(W) * H;
-        bool dropped = false;
-        for (int i = 0; i < 200; ++i) CHECK(!na::j2::LiveHudJudgeCover(px / 8, px, 1));
-        for (int i = 0; i < 200 && !dropped; ++i) dropped = na::j2::LiveHudJudgeCover(px * 9 / 10, px, 1);
-        CHECK(dropped == (over_scene && got));
-        if (dropped) {
+        uint32_t a = na::fglive::kCoverShow;
+        for (int i = 0; i < 4000 && a != na::fglive::kCoverDropped; ++i) a = na::j2::LiveHudJudgeCover(px * 9 / 10, px, 1);
+        CHECK((a == na::fglive::kCoverDropped) == (over_scene && got));
+        if (a == na::fglive::kCoverDropped) {
             na::j2::NativeTracePresent(d.queue.Get(), shown.Get(), true); // the next present forgets the picture
             const auto after = na::j2::GetLiveHudStats();
             std::printf("  judged on the picture: learned=%u dropped=%llu verdict: %s\n", after.learned, static_cast<unsigned long long>(after.cover_dropped), after.verdict);
-            CHECK(!after.learned && after.cover_dropped == 1 && std::strstr(after.verdict, "not an interface") != nullptr);
+            CHECK(!after.learned && after.cover_dropped >= 1 && std::strstr(after.verdict, "not an interface") != nullptr);
             const char* why = nullptr;
             CHECK(na::j2::LiveHudFree(&why) == nullptr);
         }
     }
     CHECK(dev->GetDeviceRemovedReason() == S_OK);
-    return test::finish(sheet_shape ? "fg_hud_free12_test --sheet" : over_scene ? "fg_hud_free12_test --over-scene" : "fg_hud_free12_test --snapshot");
+    return test::finish(sheet_shape ? "fg_hud_free12_test --sheet" : layers ? "fg_hud_free12_test --over-scene-layers" : over_scene ? "fg_hud_free12_test --over-scene" : "fg_hud_free12_test --snapshot");
 }

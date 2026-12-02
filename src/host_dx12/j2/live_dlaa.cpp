@@ -552,7 +552,9 @@ struct HudSheetGrab {
     na::fglive::RunEdge edge;
     uint64_t edge_list=0,edge_recording=0;
     uint32_t edge_copies=0; // copies in that recording
+    na::fglive::StreakCopy streak; // the copy is taken `g_hud_sheet_skip` draws into the run (found on the picture)
 } g_hud_sheet;
+std::atomic<uint32_t> g_hud_sheet_skip{0};
 std::atomic<uint64_t> g_hud_sheet_id{0};
 std::atomic<bool> g_hud_sheet_taken{false};
 std::atomic<bool> g_hud_sheet_late{false}; // hudfree/sheet-after-scene is the learned variant
@@ -570,7 +572,14 @@ void hud_sheet_grab(ID3D12GraphicsCommandList* l,uint64_t sheet) noexcept
             na::observe::DrawInfo di{};
             const bool known=na::observe::ListDrawState(l,di);
             const bool interface_like=known&&di.blend_mask!=0&&di.blend_mask!=NA_UNKNOWN_U32&&di.depth_enable!=1;
-            if(!g_hud_sheet.edge.Draw(interface_like))return;
+            if(g_hud_sheet.edge.Draw(interface_like)){ // a new run: an older copy of this recording is not this run's
+                g_hud_sheet.streak.Begin();
+                if(g_hud_sheet.list_id==list_id&&g_hud_sheet.recording==recording){
+                    g_hud_sheet.list_id=g_hud_sheet.recording=0;
+                    g_hud_sheet.last_refusal="the interface run was shorter than its learned copy point this frame";
+                }
+            }
+            if(!interface_like||!g_hud_sheet.streak.Draw(g_hud_sheet_skip.load(std::memory_order_relaxed)))return;
             if(g_hud_sheet.edge_copies>=na::fglive::kMaxRunCopies){ // not an interface layout: this recording gives no picture
                 if(g_hud_sheet.list_id==list_id&&g_hud_sheet.recording==recording)g_hud_sheet.list_id=g_hud_sheet.recording=0;
                 g_hud_sheet.last_refusal="the picture switches between scene and interface draws too often in one command list to copy it each time";
@@ -655,6 +664,8 @@ struct LiveHud {
     na::fglive::CoverJudge cover;
     uint64_t cover_barred_until = 0; // presents
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
+    na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
+    uint32_t known_skip = 0, known_run = 0, researches = 0;
 } g_live_hud;
 // hudfree/snapshot-before-interface active: the k-th draw into the shown picture in a recording is the first interface draw (-1 = off).
 std::atomic<int64_t> g_live_snapshot_k{-1};
@@ -9815,6 +9826,11 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     }else{
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
+                        if(late){
+                            const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
+                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0);g_live_hud.researches=0;
+                            g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
+                        }
                         if(late){g_live_hud.cover.Reset();snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (%u interface draws)",na::fglive::SheetAfterSceneWhy(learned),learned.run);}
                     }
                     if(!live_found){ // every variant's reason in the verdict
@@ -10956,17 +10972,48 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 
 void SetLiveFrameGeneration(bool on) { g_live_fg.store(on, std::memory_order_release); }
 
-bool LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
 {
+    using na::fglive::SplitSearch;
+    using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
-    if (!g_live_hud.learned || g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene) || g_live_hud.cover_drop) return false;
-    if (!g_live_hud.cover.Feed(interface_px, total_px, frames)) return false;
+    if (!g_live_hud.learned || g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) return kCoverShow;
+    if (g_live_hud.cover_drop) return kCoverDropped;
+    auto& split = g_live_hud.split;
+    if (split.state == SplitSearch::State::Trying) {
+        bool decided = false;
+        const uint32_t tried = split.skip;
+        const auto step = split.Feed(interface_px, total_px, frames, &decided);
+        g_hud_sheet_skip.store(split.skip, std::memory_order_release);
+        if (decided)
+            na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
+                               split.trials, tried, split.run, double(split.last_share) * 100.0, double(split.limit) * 100.0,
+                               step == SplitSearch::Step::Show ? "settled at" : step == SplitSearch::Step::Fail ? "no split fits, run of" : "next try", split.skip);
+        if (step == SplitSearch::Step::Fail) {
+            ++g_live_hud.cover.dropped;
+            g_live_hud.cover.last_share = split.last_share;
+            g_live_hud.cover_drop = true;
+            na::eventlog::Emit("fg_hud", "hudfree/sheet-after-scene dropped by the picture: no copy point inside the run of %u draws leaves an interface over less than %.0f%% of the screen",
+                               split.run, double(split.limit) * 100.0);
+            return kCoverDropped;
+        }
+        if (step == SplitSearch::Step::Show) { g_live_hud.known_skip = split.skip; g_live_hud.known_run = split.run; g_live_hud.cover.Reset(); }
+        return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
+    }
+    if (!g_live_hud.cover.Feed(interface_px, total_px, frames)) return kCoverShow;
+    if (++g_live_hud.researches <= 2) { // the layout changed under a settled split: look again before giving up
+        na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
+                           split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
+        split.Start(split.run);
+        g_hud_sheet_skip.store(split.skip, std::memory_order_release);
+        return kCoverHold;
+    }
     g_live_hud.cover_drop = true;
-    na::eventlog::Emit("fg_hud", "hudfree/sheet-after-scene dropped by the picture: the separated layer covered %.0f%% of the screen for %u frames in a row "
+    na::eventlog::Emit("fg_hud", "hudfree/sheet-after-scene dropped by the picture: the separated layer covered %.0f%% of the screen for %u frames in a row, after %u searches for a copy point "
                        "(an interface leaves most of the screen alone); judged %llu frames, dropped %llu times",
-                       double(g_live_hud.cover.last_share) * 100.0, g_live_hud.cover.need, static_cast<unsigned long long>(g_live_hud.cover.judged),
+                       double(g_live_hud.cover.last_share) * 100.0, g_live_hud.cover.need, g_live_hud.researches, static_cast<unsigned long long>(g_live_hud.cover.judged),
                        static_cast<unsigned long long>(g_live_hud.cover.dropped));
-    return true;
+    return kCoverDropped;
 }
 
 ID3D12Resource* LiveHudFree(const char** why)
@@ -10993,6 +11040,7 @@ LiveHudStats GetLiveHudStatsAnyApi()
     s.skipped = h.skipped;
     s.relearns = h.relearns;
     s.cover_judged = h.cover_judged; s.cover_dropped = h.cover_dropped; s.cover_share = h.cover_share;
+    s.split_state = h.split_state; s.split_skip = h.split_skip; s.split_run = h.split_run; s.split_trials = h.split_trials;
     strncpy_s(s.verdict, h.verdict, _TRUNCATE);
     strncpy_s(s.last_skip, h.last_skip, _TRUNCATE);
     strncpy_s(s.method, h.method, _TRUNCATE);
@@ -11018,6 +11066,7 @@ LiveHudStats GetLiveHudStats()
         s.submitted = g_live_hud.submitted;
         s.relearns = g_live_hud.relearns;
         s.cover_judged = g_live_hud.cover.judged; s.cover_dropped = g_live_hud.cover.dropped; s.cover_share = g_live_hud.cover.last_share;
+        s.split_state = static_cast<uint32_t>(g_live_hud.split.state); s.split_skip = g_live_hud.split.skip; s.split_run = g_live_hud.split.run; s.split_trials = g_live_hud.split.trials;
         size_t used = 0;
         for (const auto& w : g_live_hud.whys) {
             if (!w.n || used + 140 >= sizeof s.skip_counts) break;

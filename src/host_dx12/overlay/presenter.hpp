@@ -151,10 +151,12 @@ FrameGenModel GetFrameGenModel();
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
-// The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp CoverJudge): after each frame whose
-// interface was classified, how many of the screen's pixels were separated as interface. Returns true when the
-// variant was dropped by it. Fed only while the moving-interface paste classifies frames ([fg] hud_move=1).
-using HudCoverFn = bool (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+// The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
+// frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
+// (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold
+// shows the real frame only, while the variant is still finding its copy point. Fed only while the moving-interface
+// paste classifies frames ([fg] hud_move=1).
+using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 void SetHudCoverJudge(HudCoverFn fn);
 
 // Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
@@ -180,6 +182,7 @@ struct LiveStats {
     uint32_t live = 0, ready = 0, preparing = 0, inline_owner = 1;
     uint64_t frames_inline = 0, frames_worker = 0;
     uint64_t skipped_no_hudfree = 0, skipped_menu = 0, skipped_preparing = 0, skipped_veto = 0;
+    uint64_t skipped_hud_search = 0; // generated pictures held back while the HUD-free variant found its copy point
     // GPU milliseconds, last and smoothed: Off path copy; x2 path: real-frame copy, HUD-free copy,
     // Frame Generation evaluate, HUD paste.
     float off_ms = 0, off_avg = 0, copy_ms = 0, copy_avg = 0, hudcopy_ms = 0, hudcopy_avg = 0;

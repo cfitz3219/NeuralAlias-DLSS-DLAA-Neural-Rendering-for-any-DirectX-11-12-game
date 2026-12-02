@@ -353,6 +353,64 @@ struct CoverJudge {
     void Reset() { over = 0; }
 };
 
+// What the judgement on the picture answers for a frame's generated pictures.
+constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
+
+// Where inside the interface run the copy belongs (hudfree/sheet-after-scene). Games draw more than the HUD in
+// that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
+// Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
+// hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
+// The copy may instead be taken after the first `skip` draws of the run, and the picture says which skip is
+// right: the share separated as interface can only fall as skip grows, so the smallest skip whose share is at or
+// under `limit` is found by halving (about log2(run) trials). While it is searched for no generated picture is
+// shown (Hold). No skip short of the whole run fits: the run is not an interface at all (Fail).
+struct SplitSearch {
+    enum class State : uint8_t { Trying, Settled, Failed };
+    enum class Step : uint8_t { Hold, Show, Fail };
+    State state = State::Trying;
+    uint32_t run = 0, lo = 0, hi = 0, skip = 0;
+    uint32_t settle = 12, sample = 24;   // judged frames passed over after a change (the counts arrive a few frames late), then averaged
+    float limit = 0.25f;
+    uint32_t waited = 0, frames = 0, trials = 0;
+    double px = 0, total = 0;
+    float last_share = 0.f;
+    void Start(uint32_t run_draws, uint32_t first_skip = 0)
+    {
+        *this = SplitSearch{};
+        run = run_draws; hi = run_draws;
+        skip = first_skip < run_draws ? first_skip : 0;
+    }
+    // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
+    Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
+    {
+        if (decided) *decided = false;
+        if (state == State::Settled) return Step::Show;
+        if (state == State::Failed) return Step::Fail;
+        if (!total_px || !judged) return Step::Hold;
+        if (waited < settle) { waited += judged; return Step::Hold; }
+        px += double(interface_px); total += double(total_px); frames += judged;
+        if (frames < sample) return Step::Hold;
+        last_share = float(px / total);
+        ++trials;
+        if (decided) *decided = true;
+        if (last_share > limit) lo = skip + 1; else hi = skip;
+        waited = frames = 0; px = total = 0;
+        if (lo >= hi) {
+            skip = lo;
+            state = skip >= run ? State::Failed : State::Settled;
+            return state == State::Settled ? Step::Show : Step::Fail;
+        }
+        skip = lo + (hi - lo) / 2;
+        return Step::Hold;
+    }
+};
+// The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
+struct StreakCopy {
+    uint32_t seen = 0;
+    void Begin() { seen = 0; }
+    bool Draw(uint32_t skip) { return seen++ == skip; }
+};
+
 // ---- The end of the frame in words (log) -----------------------------------------------------
 // When no variant fits, the log must show the shape that did not fit, or the next variant is a
 // guess. ShapeSheet: every write to the candidate sheet, sorted by kind and by where it falls

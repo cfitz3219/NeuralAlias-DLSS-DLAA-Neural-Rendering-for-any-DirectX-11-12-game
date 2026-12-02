@@ -91,6 +91,8 @@ std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
 std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
 uint64_t g_cover_frames = 0, g_cover_px = 0; // the interface counts already handed to the judge (game's thread)
+uint32_t g_cover_answer = 0;                 // the judge's last answer (na::fglive::kCover*), kept between its calls
+std::atomic<uint64_t> g_skip_hud_search{0};  // frames whose generated pictures were held back while the copy point was searched for
 na::fg::HudPaste g_paste; // compiled by the preparation thread, used on the game's thread afterwards
 std::atomic<bool> g_paste_ready{false};
 std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_menu{0}, g_skip_preparing{0};
@@ -1635,6 +1637,7 @@ LiveStats GetLiveStats()
     s.frames_inline = g_live_inline.load();
     s.frames_worker = g_live_worker.load();
     s.skipped_no_hudfree = g_skip_hudfree.load();
+    s.skipped_hud_search = g_skip_hud_search.load();
     s.skipped_menu = g_skip_menu.load();
     s.skipped_preparing = g_skip_preparing.load();
     s.skipped_veto = g_vetoed.load();
@@ -2356,13 +2359,19 @@ HRESULT Present(const PresentArgs& a)
                         if (ms.frames < g_cover_frames || px < g_cover_px) { g_cover_frames = ms.frames; g_cover_px = px; } // counters started again
                         if (ms.frames > g_cover_frames) {
                             const uint32_t frames = uint32_t(ms.frames - g_cover_frames);
-                            judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
+                            g_cover_answer = judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
                             g_cover_frames = ms.frames; g_cover_px = px;
                         }
                     }
                 } else {
                     g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");
+                }
+                if (g_cover_answer == na::fglive::kCoverHold && count && g_hudcover_fn.load(std::memory_order_acquire)) {
+                    // The HUD-free variant is still finding its copy point: the real frame only (also on a frame that could not be classified).
+                    count = 0;
+                    g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
+                    fg::NotePaused("Frame Generation preparing: finding where the game's interface starts; real frames are shown meanwhile.");
                 }
             }
             // T2: the newer real frame's HUD, exactly, through its own HUD mask.

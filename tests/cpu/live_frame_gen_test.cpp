@@ -250,6 +250,46 @@ int main() { return test::run({
         CoverJudge k;
         CHECK(!k.Feed(px * 8 * 40 / 10, px * 40, 40) && !k.Feed(px * 8 * 40 / 10, px * 40, 40) && k.Feed(px * 8 * 40 / 10, px * 40, 40));
     }},
+    {"the copy point inside the interface run is found on the picture", [] {
+        const uint64_t px = uint64_t(W) * H;
+        // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).
+        auto share_at = [](uint32_t skip, uint32_t layers) { return skip < layers ? 0.60 : 0.05; };
+        auto run_search = [&](uint32_t run, uint32_t layers, uint32_t* frames_held) {
+            SplitSearch s;
+            s.Start(run);
+            uint32_t held = 0;
+            for (int i = 0; i < 4000; ++i) {
+                const auto step = s.Feed(uint64_t(share_at(s.skip, layers) * double(px)), px, 1);
+                if (step != SplitSearch::Step::Hold) break;
+                ++held;
+            }
+            if (frames_held) *frames_held = held;
+            return s;
+        };
+        uint32_t held = 0;
+        SplitSearch s = run_search(30, 3, &held);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 3);
+        CHECK(s.trials <= 6 && held < 6 * (s.settle + s.sample));
+        s = run_search(30, 0, &held);                 // an ordinary HUD: settled at the run's start after one trial
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 0 && s.trials == 1);
+        s = run_search(30, 29, nullptr);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 29);
+        s = run_search(30, 30, nullptr);              // the whole run is full-screen layers: not an interface
+        CHECK(s.state == SplitSearch::State::Failed && s.skip == 30);
+        s = run_search(4, 1, nullptr);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 1);
+        // Once settled it shows; a remembered skip is tried first.
+        CHECK(s.Feed(px, px, 1) == SplitSearch::Step::Show);
+        SplitSearch r; r.Start(30, 3);
+        CHECK(r.skip == 3);
+        for (int i = 0; i < 4000 && r.state == SplitSearch::State::Trying; ++i) r.Feed(uint64_t(share_at(r.skip, 3) * double(px)), px, 1);
+        CHECK(r.state == SplitSearch::State::Settled && r.skip == 3);
+        // The copy inside a streak.
+        StreakCopy c; c.Begin();
+        CHECK(!c.Draw(2) && !c.Draw(2) && c.Draw(2) && !c.Draw(2));
+        c.Begin();
+        CHECK(c.Draw(0) && !c.Draw(0));
+    }},
     {"sheet state at the final draw: only states proven inside this recording, all agreeing", [] {
         constexpr uint32_t PSR = 0x80, NPSR_PSR = 0xC0, RT = 0x4;
         const StateSource known_psr{Lookup::Known, PSR}, absent{Lookup::Absent, 0}, unavailable{Lookup::Unavailable, 0};

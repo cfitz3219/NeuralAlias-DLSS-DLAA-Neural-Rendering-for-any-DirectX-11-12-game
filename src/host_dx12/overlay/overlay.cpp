@@ -933,8 +933,8 @@ void write_fglive_line()
         if (fg.enabled) snprintf(fg_choice, sizeof fg_choice, "x%u", fg.multiplier < 2 ? 2u : fg.multiplier);
         const int fn = snprintf(fl, sizeof fl,
             "fglive on=%u choice=%s can_run=%u active=%u real_fps=%.1f shown_fps=%.1f generated_shown=%llu real_frames=%llu inline_frames=%llu presenter_frames=%llu "
-            "skipped{no_hudfree=%llu menu=%llu preparing=%llu runtime_veto=%llu runtime=%llu gen_dropped=%llu late=%llu} resets{cut=%llu other=%llu} "
-            "hud{learned=%u method=\"%s\" grabs=%llu redraws=%llu skipped=%llu blended=%llu last_skip=\"%s\" verdict=\"%s\" submitted=%llu relearns=%llu cover{judged=%llu share_pct=%.1f dropped=%llu} skip_counts=\"%s\"} "
+            "skipped{no_hudfree=%llu hud_search=%llu menu=%llu preparing=%llu runtime_veto=%llu runtime=%llu gen_dropped=%llu late=%llu} resets{cut=%llu other=%llu} "
+            "hud{learned=%u method=\"%s\" grabs=%llu redraws=%llu skipped=%llu blended=%llu last_skip=\"%s\" verdict=\"%s\" submitted=%llu relearns=%llu cover{judged=%llu share_pct=%.1f dropped=%llu} split{state=%u skip=%u run=%u trials=%u} skip_counts=\"%s\"} "
             "ms{off=%.3f/%.3f fg_eval=%.3f/%.3f hud=%.3f/%.3f grab=%.3f redraw=%.3f hudcopy=%.3f paste=%.3f presenter=%.3f/%.3f total=%.3f/%.3f} "
             "vram_mb{budget=%llu usage=%llu extra=%llu} dlssg{path=\"%s\" version=%s loaded=%u} prepare=\"%s\" reason=\"%s\" why_not=\"%s\" waiting_ms=%u waiting=\"%s\" "
             "steady{setting=%s ready=%u corrected=%llu off_frames=%llu share_pct=%.2f ms=%.3f/%.3f dropped{gap=%llu reset=%llu no_motion=%llu relearn=%llu resize=%llu refused=%llu} why=\"%s\"} "
@@ -944,14 +944,15 @@ void write_fglive_line()
             fg.enabled, fg_choice, can ? 1u : 0u, fg.active, pr.base_fps, pr.shown_fps,
             static_cast<unsigned long long>(pr.generated_shown), static_cast<unsigned long long>(fg.real_frames),
             static_cast<unsigned long long>(lv.frames_inline), static_cast<unsigned long long>(lv.frames_worker),
-            static_cast<unsigned long long>(lv.skipped_no_hudfree), static_cast<unsigned long long>(lv.skipped_menu),
+            static_cast<unsigned long long>(lv.skipped_no_hudfree), static_cast<unsigned long long>(lv.skipped_hud_search), static_cast<unsigned long long>(lv.skipped_menu),
             static_cast<unsigned long long>(lv.skipped_preparing), static_cast<unsigned long long>(lv.skipped_veto),
             static_cast<unsigned long long>(fg.skipped), static_cast<unsigned long long>(pr.generated_dropped), static_cast<unsigned long long>(pr.late),
             static_cast<unsigned long long>(fg.resets_cut), static_cast<unsigned long long>(fg.resets_other),
             hud.learned, hud.method, static_cast<unsigned long long>(hud.grabs), static_cast<unsigned long long>(hud.redraws),
             static_cast<unsigned long long>(hud.skipped), static_cast<unsigned long long>(hud.blended_backgrounds), hud.last_skip, hud.verdict,
             static_cast<unsigned long long>(hud.submitted), static_cast<unsigned long long>(hud.relearns),
-            static_cast<unsigned long long>(hud.cover_judged), double(hud.cover_share) * 100.0, static_cast<unsigned long long>(hud.cover_dropped), hud.skip_counts,
+            static_cast<unsigned long long>(hud.cover_judged), double(hud.cover_share) * 100.0, static_cast<unsigned long long>(hud.cover_dropped),
+            hud.split_state, hud.split_skip, hud.split_run, hud.split_trials, hud.skip_counts,
             lv.off_ms, lv.off_avg, lv.eval_ms, lv.eval_avg, hud_last, hud_avg, hud.grab_avg, hud.redraw_avg, lv.hudcopy_avg, lv.paste_avg,
             lv.copy_ms, lv.copy_avg, lv.eval_ms + hud_last + lv.copy_ms, lv.eval_avg + hud_avg + lv.copy_avg,
             static_cast<unsigned long long>(lv.vram_budget_mb), static_cast<unsigned long long>(lv.vram_usage_mb), static_cast<unsigned long long>(lv.extra_mb),

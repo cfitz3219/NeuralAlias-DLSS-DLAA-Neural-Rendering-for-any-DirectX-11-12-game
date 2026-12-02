@@ -210,6 +210,92 @@ int run_shape(Gpu& g, IDXGISwapChain* chain, int shape, const char* label) // 0 
     na::native11::hud_free::SetWanted(false);
     return 0;
 }
+// hudfree/sheet-after-scene with full-screen layers at the start of the interface run (a vignette and a tint, then the
+// real HUD): the copy point is found on the picture. The judgement is fed here with the share of the screen really
+// separated in each frame (HudPixel over the real and HUD-free pictures, as the presenter's classification counts it).
+int run_split(Gpu& g, IDXGISwapChain* chain)
+{
+    using namespace na::fglive;
+    na::native11::hud_free::Reset();
+    na::native11::hud_free::SetWanted(true);
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = W; td.Height = H; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc = {1, 0};
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ComPtr<ID3D11Texture2D> sheet, reference;
+    ComPtr<ID3D11RenderTargetView> sheet_rtv, reference_rtv;
+    ComPtr<ID3D11ShaderResourceView> sheet_srv;
+    REQUIRE(SUCCEEDED(g.dev->CreateTexture2D(&td, nullptr, &sheet)) && SUCCEEDED(g.dev->CreateTexture2D(&td, nullptr, &reference)));
+    REQUIRE(SUCCEEDED(g.dev->CreateRenderTargetView(sheet.Get(), nullptr, &sheet_rtv)) && SUCCEEDED(g.dev->CreateRenderTargetView(reference.Get(), nullptr, &reference_rtv)));
+    REQUIRE(SUCCEEDED(g.dev->CreateShaderResourceView(sheet.Get(), nullptr, &sheet_srv)));
+    const float none[4] = {0, 0, 0, 0};
+    const float vignette[4] = {0.0f, 0.0f, 0.0f, 0.35f}, tint[4] = {0.6f, 0.1f, 0.1f, 0.25f};
+    auto layers = [&] { // two full-screen layers, blended, no depth: interface-like to the shape rule
+        g.ctx->OMSetBlendState(g.blend.Get(), nullptr, 0xFFFFFFFF);
+        quad(g, -1, -1, 1, 1, vignette, 0);
+        quad(g, -1, -1, 1, 1, tint, 0);
+        g.ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    };
+    // The reference: the scene under the two layers, without the HUD.
+    pipeline(g, reference_rtv.Get());
+    quad(g, -1, -1, 1, 1, none, 1);
+    layers();
+    g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    const auto expected = read(g, reference.Get());
+    uint32_t answer = kCoverHold, held = 0, shown = 0;
+    std::vector<uint8_t> real, hudfree;
+    double first_share = -1, last_share = 0;
+    for (int frame = 0; frame < 600 && shown < 20; ++frame) {
+        ComPtr<ID3D11Texture2D> back;
+        REQUIRE(SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&back))));
+        ComPtr<ID3D11RenderTargetView> back_rtv;
+        REQUIRE(SUCCEEDED(g.dev->CreateRenderTargetView(back.Get(), nullptr, &back_rtv)));
+        pipeline(g, sheet_rtv.Get());
+        quad(g, -1, -1, 1, 1, none, 1);          // the scene's finishing pass into the one picture
+        layers();                                 // full-screen layers open the interface run
+        interface_draws(g, g.blend.Get());        // the real HUD ends it
+        pipeline(g, back_rtv.Get());
+        ID3D11ShaderResourceView* srvs[] = {nullptr, sheet_srv.Get()};
+        g.ctx->PSSetShaderResources(0, 2, srvs);
+        quad(g, -1, -1, 1, 1, none, 3);          // the one final draw
+        ID3D11ShaderResourceView* nulls[2] = {};
+        g.ctx->PSSetShaderResources(0, 2, nulls);
+        real = read(g, back.Get());
+        back_rtv.Reset(); back.Reset();
+        g.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        REQUIRE(SUCCEEDED(chain->Present(0, 0)));
+        ID3D11Texture2D* p = na::native11::hud_free::Picture(nullptr);
+        if (!p) continue;
+        hudfree = read(g, p);
+        const auto fr = floats(real), fh = floats(hudfree);
+        uint64_t hud = 0;
+        for (size_t i = 0; i < size_t(W) * H; ++i) hud += HudPixel(&fr[i * 3], &fh[i * 3], kPictureSdr) ? 1u : 0u;
+        last_share = double(hud) / double(size_t(W) * H);
+        if (first_share < 0) first_share = last_share;
+        answer = na::native11::hud_free::JudgeCover(hud, uint64_t(W) * H, 1);
+        if (answer == kCoverHold) ++held; else if (answer == kCoverShow) ++shown; else break;
+    }
+    auto st = na::native11::hud_free::GetStats();
+    size_t differ = 0;
+    for (size_t i = 0; i < (std::min)(expected.size(), hudfree.size()); ++i) differ += (i % 4 != 3) && expected[i] != hudfree[i];
+    std::printf("hudfree/sheet-after-scene with full-screen layers: separated at first %.1f%% of the screen, after the search %.1f%%; %u trials, copy %u draws into the run of %u; "
+                "held %u frames; HUD-free == scene under its layers: %zu differing bytes\n",
+                first_share * 100.0, last_share * 100.0, st.split_trials, st.split_skip, st.split_run, held, differ);
+    CHECK(st.variant == static_cast<uint32_t>(HudVariant::SheetAfterScene));
+    CHECK(first_share > 0.5);                              // at the run's start everything under the layers counts as interface
+    CHECK(answer == kCoverShow && st.split_state == 1 && st.split_skip == 2 && st.split_run == 8);
+    CHECK(last_share > 0.01 && last_share < 0.25);         // what is left is the real HUD
+    CHECK(differ == 0 && hudfree.size() == expected.size());
+    // A layout change under the settled point (everything separated again) is searched again, then dropped by the picture.
+    uint32_t a = kCoverShow;
+    for (int i = 0; i < 4000 && a != kCoverDropped; ++i) a = na::native11::hud_free::JudgeCover(uint64_t(W) * H * 9 / 10, uint64_t(W) * H, 1);
+    st = na::native11::hud_free::GetStats();
+    std::printf("  judged on the picture: dropped=%d learned=%u verdict: %s\n", int(a == kCoverDropped), st.learned, st.verdict);
+    CHECK(a == kCoverDropped && !st.learned && st.cover_dropped >= 1 && std::strstr(st.verdict, "not an interface") != nullptr);
+    CHECK(na::native11::hud_free::JudgeCover(1, 2, 1) == kCoverShow); // nothing learned: nothing to judge
+    na::native11::hud_free::SetWanted(false);
+    na::native11::hud_free::Reset();
+    return 0;
+}
 } // namespace
 
 int main()
@@ -271,23 +357,7 @@ int main()
     REQUIRE(run_shape(g, chain.Get(), 0, "hudfree/snapshot-before-interface") == 0);
     REQUIRE(run_shape(g, chain.Get(), 1, "hudfree/sheet-redraw") == 0);
     REQUIRE(run_shape(g, chain.Get(), 2, "hudfree/sheet-after-scene") == 0);
-    {   // Judged on the picture: an interface (a small share of the screen) keeps the variant; a layer over most of the
-        // screen for long enough drops it, and it is not taken again at once.
-        const uint64_t px = uint64_t(W) * H;
-        na::native11::hud_free::Reset();
-        na::native11::hud_free::SetWanted(true);
-        CHECK(!na::native11::hud_free::JudgeCover(px, px, 1)); // nothing learned: nothing to judge
-        REQUIRE(run_shape(g, chain.Get(), 2, "hudfree/sheet-after-scene (before the judgement)") == 0);
-        na::native11::hud_free::SetWanted(true);
-        for (int i = 0; i < 200; ++i) CHECK(!na::native11::hud_free::JudgeCover(px / 8, px, 1));
-        bool dropped = false;
-        for (int i = 0; i < 200 && !dropped; ++i) dropped = na::native11::hud_free::JudgeCover(px * 9 / 10, px, 1);
-        const auto st = na::native11::hud_free::GetStats();
-        std::printf("judged on the picture: dropped=%d learned=%u verdict: %s\n", int(dropped), st.learned, st.verdict);
-        CHECK(dropped && !st.learned && st.cover_dropped == 1 && std::strstr(st.verdict, "not an interface") != nullptr);
-        na::native11::hud_free::SetWanted(false);
-        na::native11::hud_free::Reset();
-    }
+    REQUIRE(run_split(g, chain.Get()) == 0);
     {   // F8 on the native route: the shown picture before its first 4 draws, and the HUD-free picture, for 6 frames
         const auto cap = dir / (L"hud-free11-capture-" + suffix);
         CreateDirectoryW(cap.c_str(), nullptr);

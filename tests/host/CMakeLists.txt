@@ -305,6 +305,8 @@ if(NA_HAVE_NGX_SDK)
   add_test(NAME host_fg_hud_free12_sheet_test COMMAND fg_hud_free12_test --sheet)
   set_tests_properties(host_fg_hud_free12_sheet_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   add_test(NAME host_fg_hud_free12_over_scene_test COMMAND fg_hud_free12_test --over-scene)
+  add_test(NAME host_fg_hud_free12_over_scene_layers_test COMMAND fg_hud_free12_test --over-scene-layers)
+  set_tests_properties(host_fg_hud_free12_over_scene_layers_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   set_tests_properties(host_fg_hud_free12_over_scene_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   # The same host with no scene camera: never looked for, lost mid-play, required (fake runtime, WARP-capable).
   na_host_test(j2_no_camera_test SOURCES j2_no_camera_test.cpp LIBS host_dx12 dxgi d3dcompiler)
