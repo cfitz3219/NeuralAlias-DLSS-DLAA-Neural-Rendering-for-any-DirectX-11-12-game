@@ -36,8 +36,9 @@ constexpr uint64_t kFirstSlotBytes = 512 * 1024;
 // takes those numbers as they are. An HDR screen does not: scRGB reads them as linear light with
 // 1.0 = 80 nits and HDR10 as PQ in BT.2020, so unconverted the menu comes out dark and grey beside
 // the game. ToScreen places the menu's white at the HDR brightness reference and keeps the look of
-// the SDR blend: the colour is converted as it stands (exact over black), and the coverage is
-// replaced by the one that lets the same share of the game's light through (exact for dark glass).
+// the SDR blend. scRGB: the colour is converted as it stands (exact over black), and the coverage
+// is replaced by the one that lets the same share of the game's light through (exact for dark
+// glass). HDR10: see ToScreen.
 const char kOutputSource[] = R"hlsl(
 cbuffer Draw : register(b0) {
     float4x4 g_transform;
@@ -81,8 +82,21 @@ float4 ToScreen(float4 c)
     float3 light = SrgbToLinear(c.rgb);
     float through = SrgbToLinear(saturate(1.0 - c.a).xxx).x; // the share of the game's light the SDR blend lets through
     if (g_tint.y > 1.5) return float4(light * (white / 80.0), 1.0 - through);
+    // HDR10. PQ is far from a power curve, so converted colours cannot simply be added to one another
+    // (many faint layers would pile up past white). Here the colour is PQ of the plain, un-premultiplied
+    // colour, and only the coverage changes: for dark glass the one that lets the same light of a white
+    // picture through, for light colours the one that is right over black, in between by brightness.
+    // Every layer stays a mix of the picture and a colour no brighter than the menu's white.
+    float cover = max(c.a, max(c.r, max(c.g, c.b)));
+    if (cover <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float3 plain = c.rgb / cover;
+    float top = max(plain.r, max(plain.g, plain.b));
     float pq_white = NitsToPq(white.xxx).x;
-    return float4(NitsToPq(max(Rec709To2020(light), 0.0) * white), 1.0 - NitsToPq((through * white).xxx).x / pq_white);
+    float bright = NitsToPq((SrgbToLinear(top.xxx).x * white).xxx).x;
+    float dark_cover = 1.0 - NitsToPq((SrgbToLinear(saturate(1.0 - cover).xxx).x * white).xxx).x / pq_white;
+    float light_cover = bright > 1e-4 ? NitsToPq((SrgbToLinear((top * cover).xxx).x * white).xxx).x / bright : dark_cover;
+    float mixed = saturate(lerp(dark_cover, light_cover, saturate(bright / pq_white)));
+    return float4(NitsToPq(max(Rec709To2020(SrgbToLinear(plain)), 0.0) * white) * mixed, mixed * (c.a / cover));
 }
 // The game's picture as the menu's own kind of colour: its brightness against the HDR reference,
 // with highlights above the menu's white eased down to it (as an SDR picture never exceeds it).
