@@ -96,6 +96,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_count", &fg_count_);
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
+    c.Bind("dlss_model", &dlss_model_);
     c.Bind("fg_model_note", &fg_model_note_);
     c.Bind("nr_offered", &nr_offered_);
     c.Bind("nr_can", &nr_can_);
@@ -188,6 +189,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         const int m = args[0].Get<int>(-1);
         if ((m != 2 && m != 3) || m == fg_model_) return;
         if (actions_.set_frame_gen_model) actions_.set_frame_gen_model(m);
+    });
+    // DLSS Model: which of NVIDIA's upscaling models runs. 255 Automatic, 12 L, 13 M, 11 K, 10 J.
+    c.BindEventCallback("set_dlss_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 255 && (m < 10 || m > 13)) || m == dlss_model_) return;
+        if (actions_.set_dlss_model) actions_.set_dlss_model(m);
     });
     // DLSS | FSR 3.1 (Cort 2026-12-02): every menu ducks under the bottom of the screen, the program switches
     // while nothing of the menu is seen, and the strip slides back out with the other family's controls.
@@ -364,6 +372,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
     if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
     if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
+    if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");
     if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
     if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");
     if (Assign(nr_can_, s.nr_can)) dirty("nr_can");
@@ -505,6 +514,7 @@ void View::AfterLayout()
     hl_width_ = level_cache[1];
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
+    PlaceHighlight("dmseg", "dmhl", "dmhlglow", dlss_model_ == 12 ? 1 : dlss_model_ == 13 ? 2 : dlss_model_ == 11 ? 3 : dlss_model_ == 10 ? 4 : dlss_model_ == 255 ? 0 : -1, true, dm_hl_); // DLSS Model: Auto | L | M | K | J
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1

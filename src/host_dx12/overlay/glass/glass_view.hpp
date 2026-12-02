@@ -57,6 +57,8 @@ private:
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
+    int dlss_model_ = 255;
+    float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
     int nr_style_ = 0, nr_style_count_ = 1;
     std::vector<int> nr_styles_; // 1, 2, 3 ...

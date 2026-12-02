@@ -649,6 +649,10 @@ if(TARGET host_native11)
     foreach(layout direct post measured)
       add_test(NAME host_native11_world_${layout}_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+      # The same with the game's chain presented through our queue, as packages with Frame Generation install it
+      # (Crusader Kings III, 2026-12-01: the screen proof never completed there and every level fell to the Fold).
+      add_test(NAME host_native11_world_${layout}_proxy_test COMMAND native11_dlaa_test --world-${layout})
+      set_tests_properties(host_native11_world_${layout}_proxy_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia" ENVIRONMENT "NA_TEST_PROXY_ON=1")
     endforeach()
     add_test(NAME host_native11_dlaa_adaptive_screen_test COMMAND native11_dlaa_test --adaptive-screen)
     add_test(NAME host_native11_dlaa_rotating_lighting_test COMMAND native11_dlaa_test --lit-role)

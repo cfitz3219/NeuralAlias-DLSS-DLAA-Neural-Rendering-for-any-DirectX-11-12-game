@@ -123,6 +123,13 @@ void SetNrModel(int model)
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=nr_model value=%s", model == 1 ? "Quality (NVIDIA's original model)" : "Fast (NVIDIA's newer model)");
 }
+void SetDlssModel(int model)
+{
+    const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
+    na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA and Quality, M for Balanced and Performance)");
+}
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
 // LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
@@ -275,14 +282,14 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.state = StateKind::Running;
         const char* name = kLevelList[s.level].name;
         if (s.level == 0) {
-            s.word = native_name; s.level_word = "Applied"; s.reason = fsr ? "Full-size picture, rebuilt by FSR 3.1.6." : "Full-size picture, rebuilt by DLSS.";
+            s.word = fsr ? "FSR" : "DLAA"; s.level_word = "Applied"; s.reason = fsr ? "Full-size picture, rebuilt by FSR 3.1.6." : "Full-size picture, rebuilt by DLSS.";
         } else if (world.small_on_screen) {
             s.word = "Upscaled"; s.level_word = "Upscaled"; s.reason = std::string(name) + ". Drawn small, then rebuilt.";
         } else if (fold_on_screen) {
-            s.word = "Upscaled Shading"; s.level_word = "Upscaled Shading";
+            s.word = "Upscaled"; s.level_word = "Upscaled Shading"; // the large word is one of three (Cort 2026-12-02); which route carries it stays beside the level
             s.reason = std::string(name) + ": shaded in blocks, rebuilt to full size.";
         } else {
-            s.word = native_name; s.level_word = "Preparing";
+            s.word = "Preparing"; s.level_word = "Preparing";
             s.reason = world.why[0] ? world.why : fold_text[0] ? fold_text : "Getting the smaller picture ready.";
         }
     } else if (std::strstr(running_text, "in-game anti-aliasing")) {
@@ -325,6 +332,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.nr_on = st.nr_enabled.load() != 0;
     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
+    { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
     s.nr_strength = static_cast<int>((std::min)(st.nr_intensity.load(), 100u));
     s.nr_hdr = na::nr::GetStats().hdr != 0; // what the pass itself last worked on
     s.nr_paper_white = static_cast<int>(st.nr_paper_white.load());
@@ -353,6 +361,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
+    a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;
     a.set_nr_model = &SetNrModel;

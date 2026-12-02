@@ -331,6 +331,16 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
+					<div class="rowl" data-if="!fsr"><span>DLSS Model</span>
+						<div class="seg small" id="dmseg">
+							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>
+							<div class="opt" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
+							<div class="opt" data-class-on="dlss_model == 12" data-event-click="set_dlss_model(12)">L</div>
+							<div class="opt" data-class-on="dlss_model == 13" data-event-click="set_dlss_model(13)">M</div>
+							<div class="opt" data-class-on="dlss_model == 11" data-event-click="set_dlss_model(11)">K</div>
+							<div class="opt" data-class-on="dlss_model == 10" data-event-click="set_dlss_model(10)">J</div>
+						</div>
+					</div>
 					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Model</span>
 						<div class="seg small" id="fmseg">
 							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>

@@ -4363,9 +4363,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
             swap->GetBuffer(0, IID_PPV_ARGS(&screen));
         }
         if (const char* outcome = g_screen.Present(context.Get(), screen.Get(), g_frame, g_model.SceneDrawsThisFrame(), g_model.FiredThisFrame(), receipt != nullptr, previous.screen_region)) {
-            na::eventlog::Emit("native11_screen", "candidate=%s paired=%llu confirmed=%llu refuted=%llu",
+            const auto why = g_screen.WhyNow();
+            na::eventlog::Emit("native11_screen", "candidate=%s paired=%llu confirmed=%llu refuted=%llu "
+                               "samples{marked=%u no_picture=%llu no_slot=%llu unreadable=%llu not_shown=%llu not_back_yet=%llu map_failed=%llu waiting_for_present=%u pending=%u screen_format=%u}",
                                outcome, (unsigned long long)g_screen.Paired(),
-                               (unsigned long long)g_screen.Confirmed(), (unsigned long long)g_screen.Refuted());
+                               (unsigned long long)g_screen.Confirmed(), (unsigned long long)g_screen.Refuted(),
+                               why.issued, (unsigned long long)why.no_picture, (unsigned long long)why.no_slot, (unsigned long long)why.unreadable,
+                               (unsigned long long)why.declined, (unsigned long long)why.still_drawing, (unsigned long long)why.map_failed,
+                               why.waiting_result, why.pending, why.format);
         }
         if (g_lit.Learned()) {
             if (const char* outcome = g_lit.screen.Present(context.Get(), screen.Get(), g_frame, g_model.SceneDrawsThisFrame(), g_model.FiredThisFrame(), receipt != nullptr))

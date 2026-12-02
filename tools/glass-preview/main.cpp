@@ -166,6 +166,7 @@ int main(int argc, char** argv)
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
     actions.set_frame_generation = [](int n) { std::fprintf(stderr, "action: frame generation %d\n", n); g_snap->fg_count = n; };
     actions.set_frame_gen_model = [](int m) { std::fprintf(stderr, "action: frame gen model %d\n", m); g_snap->fg_model = m; };
+    actions.set_dlss_model = [](int m) { g_snap->dlss_model = m; };
     actions.set_lod = [](int v) { g_snap->lod_x100 = v; };
     snap.upscaler_offered = true;
     // As the program answers: the other family's own controls (FSR 3.1 has no x3, no models, no Neural Rendering).

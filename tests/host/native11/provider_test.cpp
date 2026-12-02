@@ -2620,6 +2620,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         !set(L"j2", L"camera", (camera_off_start || fg_x2 || adaptive || rotating_lights || fold_measured || overlay_level >= 0) ? L"0" : L"2") ||
         (fg_x2 && (!set(L"fg", L"live", L"1") || !set(L"fg", L"search_path", fg_folder))) ||
         (GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) && !set(L"present", L"dx11_proxy", L"0")) ||
+        // As every package with Frame Generation installs it: the game's DX11 chain presented through our D3D12 queue.
+        (GetEnvironmentVariableW(L"NA_TEST_PROXY_ON", nullptr, 0) && (!set(L"present", L"dx11_proxy", L"1") || !set(L"fg", L"live", L"1"))) ||
 
         !na::host::StartFromIni(GetModuleHandleW(nullptr), ini_name.c_str(), "NATIVE DX11 TEST")) return 1;
     na::host::WaitForObserveInstall();
