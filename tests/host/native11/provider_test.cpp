@@ -2728,7 +2728,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     Game g;
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
-    if (fg_x2_hdr) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
@@ -2972,7 +2972,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             return std::string(fs11).find(std::string("On screen: ") + fold_name) != std::string::npos;
         };
         if (fg_model_case) {
-            na::fg::preset::SetTestStore(true); // the driver's settings are not written from a test
+            // By default the driver's settings are not written from a test. NA_TEST_REAL_MODEL=1: the request really goes to
+            // the driver's per-application entry of this test program, so NVIDIA's runtime really loads the other model.
+            const bool real_model = GetEnvironmentVariableW(L"NA_TEST_REAL_MODEL", nullptr, 0) != 0;
+            na::fg::preset::SetTestStore(!real_model);
+            if (GetEnvironmentVariableW(L"NA_TEST_NR", nullptr, 0)) st.nr_enabled.store(1);
+            std::printf("  model change fixture: %s, back buffer %s, Neural Rendering %s\n", real_model ? "the driver entry is really written" : "driver entry not written (request counted as stored)",
+                        g.back_format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "FP16 (HDR)" : "8-bit", st.nr_enabled.load() ? "on" : "off");
             st.fg_multiplier.store(3);
             st.fg_model.store(na::fglive::kModelFast);
         }
