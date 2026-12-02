@@ -269,6 +269,11 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     Track(static_cast<float>((Seconds() - begin) * 1000.0), m.stats.update_ms, m.stats.update_ms_avg, m.stats.update_ms_max);
 }
 
+void SetScreen(uint32_t encoding, float white_nits)
+{
+    if (Started()) g_menu->renderer.SetScreen(encoding, white_nits);
+}
+
 bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uint32_t target_h, bool all_draws_complete,
           const MenuBackdrop* backdrop)
 {
@@ -295,6 +300,8 @@ bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uin
     m.stats.texture_uploads = r.texture_uploads;
     m.stats.failures = r.failures;
     m.stats.frost = r.frost;
+    m.stats.screen = r.screen;
+    m.stats.screen_white = r.screen_white;
     m.stats.frost_w = r.frost_w;
     m.stats.frost_h = r.frost_h;
     m.stats.frost_why = r.frost_why;

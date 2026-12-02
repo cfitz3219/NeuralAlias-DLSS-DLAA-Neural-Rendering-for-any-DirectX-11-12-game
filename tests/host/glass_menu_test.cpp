@@ -361,6 +361,115 @@ int main(int argc, char** argv)
     frame(na::glass::MenuInput{}, true);
     CHECK(draw_ok);
 
+    // HDR screens. The same menu on an scRGB picture (linear, 1.0 = 80 nits) and on an HDR10 picture
+    // (PQ): its white must sit at the HDR brightness reference, not at the 80 nits (scRGB) or the
+    // 10,000 nits (PQ) the unconverted numbers would mean, and the game's picture beside the strip
+    // must stay as it was. The game here is a flat dark grey, so the brightest thing on the strip is the menu.
+    {
+        const auto half = [](uint16_t h) {
+            const uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+            const float v = e == 0 ? float(m) / 1024.0f / 16384.0f : (1.0f + float(m) / 1024.0f) * std::pow(2.0f, float(int(e) - 15));
+            return (h & 0x8000u) ? -v : v;
+        };
+        D3D12_DESCRIPTOR_HEAP_DESC hrd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+        test::ComPtr<ID3D12DescriptorHeap> hdr_rtv_heap;
+        REQUIRE(SUCCEEDED(d.device->CreateDescriptorHeap(&hrd, IID_PPV_ARGS(&hdr_rtv_heap))));
+        const auto hdr_rtv = hdr_rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        // Returns the brightest green on the strip and the green of the game's picture above it.
+        const auto run = [&](DXGI_FORMAT format, uint32_t screen, float white, float game, float& strip_max, float& above) {
+            auto hdr_target = test::CreateTexture(d.device.Get(), kW, kH, format, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            if (!hdr_target || !na::glass::Reconfigure(format, kSlots)) return false;
+            d.device->CreateRenderTargetView(hdr_target.Get(), nullptr, hdr_rtv);
+            na::glass::SetScreen(screen, white);
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+                na::glass::AdvanceClockForTests(1.0 / 60.0);
+                na::glass::MenuInput in_hdr{};
+                in_hdr.frost = true;
+                na::glass::Update(in_hdr, g_snapshot, actions, float(kW), float(kH), 1.0f);
+                list.Reset();
+                auto barrier = test::Transition(hdr_target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list.list->ResourceBarrier(1, &barrier);
+                const float colour[4] = {game, game, game, 1.0f};
+                list.list->ClearRenderTargetView(hdr_rtv, colour, 0, nullptr);
+                list.list->OMSetRenderTargets(1, &hdr_rtv, FALSE, nullptr);
+                ID3D12DescriptorHeap* heaps[] = {g_heap.heap.Get()};
+                list.list->SetDescriptorHeaps(1, heaps);
+                na::glass::MenuBackdrop picture{};
+                picture.source = hdr_target.Get();
+                picture.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                picture.target_rtv = hdr_rtv;
+                ok = na::glass::Draw(list.list.Get(), frames % kSlots, kW, kH, true, &picture) && ok;
+                std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+                list.list->ResourceBarrier(1, &barrier);
+                list.list->Close();
+                ID3D12CommandList* lists[] = {list.list.Get()};
+                d.queue->ExecuteCommandLists(1, lists);
+                d.WaitIdle();
+                ++frames;
+            }
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT hfp{};
+            UINT64 hbytes = 0;
+            const auto htd = hdr_target->GetDesc();
+            d.device->GetCopyableFootprints(&htd, 0, 1, 0, &hfp, nullptr, nullptr, &hbytes);
+            auto hdr_readback = test::CreateBuffer(d.device.Get(), hbytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (!hdr_readback) return false;
+            list.Reset();
+            auto barrier = test::Transition(hdr_target.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.list->ResourceBarrier(1, &barrier);
+            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+            src.pResource = hdr_target.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.pResource = hdr_readback.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = hfp;
+            list.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list.list->ResourceBarrier(1, &barrier);
+            list.list->Close();
+            ID3D12CommandList* lists[] = {list.list.Get()};
+            d.queue->ExecuteCommandLists(1, lists);
+            d.WaitIdle();
+            uint8_t* bytes_at = nullptr;
+            if (FAILED(hdr_readback->Map(0, nullptr, reinterpret_cast<void**>(&bytes_at)))) return false;
+            const auto green = [&](UINT x, UINT y) {
+                const uint8_t* row = bytes_at + hfp.Offset + static_cast<size_t>(y) * hfp.Footprint.RowPitch;
+                if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                    uint16_t v;
+                    std::memcpy(&v, row + static_cast<size_t>(x) * 8 + 2, 2);
+                    return half(v);
+                }
+                uint32_t v;
+                std::memcpy(&v, row + static_cast<size_t>(x) * 4, 4);
+                return float((v >> 10) & 1023u) / 1023.0f;
+            };
+            strip_max = 0;
+            for (UINT y = kH - 190; y < kH - 30; ++y)
+                for (UINT x = kW * 8 / 100; x < kW * 92 / 100; ++x) strip_max = (std::max)(strip_max, green(x, y));
+            above = green(kW / 2, 200);
+            hdr_readback->Unmap(0, nullptr);
+            return ok;
+        };
+        float plain = 0, at200 = 0, at400 = 0, above = 0, above_plain = 0, pq200 = 0, pq_above = 0;
+        const bool ran = run(DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 200.0f, 0.5f, plain, above_plain) && run(DXGI_FORMAT_R16G16B16A16_FLOAT, 2, 200.0f, 0.5f, at200, above) &&
+                         run(DXGI_FORMAT_R16G16B16A16_FLOAT, 2, 400.0f, 0.5f, at400, above) && run(DXGI_FORMAT_R10G10B10A2_UNORM, 1, 200.0f, 0.3f, pq200, pq_above);
+        std::printf("hdr: scRGB brightest menu green unconverted=%.3f at 200 nits=%.3f at 400 nits=%.3f (game above the strip %.3f); HDR10 at 200 nits=%.3f (game %.3f)\n",
+                    plain, at200, at400, above, pq200, pq_above);
+        CHECK(ran);
+        const na::glass::MenuStats hdr_stats = na::glass::Stats();
+        CHECK(hdr_stats.screen == 1 && hdr_stats.frost);
+        CHECK(std::abs(above - 0.5f) < 0.01f && std::abs(pq_above - 0.3f) < 0.01f); // the game's picture beside the menu is untouched
+        // Unconverted, nothing the menu draws exceeds 1.0 (80 nits): the dim menu an HDR game showed.
+        CHECK(plain <= 1.001f);
+        // Converted, the menu's brightest colour (near-white text) is near the reference: 2.5 at 200 nits.
+        CHECK(at200 > 1.6f && at200 < 2.55f);
+        CHECK(at400 > at200 * 1.9f && at400 < at200 * 2.1f); // and follows the HDR brightness reference
+        CHECK(pq200 > 0.50f && pq200 < 0.59f);              // PQ: 200 nits is 0.58, 100 nits 0.51; unconverted text would be near 1.0
+        CHECK(na::glass::Stats().failures == 0);
+        REQUIRE(d.device->GetDeviceRemovedReason() == S_OK);
+        na::glass::SetScreen(0, 200.0f);
+    }
+
     na::glass::Stop();
     CHECK(!na::glass::Started());
     CHECK(g_heap.Count() == 0); // every texture descriptor was given back

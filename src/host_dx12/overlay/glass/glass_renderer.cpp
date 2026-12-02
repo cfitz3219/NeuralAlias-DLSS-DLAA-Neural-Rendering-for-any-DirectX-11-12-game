@@ -31,13 +31,73 @@ constexpr uint64_t kFirstSlotBytes = 512 * 1024;
 
 // One vertex shader for everything; two pixel shaders. Colours and textures are premultiplied
 // (RmlUi 6), so the blend is ONE / INV_SRC_ALPHA.
-const char kShaderSource[] = R"hlsl(
+// Shared by both sources below: the draw constants and the step from the menu's own colours to the
+// screen's. The menu is designed in display-encoded sRGB with premultiplied alpha. An SDR screen
+// takes those numbers as they are. An HDR screen does not: scRGB reads them as linear light with
+// 1.0 = 80 nits and HDR10 as PQ in BT.2020, so unconverted the menu comes out dark and grey beside
+// the game. ToScreen places the menu's white at the HDR brightness reference and keeps the look of
+// the SDR blend: the colour is converted as it stands (exact over black), and the coverage is
+// replaced by the one that lets the same share of the game's light through (exact for dark glass).
+const char kOutputSource[] = R"hlsl(
 cbuffer Draw : register(b0) {
     float4x4 g_transform;
     float2 g_translate;
     float2 g_pad;
-    float4 g_tint; // the game's leading hue in degrees; unused; amount 0..1; unused
+    float4 g_tint; // the game's leading hue in degrees; screen: 0 SDR, 1 HDR10 (PQ), 2 scRGB; amount 0..1; HDR white in nits
 };
+float3 SrgbToLinear(float3 s)
+{
+    s = max(s, 0.0);
+    return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
+}
+float3 LinearToSrgb(float3 v)
+{
+    v = max(v, 0.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+static const float pq_m1 = 0.1593017578125, pq_m2 = 78.84375, pq_c1 = 0.8359375, pq_c2 = 18.8515625, pq_c3 = 18.6875;
+float3 NitsToPq(float3 n)
+{
+    float3 y = pow(saturate(n / 10000.0), pq_m1);
+    return pow((pq_c1 + pq_c2 * y) / (1.0 + pq_c3 * y), pq_m2);
+}
+float3 PqToNits(float3 e)
+{
+    float3 ep = pow(saturate(e), 1.0 / pq_m2);
+    return pow(max(ep - pq_c1, 0.0) / (pq_c2 - pq_c3 * ep), 1.0 / pq_m1) * 10000.0;
+}
+float3 Rec709To2020(float3 c)
+{
+    return float3(dot(c, float3(0.6274, 0.3293, 0.0433)), dot(c, float3(0.0691, 0.9195, 0.0114)), dot(c, float3(0.0164, 0.0880, 0.8956)));
+}
+float3 Rec2020To709(float3 c)
+{
+    return float3(dot(c, float3(1.6605, -0.5876, -0.0728)), dot(c, float3(-0.1246, 1.1329, -0.0083)), dot(c, float3(-0.0182, -0.1006, 1.1187)));
+}
+float4 ToScreen(float4 c)
+{
+    if (g_tint.y < 0.5) return c;
+    float white = max(g_tint.w, 80.0);
+    float3 light = SrgbToLinear(c.rgb);
+    float through = SrgbToLinear(saturate(1.0 - c.a).xxx).x; // the share of the game's light the SDR blend lets through
+    if (g_tint.y > 1.5) return float4(light * (white / 80.0), 1.0 - through);
+    float pq_white = NitsToPq(white.xxx).x;
+    return float4(NitsToPq(max(Rec709To2020(light), 0.0) * white), 1.0 - NitsToPq((through * white).xxx).x / pq_white);
+}
+// The game's picture as the menu's own kind of colour: its brightness against the HDR reference,
+// with highlights above the menu's white eased down to it (as an SDR picture never exceeds it).
+float3 FromScreen(float3 c)
+{
+    if (g_tint.y < 0.5) return c;
+    float white = max(g_tint.w, 80.0);
+    float3 r = g_tint.y > 1.5 ? max(c, 0.0) * (80.0 / white) : max(Rec2020To709(PqToNits(c)), 0.0) / white;
+    float peak = max(r.r, max(r.g, r.b));
+    if (peak > 0.8) r *= (0.8 + 0.2 * (1.0 - exp(-(peak - 0.8) / 0.2))) / peak;
+    return LinearToSrgb(r);
+}
+)hlsl";
+
+const char kShaderSource[] = R"hlsl(
 cbuffer GradientData : register(b1) {
     int g_func;        // 0 linear, 1 radial, 2 conic, 3..5 the repeating forms
     int g_num_stops;
@@ -86,7 +146,7 @@ float4 Tint(float4 c)
 
 float4 PsTexture(VsOut input) : SV_TARGET
 {
-    return Tint(input.colour * g_texture.Sample(g_sampler, input.uv));
+    return ToScreen(Tint(input.colour * g_texture.Sample(g_sampler, input.uv)));
 }
 
 float StopPosition(int i) { return g_stop_positions[i >> 2][i & 3]; }
@@ -114,7 +174,7 @@ float4 PsGradient(VsOut input) : SV_TARGET
     float4 colour = g_stop_colors[0];
     for (int i = 1; i < g_num_stops; i++)
         colour = lerp(colour, g_stop_colors[i], smoothstep(StopPosition(i - 1), StopPosition(i), t));
-    return Tint(input.colour * colour);
+    return ToScreen(Tint(input.colour * colour));
 }
 )hlsl";
 
@@ -161,8 +221,8 @@ float4 PsBlur(FullOut input) : SV_TARGET
 struct VsOut { float4 position : SV_POSITION; float4 colour : COLOR0; float2 uv : TEXCOORD0; };
 float4 PsFrost(VsOut input) : SV_TARGET
 {
-    float3 c = g_texture.SampleLevel(g_clamp, input.position.xy * p_texel, 0).rgb;
-    return float4(c, 1.0) * input.colour;
+    float3 c = FromScreen(g_texture.SampleLevel(g_clamp, input.position.xy * p_texel, 0).rgb);
+    return ToScreen(float4(c, 1.0) * input.colour);
 }
 )hlsl";
 
@@ -220,7 +280,8 @@ void Multiply(const float* a, const float* b, float* out)
 bool CompileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& out, std::string& error, bool post = false)
 {
     ComPtr<ID3DBlob> messages;
-    const HRESULT hr = D3DCompile(post ? kPostSource : kShaderSource, (post ? sizeof(kPostSource) : sizeof(kShaderSource)) - 1, "NeuralAlias glass menu", nullptr, nullptr, entry, target,
+    const std::string source = std::string(kOutputSource) + (post ? kPostSource : kShaderSource);
+    const HRESULT hr = D3DCompile(source.data(), source.size(), "NeuralAlias glass menu", nullptr, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &messages);
     if (SUCCEEDED(hr)) return true;
     error = std::string("menu shader ") + entry + " did not compile";
@@ -767,6 +828,8 @@ bool Renderer::Begin(ID3D12GraphicsCommandList* list, uint32_t slot, float layou
     stats_.frost = false;
     stats_.frost_w = stats_.frost_h = 0;
     stats_.frost_why = "switched off";
+    stats_.screen = screen_;
+    stats_.screen_white = screen_ ? screen_white_ : 0;
     frost_ready_ = backdrop && BlurBackdrop(*backdrop);
     // The menu's colours move to the game's leading colour: at once the first time it is known
     // (the menu is still sliding in), gently after that. With no picture they go back to the design.
@@ -866,7 +929,9 @@ bool Renderer::Draw(const Geometry& geometry, Rml::Vector2f translation, const T
     constants.translate[0] = translation.x;
     constants.translate[1] = translation.y;
     constants.tint[0] = hue_turn_;
+    constants.tint[1] = static_cast<float>(screen_);
     constants.tint[2] = hue_amount_;
+    constants.tint[3] = screen_white_;
     list_->SetGraphicsRoot32BitConstants(0, sizeof(DrawConstants) / 4, &constants, 0);
     if (gradient) list_->SetGraphicsRootConstantBufferView(1, base + gradient_at);
     const Texture* bound = texture ? texture : white_;

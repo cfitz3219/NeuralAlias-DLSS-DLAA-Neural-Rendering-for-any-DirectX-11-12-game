@@ -57,6 +57,8 @@ struct RendererStats {
     bool frost = false;        // this frame: the frosted glass was drawn
     uint32_t frost_w = 0, frost_h = 0; // size of the blurred picture
     const char* frost_why = ""; // when not: why
+    uint32_t screen = 0;       // this frame: 0 SDR, 1 HDR10, 2 scRGB
+    float screen_white = 0;    // nits, HDR screens
     bool tint = false;         // the menu's colours follow the game's picture
     float game_hue = 0;        // degrees, the picture's leading colour (when tint)
     uint32_t draws = 0;        // this frame
@@ -79,6 +81,10 @@ public:
     // The render target's format or the number of slots changed. Only when no menu draw is in flight.
     bool Reconfigure(DXGI_FORMAT format, uint32_t slots, std::string& error);
     bool Ready() const { return ready_; }
+    // How the screen reads the render target's numbers: 0 SDR (display-encoded), 1 HDR10 (PQ, BT.2020),
+    // 2 scRGB (linear, 1.0 = 80 nits); and the brightness of the menu's white on an HDR screen, in nits.
+    // Takes effect with the next Begin.
+    void SetScreen(uint32_t encoding, float white_nits) { screen_ = encoding > 2 ? 0 : encoding; screen_white_ = white_nits; }
     // The menu was just opened: the colours go to the game's leading colour at once when it is next known.
     void Opened() { hue_first_ = true; hue_known_ = false; }
 
@@ -143,6 +149,8 @@ private:
     bool hue_known_ = false, hue_first_ = true;
     float hue_target_ = 0, hue_amount_target_ = 0; // hue in degrees; 0..1
     float hue_turn_ = 0, hue_amount_ = 0;          // eased, what is drawn
+    uint32_t screen_ = 0;       // 0 SDR, 1 HDR10, 2 scRGB
+    float screen_white_ = 200;  // nits
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> upload_allocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> upload_list_;
     Microsoft::WRL::ComPtr<ID3D12Fence> upload_fence_;

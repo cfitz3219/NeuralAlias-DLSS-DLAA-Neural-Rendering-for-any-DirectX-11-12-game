@@ -3272,6 +3272,12 @@ na::glass::MenuInput glass_input(bool just_opened)
 }
 
 // Input, clicks and layout for one glass menu frame. False: nothing to draw this frame.
+// How the screen reads the picture the menu is drawn onto (SDR, HDR10 or scRGB).
+na::color::Encoding glass_screen_locked(DXGI_FORMAT target)
+{
+    return na::color::Classify(target, static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire)));
+}
+
 bool glass_frame_locked(bool just_opened, bool frost)
 {
     na::glass::MenuInput in = glass_input(just_opened);
@@ -3297,6 +3303,8 @@ bool glass_frame_locked(bool just_opened, bool frost)
     const float scale = (na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
     static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
     na::glass::FillSnapshot(snapshot, g_game_name);
+    // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.
+    if (na::color::IsHdr(glass_screen_locked(g_state.format))) snapshot.nr_hdr = true;
     {
         na::eventlog::ScopedSource source("panel"); // settings changed by the menu are the user's
         na::glass::Update(in, snapshot, na::glass::HostActions(&glass_open_full_menu, &glass_close), w, h, scale);
@@ -3311,11 +3319,12 @@ void glass_note_cost()
 {
     const na::glass::MenuStats st = na::glass::Stats();
     if (st.frames != 120 && st.frames % 600 != 0) return;
-    na::eventlog::Emit("glass_menu", "cost frames=%llu layout_ms{last=%.3f avg=%.3f max=%.3f} record_ms{last=%.3f avg=%.3f max=%.3f} draws=%u triangles=%u frame_bytes=%u textures=%u waiting=%u uploads=%llu failures=%llu frost=%d frost_picture=%ux%u frost_why=\"%s\" colours_follow_game=%d game_hue=%.0f",
+    na::eventlog::Emit("glass_menu", "cost frames=%llu layout_ms{last=%.3f avg=%.3f max=%.3f} record_ms{last=%.3f avg=%.3f max=%.3f} draws=%u triangles=%u frame_bytes=%u textures=%u waiting=%u uploads=%llu failures=%llu frost=%d frost_picture=%ux%u frost_why=\"%s\" colours_follow_game=%d game_hue=%.0f screen=%s menu_white_nits=%.0f",
                    static_cast<unsigned long long>(st.frames), st.update_ms, st.update_ms_avg, st.update_ms_max,
                    st.record_ms, st.record_ms_avg, st.record_ms_max, st.draws, st.triangles, st.upload_bytes, st.textures, st.waiting,
                    static_cast<unsigned long long>(st.texture_uploads), static_cast<unsigned long long>(st.failures),
-                   st.frost ? 1 : 0, st.frost_w, st.frost_h, st.frost_why ? st.frost_why : "", st.tint ? 1 : 0, st.game_hue);
+                   st.frost ? 1 : 0, st.frost_w, st.frost_h, st.frost_why ? st.frost_why : "", st.tint ? 1 : 0, st.game_hue,
+                   st.screen == 2 ? "hdr_scrgb" : st.screen == 1 ? "hdr10" : "sdr", st.screen_white);
 }
 
 // The earlier menu's frame: input, the panel, and its font images made safe to draw. False: no draw this frame.
@@ -3491,6 +3500,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         bool earlier_complete = true; // every other slot's draw has finished (this slot's has: checked above)
         for (const FrameCtx& slot : g_state.frames) if (&slot != &f && !slot.Complete()) earlier_complete = false;
         const auto target = back_buffer->GetDesc();
+        na::glass::SetScreen(static_cast<uint32_t>(glass_screen_locked(g_state.format)), static_cast<float>(na::settings::Get().nr_paper_white.load()));
         if (na::glass::Draw(g_state.list.Get(), static_cast<uint32_t>(imgui_slot), static_cast<uint32_t>(target.Width), target.Height, earlier_complete, &picture)) {
             g_glass_frames.fetch_add(1, std::memory_order_relaxed);
             glass_note_cost();

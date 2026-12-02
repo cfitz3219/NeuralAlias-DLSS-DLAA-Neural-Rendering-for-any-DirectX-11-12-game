@@ -56,6 +56,8 @@ struct MenuStats {
     bool frost = false;            // last frame: frosted glass drawn
     uint32_t frost_w = 0, frost_h = 0;
     const char* frost_why = "";
+    uint32_t screen = 0;           // last frame: 0 SDR, 1 HDR10, 2 scRGB
+    float screen_white = 0;        // nits: the menu's white on an HDR screen
     bool tint = false;             // colours follow the game's picture
     float game_hue = 0;
 };
@@ -66,6 +68,11 @@ bool Started();
 // Both only when no menu draw is in flight.
 void Stop();
 bool Reconfigure(DXGI_FORMAT format, uint32_t slots);
+
+// How the screen reads the render target: 0 SDR, 1 HDR10 (PQ), 2 scRGB (na::color::Encoding's values),
+// and the brightness in nits the menu's white takes on an HDR screen. Without this an HDR screen
+// shows the menu dark and grey. Call before Draw whenever it may have changed.
+void SetScreen(uint32_t encoding, float white_nits);
 
 // One menu frame is Update, then Draw. Update takes the input, runs the clicks (Actions are called
 // from here) and lays the menu out for a client area of layout_w x layout_h. `scale` is the menu
