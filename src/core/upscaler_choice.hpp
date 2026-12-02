@@ -59,7 +59,7 @@ inline Step NextStep(const Busy& b) { return b.uses_running || b.being_made || b
 // ordinary entrance. Times in seconds since the swap was asked for.
 enum class Swap { Idle, Down, Hidden, Up };
 constexpr double kSwapDownSeconds = 0.5;    // the strip's fade ends at 0.45 s; it is out of sight by then
-constexpr double kSwapWaitSeconds = 3.0;    // longest wait for the program before the menu comes back anyway
+constexpr double kSwapWaitSeconds = 5.0;    // longest wait for the program before the menu comes back anyway (NVIDIA's runtime takes about 1.5 s to start)
 inline Swap SwapStage(double since_asked, bool program_reports_wanted)
 {
     if (since_asked < 0) return Swap::Idle;

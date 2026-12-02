@@ -820,6 +820,57 @@ void read_caps_locked()
 #if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
 bool OwnInit(ID3D12Device* device, const wchar_t* data_path, Api* api, char* reason); // dlss_own_ngx.cpp
 void OwnShutdown(ID3D12Device* device);
+
+#if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
+namespace {
+// FSR 3.1 -> DLSS: NVIDIA's runtime is started AHEAD of the switch on a thread of its own, while FSR keeps
+// rebuilding the picture (RTX 5070 Ti, 2026-12-02: its start held the game's thread 1.5 s when done at the
+// switch). The switch itself then only attaches the started runtime.
+struct Ahead {
+    std::thread thread;
+    std::atomic<int> state{0}; // 0 none, 1 starting, 2 started, 3 did not start
+    Api api{};
+    char reason[128] = {};
+    ComPtr<ID3D12Device> device;
+    uint64_t took_ms = 0;
+};
+Ahead g_ahead;
+bool g_ahead_keep = false; // under g_life_m: the switch is about to use the started runtime (Shutdown leaves it)
+
+void ahead_start(ID3D12Device* device, const std::wstring& path)
+{
+    if (g_ahead.thread.joinable()) g_ahead.thread.join();
+    g_ahead.device = device;
+    g_ahead.state.store(1, std::memory_order_release);
+    g_ahead.thread = std::thread([path] {
+        if (const auto init = g_thread_init.load(std::memory_order_acquire)) init();
+        const uint64_t began = GetTickCount64();
+        bool ok;
+        {
+            std::lock_guard<std::recursive_mutex> ngx(g_ngx);
+            ok = OwnInit(g_ahead.device.Get(), path.c_str(), &g_ahead.api, g_ahead.reason);
+        }
+        g_ahead.took_ms = GetTickCount64() - began;
+        na::eventlog::Emit("upscaler", "NVIDIA's runtime %s ahead of the switch, off the game's thread, in %llu ms%s%s", ok ? "started" : "did NOT start",
+                           static_cast<unsigned long long>(g_ahead.took_ms), ok ? "" : ": ", ok ? "" : g_ahead.reason);
+        g_switch_asked_ms.store(GetTickCount64(), std::memory_order_release); // the switch's own wait is counted from here
+        g_ahead.state.store(ok ? 2 : 3, std::memory_order_release);
+    });
+}
+// Lets a started runtime go unused (the switch was called off, or everything stops).
+void ahead_drop()
+{
+    if (g_ahead.thread.joinable()) g_ahead.thread.join();
+    if (g_ahead.state.load(std::memory_order_acquire) == 2) {
+        std::lock_guard<std::recursive_mutex> ngx(g_ngx);
+        OwnShutdown(g_ahead.device.Get());
+    }
+    g_ahead.device.Reset();
+    g_ahead.api = Api{};
+    g_ahead.state.store(0, std::memory_order_release);
+}
+} // namespace
+#endif
 #endif
 
 namespace {
@@ -936,7 +987,16 @@ bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
     }
     Api api;
     char reason[128] = {};
-    if (!OwnInit(device, data_path, &api, reason)) {
+    bool started_ahead = false;
+    if (g_ahead.state.load(std::memory_order_acquire) == 2 && g_ahead.device.Get() == device) {
+        if (g_ahead.thread.joinable()) g_ahead.thread.join();
+        api = g_ahead.api;
+        g_ahead.device.Reset();
+        g_ahead.api = Api{};
+        g_ahead.state.store(0, std::memory_order_release);
+        started_ahead = true;
+    }
+    if (!started_ahead && !OwnInit(device, data_path, &api, reason)) {
         std::lock_guard<std::mutex> lock(g.m);
         set_reason(g.caps.reason, reason);
         return false;
@@ -970,6 +1030,9 @@ void Shutdown()
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     g_tried_device.Reset();
+#if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
+    if (!g_ahead_keep) ahead_drop();
+#endif
     std::unique_lock<std::mutex> lock(g.m);
     if (g.fsr) {
         g.attached = false; // no new evaluations or preparation while the worker exits
@@ -1213,6 +1276,14 @@ UpscalerMenu GetUpscalerMenu()
 }
 
 namespace {
+void g_ahead_keep_set(bool keep)
+{
+#if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
+    g_ahead_keep = keep;
+#else
+    (void)keep;
+#endif
+}
 // Called by Evaluate with g.m held while a switch is pending. True: carry on with the family now attached
 // (the switch was made, was not needed or was called off). False: this frame is refused, nothing recorded.
 bool switch_step(std::unique_lock<std::mutex>& lock)
@@ -1222,23 +1293,55 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
     const Family now = g.fsr ? Family::Fsr : Family::Dlss;
     const Family target = na::upscaler::Use(na::upscaler::FromStored(g_wanted.load(std::memory_order_acquire)), known_facts());
     if (target == now) { g_switch_pending.store(false, std::memory_order_release); return true; }
-    collect_locked();
+    uint64_t waited = GetTickCount64() - g_switch_asked_ms.load(std::memory_order_acquire);
+    const auto call_off = [&](const na::upscaler::Busy& busy) {
+        g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
+        g_switch_pending.store(false, std::memory_order_release);
+#if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
+        ahead_drop();
+#endif
+        na::eventlog::Emit("upscaler", "switch to %s CALLED OFF after %llu ms, %s stays: uses still running=%u, being made or released=%u, "
+                           "Frame Generation / Neural Rendering still holding=%d", na::upscaler::Name(target),
+                           static_cast<unsigned long long>(waited), na::upscaler::Name(now), busy.uses_running, busy.being_made,
+                           busy.frame_generation_holds ? 1 : 0);
+    };
+#if defined(NA_HAVE_NGX_SDK) && defined(NA_HAVE_NGX_LIB)
+    if (target == Family::Dlss) {
+        // NVIDIA's runtime is started ahead, off this thread; FSR keeps rebuilding the picture meanwhile.
+        const int ahead = g_ahead.state.load(std::memory_order_acquire);
+        if (ahead == 0) { ahead_start(g.device.Get(), g_data_path); return true; }
+        if (ahead == 1) return true;
+        if (ahead == 3) {
+            char why_not[128];
+            set_reason(why_not, g_ahead.reason);
+            ahead_drop();
+            g_family_failed[0].store(true, std::memory_order_release);
+            g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
+            g_switch_pending.store(false, std::memory_order_release);
+            na::eventlog::Emit("upscaler", "DLSS did NOT start (%s); FSR 3.1 stays and was never interrupted", why_not);
+            return true;
+        }
+        waited = GetTickCount64() - g_switch_asked_ms.load(std::memory_order_acquire); // counted from the runtime being ready
+    }
+#endif
     na::upscaler::Busy busy;
+    // Frame Generation / Neural Rendering still hold work of the old family: it keeps rebuilding the picture
+    // until they have let go (they are told to by UpscalerSwitchPending), so no frame goes without.
+    if (const auto holds = g_hold_probe.load(std::memory_order_acquire)) busy.frame_generation_holds = holds();
+    if (busy.frame_generation_holds) {
+        if (waited < kUpscalerSwitchGiveUpMs) return true;
+        call_off(busy);
+        return true;
+    }
+    collect_locked();
     for (const Record& r : g.recs) if (r.state != RecState::Free) ++busy.uses_running;
     for (const Feature& f : g.features)
         if (f.handle && f.made_fence && f.made_fence->GetCompletedValue() < f.made_value) ++busy.being_made;
     busy.being_made += static_cast<uint32_t>(g.creating) + (g.warming ? 1u : 0u) + (g.releasing ? 1u : 0u) +
                        (g.prep.state == Prepared::Making ? 1u : 0u) + static_cast<uint32_t>(g.to_release.size());
-    if (const auto holds = g_hold_probe.load(std::memory_order_acquire)) busy.frame_generation_holds = holds();
-    const uint64_t waited = GetTickCount64() - g_switch_asked_ms.load(std::memory_order_acquire);
     if (na::upscaler::NextStep(busy) == na::upscaler::Step::Wait) {
-        if (waited < kUpscalerSwitchGiveUpMs) return false;
-        g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
-        g_switch_pending.store(false, std::memory_order_release);
-        na::eventlog::Emit("upscaler", "switch to %s CALLED OFF after %llu ms, %s stays: uses still running=%u, being made or released=%u, "
-                           "Frame Generation / Neural Rendering still holding=%d", na::upscaler::Name(target),
-                           static_cast<unsigned long long>(waited), na::upscaler::Name(now), busy.uses_running, busy.being_made,
-                           busy.frame_generation_holds ? 1 : 0);
+        if (waited < kUpscalerSwitchGiveUpMs) return false; // this frame is not rebuilt: the old family's last uses finish
+        call_off(busy);
         return true;
     }
     const ComPtr<ID3D12Device> device = g.device;
@@ -1249,7 +1352,9 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
     {
         std::lock_guard<std::recursive_mutex> life(g_life_m);
         const std::wstring path = g_data_path;
+        g_ahead_keep_set(true);
         Shutdown(); // every use finished on the graphics card (checked above); nothing new was recorded since
+        g_ahead_keep_set(false);
         g_tried_device = device;
         started = InitOwn(device.Get(), path.c_str());
         if (!started) {

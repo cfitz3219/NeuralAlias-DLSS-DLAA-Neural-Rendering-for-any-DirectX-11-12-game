@@ -179,10 +179,11 @@ bool Fsr316GenerationAvailable();
 
 // ---- DLSS | FSR 3.1: the player's choice (core/upscaler_choice.hpp) -----------------------------
 // The family asked for ([j2] upscaler). Before the backend starts it decides what InitOwn starts.
-// While our own DLSS or FSR runs, a different usable family is switched to WITH NO RESTART: Evaluate
-// refuses frames (records nothing) until the graphics card has finished every use of the old family,
-// nothing is being made or released and Frame Generation / Neural Rendering have let go (the hold
-// probe), then lets the old family go and starts the other on the same device. A switch that cannot
+// While our own DLSS or FSR runs, a different usable family is switched to WITH NO RESTART. The old
+// family keeps rebuilding the picture while NVIDIA's runtime is started ahead on a thread of its own
+// (towards DLSS) and while Frame Generation / Neural Rendering still hold their work (the hold probe).
+// Then Evaluate refuses frames (records nothing) for the moment it takes the graphics card to finish
+// the old family's last uses, lets the old family go and starts the other on the same device. A switch that cannot
 // be made within kUpscalerSwitchGiveUpMs is called off with its reason in the log; a family that
 // fails to start is given up for this run and the one that worked is started again.
 constexpr uint64_t kUpscalerSwitchGiveUpMs = 2500;

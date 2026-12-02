@@ -246,6 +246,8 @@ int main(int argc, char** argv)
         }
         return good;
     };
+    int last_refused = 0;
+    double last_longest = 0;
     // Asks for `to` and runs frames until it is in use (or 6 s pass). Says what the switch cost.
     const auto Switch = [&](Family to, double frame_ms, const char* label) {
         const auto asked = std::chrono::steady_clock::now();
@@ -269,6 +271,8 @@ int main(int argc, char** argv)
         const double total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
         std::printf("  %-34s %s after %.0f ms: %d frame(s) without a rebuilt picture, the frame that switched held the thread %.1f ms\n",
                     label, arrived ? "in use" : "NOT in use", total, refused, longest);
+        last_refused = refused;
+        last_longest = longest;
         return arrived;
     };
     const auto Seen = [&](const char* label) {
@@ -288,16 +292,20 @@ int main(int argc, char** argv)
         Seen("DLSS (DLAA) before");
         for (int round = 0; round < 3; ++round) {
             CHECK(Switch(Family::Fsr, frame_ms, "DLSS -> FSR 3.1"));
+            CHECK(last_refused <= 3 && last_longest < 150.0);
             CHECK(na::dlss::UsingFsr316() && na::dlss::NvidiaProductsHeld());
             Seen("FSR 3.1 (Native AA)");
             CHECK(Switch(Family::Dlss, frame_ms, "FSR 3.1 -> DLSS"));
+            // NVIDIA's runtime starts ahead on its own thread: the game's thread is not held for its 1.5 s.
+            // What is left on the switching frame is attaching it and making DLSS's first feature.
+            CHECK(last_refused <= 3 && last_longest < 400.0);
             CHECK(!na::dlss::UsingFsr316() && !na::dlss::NvidiaProductsHeld());
             Seen("DLSS (DLAA) again");
         }
     }
 
-    // Frame Generation (or Neural Rendering) still holds work made with the old family: the switch waits,
-    // nothing is rebuilt meanwhile, and it is called off with the old family still working.
+    // Frame Generation (or Neural Rendering) still holds work made with the old family: the switch waits
+    // while the old family keeps rebuilding every frame, and it is called off with the old family still working.
     {
         std::printf("held by Frame Generation:\n");
         g_held = true;
@@ -305,12 +313,13 @@ int main(int argc, char** argv)
         const bool arrived = Switch(Family::Fsr, 8.0, "DLSS -> FSR 3.1 while held");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         CHECK(!arrived && !na::dlss::UsingFsr316() && !na::dlss::UpscalerSwitchPending());
+        CHECK(last_refused == 0);
         CHECK(ms >= double(na::dlss::kUpscalerSwitchGiveUpMs) - 50.0 && ms < double(na::dlss::kUpscalerSwitchGiveUpMs) + 1500.0);
         Seen("DLSS (DLAA) after the call-off");
         // Let go a moment after the ask: the switch is made then.
         g_held = true;
         na::dlss::SetUpscalerWanted(Family::Fsr);
-        CHECK(Run(20, 8.0) == 0 && na::dlss::UpscalerSwitchPending());
+        CHECK(Run(20, 8.0) == 20 && na::dlss::UpscalerSwitchPending()); // DLSS keeps rebuilding the picture while it waits
         g_held = false;
         CHECK(Switch(Family::Fsr, 8.0, "DLSS -> FSR 3.1 once let go"));
         Seen("FSR 3.1 (Native AA)");
