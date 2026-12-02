@@ -1399,6 +1399,14 @@ void NrScope(char* out, size_t capacity)
     strncpy_s(out, capacity, g_nr.scope, _TRUNCATE);
 }
 
+ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state)
+{
+    std::lock_guard<std::mutex> lock(g_nr.m);
+    if (!g_nr.taken) return nullptr;
+    if (state) *state = g_nr.hf_state;
+    return g_nr.hf.Get();
+}
+
 void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs)
 {
     const na::settings::Settings& st = na::settings::Get();

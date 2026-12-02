@@ -158,6 +158,9 @@ void SetHudFreeProvider(HudFreeFn fn);
 void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE color_space);
 // What Neural Rendering last worked on, in plain words ("" before its first frame). Thread-safe copy.
 void NrScope(char* out, size_t capacity);
+// Tests only: the HUD-free picture NeuralRendering holds for Frame Generation this frame (the processed one
+// when it ran, the game's own otherwise) and its state; nullptr when none is held. Not addref'd.
+ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state);
 // The HUD sheet was learned again (live DLAA): the still-area steadying drops its pair of frames.
 void NoteHudRelearn();
 // F8 with x2 on: the pictures actually presented next are saved, `triples` generated pictures with the
