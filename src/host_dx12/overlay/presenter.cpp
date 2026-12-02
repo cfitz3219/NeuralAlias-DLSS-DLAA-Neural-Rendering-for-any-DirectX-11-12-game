@@ -1492,9 +1492,9 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         // a missed frame between processed ones shows as a flicker.
         ++g.n_missed;
         if (++g.run_missed > g.longest_missed_run) g.longest_missed_run = g.run_missed;
-        const na::nr::Stats st = na::nr::GetStats();
-        const bool changed = strcmp(g.miss_why, st.reason) != 0;
-        strncpy_s(g.miss_why, st.reason, _TRUNCATE);
+        const na::nr::Stats missed_stats = na::nr::GetStats();
+        const bool changed = strcmp(g.miss_why, missed_stats.reason) != 0;
+        strncpy_s(g.miss_why, missed_stats.reason, _TRUNCATE);
         nr_split_log(g, changed);
         return;
     }
