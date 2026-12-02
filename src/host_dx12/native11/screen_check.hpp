@@ -490,10 +490,13 @@ private:
     static UINT Bytes(DXGI_FORMAT format)
     {
         switch (format) {
-        case DXGI_FORMAT_R16G16B16A16_FLOAT: return 8;
-        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        case DXGI_FORMAT_R10G10B10A2_UNORM: return 4;
+        // The TYPELESS members too: when the game's chain is presented through our queue its back buffer is
+        // the typeless family (both sRGB and UNORM views work on it). Without them no sample of the screen was
+        // ever read there and the proof could not complete (Crusader Kings III, 2026-12-01).
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_TYPELESS: return 8;
+        case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_TYPELESS: return 4;
         default: return 0;
         }
     }
