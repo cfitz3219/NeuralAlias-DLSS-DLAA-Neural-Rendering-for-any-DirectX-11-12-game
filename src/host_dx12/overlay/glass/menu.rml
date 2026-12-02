@@ -257,13 +257,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
 
-/* the floating highlight: one lit outline that glides to whatever control the pointer is over (glass_view PlaceHover) */
-#hov, #hovglow { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; z-index: 8;
+/* the floating highlight: one white outline, no glow behind it (Cort 2026-12-01), that glides to whatever control
+   the pointer is over (glass_view PlaceHover) */
+#hov { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; z-index: 8;
+	border: 2dp #F4F5EC; border-radius: 0.85em;
 	transition: left top width height 0.28s back-out, opacity 0.2s cubic-out; }
-#hov { border: 2dp #C7E4CE; border-radius: 0.85em; }
-#hovglow { decorator: ninepatch(soft, soft-inner, 1.35em); image-color: #C7E4CE70; }
-#hov.show, #hovglow.show { opacity: 1; }
-#hov.jump, #hovglow.jump { transition: opacity 0.2s cubic-out; }
+#hov.show { opacity: 1; }
+#hov.jump { transition: opacity 0.2s cubic-out; }
 
 /* drawn only when the game hides the system pointer while the menu is open */
 #cursor {
@@ -436,7 +436,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 		</div>
 	</div>
 </div>
-<div id="hovglow"/><div id="hov"/>
+<div id="hov"/>
 <div id="cursor"/>
 </body>
 </rml>

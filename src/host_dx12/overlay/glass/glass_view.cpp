@@ -458,12 +458,11 @@ void View::PlaceHighlight(const char* seg_id, const char* hl_id, const char* glo
     if (glow) place(glow, left - pad, top - pad, width + 2 * pad, height + 2 * pad);
 }
 
-// The floating highlight: one lit outline that glides to the control under the pointer and fades away when
+// The floating highlight: one white outline (no glow) that glides to the control under the pointer and fades away when
 // the pointer is over none. A dimmed control (class "na") gets none: it cannot be used.
 void View::PlaceHover()
 {
     Rml::Element* ring = document_->GetElementById("hov");
-    Rml::Element* glow = document_->GetElementById("hovglow");
     if (!ring) return;
     Rml::Element* target = nullptr;
     for (Rml::Element* e = context_->GetHoverElement(); e && e != document_; e = e->GetParentNode()) {
@@ -475,7 +474,7 @@ void View::PlaceHover()
     }
     const bool was_shown = hover_target_ != nullptr;
     if (!target) {
-        if (was_shown) { ring->SetClass("show", false); if (glow) glow->SetClass("show", false); }
+        if (was_shown) ring->SetClass("show", false);
         hover_target_ = nullptr;
         return;
     }
@@ -491,12 +490,8 @@ void View::PlaceHover()
     };
     // Appearing: it is put where the pointer is at once and fades in; from then on it glides.
     ring->SetClass("jump", !was_shown);
-    if (glow) glow->SetClass("jump", !was_shown);
     place(ring, box[0], box[1], box[2] - 4.0f, box[3] - 4.0f); // the 2-pixel line is drawn outside this size
-    const float reach = h * 0.3f;
-    if (glow) place(glow, box[0] - reach, box[1] - reach, box[2] + 2 * reach, box[3] + 2 * reach);
     ring->SetClass("show", true);
-    if (glow) glow->SetClass("show", true);
     hover_target_ = target;
     for (int i = 0; i < 4; ++i) hover_box_[i] = box[i];
 }
