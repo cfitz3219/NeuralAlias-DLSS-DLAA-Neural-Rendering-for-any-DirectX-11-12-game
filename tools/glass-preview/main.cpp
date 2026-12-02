@@ -148,6 +148,8 @@ int main(int argc, char** argv)
     snap.fg_model = 2;
     snap.nr_offered = snap.nr_can = snap.nr_on = true;
     snap.nr_model = 0;
+    snap.nr_strength = 50;
+    snap.nr_hdr = false;
     snap.lod_x100 = 158;
     snap.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
     snap.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}, {8, "Jitter pattern", "R2", false, true}};
@@ -156,6 +158,8 @@ int main(int argc, char** argv)
     static na::glass::Snapshot* g_snap = &snap;
     na::glass::Actions actions;
     actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
+    actions.set_nr_strength = [](int v) { g_snap->nr_strength = v; };
+    actions.set_nr_paper_white = [](int v) { g_snap->nr_paper_white = v; };
     actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
     actions.set_frame_generation = [](int n) { std::fprintf(stderr, "action: frame generation %d\n", n); g_snap->fg_count = n; };
@@ -240,6 +244,7 @@ int main(int argc, char** argv)
             frame();
         }
         else if (step.rfind("level=", 0) == 0) snap.level = std::atoi(step.c_str() + 6);
+        else if (step.rfind("hdr=", 0) == 0) snap.nr_hdr = std::atoi(step.c_str() + 4) != 0;
         else if (step.rfind("sharp=", 0) == 0) snap.sharpness = std::atoi(step.c_str() + 6);
         else if (step.rfind("t=", 0) == 0) {
             const double until = std::atof(step.c_str() + 2);

@@ -154,6 +154,11 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .sharp-line { display: flex; align-items: center; }
 .sharpening-value { flex: 0 0 auto; width: 2.9em; text-align: right; color: #B8C2BB; font-size: 0.85em; }
 input.range { display: block; flex: 1 1 auto; height: 1.5em; }
+/* Neural Rendering: its switch and its one strength slider share a line; the HDR brightness line under More */
+.rowl.na input.range { opacity: 0.35; }
+.rowl.na { color: #62675F; }
+.nr-paper { width: 12em; }
+.sharpening-value.wide { width: 4.6em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
 input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
 /* the lit line runs on to the middle of the knob (the padding), so it ends under the white circle and no
@@ -320,11 +325,26 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 						</div>
 					</div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Neural Rendering Strength</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrstrength" type="range" aria-label="Neural Rendering Strength" min="0" max="100" step="1" data-value="nr_strength"/>
+							<span class="sharpening-value wide">{{nr_strength}}%</span>
+						</div>
+					</div>
 					<div class="rowl" data-if="nr_offered"><span>Neural Rendering Models</span>
 						<div class="seg small" id="nmseg">
 							<div class="hlglow" id="nmhlglow"/><div class="hl" id="nmhl"/>
 							<div class="opt" data-class-on="nr_model == 0" data-event-click="set_nr_model(0)">Fast</div>
 							<div class="opt" data-class-on="nr_model == 1" data-event-click="set_nr_model(1)">Quality</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered"><span>Neural Rendering Style</span>
+						<div class="val">Default</div>
+					</div>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_hdr"><span>Neural Rendering HDR Brightness</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrpaper" type="range" aria-label="Neural Rendering HDR brightness" min="80" max="1000" step="10" data-value="nr_paper_white"/>
+							<span class="sharpening-value wide">{{nr_paper_white}} nits</span>
 						</div>
 					</div>
 				</div>

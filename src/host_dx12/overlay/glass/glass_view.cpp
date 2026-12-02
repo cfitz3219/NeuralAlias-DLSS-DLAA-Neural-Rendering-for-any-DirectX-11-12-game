@@ -120,6 +120,29 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
             sharpness_dirty_ = true;
             if (actions_.set_sharpness) actions_.set_sharpness(v);
         });
+    c.Bind("nr_hdr", &nr_hdr_);
+    c.BindFunc("nr_strength",
+        [this](Rml::Variant& out) { out = nr_strength_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(nr_strength_);
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            if (v == nr_strength_) return;
+            nr_strength_ = v;
+            nr_strength_dirty_ = true;
+            if (actions_.set_nr_strength) actions_.set_nr_strength(v);
+        });
+    c.BindFunc("nr_paper_white",
+        [this](Rml::Variant& out) { out = nr_paper_white_; },
+        [this](const Rml::Variant& in) {
+            int v = in.Get<int>(nr_paper_white_);
+            if (v < 80) v = 80;
+            if (v > 1000) v = 1000;
+            if (v == nr_paper_white_ || !nr_hdr_) return; // greyed out on an SDR picture: it changes nothing there
+            nr_paper_white_ = v;
+            nr_paper_white_dirty_ = true;
+            if (actions_.set_nr_paper_white) actions_.set_nr_paper_white(v);
+        });
     c.BindEventCallback("set_level", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
         const int i = args[0].Get<int>(-1);
@@ -367,6 +390,19 @@ void View::Update(const Snapshot& s, const Actions& actions)
         }
         if (Assign(sharpness_, s.sharpness)) dirty("sharpness");
     }
+    // Neural Rendering's two sliders follow the same rule.
+    if (Assign(nr_hdr_, s.nr_hdr)) dirty("nr_hdr");
+    const auto follow = [&](const char* id, const char* name, int& mine, int theirs, bool& changed) {
+        Rml::Element* e = document_->GetElementById(id);
+        if (e && e->IsPseudoClassSet("active")) return;
+        if (changed) {
+            changed = false;
+            if (actions_.commit) actions_.commit();
+        }
+        if (Assign(mine, theirs)) dirty(name);
+    };
+    follow("nrstrength", "nr_strength", nr_strength_, s.nr_strength, nr_strength_dirty_);
+    follow("nrpaper", "nr_paper_white", nr_paper_white_, s.nr_paper_white, nr_paper_white_dirty_);
 }
 
 // One sliding bar: the highlight (and its glow) of bar `seg_id` is placed over its `chosen`-th choice; the

@@ -114,6 +114,9 @@ void SetNeuralRendering(bool on)
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=neural_rendering value=%s", on ? "on" : "off");
 }
+// The one strength control: NVIDIA's overall intensity, which scales everything Neural Rendering does.
+void SetNrStrength(int percent) { na::settings::Get().nr_intensity.store(static_cast<uint32_t>((std::clamp)(percent, 0, 100))); }
+void SetNrPaperWhite(int nits) { na::settings::Get().nr_paper_white.store(static_cast<uint32_t>((std::clamp)(nits, 80, 1000))); }
 void SetNrModel(int model)
 {
     na::settings::Get().nr_model.store(model == 1 ? 1u : 0u); // the pass makes its feature again on the next frame (no restart)
@@ -319,6 +322,9 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.nr_on = st.nr_enabled.load() != 0;
     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
+    s.nr_strength = static_cast<int>((std::min)(st.nr_intensity.load(), 100u));
+    s.nr_hdr = na::nr::GetStats().hdr != 0; // what the pass itself last worked on
+    s.nr_paper_white = static_cast<int>(st.nr_paper_white.load());
     const bool fg_on = st.fg_enabled.load() != 0;
     {
         const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
@@ -347,6 +353,8 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;
     a.set_nr_model = &SetNrModel;
+    a.set_nr_strength = &SetNrStrength;
+    a.set_nr_paper_white = &SetNrPaperWhite;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
     a.debug = &DebugAction;

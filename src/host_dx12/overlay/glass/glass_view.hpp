@@ -57,7 +57,8 @@ private:
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
-    int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0;
+    int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
+    bool nr_hdr_ = false, nr_strength_dirty_ = false, nr_paper_white_dirty_ = false;
     struct DebugRow { int id = 0; Rml::String label, button; bool on = false, available = true; };
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
     bool debug_open_ = false;
