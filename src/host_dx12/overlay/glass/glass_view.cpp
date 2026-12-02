@@ -94,6 +94,10 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
     c.Bind("fg_model_note", &fg_model_note_);
+    c.Bind("nr_offered", &nr_offered_);
+    c.Bind("nr_can", &nr_can_);
+    c.Bind("nr_on", &nr_on_);
+    c.Bind("nr_model", &nr_model_);
     c.Bind("more_open", &more_open_);
     c.Bind("jitter_name", &jitter_name_);
     c.Bind("game", &game_);
@@ -127,6 +131,17 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if (n == 2 && !fg_x3_) return;                  // greyed: the card makes one extra picture at most
         if (actions_.set_frame_generation) actions_.set_frame_generation(n);
     });
+    c.BindEventCallback("toggle_nr", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        if (!nr_on_ && !nr_can_) return; // switching off is always allowed
+        if (actions_.set_neural_rendering) actions_.set_neural_rendering(!nr_on_);
+    });
+    // Neural Rendering Models: Fast (0) or Quality (1).
+    c.BindEventCallback("set_nr_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty()) return;
+        const int m = args[0].Get<int>(-1);
+        if ((m != 0 && m != 1) || m == nr_model_) return;
+        if (actions_.set_nr_model) actions_.set_nr_model(m);
+    });
     // Frame Gen Models: Quality (2) or Fast (3).
     c.BindEventCallback("set_fg_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty()) return;
@@ -158,7 +173,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if (actions_.close) actions_.close();
     });
     model_ = c.GetModelHandle();
-    jitter_name_ = "Halton";
+    jitter_name_ = "R2";
 
     document_ = context->LoadDocumentFromMemory(rml, "glass menu");
     if (!document_) {
@@ -262,6 +277,10 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
     if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
     if (Assign(fg_model_note_, Rml::String(s.fg_model_note))) dirty("fg_model_note");
+    if (Assign(nr_offered_, s.nr_offered)) dirty("nr_offered");
+    if (Assign(nr_can_, s.nr_can)) dirty("nr_can");
+    if (Assign(nr_on_, s.nr_on)) dirty("nr_on");
+    if (Assign(nr_model_, s.nr_model)) dirty("nr_model");
     if (Assign(game_, Rml::String(s.game))) dirty("game");
     if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";
@@ -340,6 +359,7 @@ void View::AfterLayout()
     hl_width_ = level_cache[1];
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
+    PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
 }
 
 bool View::Animating() const

@@ -146,9 +146,11 @@ int main(int argc, char** argv)
     snap.fg_offered = snap.fg_can = true;
     snap.fg_count = 1;
     snap.fg_model = 2;
+    snap.nr_offered = snap.nr_can = snap.nr_on = true;
+    snap.nr_model = 0;
     snap.lod_x100 = 158;
     snap.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
-    snap.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}};
+    snap.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}, {8, "Jitter pattern", "R2", false, true}};
     snap.debug_note = "Saved under LocalAppData\\NeuralAlias\\captures.";
     snap.lod_word = "Applied";
     static na::glass::Snapshot* g_snap = &snap;

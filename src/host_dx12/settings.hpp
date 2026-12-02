@@ -99,7 +99,7 @@ struct Settings {
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
-    std::atomic<uint32_t> j2_jitter_r2{0}; // jitter sequence: 0 Halton 2,3 (default), 1 R2; [j2] jitter_sequence; live
+    std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2 (default, Cort 2026-12-01), 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.
     std::atomic<uint32_t> j2_fold_mode{0};

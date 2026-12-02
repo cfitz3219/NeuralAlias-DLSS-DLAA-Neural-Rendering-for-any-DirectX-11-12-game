@@ -89,9 +89,9 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 	position: relative;
 	display: flex;
 	align-items: center;
-	padding: 1.05em 1.5em;
+	padding: 1.05em 1.1em;
 }
-.row > div { margin-right: 1.25em; }
+.row > div { margin-right: 0.8em; }
 .row > div.more { margin-right: 0; }
 
 /* each control arrives a little after the one before it */
@@ -103,7 +103,7 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 #bar.open .d3 { transition: opacity transform 0.55s 0.66s cubic-out; }
 #bar.open .d4 { transition: opacity transform 0.55s 0.73s cubic-out; }
 
-.st { flex: 0 0 11.5em; }
+.st { flex: 0 0 9.6em; }
 .word {
 	font-weight: 300;
 	font-size: 1.9em;
@@ -116,7 +116,9 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .sub { color: #B8C2BB; font-size: 0.9em; line-height: 1.25em; }
 
 .c { flex: 0 0 auto; }
-.grow { flex: 1 1 8em; }
+.grow { flex: 1 1 9em; min-width: 8.8em; }
+/* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
+.cap.two { display: block; line-height: 1.15em; }
 .cap { display: flex; justify-content: space-between; color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; margin-bottom: 0.4em; }
 .cap .rw { color: #B7CF97; font-effect: glow(0.4em #B7CF9770); margin-left: 1em; }
 
@@ -136,7 +138,7 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 }
 .seg .opt {
 	display: block; position: relative;
-	padding: 0.5em 0.7em; line-height: 1.3em;
+	padding: 0.5em 0.6em; line-height: 1.3em;
 	color: #B8C2BB;
 	transition: color 0.25s cubic-out;
 }
@@ -173,7 +175,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
 .seg.small { padding: 0.22em; border-radius: 0.7em; }
-.seg.small .opt { padding: 0.3em 0.75em; }
+.seg.small .opt { padding: 0.3em 0.6em; }
 .seg.small .hl { border-radius: 0.5em; }
 /* the card's bar takes the focus only while More is open, like the card's buttons */
 #sheet .opt { tab-index: none; nav: none; }
@@ -181,7 +183,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 #sheet.open.debug #main .opt { tab-index: none; nav: none; }
 /* the main on/off switch: first thing on the strip, larger than the others */
 .pw { flex: 0 0 auto; text-align: center; }
-.row > div.pw { margin-right: 1.1em; }
+.row > div.pw { margin-right: 0.9em; }
 .sw.big { width: 3.9em; height: 2.15em; border-radius: 1.08em; }
 .sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
 .sw.big.on .knob { left: 1.98em; }
@@ -303,7 +305,6 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
-					<div class="rowl"><span>Jitter pattern</span><div class="val" data-event-click="toggle_jitter">{{jitter_name}}</div></div>
 					<div class="rowl" data-if="fg_offered"><span>Frame Gen Models</span>
 						<div class="seg small" id="fmseg">
 							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
@@ -312,6 +313,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 						</div>
 					</div>
 					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
+					<div class="rowl" data-if="nr_offered"><span>Neural Rendering Models</span>
+						<div class="seg small" id="nmseg">
+							<div class="hlglow" id="nmhlglow"/><div class="hl" id="nmhl"/>
+							<div class="opt" data-class-on="nr_model == 0" data-event-click="set_nr_model(0)">Fast</div>
+							<div class="opt" data-class-on="nr_model == 1" data-event-click="set_nr_model(1)">Quality</div>
+						</div>
+					</div>
 				</div>
 			</div>
 			<div class="card last">
@@ -374,6 +382,10 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
 					<div class="opt" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
 				</div>
+			</div>
+			<div class="c stg d4" data-if="nr_offered">
+				<div class="cap two">Neural<br/>Rendering</div>
+				<div class="sw" data-class-on="nr_on" data-class-na="!nr_can" data-event-click="toggle_nr"><div class="knob"/></div>
 			</div>
 			<div class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>

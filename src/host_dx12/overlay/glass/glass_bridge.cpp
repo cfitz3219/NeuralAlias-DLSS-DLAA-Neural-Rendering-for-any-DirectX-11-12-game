@@ -12,6 +12,7 @@
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
@@ -100,6 +101,19 @@ void Commit()
 }
 
 void SetFrameGeneration(int generated) { na::fg::SetLiveChoice(generated > 0 ? static_cast<uint32_t>(generated) : 0u); }
+void SetNeuralRendering(bool on)
+{
+    na::settings::SetNrEnabled(on, na::settings::NrWriteSource::Overlay);
+    if (on) na::nr::ResetLatch();
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=neural_rendering value=%s", on ? "on" : "off");
+}
+void SetNrModel(int model)
+{
+    na::settings::Get().nr_model.store(model == 1 ? 1u : 0u); // the pass makes its feature again on the next frame (no restart)
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=nr_model value=%s", model == 1 ? "Quality (NVIDIA's original model)" : "Fast (NVIDIA's newer model)");
+}
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
 // LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
@@ -125,7 +139,8 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter };
+void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 
 void DebugAction(int id)
@@ -147,6 +162,7 @@ void DebugAction(int id)
     case kDbgView: if (!native11) na::j2::SetDebugView((na::j2::DebugView() + 1) % 4); break;
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
+    case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -177,6 +193,7 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
         {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true},
+        {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
     };
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
@@ -281,6 +298,11 @@ void FillSnapshot(Snapshot& s, const char* game)
     FillDebug(s, native11);
 
     s.fg_offered = na::present::LiveFrameGeneration();
+    // Neural Rendering is offered where NVIDIA's runtime for it exists on this route (today: games that ship DLSS).
+    s.nr_offered = na::nr::HasRuntime();
+    s.nr_on = st.nr_enabled.load() != 0;
+    s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
+    s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
     const bool fg_on = st.fg_enabled.load() != 0;
     {
         const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
@@ -305,6 +327,8 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
+    a.set_neural_rendering = &SetNeuralRendering;
+    a.set_nr_model = &SetNrModel;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
     a.debug = &DebugAction;

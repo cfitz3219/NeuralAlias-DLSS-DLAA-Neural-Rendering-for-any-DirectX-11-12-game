@@ -152,8 +152,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         }
         {
             wchar_t js[16] = {};
-            GetPrivateProfileStringW(L"j2", L"jitter_sequence", L"halton", js, 16, ini);
-            target.j2_jitter_r2.store(_wcsicmp(js, L"r2") == 0 ? 1u : 0u);
+            // _v2 (2026-12-01): R2 became the default; a Halton saved under the old key was only the old default
+            GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
+            target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
         wchar_t mb[32] = {};
         GetPrivateProfileStringW(L"j2", L"mip_bias", L"-1.0", mb, 32, ini);
@@ -486,7 +487,7 @@ bool SaveFromWorker()
     ok &= WritePrivateProfileStringW(L"j2", L"hud_nis", v, ini) != 0;
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
-    ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
+    ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
     ok &= WritePrivateProfileStringW(L"j2", L"camera", v, ini) != 0;

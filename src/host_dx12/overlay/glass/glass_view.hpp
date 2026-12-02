@@ -52,10 +52,10 @@ private:
     int open_stage_ = 0; // 0 idle, 1 closed class state applied, waits one update before opening
 
     // Bound data
-    bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
+    bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
-    int fg_count_ = 0, fg_model_ = 0;
+    int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0;
     struct DebugRow { int id = 0; Rml::String label, button; bool on = false, available = true; };
     Rml::Vector<DebugRow> debug_capture_, debug_diagnose_;
     bool debug_open_ = false;
@@ -71,7 +71,7 @@ private:
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
-    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1};
+    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1};
     void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2]);
     bool pointer_shown_ = false;
     bool frosted_ = false;

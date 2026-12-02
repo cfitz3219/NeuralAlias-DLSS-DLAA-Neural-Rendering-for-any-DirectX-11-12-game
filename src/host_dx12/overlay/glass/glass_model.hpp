@@ -41,7 +41,12 @@ struct Snapshot {
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
-    bool jitter_r2 = false;     // false: Halton
+    bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
+    // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
+    bool nr_offered = false;    // the control exists here (NVIDIA's Neural Rendering can be made on this route)
+    bool nr_can = false;        // it can be switched on now
+    bool nr_on = false;
+    int nr_model = 0;           // 0 Fast (NVIDIA's newer model), 1 Quality (its original model)
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
@@ -60,6 +65,8 @@ struct Actions {
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3
     void (*set_frame_gen_model)(int model) = nullptr;      // 2 Quality, 3 Fast
     void (*set_jitter_r2)(bool r2) = nullptr;
+    void (*set_neural_rendering)(bool on) = nullptr;
+    void (*set_nr_model)(int model) = nullptr;            // 0 Fast, 1 Quality
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
