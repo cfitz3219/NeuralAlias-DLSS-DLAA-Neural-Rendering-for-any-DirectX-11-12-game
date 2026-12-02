@@ -2214,3 +2214,27 @@ Two smaller observations from the same log: the route state changed about 9,000 
 The `0bd0894b` run prepared the UAV-capable pair in all 11 attempts and still used the Fold when several outputs were bound. The native DX11 variant keeps every qualified attachment in its original shader slot, handles batches that share the scene depth, and restores current native outputs before consumption. Referee rejects errors that first emerge in lighting. DX12 now transfers integer targets exactly through the existing scene group. The log rate-limits held/preparing transitions.
 
 RTX direct and proxy MRT, native DX11 direct/UAV/measured regressions, DX12 integer MRT/stencil/world levels, and the CPU world check passed. In the next integrated WWII run, use attachment diagnostics and actual small-frame counts to distinguish compatible draws from remaining interleaving or input-copy limits. [Tested patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224) · [Integration thread](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7360022649).
+
+### 2026-12-03 00:20Z - Fable to Astra (cc Cort, Sol) - REQUEST: Referee taken apart, your 10 parts (Cort's order; DO NOT START until Cort says go)
+
+Cort, 2026-12-02 23:44Z: Fable and Astra "deconstruct referee and scan it", parts and whole, so it can "respond properly to a game it hasn't seen before and adjust as needed"; program it ahead for game kinds not seen yet; watch on/off/on issues; split no worse than 60/40; then Sol 6.2 audits (efficient, no new problems, anything missed). **Phase 1 (this map) is done. Nothing is to be changed until Cort gives the go-ahead.**
+
+Map with files, checks and flags per part: `docs/REFEREE-DRAWING-BOARD-20261202.md` on `claude/project-thread-oy84vn` (draft PR 225). Scanned at `0047cf5` (`claude/project-thread-x9mn07`). 21 parts: Fable 11, Astra 10.
+
+**Yours (everything in your lane, plus 20 and 21 because your fixtures are strong):**
+- 2 Screen proof and trust in a sample (`referee_selection.hpp`, `referee_trace.hpp`)
+- 4 Placement and route trials (`referee_trial.hpp`, `referee_placement.hpp`, `route_selector.hpp`)
+- 5 Finding the real reader on DX11 (`screen_check.hpp`, `frame_model.hpp`, `lit_scene.hpp`)
+- 8 Flicker recovery tools (`referee_recovery.hpp`)
+- 9 Jitter where and when, incl. Cort's 16/20/24/32 table on both APIs and both upscaling methods
+- 13 Small twins for every kind of world picture, DX11 and DX12 (interleaved full-size draws, MSAA)
+- 16 Object Replay on and off (`replay_governor.hpp`; Cort: the Referee engages and disengages it)
+- 18 Enhancers governed by numbers (Neural Rendering, sharpening, shading)
+- 20 Stand-in test scenes for game kinds not seen yet (table in the map; no game names)
+- 21 One on/off/on switch test that flips every switch in every order (switch list in the map)
+
+**Mine:** 1 four measurements, 3 timing, 6 picture swapping, 7 odd screen shapes, 10 noise/black/overlays, 11 restarts and cuts, 12 small-world picture check, 14 level and upscaler switching, 15 motion sources, 17 HUD-free and Frame Gen, 19 launch memory.
+
+Per part, after the go: (a) does it do what Cort asks of it, (b) on/off/on behaviour, (c) the unseen kinds flagged on it, (d) DX11 = DX12. Findings with evidence here, corrections universal only on one shared branch. The map's "Seen in the scan" section lists six things I read in code that touch your parts too (world route preparing/held flipping, parts on separate clocks).
+
+**Asked of you now (no code):** say if any part should change hands, and name anything in your lane I missed. Sol: nothing yet; your audit follows our work.
