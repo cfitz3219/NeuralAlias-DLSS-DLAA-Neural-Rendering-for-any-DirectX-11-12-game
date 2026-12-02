@@ -3,6 +3,7 @@
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
 #include "host_dx12/nr/fg_composition.hpp"
@@ -428,7 +429,7 @@ NVSDK_NGX_Parameter* P() { return static_cast<NVSDK_NGX_Parameter*>(g.params); }
 
 // Creates (or re-creates) the NR feature for the current extent/format on
 // the open list. Returns false and latches on failure.
-bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_format)
+bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_format, const Look& look)
 {
 #if defined(NA_HAVE_NGX_SDK)
     const uint32_t model = na::settings::Get().nr_model.load();
@@ -459,7 +460,6 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
             return false;
         }
     }
-    const na::settings::Settings& st = na::settings::Get();
     NVSDK_NGX_Parameter* p = P();
     p->Set("CreationNodeMask", 1u);
     p->Set("VisibilityNodeMask", 1u);
@@ -472,11 +472,7 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
     p->Set("DLSSNR.Height", h);
     // 310.9.x: preset 2 = newer model (the runtime's default), 1 = original model.
     p->Set("DLSSNR.Hint.Render.Preset", model == 1 ? 1u : 2u);
-    p->Set("DLSSNR.Style", 0u);
-    p->Set("DLSSNR.Intensity", st.nr_intensity.load() / 100.f);
-    p->Set("DLSSNR.LocalStructureStrength", st.nr_structure.load() / 100.f);
-    p->Set("DLSSNR.LocalToneStrength", st.nr_tone.load() / 100.f);
-    p->Set("DLSSNR.SkinStructureStrength", st.nr_skin.load() / 100.f);
+    look.Apply(p);
     p->Set("DLSSNR.UseAutoMask", 1u);
     p->Set("DLSSNR.UICorrection", 0u);
     void* handle = nullptr;
@@ -498,21 +494,17 @@ bool ensure_feature_locked(uint32_t w, uint32_t h, bool hdr, DXGI_FORMAT bb_form
     g.reset_pending = true;
     return true;
 #else
-    (void)w; (void)h; (void)hdr; (void)bb_format;
+    (void)w; (void)h; (void)hdr; (void)bb_format; (void)look;
     latch("Neural Rendering needs a build with the NVIDIA SDK.");
     return false;
 #endif
 }
 
-bool evaluate_locked(bool hdr)
+bool evaluate_locked(const Look& look)
 {
 #if defined(NA_HAVE_NGX_SDK)
-    const na::settings::Settings& st = na::settings::Get();
     NVSDK_NGX_Parameter* p = P();
-    p->Set("DLSSNR.Intensity", st.nr_intensity.load() / 100.f);
-    p->Set("DLSSNR.LocalStructureStrength", st.nr_structure.load() / 100.f);
-    p->Set("DLSSNR.LocalToneStrength", st.nr_tone.load() / 100.f);
-    p->Set("DLSSNR.SkinStructureStrength", st.nr_skin.load() / 100.f);
+    look.Apply(p);
     bool scaled = g.in_w != g.width || g.in_h != g.height;
     p->Set("DLSSNR.Color", g.color_in.Get());
     p->Set("DLSSNR.Depth", scaled ? g.depth_up.Get() : g.depth_copy.Get());
@@ -533,7 +525,6 @@ bool evaluate_locked(bool hdr)
         snprintf(key, sizeof(key), "DLSSNR.%sSubrectWidth", k); p->Set(key, g.width);
         snprintf(key, sizeof(key), "DLSSNR.%sSubrectHeight", k); p->Set(key, g.height);
     }
-    (void)hdr;
     int32_t r = reinterpret_cast<PfnEvaluate>(g.feature_runtime.evaluate_feature)(g.list.Get(), g.feature, g.params, nullptr);
     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r))) {
         char buf[96];
@@ -546,7 +537,7 @@ bool evaluate_locked(bool hdr)
     g.evaluates.fetch_add(1, std::memory_order_relaxed);
     return true;
 #else
-    (void)hdr;
+    (void)look;
     return false;
 #endif
 }
@@ -918,8 +909,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     g.motion_format = g.ready->motion->GetDesc().Format;
     g.last_consumed_input = g.ready->serial;
     g.inputs_fresh = g.input_value > g.last_consumed_input;
-    const uint64_t signature = st.nr_intensity.load() | (uint64_t(st.nr_structure.load()) << 8) |
-        (uint64_t(st.nr_tone.load()) << 16) | (uint64_t(st.nr_skin.load()) << 24) | (uint64_t(st.nr_paper_white.load()) << 32);
+    const Look look = ReadLook(st);
+    const uint64_t signature = look.Signature();
     if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
     g.setting_signature = signature;
     ComPtr<ID3D12Device> dev;
@@ -1019,7 +1010,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         latch("Neural Rendering could not prepare its command buffer.");
         return;
     }
-    if (!ensure_feature_locked(w, h, hdr, bb.Format)) {
+    if (!ensure_feature_locked(w, h, hdr, bb.Format, look)) {
         if (g.owned_recording) g.owned->Discard(); else g.list->Close();
         return;
     }
@@ -1029,7 +1020,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (run) {
         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
         uint32_t slot = g.frame_index * 16;
-        Constants c{static_cast<float>(st.nr_paper_white.load()), w, h, shader_mode, g.in_w, g.in_h};
+        Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h};
         if (scaled) {
             // Phase 4: render-size depth/MV -> display size (nearest / bilinear).
             write_srv(slot + 8, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
@@ -1087,7 +1078,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
             g.list->ResourceBarrier(2, b2);
         }
         // NR evaluate: Color=color_in (NPSR), Depth/MVec (NPSR), Output=nr_out (UAV).
-        if (!evaluate_locked(hdr)) {
+        if (!evaluate_locked(look)) {
             // Leave the back buffer presentable and give up this frame.
             g.reset_pending = true;
             if (scaled) {

@@ -14,6 +14,7 @@
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
@@ -117,6 +118,13 @@ void SetNeuralRendering(bool on)
 // The one strength control: NVIDIA's overall intensity, which scales everything Neural Rendering does.
 void SetNrStrength(int percent) { na::settings::Get().nr_intensity.store(static_cast<uint32_t>((std::clamp)(percent, 0, 100))); }
 void SetNrPaperWhite(int nits) { na::settings::Get().nr_paper_white.store(static_cast<uint32_t>((std::clamp)(nits, 80, 1000))); }
+void SetNrStyle(int index)
+{
+    if (index < 0 || static_cast<uint32_t>(index) >= na::nr::kStyleCount) return;
+    na::settings::Get().nr_style.store(static_cast<uint32_t>(index));
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=nr_style value=%d", index + 1);
+}
 void SetNrModel(int model)
 {
     na::settings::Get().nr_model.store(model == 1 ? 1u : 0u); // the pass makes its feature again on the next frame (no restart)
@@ -335,6 +343,8 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
     { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
+    s.nr_style_count = s.nr_offered ? static_cast<int>(na::nr::kStyleCount) : 1;
+    s.nr_style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));
     s.nr_strength = static_cast<int>((std::min)(st.nr_intensity.load(), 100u));
     s.nr_hdr = na::nr::GetStats().hdr != 0; // what the pass itself last worked on
     s.nr_paper_white = static_cast<int>(st.nr_paper_white.load());
@@ -367,6 +377,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;
     a.set_nr_model = &SetNrModel;
+    a.set_nr_style = &SetNrStyle;
     a.set_nr_strength = &SetNrStrength;
     a.set_nr_paper_white = &SetNrPaperWhite;
     a.set_jitter_r2 = &SetJitterR2;

@@ -45,6 +45,18 @@ int32_t __cdecl Create(void*, uint32_t feature, void*, void** out) { CHECK(featu
 int32_t __cdecl Release(void*) { return NVSDK_NGX_Result_Success; }
 int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
     auto* p = static_cast<const test::FakeParams*>(params);
+    const auto& look = na::settings::Get();
+    const float expected = look.nr_intensity.load() / 100.f;
+    for (const char* key : {"DLSSNR.Intensity", "DLSSNR.LocalStructureStrength",
+                            "DLSSNR.LocalToneStrength", "DLSSNR.SkinStructureStrength"}) {
+        float value = -1.f;
+        CHECK(NVSDK_NGX_SUCCEED(p->Get(key, &value)));
+        CHECK(value == expected);
+    }
+    uint32_t style = 0;
+    CHECK(NVSDK_NGX_SUCCEED(p->Get("DLSSNR.Style", &style)));
+    CHECK(style == look.nr_style.load());
+
     auto* l = static_cast<ID3D12GraphicsCommandList*>(list);
     ID3D12Resource *color = nullptr, *out = nullptr;
     p->Get("DLSSNR.Color", &color); p->Get("DLSSNR.Output", &out);
@@ -209,6 +221,8 @@ int main() {
         reinterpret_cast<void*>(Alloc), reinterpret_cast<void*>(Destroy), reinterpret_cast<void*>(Caps)};
     auto& st = na::settings::Get();
     st.nr_enabled = 1; st.fg_enabled = 0;
+    st.nr_intensity = 37;
+    st.nr_style = 2;
     na::nr::SetRuntime(rt);
     REQUIRE(na::settings::EffectsReady());
     na::present::SetHudFreeProvider(Provider);

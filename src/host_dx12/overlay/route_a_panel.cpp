@@ -56,6 +56,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/overlay/menu.hpp"
 #include "host_dx12/overlay/dlss_debug.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -569,9 +570,16 @@ void DrawNeuralRenderingRows()
             EndRow();
         };
         pct_row("Intensity", "How strongly the picture is processed.", st.nr_intensity);
-        pct_row("Structure", "Fine detail and texture emphasis.", st.nr_structure);
-        pct_row("Tone", "Local contrast. Off at zero.", st.nr_tone);
-        pct_row("Skin", "Protects skin from over-processing.", st.nr_skin);
+        RowDivider();
+        static constexpr const char* kStyles[] = {"1", "2", "3"};
+        static_assert(sizeof(kStyles) / sizeof(*kStyles) == na::nr::kStyleCount);
+        int style = static_cast<int>(na::nr::ClampStyle(st.nr_style.load()));
+        BeginRow("Style", "The look used by the current Neural Rendering model.", DropdownWidth());
+        if (Combo("nrstyle", &style, kStyles, int(na::nr::kStyleCount), DropdownWidth())) {
+            st.nr_style.store(static_cast<uint32_t>(style));
+            na::settings::Save();
+        }
+        EndRow();
         RowDivider();
         // NVIDIA's runtime (310.9.x) carries two models, chosen at creation by
         // DLSSNR.Hint.Render.Preset: 2 = the newer default, 1 = the original.

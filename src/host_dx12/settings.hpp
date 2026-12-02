@@ -225,6 +225,7 @@ struct Settings {
     //  frames: generated frames per real frame (1 = 2x ... 5 = 6x); 0 = the game's
     std::atomic<uint32_t> native_fg_mode{0};
     std::atomic<uint32_t> native_fg_frames{0};
+    std::atomic<uint32_t> nr_style{0}; // user choice under More, zero-based
 };
 
 Settings& Get();

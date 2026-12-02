@@ -3500,7 +3500,9 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         bool earlier_complete = true; // every other slot's draw has finished (this slot's has: checked above)
         for (const FrameCtx& slot : g_state.frames) if (&slot != &f && !slot.Complete()) earlier_complete = false;
         const auto target = back_buffer->GetDesc();
-        na::glass::SetScreen(static_cast<uint32_t>(glass_screen_locked(g_state.format)), static_cast<float>(na::settings::Get().nr_paper_white.load()));
+        // The menu's white follows the HDR brightness reference, up to 400 nits: a reference turned far up
+        // for another purpose must not make the menu glare.
+        na::glass::SetScreen(static_cast<uint32_t>(glass_screen_locked(g_state.format)), (std::min)(400.0f, static_cast<float>(na::settings::Get().nr_paper_white.load())));
         if (na::glass::Draw(g_state.list.Get(), static_cast<uint32_t>(imgui_slot), static_cast<uint32_t>(target.Width), target.Height, earlier_complete, &picture)) {
             g_glass_frames.fetch_add(1, std::memory_order_relaxed);
             glass_note_cost();
