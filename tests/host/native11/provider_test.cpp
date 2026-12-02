@@ -4592,7 +4592,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     sampler.MaxLOD = D3D11_FLOAT32_MAX; sampler.MaxAnisotropy = 1;
     ComPtr<ID3D11SamplerState> material;
     expect(SUCCEEDED(g.device->CreateSamplerState(&sampler, &material)), "create native material sampler");
-    na::observe::SetSamplerMipBias(0.f); na::observe::SetSamplerAnisotropy(0);
+    // The DX11 samplers take the LOD bias from the menu's Texture detail setting (settings::LodBias: a number
+    // of 0 or below is that total; above 0 means the automatic total of the level on screen), so the checks
+    // drive that setting. The DX12 engine's own value is kept in step.
+    const auto set_mip_bias = [](float bias) {
+        na::settings::Get().j2_texture_detail_x100.store(static_cast<int32_t>(bias * 100.f));
+        na::observe::SetSamplerMipBias(bias);
+    };
+    set_mip_bias(0.f); na::observe::SetSamplerAnisotropy(0);
     auto* material_raw = material.Get();
     g.ctx->PSSetSamplers(0, 1, &material_raw);
     g.ctx->ClearState();
@@ -4609,15 +4616,15 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     Viewport(g.ctx.Get(), g.w, g.h);
     float before_bias[4]{}, after_bias[4]{}, restored_bias[4]{};
     g.ctx->Draw(4, 0); ReadCopy(g, before_bias, g.color.Get());
-    na::observe::SetSamplerMipBias(-1.f);
+    set_mip_bias(-1.f);
     g.ctx->Draw(4, 0); ReadCopy(g, after_bias, g.color.Get());
-    na::observe::SetSamplerMipBias(0.f);
+    set_mip_bias(0.f);
     g.ctx->Draw(4, 0); ReadCopy(g, restored_bias, g.color.Get());
     std::printf("native mip pixels: own %.2f/%.2f, -1 %.2f/%.2f, restored %.2f/%.2f\n",
                 before_bias[0], before_bias[1], after_bias[0], after_bias[1], restored_bias[0], restored_bias[1]);
     expect(before_bias[1] > .9f && after_bias[0] > .9f && after_bias[1] < .1f && restored_bias[1] > .9f,
            "live native mip bias changes sampled pixels and restores without another game sampler bind");
-    na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(16);
+    set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(16);
     g.ctx->Draw(4, 0);
     ComPtr<ID3D11SamplerState> bound;
     const auto get_applied_sampler = [&] {
@@ -4648,7 +4655,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(SUCCEEDED(dc->FinishCommandList(TRUE, &recorded)), "record native sampler change");
         if (recorded) g.ctx->ExecuteCommandList(recorded.Get(), TRUE);
         ReadCopy(g, deferred_on, g.color.Get());
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         dc->Draw(4, 0); recorded.Reset();
         expect(SUCCEEDED(dc->FinishCommandList(TRUE, &recorded)), "record native sampler restoration");
         if (recorded) g.ctx->ExecuteCommandList(recorded.Get(), TRUE);
@@ -4658,7 +4665,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(deferred_on[0] > .9f && deferred_off[1] > .9f,
                "deferred draws update and restore mip pixels without rebinding");
     } else expect(false, "create deferred material context");
-    na::observe::SetSamplerMipBias(-1.f);
+    set_mip_bias(-1.f);
     // A game sampler already at -1 must stay there, rather than receiving -2.
     sampler.MipLODBias = -1.f;
     ComPtr<ID3D11SamplerState> already;
@@ -4671,7 +4678,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // The startup sampler was never logged at creation. Check the result of a real draw.
     {
         const auto before = na::native11::GetSamplerStats();
-        na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(0);
+        set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(0);
         auto* unseen_raw = early_original.Get();
         g.ctx->PSSetSamplers(0, 1, &unseen_raw);
         float early_on[4]{}, early_off[4]{};
@@ -4682,7 +4689,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         g.ctx->PSGetSamplers(0, 1, &read_by_game);
         expect(bound.Get() == early_already_biased.Get() && read_by_game.Get() == early_original.Get(),
                "an interned replacement is reported to the game as this slot's original");
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         g.ctx->Draw(4, 0); ReadCopy(g, early_off, g.color.Get());
         const auto after = na::native11::GetSamplerStats();
         std::printf("native mip pixels, sampler made before the hooks: -1 %.2f/%.2f, own %.2f/%.2f adopted=%llu\n",
@@ -4700,11 +4707,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(bound.Get() == game_already_biased && early_game_bias[0] > .9f &&
                na::native11::GetSamplerStats().adopted == after.adopted + 1,
                "a pre-hook game sampler shared with an existing replacement keeps its own bias");
-        na::observe::SetSamplerMipBias(-1.f);
+        set_mip_bias(-1.f);
     }
     // After the frame's picture is handed to DLSS the game's later passes keep its own samplers;
     // the next frame's scene gets the policy again. Neither needs a new sampler bind by the game.
-    na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(16);
+    set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(16);
     material_raw = material.Get();
     g.ctx->PSSetSamplers(0, 1, &material_raw);
     g.ctx->Draw(4, 0);
@@ -4727,7 +4734,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // 16x when it follows the detector. When the game then creates its own 16x world samplers, the
     // decision flips live to the game's own filtering, with no new sampler bind by the game.
     {
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         na::observe::SetSamplerAfFollow(2);
         expect(na::af::Global().Get().state == na::af::Detector::State::GameLacksAf &&
                na::observe::SamplerAfActionWanted() == na::af::kAuto16,
@@ -4775,7 +4782,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // Material textures: a published replacement is sampled in place of the game's view from the
     // next Present on, with no new bind by the game, and the game still reads back its own view.
     // The game's texture samples green at this LOD; the marker is white on every texel.
-    na::observe::SetSamplerMipBias(0.f); na::observe::SetSamplerAnisotropy(0);
+    set_mip_bias(0.f); na::observe::SetSamplerAnisotropy(0);
     D3D11_TEXTURE2D_DESC marker_desc = td;
     marker_desc.MipLevels = 1;
     std::vector<uint32_t> white(size_t(64) * 64, 0xffffffffu);
