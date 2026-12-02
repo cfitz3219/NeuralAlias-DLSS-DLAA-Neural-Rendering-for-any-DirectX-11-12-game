@@ -1,5 +1,7 @@
 #include "glass_view.hpp"
 
+#include "core/upscaler_choice.hpp"
+
 #include <cstdio>
 
 #ifdef _MSC_VER
@@ -98,6 +100,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("nr_can", &nr_can_);
     c.Bind("nr_on", &nr_on_);
     c.Bind("nr_model", &nr_model_);
+    c.Bind("upscaler_offered", &upscaler_offered_);
+    c.Bind("upscaler", &upscaler_);
+    c.Bind("dlss_offered", &dlss_offered_);
+    c.Bind("fsr_offered", &fsr_offered_);
+    c.Bind("fsr", &fsr_);
     c.Bind("more_open", &more_open_);
     c.Bind("jitter_name", &jitter_name_);
     c.Bind("game", &game_);
@@ -149,6 +156,19 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((m != 2 && m != 3) || m == fg_model_) return;
         if (actions_.set_frame_gen_model) actions_.set_frame_gen_model(m);
     });
+    // DLSS | FSR 3.1 (Cort 2026-12-02): every menu ducks under the bottom of the screen, the program switches
+    // while nothing of the menu is seen, and the strip slides back out with the other family's controls.
+    c.BindEventCallback("set_upscaler", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || swap_wanted_ >= 0) return;
+        const int family = args[0].Get<int>(-1);
+        if ((family != 0 && family != 1) || family == upscaler_) return;
+        if (family == 1 ? !fsr_offered_ : !dlss_offered_) return; // greyed out: not installed / not this card
+        swap_wanted_ = family;
+        swap_asked_at_ = Rml::GetSystemInterface()->GetElapsedTime();
+        swap_told_ = false;
+        SetMoreOpen(false);
+        if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
+    });
     c.BindEventCallback("toggle_jitter", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         if (actions_.set_jitter_r2) actions_.set_jitter_r2(!jitter_r2_);
     });
@@ -199,6 +219,31 @@ void View::Destroy()
     hl_left_ = hl_width_ = -1;
     pointer_shown_ = false;
     frosted_ = false;
+}
+
+void View::ResetHighlights()
+{
+    hl_left_ = hl_width_ = -1;
+    for (float* cache : {fg_hl_, fm_hl_, nm_hl_, up_hl_}) cache[0] = cache[1] = -1;
+}
+
+// The swap between DLSS and FSR 3.1, one step per menu frame.
+void View::StepSwap(const Snapshot& s)
+{
+    if (swap_wanted_ < 0) return;
+    const double since = Rml::GetSystemInterface()->GetElapsedTime() - swap_asked_at_;
+    const na::upscaler::Swap stage = na::upscaler::SwapStage(since, swap_told_ && s.upscaler == swap_wanted_);
+    if (stage == na::upscaler::Swap::Down) return;
+    if (!swap_told_) {
+        // Out of sight: now the program is asked, so nothing is seen changing piece by piece.
+        swap_told_ = true;
+        if (actions_.set_upscaler) actions_.set_upscaler(swap_wanted_);
+        return;
+    }
+    if (stage != na::upscaler::Swap::Up) return;
+    // Back out with whatever the program now reports: the ordinary entrance, from the closed look.
+    swap_wanted_ = -1;
+    Opened();
 }
 
 void View::Opened()
@@ -257,6 +302,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
         open_stage_ = 2;
     }
     const auto dirty = [this](const char* name) { model_.DirtyVariable(name); };
+    StepSwap(s);
+    if (Assign(upscaler_offered_, s.upscaler_offered)) dirty("upscaler_offered");
+    if (Assign(dlss_offered_, s.dlss_offered)) dirty("dlss_offered");
+    if (Assign(fsr_offered_, s.fsr_offered)) dirty("fsr_offered");
+    if (Assign(upscaler_, s.upscaler == 1 ? 1 : 0)) {
+        dirty("upscaler");
+        fsr_ = upscaler_ == 1;
+        dirty("fsr");
+        ResetHighlights(); // other choices in the bars: every highlight is placed again
+    }
     if (Assign(enabled_, s.enabled)) dirty("enabled");
     if (Assign(state_, static_cast<int>(s.state))) dirty("state");
     if (Assign(word_, Rml::String(s.word))) {
@@ -360,6 +415,7 @@ void View::AfterLayout()
     PlaceHighlight("fgseg", "fghl", "fghlglow", fg_count_, true, fg_hl_);                                   // Off | x2 | x3
     PlaceHighlight("fmseg", "fmhl", "fmhlglow", fg_model_ == 3 ? 0 : fg_model_ == 2 ? 1 : -1, true, fm_hl_); // Fast | Quality (none lit: not chosen)
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
+    PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
 }
 
 bool View::Animating() const

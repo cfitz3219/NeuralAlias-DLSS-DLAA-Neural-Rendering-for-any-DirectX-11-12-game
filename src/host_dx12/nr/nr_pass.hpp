@@ -95,6 +95,8 @@ void FailNextDeviceInitializationForTests();
 // records the 24/16-bit depth -> R32F conversion of a region on `list`.
 bool RecordDepthToR32ForTests(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, DXGI_FORMAT view, ID3D12Resource* out,
                               uint32_t bx, uint32_t by, uint32_t w, uint32_t h);
+// NVIDIA's feature for Neural Rendering exists (it is let go a moment after the pass is off).
+bool Holding();
 void Shutdown(); // releases the feature and all resources (game exit / tests)
 
 } // namespace na::nr

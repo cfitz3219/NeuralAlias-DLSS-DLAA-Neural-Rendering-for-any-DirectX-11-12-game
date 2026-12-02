@@ -47,6 +47,12 @@ struct Snapshot {
     bool nr_can = false;        // it can be switched on now
     bool nr_on = false;
     int nr_model = 0;           // 0 Fast (NVIDIA's newer model), 1 Quality (its original model)
+    // The upscaler family under More: "DLSS | FSR 3.1" (Cort 2026-12-02). Changing it ducks every menu
+    // under the screen's edge; the strip slides back with the other family's controls.
+    bool upscaler_offered = false; // the control exists on this route (where NeuralAlias adds the upscaler itself)
+    int upscaler = 0;              // the family in use: 0 DLSS, 1 FSR 3.1 (na::upscaler::Family)
+    bool dlss_offered = true;      // false: greyed out, this graphics card cannot have DLSS
+    bool fsr_offered = false;      // false: greyed out, FSR 3.1 was not installed
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
@@ -67,6 +73,7 @@ struct Actions {
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_neural_rendering)(bool on) = nullptr;
     void (*set_nr_model)(int model) = nullptr;            // 0 Fast, 1 Quality
+    void (*set_upscaler)(int family) = nullptr;           // 0 DLSS, 1 FSR 3.1; called while the menu is out of sight
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu

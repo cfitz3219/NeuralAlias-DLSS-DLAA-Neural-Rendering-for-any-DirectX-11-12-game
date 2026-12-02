@@ -45,6 +45,8 @@
 
 #include <d3d12.h>
 
+#include "core/upscaler_choice.hpp"
+
 #include <cstdint>
 
 namespace abundance {
@@ -174,6 +176,33 @@ bool FromFrame(const abundance::Frame& f, const FrameResources& r, Quality q, Ev
 // with a reason. `data_path` is a writable folder for NGX logs/cache.
 bool UsingFsr316();
 bool Fsr316GenerationAvailable();
+
+// ---- DLSS | FSR 3.1: the player's choice (core/upscaler_choice.hpp) -----------------------------
+// The family asked for ([j2] upscaler). Before the backend starts it decides what InitOwn starts.
+// While our own DLSS or FSR runs, a different usable family is switched to WITH NO RESTART: Evaluate
+// refuses frames (records nothing) until the graphics card has finished every use of the old family,
+// nothing is being made or released and Frame Generation / Neural Rendering have let go (the hold
+// probe), then lets the old family go and starts the other on the same device. A switch that cannot
+// be made within kUpscalerSwitchGiveUpMs is called off with its reason in the log; a family that
+// fails to start is given up for this run and the one that worked is started again.
+constexpr uint64_t kUpscalerSwitchGiveUpMs = 2500;
+void SetUpscalerWanted(na::upscaler::Family family);
+// A switch was asked for and is not made yet (Evaluate returns false meanwhile: not a failure).
+bool UpscalerSwitchPending();
+// NVIDIA's other products (Frame Generation by DLSS, Neural Rendering) must not run: FSR is the family
+// in use or a switch is on its way.
+bool NvidiaProductsHeld();
+// True while something outside this module still holds work made with the family in use.
+void SetUpscalerHoldProbe(bool (*holds)());
+struct UpscalerMenu {
+    bool offered = false;      // the choice exists here (our own DLSS / FSR, card known)
+    bool dlss_offered = false, fsr_offered = false;
+    na::upscaler::Family family = na::upscaler::Family::Dlss; // in use now
+    bool pending = false;
+};
+UpscalerMenu GetUpscalerMenu();
+// Tests: the facts InitOwn would read from the card and the folder.
+void SetUpscalerFactsForTests(const na::upscaler::Facts* facts);
 bool InitOwn(ID3D12Device* device, const wchar_t* data_path);
 // Route B live Frame Generation: one extra folder NVIDIA's runtime searches (read-only) for its
 // feature files (nvngx_dlssg.dll), given to our own NGX instance at start-up. Empty = none.

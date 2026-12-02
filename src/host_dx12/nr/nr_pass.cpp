@@ -3,6 +3,7 @@
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
 #include "host_dx12/nr/fg_composition.hpp"
 #include "host_dx12/nr/fg_color.hpp"
@@ -591,7 +592,7 @@ void FailNextDeviceInitializationForTests() { fail_device_init_for_tests.store(t
 bool WantsInputs()
 {
     return na::settings::EffectsReady() && !native::OwnsRoute() && HasRuntime() && na::settings::Get().nr_enabled.load(std::memory_order_relaxed) != 0 &&
-           !g.latched.load(std::memory_order_acquire);
+           !na::dlss::NvidiaProductsHeld() && !g.latched.load(std::memory_order_acquire);
 }
 
 // C12: records the typed-view depth -> R32F conversion of the region
@@ -845,7 +846,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (native::OwnsRoute()) return; // already enhanced both FG inputs, never process generated frames
     if (!queue || !backbuffer) return;
     const na::settings::Settings& st = na::settings::Get();
-    if (!na::settings::EffectsReady() || !st.nr_enabled.load(std::memory_order_relaxed)) {
+    // FSR 3.1 is the family in use, or DLSS <-> FSR 3.1 is being switched: treated as Off (the feature is let go below).
+    if (!na::settings::EffectsReady() || !st.nr_enabled.load(std::memory_order_relaxed) || na::dlss::NvidiaProductsHeld()) {
         g.active.store(0, std::memory_order_release);
         std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
         if (!lock.owns_lock()) return;
@@ -1164,6 +1166,12 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
                  scaled ? (hdr ? ", scaled mode)" : " (scaled mode)") : (hdr ? ")" : ""));
         set_reason(why);
     }
+}
+
+bool Holding()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.feature != nullptr;
 }
 
 Stats GetStats()

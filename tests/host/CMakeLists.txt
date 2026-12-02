@@ -503,6 +503,25 @@ if(NA_HAVE_NGX_LIB)
     add_custom_command(TARGET dlss_switch_test POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:dlss_switch_test>")
   endif()
+  # DLSS | FSR 3.1 switched while frames keep coming (More's choice; no restart): real NVIDIA runtime and
+  # AMD's real FSR 3.1.6 files. Skips without the files (NA_FSR316_RUNTIME_DIR).
+  na_host_test(upscaler_family_switch_test SOURCES upscaler_family_switch_test.cpp LIBS host_dlss dxgi
+               ARGS "${CMAKE_CURRENT_BINARY_DIR}/upscaler-family-switch-test" LABELS "gpu;nvidia")
+  if(TEST host_upscaler_family_switch_test)
+    set_tests_properties(host_upscaler_family_switch_test PROPERTIES TIMEOUT 300)
+  endif()
+  if(NA_DLSS_DLL)
+    add_custom_command(TARGET upscaler_family_switch_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:upscaler_family_switch_test>")
+  endif()
+  if(NA_FSR316_RUNTIME_DIR)
+    add_custom_command(TARGET upscaler_family_switch_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:upscaler_family_switch_test>/fsr316"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_upscaler_dx12.dll"
+              "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_framegeneration_dx12.dll"
+              "$<TARGET_FILE_DIR:upscaler_family_switch_test>/fsr316")
+  endif()
 endif()
 
 if(NA_HAVE_NGX_LIB)

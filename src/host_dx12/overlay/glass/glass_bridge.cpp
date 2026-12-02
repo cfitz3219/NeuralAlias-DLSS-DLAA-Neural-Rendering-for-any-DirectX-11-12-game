@@ -102,6 +102,11 @@ void Commit()
 }
 
 void SetFrameGeneration(int generated) { na::fg::SetLiveChoice(generated > 0 ? static_cast<uint32_t>(generated) : 0u); }
+void SetUpscaler(int family)
+{
+    na::present::SetUpscalerFamily(family == 1 ? 1u : 0u);
+    na::eventlog::Emit("glass_menu", "action=upscaler value=%s", family == 1 ? "fsr31" : "dlss");
+}
 void SetNeuralRendering(bool on)
 {
     na::settings::SetNrEnabled(on, na::settings::NrWriteSource::Overlay);
@@ -301,9 +306,16 @@ void FillSnapshot(Snapshot& s, const char* game)
     }
     FillDebug(s, native11);
 
+    {   // DLSS | FSR 3.1 (More). The family shown is the one in use; while a switch is on its way the old one stays.
+        const na::dlss::UpscalerMenu choice = na::dlss::GetUpscalerMenu();
+        s.upscaler_offered = choice.offered;
+        s.upscaler = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
+        s.dlss_offered = choice.dlss_offered;
+        s.fsr_offered = choice.fsr_offered;
+    }
     s.fg_offered = na::present::LiveFrameGeneration();
     // Neural Rendering is offered where NVIDIA's runtime for it exists on this route (today: games that ship DLSS).
-    s.nr_offered = na::nr::HasRuntime();
+    s.nr_offered = !fsr && na::nr::HasRuntime(); // NVIDIA's product: not shown while FSR 3.1 is the family in use
     s.nr_on = st.nr_enabled.load() != 0;
     s.nr_can = s.nr_offered && (s.nr_on || !na::nr::GetStats().latched_off);
     s.nr_model = st.nr_model.load() == 1 ? 1 : 0;
@@ -311,7 +323,8 @@ void FillSnapshot(Snapshot& s, const char* game)
     {
         const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;
         s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
-        s.fg_x3 = na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported);
+        s.fg_x3 = !fsr && na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported); // FSR 3.1 generates one picture (x2)
+        if (fsr && s.fg_count > 1) s.fg_count = 1;
         const auto model = na::present::GetFrameGenModel();
         s.fg_model = static_cast<int>(model.chosen);
         s.fg_model_note = model.why;
@@ -332,6 +345,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
     a.set_neural_rendering = &SetNeuralRendering;
+    a.set_upscaler = &SetUpscaler;
     a.set_nr_model = &SetNrModel;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;

@@ -23,6 +23,7 @@
 #include "host_dx12/fg/hud_move.hpp"
 #include "host_dx12/fg/steady_pass.hpp"
 #include "host_dx12/fsr316/backend.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
@@ -1259,6 +1260,18 @@ void SetLiveFrameGeneration(bool on) { g_live.store(on, std::memory_order_releas
 bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
 void SetHudFreeProvider(HudFreeFn fn) { g_hudfree_fn.store(fn, std::memory_order_release); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
+// DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
+static bool family_work_held() { return fg::Holding() || na::nr::Holding(); }
+void SetUpscalerFamily(uint32_t stored)
+{
+    const na::upscaler::Family family = na::upscaler::FromStored(stored);
+    na::settings::Settings& st = na::settings::Get();
+    const bool changed = st.j2_upscaler.exchange(na::upscaler::ToStored(family)) != na::upscaler::ToStored(family);
+    if (changed) na::settings::Save();
+    dlss::SetUpscalerHoldProbe(&family_work_held);
+    dlss::SetUpscalerWanted(family);
+    if (changed) na::eventlog::Emit("upscaler", "menu: %s chosen (stored for this game)", na::upscaler::Name(family));
+}
 void SetFrameGenModel(uint32_t model)
 {
     model = na::fglive::ModelFromStored(model);
@@ -1644,6 +1657,10 @@ HRESULT Present(const PresentArgs& a)
         }
     }
     bool fg_on = na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0;
+    // DLSS <-> FSR 3.1 is being switched (More): Frame Generation counts as Off and gives back what it made with
+    // the old family at once (below), so the switch can be made; it is made again with the new family afterwards.
+    const bool family_switch = dlss::UpscalerSwitchPending();
+    if (family_switch) fg_on = false;
     if (live) { // "x2 is on but waiting" is measured from the moment x2 was chosen
         if (!fg_on) g_fg_on_since.store(0, std::memory_order_relaxed);
         else if (!g_fg_on_since.load(std::memory_order_relaxed)) g_fg_on_since.store(GetTickCount64(), std::memory_order_relaxed);
@@ -1700,11 +1717,14 @@ HRESULT Present(const PresentArgs& a)
         // x2 Off: its textures and NVIDIA's feature are given back a few seconds later (switching back and forth
         // quickly does not make them again each time), once the presenter thread is idle and the GPU has finished
         // every frame that used them. Nothing waits here: if anything is still running, the next frame looks again.
+        if (family_switch && !ready && !c->worker_owner && backlog_now == 0 && !c->live_prep.joinable() && fg::Holding() &&
+            wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0))
+            fg::Shutdown(); // no textures, but the inputs' copies (or a refused earlier release) are still held
         if (fg_on || c->worker_owner || !ready) c->live_off_since = 0;
         else {
             const ULONGLONG now_ms = GetTickCount64();
             if (!c->live_off_since) c->live_off_since = now_ms;
-            else if ((regrow || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && backlog_now == 0 && !c->live_prep.joinable() &&
+            else if ((regrow || family_switch || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && backlog_now == 0 && !c->live_prep.joinable() &&
                      wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0)) {
                 const auto lv_before = g_model_remake.load(std::memory_order_acquire);
                 release_live_locked(*c);

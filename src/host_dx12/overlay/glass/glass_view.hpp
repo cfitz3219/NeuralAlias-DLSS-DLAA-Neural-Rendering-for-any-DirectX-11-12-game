@@ -31,6 +31,8 @@ public:
     void Update(const Snapshot& snapshot, const Actions& actions);
     // After Context::Update: places the level highlight on the chosen level.
     void AfterLayout();
+    // True from the press on "DLSS | FSR 3.1" until the strip is on its way back up.
+    bool Swapping() const { return swap_wanted_ >= 0; }
     bool MoreOpen() const { return more_open_; }
     void SetMoreOpen(bool open);
     // True while something in the menu is still moving (the host keeps drawing either way; tests use it).
@@ -71,7 +73,15 @@ private:
     Rml::Vector<LevelRow> levels_;
     bool sharpness_dirty_ = false;
     float hl_left_ = -1, hl_width_ = -1;
-    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1};
+    float fg_hl_[2] = {-1, -1}, fm_hl_[2] = {-1, -1}, nm_hl_[2] = {-1, -1}, up_hl_[2] = {-1, -1};
+    // DLSS | FSR 3.1: the family in use, what can be picked, and the swap in progress (core/upscaler_choice.hpp).
+    bool upscaler_offered_ = false, dlss_offered_ = true, fsr_offered_ = false, fsr_ = false;
+    int upscaler_ = 0;
+    int swap_wanted_ = -1;      // the family asked for while the menu ducks under; -1: no swap
+    double swap_asked_at_ = 0;  // seconds, the system interface's clock
+    bool swap_told_ = false;    // the program has been told (once the strip is out of sight)
+    void StepSwap(const Snapshot& snapshot);
+    void ResetHighlights();
     void PlaceHighlight(const char* seg_id, const char* hl_id, const char* glow_id, int chosen_index, bool show_any, float cache[2]);
     bool pointer_shown_ = false;
     bool frosted_ = false;

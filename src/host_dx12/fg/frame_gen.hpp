@@ -79,6 +79,7 @@ struct RuntimeFile { char path[260]; char version[32]; bool loaded; };
 RuntimeFile GetRuntimeFile();
 constexpr uint32_t kNeededMajor = 310, kNeededMinor = 9; // driver-store 310.2.1 fails (Backbuffer extent)
 bool WantsInputs(); // enabled, runtime present, not latched
+bool Holding();     // something made on a device is still held (released by Shutdown)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
 // Publish recorded inputs only after their actual queue submission. Nested
 // inside NR's submission wrapper; its small input lock never calls into NR.

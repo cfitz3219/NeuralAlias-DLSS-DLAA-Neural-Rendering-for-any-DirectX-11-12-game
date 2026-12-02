@@ -237,6 +237,7 @@ bool Start(Session& s, ID3D11Device* native)
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     s.companion = dlaa_remote::Wanted();
+    dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path)) return false;
     s.native = native;
     return true;
@@ -1526,7 +1527,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (evaluated && s.last_world_level && s.last_world_level != frame.world_level)
             dlss::ReleaseView(kNativeView + 0x100 + s.last_world_level);
         if (s.fold_release_view_after) { dlss::ReleaseView(s.fold_release_view_after); s.fold_release_view_after = 0; }
-        if (!evaluated && fold_shown != na::fold::Mode::Off && !s.companion) {
+        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        if (!evaluated && fold_shown != na::fold::Mode::Off && !s.companion && !dlss::UpscalerSwitchPending()) {
             s.fold.hand.Refuse(fold_shown);
             g_fold_status.Why("fold11", "DLSS did not accept the folded picture");
             na::eventlog::Emit("fold11", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",

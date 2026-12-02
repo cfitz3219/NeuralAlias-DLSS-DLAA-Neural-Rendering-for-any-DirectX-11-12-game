@@ -524,7 +524,14 @@ bool HasRuntime() { return dlss::UsingFsr316() ? dlss::Fsr316GenerationAvailable
 bool WantsInputs()
 {
     return na::settings::EffectsReady() && HasRuntime() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 &&
-           !g.latched.load(std::memory_order_acquire);
+           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire);
+}
+// DLSS | FSR 3.1: Frame Generation still has a device's worth of things made with the family in use
+// (its feature or context, its copies). Shutdown lets them go.
+bool Holding()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.device != nullptr;
 }
 
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
@@ -710,7 +717,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
                   ID3D12Resource* const* outputs, uint32_t capacity)
 {
     const na::settings::Settings& st = na::settings::Get();
-    if (!na::settings::EffectsReady() || !st.fg_enabled.load(std::memory_order_relaxed)) {
+    if (!na::settings::EffectsReady() || !st.fg_enabled.load(std::memory_order_relaxed) || dlss::UpscalerSwitchPending()) {
         g.active.store(0, std::memory_order_release);
         return 0;
     }

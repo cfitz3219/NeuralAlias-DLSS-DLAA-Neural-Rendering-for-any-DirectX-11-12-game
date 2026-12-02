@@ -26,9 +26,9 @@ struct Api {
     PfnFfxDispatch dispatch{};
 };
 
-Api load(const wchar_t* file)
+// AMD's files are looked for beside this module only, even when the game or another plugin ships FSR.
+std::wstring beside(const wchar_t* file)
 {
-    // Resolve from this module even when the game or another plugin ships FSR.
     static const int anchor = 0;
     HMODULE host{};
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -42,6 +42,13 @@ Api load(const wchar_t* file)
     full.resize(end + 1);
     full += L"fsr316\\";
     full += file;
+    return full;
+}
+
+Api load(const wchar_t* file)
+{
+    const std::wstring full = beside(file);
+    if (full.empty()) return {};
     HMODULE module = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) return {};
     Api api{};
@@ -114,14 +121,28 @@ bool hardware(ID3D12Device* d)
 }
 struct History { ffxContext ctx{}; Clock::time_point last{}; };
 }
-bool SelectFor(ID3D12Device* device)
+bool Installed()
+{
+    const std::wstring file = beside(L"amd_fidelityfx_upscaler_dx12.dll");
+    if (file.empty()) return false;
+    const DWORD attributes = GetFileAttributesW(file.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+bool Card(ID3D12Device* device, bool* nvidia, bool* software)
 {
     ComPtr<IDXGIFactory4> factory;
     ComPtr<IDXGIAdapter1> adapter;
     DXGI_ADAPTER_DESC1 desc{};
-    return device && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
-           SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
-           SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && desc.VendorId != 0x10de;
+    if (!device || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) || FAILED(adapter->GetDesc1(&desc))) return false;
+    if (nvidia) *nvidia = desc.VendorId == 0x10de;
+    if (software) *software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+    return true;
+}
+bool SelectFor(ID3D12Device* device)
+{
+    bool nvidia = false, software = false;
+    return Card(device, &nvidia, &software) && !software && !nvidia;
 }
 bool ProbeUpscale(ID3D12Device* d)
 {

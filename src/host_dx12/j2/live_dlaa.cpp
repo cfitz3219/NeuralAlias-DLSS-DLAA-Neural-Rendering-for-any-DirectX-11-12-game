@@ -3083,6 +3083,7 @@ bool dlss_on()
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
+    na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     {
         static unsigned said = 0;
@@ -6154,7 +6155,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
         // frame the new one is shown, and the next mode's feature is started now, right after this Evaluate.
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
-        if (!evaluated && fold_shown != na::fold::Mode::Off) {
+        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        if (!evaluated && fold_shown != na::fold::Mode::Off && !na::dlss::UpscalerSwitchPending()) {
             g_fold.pass.hand.Refuse(fold_shown);
             fold_why("DLSS did not accept the folded picture");
             na::eventlog::Emit("fold", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",

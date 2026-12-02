@@ -960,6 +960,24 @@ void DrawLiveDlaa()
             na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     }
     EndRow();
+    if (const na::dlss::UpscalerMenu choice = na::dlss::GetUpscalerMenu(); choice.offered) {
+        // DLSS | FSR 3.1, the same choice as the glass menu's More (one control per setting; no restart). A family
+        // that cannot be used here stays in the list and cannot be chosen.
+        const char* kFamilies[] = {"DLSS", "FSR 3.1"};
+        const bool offered[] = {choice.dlss_offered, choice.fsr_offered};
+        const int family = choice.family == na::upscaler::Family::Fsr ? 1 : 0;
+        BeginRow("Upscaler", choice.pending ? "Changing: waiting for the graphics card to finish the frames already given."
+                 : !choice.fsr_offered ? "FSR 3.1 was not installed for this game." : !choice.dlss_offered ? "DLSS needs an NVIDIA graphics card."
+                 : "NVIDIA DLSS or AMD FSR 3.1 rebuilds the picture. Changes while the game runs.", S(300));
+        ImGui::SetNextItemWidth(S(150));
+        if (ImGui::BeginCombo("##j2family", kFamilies[family])) {
+            for (int i = 0; i < 2; ++i)
+                if (ImGui::Selectable(kFamilies[i], i == family, offered[i] ? 0 : ImGuiSelectableFlags_Disabled) && offered[i] && i != family)
+                    na::present::SetUpscalerFamily(static_cast<uint32_t>(i));
+            ImGui::EndCombo();
+        }
+        EndRow();
+    }
     {
         // DLSS level, one control on both routes. First choice on every level: the game's own 3D picture drawn
         // small (native DX11 route; the true Quality / Balanced / Performance render sizes), which the Referee

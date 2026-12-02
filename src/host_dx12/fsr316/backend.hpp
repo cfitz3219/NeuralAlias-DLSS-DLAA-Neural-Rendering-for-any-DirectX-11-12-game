@@ -6,6 +6,11 @@
 namespace na::fsr316 {
 // AMD's signed x64 effect libraries live in fsr316/ beside the host module.
 // The DX11 bridge passes its same-adapter DX12 device to these same functions.
+// AMD's upscaler file is in fsr316/ (the installer's FSR 3.1 choice put it there). Loads nothing.
+bool Installed();
+// The card `device` draws on. False when it cannot be asked.
+bool Card(ID3D12Device* device, bool* nvidia, bool* software);
+// The card-only choice (no player's choice): FSR on a hardware card that is not NVIDIA's.
 bool SelectFor(ID3D12Device* device);
 bool ProbeUpscale(ID3D12Device* device);
 bool ProbeGeneration(ID3D12Device* device);

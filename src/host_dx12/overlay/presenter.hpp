@@ -127,6 +127,10 @@ using MenuFn = void (*)(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Res
 // that frame shows no generated picture (never a warped HUD).
 void SetLiveFrameGeneration(bool on);
 bool LiveFrameGeneration();
+// "DLSS | FSR 3.1" (More; both APIs): the upscaler family asked for, 0 DLSS / 1 FSR 3.1 (core/upscaler_choice.hpp).
+// The one place both Home menus set it. No restart: the choice is stored for this game and the program switches
+// once the graphics card has finished the old family's frames; Frame Generation and Neural Rendering let go first.
+void SetUpscalerFamily(uint32_t stored);
 // "Frame Gen Models" (Route B, both APIs): Fast (na::fglive::kModelFast, NVIDIA's model C) or Quality
 // (kModelQuality, model B). The one place both Home menus set it. No restart: the choice is stored for this
 // game, the request is written off the caller's thread, and NVIDIA's feature is then made again while real

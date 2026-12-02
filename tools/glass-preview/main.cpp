@@ -161,6 +161,18 @@ int main(int argc, char** argv)
     actions.set_frame_generation = [](int n) { std::fprintf(stderr, "action: frame generation %d\n", n); g_snap->fg_count = n; };
     actions.set_frame_gen_model = [](int m) { std::fprintf(stderr, "action: frame gen model %d\n", m); g_snap->fg_model = m; };
     actions.set_lod = [](int v) { g_snap->lod_x100 = v; };
+    snap.upscaler_offered = true;
+    // As the program answers: the other family's own controls (FSR 3.1 has no x3, no models, no Neural Rendering).
+    actions.set_upscaler = [](int family) {
+        std::fprintf(stderr, "action: upscaler %d\n", family);
+        const bool fsr = family == 1;
+        g_snap->upscaler = family;
+        g_snap->levels[0].name = fsr ? "Native AA" : "DLAA";
+        g_snap->nr_offered = !fsr;
+        if (fsr && g_snap->fg_count > 1) g_snap->fg_count = 1;
+        g_snap->word = g_snap->level == 0 ? (fsr ? "FSR Native AA" : "DLAA") : "Upscaled";
+        for (auto& r : g_snap->debug_diagnose) if (r.id == 4) r.label = fsr ? "Show what FSR is given" : "Show what DLAA is given";
+    };
     actions.debug = [](int id) { std::fprintf(stderr, "action: debug %d\n", id); };
     actions.set_enabled = [](bool on) { std::fprintf(stderr, "action: enabled %d\n", on); g_snap->enabled = on; };
 
@@ -196,6 +208,8 @@ int main(int argc, char** argv)
         if (step == "open") { view.Opened(); frame(); }
         else if (step == "more") view.SetMoreOpen(!view.MoreOpen());
         else if (step == "fg") snap.fg_count = (snap.fg_count + 1) % 3;
+        else if (step == "fsr_installed") snap.fsr_offered = true;   // AMD's files are beside NeuralAlias
+        else if (step == "no_dlss") snap.dlss_offered = false;       // a card that is not NVIDIA's
         else if (step == "tab") { context->ProcessKeyDown(Rml::Input::KI_TAB, 0); context->ProcessKeyUp(Rml::Input::KI_TAB, 0); }
         else if (step == "right") { context->ProcessKeyDown(Rml::Input::KI_RIGHT, 0); context->ProcessKeyUp(Rml::Input::KI_RIGHT, 0); }
         else if (step == "enter") { context->ProcessKeyDown(Rml::Input::KI_RETURN, 0); context->ProcessKeyUp(Rml::Input::KI_RETURN, 0); }

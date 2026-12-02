@@ -297,6 +297,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="shadow"/><div class="frost"/><div class="glass"/>
 				<div class="body">
 					<h4>PICTURE DETAIL</h4>
+					<div class="rowl" data-if="upscaler_offered"><span>Upscaler</span>
+						<div class="seg small" id="upseg">
+							<div class="hlglow" id="uphlglow"/><div class="hl" id="uphl"/>
+							<div class="opt" data-class-on="upscaler == 0" data-class-na="!dlss_offered" data-event-click="set_upscaler(0)">DLSS</div>
+							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
+						</div>
+					</div>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
 								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
@@ -305,7 +312,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
-					<div class="rowl" data-if="fg_offered"><span>Frame Gen Models</span>
+					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Models</span>
 						<div class="seg small" id="fmseg">
 							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
 							<div class="opt" data-class-on="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
@@ -380,7 +387,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="hlglow" id="fghlglow"/><div class="hl" id="fghl"/>
 					<div class="opt" data-class-on="fg_count == 0" data-event-click="set_fg(0)">Off</div>
 					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
-					<div class="opt" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
+					<div class="opt" data-if="!fsr" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
 				</div>
 			</div>
 			<div class="c stg d4" data-if="nr_offered">
