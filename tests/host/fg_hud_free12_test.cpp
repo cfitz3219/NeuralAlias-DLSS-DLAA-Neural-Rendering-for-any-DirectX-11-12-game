@@ -53,6 +53,9 @@ float4 ps(float4 p : SV_Position) : SV_Target {
 const D3D12_RECT kHud[6] = {{8, 6, 50, 20}, {60, 10, 120, 24}, {20, 40, 70, 60}, {90, 50, 150, 70}, {5, 75, 40, 90}, {100, 78, 155, 92}};
 const float kHudColor[6][4] = {{0.9f, 0.8f, 0.1f, 0.6f}, {0.1f, 0.9f, 0.3f, 0.5f}, {1, 1, 1, 0.8f}, {0.8f, 0.2f, 0.2f, 0.7f}, {0.2f, 0.4f, 0.9f, 0.6f}, {1, 0.5f, 0, 0.9f}};
 
+// The layers case: the same six interface draws at a HUD's real share of the screen (about 8%; the big rectangles
+// above cover 32% of this small picture, more than the search accepts as an interface).
+const D3D12_RECT kHudSmall[6] = {{8, 6, 28, 16}, {60, 10, 80, 20}, {20, 40, 40, 50}, {90, 50, 110, 60}, {5, 75, 25, 85}, {100, 78, 120, 88}};
 const float kVignette[4] = {0.0f, 0.0f, 0.0f, 0.35f}, kTint[4] = {0.6f, 0.1f, 0.1f, 0.25f};
 
 struct K { float color[4]; uint32_t mode; uint32_t pad[3]; };
@@ -221,7 +224,7 @@ int main(int argc, char** argv)
             draw(l, alpha.Get(), glow, 0, nullptr); draw(l, alpha.Get(), glow, 0, &kHud[2]); // a blended effect first: an earlier copy point that must not be the one used
             draw(l, opaque.Get(), nullptr, 1, nullptr);                                      // the picture's finishing pass into the one picture
             if (layers) { draw(l, alpha.Get(), kVignette, 0, nullptr); draw(l, alpha.Get(), kTint, 0, nullptr); } // full-screen layers open the interface run
-            for (int i = 0; i < 6; ++i) draw(l, alpha.Get(), kHudColor[i], 0, &kHud[i]);     // the interface over it, in the same picture
+            for (int i = 0; i < 6; ++i) draw(l, alpha.Get(), kHudColor[i], 0, layers ? &kHudSmall[i] : &kHud[i]); // the interface over it, in the same picture
             auto br = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             l->ResourceBarrier(1, &br);
             setup(l, rtv_at(0));
@@ -300,6 +303,7 @@ int main(int argc, char** argv)
         std::printf("  HUD-free == picture without interface: %zu differing bytes; interface pixels %zu, wrong after the paste %zu\n", differ, hud, wrong);
         CHECK(differ == 0);
         CHECK(hud > 500 && wrong == 0);
+        if (layers) CHECK(hud < size_t(W) * H / 4);
     }
     {   // Judged on the picture: only the third variant is judged. A layer over most of the screen wherever the copy is
         // taken is searched through and then dropped; the next present forgets the picture.
