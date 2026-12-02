@@ -101,7 +101,7 @@ void Commit()
     na::eventlog::Emit("glass_menu", "action=sharpness value=%u", na::settings::Get().j2_sharpness.load());
 }
 
-void SetFrameGeneration(int generated) { na::fg::SetLiveChoice(generated > 0 ? static_cast<uint32_t>(generated) : 0u); }
+void SetFrameGeneration(int generated) { na::present::SetFrameGeneration(generated > 0 ? static_cast<uint32_t>(generated) : 0u); }
 void SetUpscaler(int family)
 {
     na::present::SetUpscalerFamily(family == 1 ? 1u : 0u);

@@ -264,4 +264,14 @@ int main() { return test::run({
         // The default stays the proven linear FP16 rule.
         CHECK(HudPixel(dark, dark2) == HudPixel(dark, dark2, kPictureLinear));
     }},
+    {"turning Frame Generation on selects Fast when no model was chosen for the game", [] {
+        using namespace na::fglive;
+        CHECK(ModelToAskWhenTurnedOn(1, kModelNotChosen, true) == kModelFast); // x2
+        CHECK(ModelToAskWhenTurnedOn(2, kModelNotChosen, true) == kModelFast); // x3
+        CHECK(ModelToAskWhenTurnedOn(1, 7, true) == kModelFast);               // an unknown stored value counts as not chosen
+        CHECK(ModelToAskWhenTurnedOn(1, kModelQuality, true) == kModelNotChosen); // the player's choice stays
+        CHECK(ModelToAskWhenTurnedOn(2, kModelFast, true) == kModelNotChosen);    // nothing to ask again
+        CHECK(ModelToAskWhenTurnedOn(0, kModelNotChosen, true) == kModelNotChosen); // Off asks nothing
+        CHECK(ModelToAskWhenTurnedOn(1, kModelNotChosen, false) == kModelNotChosen); // FSR 3.1 has no NVIDIA model
+    }},
 }); }

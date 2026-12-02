@@ -249,6 +249,8 @@ struct Chain {
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
     ULONGLONG live_off_since = 0;             // x2 turned Off at this tick with its textures still held (0: not)
+    ULONGLONG regrow_since = 0;               // another count or model was chosen at this tick and the release is still waiting (0: not)
+    bool regrow_said = false;                 // the log already said what that release waits for
     ComPtr<ID3D12QueryHeap> off_queries;      // 2 per slot: before / after the Off path's copy (presentation queue)
     ComPtr<ID3D12Resource> off_readback;
     HANDLE queried_latency_handle = nullptr; // diagnostics: query only, never wait/signal
@@ -829,7 +831,7 @@ void prepare_live_locked(Chain& c)
 // that used x2 (the caller checked): its textures and NVIDIA's Frame Generation feature are released.
 // Turning x2 on again prepares them anew off the game's thread (prepare_live_locked) while Off stays on
 // screen; the menu says "x2 preparing" meanwhile.
-void release_live_locked(Chain& c)
+void release_live_locked(Chain& c, const char* why_now = nullptr)
 {
     c.live_ready.store(false, std::memory_order_release);
     c.live_interps = 0;
@@ -848,9 +850,10 @@ void release_live_locked(Chain& c)
     fg::Shutdown(); // the GPU is done with it (checked by the caller); it is made again when x2 is next on
     g_extra_mb.store(0);
     set_live_text(g_prepare_text, "Frame Generation preparing: its graphics memory is being made for the chosen count.");
-    na::vram::Set("x2_textures", 0, "x2 has been off for a few seconds: its textures are released");
-    na::eventlog::Emit("fg_live", "x2 off for %u s: textures and the Frame Generation feature released (they are made again when x2 is on)",
-                       static_cast<unsigned>(kLiveReleaseAfterMs / 1000));
+    na::vram::Set("x2_textures", 0, why_now ? "Frame Generation's textures are released to be made again" : "x2 has been off for a few seconds: its textures are released");
+    if (why_now) na::eventlog::Emit("fg_live", "%s: textures and the Frame Generation feature released once the graphics card finished the lists using them; they are made again now", why_now);
+    else na::eventlog::Emit("fg_live", "x2 off for %u s: textures and the Frame Generation feature released (they are made again when x2 is on)",
+                            static_cast<unsigned>(kLiveReleaseAfterMs / 1000));
 }
 
 // Copies `tex` into the real current back buffer and presents. `state` is
@@ -1526,6 +1529,17 @@ void SetFrameGenModel(uint32_t model)
     g_model_state.store(1);
     g_model_remake.store(1, std::memory_order_release);
 }
+void SetFrameGeneration(uint32_t generated)
+{
+    na::fg::SetLiveChoice(generated);
+    na::settings::Settings& st = na::settings::Get();
+    const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
+    const uint32_t ask = na::fglive::ModelToAskWhenTurnedOn(generated, st.fg_model.load(), nvidia);
+    if (ask) {
+        na::eventlog::Emit("fg_model", "Frame Generation turned on with no model chosen for this game: %s selected by itself", na::fglive::ModelLabel(ask));
+        SetFrameGenModel(ask);
+    }
+}
 FrameGenModel GetFrameGenModel()
 {
     FrameGenModel m;
@@ -1950,6 +1964,24 @@ HRESULT Present(const PresentArgs& a)
             }
         }
         const bool regrow = fg_on && ready && (model_now || na::fglive::TexturesNeedRemake(live_wanted(), c->live_interps));
+        // The game's side keeps recording Frame Generation's input copies while it is on. They are released below,
+        // so recording is held first and the release waits until the graphics card finished the last list that
+        // used them (CK3 0cd3a02b, 2026-12-01: choosing a model released them under a list still running; the
+        // graphics card stopped with a memory fault and the device was removed).
+        fg::HoldInputs(regrow);
+        uint32_t inputs_unsubmitted = 0;
+        const bool inputs_quiet = !regrow || fg::InputsQuiet(&inputs_unsubmitted);
+        if (!regrow) c->regrow_since = 0;
+        else {
+            const ULONGLONG now_ms = GetTickCount64();
+            if (!c->regrow_since) { c->regrow_since = now_ms; c->regrow_said = false; }
+            else if (!inputs_quiet && !c->regrow_said && now_ms - c->regrow_since >= 2000) {
+                c->regrow_said = true;
+                na::eventlog::Emit("fg_live", "still waiting before Frame Generation's memory is made again: %s (unsubmitted lists=%u); real frames are shown meanwhile",
+                                   inputs_unsubmitted ? "a list holding its depth and motion copies was recorded but not submitted yet"
+                                                      : "the graphics card has not finished the last list using its depth and motion copies", inputs_unsubmitted);
+            }
+        }
         if (regrow) {
             fg::NotePaused(model_now ? "Frame Generation preparing: changing its model; real frames are shown meanwhile."
                                      : "Frame Generation preparing: graphics memory for the new count; real frames are shown meanwhile.");
@@ -1962,17 +1994,17 @@ HRESULT Present(const PresentArgs& a)
         // x2 Off: its textures and NVIDIA's feature are given back a few seconds later (switching back and forth
         // quickly does not make them again each time), once the presenter thread is idle and the GPU has finished
         // every frame that used them. Nothing waits here: if anything is still running, the next frame looks again.
-        if (family_switch && !ready && !c->worker_owner && backlog_now == 0 && !c->live_prep.joinable() && fg::Holding() &&
+        if (family_switch && !ready && !c->worker_owner && backlog_now == 0 && !c->live_prep.joinable() && fg::Holding() && fg::InputsQuiet() &&
             wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0))
             fg::Shutdown(); // no textures, but the inputs' copies (or a refused earlier release) are still held
         if (fg_on || c->worker_owner || !ready) c->live_off_since = 0;
         else {
             const ULONGLONG now_ms = GetTickCount64();
             if (!c->live_off_since) c->live_off_since = now_ms;
-            else if ((regrow || family_switch || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && backlog_now == 0 && !c->live_prep.joinable() &&
+            else if ((regrow || family_switch || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && fg::InputsQuiet() && backlog_now == 0 && !c->live_prep.joinable() &&
                      wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0)) {
                 const auto lv_before = g_model_remake.load(std::memory_order_acquire);
-                release_live_locked(*c);
+                release_live_locked(*c, regrow ? (model_now ? "another model was chosen" : "another count was chosen") : family_switch ? "DLSS or FSR 3.1 was chosen" : nullptr);
                 c->live_off_since = 0;
                 if (lv_before && model_step() == na::fglive::ModelStep::Remake) { // Off counts too: the feature is gone, the next one uses the request
                     g_model_remake.store(0, std::memory_order_release);

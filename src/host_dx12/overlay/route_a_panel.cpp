@@ -1490,7 +1490,7 @@ static void DrawLiveFrameGeneration()
     const bool waiting = !can && std::strstr(why, "waiting for DLSS") != nullptr;
     ImGui::BeginDisabled(!can && !on && !waiting);
     if (choice >= offered) choice = offered - 1;
-    if (Combo("fglive", &choice, kItems, offered, DropdownWidth())) na::fg::SetLiveChoice(static_cast<uint32_t>(choice));
+    if (Combo("fglive", &choice, kItems, offered, DropdownWidth())) na::present::SetFrameGeneration(static_cast<uint32_t>(choice));
     ImGui::EndDisabled();
     EndRow();
     if (offered < static_cast<int>(na::fglive::kChoices)) Hint("x3 is not offered: this graphics card's Frame Generation makes one extra picture per frame at most.");

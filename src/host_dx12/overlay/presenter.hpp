@@ -137,6 +137,9 @@ void SetUpscalerFamily(uint32_t stored);
 // frames only are shown. Which model NVIDIA's runtime really runs is its own answer and cannot be read back;
 // the log says what was asked and the graphics-card time per generated picture before and after.
 void SetFrameGenModel(uint32_t model);
+// Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
+// Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
+void SetFrameGeneration(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
     uint32_t state = 0;    // 0 nothing asked, 1 being applied, 2 asked and feature remade, 3 refused

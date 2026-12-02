@@ -75,6 +75,12 @@ struct State {
     InputReceipt pending[16], ready;
     ComPtr<ID3D12Resource> recording_depth, recording_motion;
     std::atomic<uint32_t> pending_count{0};
+    // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
+    // are released while the game keeps running (another count or model chosen), recording is held and this
+    // fence, signalled behind every submitted input list, says when the graphics card has finished the last one.
+    std::atomic<uint32_t> inputs_held{0};
+    ComPtr<ID3D12Fence> input_fence; // guarded by input_m
+    uint64_t input_fence_value = 0;
     std::atomic<uint64_t> inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
     // Feature.
     void* params = nullptr;
@@ -524,7 +530,16 @@ bool HasRuntime() { return dlss::UsingFsr316() ? dlss::Fsr316GenerationAvailable
 bool WantsInputs()
 {
     return na::settings::EffectsReady() && HasRuntime() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 &&
-           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire);
+           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire) && !g.inputs_held.load(std::memory_order_acquire);
+}
+void HoldInputs(bool hold) { g.inputs_held.store(hold ? 1u : 0u, std::memory_order_release); }
+bool InputsQuiet(uint32_t* unsubmitted)
+{
+    std::lock_guard<std::mutex> inputs(g.input_m);
+    const uint32_t waiting = g.pending_count.load(std::memory_order_acquire);
+    if (unsubmitted) *unsubmitted = waiting;
+    if (waiting) return false; // recorded on a list that has not been submitted yet
+    return !g.input_fence || g.input_fence->GetCompletedValue() >= g.input_fence_value; // a removed device answers UINT64_MAX
 }
 // DLSS | FSR 3.1: Frame Generation still has a device's worth of things made with the family in use
 // (its feature or context, its copies). Shutdown lets them go.
@@ -640,6 +655,14 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g.inputs_submitted.fetch_add(1, std::memory_order_relaxed);
         milestone("inputs submitted with the game's list", true, nullptr);
     }
+    // Behind the list that reads and writes the input copies: when this value completes, the graphics card no
+    // longer uses them (InputsQuiet). A queue that cannot be signalled leaves the copies counted as in use.
+    if (!g.input_fence) {
+        ComPtr<ID3D12Device> dev;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&dev)))) dev->CreateFence(g.input_fence_value, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.input_fence));
+    }
+    ++g.input_fence_value;
+    if (g.input_fence) queue->Signal(g.input_fence.Get(), g.input_fence_value);
 }
 
 uint32_t ChooseCount(float base_frame_ms, float target_fps, uint32_t max_count, uint32_t previous)
@@ -974,6 +997,8 @@ void Shutdown()
     for (auto& p : g.pending) p = {};
     g.ready = {};
     g.pending_count.store(0);
+    g.input_fence.Reset();
+    g.input_fence_value = 0;
     g.device.Reset();
     g.have_inputs = 0;
     g.inputs_fresh = 0;

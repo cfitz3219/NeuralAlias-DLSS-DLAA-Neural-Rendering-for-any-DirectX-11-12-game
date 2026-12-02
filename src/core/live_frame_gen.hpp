@@ -63,6 +63,12 @@ constexpr uint32_t kModelNotChosen = 0, kModelQuality = 2, kModelFast = 3;
 inline uint32_t ModelFromStored(uint32_t stored) { return stored == kModelQuality || stored == kModelFast ? stored : kModelNotChosen; }
 inline const char* ModelLabel(uint32_t model) { return model == kModelFast ? "Fast" : model == kModelQuality ? "Quality" : "NVIDIA default"; }
 inline char ModelLetter(uint32_t model) { return model == kModelFast ? 'C' : model == kModelQuality ? 'B' : '-'; }
+// Cort's rule (2026-12-01): turning x2 or x3 on selects Fast by itself when no model was chosen yet for
+// this game. A model the player chose stays. Returns the model to ask for, or kModelNotChosen = ask nothing.
+inline uint32_t ModelToAskWhenTurnedOn(uint32_t generated, uint32_t stored_model, bool nvidia_family)
+{
+    return generated > 0 && nvidia_family && ModelFromStored(stored_model) == kModelNotChosen ? kModelFast : kModelNotChosen;
+}
 // A model change is applied with no restart: once the request is stored, NVIDIA's feature is made
 // again while real frames only are shown. Nothing is remade when the store failed (the old model
 // keeps running and the menu says why) or while the store is still being written.

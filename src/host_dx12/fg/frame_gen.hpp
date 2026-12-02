@@ -79,6 +79,13 @@ struct RuntimeFile { char path[260]; char version[32]; bool loaded; };
 RuntimeFile GetRuntimeFile();
 constexpr uint32_t kNeededMajor = 310, kNeededMinor = 9; // driver-store 310.2.1 fails (Backbuffer extent)
 bool WantsInputs(); // enabled, runtime present, not latched
+// Releasing while the game keeps running (another count or model chosen with Frame Generation on): the
+// depth and motion copies are written by lists the game's side records and submits, so they may not be
+// released on the presenter's word alone. HoldInputs(true) stops new recordings; InputsQuiet() says that
+// every recorded list was submitted and the graphics card finished the last one. Only then Shutdown().
+// `unsubmitted`: how many recorded lists have not been submitted yet (for the log).
+void HoldInputs(bool hold);
+bool InputsQuiet(uint32_t* unsubmitted = nullptr);
 bool Holding();     // something made on a device is still held (released by Shutdown)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
 // Publish recorded inputs only after their actual queue submission. Nested
