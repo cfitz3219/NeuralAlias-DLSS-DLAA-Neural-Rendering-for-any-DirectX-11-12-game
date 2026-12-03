@@ -443,7 +443,7 @@ button{font:inherit;color:inherit}
 .pop.show{cursor:default}
 .win.mm-glass .pop{background:rgba(5,8,7,.55)}
 .pcard.bugcard{width:min(100%,560px);display:flex;flex-direction:column}
-.bugcard .bug{padding:0;gap:14px;max-width:none}
+.bugcard .bug{padding:0;gap:14px;max-width:none;width:100%;margin:0}
 .bugcard .bhead{display:flex;justify-content:space-between;align-items:center}
 .bugcard .bhead h3{margin:0!important}
 .bugcard .bclose{background:none;border:0;color:var(--muted);font-size:24px;line-height:1;cursor:pointer;padding:0 4px}
@@ -580,22 +580,12 @@ button{font:inherit;color:inherit}
             <label class="fld"><span>What happened?</span>
               <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
             <label class="fld"><span>Your email <em>(optional)</em></span>
-              <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email">
-              <small>Only used to reply to you and fix it.</small></label>
-            <div class="sendwith">
-              <b>Sent with your report</b>
-              <ul>
-                <li><span>NeuralAlias logs from the last 24 hours</span><em>3 games · 1.4 MB</em></li>
-                <li><span>Your graphics card and driver</span><em>RTX 5070 Ti · 596.21</em></li>
-                <li><span>The NeuralAlias build in each game</span><em>3e99252</em></li>
-              </ul>
-              <small>Your Windows user name is removed from the logs. Nothing else on your PC is read.</small>
-            </div>
+              <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email"></label>
             <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
           </form>
           <div class="center" id="bug-done" hidden>
             <svg class="big ok" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="32" cy="32" r="22"/><path d="M22 33l7 7 14-15"/></svg>
-            <h2>Thanks. Your report is on its way.</h2>
+            <h2>Thank you! Feedback is always appreciated.</h2>
             <p>Report number <b id="bug-id">NA-4F7K</b></p>
             <div class="pbtns" style="justify-content:center"><button type="button" class="ok" id="bug-again">Close</button></div>
           </div>
