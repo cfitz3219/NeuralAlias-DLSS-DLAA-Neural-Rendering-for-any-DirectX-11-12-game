@@ -1,5 +1,6 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/flow_shaders.hpp"
+#include "host_dx12/j2/flow_shader_entries.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "core/first_setup.hpp"
@@ -188,6 +189,7 @@ void drop_unused_locked(ULONGLONG now){
     }).detach();
 }
 void reason(const char* r){strncpy_s(stats.reason,r,_TRUNCATE);}
+#include "flow_programs_built.inc" // kBuiltPrograms, made by tools/flow_shader_gen.cpp in the build folder
 bool compile_flow_shader(const char* source,size_t bytes,const char* name,const char* entry,ComPtr<ID3DBlob>& result){
     // Fixed source strings and entry point names. Bytecode has no dependency on
     // the device, queue, or extent. Each context still owns its own pipelines.
@@ -205,7 +207,20 @@ bool compile_flow_shader(const char* source,size_t bytes,const char* name,const 
         result=shader.bytes;
         return true;
     }
+    // Compiled when the program was built (flow_shader_entries.hpp): nothing is compiled while a game runs.
+    {const int which=source==na::j2::kCandidateShader?1:source==na::j2::kFlowShader?0:-1;
+     for(const BuiltProgram& built:kBuiltPrograms){
+        if(built.source!=which||std::strcmp(built.name,entry)!=0)continue;
+        if(FAILED(D3DCreateBlob(built.size,&result)))break;
+        memcpy(result->GetBufferPointer(),built.bytes,built.size);
+        cache.push_back({source,entry,result});
+        return true;
+     }}
+    // A program the build step does not know: compiled now, and said, because it costs the first set-up seconds.
+    const ULONGLONG began=GetTickCount64();
     if(FAILED(D3DCompile(source,bytes,name,nullptr,nullptr,entry,"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&result,nullptr)))return false;
+    na::eventlog::Emit("first_setup","motion program %s was not built with the program: compiled now in %llu ms (add it to flow_shader_entries.hpp)",entry,
+                       static_cast<unsigned long long>(GetTickCount64()-began));
     cache.push_back({source,entry,result});
     return true;
 }
