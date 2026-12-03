@@ -19,6 +19,7 @@
 #include "core/referee_selection.hpp"
 #include "core/referee_trial.hpp"
 #include "core/referee_coverage.hpp"
+#include "core/referee_restarts.hpp"
 
 namespace na::referee { struct PlacementScope; }
 namespace na::referee::gpu {
@@ -58,6 +59,9 @@ bool Supported();
 bool Wanted();
 // A provider can reset DLSS history between scheduled samples.
 void NotifyEvaluationReset();
+// Every frame DLSS was given with a restart of its history, once, with the route's reason (core/referee_restarts.hpp).
+// Log `referee_restarts`; other parts read the account on the notice board (core/referee_belief.hpp).
+void NoteRestart(RestartWhy why);
 // In the evaluation's list, after DLSS ran. Returns a token (0: nothing recorded).
 uint32_t Record(ID3D12GraphicsCommandList* list, const Evaluation& e);
 void Submitted(uint32_t token, ID3D12CommandQueue* queue, uint8_t tools = 0, uint8_t applied = 0);

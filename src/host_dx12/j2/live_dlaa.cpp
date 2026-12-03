@@ -5088,9 +5088,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const uint32_t jit_rw = g.jit.frame == g.frame && g.jit.ew ? g.jit.ew : g.rw, jit_rh = g.jit.frame == g.frame && g.jit.eh ? g.jit.eh : g.rh;
     // A projection window changes only the active extent: the working textures keep the
     // scene's size, so no wait for the GPU (a frame drawn into the corner must not skip).
+    bool extent_changed = false; // for the Referee's account of restarts (a game that changes its render size by itself)
     if (g.output && g.color_in && g.w == w && g.h == h && g.ow == ow && g.oh == oh && (g.rw != rw || g.rh != rh) && ow == w && oh == h) {
         g.rw = rw; g.rh = rh;
         g.resume_reset = true; // a new extent restarts DLSS history
+        extent_changed = true;
     }
     const bool resize = !g.output || !g.color_in || g.w != w || g.h != h || g.color_format != cf ||
                         g.rw != rw || g.rh != rh || g.ow != ow || g.oh != oh ||
@@ -5264,6 +5266,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool jitter_switched = !deferred && neural_alias::JitterHistoryChanged(g.jitter_history, jitter_history);
     // Measured motion adds its own resets below for a missing pair or a measured scene cut.
     const bool hist_reset = jitter_switched || (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
+    // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
+    using RestartWhy = na::referee::RestartWhy;
+    RestartWhy restart_why = !hist_reset ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange : resize ? RestartWhy::Size :
+                             extent_changed ? RestartWhy::Extent : g.resume_reset ? RestartWhy::Resume :
+                             measured ? RestartWhy::Gap : RestartWhy::SceneCut;
     pending.measured = measured;
     pending.no_camera = no_camera;
     pending.frame = g.frame;
@@ -5942,7 +5949,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (measured_no_pair) {
         // The first picture of a pair: nothing to measure against yet. DLSS starts a new history on
         // it (a reset needs no motion), and the next frame is measured against it.
-        if (!e.reset) ++g.stats.measured_no_pair;
+        if (!e.reset) { ++g.stats.measured_no_pair; restart_why = RestartWhy::NoPair; }
         g.stats.measured_last_no_pair = pending.compute_flow.no_pair;
         e.reset = true;
     } else if (measured_cut && !e.reset) {
@@ -5950,6 +5957,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // carries the reset. Until now those frames showed their own picture (RecordCutShow below).
         ++g.stats.measured_cut_resets;
         e.reset = true;
+        restart_why = RestartWhy::SceneCut;
         char numbers[256] = "";
         na::j2::compute_flow::FormatCutNumbers(numbers, sizeof numbers);
         na::eventlog::Emit("camera_cut", "api=dx12 frame=%llu verdict=reset_confirmed_by_pictures %s", static_cast<unsigned long long>(g.frame), numbers);
@@ -6064,13 +6072,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g_fold.pass.Collect();
         // This frame's scene was drawn in blocks only if that was asked for before its draws were recorded.
         const bool coarse = g_fold.rate_set != 0 && g.frame > g_fold.rate_frame;
-        if (step.show_reset) e.reset = true;
+        if (step.show_reset) {
+            if (!e.reset) restart_why = RestartWhy::Level;
+            e.reset = true;
+        }
         // Sampled motion holds only the kept pixels of the level decided before this point. Should the
         // screen not show that level after all (refused, or its planes were made again), this frame has no
         // usable motion: DLSS restarts its history on it (a reset needs no motion), and the log says so.
         const bool sampled_ok = sampled_mode != Mode::Off && step.show == sampled_mode &&
                                 g_fold.pass.PlanesFor(sampled_mode).motion.Get() == sampled_motion;
         if (sampled_mode != Mode::Off && !sampled_ok) {
+            if (!e.reset) restart_why = RestartWhy::Motion;
             e.reset = true;
             na::eventlog::Emit("fold", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(g.frame), na::fold::Name(step.show));
@@ -6146,6 +6158,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     if (evaluated) e.reset = history_reset;
     pending.reset = e.reset;
+    // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
+    // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
+    if (evaluated && e.reset) na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
     if (evaluated && g_live_fg.load(std::memory_order_relaxed) && na::fg::WantsInputs()) {
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.

@@ -876,6 +876,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                                                    frame.raster.applied, debug_jitter);
     const bool jitter_switched = neural_alias::JitterHistoryChanged(s.jitter_history, jitter_history);
     reset_history |= jitter_switched || s.last_world_level != frame.world_level;
+    // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
+    using RestartWhy = referee::RestartWhy;
+    RestartWhy restart_why = !reset_history ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange :
+                             s.last_world_level != frame.world_level ? RestartWhy::Level :
+                             !measured && cam.camera_cut ? RestartWhy::SceneCut :
+                             (measured ? frame.scene_changed : frame.selection_changed) ? RestartWhy::SceneChanged : RestartWhy::Gap;
+    bool restart_noted = false;
     // Sampled motion (as on DX12): while a folded level is settled on screen and nothing else needs the
     // whole motion field, the per-pixel passes decide only the pixel that level keeps of each block,
     // written straight into its folded motion plane.
@@ -1088,6 +1095,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                     // A scene cut measured on an earlier pair, learned without waiting on the GPU:
                     // this frame carries the reset. Until then those frames showed their own picture.
                     reset_history = true;
+                    restart_why = RestartWhy::SceneCut;
                     resets_measured_cut.fetch_add(1, std::memory_order_relaxed);
                     char numbers[256] = "";
                     j2::compute_flow::FormatCutNumbers(numbers, sizeof numbers);
@@ -1098,7 +1106,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 // The first picture of a pair: nothing to measure against yet. DLSS starts a new
                 // history on it (a reset needs no motion), and the next frame is measured against it.
                 last_no_pair.store(flow.no_pair, std::memory_order_relaxed);
-                if (!reset_history) resets_no_pair.fetch_add(1, std::memory_order_relaxed);
+                if (!reset_history) {
+                    resets_no_pair.fetch_add(1, std::memory_order_relaxed);
+                    restart_why = RestartWhy::NoPair;
+                }
                 reset_history = true;
             }
         } else {
@@ -1340,6 +1351,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto previous = s.fold.hand.shown;
         if (s.fold.hand.Begin(na::fold::Mode::Off, false, true).switched) {
             s.fold_release_view_after = kFoldView + static_cast<uint64_t>(previous);
+            if (!eval.reset) restart_why = RestartWhy::Level;
             eval.reset = true;
         }
         s.fold_next = na::fold::Mode::Off;
@@ -1435,11 +1447,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         s.fold.Collect();
         fold_log_frame = step.prepare != Mode::Off || step.switched;
         const bool coarse = g_fold_rate.load(std::memory_order_relaxed) != 0 && frame.frame > s.fold_rate_frame;
-        if (step.show_reset) eval.reset = true;
+        if (step.show_reset) {
+            if (!eval.reset) restart_why = RestartWhy::Level;
+            eval.reset = true;
+        }
         // Sampled motion holds only the kept pixels of the level decided before this point. Should the screen
         // not show that level after all, this frame has no usable motion: DLSS restarts its history on it.
         const bool sampled_ok = sampled_mode != Mode::Off && step.show == sampled_mode && s.fold.PlanesFor(sampled_mode).motion.Get() == sampled_motion;
         if (sampled_mode != Mode::Off && !sampled_ok) {
+            if (!eval.reset) restart_why = RestartWhy::Motion;
             eval.reset = true;
             na::eventlog::Emit("fold11", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(frame.frame), na::fold::Name(step.show));
@@ -1633,6 +1649,11 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     } else if (evaluated && eval.reset) {
         referee::gpu::NotifyEvaluationReset();
     }
+    // The Referee's account: once for every frame DLSS was given with a restart (as on the DX12 route).
+    if (evaluated && eval.reset) {
+        referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+        restart_noted = true;
+    }
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
@@ -1762,6 +1783,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // when DLSS did not: it returns the shared images to their resting state.
         dlaa_remote::Handoff sent;
         evaluated = dlaa_remote::Evaluate(rf, &sent);
+        if (evaluated && eval.reset && !restart_noted) // the companion's frames count the same
+            referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
         // Gap audit 2026-11-21 item 12: the Referee judges a companion frame only when the
         // prepared inputs, the companion's result and (through the present result that the
         // capture already waits for) the accepted screen are the same frame.

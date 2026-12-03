@@ -129,6 +129,10 @@ struct State {
     const void* coverage_carry_source[2]{};
     std::atomic<uint32_t> kind_traits{0};
     ULONGLONG kind_logged_at = 0;
+    // Part 11: how often DLSS's history restarts on this game, and why (both routes report here).
+    na::referee::RestartLedger restarts;
+    ULONGLONG restarts_logged_at = 0;
+    std::atomic<bool> restarts_stale{false}; // the Referee was switched off: the account starts again
     bool kind_seeded = false;
     struct JitterControl {
         const void* source = nullptr;
@@ -1375,6 +1379,29 @@ bool Supported()
 #endif
 }
 
+// With g.m held: a window of the restart account closed.
+static void restarts_closed_locked(ULONGLONG now)
+{
+    const auto& w = g.restarts.Last();
+    na::referee::belief::PublishRestarts(w.per_minute, g.restarts.Storm(), g.restarts.StormLead());
+    // Said when a storm starts or ends, and once a minute while there is anything to say.
+    if (g.restarts.StormChanged() || ((w.total || g.restarts.Storm()) && now - g.restarts_logged_at >= 60000)) {
+        char line[640];
+        g.restarts.Format(line, sizeof line);
+        na::eventlog::Emit("referee_restarts", "%s changed=%d", line, g.restarts.StormChanged() ? 1 : 0);
+        g.restarts_logged_at = now;
+    }
+}
+
+void NoteRestart(RestartWhy why)
+{
+    if (!enabled()) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    const ULONGLONG now = GetTickCount64();
+    if (g.restarts_stale.exchange(false, std::memory_order_acq_rel)) g.restarts.Clear();
+    if (g.restarts.Note(why, now)) restarts_closed_locked(now);
+}
+
 void NotifyEvaluationReset()
 {
     if (!enabled()) return;
@@ -1386,6 +1413,7 @@ bool Wanted()
 {
     if (!enabled()) {
         na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
+        g.restarts_stale.store(true, std::memory_order_release);
         if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
             for (unsigned i = 0; i < g.jitter_controls.size(); ++i) remember_coverage(i);
@@ -1399,6 +1427,11 @@ bool Wanted()
     std::lock_guard<std::mutex> lock(g.m);
     watchdog();
     maintain();
+    {   // The restart account closes its windows also when nothing restarts (a storm has to be able to end).
+        const ULONGLONG now = GetTickCount64();
+        if (g.restarts_stale.load(std::memory_order_relaxed) && g.restarts_stale.exchange(false, std::memory_order_acq_rel)) g.restarts.Clear();
+        if (g.restarts.Tick(now)) restarts_closed_locked(now);
+    }
     if (g.phase == Phase::Idle) return GetTickCount64() >= g.next_at;
     return g.phase == Phase::PreSubmitted && g.swapchain;
 }
