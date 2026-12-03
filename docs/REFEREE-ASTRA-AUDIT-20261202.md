@@ -25,4 +25,6 @@ The quick-toggle fixture recovered valid pictures even when the backend took too
 
 With the actual FG model available, `host_native11_fg_x3_model_menu_test` hit its eight-second frame watchdog while initializing the x3 path. It had not demonstrated an active model change when it stopped. The settings-only matrix does not clear that failure. Fable owns the presenter and FG cases under parts 14 and 17.
 
+The same two failures reproduced from a separate clean build of Fable's unmodified source at `b76a98d4`. A third build added Fable's `92e96e8` timing probes. NVIDIA background initialization took 7.234–7.359 seconds. Once ready, releasing FSR took 3.6–5.5 ms and attaching DLSS took 0.5 ms. Creating the first correctly sized DLSS feature on the game thread took 1,276.6–1,285.8 ms. First FSR feature creation took 484.7 ms cold and 16.3–17.0 ms on warm returns. Fable has [the measured breakdown](https://github.com/cfitz3219/NeuralAliasAbundance/pull/225#issuecomment-7363201617). The x3 watchdog establishes a startup stall in the fixture. Its cause and any relationship to the campaign freeze remain open.
+
 No game deployment, gameplay quality judgment, integrated FPS figure or total Referee cost was produced. Sol's independent review follows Fable's integration.
