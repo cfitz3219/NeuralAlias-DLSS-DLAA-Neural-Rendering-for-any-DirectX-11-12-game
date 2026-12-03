@@ -3,21 +3,10 @@
 # only in Cort's Windows test sessions (no GPU on hosted runners).
 name: build
 
-# Trimmed 2026-12-03 for a private repository's monthly minutes (Cort's choice):
-# branch pushes are already built by their pull request, notes-only changes skip
-# the build, a newer push cancels the older run of the same branch, and the
-# informational 32-bit listing runs only on main and on request.
 on:
   push:
-    branches: ["main"]
-    paths-ignore: ["**/*.md", "docs/**", "research/**", "design/**"]
+    branches: ["main", "claude/**", "astra/**"]
   pull_request:
-    paths-ignore: ["**/*.md", "docs/**", "research/**", "design/**"]
-  workflow_dispatch:
-
-concurrency:
-  group: build-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -28,7 +17,6 @@ jobs:
     # Bring-up of 32-bit game support: lists what in the host does not build for Win32 yet.
     # Informational until the 32-bit in-game half builds; it never fails the run.
     name: Windows x86 (MSVC) scope listing, informational
-    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     continue-on-error: true
     steps:
