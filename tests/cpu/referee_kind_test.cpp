@@ -129,6 +129,19 @@ int main() { return test::run({
         kind.Add(last.data.data(), true, true, 2560, 1440, last.score);
         CHECK(kind.OwnCells().empty()); // the first image from the replacement chain has no predecessor
     }},
+    {"invalid screen pixels cannot testify that the interface stayed still", [] {
+        FrameKind kind;
+        for (unsigned w = 0; w <= FrameKind::kRaise; ++w) {
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto frame = Make([i](uint32_t, uint32_t) { return i % 2 ? .25f : 0.f; },
+                                        [](uint32_t, uint32_t) { return std::numeric_limits<float>::quiet_NaN(); }, Pan);
+                kind.Add(frame.data.data(), true, false, 2560, 1440, frame.score);
+            }
+            kind.Close();
+        }
+        CHECK(!kind.Has(Trait::Interface) && kind.OwnCellCount() == 0);
+        CHECK(kind.Last().value[unsigned(Trait::Interface)] < 0.f);
+    }},
     {"cutscene bars drawn over the picture: the picture is compared between the bars", [] {
         // Bars over a full picture, about an eighth of the height each (a 2.39:1 cutscene on a 16:9 screen).
         // Under them the game goes on drawing, so the cells are the screen's own.
