@@ -220,7 +220,7 @@ inline int SolveControlled(test::Device& d) {
             int out=0,speak=0;for(auto a:cons.agreed)out+=a?0:1;for(auto a:cons.measured)speak+=a?1:0;
             const int out_gpu=int((hw[18]>>9)&2047u),speak_gpu=int(hw[18]>>20);
             const int code=hw[16]?0:(!fit.valid||!cons.one_movement)?2:out?1:0;
-            std::printf("controlled parts variant=%u %s: tiles not agreed on %d/%d speaking %d/%d told %d/%d\n",variant,name,out_gpu,out,speak_gpu,speak,int(code_gpu),code);
+            std::printf("controlled parts variant=%u %s: regions contradicting %d/%d speaking %d/%d told %d/%d\n",variant,name,out_gpu,out,speak_gpu,speak,int(code_gpu),code);
             CHECK(std::abs(speak_gpu-speak)<=1);
             if(fit.valid){CHECK(std::abs(out_gpu-out)<=2);if(out_gpu==out)CHECK(int(code_gpu)==code);}
             else CHECK(int(code_gpu)==code);
@@ -413,10 +413,10 @@ inline int LayeredScroll(test::Device& d) {
             if(tm::WindowAt(ci,px,py).contrast<tm::Params{}.texture_min&&tm::WindowAt(pi,px,py).contrast<tm::Params{}.texture_min&&band(py-12)==k&&band(py+12)==k){
                 ++flat;if(masks[i]==.5f){++flat_follow;flat_region+=by_region;const float e=std::hypot(vectors[2*i]-sp.s[k],vectors[2*i+1]);flat_error+=e;flat_worst=(std::max)(flat_worst,e);}}
         }
-        std::printf("layered scroll %.0f/%.0f/%.0f px: told %d (reference one_movement=%d), tiles not agreed on %u, speaking %u; pixels follow_own_region=%u told_nothing=%u follow_fit=%u\n"
+        std::printf("layered scroll %.0f/%.0f/%.0f px: told %d (reference one_movement=%d), regions contradicting %u, speaking %u; pixels follow_own_region=%u told_nothing=%u follow_fit=%u\n"
                     "    sky: %u of %u pixels given any movement (mean pull %.3f px); flat inside the layers: %u of %u follow, %u by region, mean %.3f px off their layer's speed, worst %.3f\n"
                     "    against the reference: decisions %u vector_errors %u of %u\n",
-                    sp.s[0],sp.s[1],sp.s[2],told,one,(hw[18]>>9)&2047u,hw[18]>>20,why[3],why[6],why[2],sky,sky_told,sky?sky_pull/sky:0.,flat,flat_follow,flat_region,flat_follow?flat_error/flat_follow:0.,flat_worst,decisions,vector_bad,compared);
+                    sp.s[0],sp.s[1],sp.s[2],told,one,(hw[18]>>9)&2047u,hw[18]>>20,why[3],why[6],why[2],sky_told,sky,sky?sky_pull/sky:0.,flat,flat_follow,flat_region,flat_follow?flat_error/flat_follow:0.,flat_worst,decisions,vector_bad,compared);
         CHECK(decisions<compared/100);CHECK(vector_bad<compared/100);CHECK(flat>10000);
         if(sp.like_a_camera) {
             CHECK(why[3]==0&&why[6]==0);CHECK(flat_follow==flat);CHECK(flat_error/flat<.25); // the fit stands, the sky included (the stated limit)

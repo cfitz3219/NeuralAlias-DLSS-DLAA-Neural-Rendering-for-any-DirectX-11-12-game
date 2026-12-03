@@ -2051,11 +2051,11 @@ void write_menu_progress(HANDLE log)
             (unsigned long long)cf.screen_split,(unsigned long long)cf.screen_near_valid,cf.screen_split_nearness,cf.screen_near_last_valid?1:0,cf.screen_near_samples,cf.screen_near_agree,cf.screen_near_energy,cf.screen_near_steps);
         for(unsigned k=0;k<11 && n>0 && n<int(sizeof line)-24;++k)n+=snprintf(line+n,sizeof line-size_t(n),"%s%.5g",k?",":"",cf.screen_near_theta[k]);
         if(n>0 && n<int(sizeof line)-6){n+=snprintf(line+n,sizeof line-size_t(n),"}}\r\n");WriteFile(log,line,DWORD(n),&cfw,nullptr);}}
-    // "A guess only where the picture's parts agree on it" (core/screen_motion.hpp): WHY pixels were not handed the
-    // screen's motion. A fit that is not one movement (layers scrolling by themselves, as in a side view) answers
+    // "A guess only where the picture does not contradict it" (core/screen_motion.hpp): WHY pixels were not handed the
+    // screen's motion. A fit that whole regions measure against (layers scrolling by themselves, as in a side view) answers
     // nowhere: a pixel that cannot measure follows its own region's measured motion or is told nothing.
-    {char line[520];const int n=snprintf(line,sizeof line,"j2regions pairs_not_one_movement=%llu of %llu pixels{follow_own_region=%llu told_nothing_parts_disagree=%llu} "
-        "last{far{one_movement=%d tiles_not_agreed=%u tiles_speaking=%u} near{one_movement=%d tiles_not_agreed=%u tiles_speaking=%u}}\r\n",
+    {char line[520];const int n=snprintf(line,sizeof line,"j2regions pairs_not_a_camera_movement=%llu of %llu pixels{follow_own_region=%llu told_nothing_regions_contradict_fit=%llu} "
+        "last{far{camera_movement=%d regions_contradicting=%u regions_speaking=%u} near{camera_movement=%d regions_contradicting=%u regions_speaking=%u}}\r\n",
         (unsigned long long)cf.screen_pairs_not_one,(unsigned long long)cf.screen_pairs,(unsigned long long)cf.total_sum[3],(unsigned long long)cf.total_sum[6],
         cf.screen_not_one?0:1,cf.screen_tiles_out,cf.screen_tiles_speak,cf.screen_near_not_one?0:1,cf.screen_near_tiles_out,cf.screen_near_tiles_speak);
         if(n>0)WriteFile(log,line,DWORD((std::min)(n,int(sizeof(line)-1))),&cfw,nullptr);}

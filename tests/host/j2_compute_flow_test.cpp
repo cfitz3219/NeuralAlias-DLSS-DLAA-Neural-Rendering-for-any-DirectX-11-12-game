@@ -422,6 +422,90 @@ int main(int argc,char** argv){
                 }
             }
         }
+        // Measured motion by region through the whole chain (core/screen_motion.hpp "A guess only where the picture
+        // does not contradict it"): the AMD search, the samples, the fit, measure and the arbiter, with no camera.
+        // A side view: a sky nothing can be measured in above three layers close in depth that scroll by themselves,
+        // each textured in patches with flat stretches between. What is checked is the vector the arbiter hands on
+        // (what DLSS is given): the sky is not pulled along, and a flat stretch inside a layer scrolls with its layer.
+        // The control is the same picture moved as one (an ordinary pan): the fit stands and the sky goes with it.
+        if(!large) {
+            const auto band=[&](unsigned y){return y<h/4?-1:y<h/2?0:y<h*3/4?1:2;};
+            const auto textured=[](int x,unsigned y){return ((x%64)+64)%64<30 && y%48<32;};
+            auto layered_depth=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+            {auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);float* data=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&data));
+             const float nearness[]={.02f,.03f,.045f};
+             for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)data[y*w+x]=band(y)<0?1.f:1.f-nearness[band(y)]; // depth_clear is 1: the far end
+             up->Unmap(0,nullptr);D3D12_TEXTURE_COPY_LOCATION a{},b{};
+             a.pResource=up.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R32_FLOAT,w,h,1,w*4};
+             b.pResource=layered_depth.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+             auto bar=test::Transition(layered_depth.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);}
+            auto layered_image=[&](const float* offset){
+                auto r=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+                auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+                unsigned* data=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&data));
+                for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                    const int k=band(y);unsigned v=150; // the sky: one grey
+                    if(k>=0){const int a=int(x)-int(std::lround(offset[k]));v=60;
+                        if(textured(a,y)){const float X=float(a),Y=float(y);
+                            const float z=.5f+.18f*std::sin(.17f*X)+.14f*std::sin(.11f*X+.13f*Y)+.12f*std::cos(.07f*Y)+.05f*std::sin(.09f*X-.21f*Y);v=unsigned(std::lround(255.f*z));}}
+                    data[y*w+x]=0xff000000u|v*0x010101u;
+                }
+                up->Unmap(0,nullptr);D3D12_TEXTURE_COPY_LOCATION a{},b{};
+                a.pResource=up.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R8G8B8A8_UNORM,w,h,1,w*4};
+                b.pResource=r.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+                auto bar=test::Transition(r.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);return r;
+            };
+            struct Speeds {float s[3];bool one;};unsigned run=0;
+            for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{6,2,10},false},Speeds{{5,5,5},true}}) {
+                ++run;
+                for(unsigned i=0;i<4;++i){
+                    const float offset[]={sp.s[0]*i,sp.s[1]*i,sp.s[2]*i},before[]={sp.s[0]*(i-1.f),sp.s[1]*(i-1.f),sp.s[2]*(i-1.f)};
+                    auto scene=layered_image(offset);
+                    cf::Frame tf;tf.total=true;tf.frame=7000+run*100+i;tf.previous=i?tf.frame-1:0;tf.generation=100+run;tf.source_generation=100+run;
+                    tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=7000+run*100;
+                    cf::Tier3 total_tier;auto ticket=cf::Record(l.list.Get(),d.queue.Get(),scene.Get(),layered_depth.Get(),independent,tf,total_tier);
+                    REQUIRE(ticket.context);CHECK(ticket.pair==(i!=0));
+                    if(i){
+                        REQUIRE(total_tier.total && total_tier.total_valid);
+                        independent.tier1_motion=total_tier.total;independent.tier1_valid=total_tier.total_valid;independent.tier1_valid_flag=true;
+                        na::motion::gpu::Outputs mo{motion.Get(),provenance.Get(),nullptr,w,h};REQUIRE(arbiter.Dispatch(l.list.Get(),independent,mo,0));
+                        copy(motion.Get(),DXGI_FORMAT_R32G32_FLOAT,w*8,read.Get());copy(provenance.Get(),DXGI_FORMAT_R8_UINT,prov_stride,read_prov.Get());
+                    }
+                    execute();cf::Committed(ticket);reset();
+                    if(!i)continue;
+                    float* data=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&data))));
+                    REQUIRE(SUCCEEDED(read_prov->Map(0,nullptr,reinterpret_cast<void**>(&tags))));
+                    unsigned sky=0,sky_given=0,flat=0,flat_given=0,tex=0,tex_given=0;double sky_pull=0,flat_error=0,tex_error=0,sky_error=0;
+                    for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){const size_t k=size_t(y)*w+x;const int b=band(y);
+                        if(band(y-12)!=b||band(y+12)!=b)continue; // well inside its band
+                        const bool given=tags[size_t(y)*prov_stride+x]!=na::motion::NA_MOTION_INVALID;
+                        if(b<0){++sky;sky_given+=given||data[k*2]!=0||data[k*2+1]!=0;sky_pull+=std::hypot(data[k*2],data[k*2+1]);sky_error+=std::hypot(data[k*2]+sp.s[0],data[k*2+1]);continue;}
+                        // Flat in both pictures for 12 px around, or textured in both.
+                        bool any=false,all=true;
+                        for(int dy=-12;dy<=12;dy+=6)for(int dx=-12;dx<=12;dx+=6)for(const float* o:{offset,before}){
+                            const bool t=textured(int(x)+dx-int(std::lround(o[b])),unsigned(int(y)+dy));any|=t;all&=t;}
+                        const double e=std::hypot(data[k*2]+sp.s[b],data[k*2+1]);
+                        if(!any){++flat;if(given){++flat_given;flat_error+=e;}}
+                        else if(all){++tex;if(given){++tex_given;tex_error+=e;}}
+                    }
+                    read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
+                    const auto s=cf::GetStats();
+                    std::printf("layered pipeline %.0f/%.0f/%.0f px pair %u: not_a_camera=%u regions contradicting=%u speaking=%u cuts=%llu | sky given %u of %u (mean pull %.3f px) | "
+                                "flat inside layers given %u of %u, mean %.3f px off their layer | textured given %u of %u, mean %.3f px off\n",
+                                sp.s[0],sp.s[1],sp.s[2],i,s.screen_not_one,s.screen_tiles_out,s.screen_tiles_speak,(unsigned long long)s.total_cuts,sky_given,sky,sky?sky_pull/sky:0.,
+                                flat_given,flat,flat_given?flat_error/flat_given:0.,tex_given,tex,tex_given?tex_error/tex_given:0.);
+                    CHECK(sky>10000&&flat>5000&&tex>1000);
+                    CHECK(tex_given>tex*9/10);CHECK(tex_error/(std::max)(tex_given,1u)<.25);
+                    CHECK(s.screen_not_one==(sp.one?0u:1u));
+                    if(sp.one){ // an ordinary pan: the fit stands, the sky and the flat stretches go with it
+                        CHECK(sky_given>sky*99/100);CHECK(sky_error/sky<.25);CHECK(flat_given>flat*99/100);CHECK(flat_error/(std::max)(flat_given,1u)<.25);
+                    } else {
+                        CHECK(sky_given<=sky/100);            // nothing in the picture says how the sky moves: it is not pulled along
+                        CHECK(flat_given>flat*8/10);CHECK(flat_error/(std::max)(flat_given,1u)<.25); // a flat stretch scrolls with its own layer
+                    }
+                }
+            }
+        }
     }
     cf::Reset();CHECK(d.device->GetDeviceRemovedReason()==S_OK);execute();
     if(info){unsigned errors=0;for(UINT64 i=0;i<info->GetNumStoredMessages();++i){

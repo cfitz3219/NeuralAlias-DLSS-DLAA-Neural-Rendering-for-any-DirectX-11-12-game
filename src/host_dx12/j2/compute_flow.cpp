@@ -271,7 +271,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 stats.screen_last_valid=v[12]!=0;stats.screen_samples=f[13];stats.screen_agree=f[14];stats.screen_energy=f[15];stats.screen_last_unsolved=v[16]!=0;stats.screen_steps=v[17];
                 stats.screen_split_nearness=nf[19];memcpy(stats.screen_near_theta,nf,sizeof stats.screen_near_theta);stats.screen_near_last_valid=split && nv[12]!=0;
                 stats.screen_near_samples=nf[13];stats.screen_near_agree=nf[14];stats.screen_near_energy=nf[15];stats.screen_near_steps=nv[17];
-                // flow_shaders.hpp word 18 above its low byte: what the picture's parts said about each group's fit.
+                // flow_shaders.hpp word 18 above its low byte: what the picture's regions said about each group's fit.
                 stats.screen_not_one=(v[18]>>8)&1u;stats.screen_tiles_out=(v[18]>>9)&2047u;stats.screen_tiles_speak=v[18]>>20;
                 stats.screen_near_not_one=(nv[18]>>8)&1u;stats.screen_near_tiles_out=(nv[18]>>9)&2047u;stats.screen_near_tiles_speak=nv[18]>>20;}
             if((v[18]>>8)&1u || (split && ((nv[18]>>8)&1u)))++stats.screen_pairs_not_one;
@@ -288,7 +288,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];++stats.sum_pairs;}
             if(s.frame<stats.sample_frame){D3D12_RANGE none0{};s.readback->Unmap(0,&none0);s.pair=false;continue;}
             if(s.total){ // the last sample in the menu's terms: measured, nothing known, following the screen's motion
-                stats.accepted=v[0]+v[7];stats.rejected_invalid=v[1]+v[6];stats.rejected_small=stats.rejected_cost=stats.rejected_flicker=0;stats.rejected_offscreen=v[4];stats.rejected_image=v[2]+v[3]+v[5]; // 3: follows its region; 6: told nothing, the picture's parts disagree
+                stats.accepted=v[0]+v[7];stats.rejected_invalid=v[1]+v[6];stats.rejected_small=stats.rejected_cost=stats.rejected_flicker=0;stats.rejected_offscreen=v[4];stats.rejected_image=v[2]+v[3]+v[5]; // 3: follows its region; 6: told nothing, the picture's regions contradict the fit
                 stats.total=0;for(unsigned j=0;j<8;++j)stats.total+=v[j];}
             else {stats.accepted=v[0];stats.rejected_invalid=v[1];stats.rejected_small=v[2];stats.rejected_cost=v[3];stats.rejected_offscreen=v[4];stats.rejected_image=v[5];stats.rejected_flicker=v[6];
                 stats.total=0;for(unsigned j=0;j<7;++j)stats.total+=v[j];}

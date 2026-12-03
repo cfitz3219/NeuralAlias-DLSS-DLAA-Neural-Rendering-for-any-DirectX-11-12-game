@@ -712,15 +712,16 @@ int main()
             CHECK(worst < 0.02f);
         }},
         {"a side view with layers close in depth: flat patches follow their own layer and the sky is told nothing", [] {
-            // The same three bands within a factor 2.25 of depth: no empty stretch, one fit. Speeds that are not in
-            // line with depth are explained by WHERE the bands are (the position terms bend). The fit alone handed
-            // the sky above them about -9 px (the stated limit of 2026-12-03, Referee part 15). Now the picture's
-            // parts are asked: they do not agree, so each place gets its own tile's measured motion or nothing.
-            // The last two sets are the stated limit: speeds in line with the layers' depths (1, 3, 6 exactly; 1, 2, 4
-            // nearly) ARE a camera walking sideways while it turns, as far as any pair of pictures can tell. The parts
-            // agree, the fit stands, and the sky is given the turn's share. Nothing in the picture says otherwise.
+            // The same three bands within a factor 2.25 of depth: no empty stretch, one fit. Any two layers are a
+            // camera walking sideways while it turns, so the fit settles on two and hands the sky above them that
+            // camera's turn (the stated limit of 2026-12-03, Referee part 15). Now the picture's regions are asked:
+            // the third layer, measured and moving together, contradicts the fit, so the fit is used nowhere and each
+            // place gets its own tile's measured motion or nothing.
+            // The last three sets are the stated limit: speeds in line with the layers' depths to within a pixel
+            // (1, 3, 6 exactly; 1, 2, 4 and 0, 4, 9 nearly) ARE a camera's movement as far as any pair of pictures
+            // can tell. Nothing contradicts, the fit stands, and the sky is given the turn's share.
             struct Speeds { float s[3]; bool like_a_camera = false; };
-            for (const Speeds sp : {Speeds{{2.0f, 5.0f, 14.0f}}, Speeds{{1.0f, 3.0f, 9.0f}}, Speeds{{-4.0f, -9.0f, -20.0f}}, Speeds{{0.0f, 4.0f, 9.0f}}, Speeds{{3.0f, 3.0f, 12.0f}}, Speeds{{6.0f, 2.0f, 10.0f}}, Speeds{{1.0f, 3.0f, 6.0f}, true}, Speeds{{1.0f, 2.0f, 4.0f}, true}}) {
+            for (const Speeds sp : {Speeds{{2.0f, 5.0f, 14.0f}}, Speeds{{1.0f, 3.0f, 9.0f}}, Speeds{{-4.0f, -9.0f, -20.0f}}, Speeds{{3.0f, 3.0f, 12.0f}}, Speeds{{6.0f, 2.0f, 10.0f}}, Speeds{{1.0f, 3.0f, 6.0f}, true}, Speeds{{1.0f, 2.0f, 4.0f}, true}, Speeds{{0.0f, 4.0f, 9.0f}, true}}) {
                 const float depths[3] = {0.02f, 0.03f, 0.045f};
                 std::vector<screen::Sample> samples;
                 auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
@@ -767,18 +768,18 @@ int main()
                 std::printf("  layers at %.0f, %.0f, %.0f px: the fit alone %s the sky %.2f px; now %d of %d sky places are given a movement.\n"
                             "      flat blocks inside the layers: %d of %d given their layer's speed (%d by region), worst %.2f px off (the fit alone: %.2f)\n",
                             sp.s[0], sp.s[1], sp.s[2], l.far_fit.valid ? "handed" : "did not exist and handed", old_x, sky_given, sky, flat_given, flat, flat_region, worst, worst_old);
-                std::printf("      the parts disagree over %.0f%% of the picture: %s\n", 100.0f * l.far_parts.disagreed, l.far_parts.one_movement ? "still one movement" : "not a camera's movement");
+                std::printf("      %d of the %d regions that speak contradict the fit: %s\n", l.far_parts.contradicting, l.far_parts.speaking, l.far_parts.one_movement ? "still a camera's movement" : "not a camera's movement");
                 CHECK(l.far_parts.one_movement == sp.like_a_camera);
-                if (sp.like_a_camera) { CHECK(sky_given == sky && worst < 0.25f); continue; }
+                if (sp.like_a_camera) { CHECK(sky_given == sky && worst < screen::Params{}.consensus_px); continue; }
                 CHECK(sky_given == 0);                 // nothing in the picture says how the sky moves
                 CHECK(flat_given > flat * 8 / 10);     // a flat patch inside a layer still scrolls with it
                 CHECK(worst < 1.1f);                   // a tile across two layers that differ by less than its samples' spread: their mean
             }
         }},
-        {"an ordinary camera pan over ground under a sky: the parts agree and nothing changes", [] {
+        {"an ordinary camera pan over ground under a sky: no region contradicts the fit and nothing changes", [] {
             // The control. Sky that cannot be measured over ground and a wall, the camera turning, walking, both:
-            // every part of the picture tells the same movement, so every place is given the fit's answer exactly
-            // as before, the sky included, and no tile is asked.
+            // every region that speaks lies within half a pixel of the fit, so every place is given the fit's answer
+            // exactly as before, the sky included, and no tile is asked.
             for (const Camera& c : kMoves) {
                 auto samples = BlockSamples(c);
                 Rng rng{5};
@@ -796,15 +797,16 @@ int main()
                         const screen::Model* m = screen::ModelFor(l, e);
                         if (!m) continue;
                         ++places;
-                        widest = (std::max)(widest, screen::Spread(*m, *screen::ConsensusFor(l, e), px, py, e, kW, kH));
                         float fx, fy, gx, gy;
                         bool by_region = false;
                         screen::Evaluate(*m, px, py, e, kW, kH, fx, fy);
                         if (screen::Given(l, px, py, e, kW, kH, {}, gx, gy, &by_region) && gx == fx && gy == fy) ++same;
                         regions += by_region ? 1 : 0;
                     }
-                std::printf("  pan/walk: %d of %d places given the fit's own answer; leaving a part out moves it by at most %.3f px (not agreed on: %.0f%% of the picture)\n", same, places, widest, 100.0f * l.far_parts.disagreed);
-                CHECK(l.far_parts.one_movement);
+                for (size_t t = 0; t < l.far_parts.measured.size(); ++t)
+                    if (l.far_parts.measured[t]) widest = (std::max)(widest, screen::Contradiction(l.far_fit, l.far_parts, t, kW, kH));
+                std::printf("  pan/walk: %d of %d places given the fit's own answer; %d regions speak, the furthest %.3f px from the fit, %d contradict\n", same, places, l.far_parts.speaking, widest, l.far_parts.contradicting);
+                CHECK(l.far_parts.one_movement && l.far_parts.contradicting == 0);
                 CHECK(same == places && regions == 0);
                 CHECK(widest < 0.5f * screen::Params{}.consensus_px);
             }

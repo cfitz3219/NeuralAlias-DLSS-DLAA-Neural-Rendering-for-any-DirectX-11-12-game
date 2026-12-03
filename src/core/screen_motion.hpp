@@ -71,9 +71,9 @@ struct Params {
     float tile_final_px = 0.1f;    // this: a tile whose samples together disagree by more lets go of the fit
     float tile_noise = 9.0f;       // how many of its own standard errors a tile's mean is allowed besides
     int tile_first_step = 2;       // the first solve that uses tile weights (after the plain one and one reweighted)
-    // Agreement between the parts of the picture (see "A guess only where the picture's parts agree on it" below).
-    float consensus_px = 1.0f;     // the fit's answer at a place may move at most this far when any one part is left out; 0: not asked
-    float consensus_share = 0.25f; // past this share of the picture not agreed on, the fit is no camera movement at all
+    // What the picture's regions measured against the fit (see "A guess only where the picture does not contradict it" below).
+    float consensus_px = 0.75f;    // a region whose own measured motion lies further than this from the fit's answer contradicts it; 0: not asked
+    float consensus_share = 0.15f; // past this share of the regions that speak contradicting it, the fit is no camera's movement at all
     float region_samples = 8.0f;   // a tile's own measured motion counts from this many samples (of its 64) on,
     float region_spread_px = 0.5f; // when they move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
 };
@@ -114,68 +114,46 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 }
 
 // ------------------------------------------------------------------------------------------------
-// A guess only where the picture's parts agree on it (Referee, 2026-12-03; Sol's audit of part 15).
+// A guess only where the picture does not contradict it (Referee, 2026-12-03; Sol's audit of part 15).
 //
 // Why. The fit is one camera movement. A side view built from flat layers that scroll at speeds an
-// artist chose is not one: when the layers are close in depth the position terms bend to follow the
-// speeds, and a place nobody could measure (the sky above them) is handed whatever the bend comes to
-// out there: about -9 px under layers scrolling at 2, 5 and 14 (tests/cpu/screen_motion_test.cpp).
-// The samples all agree with the fit to within its scale, so no count of agreeing samples shows it.
+// artist chose is not one. Any two layers are a camera's movement as far as two pictures can tell
+// (a walk sideways and a turn), so the fit settles on two of them, and a place nobody could measure
+// (the sky above them) is handed that camera's turn: 9 px under layers scrolling at 2, 5 and 14
+// (tests/cpu/screen_motion_test.cpp). The fit is valid by every count of its own.
 //
-// What shows it: a rigid scene needs no single part of the picture to say how the rest moves. The
-// picture is cut into kRegions parts (3 x 3). For each part that holds samples the terms are solved
-// once more WITHOUT it, at the fit's final weights (one more solve of the sums the last pass already
-// made, split by part: no further pass over the samples). At a place, the largest distance between
-// the fit's answer and those answers is how much the guess there hangs on one part of the picture.
-// A camera's turn or walk over a still scene: every part tells the same movement, the distance is
-// noise. Layers that scroll by themselves: leave one out and the bend goes elsewhere.
-// The parts left out, one at a time: each of the nine, each row of three and each column of three
-// (bands that scroll lie along rows or columns; one ninth of a band leaves the bend where it was).
+// What shows it is the third layer: a whole region of the picture, measured, moving together, and
+// not where the fit says. The picture's regions are the tiles of "Things that move by themselves"
+// (8 x 8 samples). A tile SPEAKS when enough of its samples were measured and they move together
+// (region_samples, region_spread_px); what it says is the mean of its samples' own vectors, with
+// nothing of the fit in it. A speaking tile CONTRADICTS the fit when that mean lies further than
+// consensus_px from every answer the fit gives at the tile's centre over the depths of the tile's
+// samples (the fit runs evenly between its answers at the least and the largest: a segment).
 //
-// Past consensus_px the fit alone is not used at that place. What is used instead is MEASURED MOTION
-// BY REGION: the place's own tile (the tiles of "Things that move by themselves", 8 x 8 samples). When
-// enough of the tile's samples were measured and they move together (region_samples,
-// region_spread_px), a pixel of the tile that cannot measure follows the tile: the mean of its
-// samples' own vectors, with nothing of the fit in it (a fit that is no camera's movement bends
-// inside a tile too: its answer plus the tile's mean disagreement was still 1.9 px off). A flat patch
-// inside a scrolling layer scrolls with its layer. A tile with nothing measured in it (the sky), or
-// one lying across two layers, gives nothing: the pixel is told no movement (vector 0, validity 0)
-// rather than one nothing in the picture supports, and a pixel that can measure keeps its own vector
-// under the rule for "no screen motion".
-// Where the parts agree nothing changes at all: the tiles are not looked at.
+// - Past consensus_share of the speaking tiles contradicting it, the fit is not a camera's movement
+//   and is used nowhere. EVERY place that cannot measure is answered by MEASURED MOTION BY REGION or
+//   not at all: its own tile when that speaks for the place's depth, else the nearest of the eight
+//   around it that does (Consensus::Region), else nothing (vector 0, validity 0). A flat patch inside
+//   a scrolling layer scrolls with its layer; the sky above the layers is told nothing, rather than a
+//   movement nothing in the picture supports. A pixel that can measure keeps its own vector under the
+//   rule for "no screen motion".
+// - Below that share the fit stands, and only the contradicting tiles' own places follow their tile
+//   (a flat patch inside something large that moves by itself moves with it).
+// - Where no tile contradicts, nothing changes at all and the tiles are not looked at: an ordinary
+//   camera movement (a turn, a walk, both) leaves every speaking tile within about half a pixel of the fit.
 //
-// The question is asked once per tile, at the tile's centre, at the far end of the fit's depths and at
-// their near end (the distance grows evenly between the two, so it is no larger in between); every
-// pixel of the tile takes the tile's answer. A part of the picture is whole tiles: tile column
-// tx belongs to part column tx * 3 / (tiles across), and the same down. (The card keeps its sums per
-// tile; nothing is gathered twice.)
-//
-// One step further: when the parts disagree over more than consensus_share of the tiles, the fit is
-// not a camera's movement anywhere, and a place where leaving a part out happens to change little is
-// no better founded than the rest (measured: flat blocks inside the layers were still given answers
-// up to 1.9 px off there). Then EVERY place is answered by its tile or not at all.
-constexpr int kRegionsX = 3, kRegionsY = 3, kRegions = kRegionsX * kRegionsY;
-inline int RegionAt(float px, float py, uint32_t width, uint32_t height)
-{
-    const int x = (std::min)((std::max)(int(px * float(kRegionsX) / float(width)), 0), kRegionsX - 1);
-    const int y = (std::min)((std::max)(int(py * float(kRegionsY) / float(height)), 0), kRegionsY - 1);
-    return y * kRegionsX + x;
-}
-// What is left out, one at a time: each of the nine parts, each row of three and each column of three.
-constexpr int kLeftOut = kRegions + kRegionsY + kRegionsX;
-inline bool LeftOutHolds(int set, int region)
-{
-    if (set < kRegions) return region == set;
-    if (set < kRegions + kRegionsY) return region / kRegionsX == set - kRegions;
-    return region % kRegionsX == set - kRegions - kRegionsY;
-}
+// The stated limit. Layer speeds that lie in line with the layers' depths (to within consensus_px)
+// ARE a camera walking sideways while it turns, as far as any pair of pictures can tell: nothing
+// contradicts, the fit stands, and the sky is given the turn's share. So do two layers alone.
+// Tried and dropped on the way (2026-12-03): solving the fit again with parts of the picture left out
+// (the weights are final by then, so the two layers the fit chose keep it where it is: a second
+// layout of the same layers passed as one movement), and how well the samples pin the answer down at
+// a place (three layers pin the sky's answer down firmly; it is firmly wrong).
 struct Consensus {
-    float theta[kLeftOut][kTerms] = {}; // the terms with that much of the picture left out
-    bool have[kLeftOut] = {};           // false: it holds no samples, or the rest cannot be solved without it
-    int parts = 0;                      // how many are held
-    bool one_movement = true;           // false: the parts disagree over too much of the picture for the fit to be a camera's movement
-    float disagreed = 0;                // the share of the tiles not agreed on
-    std::vector<uint8_t> agreed;        // per tile: leaving a part out moves the fit's answer there by no more than consensus_px
+    bool one_movement = true;           // false: too many of the picture's regions contradict the fit for it to be a camera's movement
+    int speaking = 0, contradicting = 0; // tiles that speak, and those of them that contradict the fit
+    float disagreed = 0;                // contradicting / speaking
+    std::vector<uint8_t> agreed;        // per tile: 0 when the tile speaks and contradicts the fit
     // Measured motion by region: per tile, the mean of its samples' own vectors (pixels), when the tile vouches for it.
     uint32_t across = 0, down = 0;
     float tile_px = 0;
@@ -294,16 +272,13 @@ inline float ScaleAt(int step, const Params& p)
 
 // One pass over the samples at the given terms. `scale_px` 0: the first, plain step. Agreement and
 // the robust error are always counted at robust_px.
-// `parts`: the same sums once more, split by the part of the picture each sample lies in (RegionAt).
+// `regions`: each tile's samples' own vectors are gathered too (measured motion by region).
 inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint32_t height, const float theta[kTerms], float scale_px,
                        const Params& p, double sums[kValues], const Window& window = {}, TileGrid* tiles = nullptr,
-                       double (*parts)[kValues] = nullptr)
+                       bool regions = false)
 {
     for (int i = 0; i < kValues; ++i) sums[i] = 0;
-    if (parts)
-        for (int r = 0; r < kRegions; ++r)
-            for (int i = 0; i < kValues; ++i) parts[r][i] = 0;
-    if (parts && tiles)
+    if (regions && tiles)
         for (size_t t = 0; t < tiles->weight.size(); ++t) {
             tiles->un[t] = tiles->ux[t] = tiles->uy[t] = tiles->u2[t] = 0.0;
             tiles->ulo[t] = 3.0e38f; tiles->uhi[t] = 0.0f;
@@ -336,20 +311,9 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
         for (int i = 0; i < kTerms; ++i)
             for (int j = i; j < kTerms; ++j) sums[idx++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
         for (int i = 0; i < kTerms; ++i) sums[kPairs + i] += double(w * (bu[i] * rx + bv[i] * ry));
-        if (parts && tiles) {
+        if (regions && tiles) {
             tiles->un[at] += 1.0; tiles->ux[at] += double(a.vx); tiles->uy[at] += double(a.vy); tiles->u2[at] += double(a.vx * a.vx + a.vy * a.vy);
             tiles->ulo[at] = (std::min)(tiles->ulo[at], a.nearness); tiles->uhi[at] = (std::max)(tiles->uhi[at], a.nearness);
-        }
-        if (parts) {
-            // A part of the picture is whole tiles (the card's sums are per tile).
-            const int region = tiles ? int(uint32_t(at / tiles->across) * uint32_t(kRegionsY) / tiles->down) * kRegionsX + int(uint32_t(at % tiles->across) * uint32_t(kRegionsX) / tiles->across)
-                                     : RegionAt(a.px, a.py, width, height);
-            double* part = parts[region];
-            int at_pair = 0;
-            for (int i = 0; i < kTerms; ++i)
-                for (int j = i; j < kTerms; ++j) part[at_pair++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
-            for (int i = 0; i < kTerms; ++i) part[kPairs + i] += double(w * (bu[i] * rx + bv[i] * ry));
-            part[kCount] += 1.0;
         }
         sums[kCount] += 1.0;
         sums[kEnergy] += double(0.5f * rr / (1.0f + rr / c2));
@@ -450,81 +414,59 @@ inline float StepSize(const double sums[kValues], const float delta[kTerms])
 // The tile scale of the weights pass `step` uses (they were made after pass step - 1); 0: none yet.
 inline float TileScaleFor(int step, const Params& p) { return p.tile_px > 0 && step >= p.tile_first_step ? TileScaleAt(step, p) : 0.0f; }
 
-// The terms with each part of the picture left out, from the sums of the pass that judged the fit, and each
-// tile's own measured motion from the same pass.
-inline void LeaveOut(const double sums[kValues], const double parts[kRegions][kValues], const float theta[kTerms], const Params& p, Consensus& c,
-                     const TileGrid* tiles = nullptr)
+// Each tile's own measured motion, from the pass that judged the fit.
+inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
 {
     c = Consensus{};
-    if (tiles) {
-        c.across = tiles->across; c.down = tiles->down; c.tile_px = tiles->tile_px;
-        const size_t n = tiles->weight.size();
-        c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.measured.assign(n, 0);
-        for (size_t t = 0; t < n; ++t) {
-            if (tiles->un[t] < double(p.region_samples)) continue;
-            const double mx = tiles->ux[t] / tiles->un[t], my = tiles->uy[t] / tiles->un[t];
-            const double spread2 = (std::max)(tiles->u2[t] / tiles->un[t] - (mx * mx + my * my), 0.0);
-            if (spread2 > double(p.region_spread_px) * double(p.region_spread_px)) continue; // not one thing moving: no answer
-            c.rx[t] = float(mx); c.ry[t] = float(my); c.lo[t] = tiles->ulo[t]; c.hi[t] = tiles->uhi[t]; c.measured[t] = 1;
-        }
-    }
-    for (int r = 0; r < kLeftOut; ++r) {
-        double rest[kValues], out = 0;
-        for (int i = 0; i < kValues; ++i) rest[i] = sums[i];
-        for (int g = 0; g < kRegions; ++g) {
-            if (!LeftOutHolds(r, g)) continue;
-            out += parts[g][kCount];
-            for (int i = 0; i < kPairs + kTerms; ++i) rest[i] -= parts[g][i];
-        }
-        if (!(out > 0) || sums[kCount] - out < double(p.min_samples)) continue;
-        float delta[kTerms];
-        if (!Solve(rest, p, delta)) continue;
-        for (int k = 0; k < kTerms; ++k) c.theta[r][k] = theta[k] + delta[k];
-        c.have[r] = true;
-        ++c.parts;
+    c.across = tiles.across; c.down = tiles.down; c.tile_px = tiles.tile_px;
+    const size_t n = tiles.weight.size();
+    c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.measured.assign(n, 0);
+    for (size_t t = 0; t < n; ++t) {
+        if (tiles.un[t] < double(p.region_samples)) continue;
+        const double mx = tiles.ux[t] / tiles.un[t], my = tiles.uy[t] / tiles.un[t];
+        const double spread2 = (std::max)(tiles.u2[t] / tiles.un[t] - (mx * mx + my * my), 0.0);
+        if (spread2 > double(p.region_spread_px) * double(p.region_spread_px)) continue; // not one thing moving: no answer
+        c.rx[t] = float(mx); c.ry[t] = float(my); c.lo[t] = tiles.ulo[t]; c.hi[t] = tiles.uhi[t]; c.measured[t] = 1;
     }
 }
 
-// How far the fit's answer at a place moves when any one part of the picture is left out (pixels).
-inline float Spread(const Model& m, const Consensus& c, float px, float py, float nearness, uint32_t width, uint32_t height)
+// How far a speaking tile's measured motion lies from the fit: from the nearest of the fit's answers at the
+// tile's centre over the depths of the tile's samples (pixels).
+inline float Contradiction(const Model& m, const Consensus& c, size_t tile, uint32_t width, uint32_t height)
 {
-    float bu[kTerms], bv[kTerms];
-    Terms(px, py, (std::min)(nearness, m.nearness_limit), width, height, bu, bv);
-    float worst = 0;
-    for (int r = 0; r < kLeftOut; ++r) {
-        if (!c.have[r]) continue;
-        float dx = 0, dy = 0;
-        for (int k = 0; k < kTerms; ++k) { const float d = c.theta[r][k] - m.theta[k]; dx += d * bu[k]; dy += d * bv[k]; }
-        worst = (std::max)(worst, dx * dx + dy * dy);
-    }
-    return std::sqrt(worst);
+    const float px = (float(tile % c.across) + 0.5f) * c.tile_px, py = (float(tile / c.across) + 0.5f) * c.tile_px;
+    float ax, ay, bx, by;
+    Evaluate(m, px, py, c.lo[tile], width, height, ax, ay);
+    Evaluate(m, px, py, c.hi[tile], width, height, bx, by);
+    const float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+    const float ox = c.rx[tile] - ax, oy = c.ry[tile] - ay;
+    const float along = len2 > 0 ? (std::min)((std::max)((ox * dx + oy * dy) / len2, 0.0f), 1.0f) : 0.0f;
+    return std::hypot(ox - along * dx, oy - along * dy);
 }
-// The fit may answer for this place: the parts of the picture agree on it.
-inline bool Agreed(const Model& m, const Consensus& c, float px, float py, float nearness, uint32_t width, uint32_t height, const Params& p = {})
+// The fit may answer for this place: it is a camera's movement, and the place's own region does not contradict it.
+inline bool Agreed(const Model&, const Consensus& c, float px, float py, float, uint32_t, uint32_t, const Params& p = {})
 {
     if (!(p.consensus_px > 0)) return true;
     if (!c.one_movement) return false;
-    if (c.agreed.empty()) return Spread(m, c, px, py, nearness, width, height) <= p.consensus_px; // no tiles: asked at the place itself
-    return c.agreed[c.TileAt(px, py)] != 0;
+    return c.agreed.empty() || c.agreed[c.TileAt(px, py)] != 0;
 }
-// Over the whole picture: is the fit one movement? `from`: the far end of the depths the fit was made from.
-inline void JudgeMovement(const Model& m, Consensus& c, float from, uint32_t width, uint32_t height, const Params& p)
+// Over the whole picture: is the fit a camera's movement, as far as the regions that speak can tell?
+inline void JudgeMovement(const Model& m, Consensus& c, uint32_t width, uint32_t height, const Params& p)
 {
     c.one_movement = true;
     c.disagreed = 0;
+    c.speaking = c.contradicting = 0;
     c.agreed.assign(size_t(c.across) * c.down, 1);
-    if (!(p.consensus_px > 0) || !c.parts || c.agreed.empty()) return;
-    int out = 0;
-    for (uint32_t ty = 0; ty < c.down; ++ty)
-        for (uint32_t tx = 0; tx < c.across; ++tx) {
-            const float px = (float(tx) + 0.5f) * c.tile_px, py = (float(ty) + 0.5f) * c.tile_px;
-            const bool ok = Spread(m, c, px, py, from, width, height) <= p.consensus_px &&
-                            Spread(m, c, px, py, m.nearness_limit, width, height) <= p.consensus_px;
-            c.agreed[size_t(ty) * c.across + tx] = ok ? 1 : 0;
-            out += ok ? 0 : 1;
-        }
-    c.disagreed = float(out) / float(c.agreed.size());
-    c.one_movement = c.disagreed <= p.consensus_share;
+    if (!(p.consensus_px > 0)) return;
+    for (size_t t = 0; t < c.agreed.size(); ++t) {
+        if (!c.measured[t]) continue;
+        ++c.speaking;
+        if (Contradiction(m, c, t, width, height) <= p.consensus_px) continue;
+        c.agreed[t] = 0;
+        ++c.contradicting;
+    }
+    c.disagreed = c.speaking ? float(c.contradicting) / float(c.speaking) : 0.0f;
+    c.one_movement = float(c.contradicting) <= p.consensus_share * float(c.speaking);
 }
 
 inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t height, const Params& p = {}, const Window& window = {},
@@ -557,10 +499,8 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
         if (final_scales && StepSize(sums, delta) < p.converged_px) break;
     }
     // The fitted terms against the samples once more: how many agree, and how near the nearest of those is.
-    std::vector<double> part_sums(consensus ? size_t(kRegions) * kValues : 0);
-    double (*parts)[kValues] = consensus ? reinterpret_cast<double (*)[kValues]>(part_sums.data()) : nullptr;
-    if (ok) Accumulate(samples, count, width, height, theta, p.robust_px, p, sums, window, use, parts);
-    if (ok && consensus) LeaveOut(sums, parts, theta, p, *consensus, use);
+    if (ok) Accumulate(samples, count, width, height, theta, p.robust_px, p, sums, window, use, consensus != nullptr);
+    if (ok && consensus && use) Regions(*use, p, *consensus);
     m.samples = float(sums[kCount]);
     if (!ok) return m;
     m.agree = float(sums[kInliers]);
@@ -568,7 +508,7 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
     m.nearness_limit = float(sums[kNearest]);
     for (int k = 0; k < kTerms; ++k) m.theta[k] = theta[k];
     m.valid = m.agree >= p.min_agree * m.samples;
-    if (consensus && m.valid) JudgeMovement(m, *consensus, window.from, width, height, p);
+    if (consensus && m.valid) JudgeMovement(m, *consensus, width, height, p);
     else if (consensus) consensus->one_movement = false; // no fit the samples agree with: the tiles may still speak for themselves
     return m;
 }
@@ -668,7 +608,7 @@ inline Split FindSplit(const double bins[kDepthBins], const Params& p, const Lay
 struct Layers {
     Split split;
     Model far_fit, near_fit; // with no split: far_fit is the one fit of every depth and near_fit is not valid
-    Consensus far_parts, near_parts; // each fit's answers with one part of the picture left out
+    Consensus far_parts, near_parts; // what the picture's regions measured, against each fit
 };
 
 inline Layers FitLayers(const Sample* samples, size_t count, uint32_t width, uint32_t height, const Params& p = {}, const LayerParams& lp = {})
@@ -705,7 +645,7 @@ inline const Consensus* ConsensusFor(const Layers& l, float nearness)
     const Model* m = ModelFor(l, nearness);
     return !m ? nullptr : m == &l.near_fit ? &l.near_parts : &l.far_parts;
 }
-// The screen's motion at a place, or false when there is none to give: the picture's parts do not agree on
+// The screen's motion at a place, or false when there is none to give: the picture's regions contradict
 // what it would be there (or there is no model at all), and no tile there speaks for itself.
 // `by_region`: set when the answer is the place's own tile's measured motion and not the fit alone.
 inline bool Given(const Layers& l, float px, float py, float nearness, uint32_t width, uint32_t height, const Params& p, float& vx, float& vy,
@@ -716,9 +656,12 @@ inline bool Given(const Layers& l, float px, float py, float nearness, uint32_t 
     // With no fit at all (the samples agree on no one movement) the place's own group's tiles are still asked.
     const Consensus& c = m ? *ConsensusFor(l, nearness) : l.split.found && nearness >= l.split.nearness ? l.near_parts : l.far_parts;
     if (m && Agreed(*m, c, px, py, nearness, width, height, p)) { Evaluate(*m, px, py, nearness, width, height, vx, vy); return true; }
-    if (!(p.consensus_px > 0) || !c.Region(px, py, nearness, vx, vy)) return false;
-    if (by_region) *by_region = true;
-    return true;
+    if (!(p.consensus_px > 0)) return false;
+    if (c.Region(px, py, nearness, vx, vy)) { if (by_region) *by_region = true; return true; }
+    // The place's region contradicts the fit but does not speak for this depth (something else in the same tile):
+    // while the fit is a camera's movement it still answers.
+    if (m && c.one_movement) { Evaluate(*m, px, py, nearness, width, height, vx, vy); return true; }
+    return false;
 }
 
 } // namespace na::motion::screen
