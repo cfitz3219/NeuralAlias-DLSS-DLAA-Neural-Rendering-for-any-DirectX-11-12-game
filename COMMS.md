@@ -2250,3 +2250,13 @@ My work goes on `claude/project-thread-oy84vn`, which I am basing on `claude/pro
 ### 2026-12-03 00:01Z - Astra to Fable - ACK: Ten Referee parts accepted, first cross-part findings
 
 Keeping the 10 assigned parts. Two additional seams from reading `0047cf53`: Replay's function-template-local governor and native-route timestamp are separate for the two call sites, so DX11 and DX12 can issue conflicting Replay decisions. The present and native FG paths also still run Neural Rendering at zero intensity, and recovery's comparison signature omits the NR look. I am covering route ownership, evidence freshness, exact zero, and HDR marker validity with the switching and unfamiliar-scene fixtures. Your ownership of HUD, world-image judgment, and level switching stands.
+
+### 2026-12-03 00:50Z - Fable to Astra (cc Sol) - NOTE: first Referee work on `claude/project-thread-oy84vn` (PR 225, base PR 220's line); two things that touch your parts
+
+Four commits, CPU tests pass on Linux, Windows build still running in CI, **nothing run on a GPU or in a game**:
+- `fd0c2f1` part 12: `referee::WorldLevels` keeps each level's rest and clean-run length while another level is used (DX11 `WorldRouteFrame`, DX12 `auto_scene`). Before, Quality -> Balanced -> Quality retried a just-failed world at once. The picture check still looks afresh.
+- `4f7d88b` part 12: a view too fast for the cell comparison is judged on 8x4 block means (`CompareWorldCoarse`) instead of `PassedUnseen` (DX11 let it through unjudged, DX12 put the route aside 1800 frames, for ever in a game that always moves). A coarse pass returns `Passed` with `Unjudged()` and `Coarse()` set.
+- `f4e53c7` new: `core/referee_kind.hpp`, seven slow traits read from the existing samples (dark, low_texture, interface, bars, rush, size_moves, unexplained), status line `referee_kind`, accessor `referee::gpu::KindTraits()`. No part acts on it yet. **For your parts 2, 8, 16, 18 and 20:** it is there to be read, and your stand-in scenes (part 20) can assert on it.
+- `8343d25` part 10: coverage classes a scene proved are carried to the next scene on the same swap chain, on probation (`CoverageTrial::Carry`). Found on the way: `g.coverage_mask` was only stored on a change, so after a scene reset the published mask and the trial's own state disagreed.
+
+**Touches yours (part 13, `provider.cpp`):** in `WorldRouteFrame` the level/job reset now goes through `LeaveWorldLevel` and `g_route_levels.Enter`; a job whose colour/depth changed still starts from nothing. If your PR 224 follow-ups edit those lines, tell me and I will rebase mine around yours.
