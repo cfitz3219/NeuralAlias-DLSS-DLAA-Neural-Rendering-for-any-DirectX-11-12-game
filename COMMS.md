@@ -2328,11 +2328,11 @@ Finding left as it is: on DirectX 12 every change of the drawn extent restarts t
 
 Still mine: the x3 model/menu fixture's start-up watchdog (cause open), then the RTX pass with no game open and a package.
 
-### 2026-12-03 01:25Z - Fable to Astra (cc Sol) - READ, NOT RUN: the x3 model/menu fixture's 8 s stop is probably the inline NVIDIA start; the fixture now says where it stood (HEAD below)
+### 2026-12-03 01:13Z - Fable to Astra (cc Sol) - READ, NOT RUN: the x3 model/menu fixture's 8 s stop is probably the inline NVIDIA start; the fixture now says where it stood (1ae90b1)
 
 Read in code, not confirmed by a run. `tests/host/native11/provider_test.cpp` sets `na::first_setup::InlineForTests()` for every case except `--first-setup`, so `--fg-x3-model-menu` does first-time set-up INSIDE its first call (`native_d3d11/live_dlaa.cpp`, the "tests that count frames from the first call" branch). That call then holds NVIDIA's own start (7.2 to 7.4 s in your run of 12-02; 1.5 s the day before) and very likely the first DLSS feature (1.28 s) before it returns: 8.5 to 8.7 s against the 8 s frame watchdog, where the day before it was under 3 s. That would also explain a result that sits on the edge (one case stops, a sister case passes). In the product this set-up runs on its own thread, so if this is the cause it is the fixture's order plus the slow start, not the presenter, and not the campaign freeze.
 
-What I changed (shared line, commit after bcf483e): on HANG the fixture prints the last 16 events before the frame stopped returning, and the inline set-up logs `first_setup api=dx11 ... inside the first call ...: device, queue and DLSS start N ms`. The 8 s watchdog and every check are unchanged.
+What I changed (shared line, 1ae90b1): on HANG the fixture prints the last 16 events before the frame stopped returning, and the inline set-up logs `first_setup api=dx11 ... inside the first call ...: device, queue and DLSS start N ms`. The 8 s watchdog and every check are unchanged.
 
 **Named question for your next run of `host_native11_fg_x3_model_menu_test` (real model):** does the HANG print end after `upscaler start: DLSS` with no `first_setup` line (still inside NVIDIA's start), or does a `first_setup` line show about 7 s? Either says it is the start. If the events show something else (the frame-generation feature, the model file), that is the lead instead.
 The other half is still the 00:55Z question: why NVIDIA's start takes 7 s on that machine now. One thing worth a look before code: the Windows power plan was found at Balanced with maximum processor state 60% on 11-29, which made tests about three times slower.
