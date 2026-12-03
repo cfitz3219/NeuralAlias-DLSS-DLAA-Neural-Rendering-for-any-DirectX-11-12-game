@@ -250,6 +250,33 @@ int main() { return test::run({
         CoverJudge k;
         CHECK(!k.Feed(px * 8 * 40 / 10, px * 40, 40) && !k.Feed(px * 8 * 40 / 10, px * 40, 40) && k.Feed(px * 8 * 40 / 10, px * 40, 40));
     }},
+    {"the limit on an interface's share follows what the screen itself shows (games with big panels)", [] {
+        // Not measured, or a small interface: the fixed limits stand.
+        CHECK(CoverLimit(.5f, -1.f) == .5f && CoverLimit(.25f, -1.f) == .25f);
+        CHECK(CoverLimit(.5f, .10f) == .5f && CoverLimit(.25f, .05f) == .25f);
+        // Panels that stay put over 55% of the screen while the map under them moves: 70% may be separated.
+        CHECK(std::fabs(CoverLimit(.5f, .55f) - .70f) < 1e-5f && std::fabs(CoverLimit(.25f, .55f) - .70f) < 1e-5f);
+        CHECK(CoverLimit(.5f, .99f) == .90f); // never the whole screen
+        const uint64_t px = uint64_t(W) * H;
+        // The fixed limit drops such a game's interface; the limit read from the screen keeps it.
+        CoverJudge fixed, read;
+        read.limit = CoverLimit(.5f, .55f);
+        bool fixed_dropped = false;
+        for (uint32_t i = 0; i < 400; ++i) { fixed_dropped |= fixed.Feed(px * 62 / 100, px, 1); CHECK(!read.Feed(px * 62 / 100, px, 1)); }
+        CHECK(fixed_dropped && read.dropped == 0);
+        // A layer over the whole screen that is not an interface is still refused there.
+        bool dropped = false;
+        for (uint32_t i = 0; i < read.need; ++i) dropped |= read.Feed(px, px, 1);
+        CHECK(dropped);
+        // The copy point: a run whose real interface covers 40% settles with the raised mark and fails with the fixed one.
+        auto share_at = [](uint32_t skip) { return skip < 2 ? 0.95 : 0.40; };
+        for (const bool raised : {false, true}) {
+            SplitSearch s;
+            s.Start(20, 0, raised ? CoverLimit(.25f, .35f) : .25f);
+            for (int i = 0; i < 4000 && s.state == SplitSearch::State::Trying; ++i) s.Feed(uint64_t(share_at(s.skip) * double(px)), px, 1);
+            CHECK(raised ? s.state == SplitSearch::State::Settled && s.skip == 2 : s.state == SplitSearch::State::Failed);
+        }
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).

@@ -29,6 +29,7 @@
 #include "core/referee_mixed_raster.hpp"
 #include "core/referee_parity.hpp"
 #include "core/referee_kind.hpp"
+#include "core/referee_belief.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -518,6 +519,8 @@ void emit_window(bool force)
         const uint32_t traits_before = g.kind.Traits();
         const bool changed = g.kind.Close();
         g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
+        // The notice board other libraries read (core/referee_belief.hpp): the HUD-free picture's judge, both APIs.
+        na::referee::belief::Publish(g.kind.Traits(), g.kind.Windows() ? g.kind.Last().value[unsigned(Trait::Interface)] : -1.f);
         // Launch memory: a trait raised or dropped is noted, so the next launch knows the game from its first frame.
         for (unsigned t = 0; changed && t < kTraits; ++t)
             if ((traits_before ^ g.kind.Traits()) & (1u << t)) na::referee::memory::NoteKind(t, (g.kind.Traits() >> t) & 1u);
@@ -1368,6 +1371,7 @@ void NotifyEvaluationReset()
 bool Wanted()
 {
     if (!enabled()) {
+        na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
         if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
             for (unsigned i = 0; i < g.jitter_controls.size(); ++i) remember_coverage(i);

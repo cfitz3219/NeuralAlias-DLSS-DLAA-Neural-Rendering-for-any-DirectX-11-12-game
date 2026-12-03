@@ -38,6 +38,7 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
@@ -662,6 +663,7 @@ struct LiveHud {
     Count counts[16]{};
     // hudfree/sheet-after-scene: the judgement on the picture (LiveHudJudgeCover), and until when the variant stays dropped.
     na::fglive::CoverJudge cover;
+    na::fglive::CoverJudge watch;    // the same judgement on the other two variants, for the record only (not acted on)
     uint64_t cover_barred_until = 0; // presents
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
@@ -9828,7 +9830,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
                         if(late){
                             const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
-                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0);g_live_hud.researches=0;
+                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));g_live_hud.researches=0;
                             g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
                         }
                         if(late){g_live_hud.cover.Reset();snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (%u interface draws)",na::fglive::SheetAfterSceneWhy(learned),learned.run);}
@@ -10977,8 +10979,24 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     using na::fglive::SplitSearch;
     using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
-    if (!g_live_hud.learned || g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) return kCoverShow;
+    // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
+    // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
+    const float screen_static = na::referee::belief::InterfaceShare();
+    if (!g_live_hud.learned) return kCoverShow;
+    if (g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) {
+        // hudfree/sheet-redraw and hudfree/snapshot-before-interface are judged for the record only: what the
+        // same rule would say is logged, so runs show whether it may act on them (Frame Generation is not touched).
+        auto& watch = g_live_hud.watch;
+        watch.limit = na::fglive::CoverLimit(.5f, screen_static);
+        if (watch.Feed(interface_px, total_px, frames) && watch.dropped % 20 == 1)
+            na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=0 "
+                               "why=\"what is separated as interface covers more of the screen than the screen explains; only recorded for this variant\"",
+                               g_live_hud.method, double(watch.last_share) * 100.0, double(watch.limit) * 100.0, double(screen_static) * 100.0, watch.need,
+                               static_cast<unsigned long long>(watch.dropped));
+        return kCoverShow;
+    }
     if (g_live_hud.cover_drop) return kCoverDropped;
+    g_live_hud.cover.limit = na::fglive::CoverLimit(.5f, screen_static);
     auto& split = g_live_hud.split;
     if (split.state == SplitSearch::State::Trying) {
         bool decided = false;
@@ -11004,7 +11022,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (++g_live_hud.researches <= 2) { // the layout changed under a settled split: look again before giving up
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
-        split.Start(split.run);
+        split.Start(split.run, 0, na::fglive::CoverLimit(.25f, screen_static));
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         return kCoverHold;
     }

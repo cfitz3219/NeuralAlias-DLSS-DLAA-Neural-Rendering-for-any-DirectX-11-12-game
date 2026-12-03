@@ -334,17 +334,33 @@ constexpr uint32_t kMaxRunCopies = 8; // copies of the sheet in one frame (one r
 // the screen alone. When the separated layer covers more than half the screen for `need` judged frames in a row,
 // the generated pictures would only repeat the real ones, so the variant is dropped for this game (looked for
 // again later: a full-screen map or pause screen ends).
+//
+// How much of the screen an interface may cover is not the same for every game (2026-12-03, games not seen yet:
+// cards, management and map games keep panels over half the screen all the time, and a fixed "half the screen"
+// would drop the variant there for good). The Referee measures how much of the screen stays exactly as it was
+// while the picture under it changes (core/referee_kind.hpp, the interface number; read from
+// core/referee_belief.hpp). That share is real interface by what it does on the screen, so the limit is raised
+// to it plus a margin. It is never lowered: without the Referee's number the fixed limit stands. A layer that
+// is not an interface (grain, a tint, a colour pass) changes with the picture under it, is not counted by the
+// Referee, and is still refused.
+inline float CoverLimit(float fixed_limit, float screen_static, float margin = .15f, float most = .90f)
+{
+    if (!(screen_static >= 0.f)) return fixed_limit; // not measured
+    const float explained = screen_static + margin;
+    return explained <= fixed_limit ? fixed_limit : explained < most ? explained : most;
+}
 struct CoverJudge {
     uint32_t over = 0, need = 90;
     uint64_t judged = 0, dropped = 0;
     float last_share = 0.f;
+    float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
     // `interface_px` of `total_px` over the frames judged since the last call. True: drop the variant now.
     bool Feed(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     {
         if (!total_px || !frames) return false;
         last_share = float(double(interface_px) / double(total_px));
         judged += frames;
-        if (last_share <= 0.5f) { over = 0; return false; }
+        if (last_share <= limit) { over = 0; return false; }
         over += frames;
         if (over < need) return false;
         over = 0; ++dropped;
@@ -374,11 +390,14 @@ struct SplitSearch {
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
     float last_share = 0.f;
-    void Start(uint32_t run_draws, uint32_t first_skip = 0)
+    // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
+    // needs one mark).
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
     {
         *this = SplitSearch{};
         run = run_draws; hi = run_draws;
         skip = first_skip < run_draws ? first_skip : 0;
+        limit = share_limit;
     }
     // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
     Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
