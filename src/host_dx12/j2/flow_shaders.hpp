@@ -338,12 +338,13 @@ static const float kFitGapStray = 0.002;
 // screen_motion.hpp "A guess only where the picture does not contradict it": Params::consensus_px,
 // consensus_share, region_samples, region_spread_px.
 static const float kFitConsensus = 0.5, kFitConsensusShare = 0.15, kFitRegionSamples = 8.0, kFitRegionSpread = 0.5;
-// The model texture below its two rows of terms: per group of depths (row) three planes of one texel
+// The model texture below its two rows of terms: per group of depths (row) four planes of one texel
 // per tile, each `down` rows high. Plane 0: the tile's own measured motion; plane 1: the least and the
 // largest nearness of its samples; plane 2: x 1 unless the tile speaks and contradicts the fit,
-// y 1 when the tile speaks for itself (a texel never written reads 0: neither).
+// y 1 when the tile speaks for itself (a texel never written reads 0: neither). Plane 3 says WHY a tile
+// is silent, for the log and the tests: its measured samples, and their spread about their own mean (RMS).
 uint fit_tiles_down() { return (gh + 7u) / 8u; }
-uint2 fit_plane(uint tx, uint ty, uint row, uint plane) { return uint2(tx, 2u + (row * 3u + plane) * fit_tiles_down() + ty); }
+uint2 fit_plane(uint tx, uint ty, uint row, uint plane) { return uint2(tx, 2u + (row * 4u + plane) * fit_tiles_down() + ty); }
 uint fit_tiles_across() { return (gw + 7u) / 8u; }
 uint fit_tiles() { return fit_tiles_across() * ((gh + 7u) / 8u); }
 // The tile word a gathered tile value is kept in: 0..3 as they are, word 4 is the weight, the rest follow it.
@@ -640,23 +641,24 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
             const float un = asfloat(u_cnt.Load(fit_tile_word(g3, 5)));
             const float lo = asfloat(u_cnt.Load(fit_tile_word(g3, 9))), hi = asfloat(u_cnt.Load(fit_tile_word(g3, 10)));
             float2 mean = 0;
-            bool speaks = false;
-            if (un >= kFitRegionSamples) {
+            float own2 = 0;
+            if (un > 0.0) {
                 mean = float2(asfloat(u_cnt.Load(fit_tile_word(g3, 6))), asfloat(u_cnt.Load(fit_tile_word(g3, 7)))) / un;
-                speaks = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0) <= kFitRegionSpread * kFitRegionSpread;
+                own2 = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0);
             }
+            const bool speaks = un >= kFitRegionSamples && own2 <= kFitRegionSpread * kFitRegionSpread;
             // The fit explains this tile's samples worse than the tile's own single shift does, by more than
             // kFitConsensus RMS (screen_motion.hpp Contradiction): this pass's weighted mean square distance from
             // the fit, less the samples' spread about their own mean.
             bool contradicts = false;
             if (speaks && valid1) {
                 const float sw = asfloat(u_cnt.Load(fit_tile_word(g3, 2)));
-                const float spread2 = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0);
-                contradicts = sw > 0.0 && asfloat(u_cnt.Load(fit_tile_word(g3, 3))) / sw - spread2 > kFitConsensus * kFitConsensus;
+                contradicts = sw > 0.0 && asfloat(u_cnt.Load(fit_tile_word(g3, 3))) / sw - own2 > kFitConsensus * kFitConsensus;
             }
             u_enc[fit_plane(tx, ty, fit_row, 0u)] = float4(speaks ? mean : float2(0, 0), 0, 0);
             u_enc[fit_plane(tx, ty, fit_row, 1u)] = float4(lo, hi, 0, 0);
             u_enc[fit_plane(tx, ty, fit_row, 2u)] = float4(contradicts ? 0.0 : 1.0, speaks ? 1.0 : 0.0, 0, 0);
+            u_enc[fit_plane(tx, ty, fit_row, 3u)] = float4(un, sqrt(own2), 0, 0);
             tiles_out += contradicts ? 1u : 0u;
             tiles_speak += speaks ? 1u : 0u;
         }
@@ -796,9 +798,9 @@ float2 screen_at(float2 p, float nearness, int row) {
 // Measured motion by region (screen_motion.hpp Consensus::Region): the pixel's own tile when it speaks for the
 // pixel's depth, else the nearest of the eight around it that does. `row`: the group of depths whose tiles are asked.
 bool region_speaks(int tx, int ty, int row, float nearness, int down, out float2 v) {
-    const float2 depths = t_res[int2(tx, 2 + (row * 3 + 1) * down + ty)];
-    v = t_res[int2(tx, 2 + (row * 3 + 0) * down + ty)];
-    return t_res[int2(tx, 2 + (row * 3 + 2) * down + ty)].y > 0.5 && nearness >= 0.9 * depths.x && nearness <= 1.1 * depths.y;
+    const float2 depths = t_res[int2(tx, 2 + (row * 4 + 1) * down + ty)];
+    v = t_res[int2(tx, 2 + (row * 4 + 0) * down + ty)];
+    return t_res[int2(tx, 2 + (row * 4 + 2) * down + ty)].y > 0.5 && nearness >= 0.9 * depths.x && nearness <= 1.1 * depths.y;
 }
 bool region_at(uint2 px, int row, float nearness, out float2 v) {
     const int across = int(fit_tiles_across()), down = int(fit_tiles_down());
@@ -885,7 +887,7 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (parts_code != 0u) {
                 const int tiles_down = int(fit_tiles_down());
                 const int ttx = min(int(px.x / (8u * block)), int(fit_tiles_across()) - 1), tty = min(int(px.y / (8u * block)), tiles_down - 1);
-                const bool agreed = have_screen && parts_code == 1u && t_res[int2(ttx, 2 + (tiles_row * 3 + 2) * tiles_down + tty)].x > 0.5;
+                const bool agreed = have_screen && parts_code == 1u && t_res[int2(ttx, 2 + (tiles_row * 4 + 2) * tiles_down + tty)].x > 0.5;
                 if (!agreed) {
                     float2 rv;
                     by_region = region_at(px, tiles_row, own_nearness, rv);

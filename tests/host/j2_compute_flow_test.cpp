@@ -455,6 +455,8 @@ int main(int argc,char** argv){
                 b.pResource=r.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
                 auto bar=test::Transition(r.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);return r;
             };
+            const unsigned tiles_across=((w+7)/8+7)/8,tiles_down=((h+7)/8+7)/8,model_w=(std::max)(9u,tiles_across),model_h=2+8*tiles_down;
+            auto read_model=test::CreateBuffer(d.device.Get(),256*model_h,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
             struct Speeds {float s[3];bool one;};unsigned run=0;
             for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{6,2,10},false},Speeds{{5,5,5},true}}) {
                 ++run;
@@ -470,9 +472,21 @@ int main(int argc,char** argv){
                         independent.tier1_motion=total_tier.total;independent.tier1_valid=total_tier.total_valid;independent.tier1_valid_flag=true;
                         na::motion::gpu::Outputs mo{motion.Get(),provenance.Get(),nullptr,w,h};REQUIRE(arbiter.Dispatch(l.list.Get(),independent,mo,0));
                         copy(motion.Get(),DXGI_FORMAT_R32G32_FLOAT,w*8,read.Get());copy(provenance.Get(),DXGI_FORMAT_R8_UINT,prov_stride,read_prov.Get());
+                        if(total_tier.screen_model){ // what each region said (flow_shaders.hpp fit_plane)
+                            auto bar=test::Transition(total_tier.screen_model,S,D3D12_RESOURCE_STATE_COPY_SOURCE);l.list->ResourceBarrier(1,&bar);
+                            D3D12_TEXTURE_COPY_LOCATION a{},b{};a.pResource=total_tier.screen_model;a.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                            b.pResource=read_model.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;b.PlacedFootprint.Footprint={DXGI_FORMAT_R32G32_FLOAT,model_w,model_h,1,256};
+                            l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);std::swap(bar.Transition.StateBefore,bar.Transition.StateAfter);l.list->ResourceBarrier(1,&bar);}
                     }
                     execute();cf::Committed(ticket);reset();
                     if(!i)continue;
+                    if(i==3){unsigned char* md=nullptr;REQUIRE(SUCCEEDED(read_model->Map(0,nullptr,reinterpret_cast<void**>(&md))));
+                        const auto texel=[&](unsigned x,unsigned y){return reinterpret_cast<const float*>(md+size_t(y)*256+size_t(x)*8);};
+                        for(unsigned ty=0;ty<tiles_down;++ty){std::printf("    regions row %u (samples, their spread px, their mean x; * speaks, ! contradicts the fit):",ty);
+                            for(unsigned tx=0;tx<tiles_across;++tx){const float* why=texel(tx,2+3*tiles_down+ty);const float* mean=texel(tx,2+ty);const float* flags=texel(tx,2+2*tiles_down+ty);
+                                std::printf(" [%2.0f %.2f %+.2f%s%s]",why[0],why[1],mean[0],flags[1]>.5f?"*":"",flags[0]>.5f?"":"!");}
+                            std::printf("\n");}
+                        read_model->Unmap(0,nullptr);}
                     float* data=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&data))));
                     REQUIRE(SUCCEEDED(read_prov->Map(0,nullptr,reinterpret_cast<void**>(&tags))));
                     unsigned sky=0,sky_given=0,flat=0,flat_given=0,tex=0,tex_given=0;double sky_pull=0,flat_error=0,tex_error=0,sky_error=0;unsigned layer_flat[3]{};double layer_error[3]{};
