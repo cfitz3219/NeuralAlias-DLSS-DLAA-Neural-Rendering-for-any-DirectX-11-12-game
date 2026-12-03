@@ -720,8 +720,11 @@ int main()
             // The last three sets are the stated limit: speeds in line with the layers' depths to within a pixel
             // (1, 3, 6 exactly; 1, 2, 4 and 0, 4, 9 nearly) ARE a camera's movement as far as any pair of pictures
             // can tell. Nothing contradicts, the fit stands, and the sky is given the turn's share.
-            struct Speeds { float s[3]; bool like_a_camera = false; };
-            for (const Speeds sp : {Speeds{{2.0f, 5.0f, 14.0f}}, Speeds{{1.0f, 3.0f, 9.0f}}, Speeds{{-4.0f, -9.0f, -20.0f}}, Speeds{{3.0f, 3.0f, 12.0f}}, Speeds{{6.0f, 2.0f, 10.0f}}, Speeds{{1.0f, 3.0f, 6.0f}, true}, Speeds{{1.0f, 2.0f, 4.0f}, true}, Speeds{{0.0f, 4.0f, 9.0f}, true}}) {
+            // `strays`: the middle layer is measured 2 px wrong along its last row of blocks (against the faster
+            // layer) and in one block of six elsewhere, as the real search does there (RTX, b1cab99). Those few once
+            // silenced every region of that layer, and the fit passed for a camera's movement.
+            struct Speeds { float s[3]; bool like_a_camera = false; bool strays = false; };
+            for (const Speeds sp : {Speeds{{2.0f, 5.0f, 14.0f}}, Speeds{{1.0f, 3.0f, 9.0f}}, Speeds{{-4.0f, -9.0f, -20.0f}}, Speeds{{3.0f, 3.0f, 12.0f}}, Speeds{{6.0f, 2.0f, 10.0f}}, Speeds{{2.0f, 5.0f, 14.0f}, false, true}, Speeds{{1.0f, 3.0f, 6.0f}, true}, Speeds{{1.0f, 2.0f, 4.0f}, true}, Speeds{{0.0f, 4.0f, 9.0f}, true}}) {
                 const float depths[3] = {0.02f, 0.03f, 0.045f};
                 std::vector<screen::Sample> samples;
                 auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
@@ -732,7 +735,8 @@ int main()
                         a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
                         const int k = band(by);
                         // Four blocks in ten of a layer can be measured, with the measurement's own noise; the rest is flat.
-                        if (k >= 0) { a.nearness = depths[k]; a.vx = sp.s[k] + 0.15f * rng.Gauss(); a.vy = 0.15f * rng.Gauss(); a.confirmed = rng.Next() < 0.4f; }
+                        if (k >= 0) { a.nearness = depths[k]; a.vx = sp.s[k] + 0.15f * rng.Gauss(); a.vy = 0.15f * rng.Gauss(); a.confirmed = rng.Next() < 0.4f;
+                            if (sp.strays && k == 1 && (by == 33 || (bx + by) % 6 == 0)) a.vx += 2.0f; }
                         samples.push_back(a);
                     }
                 const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
@@ -765,9 +769,9 @@ int main()
                     flat_region += by_region ? 1 : 0;
                     worst = (std::max)(worst, std::hypot(x - sp.s[k], y));
                 }
-                std::printf("  layers at %.0f, %.0f, %.0f px: the fit alone %s the sky %.2f px; now %d of %d sky places are given a movement.\n"
+                std::printf("  layers at %.0f, %.0f, %.0f px%s: the fit alone %s the sky %.2f px; now %d of %d sky places are given a movement.\n"
                             "      flat blocks inside the layers: %d of %d given their layer's speed (%d by region), worst %.2f px off (the fit alone: %.2f)\n",
-                            sp.s[0], sp.s[1], sp.s[2], l.far_fit.valid ? "handed" : "did not exist and handed", old_x, sky_given, sky, flat_given, flat, flat_region, worst, worst_old);
+                            sp.s[0], sp.s[1], sp.s[2], sp.strays ? " (middle layer measured 2 px wrong here and there)" : "", l.far_fit.valid ? "handed" : "did not exist and handed", old_x, sky_given, sky, flat_given, flat, flat_region, worst, worst_old);
                 std::printf("      %d of the %d regions that speak contradict the fit: %s\n", l.far_parts.contradicting, l.far_parts.speaking, l.far_parts.one_movement ? "still a camera's movement" : "not a camera's movement");
                 CHECK(l.far_parts.one_movement == sp.like_a_camera);
                 if (sp.like_a_camera) { CHECK(sky_given == sky && worst < screen::Params{}.consensus_px); continue; }

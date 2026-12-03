@@ -74,8 +74,10 @@ struct Params {
     // What the picture's regions measured against the fit (see "A guess only where the picture does not contradict it" below).
     float consensus_px = 0.5f;     // a region the fit explains worse than its own single shift does by more than this (RMS) contradicts it; 0: not asked
     float consensus_share = 0.15f; // past this share of the regions that speak contradicting it, the fit is no camera's movement at all
-    float region_samples = 8.0f;   // a tile's own measured motion counts from this many samples (of its 64) on,
-    float region_spread_px = 0.5f; // when they move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
+    float region_reach_px = 1.0f;  // a tile's samples that lie within this of its best supported sample are the ones that move together
+    float region_samples = 8.0f;   // a tile's own measured motion counts from this many of those (of its 64) on,
+    float region_share = 0.6f;     // when they are this share of all the tile measured,
+    float region_spread_px = 0.5f; // and move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
 };
 
 // One 8x8 block centre. `nearness` is the model's e: |depth - the depth's far end|, 0 for sky or an
@@ -125,8 +127,15 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // What shows it is the third layer: a whole region of the picture, measured, moving together, and
 // not where the fit says. The picture's regions are the tiles of "Things that move by themselves"
 // (8 x 8 samples). A tile SPEAKS when enough of its samples were measured and they move together
-// (region_samples, region_spread_px); what it says is the mean of its samples' own vectors, with
-// nothing of the fit in it. A speaking tile CONTRADICTS the fit when the fit explains its samples
+// (region_samples, region_spread_px); what it says is the mean of those samples' own vectors, with
+// nothing of the fit in it. "Those samples" are the ones within region_reach_px of the tile's best
+// supported sample (the one with the most of the tile's samples that near it; the first of equals),
+// and they must be region_share of all the tile measured. Why not simply all of them: a layer
+// squeezed between two that scroll at other speeds is measured wrongly here and there (its last row
+// of blocks against the faster layer, and single blocks inside smooth art, some 2 px off; RTX,
+// b1cab99, layers at 2, 5 and 14 px: 8 to 13 of a tile's 44 to 56 samples). Those few put the whole
+// tile's spread at 0.6 to 1.0 px, every tile of that layer stayed silent, and the one layer that
+// showed the fit was no camera had no voice. A speaking tile CONTRADICTS the fit when the fit explains its samples
 // worse than that one shift does, by more than consensus_px RMS (Contradiction below): the fit is
 // off by a shift there, or it bends across a tile that moves as one. (With layers dense in art the
 // position terms bend to pass through all three layers' middles, and are wrong inside each: on the
@@ -235,8 +244,13 @@ struct TileGrid {
     float tile_px = 0;
     std::vector<float> weight;        // per tile; 1 before the first tile step
     std::vector<double> sx, sy, sw, s2; // sums over a tile's samples of w rx, w ry, w, w r^2
-    std::vector<double> un, ux, uy, u2; // the samples' own vectors, every sample counting alike (the judging pass only): n, vx, vy, v^2
-    std::vector<float> ulo, uhi;        // and the least and the largest nearness among them
+    // The judging pass only: the tile's samples that move together (Together below), every one counting alike:
+    std::vector<double> un, ux, uy, u2; // n, vx, vy, v^2 of their own vectors
+    std::vector<float> ulo, uhi;        // the least and the largest nearness among them
+    std::vector<double> iw, i2;         // sw and s2 over them alone
+    std::vector<double> uall;           // all the tile measured
+    struct Own { float vx, vy, nearness, ws, rr; };
+    std::vector<std::vector<Own>> own;  // the pass's samples per tile, in the order they came
     void Shape(uint32_t width, uint32_t height, float px)
     {
         tile_px = px;
@@ -247,6 +261,7 @@ struct TileGrid {
         sx.assign(n, 0.0); sy.assign(n, 0.0); sw.assign(n, 0.0); s2.assign(n, 0.0);
         un.assign(n, 0.0); ux.assign(n, 0.0); uy.assign(n, 0.0); u2.assign(n, 0.0);
         ulo.assign(n, 3.0e38f); uhi.assign(n, 0.0f);
+        iw.assign(n, 0.0); i2.assign(n, 0.0); uall.assign(n, 0.0); own.assign(n, {});
     }
     bool On() const { return !weight.empty(); }
     size_t At(float px, float py) const
@@ -274,6 +289,32 @@ inline float ScaleAt(int step, const Params& p)
     return (std::max)(c, p.robust_px);
 }
 
+// A tile's samples that move together: those within region_reach_px of its best supported sample, the
+// one with the most of the tile's samples that near it (the first of equals, in the order they came:
+// row by row). Their sums go to un..uhi, iw, i2; uall is all the tile measured.
+inline void Together(TileGrid& tiles, const Params& p)
+{
+    const float reach2 = p.region_reach_px * p.region_reach_px;
+    for (size_t t = 0; t < tiles.own.size(); ++t) {
+        const auto& o = tiles.own[t];
+        tiles.uall[t] = double(o.size());
+        if (o.empty()) continue;
+        size_t best = 0, most = 0;
+        for (size_t i = 0; i < o.size(); ++i) {
+            size_t n = 0;
+            for (size_t j = 0; j < o.size(); ++j) { const float dx = o[j].vx - o[i].vx, dy = o[j].vy - o[i].vy; n += dx * dx + dy * dy <= reach2 ? 1u : 0u; }
+            if (n > most) { most = n; best = i; }
+        }
+        for (const auto& a : o) {
+            const float dx = a.vx - o[best].vx, dy = a.vy - o[best].vy;
+            if (!(dx * dx + dy * dy <= reach2)) continue;
+            tiles.un[t] += 1.0; tiles.ux[t] += double(a.vx); tiles.uy[t] += double(a.vy); tiles.u2[t] += double(a.vx * a.vx + a.vy * a.vy);
+            tiles.ulo[t] = (std::min)(tiles.ulo[t], a.nearness); tiles.uhi[t] = (std::max)(tiles.uhi[t], a.nearness);
+            tiles.iw[t] += double(a.ws); tiles.i2[t] += double(a.ws * a.rr);
+        }
+    }
+}
+
 // One pass over the samples at the given terms. `scale_px` 0: the first, plain step. Agreement and
 // the robust error are always counted at robust_px.
 // `regions`: each tile's samples' own vectors are gathered too (measured motion by region).
@@ -284,8 +325,8 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
     for (int i = 0; i < kValues; ++i) sums[i] = 0;
     if (regions && tiles)
         for (size_t t = 0; t < tiles->weight.size(); ++t) {
-            tiles->un[t] = tiles->ux[t] = tiles->uy[t] = tiles->u2[t] = 0.0;
-            tiles->ulo[t] = 3.0e38f; tiles->uhi[t] = 0.0f;
+            tiles->un[t] = tiles->ux[t] = tiles->uy[t] = tiles->u2[t] = tiles->iw[t] = tiles->i2[t] = tiles->uall[t] = 0.0;
+            tiles->ulo[t] = 3.0e38f; tiles->uhi[t] = 0.0f; tiles->own[t].clear();
         }
     if (tiles)
         for (size_t t = 0; t < tiles->weight.size(); ++t) tiles->sx[t] = tiles->sy[t] = tiles->sw[t] = tiles->s2[t] = 0.0;
@@ -315,10 +356,7 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
         for (int i = 0; i < kTerms; ++i)
             for (int j = i; j < kTerms; ++j) sums[idx++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
         for (int i = 0; i < kTerms; ++i) sums[kPairs + i] += double(w * (bu[i] * rx + bv[i] * ry));
-        if (regions && tiles) {
-            tiles->un[at] += 1.0; tiles->ux[at] += double(a.vx); tiles->uy[at] += double(a.vy); tiles->u2[at] += double(a.vx * a.vx + a.vy * a.vy);
-            tiles->ulo[at] = (std::min)(tiles->ulo[at], a.nearness); tiles->uhi[at] = (std::max)(tiles->uhi[at], a.nearness);
-        }
+        if (regions && tiles) tiles->own[at].push_back({a.vx, a.vy, a.nearness, q * q, rr});
         sums[kCount] += 1.0;
         sums[kEnergy] += double(0.5f * rr / (1.0f + rr / c2));
         if (rr <= c2) {
@@ -327,6 +365,7 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
             if (tile > 0.5f) sums[kNearest] = (std::max)(sums[kNearest], double(a.nearness));
         }
     }
+    if (regions && tiles) Together(*tiles, p);
 }
 
 // Every tile's weight for the NEXT pass, from the sums the pass just made gathered (Accumulate), at
@@ -426,13 +465,13 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
     const size_t n = tiles.weight.size();
     c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.against.assign(n, 0.0f); c.measured.assign(n, 0);
     for (size_t t = 0; t < n; ++t) {
-        if (tiles.un[t] < double(p.region_samples)) continue;
+        if (tiles.un[t] < double(p.region_samples) || tiles.un[t] < double(p.region_share) * tiles.uall[t]) continue;
         const double mx = tiles.ux[t] / tiles.un[t], my = tiles.uy[t] / tiles.un[t];
         const double spread2 = (std::max)(tiles.u2[t] / tiles.un[t] - (mx * mx + my * my), 0.0);
         if (spread2 > double(p.region_spread_px) * double(p.region_spread_px)) continue; // not one thing moving: no answer
         c.rx[t] = float(mx); c.ry[t] = float(my); c.lo[t] = tiles.ulo[t]; c.hi[t] = tiles.uhi[t]; c.measured[t] = 1;
-        // The same pass's disagreement with the fit (TileGrid sw, s2: with the sample weight alone).
-        if (tiles.sw[t] > 0) c.against[t] = float(std::sqrt((std::max)(tiles.s2[t] / tiles.sw[t] - spread2, 0.0)));
+        // The same pass's disagreement with the fit over the same samples (TileGrid iw, i2: with the sample weight alone).
+        if (tiles.iw[t] > 0) c.against[t] = float(std::sqrt((std::max)(tiles.i2[t] / tiles.iw[t] - spread2, 0.0)));
     }
 }
 

@@ -483,9 +483,9 @@ int main(int argc,char** argv){
                     if(!i)continue;
                     if(i==3){unsigned char* md=nullptr;REQUIRE(SUCCEEDED(read_model->Map(0,nullptr,reinterpret_cast<void**>(&md))));
                         const auto texel=[&](unsigned x,unsigned y){return reinterpret_cast<const float*>(md+size_t(y)*256+size_t(x)*8);};
-                        for(unsigned ty=0;ty<tiles_down;++ty){std::printf("    regions row %u (samples, their spread px, their mean x; * speaks, ! contradicts the fit):",ty);
+                        for(unsigned ty=0;ty<tiles_down;++ty){std::printf("    regions row %u (samples measured, those that move together, their mean x; * speaks, ! contradicts the fit):",ty);
                             for(unsigned tx=0;tx<tiles_across;++tx){const float* why=texel(tx,2+3*tiles_down+ty);const float* mean=texel(tx,2+ty);const float* flags=texel(tx,2+2*tiles_down+ty);
-                                std::printf(" [%2.0f %.2f %+.2f%s%s]",why[0],why[1],mean[0],flags[1]>.5f?"*":"",flags[0]>.5f?"":"!");}
+                                std::printf(" [%2.0f %2.0f %+.2f%s%s]",why[0],why[1],mean[0],flags[1]>.5f?"*":"",flags[0]>.5f?"":"!");}
                             std::printf("\n");}
                         read_model->Unmap(0,nullptr);}
                     float* data=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&data))));

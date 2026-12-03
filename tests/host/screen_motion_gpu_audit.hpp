@@ -169,7 +169,7 @@ inline void FitPasses(Programs& p,Gpu& g,std::array<unsigned,28>& c,unsigned til
 
 inline int SolveControlled(test::Device& d) {
     namespace sm=na::motion::screen;
-    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 11 tile words each. The model: two rows of terms, then four planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+95*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 14 tile words each. The model: two rows of terms, then four planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
     static_assert(mw==9,"the checks below index the model's second row at 18");
     Gpu g(d); Programs p(g); REQUIRE(p.Init()==0);
     for(unsigned variant=0;variant<5;++variant) {
@@ -233,7 +233,7 @@ inline int SolveControlled(test::Device& d) {
 }
 inline int SampleFitMeasure(test::Device& d) {
     namespace sm=na::motion::screen;namespace tm=na::motion::total;
-    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 11 tile words each. The model: two rows of terms, then four planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+95*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 14 tile words each. The model: two rows of terms, then four planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
     static_assert(mw==9,"the checks below index the model's second row at 18");
     Gpu g(d);Programs p(g);REQUIRE(p.Init()==0);
     for(unsigned variant=0;variant<7;++variant) {
@@ -346,7 +346,7 @@ inline int SampleFitMeasure(test::Device& d) {
 // layers' depths are a camera walking sideways as far as two pictures can tell, and the fit stands.
 inline int LayeredScroll(test::Device& d) {
     namespace sm=na::motion::screen;namespace tm=na::motion::total;
-    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8);
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+95*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+8*((gh+7)/8);
     Gpu g(d);Programs p(g);REQUIRE(p.Init()==0);
     struct Speeds {float s[3];bool like_a_camera;};
     for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{-4,-9,-20},false},Speeds{{6,2,10},false},Speeds{{1,3,6},true}}) {
