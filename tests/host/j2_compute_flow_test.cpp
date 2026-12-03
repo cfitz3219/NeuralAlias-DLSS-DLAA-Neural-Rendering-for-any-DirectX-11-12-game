@@ -6,6 +6,7 @@
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/jitter_domain.hpp"
 #include "core/camera_fit_gpu.hpp"
+#include <string>
 #include <vector>
 #include <cmath>
 #include <limits>
@@ -501,6 +502,14 @@ int main(int argc,char** argv){
                         const double e=std::hypot(data[k*2]+sp.s[b],data[k*2+1]);
                         if(!any){++flat;if(given){++flat_given;flat_error+=e;++layer_flat[b];layer_error[b]+=e;}}
                         else if(all){++tex;if(given){++tex_given;tex_error+=e;}}
+                    }
+                    if(i==3){ // What was measured, block by block (the fit's samples sit at these 8x8 block centres): how far off its layer's own
+                        // shift each is, in half pixels (0..9, + beyond, . nothing given), x then y; under it # art, - flat, in this picture.
+                        for(int b=0;b<3;++b)for(unsigned r=0;r<h/4/8;++r){const unsigned y=h/4*(unsigned(b)+1)+4+8*r;std::string ex,ey,art;
+                            for(unsigned x=4;x<w;x+=8){const size_t k=size_t(y)*w+x;const bool given=tags[size_t(y)*prov_stride+x]!=na::motion::NA_MOTION_INVALID;
+                                const auto mark=[&](float e){const int v=int(std::lround(std::fabs(e)*2.f));return !given?'.':v>9?'+':char('0'+v);};
+                                ex+=mark(data[k*2]+sp.s[b]);ey+=mark(data[k*2+1]);art+=textured(int(x)-int(std::lround(offset[b])),y)?'#':'-';}
+                            std::printf("    layer %d row %u x-off %s\n                  y-off %s\n                  art   %s\n",b,r,ex.c_str(),ey.c_str(),art.c_str());}
                     }
                     read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
                     const auto s=cf::GetStats();
