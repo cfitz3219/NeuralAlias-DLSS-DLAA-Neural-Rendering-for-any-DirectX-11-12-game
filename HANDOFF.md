@@ -339,3 +339,7 @@ Cort's native-resolution comparison is ready at `C:\Users\Cort\NeuralAliasAbunda
 ### 2026-12-03 | Vanguard native DLSS menu
 
 Cort reached the Home menu with factory-start enabled and NGX preload disabled. His prior build incorrectly asked him to enable DLSS despite the saved Maximum Quality setting. The replacement package is `local/NeuralAlias-Vanguard-Shared-Menu` and the tested source is `b27f78ec` in the shared local checkout `C:/workspace/na-referee-sol-review`. See the December 3 COMMS handoff and WORKLOG-ROUTE-A for the capture and observer details. The installer upgrades the identified previous package and preserves the shared menu preferences. Cort's next Steam launch is the in-title test of this build.
+
+### 2026-12-03 | Vanguard DLSS Quality controls
+
+The first Shared-Menu session captured real DLSS frames but mistook the NGX optimal render-size result for the feature's output. Cort reported the status and disabled controls still needed work. The native frame update, local source `8ce18d7e` in `C:/workspace/na-referee-sol-review`, uses the created output dimensions and distinguishes a successful evaluation from a matched submission. The staged replacement installer is `local/NeuralAlias-Vanguard-Native-Frames/INSTALL-VANGUARD.cmd`. Cort's 2288x960 to 3440x1440 Quality frame was used for the regression and real HDR sharpening replay. See COMMS for the handoff. Live confirmation of the updated UI is pending.
