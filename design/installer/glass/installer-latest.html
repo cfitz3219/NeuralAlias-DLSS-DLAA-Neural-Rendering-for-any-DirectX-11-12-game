@@ -435,6 +435,23 @@ button{font:inherit;color:inherit}
 .bug .gowrap{margin-top:4px}
 .big.ok{color:#b7cf97}
 #bug-done[hidden],#bugform[hidden]{display:none}
+
+/* ---- v9: Report a Bug as a popup; notes popup locks the window ---- */
+.foot .buglink{background:none;border:0;padding:0;cursor:pointer;font:500 11.5px/1 var(--body);letter-spacing:.16em;text-transform:uppercase;color:var(--muted);transition:color .2s}
+.foot .buglink:hover{color:var(--ink)}
+.foot{align-items:center}
+.pop.show{cursor:default}
+.win.mm-glass .pop{background:rgba(5,8,7,.55)}
+.pcard.bugcard{width:min(100%,560px);display:flex;flex-direction:column}
+.bugcard .bug{padding:0;gap:14px;max-width:none}
+.bugcard .bhead{display:flex;justify-content:space-between;align-items:center}
+.bugcard .bhead h3{margin:0!important}
+.bugcard .bclose{background:none;border:0;color:var(--muted);font-size:24px;line-height:1;cursor:pointer;padding:0 4px}
+.bugcard .bclose:hover{color:var(--ink)}
+.bugcard .pbtns{margin-top:4px}
+.bugcard .pbtns .ok:disabled{background:#5e665f;border-color:#5e665f;color:#c9cfc8;cursor:default}
+.bugcard #bug-done{padding:14px 0 4px;gap:10px}
+.bugcard #bug-done h2{font-size:24px}
 </style>
 
 <div class="wrap">
@@ -477,7 +494,7 @@ button{font:inherit;color:inherit}
       <div class="bar">
         <span class="brand">NeuralAlias</span>
         <div class="tabs" role="tablist">
-          <button role="tab" id="tab-lib" aria-selected="true">Library</button><button role="tab" id="tab-bug" aria-selected="false">Report a Bug</button>
+          <button role="tab" id="tab-lib" aria-selected="true">Library</button>
         </div>
         <div class="wctl" aria-hidden="true">
           <button tabindex="-1"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M1 6h10"/></svg></button>
@@ -509,35 +526,9 @@ button{font:inherit;color:inherit}
             <label class="opt big" id="l-fsr"><input type="checkbox" id="c-fsr"><span class="bx"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg></span><span class="nm">FSR 3.1<span class="parts" id="p-fsr"></span></span></label>
             <div class="gtip" id="gtip" role="tooltip">Unavailable on your GPU</div>
           </fieldset>
-          <div class="foot"><span>Design proposal · covers are placeholder art · feature notes are illustrative</span><span>No files will be installed</span></div>
+          <div class="foot"><span>Design proposal · covers are placeholder art · feature notes are illustrative</span><button type="button" class="buglink" id="buglink">Report a Bug</button></div>
         </div>
 
-        <div class="view" id="view-bug">
-          <form class="bug" id="bugform" novalidate>
-            <h2>Report a Bug</h2>
-            <label class="fld"><span>What happened?</span>
-              <textarea id="bug-msg" rows="5" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
-            <label class="fld"><span>Your email <em>(optional)</em></span>
-              <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email">
-              <small>Only used to reply to you and fix it.</small></label>
-            <div class="sendwith">
-              <b>Sent with your report</b>
-              <ul>
-                <li><span>NeuralAlias logs from the last 24 hours</span><em>3 games · 1.4 MB</em></li>
-                <li><span>Your graphics card and driver</span><em>RTX 5070 Ti · 596.21</em></li>
-                <li><span>The NeuralAlias build in each game</span><em>3e99252</em></li>
-              </ul>
-              <small>Your Windows user name is removed from the logs. Nothing else on your PC is read.</small>
-            </div>
-            <div class="gowrap"><button class="go" id="bug-send" type="submit" data-c="none">Send report</button></div>
-          </form>
-          <div class="center" id="bug-done" hidden>
-            <svg class="big ok" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="32" cy="32" r="22"/><path d="M22 33l7 7 14-15"/></svg>
-            <h2>Thanks. Your report is on its way.</h2>
-            <p>Report number <b id="bug-id">NA-4F7K</b></p>
-            <div class="acts c"><button class="quiet" type="button" id="bug-again">Back to library</button></div>
-          </div>
-        </div>
         <div class="view" id="view-empty">
           <div class="center">
             <svg class="big" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="10" y="14" width="18" height="28" rx="2"/><rect x="36" y="14" width="18" height="28" rx="2" stroke-dasharray="3 3"/><path d="M20 50h24"/></svg>
@@ -580,6 +571,35 @@ button{font:inherit;color:inherit}
         <div class="pcard confirm">
           <p class="q" id="cpop-h">Uninstall NeuralAlias from <span id="cpop-g"></span>?</p>
           <div class="pbtns"><button type="button" id="cpop-no">Cancel</button><button type="button" class="un" id="cpop-yes">Uninstall</button></div>
+        </div>
+      </div>
+      <div class="pop" id="bpop" role="dialog" aria-modal="true" aria-label="Report a Bug">
+        <div class="pcard bugcard">
+<form class="bug" id="bugform" novalidate>
+            <div class="bhead"><h3>Report a Bug</h3><button type="button" class="bclose" id="bug-x" aria-label="Close">×</button></div>
+            <label class="fld"><span>What happened?</span>
+              <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
+            <label class="fld"><span>Your email <em>(optional)</em></span>
+              <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email">
+              <small>Only used to reply to you and fix it.</small></label>
+            <div class="sendwith">
+              <b>Sent with your report</b>
+              <ul>
+                <li><span>NeuralAlias logs from the last 24 hours</span><em>3 games · 1.4 MB</em></li>
+                <li><span>Your graphics card and driver</span><em>RTX 5070 Ti · 596.21</em></li>
+                <li><span>The NeuralAlias build in each game</span><em>3e99252</em></li>
+              </ul>
+              <small>Your Windows user name is removed from the logs. Nothing else on your PC is read.</small>
+            </div>
+            <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
+          </form>
+          <div class="center" id="bug-done" hidden>
+            <svg class="big ok" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="32" cy="32" r="22"/><path d="M22 33l7 7 14-15"/></svg>
+            <h2>Thanks. Your report is on its way.</h2>
+            <p>Report number <b id="bug-id">NA-4F7K</b></p>
+            <div class="pbtns" style="justify-content:center"><button type="button" class="ok" id="bug-again">Close</button></div>
+          </div>
+        
         </div>
       </div>
       <div class="pop" id="pop" role="dialog" aria-modal="true" aria-labelledby="pop-h">
@@ -838,7 +858,7 @@ button{font:inherit;color:inherit}
   $("sync").onclick=function(){var b=this;b.classList.remove("spin");void b.offsetWidth;b.classList.add("spin")};
 
   /* ---------- pages ---------- */
-  var VIEWS=["lib","inst","empty","scan","bug"],timers=[];
+  var VIEWS=["lib","inst","empty","scan"],timers=[];
   function show(v){
     VIEWS.forEach(function(k){$("view-"+k).classList.toggle("on",k===v)});
     
@@ -847,13 +867,16 @@ button{font:inherit;color:inherit}
   }
   var cur="lib";
   $("tab-lib").onclick=function(){show("lib")};
-  $("tab-bug").onclick=function(){show("bug")};
-  var _show=show;show=function(v){_show(v);$("tab-lib").setAttribute("aria-selected",v!=="bug");$("tab-bug").setAttribute("aria-selected",v==="bug")};
-  function bugState(){var ok=$("bug-msg").value.trim().length>0;$("bug-send").dataset.c=ok?"green":"none"}
+  function bugState(){$("bug-send").disabled=!$("bug-msg").value.trim()}
+  var behind=[].slice.call(document.querySelectorAll("#win > .bar,#win > .views"));
+  function lock(on){behind.forEach(function(el){if(on)el.setAttribute("inert","");else el.removeAttribute("inert")})}
+  function openBug(){$("bugform").reset();bugState();$("bugform").hidden=false;$("bug-done").hidden=true;$("bpop").classList.add("show");lock(true);setTimeout(function(){$("bug-msg").focus({preventScroll:true})},80)}
+  function closeBug(){$("bpop").classList.remove("show");lock(false)}
+  $("buglink").onclick=openBug;$("bug-x").onclick=closeBug;$("bug-cancel").onclick=closeBug;
   $("bug-msg").addEventListener("input",bugState);
   $("bugform").addEventListener("submit",function(e){e.preventDefault();if(!$("bug-msg").value.trim()){$("bug-msg").focus();return}
     $("bug-id").textContent="NA-"+Math.random().toString(36).slice(2,6).toUpperCase();$("bugform").hidden=true;$("bug-done").hidden=false});
-  $("bug-again").onclick=function(){$("bugform").reset();bugState();$("bugform").hidden=false;$("bug-done").hidden=true;show("lib")};$("back").onclick=function(){show("lib")};
+  $("bug-again").onclick=closeBug;$("back").onclick=function(){show("lib")};
   var STEPS=["Saving a copy of the game's own files","Adding NeuralAlias beside the game","Adding the parts you picked","Checking the result"];
   var CHK='<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg>';
   function install(g,chosen,mode){
@@ -965,9 +988,10 @@ button{font:inherit;color:inherit}
   }
   $("replay").onclick=function(){openWin()};
   var pop=$("pop"),NEVER="na-installer-notes-never";
-  function showPop(){pop.classList.add("show");setTimeout(function(){$("pop-ok").focus({preventScroll:true})},60)}
-  $("pop-ok").onclick=function(){pop.classList.remove("show")};
-  $("pop-never").onclick=function(){try{localStorage.setItem(NEVER,"1")}catch(e){}pop.classList.remove("show")};
+  function showPop(){pop.classList.add("show");lockN(true);setTimeout(function(){$("pop-ok").focus({preventScroll:true})},60)}
+  function lockN(on){[].forEach.call(document.querySelectorAll("#win > .bar,#win > .views"),function(el){if(on)el.setAttribute("inert","");else el.removeAttribute("inert")})}
+  $("pop-ok").onclick=function(){pop.classList.remove("show");lockN(false)};
+  $("pop-never").onclick=function(){try{localStorage.setItem(NEVER,"1")}catch(e){}pop.classList.remove("show");lockN(false)};
   $("shownotes").onclick=function(){showPop()};
 
   var rz=0;window.addEventListener("resize",function(){clearTimeout(rz);rz=setTimeout(function(){fit();paint()},120)});
