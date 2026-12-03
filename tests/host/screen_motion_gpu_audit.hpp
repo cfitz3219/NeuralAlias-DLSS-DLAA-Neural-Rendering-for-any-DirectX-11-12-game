@@ -169,7 +169,8 @@ inline void FitPasses(Programs& p,Gpu& g,std::array<unsigned,28>& c,unsigned til
 
 inline int SolveControlled(test::Device& d) {
     namespace sm=na::motion::screen;
-    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+86*groups+3*81; // a thread group is one tile of 8 x 8 samples; 81 sums and 5 tile words each
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+6*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 11 tile words each. The model: two rows of terms, then three planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
+    static_assert(mw==9,"the checks below index the model's second row at 18");
     Gpu g(d); Programs p(g); REQUIRE(p.Init()==0);
     for(unsigned variant=0;variant<5;++variant) {
         p.Defaults(); std::vector<sm::Sample> samples;std::vector<float> grid(gw*gh*4);
@@ -194,13 +195,13 @@ inline int SolveControlled(test::Device& d) {
         auto state=test::CreateBuffer(d.device.Get(),words*4,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto zero=test::CreateBuffer(d.device.Get(),80,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);void* z=nullptr;REQUIRE(SUCCEEDED(zero->Map(0,nullptr,&z)));std::memset(z,0,80);zero->Unmap(0,nullptr);
         g.l.list->CopyBufferRegion(state.Get(),0,zero.Get(),0,80);g.Barrier(state.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
-        auto model=test::CreateTexture(d.device.Get(),9,2,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto model=test::CreateTexture(d.device.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         p.Srv(1,7,input.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Srv(2,7,input.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Raw(1,state.Get(),words);p.Raw(2,state.Get(),words);p.Uav(2,8,model.Get(),DXGI_FORMAT_R32G32_FLOAT);
         std::array<unsigned,28> c{};c[0]=c[2]=w;c[1]=c[3]=h;c[9]=gw;c[10]=gh;c[5]=8;
         auto rb=test::CreateBuffer(d.device.Get(),160,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
         FitPasses(p,g,c,groups,state.Get(),zero.Get(),rb.Get());
-        auto rm=g.Read(model.Get(),9,2,DXGI_FORMAT_R32G32_FLOAT,8,U);
-        REQUIRE(g.Execute()==0);auto m=g.Floats(rm.Get(),9,2,2);float* head=nullptr;REQUIRE(SUCCEEDED(rb->Map(0,nullptr,reinterpret_cast<void**>(&head))));
+        auto rm=g.Read(model.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,8,U);
+        REQUIRE(g.Execute()==0);auto m=g.Floats(rm.Get(),mw,mh,2);float* head=nullptr;REQUIRE(SUCCEEDED(rb->Map(0,nullptr,reinterpret_cast<void**>(&head))));
         for(unsigned k=0;k<16;++k){CHECK(std::isfinite(m[k]));CHECK(std::isfinite(head[k]));}
         float maximum=0;for(unsigned k=0;k<11;++k)maximum=(std::max)(maximum,std::abs(head[k]-ref.theta[k]));
         CHECK((m[12]>0)==ref.valid);CHECK(head[13]==ref.samples);CHECK(head[14]==ref.agree);CHECK(std::abs(head[11]-ref.nearness_limit)<1e-5f);
@@ -212,13 +213,28 @@ inline int SolveControlled(test::Device& d) {
         CHECK((m[18+12]>0)==layers.near_fit.valid);CHECK(near_head[13]==layers.near_fit.samples);
         if(layers.split.found){CHECK(layers.near_fit.valid);CHECK(std::abs(near_head[14]-layers.near_fit.agree)<=2);CHECK(near_maximum<.02f);for(unsigned k=0;k<11;++k)CHECK(std::abs(m[18+k]-near_head[k])<1e-6f);}
         std::printf("controlled depth groups variant=%u split=%.6f/%.6f near valid=%d/%d samples=%.0f/%.0f agree=%.0f/%.0f max_term_delta=%.7f\n",variant,near_head[19],layers.split.nearness,m[18+12]>0,layers.near_fit.valid,near_head[13],layers.near_fit.samples,near_head[14],layers.near_fit.agree,near_maximum);
+        // What the picture's parts said about each fit (screen_motion.hpp LeaveOut, JudgeMovement): the tiles not
+        // agreed on, the tiles that speak for themselves, and what `measure` is told to do with the fit.
+        const auto parts=[&](const char* name,const float* hd,const sm::Model& fit,const sm::Consensus& cons,float code_gpu) {
+            unsigned hw[20];std::memcpy(hw,hd,sizeof hw);
+            int out=0,speak=0;for(auto a:cons.agreed)out+=a?0:1;for(auto a:cons.measured)speak+=a?1:0;
+            const int out_gpu=int((hw[18]>>9)&2047u),speak_gpu=int(hw[18]>>20);
+            const int code=hw[16]?0:(!fit.valid||!cons.one_movement)?2:out?1:0;
+            std::printf("controlled parts variant=%u %s: tiles not agreed on %d/%d speaking %d/%d told %d/%d\n",variant,name,out_gpu,out,speak_gpu,speak,int(code_gpu),code);
+            CHECK(std::abs(speak_gpu-speak)<=1);
+            if(fit.valid){CHECK(std::abs(out_gpu-out)<=2);if(out_gpu==out)CHECK(int(code_gpu)==code);}
+            else CHECK(int(code_gpu)==code);
+        };
+        parts("far",head,ref,layers.far_parts,m[17]);
+        if(layers.split.found)parts("near",near_head,layers.near_fit,layers.near_parts,m[18+17]);
         rb->Unmap(0,nullptr);g.Reset();
     }
     return 0;
 }
 inline int SampleFitMeasure(test::Device& d) {
     namespace sm=na::motion::screen;namespace tm=na::motion::total;
-    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+86*groups+3*81; // a thread group is one tile of 8 x 8 samples; 81 sums and 5 tile words each
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+6*((gh+7)/8); // a thread group is one tile of 8 x 8 samples; 81 sums and 11 tile words each. The model: two rows of terms, then three planes of a texel per tile for each group of depths (flow_shaders.hpp fit_plane)
+    static_assert(mw==9,"the checks below index the model's second row at 18");
     Gpu g(d);Programs p(g);REQUIRE(p.Init()==0);
     for(unsigned variant=0;variant<7;++variant) {
         p.Defaults(); sm::Model truth;truth.valid=true;truth.nearness_limit=1;
@@ -252,7 +268,7 @@ inline int SampleFitMeasure(test::Device& d) {
         auto prev=g.Upload(w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,16,rgba.data());
         auto rr=g.Upload(w,h,DXGI_FORMAT_R32G32_FLOAT,8,raw.data()),rv=g.Upload(w,h,DXGI_FORMAT_R32_FLOAT,4,valid.data()),rd=g.Upload(w,h,DXGI_FORMAT_R32_FLOAT,4,depth.data());
         auto grid=test::CreateTexture(d.device.Get(),gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        auto model=test::CreateTexture(d.device.Get(),9,2,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto model=test::CreateTexture(d.device.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto output=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto mask=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         auto state=test::CreateBuffer(d.device.Get(),words*4,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -268,9 +284,9 @@ inline int SampleFitMeasure(test::Device& d) {
         p.Dispatch(0,c,(gw+7)/8,(gh+7)/8);g.Order();g.Barrier(grid.Get(),U,S);
         FitPasses(p,g,c,groups,state.Get(),zero.Get(),nullptr);
         g.Barrier(model.Get(),U,S);p.Dispatch(3,c,(w+7)/8,(h+7)/8);g.Order();
-        auto rg=g.Read(grid.Get(),gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,16),rm=g.Read(model.Get(),9,2,DXGI_FORMAT_R32G32_FLOAT,8);
+        auto rg=g.Read(grid.Get(),gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,16),rm=g.Read(model.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,8);
         auto ro=g.Read(output.Get(),w,h,DXGI_FORMAT_R32G32_FLOAT,8,U),rvv=g.Read(mask.Get(),w,h,DXGI_FORMAT_R32_FLOAT,4,U);
-        REQUIRE(g.Execute()==0);auto gs=g.Floats(rg.Get(),gw,gh,4),gm=g.Floats(rm.Get(),9,2,2),vectors=g.Floats(ro.Get(),w,h,2),masks=g.Floats(rvv.Get(),w,h,1);
+        REQUIRE(g.Execute()==0);auto gs=g.Floats(rg.Get(),gw,gh,4),gm=g.Floats(rm.Get(),mw,mh,2),vectors=g.Floats(ro.Get(),w,h,2),masks=g.Floats(rvv.Get(),w,h,1);
         std::vector<sm::Sample> samples;tm::Image ci{current.data(),w,h},pi{previous.data(),w,h};unsigned sample_decisions=0,sample_errors=0;
         for(unsigned y=0;y<gh;++y)for(unsigned x=0;x<gw;++x){size_t i=size_t(y)*gw+x,j=size_t(y*8+4)*w+x*8+4;sm::Sample a;
             a.px=float(x*8)+4.5f-jx;a.py=float(y*8)+4.5f-jy;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;samples.push_back(a);
@@ -278,7 +294,7 @@ inline int SampleFitMeasure(test::Device& d) {
             sample_errors+=confirmed&&a.confirmed&&std::hypot(vx-a.vx,vy-a.vy)>.03f;
         }
         const auto layers=sm::FitLayers(samples.data(),samples.size(),w,h);const auto& ref=layers.far_fit;CHECK(!layers.split.found&&gm[16]==0&&gm[18+12]==0);sm::Model fitted;std::copy(gm.begin(),gm.begin()+11,fitted.theta);fitted.nearness_limit=gm[11];fitted.valid=gm[12]>0;
-        for(float value:gm)CHECK(std::isfinite(value));
+        for(unsigned k=0;k<36;++k)CHECK(std::isfinite(gm[k])); // the two rows of terms; a tile's texels are written only when its group was asked
         float maxterm=0;for(unsigned k=0;k<11;++k)maxterm=(std::max)(maxterm,std::abs(gm[k]-ref.theta[k]));
         CHECK(fitted.valid&&ref.valid);CHECK(gm[13]==ref.samples);CHECK(std::abs(gm[14]-ref.agree)<=1);CHECK(maxterm<.01f);CHECK(std::abs(gm[11]-ref.nearness_limit)<1e-5f);
         CHECK(sample_decisions<samples.size()/100);CHECK(sample_errors<samples.size()/100);
@@ -296,9 +312,15 @@ inline int SampleFitMeasure(test::Device& d) {
                         real_motion, error / (std::max)(n, 1u), n);
             CHECK(n > 100 && error / n < (variant == 5 ? .01 : .06));
         }
+        // The control of "measured motion by region": an ordinary picture is one movement, the fit answers as it
+        // always did (flat pixels follow it: flat_bad below) and the reference asks the parts exactly as `measure` does.
+        sm::Layers given=layers;given.far_fit=fitted;
+        {int out=0;for(auto a:layers.far_parts.agreed)out+=a?0:1;
+         std::printf("sample->fit->measure variant=%u parts: told %d, reference one_movement=%d tiles not agreed on %d\n",variant,int(gm[17]),layers.far_parts.one_movement,out);
+         CHECK(layers.far_parts.one_movement&&int(gm[17])!=2);}
         unsigned flat=0,flat_bad=0,decisions=0,vector_bad=0,compared=0,obj=0,obj_good=0;double flat_error=0;
-        for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){size_t i=size_t(y)*w+x;const float px=float(x)+.5f-jx,py=float(y)+.5f-jy;float vx,vy;sm::Evaluate(fitted,px,py,std::abs(depth[i]-far_depth),w,h,vx,vy);
-            auto expected=tm::MeasurePixel(ci,pi,px,py,true,raw[2*i],raw[2*i+1],{},fitted.valid,vx,vy);
+        for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){size_t i=size_t(y)*w+x;const float px=float(x)+.5f-jx,py=float(y)+.5f-jy;float vx=0,vy=0;bool by_region=false;const bool have=sm::Given(given,px,py,std::abs(depth[i]-far_depth),w,h,{},vx,vy,&by_region);
+            auto expected=tm::MeasurePixel(ci,pi,px,py,true,raw[2*i],raw[2*i+1],{},have,vx,vy,by_region,!have);
             decisions+=expected.valid!=masks[i];vector_bad+=!std::isfinite(vectors[2*i])||!std::isfinite(vectors[2*i+1])||std::hypot(expected.x-vectors[2*i],expected.y-vectors[2*i+1])>.03f;++compared;
             if(tm::WindowAt(ci,px,py).contrast<tm::Params{}.texture_min&&!object(px,py)){++flat;flat_bad+=masks[i]!=.5f;float tx,ty;motion(px,py,tx,ty);flat_error+=std::hypot(vectors[2*i]-tx,vectors[2*i+1]-ty);}
             if(object(float(x),float(y))&&x>w*3/4+20&&y>h*2/3+20&&expected.valid==1){++obj;float tx,ty;motion(float(x)+.5f,float(y)+.5f,tx,ty);obj_good+=std::hypot(vectors[2*i]-tx,vectors[2*i+1]-ty)<.75f;}
@@ -312,6 +334,98 @@ inline int SampleFitMeasure(test::Device& d) {
         vectors=g.Floats(ro.Get(),w,h,2);masks=g.Floats(rvv.Get(),w,h,1);unsigned unknown=0;
         for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){size_t i=size_t(y)*w+x;if(tm::WindowAt(ci,float(x)+.5f-jx,float(y)+.5f-jy).contrast<tm::Params{}.texture_min){CHECK(masks[i]==0&&vectors[2*i]==0&&vectors[2*i+1]==0);++unknown;}}
         std::printf("no model variant=%u flat unknown=%u\n",variant,unknown);g.Reset();
+    }
+    return 0;
+}
+
+// Measured motion by region, through the card's own programs (fit_sample, the fit's passes, measure): a side
+// view of three layers that scroll by themselves under a sky nothing can be measured in. The layers lie close
+// in depth (one group, one fit) and their speeds are not a camera's. The fit alone handed the sky a movement;
+// now the picture's parts are asked, they disagree, and every pixel that cannot be measured follows its own
+// region's measured motion or is told nothing. The last set is the stated limit: speeds in line with the
+// layers' depths are a camera walking sideways as far as two pictures can tell, and the fit stands.
+inline int LayeredScroll(test::Device& d) {
+    namespace sm=na::motion::screen;namespace tm=na::motion::total;
+    constexpr unsigned w=512,h=384,gw=w/8,gh=h/8,groups=((gw+7)/8)*((gh+7)/8),words=20+92*groups+3*81,mw=(std::max)(9u,(gw+7)/8),mh=2+6*((gh+7)/8);
+    Gpu g(d);Programs p(g);REQUIRE(p.Init()==0);
+    struct Speeds {float s[3];bool like_a_camera;};
+    for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{-4,-9,-20},false},Speeds{{6,2,10},false},Speeds{{1,3,6},true}}) {
+        p.Defaults();
+        const float depths[3]={.02f,.03f,.045f};
+        const auto band=[](float y){return y<96?-1:y<176?0:y<272?1:2;};
+        const auto texture=[](float x,float y){
+            const bool textured=std::fmod(x+4096.f,64.f)<30.f&&std::fmod(y+4096.f,48.f)<32.f;
+            return textured?.45f+.15f*std::sin(x*.27f+y*.17f)+.13f*std::sin(x*.11f-y*.33f)+.1f*std::cos(x*.41f+y*.23f):.012f;
+        };
+        std::vector<float> current(w*h),previous(w*h),rgba(w*h*4),raw(w*h*2),valid(w*h,1.f),depth(w*h);
+        for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x) {
+            const size_t i=size_t(y)*w+x;const float px=float(x)+.5f,py=float(y)+.5f;const int k=band(py);
+            const float v=k<0?0.f:sp.s[k];
+            current[i]=k<0?.012f:texture(px,py);previous[i]=k<0?.012f:texture(px-v,py);
+            raw[2*i]=v;raw[2*i+1]=0;depth[i]=k<0?0.f:depths[k];
+            if(current[i]==.012f){raw[2*i]=17;raw[2*i+1]=-13;} // explicit bad search where nothing can be measured
+            rgba[4*i]=rgba[4*i+1]=rgba[4*i+2]=current[i];rgba[4*i+3]=1;
+        }
+        auto cur=g.Upload(w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,16,rgba.data());
+        for(unsigned i=0;i<w*h;++i)rgba[4*i]=rgba[4*i+1]=rgba[4*i+2]=previous[i];
+        auto prev=g.Upload(w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,16,rgba.data());
+        auto rr=g.Upload(w,h,DXGI_FORMAT_R32G32_FLOAT,8,raw.data()),rv=g.Upload(w,h,DXGI_FORMAT_R32_FLOAT,4,valid.data()),rd=g.Upload(w,h,DXGI_FORMAT_R32_FLOAT,4,depth.data());
+        auto grid=test::CreateTexture(d.device.Get(),gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto model=test::CreateTexture(d.device.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto output=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32G32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto mask=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,U,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto state=test::CreateBuffer(d.device.Get(),words*4,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto counters=test::CreateBuffer(d.device.Get(),40,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        auto zero=test::CreateBuffer(d.device.Get(),80,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);void* z=nullptr;REQUIRE(SUCCEEDED(zero->Map(0,nullptr,&z)));std::memset(z,0,80);zero->Unmap(0,nullptr);
+        auto heads=test::CreateBuffer(d.device.Get(),160,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        auto counted=test::CreateBuffer(d.device.Get(),40,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        g.l.list->CopyBufferRegion(state.Get(),0,zero.Get(),0,80);g.Barrier(state.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
+        g.l.list->CopyBufferRegion(counters.Get(),0,zero.Get(),0,40);g.Barrier(counters.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
+        for(unsigned t:{0u,3u}) {p.Srv(t,0,rd.Get(),DXGI_FORMAT_R32_FLOAT);p.Srv(t,1,rr.Get(),DXGI_FORMAT_R32G32_FLOAT);p.Srv(t,3,rv.Get(),DXGI_FORMAT_R32_FLOAT);p.Srv(t,5,cur.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Srv(t,6,prev.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);}
+        p.Uav(0,8,grid.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Srv(1,7,grid.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Srv(2,7,grid.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);p.Raw(1,state.Get(),words);p.Raw(2,state.Get(),words);p.Uav(2,8,model.Get(),DXGI_FORMAT_R32G32_FLOAT);
+        p.Srv(3,2,model.Get(),DXGI_FORMAT_R32G32_FLOAT);p.Uav(3,8,output.Get(),DXGI_FORMAT_R32G32_FLOAT);p.Uav(3,9,mask.Get(),DXGI_FORMAT_R32_FLOAT);p.Raw(3,counters.Get(),10);
+        std::array<unsigned,28> c{};c[0]=c[2]=w;c[1]=c[3]=h;c[9]=gw;c[10]=gh;c[5]=8;
+        p.Dispatch(0,c,(gw+7)/8,(gh+7)/8);g.Order();g.Barrier(grid.Get(),U,S);
+        FitPasses(p,g,c,groups,state.Get(),zero.Get(),heads.Get());
+        g.Barrier(model.Get(),U,S);p.Dispatch(3,c,(w+7)/8,(h+7)/8);g.Order();
+        g.Barrier(counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);g.l.list->CopyBufferRegion(counted.Get(),0,counters.Get(),0,40);
+        auto rg=g.Read(grid.Get(),gw,gh,DXGI_FORMAT_R32G32B32A32_FLOAT,16),rm=g.Read(model.Get(),mw,mh,DXGI_FORMAT_R32G32_FLOAT,8);
+        auto ro=g.Read(output.Get(),w,h,DXGI_FORMAT_R32G32_FLOAT,8,U),rvv=g.Read(mask.Get(),w,h,DXGI_FORMAT_R32_FLOAT,4,U);
+        REQUIRE(g.Execute()==0);auto gs=g.Floats(rg.Get(),gw,gh,4),gm=g.Floats(rm.Get(),mw,mh,2),vectors=g.Floats(ro.Get(),w,h,2),masks=g.Floats(rvv.Get(),w,h,1);
+        unsigned why[10]{},hw[40]{};{void* q=nullptr;REQUIRE(SUCCEEDED(counted->Map(0,nullptr,&q)));std::memcpy(why,q,sizeof why);counted->Unmap(0,nullptr);
+            REQUIRE(SUCCEEDED(heads->Map(0,nullptr,&q)));std::memcpy(hw,q,sizeof hw);heads->Unmap(0,nullptr);}
+        // The reference: the same samples the card took, fitted and asked on the CPU.
+        std::vector<sm::Sample> samples;
+        for(unsigned y=0;y<gh;++y)for(unsigned x=0;x<gw;++x){const size_t i=size_t(y)*gw+x;sm::Sample a;
+            a.px=float(x*8)+4.5f;a.py=float(y*8)+4.5f;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;samples.push_back(a);}
+        sm::Layers layers=sm::FitLayers(samples.data(),samples.size(),w,h);
+        const bool one=layers.far_parts.one_movement;const int told=int(gm[17]);
+        CHECK(!layers.split.found&&gm[16]==0);CHECK(one==sp.like_a_camera);CHECK((told==2)==!sp.like_a_camera);CHECK(((hw[18]>>8)&1u)==(sp.like_a_camera?0u:1u));
+        sm::Model fitted;std::copy(gm.begin(),gm.begin()+11,fitted.theta);fitted.nearness_limit=gm[11];fitted.valid=gm[12]>0;layers.far_fit=fitted;
+        tm::Image ci{current.data(),w,h},pi{previous.data(),w,h};
+        unsigned sky=0,sky_told=0,flat=0,flat_follow=0,flat_region=0,decisions=0,vector_bad=0,compared=0;double flat_error=0,sky_pull=0;float flat_worst=0;
+        for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){const size_t i=size_t(y)*w+x;const float px=float(x)+.5f,py=float(y)+.5f;const int k=band(py);
+            float vx=0,vy=0;bool by_region=false;const bool have=sm::Given(layers,px,py,depth[i],w,h,{},vx,vy,&by_region);
+            const auto expected=tm::MeasurePixel(ci,pi,px,py,true,raw[2*i],raw[2*i+1],{},have,vx,vy,by_region,!have);
+            decisions+=expected.valid!=masks[i];vector_bad+=!std::isfinite(vectors[2*i])||!std::isfinite(vectors[2*i+1])||std::hypot(expected.x-vectors[2*i],expected.y-vectors[2*i+1])>.03f;++compared;
+            if(k<0){if(band(py+12)>=0)continue; /* its window reaches the first layer */ ++sky;sky_told+=masks[i]!=0||vectors[2*i]!=0||vectors[2*i+1]!=0;sky_pull+=std::hypot(vectors[2*i],vectors[2*i+1]);continue;}
+            // A flat pixel well inside a layer: nothing to measure in either picture.
+            if(tm::WindowAt(ci,px,py).contrast<tm::Params{}.texture_min&&tm::WindowAt(pi,px,py).contrast<tm::Params{}.texture_min&&band(py-12)==k&&band(py+12)==k){
+                ++flat;if(masks[i]==.5f){++flat_follow;flat_region+=by_region;const float e=std::hypot(vectors[2*i]-sp.s[k],vectors[2*i+1]);flat_error+=e;flat_worst=(std::max)(flat_worst,e);}}
+        }
+        std::printf("layered scroll %.0f/%.0f/%.0f px: told %d (reference one_movement=%d), tiles not agreed on %u, speaking %u; pixels follow_own_region=%u told_nothing=%u follow_fit=%u\n"
+                    "    sky: %u of %u pixels given any movement (mean pull %.3f px); flat inside the layers: %u of %u follow, %u by region, mean %.3f px off their layer's speed, worst %.3f\n"
+                    "    against the reference: decisions %u vector_errors %u of %u\n",
+                    sp.s[0],sp.s[1],sp.s[2],told,one,(hw[18]>>9)&2047u,hw[18]>>20,why[3],why[6],why[2],sky,sky_told,sky?sky_pull/sky:0.,flat,flat_follow,flat_region,flat_follow?flat_error/flat_follow:0.,flat_worst,decisions,vector_bad,compared);
+        CHECK(decisions<compared/100);CHECK(vector_bad<compared/100);CHECK(flat>10000);
+        if(sp.like_a_camera) {
+            CHECK(why[3]==0&&why[6]==0);CHECK(flat_follow==flat);CHECK(flat_error/flat<.25); // the fit stands, the sky included (the stated limit)
+        } else {
+            CHECK(sky_told==0);                 // nothing in the picture says how the sky moves: it is not pulled along
+            CHECK(why[6]>=sky);CHECK(why[2]==0); // and no pixel follows the fit
+            CHECK(flat_follow>flat*8/10);CHECK(flat_region>=flat_follow-flat_follow/100);CHECK(flat_error/(std::max)(flat_follow,1u)<.25);CHECK(flat_worst<1.1f);
+        }
+        g.Reset();
     }
     return 0;
 }

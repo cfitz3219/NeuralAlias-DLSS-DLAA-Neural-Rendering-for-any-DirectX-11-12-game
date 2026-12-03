@@ -61,7 +61,7 @@ constexpr unsigned kTables=8; // per recording: encode, accept or measure, the s
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
-constexpr unsigned kFitTile=5; // flow_shaders.hpp FIT_TILE
+constexpr unsigned kFitTile=11; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;};
 struct Slot {
@@ -228,7 +228,8 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     // The screen fit is optional: without its programs or working memory `measure` has no model to
     // follow, pixels the pictures cannot measure are not known, and the j2screenfit line says on=0.
     {const unsigned gw=(w+7)/8,gh=(h+7)/8;c.fit_words=kFitHead+((gw+7)/8)*((gh+7)/8)*(kFitValues+kFitTile)+3*kFitValues;} // a thread group is one tile of 8 x 8 samples (flow_shaders.hpp fit_tiles)
-    if(c.pso_fit_solve && !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.fit_grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R32G32_FLOAT,c.fit_model,9,2,S) &&
+    if(c.pso_fit_solve && !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.fit_grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R32G32_FLOAT,c.fit_model,(std::max)(9u,((w+7)/8+7)/8),2+6*(((h+7)/8+7)/8),S) && // two rows of terms, then per group of depths three planes of one texel per tile (flow_shaders.hpp fit_plane)
+       
         c.buffer(c.fit_words*4,D3D12_HEAP_TYPE_DEFAULT,U,c.fit_state))){
         c.pso_fit_sample.Reset();c.pso_fit_accum.Reset();c.pso_fit_solve.Reset();}
     // The frame candidates are optional: without their programs or working memory the search's grid is used as it is.
@@ -269,7 +270,11 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             if(s.frame>=stats.screen_frame){stats.screen_frame=s.frame;memcpy(stats.screen_theta,f,sizeof stats.screen_theta);stats.screen_nearness_limit=f[11];
                 stats.screen_last_valid=v[12]!=0;stats.screen_samples=f[13];stats.screen_agree=f[14];stats.screen_energy=f[15];stats.screen_last_unsolved=v[16]!=0;stats.screen_steps=v[17];
                 stats.screen_split_nearness=nf[19];memcpy(stats.screen_near_theta,nf,sizeof stats.screen_near_theta);stats.screen_near_last_valid=split && nv[12]!=0;
-                stats.screen_near_samples=nf[13];stats.screen_near_agree=nf[14];stats.screen_near_energy=nf[15];stats.screen_near_steps=nv[17];}
+                stats.screen_near_samples=nf[13];stats.screen_near_agree=nf[14];stats.screen_near_energy=nf[15];stats.screen_near_steps=nv[17];
+                // flow_shaders.hpp word 18 above its low byte: what the picture's parts said about each group's fit.
+                stats.screen_not_one=(v[18]>>8)&1u;stats.screen_tiles_out=(v[18]>>9)&2047u;stats.screen_tiles_speak=v[18]>>20;
+                stats.screen_near_not_one=(nv[18]>>8)&1u;stats.screen_near_tiles_out=(nv[18]>>9)&2047u;stats.screen_near_tiles_speak=nv[18]>>20;}
+            if((v[18]>>8)&1u || (split && ((nv[18]>>8)&1u)))++stats.screen_pairs_not_one;
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     if(s.candidates){void* p=nullptr;D3D12_RANGE range{64,104}; // the frame candidates of this pair (flow_shaders.hpp kCandidateShader, u2)
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){unsigned v[10];memcpy(v,static_cast<const unsigned char*>(p)+64,sizeof v);
@@ -283,7 +288,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];++stats.sum_pairs;}
             if(s.frame<stats.sample_frame){D3D12_RANGE none0{};s.readback->Unmap(0,&none0);s.pair=false;continue;}
             if(s.total){ // the last sample in the menu's terms: measured, nothing known, following the screen's motion
-                stats.accepted=v[0]+v[7];stats.rejected_invalid=v[1];stats.rejected_small=stats.rejected_cost=stats.rejected_flicker=0;stats.rejected_offscreen=v[4];stats.rejected_image=v[2]+v[5];
+                stats.accepted=v[0]+v[7];stats.rejected_invalid=v[1]+v[6];stats.rejected_small=stats.rejected_cost=stats.rejected_flicker=0;stats.rejected_offscreen=v[4];stats.rejected_image=v[2]+v[3]+v[5]; // 3: follows its region; 6: told nothing, the picture's parts disagree
                 stats.total=0;for(unsigned j=0;j<8;++j)stats.total+=v[j];}
             else {stats.accepted=v[0];stats.rejected_invalid=v[1];stats.rejected_small=v[2];stats.rejected_cost=v[3];stats.rejected_offscreen=v[4];stats.rejected_image=v[5];stats.rejected_flicker=v[6];
                 stats.total=0;for(unsigned j=0;j<7;++j)stats.total+=v[j];}

@@ -61,8 +61,8 @@ inline void Frame(bool native11, int64_t (*movers)())
     // Flow's unmeasured share over this second's completed pairs.
     const auto cf = j2::compute_flow::GetStats();
     uint64_t unmeasured, all;
-    if (cf.total_mode) { // no camera: measure codes 1 (nothing known), 2, 4, 5 (not measurable) against 0 and 7 (measured)
-        unmeasured = cf.total_sum[1] + cf.total_sum[2] + cf.total_sum[4] + cf.total_sum[5];
+    if (cf.total_mode) { // no camera: measure codes 1, 6 (nothing known), 2, 3, 4, 5 (not measurable) against 0 and 7 (measured)
+        unmeasured = cf.total_sum[1] + cf.total_sum[2] + cf.total_sum[3] + cf.total_sum[4] + cf.total_sum[5] + cf.total_sum[6];
         all = unmeasured + cf.total_sum[0] + cf.total_sum[7];
     } else {             // camera: accepted and small are measured; invalid, cost, offscreen, image, flicker are not
         unmeasured = cf.sum[1] + cf.sum[3] + cf.sum[4] + cf.sum[5] + cf.sum[6];

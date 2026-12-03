@@ -30,6 +30,7 @@ int main(int argc,char** argv){
         REQUIRE(screen_audit::ArbiterFallback(d)==0);
         REQUIRE(screen_audit::SolveControlled(d)==0);
         REQUIRE(screen_audit::SampleFitMeasure(d)==0);
+        REQUIRE(screen_audit::LayeredScroll(d)==0);
         if(debug_mode) {
             test::ComPtr<ID3D12InfoQueue> messages;REQUIRE(SUCCEEDED(d.device.As(&messages)));
             unsigned errors=0;

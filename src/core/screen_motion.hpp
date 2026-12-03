@@ -144,8 +144,13 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // under the rule for "no screen motion".
 // Where the parts agree nothing changes at all: the tiles are not looked at.
 //
-// One step further: when the parts disagree over more than consensus_share of the picture (asked on a
-// fixed 8 x 6 grid of places, at the far end of the fit's depths and at their near end), the fit is
+// The question is asked once per tile, at the tile's centre, at the far end of the fit's depths and at
+// their near end (the distance grows evenly between the two, so it is no larger in between); every
+// pixel of the tile takes the tile's answer. A part of the picture is whole tiles: tile column
+// tx belongs to part column tx * 3 / (tiles across), and the same down. (The card keeps its sums per
+// tile; nothing is gathered twice.)
+//
+// One step further: when the parts disagree over more than consensus_share of the tiles, the fit is
 // not a camera's movement anywhere, and a place where leaving a part out happens to change little is
 // no better founded than the rest (measured: flat blocks inside the layers were still given answers
 // up to 1.9 px off there). Then EVERY place is answered by its tile or not at all.
@@ -169,12 +174,19 @@ struct Consensus {
     bool have[kLeftOut] = {};           // false: it holds no samples, or the rest cannot be solved without it
     int parts = 0;                      // how many are held
     bool one_movement = true;           // false: the parts disagree over too much of the picture for the fit to be a camera's movement
-    float disagreed = 0;                // the larger share of the grid's places not agreed on (far end, near end)
+    float disagreed = 0;                // the share of the tiles not agreed on
+    std::vector<uint8_t> agreed;        // per tile: leaving a part out moves the fit's answer there by no more than consensus_px
     // Measured motion by region: per tile, the mean of its samples' own vectors (pixels), when the tile vouches for it.
     uint32_t across = 0, down = 0;
     float tile_px = 0;
     std::vector<float> rx, ry, lo, hi; // lo..hi: the depths the tile's samples lie at
     std::vector<uint8_t> measured;
+    size_t TileAt(float px, float py) const
+    {
+        const uint32_t tx = (std::min)(uint32_t((std::max)(px, 0.0f) / tile_px), across - 1);
+        const uint32_t ty = (std::min)(uint32_t((std::max)(py, 0.0f) / tile_px), down - 1);
+        return size_t(ty) * across + tx;
+    }
     // Measured motion at a place; false: none. The place's own tile answers when it vouches for its motion and
     // the place's depth lies among its samples' depths (a tenth either way: the sky behind a layer's edge is not
     // the layer, and neither is the next layer). Otherwise the nearest of the eight tiles around it that does:
@@ -329,7 +341,10 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
             tiles->ulo[at] = (std::min)(tiles->ulo[at], a.nearness); tiles->uhi[at] = (std::max)(tiles->uhi[at], a.nearness);
         }
         if (parts) {
-            double* part = parts[RegionAt(a.px, a.py, width, height)];
+            // A part of the picture is whole tiles (the card's sums are per tile).
+            const int region = tiles ? int(uint32_t(at / tiles->across) * uint32_t(kRegionsY) / tiles->down) * kRegionsX + int(uint32_t(at % tiles->across) * uint32_t(kRegionsX) / tiles->across)
+                                     : RegionAt(a.px, a.py, width, height);
+            double* part = parts[region];
             int at_pair = 0;
             for (int i = 0; i < kTerms; ++i)
                 for (int j = i; j < kTerms; ++j) part[at_pair++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
@@ -487,23 +502,28 @@ inline float Spread(const Model& m, const Consensus& c, float px, float py, floa
 // The fit may answer for this place: the parts of the picture agree on it.
 inline bool Agreed(const Model& m, const Consensus& c, float px, float py, float nearness, uint32_t width, uint32_t height, const Params& p = {})
 {
-    return !(p.consensus_px > 0) || (c.one_movement && Spread(m, c, px, py, nearness, width, height) <= p.consensus_px);
+    if (!(p.consensus_px > 0)) return true;
+    if (!c.one_movement) return false;
+    if (c.agreed.empty()) return Spread(m, c, px, py, nearness, width, height) <= p.consensus_px; // no tiles: asked at the place itself
+    return c.agreed[c.TileAt(px, py)] != 0;
 }
 // Over the whole picture: is the fit one movement? `from`: the far end of the depths the fit was made from.
-constexpr int kAskX = 8, kAskY = 6;
 inline void JudgeMovement(const Model& m, Consensus& c, float from, uint32_t width, uint32_t height, const Params& p)
 {
     c.one_movement = true;
     c.disagreed = 0;
-    if (!(p.consensus_px > 0) || !c.parts) return;
-    int far_out = 0, near_out = 0;
-    for (int y = 0; y < kAskY; ++y)
-        for (int x = 0; x < kAskX; ++x) {
-            const float px = (float(x) + 0.5f) * float(width) / float(kAskX), py = (float(y) + 0.5f) * float(height) / float(kAskY);
-            far_out += Spread(m, c, px, py, from, width, height) > p.consensus_px ? 1 : 0;
-            near_out += Spread(m, c, px, py, m.nearness_limit, width, height) > p.consensus_px ? 1 : 0;
+    c.agreed.assign(size_t(c.across) * c.down, 1);
+    if (!(p.consensus_px > 0) || !c.parts || c.agreed.empty()) return;
+    int out = 0;
+    for (uint32_t ty = 0; ty < c.down; ++ty)
+        for (uint32_t tx = 0; tx < c.across; ++tx) {
+            const float px = (float(tx) + 0.5f) * c.tile_px, py = (float(ty) + 0.5f) * c.tile_px;
+            const bool ok = Spread(m, c, px, py, from, width, height) <= p.consensus_px &&
+                            Spread(m, c, px, py, m.nearness_limit, width, height) <= p.consensus_px;
+            c.agreed[size_t(ty) * c.across + tx] = ok ? 1 : 0;
+            out += ok ? 0 : 1;
         }
-    c.disagreed = float((std::max)(far_out, near_out)) / float(kAskX * kAskY);
+    c.disagreed = float(out) / float(c.agreed.size());
     c.one_movement = c.disagreed <= p.consensus_share;
 }
 

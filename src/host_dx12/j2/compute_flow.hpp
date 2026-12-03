@@ -176,6 +176,12 @@ struct Stats {
     uint64_t screen_split=0,screen_near_valid=0;
     float screen_split_nearness=0,screen_near_theta[11]{},screen_near_samples=0,screen_near_agree=0,screen_near_energy=0;
     bool screen_near_last_valid=false;uint32_t screen_near_steps=0;
+    // "A guess only where the picture's parts agree on it" (core/screen_motion.hpp): pairs on which a group's fit
+    // was not one movement (layers scrolling by themselves; every place then follows its own tile or nobody).
+    // The newest pair, per group: that verdict, the tiles the parts did not agree on, the tiles that speak for
+    // themselves (both capped by their bit fields: 2047 and 4095).
+    uint64_t screen_pairs_not_one=0;
+    uint32_t screen_not_one=0,screen_tiles_out=0,screen_tiles_speak=0,screen_near_not_one=0,screen_near_tiles_out=0,screen_near_tiles_speak=0;
     uint64_t cand_pairs=0,cand_pairs_changed=0,cand_offered=0,cand_changed=0,cand_frame=0;
     uint32_t cand_top[8]{},cand_last_offered=0,cand_last_changed=0;
     double ms=0;char reason[160]{};
