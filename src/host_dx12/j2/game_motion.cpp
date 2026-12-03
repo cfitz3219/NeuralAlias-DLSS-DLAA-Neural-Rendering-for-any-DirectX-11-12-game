@@ -466,7 +466,7 @@ Stats Feed::GetStats() const
     std::lock_guard<std::mutex> lock(g_stats_m);
     Stats s = stats_;
     s.measured = decider_.Measured(); s.good = decider_.GoodFrames();
-    s.locked = decider_.Locked(); s.dropped = decider_.Dropped();
+    s.locked = decider_.Locked(); s.dropped = decider_.Dropped(); s.quiet = decider_.Quiet();
     s.used_candidate = decider_.UsedCandidate(); s.used_encoding = decider_.UsedEncoding();
     s.last_best = decider_.LastBest(); s.last_candidate = decider_.LastCandidate();
     s.last_ratio = decider_.LastRatio(); s.last_second = decider_.LastSecond();
@@ -482,9 +482,9 @@ void Feed::Describe(char* text, size_t capacity) const
     if (!text || !capacity) return;
     const Stats s = GetStats();
     std::snprintf(text, capacity,
-                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu used=%d/%s%s%s locked=%llu dropped=%llu fed=%llu deferred=%llu "
+                  "game_motion{cands=%u scored=%llu measured=%llu good=%llu quiet=%llu used=%d/%s%s%s locked=%llu dropped=%llu fed=%llu deferred=%llu "
                   "last{c=%u best=%d ratio=%.3f second=%.3f px=%llu moving=%llu nonfinite=%llu max=%.4g,%.4g}}",
-                  s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good,
+                  s.candidates, (unsigned long long)s.scored, (unsigned long long)s.measured, (unsigned long long)s.good, (unsigned long long)s.quiet,
                   s.used_candidate, s.used_encoding >= 0 ? KindName(static_cast<uint32_t>(s.used_encoding)) : "-",
                   s.used_encoding >= 0 && (s.used_encoding & 1) ? "-x" : "", s.used_encoding >= 0 && (s.used_encoding & 2) ? "-y" : "",
                   (unsigned long long)s.locked, (unsigned long long)s.dropped, (unsigned long long)s.fed,

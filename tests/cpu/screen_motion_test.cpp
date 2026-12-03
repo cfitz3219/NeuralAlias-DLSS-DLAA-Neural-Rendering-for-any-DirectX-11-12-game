@@ -649,5 +649,99 @@ int main()
                 ++i;
             }
         }},
+        // Flat cameras (Referee part 15, 2026-12-03): kinds of game not run yet. A map seen from above and a
+        // side view have no perspective for the parallax terms to hold on to; these say what the fit does there.
+        {"a map seen from above, all of it at one depth: a pan and a zoom are reproduced exactly", [] {
+            for (const float depth : {0.0f, 0.3f, 1.0f}) { // a game that writes no depth, a flat world in the middle, one at the near end
+                std::vector<screen::Sample> samples;
+                for (uint32_t by = 0; by < kH / 8; ++by)
+                    for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                        screen::Sample a;
+                        a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f; a.nearness = depth;
+                        a.vx = 0.04f * (a.px - 0.5f * kW) + 7.0f; a.vy = 0.04f * (a.py - 0.5f * kH) - 3.0f; // zoom about the centre plus a pan
+                        a.confirmed = true;
+                        samples.push_back(a);
+                    }
+                const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+                const screen::Model* m = screen::ModelFor(l, depth);
+                CHECK(m && m->valid && !l.split.found);
+                if (!m) continue;
+                float worst = 0;
+                for (const auto& a : samples) {
+                    float x, y;
+                    screen::Evaluate(*m, a.px, a.py, a.nearness, kW, kH, x, y);
+                    worst = (std::max)(worst, std::hypot(x - a.vx, y - a.vy));
+                }
+                // A place at the depth's far end that cannot be measured (a cleared backdrop beyond the map's edge):
+                // one depth cannot tell a turn from a slide, so the fit gives it half the pan. Stated, not corrected.
+                float fx, fy;
+                screen::Evaluate(*m, 0.5f * kW, 0.5f * kH, 0.0f, kW, kH, fx, fy);
+                std::printf("  one depth %.1f: worst %.4f px over the map, agree %.0f of %.0f; a backdrop at the far end is given %.2f,%.2f of the pan 7,-3\n",
+                            depth, worst, m->agree, m->samples, fx, fy);
+                CHECK(worst < 0.01f && m->agree > 0.99f * m->samples);
+            }
+        }},
+        {"a side view with scrolling layers apart in depth: each layer keeps its own speed", [] {
+            // Three bands scrolling at speeds an artist chose (not in line with depth), under a sky that cannot be
+            // measured. With a stretch of empty depths between them the far band is one group and the two near
+            // bands the other; two depths are exactly what the parallax terms can hold.
+            const float depths[3] = {0.02f, 0.1f, 0.6f}, speeds[3] = {2.0f, 5.0f, 14.0f};
+            std::vector<screen::Sample> samples;
+            auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
+            for (uint32_t by = 0; by < kH / 8; ++by)
+                for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                    screen::Sample a;
+                    a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
+                    const int k = band(by);
+                    if (k >= 0) { a.nearness = depths[k]; a.vx = speeds[k]; a.vy = 0; a.confirmed = true; }
+                    samples.push_back(a);
+                }
+            const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+            CHECK(l.split.found && l.far_fit.valid && l.near_fit.valid);
+            float worst = 0;
+            for (const auto& a : samples) {
+                if (!a.confirmed) continue;
+                const screen::Model* m = screen::ModelFor(l, a.nearness);
+                CHECK(m != nullptr);
+                if (!m) continue;
+                float x, y;
+                screen::Evaluate(*m, a.px, a.py, a.nearness, kW, kH, x, y);
+                worst = (std::max)(worst, std::hypot(x - a.vx, y - a.vy));
+            }
+            std::printf("  three layers apart in depth: worst %.4f px on the layers, split at %.4f\n", worst, l.split.nearness);
+            CHECK(worst < 0.02f);
+        }},
+        {"a side view with layers close in depth: the layers are served; what the sky is handed is a stated limit", [] {
+            // The same three bands within a factor 2.25 of depth: no empty stretch, one fit. Speeds that are not in
+            // line with depth are then explained by WHERE the bands are (the position terms bend), which serves the
+            // bands but not a part of the picture outside them. Measured here and printed; the cure belongs with
+            // the fit's programs on the card and a GPU fixture (docs/REFEREE-DRAWING-BOARD-20261202.md, part 15).
+            const float depths[3] = {0.02f, 0.03f, 0.045f}, speeds[3] = {2.0f, 5.0f, 14.0f};
+            std::vector<screen::Sample> samples;
+            auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
+            for (uint32_t by = 0; by < kH / 8; ++by)
+                for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                    screen::Sample a;
+                    a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
+                    const int k = band(by);
+                    if (k >= 0) { a.nearness = depths[k]; a.vx = speeds[k]; a.vy = 0; a.confirmed = true; }
+                    samples.push_back(a);
+                }
+            const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+            CHECK(!l.split.found && l.far_fit.valid);
+            int within = 0, measured = 0;
+            for (const auto& a : samples) {
+                if (!a.confirmed) continue;
+                float x, y;
+                screen::Evaluate(l.far_fit, a.px, a.py, a.nearness, kW, kH, x, y);
+                ++measured;
+                if (std::hypot(x - a.vx, y - a.vy) <= 1.5f) ++within;
+            }
+            float sx, sy;
+            screen::Evaluate(l.far_fit, 0.5f * kW, 44.5f, 0.0f, kW, kH, sx, sy);
+            std::printf("  three layers close in depth: %d of %d layer samples within 1.5 px of the fit; the sky above them (cannot be\n"
+                        "      measured; the layers scroll at 2, 5 and 14 px) is handed %.2f,%.2f px\n", within, measured, sx, sy);
+            CHECK(within > measured * 8 / 10); // measured places keep their own vectors in any case; most also agree with the fit
+        }},
     });
 }

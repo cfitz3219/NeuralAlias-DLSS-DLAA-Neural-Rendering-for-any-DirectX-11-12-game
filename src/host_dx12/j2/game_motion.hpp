@@ -26,7 +26,7 @@ struct Output { ID3D12Resource* motion = nullptr; ID3D12Resource* valid = nullpt
 
 struct Stats {
     uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0;
-    uint64_t measured = 0, good = 0, locked = 0, dropped = 0;
+    uint64_t measured = 0, good = 0, locked = 0, dropped = 0, quiet = 0;
     uint32_t candidates = 0;
     int used_candidate = -1, used_encoding = -1;
     int last_best = -1; uint32_t last_candidate = 0;

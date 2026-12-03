@@ -86,3 +86,24 @@ Split: Claude 11 parts, Astra 10 parts (52/48).
 2. Corrections on one shared branch, universal only, both APIs.
 3. Swap and read each other's seams; run the stand-in games and the switch test on the RTX with no game open.
 4. Sol 6.2 audits.
+
+## Done and found on Claude's parts (for Sol's audit; CPU-tested, not run in a game)
+
+| Part | Commit | What changed | Left as a named finding |
+|---|---|---|---|
+| 1, 10, 12, 19 | fd0c2f1, 4f7d88b, f4e53c7, 8343d25, b76a98d, ab84eb4, 8c97522, 0fcff3b, 2d60f21 | Levels keep their rest per level; fast view judged coarsely; frame-kind traits (`core/referee_kind.hpp`); coverage classes carried on probation; launch memory with named choices; night and space pictures; notice board (`core/referee_belief.hpp`) | |
+| 3 | none | Scanned | Waits counted in frames stretch at 30 frames a second |
+| 14 | 92e96e8, da9eafc | The switch log names its slow step; first features of both families are made ahead, off the game's thread | A session that starts on FSR 3.1 still waits for NVIDIA's first start. Awaits the RTX rerun |
+| 11 | ee38608 | An account of how often DLSS's history restarts and why (`core/referee_restarts.hpp`), same on both APIs; a "storm" is published and logged | On DX12 every change of the drawn extent restarts the history, so dynamic resolution would restart all the time; the account names it `extent`. Changing it needs a GPU fixture |
+| 6 | 6942008 | Three pictures taking turns are recognised and reported (`referee_parity_swap period=3`) | Report only: the adapters follow pairs |
+| 7 | c2ffb5f | Cutscene bars drawn over the picture are compared around (own cells from an eighth of the screen) | Multisampled pictures stop DLAA by rule, with its message |
+| 15 | this commit | The game's own motion is no longer dropped when the player stands still: a frame with too little to score is left out of the decider's remembered frames (`j2/game_motion_decide.hpp`; log gains `quiet=`) | See below |
+
+Part 15, measured on stand-ins (`tests/cpu/screen_motion_test.cpp`, `tests/cpu/game_motion_test.cpp`):
+
+- Camera or measured motion is chosen frame by frame with no latch (`j2/live_dlaa.cpp`, `measured`), so that choice has no state to flip. A camera that comes and goes mixes the two sources from frame to frame with the history kept.
+- A map seen from above at one depth: pan and zoom are reproduced exactly (worst 0.0000 px). A place at the depth's far end that cannot be measured is given half the pan (3.50,-1.50 of 7,-3): one depth cannot tell a turn from a slide.
+- A side view with scrolling layers apart in depth: each layer keeps its speed exactly (two depth groups).
+- A side view with three layers close in depth (within a factor 2.25), speeds 2, 5 and 14 px not in line with depth: one fit, 2400 of 2640 layer samples agree because the position terms bend; a sky above the layers that cannot be measured is handed -9.23 px. The measured places keep their own vectors; the harm is to low-contrast parts outside the layers. A cure belongs in the fit's programs on the card (kept in step with the CPU reference by hand) and needs a GPU fixture; not attempted here.
+- Racing speed beyond the search is the fast-flick item (closed 2026-11-26 as partial, no visible fault). The restart account now gives the named question for such a game: a storm led by `scene_cut`.
+- The game's own motion textures are read on the DirectX 12 route only (`j2/game_motion.cpp`); the DirectX 11 route has no counterpart. A bonus source by Cort's own-data-first rule, but a difference between the two APIs to weigh.
