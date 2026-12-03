@@ -459,7 +459,7 @@ int main(int argc,char** argv){
             for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{6,2,10},false},Speeds{{5,5,5},true}}) {
                 ++run;
                 for(unsigned i=0;i<4;++i){
-                    const float offset[]={sp.s[0]*i,sp.s[1]*i,sp.s[2]*i},before[]={sp.s[0]*(i-1.f),sp.s[1]*(i-1.f),sp.s[2]*(i-1.f)};
+                    const float offset[]={sp.s[0]*i,sp.s[1]*i,sp.s[2]*i},earlier[]={sp.s[0]*(i-1.f),sp.s[1]*(i-1.f),sp.s[2]*(i-1.f)};
                     auto scene=layered_image(offset);
                     cf::Frame tf;tf.total=true;tf.frame=7000+run*100+i;tf.previous=i?tf.frame-1:0;tf.generation=100+run;tf.source_generation=100+run;
                     tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=7000+run*100;
@@ -482,7 +482,7 @@ int main(int argc,char** argv){
                         if(b<0){++sky;sky_given+=given||data[k*2]!=0||data[k*2+1]!=0;sky_pull+=std::hypot(data[k*2],data[k*2+1]);sky_error+=std::hypot(data[k*2]+sp.s[0],data[k*2+1]);continue;}
                         // Flat in both pictures for 12 px around, or textured in both.
                         bool any=false,all=true;
-                        for(int dy=-12;dy<=12;dy+=6)for(int dx=-12;dx<=12;dx+=6)for(const float* o:{offset,before}){
+                        for(int dy=-12;dy<=12;dy+=6)for(int dx=-12;dx<=12;dx+=6)for(const float* o:{offset,earlier}){
                             const bool t=textured(int(x)+dx-int(std::lround(o[b])),unsigned(int(y)+dy));any|=t;all&=t;}
                         const double e=std::hypot(data[k*2]+sp.s[b],data[k*2+1]);
                         if(!any){++flat;if(given){++flat_given;flat_error+=e;}}
