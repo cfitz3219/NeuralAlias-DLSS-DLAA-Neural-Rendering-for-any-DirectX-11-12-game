@@ -3183,6 +3183,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 Sleep(1000);
                 if (GetTickCount64() - last_frame_at.load() < 8000) continue;
                 std::printf("HANG: a frame did not return within 8 s\n");
+                // Where everything stood: the last events before the frame stopped returning. This case asks for
+                // first-time set-up inside its first call (core/first_setup.hpp), so a frame that ends after
+                // "upscaler start: DLSS" with no "first_setup" line was still inside NVIDIA's own start.
+                const auto events = na::eventlog::Drain();
+                std::printf("  the last events before it (%zu queued; first-time set-up runs inside the first call in this case):\n", events.size());
+                for (size_t i = events.size() > 16 ? events.size() - 16 : 0; i < events.size(); ++i) std::printf("    %s", events[i].c_str());
                 std::fflush(stdout);
                 ExitProcess(3);
             }

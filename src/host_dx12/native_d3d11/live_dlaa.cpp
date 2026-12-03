@@ -681,7 +681,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     };
     observe::HostWorkScope own;
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0 && na::first_setup::InlineForTests().load(std::memory_order_relaxed)) {
-        Start(s, native.Get()); // tests that count frames from the first call (core/first_setup.hpp)
+        const uint64_t began = GetTickCount64();
+        const bool ok = Start(s, native.Get()); // tests that count frames from the first call (core/first_setup.hpp)
+        na::eventlog::Emit("first_setup", "api=dx11 %s inside the first call (tests only; the product runs it on its own thread): device, queue and DLSS start %llu ms",
+                           ok ? "ready" : "FAILED", static_cast<unsigned long long>(GetTickCount64() - began));
         g_first_setup.store(2, std::memory_order_release);
     }
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0) {
