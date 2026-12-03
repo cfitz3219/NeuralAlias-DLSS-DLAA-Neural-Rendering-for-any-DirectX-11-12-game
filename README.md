@@ -1,55 +1,60 @@
-# NeuralAliasAbundance
+# NeuralAlias
 
-> **Recovery status (2026-10-23):** source recovered; full build and runtime not
-> yet revalidated. The original milestone README below is historical. Read
-> [Recovery notes](docs/RECOVERY-NOTES.md) and the
-> [independent review / Claude handoff](docs/CLAUDE-HANDOFF.md) for current gaps,
-> proposed ownership and validation. The source contains later features that the
-> text below does not describe; their presence is not a claim of working support.
+**Bring DLSS to games that never had it.**
 
-Standalone DX12 enhancement framework under development. No ReShade installation is required to build or run this project.
+NeuralAlias adds NVIDIA DLAA, DLSS upscaling and Frame Generation to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, and you get a sleek in-game menu to tune it all live while you play.
 
-**Milestone 1 is implemented: independent project, DX12 diagnostic scene, settings preview and limited DXGI forwarding prototype. Game enhancement is not implemented yet.**
+No game patches, no settings files to edit, no restarts. Drop it in, press **Home**, and play.
 
-## Run the current tools
+> **Status:** in active testing. A public release is coming soon. Star or watch this repository to hear when it's out.
 
-- `build/Release/NeuralAliasAbundance.exe`: opens the standalone settings preview. Both input routes are described. Effect controls are disabled because no game/backend is connected. Frame Generation is explicitly marked not implemented.
-- `build/Release/NeuralAliasAbundance.exe --status`: reports available DX12 hardware and actual implementation status.
-- `build/Release/abundance_dx12_fixture.exe --output build/evidence`: runs hardware GPU validation and writes scene/depth/motion/HUD preview images and a result file.
+---
 
-The settings preview changes explanatory text only. It does not persist settings, install a mod or alter a game. It is a native Windows management window, not yet an in-game overlay.
+## What you get
 
-## Build and verify
+| | |
+|---|---|
+| **DLAA in games that never offered it** | NVIDIA's best anti-aliasing at full resolution: clean, steady edges with no blur and no crawling stairs on every line. |
+| **DLSS upscaling** | Quality, Balanced and Performance levels for more frames per second when you want speed. |
+| **Frame Generation** | Up to double the smoothness today, with triple on the way. Built so your HUD and menus stay sharp instead of smearing. |
+| **NeuralAlias Sharpening** | Our own sharpener, designed from scratch. It sharpens real edges and leaves noise and flat areas alone, with no bright halos. |
+| **The Referee** | A built-in brain that watches each game, works out where DLSS belongs in its frame, and keeps it locked on as you play. |
+| **Its own motion tracking** | NeuralAlias measures how the picture moves by itself, so it works even when the game offers no motion data. If the game does have some, it uses that too. |
+| **Glass in-game menu** | A frosted-glass menu that takes on each game's colours. Change settings live and see the difference instantly. |
+| **Sharper textures, automatically** | Texture detail and filtering are tuned to match the level you pick. |
+| **Not on an RTX card?** | AMD FSR 3.1 is built in as an alternative. |
 
-Run `./build.ps1` in PowerShell. The script finds the existing Visual Studio CMake tools, builds x64 Release with warnings treated as errors, and runs CTest. The current toolchain is VS18/MSVC19.51 and Windows SDK10.0.26100.0. No dependency download is needed for this milestone. Hardware GPU tests need a working DX12 adapter; they never silently substitute software rendering.
+Works in Windowed, Borderless and Fullscreen.
 
-## Intended architecture
+## How it works, in plain words
 
-Two providers feed a shared frame contract:
+1. **It slips in beside the game.** NeuralAlias loads as one small file in the game's folder. The game itself is never modified.
+2. **It finds the 3D world.** Every frame, it picks out the game's scene and depth before the HUD is drawn on top.
+3. **It measures motion.** It tracks how everything on screen moves, which is what DLSS needs to rebuild a clean picture.
+4. **The Referee decides.** It chooses where DLSS fits in that game's frame, how to place each sample, and when to back off, then remembers what worked for next time.
+5. **DLSS does its magic.** NVIDIA's AI rebuilds a sharper, steadier picture, NeuralAlias Sharpening adds the finishing touch, and the HUD goes back on top untouched.
 
-1. **Existing upscaler:** compatible evaluation calls must actually be observed and their inputs validated.
-2. **Engine/game adapter:** acquire and interpret game resources when no compatible upscaler integration exists. Optical flow may later supplement motion; it does not replace depth/camera/UI work.
+## Games tested so far
 
-Unknown inputs keep features inactive. Camera cuts, provider changes, resource generations and discontinuities reset history. Backends have separate qualification gates; input metadata acceptance is not an assertion that GPU contents are valid. Frame Generation has a reserved feature identity and is always unavailable at present.
+DLAA confirmed in our own testing in:
 
-The initial target chosen by the user is **Anno 1800 in DX12 mode**, without native DLSS. Read [its inspection report](docs/ANNO-1800.md). Native-upscaler interception remains in the architecture but has not been implemented or tested against a game.
+Sniper Elite 4 · Sniper Elite 5 · Sniper Elite: Resistance · Anno 1800 · Call of Duty: WWII · Crusader Kings III · Hearts of Iron IV · Total War: Three Kingdoms · Total War: Pharaoh Dynasties
 
-## Code layout
+More are added every week. NeuralAlias works by recognising how a game draws its picture, not by carrying a fix for each title, so many more DX11 and DX12 games should work too.
 
-- `src/core`: frame contract, route selection and copied independent utilities.
-- `src/runtime`: limited DXGI forwarding proof of concept.
-- `src/app`: hardware report and Windows settings preview.
-- `shaders`: deterministic synthetic layered scene.
-- `tests`: CPU contract tests, actual DX12 compute/readback reference tests and DLL/device/swapchain tests.
-- `reference`: preserved complete previous source-review archive, not linked or loaded by the new project.
-- `docs/source-provenance.json`: SHA256 inventory of copied sources/tests and reference archive.
+## Before you play
 
-## Important implementation boundaries
+- **Turn off the game's own anti-aliasing.** NeuralAlias replaces it and cannot run on top of it.
+- **Skip online games that use anti-cheat.** Games that require anti-cheat are not supported. Where a game lets you play with its anti-cheat switched off, switch it off first.
+- **Update your graphics driver.** Older drivers can refuse Frame Generation.
+- **Requirements:** Windows 10 or 11, a DirectX 11 or 12 game. DLSS features need an NVIDIA RTX graphics card.
 
-`NeuralAliasDXGI.dll` forwards only the explicitly listed exports and is loaded explicitly by our test. It is deliberately not named `dxgi.dll` in the build output. It has no draw hooks, shader inspection, NGX interception or overlay. Do not install this milestone DLL into a game. The forwarding test creates a genuine DX12 device and swapchain, tests resize/presentation eligibility and unloads after COM resources retire. This is not general injection qualification.
+## Building from source
 
-The GPU fixture is a compute-generated layered scene with known depth and motion, not a full perspective 3D renderer. It checks moving foreground, stationary background, jitter offsets, camera-cut output and HUD separation across two extents. CPU waits/readbacks are intentional offline measurement operations and are not a proposed live rendering architecture.
+Run `./build.ps1` in PowerShell with Visual Studio 2022 or newer and CMake. NVIDIA SDK headers are not stored in this repository; see [third_party/README.md](third_party/README.md) for what to download and where it goes.
 
-DLAA/SR, neural rendering, optical flow, a persistent manager, full injection and in-game overlay remain future stages. The existing Alien installation is untouched and remains separate. Universal DX12 DLSS injection is the project goal; automatic discovery and synthesis are described in [the acquisition roadmap](docs/INPUT-ACQUISITION-ROADMAP.md). Measured performance and compatibility are recorded per tested build.
+## Credits and licences
 
-See [HANDOFF](HANDOFF.md), [WORKLOG](WORKLOG.md) and [provenance/credits](docs/PROVENANCE.md).
+NeuralAlias uses NVIDIA DLSS and Streamline, AMD FidelityFX, Intel XeGTAO, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12 Memory Allocator and MinHook. Each keeps its own licence, listed in [third_party/README.md](third_party/README.md). The Poise interface font is based on Jost and released under the SIL Open Font License.
+
+NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. NeuralAlias is an independent project and is not affiliated with or endorsed by NVIDIA or AMD.
