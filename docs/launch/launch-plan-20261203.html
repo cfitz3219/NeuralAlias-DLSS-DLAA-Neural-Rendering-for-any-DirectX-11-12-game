@@ -188,7 +188,7 @@ footer a{color:var(--faint)}
 
 <header class="hero">
   <div style="display:flex;flex-direction:column;gap:16px">
-    <span class="eyebrow">Plan for after the program is stable · draft 1 · 3 Dec 2026</span>
+    <span class="eyebrow">Plan for after the program is stable · draft 2, with Terra's audit · 3 Dec 2026</span>
     <h1>Taking NeuralAlias public</h1>
     <p class="lead">Clean the house, tell the story, put two buttons in the menu, recruit testers, then launch where PC players already look for upscaler mods. Nothing here runs until you say the program is stable.</p>
   </div>
@@ -223,7 +223,7 @@ footer a{color:var(--faint)}
     <p class="muted">None of these block the plan. Each one changes how a step is done.</p>
   </div>
   <div class="grid3">
-    <div class="glass card"><span class="pill rose">today</span><h3>The repository is already public</h3><p>Anyone can read the code, COMMS and worklogs right now, and it has no license file, so legally nobody may reuse it. Switching it to private until launch is one click and can be undone.</p></div>
+    <div class="glass card"><span class="pill rose">today</span><h3>The repository is already public</h3><p>Anyone can read the code, COMMS and worklogs right now, and it has no license file, so legally nobody may reuse it. You chose to switch it to private until launch. Going private can't recall copies people already made, which is one more reason for a fresh public repository at launch.</p></div>
     <div class="glass card"><span class="pill amber">cleanup</span><h3>Moving files does not hide history</h3><p>Every old commit still shows the construction notes and agent names. A truly clean public page needs either a rewrite of history (permanent) or a fresh public repository. The plan below uses the fresh one, which loses nothing.</p></div>
     <div class="glass card"><span class="pill amber">NVIDIA</span><h3>DLSS has rules for who ships it</h3><p>We may ship NVIDIA's DLSS file inside our program, never on its own, never under an open-source license, with NVIDIA credited in an About screen, and NVIDIA wants a heads-up before a release. Nexus once removed mods over this; NVIDIA later told a moderator mods are fine. A short email to NVIDIA settles it.</p></div>
     <div class="glass card"><span class="pill amber">RCAS</span><h3>AMD's license asks for one credit line</h3><p>RCAS comes from AMD under the MIT license. If any of its code is still in the build, AMD's copyright notice has to stay in a third-party notices file. It can vanish from every menu, document and comment. Once Astra's own sharpener fully replaces it, the notice goes too.</p></div>
@@ -298,7 +298,7 @@ footer a{color:var(--faint)}
       <div class="glass card"><h3>NVIDIA</h3><ul class="ticks"><li>DLSS DLL only inside the release zip, never in the repository, never alone.</li><li>NVIDIA credited in the About screen.</li><li>No NVIDIA logos without their approval; plain words "uses NVIDIA DLSS" are fine.</li><li>A short notice email to NVIDIA before launch, and an ask for written OK for mod use.</li></ul></div>
       <div class="glass card"><h3>AMD, Intel, Microsoft</h3><p>FSR, optical flow, XeGTAO, Detours: MIT-style licenses. Each needs only its copyright line in <code>THIRD-PARTY-NOTICES.md</code> and in the release zip.</p></div>
       <div class="glass card"><h3>Anti-cheat wording</h3><p>Your approved three notes (game AA off, no anti-cheat games, latest driver) go in the README, the Nexus page, the first-open popup and the FAQ, word for word.</p></div>
-      <div class="glass card"><h3>Signing &amp; scanning</h3><p>Every release signed, with its SHA-256 and a VirusTotal link in the notes. Apply to SignPath's free open-source program; fall back to Microsoft's paid signing.</p></div>
+      <div class="glass card"><h3>Signing &amp; scanning</h3><p>Every release signed, with its SHA-256 and a VirusTotal link in the notes. Microsoft's Artifact Signing (about $9.99 a month) is the likely fit; SignPath's free program may not accept a package that carries NVIDIA's closed DLLs. Warnings fade as a signed release builds a reputation.</p></div>
       <div class="glass card"><h3>The name</h3><p>Search "NeuralAlias" for trademark clashes, then claim the same name on Nexus, Reddit, Discord, YouTube, Ko-fi and a domain on one day.</p></div>
     </div>
   </div>
@@ -330,16 +330,16 @@ footer a{color:var(--faint)}
       <div class="tablewrap"><table>
         <thead><tr><th>What a player wants</th><th>NeuralAlias</th><th>OptiScaler</th><th>DLSS Enabler</th><th>Lossless Scaling</th></tr></thead>
         <tbody>
-          <tr class="us"><td>DLAA / DLSS in a game that ships no upscaler at all</td><td class="yes">Yes</td><td class="no">Needs one to swap</td><td class="no">Needs one to swap</td><td class="part">Spatial only</td></tr>
-          <tr><td>Works on DX11 and DX12 with the same features</td><td class="yes">Yes</td><td class="part">Mostly DX12</td><td class="part">Mostly DX12</td><td class="yes">Yes</td></tr>
-          <tr><td>Measures its own motion, needs nothing from the game</td><td class="yes">Yes</td><td class="no">Uses the game's</td><td class="no">Uses the game's</td><td class="part">Picture only</td></tr>
-          <tr><td>Frame Generation that keeps the HUD sharp</td><td class="yes">Yes, HUD-free</td><td class="part">Game-dependent</td><td class="part">Game-dependent</td><td class="no">HUD warps</td></tr>
-          <tr><td>Adapts itself to each game (the Referee)</td><td class="yes">Yes</td><td class="no">Manual settings</td><td class="no">Manual settings</td><td class="no">Manual settings</td></tr>
-          <tr><td>Change any setting without restarting the game</td><td class="yes">Yes</td><td class="part">Some</td><td class="part">Some</td><td class="yes">Yes</td></tr>
+          <tr class="us"><td>DLAA / DLSS in a game that ships no upscaler at all</td><td class="yes">Yes, in tested games</td><td class="no">Needs one to swap</td><td class="no">DX12 games with DLSS</td><td class="part">Own scalers, no DLAA</td></tr>
+          <tr><td>DirectX 11 and DirectX 12</td><td class="yes">Both</td><td class="yes">Both</td><td class="part">DX12</td><td class="part">Windowed or borderless</td></tr>
+          <tr><td>Works without the game's motion data</td><td class="yes">Measures motion itself</td><td class="no">Uses the game's</td><td class="no">Uses the game's</td><td class="part">Works on the picture</td></tr>
+          <tr><td>Frame Generation that keeps the HUD sharp</td><td class="yes">Yes, in tested games</td><td class="part">Experimental HUD fix</td><td class="part">HUD detection</td><td class="part">Whole picture</td></tr>
+          <tr><td>Adapts itself to each game while you play</td><td class="yes">The Referee</td><td class="part">Some automatic fixes</td><td class="part">To check</td><td class="part">Saved profiles</td></tr>
+          <tr><td>Change settings without restarting</td><td class="yes">Almost all</td><td class="part">Some</td><td class="part">To check</td><td class="yes">Yes</td></tr>
           <tr><td>Price</td><td class="yes">Free</td><td class="yes">Free</td><td class="yes">Free</td><td class="part">Paid</td></tr>
         </tbody>
       </table></div>
-      <p class="muted" style="font-size:.84rem">Each competitor cell gets checked against that tool's current release before it goes public; a wrong cell would be the one thing commenters quote.</p>
+      <p class="muted" style="font-size:.84rem">Corrected after Terra's audit. Before it goes public, every cell gets a version, a date and a source, or it comes out.</p>
     </div>
     <div class="grid3">
       <div class="glass card"><h3>README</h3><p>A hero clip, three one-line boasts, a supported-games table, install in four steps, the three warnings, Report and Support links.</p></div>
@@ -406,7 +406,7 @@ footer a{color:var(--faint)}
         <div class="box"><span class="eyebrow">4 · send</span><h4>Our inbox</h4><p>A small web relay we own files it as a private ticket. Players need no GitHub account.</p></div>
         <div class="box"><span class="eyebrow">5 · reply</span><h4>Fix &amp; answer</h4><p>If an email was given, the reply names the build that fixes it.</p></div>
       </div>
-      <p class="muted" style="font-size:.86rem">Two ways to run step 4, for Terra to weigh: Sentry (free tier, built for crash reports and user feedback) or a tiny Cloudflare Worker that stores the zip and opens a private GitHub issue. A "Suggest an idea" tab uses the same window without logs.</p>
+      <p class="muted" style="font-size:.86rem">Two ways to run step 4: Sentry (free tier, built for crash reports and user feedback) or our own small relay. Terra's point: a relay needs a real design for who may send, where the zips are stored, how long they are kept and how spam is stopped, since a GitHub issue alone can't hold the attachments. If sending fails, the window offers to save or copy the report. A "Suggest an idea" tab uses the same window without logs.</p>
     </div>
     <div class="grid2">
       <div class="glass card"><h3>Support button</h3><p>Opens our Ko-fi page in the browser. Never pops up by itself during play. The same link sits in the README, the Nexus page and the installer's About screen, and GitHub shows a "Sponsor" heart on the repository from one small file.</p></div>
@@ -430,10 +430,10 @@ footer a{color:var(--faint)}
           <div class="fee"><span>Ko-fi</span><div class="bar"><i class="zero"></i></div><span class="num">0%</span></div>
           <div class="fee"><span>GitHub Sponsors</span><div class="bar"><i class="zero"></i></div><span class="num">0%</span></div>
           <div class="fee"><span>Buy Me a Coffee</span><div class="bar"><i style="width:41.7%"></i></div><span class="num">5%</span></div>
-          <div class="fee"><span>Patreon</span><div class="bar"><i style="width:66.7%;opacity:.55"></i><i style="width:100%;opacity:.35"></i></div><span class="num">8–12%</span></div>
+          <div class="fee"><span>Patreon</span><div class="bar"><i style="width:83.3%"></i></div><span class="num">10%</span></div>
           <div class="axis"><div></div><div><span>0%</span><span>6%</span><span>12%</span></div><div></div></div>
         </div>
-        <p class="muted" style="font-size:.82rem">Card or PayPal processing (about 3% + 30¢) comes on top everywhere. Figures from third-party comparisons; Terra confirms on each platform's own page.</p>
+        <p class="muted" style="font-size:.82rem">Checked on each platform's own pages by Terra. Ko-fi's 0% is for one-time tips on the free plan; monthly support there costs 5%. GitHub's 0% is for personal sponsors (company sponsors up to 6%). Patreon's 10% applies to pages opened after August 2025. Card or PayPal processing comes on top everywhere.</p>
         <span class="pill teal">recommend Ko-fi + GitHub Sponsors</span>
       </div>
       <div class="glass card">
@@ -441,7 +441,8 @@ footer a{color:var(--faint)}
         <ul class="ticks">
           <li><b>A visible goal.</b> "Code-signing certificate: $120 of $240" with a progress bar beats a bare button.</li>
           <li><b>Say what it buys.</b> Test GPUs from AMD and Intel, games to test, signing, hosting.</li>
-          <li><b>Thank people by name.</b> A Supporters list in the About screen and in each release note.</li>
+          <li><b>Say it simply.</b> "NeuralAlias is free. If it made your games look better, help fund testing and development."</li>
+          <li><b>Thank people by name.</b> A Supporters list in the About screen and in each release note, for those who say yes to being named.</li>
           <li><b>Ask after a win.</b> A single line in release notes and the changelog, never mid-game.</li>
           <li><b>Stay free, no paywall.</b> In 2023 a paywalled DLSS mod for Starfield was cracked within days and drew anger; the free ones spread on Nexus.</li>
           <li><b>Give early access, not features.</b> Supporters may try beta builds a week early; every feature reaches everyone.</li>
@@ -464,7 +465,7 @@ footer a{color:var(--faint)}
       <div class="glass card"><span class="pill teal">free · built in</span><h3>Nexus Mods</h3><p>Unique downloads, total downloads, endorsements and views per file, plus the comments tab as a second feedback channel.</p></div>
       <div class="glass card"><span class="pill amber">we build</span><h3>One weekly picture</h3><p>A small dashboard page that adds GitHub and Nexus counts, reports received, and donations, so you see the whole week at a glance.</p></div>
     </div>
-    <p class="muted">No hidden tracking inside the program. PC gamers watch for it, and a mod that "phones home" loses trust fast. If we ever want install counts, it is an opt-in checkbox, off by default.</p>
+    <p class="muted">Download counts are per channel, not unique players or successful installs; the Report button's "it works" reports tell us that. No hidden tracking inside the program. PC gamers watch for it, and a mod that "phones home" loses trust fast. If we ever want install counts, it is an opt-in checkbox, off by default.</p>
   </div>
 </section>
 
@@ -539,15 +540,18 @@ footer a{color:var(--faint)}
 </section>
 
 <section class="glass terra">
-  <span class="eyebrow">Next: Terra's audit</span>
-  <h2>What Terra has been asked to do</h2>
+  <span class="eyebrow">Terra's audit · folded in</span>
+  <h2>What changed after her review</h2>
   <ul class="ticks">
-    <li>Redo this research on her own, without leaning on mine, and audit every stage above.</li>
-    <li><b>Research marketing ideas for us:</b> how to get people to try NeuralAlias, to donate, and to give input. Named channels, creators, timing, wording that works.</li>
-    <li>Check the facts that matter: NVIDIA and AMD terms, platform fees, signing options, each comparison cell.</li>
-    <li>Confirm the two buttons are in: an easy-to-use <b>Report a Bug</b> button and a <b>Donate</b> button.</li>
+    <li><b>Comparison table corrected.</b> Our claims say "in tested games" where that is the evidence, and the other tools get credit where they earned it.</li>
+    <li><b>Fees corrected</b> from each platform's own pages (Patreon is 10%, Ko-fi's 0% is for one-time tips).</li>
+    <li><b>Licenses:</b> ask NVIDIA directly about this package, and check AMD's file-by-file terms for the exact FSR version we ship.</li>
+    <li><b>Signing:</b> Microsoft's paid service is the likely route; the free one may not take NVIDIA's closed DLLs.</li>
+    <li><b>Report a Bug:</b> show the player what is sent and to whom, ask them to confirm, offer save or copy if sending fails, and track each report from received to fixed.</li>
+    <li><b>Order:</b> the launch trailer and pictures come from the beta build's own results.</li>
+    <li><b>Her marketing advice:</b> lead with a moving before/after clip that names the game, card and settings; post where each community's rules allow and say who we are; send reviewers a short personal pitch with a build and a scene to try; name our official download pages so fakes are easy to spot.</li>
   </ul>
-  <p class="muted">When her audit arrives, I fold it in and bring you one short summary. Changes then go one at a time, in the order above, after you say the program is stable. The repository moves wait for your explicit go.</p>
+  <p class="muted">Kept from your instructions: the Report a Bug and Donate buttons, the brag rule, one change at a time. Nothing in this plan runs until you say the program is stable.</p>
 </section>
 
 <footer>
