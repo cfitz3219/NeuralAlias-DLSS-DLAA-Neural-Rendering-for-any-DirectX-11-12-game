@@ -711,37 +711,103 @@ int main()
             std::printf("  three layers apart in depth: worst %.4f px on the layers, split at %.4f\n", worst, l.split.nearness);
             CHECK(worst < 0.02f);
         }},
-        {"a side view with layers close in depth: the layers are served; what the sky is handed is a stated limit", [] {
+        {"a side view with layers close in depth: flat patches follow their own layer and the sky is told nothing", [] {
             // The same three bands within a factor 2.25 of depth: no empty stretch, one fit. Speeds that are not in
-            // line with depth are then explained by WHERE the bands are (the position terms bend), which serves the
-            // bands but not a part of the picture outside them. Measured here and printed; the cure belongs with
-            // the fit's programs on the card and a GPU fixture (docs/REFEREE-DRAWING-BOARD-20261202.md, part 15).
-            const float depths[3] = {0.02f, 0.03f, 0.045f}, speeds[3] = {2.0f, 5.0f, 14.0f};
-            std::vector<screen::Sample> samples;
-            auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
-            for (uint32_t by = 0; by < kH / 8; ++by)
-                for (uint32_t bx = 0; bx < kW / 8; ++bx) {
-                    screen::Sample a;
-                    a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
-                    const int k = band(by);
-                    if (k >= 0) { a.nearness = depths[k]; a.vx = speeds[k]; a.vy = 0; a.confirmed = true; }
-                    samples.push_back(a);
+            // line with depth are explained by WHERE the bands are (the position terms bend). The fit alone handed
+            // the sky above them about -9 px (the stated limit of 2026-12-03, Referee part 15). Now the picture's
+            // parts are asked: they do not agree, so each place gets its own tile's measured motion or nothing.
+            // The last two sets are the stated limit: speeds in line with the layers' depths (1, 3, 6 exactly; 1, 2, 4
+            // nearly) ARE a camera walking sideways while it turns, as far as any pair of pictures can tell. The parts
+            // agree, the fit stands, and the sky is given the turn's share. Nothing in the picture says otherwise.
+            struct Speeds { float s[3]; bool like_a_camera = false; };
+            for (const Speeds sp : {Speeds{{2.0f, 5.0f, 14.0f}}, Speeds{{1.0f, 3.0f, 9.0f}}, Speeds{{-4.0f, -9.0f, -20.0f}}, Speeds{{0.0f, 4.0f, 9.0f}}, Speeds{{3.0f, 3.0f, 12.0f}}, Speeds{{6.0f, 2.0f, 10.0f}}, Speeds{{1.0f, 3.0f, 6.0f}, true}, Speeds{{1.0f, 2.0f, 4.0f}, true}}) {
+                const float depths[3] = {0.02f, 0.03f, 0.045f};
+                std::vector<screen::Sample> samples;
+                auto band = [](uint32_t by) { return by < 12 ? -1 : by < 22 ? 0 : by < 34 ? 1 : 2; };
+                Rng rng{17};
+                for (uint32_t by = 0; by < kH / 8; ++by)
+                    for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                        screen::Sample a;
+                        a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
+                        const int k = band(by);
+                        // Four blocks in ten of a layer can be measured, with the measurement's own noise; the rest is flat.
+                        if (k >= 0) { a.nearness = depths[k]; a.vx = sp.s[k] + 0.15f * rng.Gauss(); a.vy = 0.15f * rng.Gauss(); a.confirmed = rng.Next() < 0.4f; }
+                        samples.push_back(a);
+                    }
+                const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+                CHECK(!l.split.found);
+                // What the fit alone would hand the sky, and what it is handed now. (Speeds no bend can follow leave
+                // no fit at all: before, nothing anywhere followed anything; the tiles still speak for themselves.)
+                float old_x = 0, old_y = 0;
+                if (l.far_fit.valid) screen::Evaluate(l.far_fit, 0.5f * kW, 44.5f, 0.0f, kW, kH, old_x, old_y);
+                int sky = 0, sky_given = 0;
+                for (uint32_t by = 0; by < 12; ++by)
+                    for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                        float x, y;
+                        ++sky;
+                        if (screen::Given(l, float(bx * 8 + 4) + 0.5f, float(by * 8 + 4) + 0.5f, 0.0f, kW, kH, {}, x, y)) ++sky_given;
+                    }
+                // Flat blocks inside the layers: given their own layer's speed, by region.
+                int flat = 0, flat_given = 0, flat_region = 0;
+                float worst = 0, worst_old = 0;
+                for (const auto& a : samples) {
+                    const int k = band(uint32_t(a.py) / 8);
+                    if (k < 0 || a.confirmed) continue;
+                    ++flat;
+                    float ox = 0, oy = 0;
+                    if (l.far_fit.valid) screen::Evaluate(l.far_fit, a.px, a.py, depths[k], kW, kH, ox, oy);
+                    worst_old = (std::max)(worst_old, std::hypot(ox - sp.s[k], oy));
+                    float x, y;
+                    bool by_region = false;
+                    if (!screen::Given(l, a.px, a.py, depths[k], kW, kH, {}, x, y, &by_region)) continue;
+                    ++flat_given;
+                    flat_region += by_region ? 1 : 0;
+                    worst = (std::max)(worst, std::hypot(x - sp.s[k], y));
                 }
-            const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
-            CHECK(!l.split.found && l.far_fit.valid);
-            int within = 0, measured = 0;
-            for (const auto& a : samples) {
-                if (!a.confirmed) continue;
-                float x, y;
-                screen::Evaluate(l.far_fit, a.px, a.py, a.nearness, kW, kH, x, y);
-                ++measured;
-                if (std::hypot(x - a.vx, y - a.vy) <= 1.5f) ++within;
+                std::printf("  layers at %.0f, %.0f, %.0f px: the fit alone %s the sky %.2f px; now %d of %d sky places are given a movement.\n"
+                            "      flat blocks inside the layers: %d of %d given their layer's speed (%d by region), worst %.2f px off (the fit alone: %.2f)\n",
+                            sp.s[0], sp.s[1], sp.s[2], l.far_fit.valid ? "handed" : "did not exist and handed", old_x, sky_given, sky, flat_given, flat, flat_region, worst, worst_old);
+                std::printf("      the parts disagree over %.0f%% of the picture: %s\n", 100.0f * l.far_parts.disagreed, l.far_parts.one_movement ? "still one movement" : "not a camera's movement");
+                CHECK(l.far_parts.one_movement == sp.like_a_camera);
+                if (sp.like_a_camera) { CHECK(sky_given == sky && worst < 0.25f); continue; }
+                CHECK(sky_given == 0);                 // nothing in the picture says how the sky moves
+                CHECK(flat_given > flat * 8 / 10);     // a flat patch inside a layer still scrolls with it
+                CHECK(worst < 1.1f);                   // a tile across two layers that differ by less than its samples' spread: their mean
             }
-            float sx, sy;
-            screen::Evaluate(l.far_fit, 0.5f * kW, 44.5f, 0.0f, kW, kH, sx, sy);
-            std::printf("  three layers close in depth: %d of %d layer samples within 1.5 px of the fit; the sky above them (cannot be\n"
-                        "      measured; the layers scroll at 2, 5 and 14 px) is handed %.2f,%.2f px\n", within, measured, sx, sy);
-            CHECK(within > measured * 8 / 10); // measured places keep their own vectors in any case; most also agree with the fit
+        }},
+        {"an ordinary camera pan over ground under a sky: the parts agree and nothing changes", [] {
+            // The control. Sky that cannot be measured over ground and a wall, the camera turning, walking, both:
+            // every part of the picture tells the same movement, so every place is given the fit's answer exactly
+            // as before, the sky included, and no tile is asked.
+            for (const Camera& c : kMoves) {
+                auto samples = BlockSamples(c);
+                Rng rng{5};
+                for (auto& a : samples) {
+                    if (a.nearness <= 0.0f || rng.Next() > 0.35f) a.confirmed = false; // the sky and most of the ground: flat
+                    a.vx += 0.15f * rng.Gauss(); a.vy += 0.15f * rng.Gauss();
+                }
+                const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+                CHECK(l.far_fit.valid);
+                int places = 0, same = 0, regions = 0;
+                float widest = 0;
+                for (uint32_t y = 4; y < kH; y += 8)
+                    for (uint32_t x = 4; x < kW; x += 8) {
+                        const float px = float(x) + 0.5f, py = float(y) + 0.5f, e = FarAt(px, py);
+                        const screen::Model* m = screen::ModelFor(l, e);
+                        if (!m) continue;
+                        ++places;
+                        widest = (std::max)(widest, screen::Spread(*m, *screen::ConsensusFor(l, e), px, py, e, kW, kH));
+                        float fx, fy, gx, gy;
+                        bool by_region = false;
+                        screen::Evaluate(*m, px, py, e, kW, kH, fx, fy);
+                        if (screen::Given(l, px, py, e, kW, kH, {}, gx, gy, &by_region) && gx == fx && gy == fy) ++same;
+                        regions += by_region ? 1 : 0;
+                    }
+                std::printf("  pan/walk: %d of %d places given the fit's own answer; leaving a part out moves it by at most %.3f px (not agreed on: %.0f%% of the picture)\n", same, places, widest, 100.0f * l.far_parts.disagreed);
+                CHECK(l.far_parts.one_movement);
+                CHECK(same == places && regions == 0);
+                CHECK(widest < 0.5f * screen::Params{}.consensus_px);
+            }
         }},
     });
 }
