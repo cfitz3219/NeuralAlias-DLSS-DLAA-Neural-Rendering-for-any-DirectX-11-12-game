@@ -119,6 +119,36 @@ float4 ps_map(float4 p : SV_Position) : SV_Target {
     if (fmod(abs(x * 0.7 + y * 0.3), 40.0) < 1.6) v += 0.1;
     return float4(v * 0.9, v * 1.1, v * 0.8, 1.0);
 }
+// The side-view fixture (--layered-scroll): a sky nothing can be measured in over three flat layers close in depth,
+// each art with flat stretches between, scrolling by themselves at 2, 5 and 14 px a frame (offset.y 0), or all at
+// 5 px, which is an ordinary pan (offset.y 1). offset.x: the frame; offset.zw: the picture's size. The picture is a
+// function of the interpolated place, so the viewport's sub-pixel shift moves it as it moves any drawn scene.
+struct SideVertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+SideVertex vs_side(uint id : SV_VertexID) {
+    SideVertex o;
+    const float2 c = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? 1.0 : -1.0);
+    o.pos = float4(c, 0.5, 1.0);
+    o.uv = float2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    return o;
+}
+struct SidePixel { float4 colour : SV_Target; float depth : SV_Depth; };
+SidePixel ps_side(SideVertex i) {
+    SidePixel o;
+    const float2 px = i.uv * offset.zw;
+    const float quarter = offset.w * 0.25;
+    o.colour = float4(0.59, 0.59, 0.59, 1.0);
+    o.depth = 1.0;
+    if (px.y < quarter) return o;
+    const int band = px.y < 2.0 * quarter ? 0 : px.y < 3.0 * quarter ? 1 : 2;
+    const float speed = offset.y > 0.5 ? 5.0 : band == 0 ? 2.0 : band == 1 ? 5.0 : 14.0;
+    const float X = px.x - speed * offset.x, Y = px.y;
+    float v = 0.235;
+    if (X - 192.0 * floor(X / 192.0) < 112.0)
+        v = 0.5 + 0.18 * sin(0.17 * X) + 0.14 * sin(0.11 * X + 0.13 * Y) + 0.12 * cos(0.07 * Y) + 0.05 * sin(0.09 * X - 0.21 * Y);
+    o.colour = float4(v, v, v, 1.0);
+    o.depth = 1.0 - (band == 0 ? 0.02 : band == 1 ? 0.03 : 0.045);
+    return o;
+}
 Texture2D<float4> native_lighting : register(t5);
 float4 ps_world_lighting(float4 p : SV_Position) : SV_Target { return native_lighting.Load(int3(p.xy,0)); }
 float4 ps_scene_variant(float4 p : SV_Position) : SV_Target { return float4(0.3, 0.6, 0.25, 1.0); }
@@ -330,6 +360,12 @@ struct Game {
     ComPtr<ID3D11PixelShader> ps_scene_main, ps_hud_main;
     // The x2 names fixture (--fg-x2-names*): a map panned `pan` pixels a frame and names drawn after the hand-over
     // that move with it (and the HUD panel that does not).
+    // The side-view fixture (--layered-scroll): 1 = layers scrolling by themselves, 2 = the same picture moved as one.
+    int side_view = 0, side_frame = 0;
+    ComPtr<ID3D11VertexShader> vs_side;
+    ComPtr<ID3D11PixelShader> ps_side;
+    ComPtr<ID3D11DepthStencilState> side_depth; // always passes and writes: the picture and its depth replace the objects'
+    ComPtr<ID3D11RasterizerState> side_rs;
     ComPtr<ID3D11PixelShader> ps_map;
     ComPtr<ID3D11RasterizerState> names_rs; // no culling, no scissor: the full-screen passes and the names are drawn
     bool names = false;
@@ -682,6 +718,25 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         } else c->Draw(4, 0);
         if (visibility) c->End(g.prefix_visibility.Get());
+    }
+    if (g.side_view && g.ps_side) { // the side-view fixture: one draw over the whole picture, colour and depth
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(c->Map(g.obj_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            const float o[4] = {float(g.side_frame), g.side_view == 2 ? 1.f : 0.f, float(g.w), float(g.h)};
+            std::memcpy(m.pData, o, 16);
+            c->Unmap(g.obj_cb.Get(), 0);
+        }
+        ID3D11Buffer* ob = g.obj_cb.Get();
+        c->PSSetConstantBuffers(1, 1, &ob);
+        c->OMSetDepthStencilState(g.side_depth.Get(), 0);
+        c->RSSetState(g.side_rs.Get());
+        c->VSSetShader(g.vs_side.Get(), nullptr, 0);
+        c->PSSetShader(g.ps_side.Get(), nullptr, 0);
+        c->Draw(4, 0);
+        c->OMSetDepthStencilState(nullptr, 0);
+        c->RSSetState(g.scene_rs ? g.scene_rs.Get() : nullptr);
+        c->VSSetShader(g.vs.Get(), nullptr, 0);
+        c->PSSetShader(g.ps_scene_main ? g.ps_scene_main.Get() : g.ps_scene.Get(), nullptr, 0);
     }
     if (g.overlays) {
         // Map overlays: depth test off, the scene depth still bound, into the scene picture (Hearts of Iron IV).
@@ -2834,12 +2889,15 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool world_mrt = referee_switches || !std::strcmp(arg1, "--world-mrt");
     const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
+    // Measured motion by region on a DX11 game with no camera (core/screen_motion.hpp "A guess only where the
+    // picture does not contradict it"): a side view of layers scrolling by themselves, then the same picture panned.
+    const bool layered_scroll = !std::strcmp(arg1, "--layered-scroll");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
     // counts delivered frames from its first call and asks for set-up inside that call.
     // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
     const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
     const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
-    const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start") ||
+    const bool camera_off_start = world_measured || replay_handoff || first_setup || layered_scroll || !std::strcmp(arg1, "--camera-off-start") ||
                                   !std::strcmp(arg1, "--camera-off-start-nvidia");
     // One presenter for both APIs, stage 3: live x2 on a DX11 game (proxy chain, native DLAA inputs,
     // HUD-free picture, presenter), 8-bit SDR or FP16 back buffer.
@@ -2923,7 +2981,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
     if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
+    if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post || layered_scroll) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
         unsigned fw = 0, fh = 0;
@@ -4082,6 +4140,63 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             nvidia_report();
             if (g_failed) std::printf("FAIL: %d first-set-up check(s) failed\n", g_failed);
             else std::printf("PASS: first-time set-up runs beside the game\n");
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
+        }
+        if (layered_scroll) {
+            const auto vs_code = Compile("vs_side", "vs_5_0"), ps_code = Compile("ps_side", "ps_5_0");
+            D3D11_DEPTH_STENCIL_DESC dd{};
+            dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            D3D11_RASTERIZER_DESC rd{};
+            rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+            expect(vs_code && ps_code &&
+                   SUCCEEDED(g.device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &g.vs_side)) &&
+                   SUCCEEDED(g.device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &g.ps_side)) &&
+                   SUCCEEDED(g.device->CreateDepthStencilState(&dd, &g.side_depth)) && SUCCEEDED(g.device->CreateRasterizerState(&rd, &g.side_rs)),
+                   "the side-view fixture's shaders and states");
+            struct Part { unsigned long long pairs, fitted, not_a_camera, follow_region, told_nothing; unsigned contradicting, speaking; };
+            // 40 frames to start and settle, then 40 counted.
+            const auto run = [&](int kind) {
+                g.side_view = kind;
+                na::j2::compute_flow::Stats a{};
+                for (int i = 0; i < 80; ++i) {
+                    if (i == 40) a = na::j2::compute_flow::GetStats();
+                    Pump();
+                    Scene(g.ctx.Get(), g, g.side_frame, false, false);
+                    Post(g.ctx.Get(), g, true);
+                    g.swap->Present(0, 0);
+                    ++g.side_frame;
+                }
+                const auto b = na::j2::compute_flow::GetStats();
+                return Part{b.total_sum_pairs - a.total_sum_pairs, b.screen_valid - a.screen_valid, b.screen_pairs_not_one - a.screen_pairs_not_one,
+                            b.total_sum[3] - a.total_sum[3], b.total_sum[6] - a.total_sum[6], b.screen_tiles_out, b.screen_tiles_speak};
+            };
+            const double picture = double(g.w) * double(g.h), sky = picture / 4.0;
+            const auto say = [&](const char* name, const Part& p) {
+                const double n = double((std::max)(p.pairs, 1ull));
+                std::printf("DX11 layered scroll, %s: pairs counted=%llu, screen motion fitted on %llu, not a camera's movement on %llu | per pair: "
+                            "%.0f pixels told nothing (the sky is %.0f), %.0f follow their own region | last pair: regions contradicting=%u speaking=%u\n",
+                            name, p.pairs, p.fitted, p.not_a_camera, double(p.told_nothing) / n, sky, double(p.follow_region) / n, p.contradicting, p.speaking);
+            };
+            const Part layers = run(1);
+            say("layers at 2, 5 and 14 px", layers);
+            const Part pan = run(2);
+            say("the same picture panned 5 px (control)", pan);
+            char wide[8192]{};
+            na::native_d3d11::FormatStatus(wide, sizeof wide);
+            std::printf("DX11 layered scroll: calls=%llu delivered=%llu | %s\n", static_cast<unsigned long long>(g_seen.calls),
+                        static_cast<unsigned long long>(evaluations), wide);
+            expect(evaluations >= 150, "DLAA is delivered through both parts");
+            expect(g_seen.without_camera == g_seen.calls && g_seen.camera_leak == 0, "no camera was used");
+            expect(layers.pairs >= 30 && pan.pairs >= 30, "motion was measured on the counted pairs of both parts");
+            expect(layers.not_a_camera * 10 >= layers.pairs * 9, "layers scrolling by themselves: the fit is not taken for a camera's movement");
+            expect(double(layers.told_nothing) >= 0.9 * sky * double(layers.pairs) && double(layers.told_nothing) <= 1.25 * sky * double(layers.pairs),
+                   "the sky is told nothing, and little else is");
+            expect(layers.follow_region > 0, "flat stretches inside a layer follow their own region");
+            expect(pan.not_a_camera == 0 && pan.told_nothing * 100 <= static_cast<unsigned long long>(picture) * pan.pairs && pan.follow_region == 0,
+                   "the same picture panned as one stays a camera's movement: nothing is withheld");
+            DeleteFileW(ini.c_str());
+            std::printf(g_failed ? "FAIL: %d layered-scroll check(s) failed\n" : "PASS: measured motion by region on the native DX11 route\n", g_failed);
             std::fflush(stdout);
             ExitProcess(g_failed ? 1u : 0u);
         }

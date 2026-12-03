@@ -602,6 +602,9 @@ if(TARGET host_native11)
     set_tests_properties(host_native11_dlaa_automatic_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_dlaa_camera_off_start_test COMMAND native11_dlaa_test --camera-off-start)
     add_test(NAME host_native11_replay_handoff_test COMMAND native11_dlaa_test --replay-handoff)
+    # Measured motion by region on a DX11 game with no camera: layers scrolling by themselves, then an ordinary pan.
+    add_test(NAME host_native11_layered_scroll_test COMMAND native11_dlaa_test --layered-scroll)
+    set_tests_properties(host_native11_layered_scroll_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     set_tests_properties(host_native11_replay_handoff_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     # DLSS Quality / Performance on the native DX11 route: coarse shading on the scene draws (NVAPI), the shared
     # fold pass, DLAA on screen until the level is ready, then back to DLAA.

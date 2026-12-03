@@ -677,12 +677,12 @@ Stats GetStats(){na::nr::native::Maintain();std::lock_guard<std::mutex> lock(mut
 void DescribeStats(const Stats& s,char* text,size_t capacity){
     if(!text || !capacity)return;
     if(s.total_mode){ // no camera: the picture pair is measured, nothing is "accepted" against a camera
-        const double all=double(s.total_sum[0]+s.total_sum[1]+s.total_sum[2]+s.total_sum[4]+s.total_sum[5]+s.total_sum[7]);
+        const double all=double(s.total_sum[0]+s.total_sum[1]+s.total_sum[2]+s.total_sum[3]+s.total_sum[4]+s.total_sum[5]+s.total_sum[6]+s.total_sum[7]); // 3: follows its own region; 6: told nothing (screen_motion.hpp "A guess only where the picture does not contradict it")
         if(!s.total_sum_pairs || all<=0){std::snprintf(text,capacity,"Measured motion (no camera): %llu pictures taken, %llu pairs measured. Waiting for the first completed pair. %s",
             (unsigned long long)s.total_frames,(unsigned long long)s.total_pairs,s.reason);return;}
-        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
+        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% following their own region's, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
             (unsigned long long)s.total_sum_pairs,100.0*double(s.total_sum[0]+s.total_sum[7])/all,100.0*double(s.total_sum[0])/all,100.0*double(s.total_sum[7])/all,
-            100.0*double(s.total_sum[2]+s.total_sum[4]+s.total_sum[5])/all,100.0*double(s.total_sum[1])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
+            100.0*double(s.total_sum[2]+s.total_sum[4]+s.total_sum[5])/all,100.0*double(s.total_sum[3])/all,100.0*double(s.total_sum[1]+s.total_sum[6])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
     if(!s.submitted || s.submit_age_ms>2000){std::snprintf(text,capacity,"AMD flow: no new submission%s. %s Frames submitted %llu, paired %llu, skipped %llu.",
         s.submitted?" recently":" yet",s.reason,(unsigned long long)s.submitted,(unsigned long long)s.submitted_pairs,(unsigned long long)(s.busy+s.unavailable));return;}
     if(!s.samples || !s.total){std::snprintf(text,capacity,"AMD flow: frames submitting. Paired %llu / %llu, skipped %llu. Waiting for a completed pixel sample.",
