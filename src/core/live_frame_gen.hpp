@@ -75,6 +75,19 @@ inline uint32_t ModelToAskWhenTurnedOn(uint32_t generated, uint32_t stored_model
 // keeps running and the menu says why) or while the store is still being written.
 enum class ModelStep { Wait, Remake, Drop };
 inline ModelStep NextModelStep(bool store_pending, bool store_ok) { return store_pending ? ModelStep::Wait : store_ok ? ModelStep::Remake : ModelStep::Drop; }
+// What the menu and the log may say about a model change (Sol's audit 2026-12-03: "applied" was said the moment the
+// request was stored and the old feature released, before the replacement had made one picture). A stored request
+// is its own state; "applied" is said only once the replacement has generated a picture, or when Frame Generation
+// is off and nothing is waiting to be made (the next start uses the request).
+constexpr uint32_t kModelStateNone = 0, kModelStateChanging = 1, kModelStateApplied = 2, kModelStateRefused = 3, kModelStateStored = 4;
+inline uint32_t ModelStateOnceStored(bool fg_enabled) { return fg_enabled ? kModelStateStored : kModelStateApplied; }
+// Each frame while a request is stored. generated_now / generated_then: pictures generated in total, now and when
+// the request was stored.
+inline uint32_t NextModelState(uint32_t state, bool fg_enabled, uint64_t generated_now, uint64_t generated_then)
+{
+    if (state != kModelStateStored) return state;
+    return generated_now > generated_then || !fg_enabled ? kModelStateApplied : kModelStateStored;
+}
 
 // ---- Who presents ----------------------------------------------------------------------------
 // With Frame Generation off the game's own thread presents each frame, one Present per game

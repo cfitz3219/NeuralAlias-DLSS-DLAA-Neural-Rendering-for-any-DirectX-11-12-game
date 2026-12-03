@@ -2135,6 +2135,7 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
 void SetReleaseViewHookForTests(void (*hook)()) { g_release_view_hook.store(hook); }
 
 void SetBackgroundThreadInit(void (*init)()) { g_thread_init.store(init, std::memory_order_release); }
+void BackgroundThreadInit() { if (auto init = g_thread_init.load(std::memory_order_acquire)) init(); }
 void SetInlineForTests(bool inline_work) { g_inline_for_tests.store(inline_work, std::memory_order_relaxed); }
 
 bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)

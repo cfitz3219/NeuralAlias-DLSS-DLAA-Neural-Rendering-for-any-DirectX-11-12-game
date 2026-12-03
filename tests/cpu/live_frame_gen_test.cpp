@@ -409,4 +409,17 @@ int main() { return test::run({
         CHECK(ModelToAskWhenTurnedOn(0, kModelNotChosen, true) == kModelNotChosen); // Off asks nothing
         CHECK(ModelToAskWhenTurnedOn(1, kModelNotChosen, false) == kModelNotChosen); // FSR 3.1 has no NVIDIA model
     }},
+    {"a stored model request is not called applied before the replacement generates a picture", [] {
+        using namespace na::fglive;
+        // Frame Generation on: stored, not applied.
+        CHECK(ModelStateOnceStored(true) == kModelStateStored);
+        CHECK(NextModelState(kModelStateStored, true, 500, 500) == kModelStateStored); // being made, or the menu is open: nothing new yet
+        CHECK(NextModelState(kModelStateStored, true, 501, 500) == kModelStateApplied); // its first picture
+        // Off: nothing is waiting to be made; the next start uses the request.
+        CHECK(ModelStateOnceStored(false) == kModelStateApplied);
+        CHECK(NextModelState(kModelStateStored, false, 500, 500) == kModelStateApplied); // turned off while it was made
+        // Every other state is left alone, whatever was generated.
+        for (uint32_t st : {kModelStateNone, kModelStateChanging, kModelStateApplied, kModelStateRefused})
+            CHECK(NextModelState(st, true, 900, 500) == st);
+    }},
 }); }

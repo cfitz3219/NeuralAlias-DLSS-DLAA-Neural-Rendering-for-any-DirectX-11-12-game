@@ -3194,8 +3194,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             }
         }).detach();
         if (fg_model_case) {
-            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until it is applied;
-            // 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until its request is stored
+            // (state 4: stored, the replacement not generating yet) or already applied (state 2: the replacement
+            // has generated a picture); 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            // The longest frame is taken over EVERY frame from the request on (phases 1 to 3), not only phase 3:
+            // wherever the replacement is made, no frame may wait for it.
             int phase = 0, phase_frame = 0;
             uint64_t shown_at_change = 0, shown_before_change = 0;
             ULONGLONG worst_after = 0, worst_before = 0;
@@ -3223,9 +3226,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         phase = 1; phase_frame = frame;
                     }
                 } else if (phase == 1) {
-                    if (model.state == 2) { std::printf("  frame %d: model applied (%d frames after it was asked for)\n", frame, frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                    worst_after = (std::max)(worst_after, took);
+                    if (model.state == 2 || model.state == na::fglive::kModelStateStored) { std::printf("  frame %d: model request %s (%d frames after it was asked for)\n", frame, model.state == 2 ? "applied, the replacement generates" : "stored, the replacement not generating yet", frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
                     else if (model.state == 3 || frame - phase_frame > 900) { std::printf("  frame %d: model not applied, state=%u why=\"%s\"\n", frame, model.state, model.why); break; }
                 } else if (phase == 2) {
+                    worst_after = (std::max)(worst_after, took);
                     if (frame - phase_frame >= 240) { na::overlay::SetOpen(false); std::printf("  frame %d: Home menu closed\n", frame); phase = 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
                 } else if (phase == 3) {
                     worst_after = (std::max)(worst_after, took);
@@ -3245,9 +3250,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         static_cast<unsigned long long>(shown_at_change), static_cast<unsigned long long>(pr.generated_shown),
                         worst_before, worst_after, failures_hr, model.state, fs.reason, lv.waiting);
             expect(shown_before_change >= 60, "x3 ran before the model change");
-            expect(model.state == 2, "the model change was applied with no restart");
+            expect(model.state == 2, "the model change was applied with no restart (said only once the replacement generates)");
             expect(phase == 4, "Frame Generation runs again after the model change (200 more generated pictures)");
-            expect(worst_after < 1000, "no frame stalls after the model change");
+            expect(worst_after < 1000, "no frame stalls from the model request on");
             expect(failures_hr == 0, "every Present the game makes succeeds");
             expect(pr.device_hr == S_OK, "no device removal");
             DeleteFileW(ini.c_str());

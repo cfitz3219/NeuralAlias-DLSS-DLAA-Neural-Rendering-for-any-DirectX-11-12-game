@@ -260,6 +260,8 @@ Prepared WaitPrepared(const EvalDesc& d, double* waited_ms = nullptr);
 void CancelPrepared();
 // Called first on each background thread of the backend (the host marks the thread's D3D12 work as its own).
 void SetBackgroundThreadInit(void (*init)());
+// The same for a background thread of another module that calls into NVIDIA's runtime (Frame Generation's creation).
+void BackgroundThreadInit();
 // The last off-frame creation: how long NVIDIA took (CPU) and for which size.
 struct PrepareStats {
     uint64_t made = 0, failed = 0, adopted = 0, cancelled = 0; double last_ms = 0, longest_ms = 0; uint32_t w = 0, h = 0;

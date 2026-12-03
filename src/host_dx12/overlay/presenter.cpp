@@ -716,6 +716,21 @@ bool video_memory(ID3D12Device* d, uint64_t* budget, uint64_t* usage)
 // "Frame Gen Models": a change waits here until its request is stored, then the feature is made again.
 std::atomic<uint32_t> g_model_remake{0};  // 1: a model change is waiting to be applied
 std::atomic<uint32_t> g_model_state{0};   // FrameGenModel::state
+std::atomic<uint64_t> g_model_generated_then{0}, g_model_stored_at{0}; // pictures generated in total / the tick when the request was stored
+// The request is stored and the old feature (if there was one) is gone. "Applied" is not said here: with Frame
+// Generation on it is said by the frame on which the replacement has generated its first picture.
+void model_request_stored(const char* how)
+{
+    const uint32_t m = na::settings::Get().fg_model.load();
+    const bool on = na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0;
+    g_model_remake.store(0, std::memory_order_release);
+    g_model_generated_then.store(fg::GeneratedCount());
+    g_model_stored_at.store(GetTickCount64());
+    g_model_state.store(na::fglive::ModelStateOnceStored(on));
+    na::eventlog::Emit("fg_model", "request stored: %s (NVIDIA's model %c) asked for this game; %s. %s", na::fglive::ModelLabel(m), na::fglive::ModelLetter(m), how,
+                       on ? "NOT yet applied: that is said when the replacement has generated its first picture"
+                          : "Frame Generation is off: its next start uses the request");
+}
 // What happens to a waiting model change this frame (the request is stored on another thread).
 na::fglive::ModelStep model_step()
 {
@@ -1609,6 +1624,7 @@ FrameGenModel GetFrameGenModel()
     m.chosen = na::fglive::ModelFromStored(na::settings::Get().fg_model.load());
     m.state = g_model_state.load();
     if (m.state == 1) snprintf(m.why, sizeof m.why, "Changing the Frame Generation model.");
+    else if (m.state == na::fglive::kModelStateStored) snprintf(m.why, sizeof m.why, "Model chosen. Frame Generation is being made again with it; real frames are shown meanwhile.");
     else if (m.state == 3) {
         const auto ps = na::fg::preset::GetStatus();
         snprintf(m.why, sizeof m.why, !ps.available ? "The model could not be changed: the graphics driver's settings could not be opened."
@@ -2020,11 +2036,8 @@ HRESULT Present(const PresentArgs& a)
                 g_model_state.store(3);
                 na::eventlog::Emit("fg_model", "not applied: the request could not be stored (available=%u result=%d); the model in use stays", ps.available ? 1u : 0u, ps.result);
             } else if (step == na::fglive::ModelStep::Remake) {
-                if (!ready) { // nothing made yet: the feature is created with the stored request anyway
-                    g_model_remake.store(0, std::memory_order_release);
-                    g_model_state.store(2);
-                    na::eventlog::Emit("fg_model", "request stored before Frame Generation was made: it is created with it");
-                } else model_now = fg_on;
+                if (!ready) model_request_stored("nothing of Frame Generation is made yet, so it is created with the request"); // nothing to release first
+                else model_now = fg_on;
             }
         }
         const bool regrow = fg_on && ready && (model_now || na::fglive::TexturesNeedRemake(live_wanted(), c->live_interps));
@@ -2070,14 +2083,24 @@ HRESULT Present(const PresentArgs& a)
                 const auto lv_before = g_model_remake.load(std::memory_order_acquire);
                 release_live_locked(*c, regrow ? (model_now ? "another model was chosen" : "another count was chosen") : family_switch ? "DLSS or FSR 3.1 was chosen" : nullptr);
                 c->live_off_since = 0;
-                if (lv_before && model_step() == na::fglive::ModelStep::Remake) { // Off counts too: the feature is gone, the next one uses the request
-                    g_model_remake.store(0, std::memory_order_release);
-                    g_model_state.store(2);
-                    const uint32_t m = na::settings::Get().fg_model.load();
-                    na::eventlog::Emit("fg_model", "applied with no restart: %s (NVIDIA's model %c) asked for this game; Frame Generation's feature released and made again. "
+                if (lv_before && model_step() == na::fglive::ModelStep::Remake) // Off counts too: the feature is gone, the next one uses the request
+                    model_request_stored("the previous feature is released; the replacement is made beside the game while real frames are shown");
+            }
+        }
+        if (g_model_state.load() == na::fglive::kModelStateStored) { // stored is not applied: wait for the replacement's first picture
+            const uint64_t made = fg::GeneratedCount(), then = g_model_generated_then.load();
+            const na::settings::Settings& ms = na::settings::Get();
+            const bool on = ms.fg_enabled.load(std::memory_order_relaxed) != 0;
+            if (na::fglive::NextModelState(na::fglive::kModelStateStored, on, made, then) == na::fglive::kModelStateApplied) {
+                g_model_state.store(na::fglive::kModelStateApplied);
+                const uint32_t m = ms.fg_model.load();
+                if (made > then)
+                    na::eventlog::Emit("fg_model", "applied with no restart: %s (NVIDIA's model %c); the replacement generated its first picture %llu ms after the request was stored. "
                                        "Which model NVIDIA's runtime runs cannot be read back: compare 'Frame Generation ms' in the log before and after.",
+                                       na::fglive::ModelLabel(m), na::fglive::ModelLetter(m), static_cast<unsigned long long>(GetTickCount64() - g_model_stored_at.load()));
+                else
+                    na::eventlog::Emit("fg_model", "Frame Generation was turned off before the replacement generated a picture: its next start uses %s (NVIDIA's model %c)",
                                        na::fglive::ModelLabel(m), na::fglive::ModelLetter(m));
-                }
             }
         }
         if (!ready) fg_on = false; // nothing to generate with yet
@@ -2693,6 +2716,8 @@ bool Shutdown(uint32_t timeout_ms)
     }
     if (ok) {
         fg::Shutdown();
+        // NVIDIA may still be making the feature beside the game: its runtime is not let go under that call.
+        if (!fg::WaitIdle(timeout_ms ? timeout_ms : 6000)) ok = false;
         g_proxied.store(0, std::memory_order_relaxed);
         g_thread_mode.store(0, std::memory_order_relaxed);
     }

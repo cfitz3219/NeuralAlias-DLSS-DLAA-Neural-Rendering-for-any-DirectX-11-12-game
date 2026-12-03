@@ -660,6 +660,9 @@ int main(int argc, char** argv)
         ID3D12Resource* op[kOut] = {outs[0].Get(), outs[1].Get()};
         lb.list->EndQuery(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         const uint32_t n = na::fg::Generate(lb.list.Get(), d.device.Get(), f, op, mult - 1 < kOut ? mult - 1 : kOut);
+        // NVIDIA's feature is made beside the caller (frame_gen.cpp). This tool replays a fixed list of frames with no
+        // clock, so it waits here: as before, exactly the frame that asked for a new feature goes without a picture.
+        na::fg::WaitIdle(30000);
         // NA_FG_STEADY=1: Astra's still-area steadying (fg/steady_pass), as the live presenter runs it: on the
         // generated picture, with the previous and current back buffers and the motion in render pixels.
         // Route B (mode 5) uses the module's prepared motion (filled, no dead zone) exactly as live does.
