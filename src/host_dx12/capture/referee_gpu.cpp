@@ -115,6 +115,10 @@ struct State {
     } geometry;
     // What kind of frames this game shows (core/referee_kind.hpp): read from every sample, both APIs.
     FrameKind kind;
+    // referee/coverage-trial: the classes the last scene of each route had proved, for the scene after it on
+    // the same swap chain (CoverageTrial::Carry).
+    uint32_t coverage_carry[2]{};
+    const void* coverage_carry_source[2]{};
     std::atomic<uint32_t> kind_traits{0};
     ULONGLONG kind_logged_at = 0;
     struct JitterControl {
@@ -204,6 +208,17 @@ State& g = *new State; // never destroyed: its D3D12 objects must not be release
 unsigned jitter_index(shadow::Path path)
 {
     return path == shadow::Path::Native11 ? 0 : 1;
+}
+
+// referee/coverage-trial: what this route's scene had proved is noted before its control is given up.
+void remember_coverage(unsigned index)
+{
+    const auto& control = g.jitter_controls[index];
+    if (!control.source) return;
+    const uint32_t kept = control.coverage.KeptMask();
+    if (!kept && g.coverage_carry_source[index] == control.source) return; // an empty scene in between forgets nothing
+    g.coverage_carry[index] = kept;
+    g.coverage_carry_source[index] = control.source;
 }
 
 void publish_jitter(unsigned index)
@@ -731,10 +746,18 @@ void collect_sample()
                 const unsigned index = jitter_index(scene.placement.path);
                 auto& control = g.jitter_controls[index];
                 if (control.source != g.swapchain || !same_jitter_scene(control.scene, scene)) {
-                    // A result belongs to the scene that supplied its evidence.
+                    // A result belongs to the scene that supplied its evidence. The classes of draws it had
+                    // proved go with the game picture to the next scene, on probation.
+                    remember_coverage(index);
                     control = {};
                     control.source = g.swapchain;
                     control.scene = scene;
+                    if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index]) {
+                        control.coverage.Carry(g.coverage_carry[index]);
+                        g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
+                        na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch carried_mask=0x%02x why=\"%s\"",
+                            index == 0 ? "native11" : "dx12", control.coverage.Carried(), control.coverage.Why());
+                    }
                     publish_jitter(index);
                 }
                 control.ordinal = g.main_ordinal;
@@ -1301,6 +1324,7 @@ bool Wanted()
     if (!enabled()) {
         if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
+            for (unsigned i = 0; i < g.jitter_controls.size(); ++i) remember_coverage(i);
             g.jitter_controls = {};
             g.jitter_active.store(0, std::memory_order_release);
             g.still_meshes_active.store(0, std::memory_order_release);
@@ -1722,6 +1746,8 @@ void InvalidatePresentation(const void* swapchain)
     std::lock_guard<std::mutex> lock(g.m);
     for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
         if (g.jitter_controls[i].source == swapchain) { g.jitter_controls[i] = {}; publish_jitter(i); }
+        // The swap chain is gone: nothing of it is carried to another one.
+        if (i < 2 && g.coverage_carry_source[i] == swapchain) { g.coverage_carry_source[i] = nullptr; g.coverage_carry[i] = 0; }
     }
     if (g.trial_source == swapchain) {
         g.trial_source = nullptr;

@@ -104,5 +104,45 @@ int main()
             t.Observe(high, 5000);
             CHECK(t.TrialClass() == int(LeftClass::Other));
         }},
+        {"a new scene starts with the classes the scene before it had proved, on probation", [] {
+            // The scene before: OwnViewport proved.
+            CoverageTrial before;
+            const auto high = W(.025f, {{LeftClass::OwnViewport, 400}});
+            before.Observe(high, 0); before.Observe(high, 5000);
+            before.Observe(W(.004f, {}), 10000); before.Observe(W(.004f, {}), 15000); before.Observe(W(.004f, {}), 20000);
+            CHECK(before.KeptMask() == 1u << unsigned(LeftClass::OwnViewport));
+            // The next scene (another level, DLAA off and on): moved from its first frame, no second trial.
+            CoverageTrial next;
+            next.Carry(before.KeptMask());
+            CHECK(next.MoveMask() == before.KeptMask() && next.Carried() == before.KeptMask() && next.TrialClass() < 0);
+            CHECK(!next.Observe(W(.003f, {}), 0));
+            CHECK(!next.Observe(W(.003f, {}), 5000));
+            CHECK(next.Carried() == 0 && next.KeptMask() == before.KeptMask()); // probation over, kept
+            // Black long after probation is the dropout watch's matter, not a reason to drop the class here.
+            CHECK(!next.Observe(W(.003f, {}, 2.f, 9.f), 10000));
+            CHECK(next.KeptMask() == before.KeptMask());
+        }},
+        {"carried classes that bring black in the new scene are put back and proved afresh", [] {
+            CoverageTrial t;
+            const uint32_t mask = (1u << unsigned(LeftClass::OwnViewport)) | (1u << unsigned(LeftClass::Deferred));
+            t.Carry(mask);
+            CHECK(t.MoveMask() == mask);
+            // A window that could not be judged does not use up probation.
+            auto unjudged = W(.003f, {}); unjudged.judged = false;
+            for (int i = 0; i < 5; ++i) CHECK(!t.Observe(unjudged, 1000 * i));
+            CHECK(t.Carried() == mask);
+            CHECK(t.Observe(W(.02f, {{LeftClass::OwnViewport, 400}}, 1.f, 0.f), 6000));
+            CHECK(t.MoveMask() == 0 && t.Carried() == 0);
+            CHECK(t.VerdictOf(unsigned(LeftClass::OwnViewport)) == CoverageTrial::Verdict::Unknown);
+            // Not "put back for five minutes": the ordinary trial may take the class up at once.
+            const auto high = W(.02f, {{LeftClass::OwnViewport, 400}});
+            t.Observe(high, 7000); t.Observe(high, 12000);
+            CHECK(t.TrialClass() == int(LeftClass::OwnViewport));
+        }},
+        {"nothing proved, nothing carried", [] {
+            CoverageTrial t;
+            t.Carry(0);
+            CHECK(t.MoveMask() == 0 && t.Carried() == 0 && !t.Observe(W(.003f, {}, 2.f, 9.f), 0));
+        }},
     });
 }

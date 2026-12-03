@@ -63,6 +63,29 @@ public:
         if (trial_ >= 0) m |= 1u << unsigned(trial_);
         return m;
     }
+    // Kept classes only (not the one on trial).
+    uint32_t KeptMask() const
+    {
+        uint32_t m = 0;
+        for (unsigned c = 0; c < kLeftClasses; ++c) if (verdict_[c] == Verdict::Move) m |= 1u << c;
+        return m;
+    }
+    // A new scene of the same game picture (another level of the game, DLAA switched off and on, a change the
+    // scene's identity does not survive) starts with the classes the scene before it had proved, instead of
+    // with nothing: before, the proof was dropped with the scene and the noise it had removed came back until
+    // every class had been tried again. Carried classes are on probation for kCarryWindows windows: black
+    // (which the earlier scene did not have with them moved) puts all of them back to "not tried", and the
+    // ordinary trial then proves each one afresh.
+    static constexpr unsigned kCarryWindows = 2;
+    void Carry(uint32_t kept_mask)
+    {
+        carried_ = 0;
+        for (unsigned c = 0; c < kLeftClasses; ++c)
+            if (((kept_mask >> c) & 1u) && verdict_[c] == Verdict::Unknown) { verdict_[c] = Verdict::Move; carried_ |= 1u << c; }
+        probation_ = carried_ ? kCarryWindows : 0;
+        if (carried_) why_ = "classes the scene before this one had proved are kept on the sample, on probation";
+    }
+    uint32_t Carried() const { return carried_; }
     int TrialClass() const { return trial_; }
     Verdict VerdictOf(unsigned c) const { return c < kLeftClasses ? verdict_[c] : Verdict::Unknown; }
     // The jitter trial saw the same edges vibrate twice: try at the next window even with one window above.
@@ -83,6 +106,20 @@ public:
     {
         for (unsigned c = 0; c < kLeftClasses; ++c)
             if (verdict_[c] == Verdict::Still && now_ms >= still_until_[c]) verdict_[c] = Verdict::Unknown;
+        if (probation_) {
+            // No baseline of this scene yet: any black counts (the dropout watch owns black that was there before).
+            if (w.black_events >= .5f || w.black_cells >= 3.f) {
+                for (unsigned c = 0; c < kLeftClasses; ++c) if ((carried_ >> c) & 1u) verdict_[c] = Verdict::Unknown;
+                std::snprintf(why_buf_, sizeof why_buf_, "classes carried from the scene before (mask 0x%02x) put back: surfaces dropped to black "
+                              "or stayed black in this scene (onsets/returns %.2f a pair, lasting black cells %.2f); each is tried afresh",
+                              carried_, w.black_events, w.black_cells);
+                why_ = why_buf_;
+                carried_ = 0;
+                probation_ = 0;
+                return true;
+            }
+            if (w.judged && !--probation_) carried_ = 0;
+        }
         switch (phase_) {
         case Phase::Watch: {
             if (!w.judged) return false;
@@ -197,7 +234,8 @@ private:
     int trial_ = -1, last_class_ = -1;
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
     uint64_t decisions_ = 0;
-    uint32_t avoided_ = 0;
+    uint32_t avoided_ = 0, carried_ = 0;
+    unsigned probation_ = 0;
     unsigned high_ = 0, measured_n_ = 0;
     float high_sum_ = 0, black_ev_sum_ = 0, black_cells_sum_ = 0;
     float base_share_ = 0, base_black_events_ = 0, base_black_cells_ = 0;
