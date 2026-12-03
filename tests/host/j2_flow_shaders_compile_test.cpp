@@ -11,22 +11,21 @@
 #include <cstdio>
 #include <cstring>
 
+#include "host_dx12/j2/flow_shader_entries.hpp"
 #include "host_dx12/j2/flow_shaders.hpp"
 #include "host_dx12/j2/replay_motion_shader.hpp"
 
 int main()
 {
-    // The frame-candidates programs are a second source (kCandidateShader): its registers hold other kinds of resource.
+    // The list the build step compiles and compute_flow uses (flow_shader_entries.hpp): one list, so a program
+    // cannot be compiled here and forgotten there.
     struct Entry { const char* name; const char* source; size_t size; };
-    static const Entry kEntries[] = {
-        {"encode", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},       {"accept", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},
-        {"measure", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},      {"cut_state", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},
-        {"fit_sample", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},   {"fit_accum", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},
-        {"fit_solve", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},
-        {"cut_show", na::j2::kFlowShader, sizeof na::j2::kFlowShader - 1},     {"cand_clear", na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1},
-        {"cand_count", na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1}, {"cand_pick", na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1},
-        {"cand_apply", na::j2::kCandidateShader, sizeof na::j2::kCandidateShader - 1},
-    };
+    Entry kEntries[sizeof na::j2::kFlowEntries / sizeof na::j2::kFlowEntries[0]]{};
+    for (size_t i = 0; i < sizeof kEntries / sizeof kEntries[0]; ++i) {
+        const na::j2::FlowEntry& f = na::j2::kFlowEntries[i];
+        kEntries[i] = {f.name, f.source ? na::j2::kCandidateShader : na::j2::kFlowShader,
+                       f.source ? sizeof na::j2::kCandidateShader - 1 : sizeof na::j2::kFlowShader - 1};
+    }
     int failures = 0;
     for (const Entry& e : kEntries) {
         const char* entry = e.name;

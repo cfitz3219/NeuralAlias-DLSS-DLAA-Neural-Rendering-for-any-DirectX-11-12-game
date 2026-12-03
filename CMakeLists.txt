@@ -226,6 +226,21 @@ if(NA_HAVE_FFX_FLOW)
   add_dependencies(host_ffx_flow ffx_flow_shaders)
 endif()
 
+# The motion programs (src/host_dx12/j2/flow_shaders.hpp) are compiled here, when the program is
+# built, by a small tool, and used as bytes (flow_shader_entries.hpp says why: 2 to 6 s of every
+# first-time set-up went into compiling them while a game ran). The result stays in the build folder.
+add_executable(na_flow_shader_gen tools/flow_shader_gen.cpp)
+target_link_libraries(na_flow_shader_gen PRIVATE abundance_options d3dcompiler)
+set(NA_FLOW_BUILT "${CMAKE_BINARY_DIR}/generated/j2_flow/flow_programs_built.inc")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/j2_flow")
+add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
+  COMMAND na_flow_shader_gen "${NA_FLOW_BUILT}"
+  DEPENDS na_flow_shader_gen "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shaders.hpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/flow_shader_entries.hpp"
+  COMMENT "Compiling the motion programs (flow_shaders.hpp)"
+  VERBATIM)
+add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
+
 # ---------------------------------------------------------------- host_dx12
 # The in-game host. These modules reference each other freely (overlay <->
 # ngx_observe <-> nr/fg/motion <-> latency <-> tlou1), so they form one library.
@@ -291,6 +306,8 @@ add_library(host_dx12 STATIC
   src/host_dx12/host_boot/host_boot.cpp
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp)
+target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_flow")
+add_dependencies(host_dx12 flow_programs_built)
 if(NA_GAME_ADAPTER_LIB)
   target_link_libraries(host_dx12 PUBLIC "${NA_GAME_ADAPTER_LIB}")
   message(STATUS "Game adapter: ${NA_GAME_ADAPTER_LIB}")
