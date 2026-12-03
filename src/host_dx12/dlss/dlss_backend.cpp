@@ -21,6 +21,7 @@
 #include <array>
 #include <string>
 #include <algorithm>
+#include <optional>
 
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -270,6 +271,8 @@ std::atomic<bool> g_facts_known{false}, g_card_nvidia{false}, g_card_software{fa
 std::atomic<bool> g_family_failed[2]{};         // a family that did not start in this run (not offered again)
 std::atomic<bool> g_choice_here{false};         // our own DLSS or FSR is what runs (not a game's own runtime)
 std::atomic<bool> g_switch_pending{false};
+std::atomic<bool> g_switch_committing{false};
+std::mutex g_switch_request_m;
 std::atomic<uint64_t> g_switch_asked_ms{0};
 // WHY log of a switch (2026-12-03, RTX fixture: a switch that took long did not say which step took it).
 std::atomic<uint64_t> g_switch_began_ms{0};      // when the player asked (g_switch_asked_ms restarts once NVIDIA's runtime is ready)
@@ -1185,7 +1188,8 @@ bool Attach(ID3D12Device* device, const Api& api)
 bool UsingFsr316() { return fsr_selected.load(std::memory_order_acquire); }
 bool Fsr316GenerationAvailable() { return fsr_generation.load(std::memory_order_acquire); }
 
-bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
+static bool init_own(ID3D12Device* device, const wchar_t* data_path,
+                     std::optional<na::upscaler::Family> switch_family = std::nullopt)
 {
     std::lock_guard<std::recursive_mutex> life(g_life_m);
     {
@@ -1196,7 +1200,7 @@ bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
     g_start_taken_ahead.store(false, std::memory_order_release);
     // The family: the player's choice where this card and this install allow it, otherwise the one they allow.
     const na::upscaler::Facts facts = read_facts(device);
-    const na::upscaler::Family wanted = na::upscaler::FromStored(g_wanted.load(std::memory_order_acquire));
+    const auto wanted = switch_family.value_or(na::upscaler::FromStored(g_wanted.load(std::memory_order_acquire)));
     const bool use_fsr = na::upscaler::Use(wanted, facts) == na::upscaler::Family::Fsr;
     na::eventlog::Emit("upscaler", "start: %s (asked for %s; card=%s, FSR 3.1 files %s)", use_fsr ? "FSR 3.1" : "DLSS", na::upscaler::Name(wanted),
                        facts.software_card ? "software" : facts.nvidia_card ? "NVIDIA" : "not NVIDIA", facts.fsr_installed ? "installed" : "not installed");
@@ -1268,6 +1272,11 @@ bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
     set_reason(g.caps.reason, "This build cannot start DLSS on its own (NVIDIA NGX library not included).");
     return false;
 #endif
+}
+
+bool InitOwn(ID3D12Device* device, const wchar_t* data_path)
+{
+    return init_own(device, data_path);
 }
 
 void Shutdown()
@@ -1497,9 +1506,8 @@ static bool dispatch_ngx_locked(void* handle, ID3D12GraphicsCommandList* list, c
 #endif
 
 // ---- DLSS | FSR 3.1: the switch with no restart ------------------------------------------------
-void SetUpscalerWanted(na::upscaler::Family family)
+static void notice_switch_request(na::upscaler::Family family)
 {
-    g_wanted.store(na::upscaler::ToStored(family), std::memory_order_release);
     if (!g_choice_here.load(std::memory_order_acquire) || !g_facts_known.load(std::memory_order_acquire)) {
         g_switch_pending.store(false, std::memory_order_release); // not started (InitOwn reads the choice) or a game's own runtime
         return;
@@ -1514,6 +1522,12 @@ void SetUpscalerWanted(na::upscaler::Family family)
                            na::upscaler::Name(now), na::upscaler::Name(family), na::upscaler::Name(now));
     }
     g_switch_pending.store(change, std::memory_order_release);
+}
+void SetUpscalerWanted(na::upscaler::Family family)
+{
+    std::lock_guard<std::mutex> request(g_switch_request_m);
+    g_wanted.store(na::upscaler::ToStored(family), std::memory_order_release);
+    if (!g_switch_committing.load(std::memory_order_acquire)) notice_switch_request(family);
 }
 bool UpscalerSwitchPending() { return g_switch_pending.load(std::memory_order_acquire); }
 bool NvidiaProductsHeld() { return UsingFsr316() || UpscalerSwitchPending(); }
@@ -1547,12 +1561,18 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
     using na::upscaler::Family;
     if (!g.attached || !(g.own || g.fsr)) { g_switch_pending.store(false, std::memory_order_release); return true; }
     const Family now = g.fsr ? Family::Fsr : Family::Dlss;
-    const Family target = na::upscaler::Use(na::upscaler::FromStored(g_wanted.load(std::memory_order_acquire)), known_facts());
+    const auto requested = g_wanted.load(std::memory_order_acquire);
+    const Family target = na::upscaler::Use(na::upscaler::FromStored(requested), known_facts());
     if (target == now) { g_switch_pending.store(false, std::memory_order_release); return true; }
     uint64_t waited = GetTickCount64() - g_switch_asked_ms.load(std::memory_order_acquire);
+    const auto cancel_request = [&] {
+        std::lock_guard<std::mutex> request(g_switch_request_m);
+        auto expected = requested;
+        if (g_wanted.compare_exchange_strong(expected, na::upscaler::ToStored(now)))
+            g_switch_pending.store(false, std::memory_order_release);
+    };
     const auto call_off = [&](const na::upscaler::Busy& busy) {
-        g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
-        g_switch_pending.store(false, std::memory_order_release);
+        cancel_request();
 #if defined(NA_HAVE_NGX_SDK)
         ahead_drop(true); // what was got ready is let go; our NVIDIA runtime, if started, stays started
 #endif
@@ -1587,8 +1607,7 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
             set_reason(why_not, g_ahead.reason);
             ahead_drop();
             g_family_failed[0].store(true, std::memory_order_release);
-            g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
-            g_switch_pending.store(false, std::memory_order_release);
+            cancel_request();
             na::eventlog::Emit("upscaler", "DLSS did NOT start (%s); FSR 3.1 stays and was never interrupted", why_not);
             return true;
         }
@@ -1622,7 +1641,16 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
         return true;
     }
     const ComPtr<ID3D12Device> device = g.device;
-    lock.unlock(); // lifecycle order: g_life_m first, then g.m
+    // Try acquisition only: lifecycle callers may hold g_life_m while waiting
+    // for g.m. No other evaluation may record while the old backend is retired.
+    std::unique_lock<std::recursive_mutex> life(g_life_m, std::try_to_lock);
+    if (!life.owns_lock()) return false;
+    {
+        std::lock_guard<std::mutex> request(g_switch_request_m);
+        if (g_wanted.load(std::memory_order_acquire) != requested) return true;
+        g_switch_committing.store(true, std::memory_order_release);
+    }
+    lock.unlock();
     const uint64_t began = GetTickCount64();
     bool started = false, fell_back = false, taken_ahead = false;
     double stop_ms = 0, start_ms = 0; // where the game's thread was held: stopping the old family, starting the new one
@@ -1631,7 +1659,6 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
     };
     char why_not[128] = {};
     {
-        std::lock_guard<std::recursive_mutex> life(g_life_m);
         const std::wstring path = g_data_path;
         const auto t_stop = std::chrono::steady_clock::now();
         g_ahead_keep_set(true);
@@ -1640,25 +1667,26 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
         stop_ms = ms_since(t_stop);
         g_tried_device = device;
         const auto t_start = std::chrono::steady_clock::now();
-        started = InitOwn(device.Get(), path.c_str());
+        started = init_own(device.Get(), path.c_str(), target);
         start_ms = ms_since(t_start);
         taken_ahead = g_start_taken_ahead.load(std::memory_order_acquire);
         if (!started) {
             set_reason(why_not, GetCapabilities().reason);
             // The family asked for does not start here: not offered again this run, and the one that worked comes back.
             g_family_failed[target == Family::Fsr ? 1 : 0].store(true, std::memory_order_release);
-            g_wanted.store(na::upscaler::ToStored(now), std::memory_order_release);
+            auto expected = requested;
+            g_wanted.compare_exchange_strong(expected, na::upscaler::ToStored(now));
             Shutdown();
             g_tried_device = device;
-            fell_back = InitOwn(device.Get(), path.c_str());
+            fell_back = init_own(device.Get(), path.c_str(), now);
         }
     }
-    g_switch_pending.store(false, std::memory_order_release);
     lock.lock();
     int in_place = 0;
     double made_ms = 0;
 #if defined(NA_HAVE_NGX_SDK)
-    if (started) in_place = install_made_locked(target, &made_ms);
+    if (started && g_ahead.target == target && (g.fsr ? Family::Fsr : Family::Dlss) == target)
+        in_place = install_made_locked(target, &made_ms);
     // Nothing got ready is left behind; our NVIDIA runtime kept started (DLSS -> FSR 3.1) stays.
     if (g_ahead.state.load(std::memory_order_acquire) != 1) ahead_drop(true);
 #endif
@@ -1681,6 +1709,12 @@ bool switch_step(std::unique_lock<std::mutex>& lock)
         na::eventlog::Emit("upscaler", "%s did NOT start (%s); %s %s (the game's thread was held %llu ms)", na::upscaler::Name(target),
                            why_not[0] ? why_not : "no reason given", na::upscaler::Name(now), fell_back ? "is back on" : "did NOT come back either",
                            static_cast<unsigned long long>(took));
+    {
+        std::lock_guard<std::mutex> request(g_switch_request_m);
+        g_switch_committing.store(false, std::memory_order_release);
+        g_switch_pending.store(false, std::memory_order_release);
+        notice_switch_request(na::upscaler::FromStored(g_wanted.load(std::memory_order_acquire)));
+    }
     return true;
 }
 } // namespace
@@ -1707,6 +1741,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
         }
     }
     if (!list) return false;
+    if (g_switch_committing.load(std::memory_order_acquire)) return false;
     if (const char* bad = Validate(d)) {
         ++g.stats.rejected;
         set_reason(g.stats.reason, bad);
@@ -2106,6 +2141,7 @@ bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)
 {
 #if defined(NA_HAVE_NGX_SDK)
     std::lock_guard<std::mutex> lock(g.m);
+    if (g_switch_committing.load(std::memory_order_acquire)) return false;
     if (g.fsr || !g.attached || g.latched || !g.caps.available || !g.device || g.warming || g_inline_for_tests.load(std::memory_order_relaxed)) return false;
     const std::array<Key, 2> keys{key_of(quality), key_of(performance)};
     if (g.warmed_keys == keys) return false; // these exact features were warmed already
@@ -2170,6 +2206,7 @@ static void prepare_fsr(Key k, uint64_t gen, ComPtr<ID3D12Device> device)
 Prepared PrepareFeature(const EvalDesc& d)
 {
     std::lock_guard<std::mutex> lock(g.m);
+    if (g_switch_committing.load(std::memory_order_acquire)) return Prepared::None;
     if (!g.attached || g.latched || !g.caps.available || !g.device) return Prepared::None;
     const Key k = key_of(d);
     if (g.prep.state != Prepared::None && g.prep.key == k) return g.prep.state;

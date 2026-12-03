@@ -180,7 +180,16 @@ void PrintSwitchLog(bool print)
 }
 
 bool g_held = false; // the test's stand-in for "Frame Generation still holds something"
-bool Held() { return g_held; }
+bool g_withdraw = false;
+bool Held()
+{
+    if (g_withdraw) {
+        g_withdraw = false;
+        // Change the choice after the new backend is ready and before commit.
+        na::dlss::SetUpscalerWanted(na::upscaler::Family::Dlss);
+    }
+    return g_held;
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -320,6 +329,18 @@ int main(int argc, char** argv)
             CHECK(!na::dlss::UsingFsr316() && !na::dlss::NvidiaProductsHeld());
             Seen("DLSS (DLAA) again");
         }
+    }
+
+    {
+        g_withdraw = true;
+        na::dlss::SetUpscalerWanted(Family::Fsr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        while (g_withdraw && std::chrono::steady_clock::now() < deadline) {
+            CHECK(Run(1, 8.0) == 1);
+            CHECK(!na::dlss::UsingFsr316());
+        }
+        CHECK(!g_withdraw && !na::dlss::UpscalerSwitchPending());
+        Seen("DLSS after last-moment withdrawal");
     }
 
     // Frame Generation (or Neural Rendering) still holds work made with the old family: the switch waits

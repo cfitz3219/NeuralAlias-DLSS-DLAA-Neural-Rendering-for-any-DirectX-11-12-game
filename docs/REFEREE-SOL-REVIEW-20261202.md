@@ -21,8 +21,20 @@ Reviewed Astra's PR 226 changes first and then Fable's changes through `1ae90b1`
 | Coverage | A new jitter trial could start while inherited draw classes were still on probation. The existing coverage trial now clears probation before starting another change, so the two changes cannot claim the same cause. |
 | Restart diagnosis | A partly filled window followed by a long silence could appear as a calm window on resume. The ledger now discards that partial window and preserves the previous verdict until it measures consecutive fresh windows. |
 | Frame Generation | Updated the x3 model/menu fixture to use the game's normal background setup. Its watchdog and activation checks still apply. This isolates changes to FG from the previous test-only startup of DLAA and motion shaders on the game's thread. The driver-model request uses the fixture's test store by default. |
+| Upscaler handover | A choice could change while the old family was being shut down. Initialization could then use the new choice while the prepared handles still belonged to the earlier target. The commit now pins its backend, serializes against lifecycle calls and checks handle ownership before installing. A newer request is checked again after commit. The RTX family fixture withdraws a switch just after the other family is ready. |
 | Other surfaces | Reviewed the learned world-input hints, timing probes, family's handover, own-motion qualification and the three-picture detector. Three-picture detection still reports an observation. It does not nominate a third reader. The flat motion fixture still shows the extrapolation limit in low-contrast areas above independently scrolling layers. DX12's own-motion input and DX11's acquired motion are still different capabilities. |
 
 ## Boundaries
 
 Remaining system coverage includes reduced multisample worlds, DX12 dynamic render-extent continuity, the FSR-first cold switch, and unfamiliar layouts and ordering across both APIs. No game was deployed or launched. The x3 model fixture does not establish the cause of the campaign freeze.
+
+## Validation on the RTX 5070 Ti
+
+**Audit complete on the joined `1ae90b1` snapshot. Changes are in PR 227. The x3 timing check remains open.**
+
+- Ten focused CPU suites and ten focused host suites passed. After the final handover change, the 2560×1440 FP16 family-switch fixture passed again. After a last-moment withdrawal, DLSS rebuilt 12 of 12 frames and preserved the test picture.
+- Both native DX11 x3 cases cleared the original startup watchdog once the test followed normal background setup. With Home closed and open, the application accepted the model request and displayed 202 further generated pictures after the change. The fixture used its test settings store and the NVIDIA runtime. It could verify feature recreation and delivery. NVIDIA does not report the internal model in use.
+- The one-second stall assertion failed in both x3 cases. The longest frame after the change was 1,485 ms with Home closed and 1,421 ms with Home open. The matching presenter recordings spent 1,453 ms and 1,390 ms, respectively, in the Frame Generation recording call on the game thread, after the old feature had been released. Use the existing background preparation and keep presenting real frames during that work. The same tests must pass with the timing assertion intact.
+- The pre-audit baseline repeated 16 of the shared branch's 27 broad-suite failures. The remaining 11 failed the capture-directory assertion when available disk space fell below the capture floor. This comparison predates Sol's review changes.
+
+The focused runs qualify the exercised decisions and routes. Total Referee cost in a game, a real driver model-setting change, and the WWII campaign freeze remain unverified. Cort's attendance was zero.

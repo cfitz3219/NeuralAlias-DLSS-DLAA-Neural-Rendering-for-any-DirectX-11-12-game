@@ -2289,7 +2289,12 @@ HRESULT Present(const PresentArgs& a)
             c->list_gen->ResourceBarrier(1, &b2);
         }
         const uint32_t capacity = live ? (c->live_interps < na::fglive::kMaxGeneratedThisBuild ? c->live_interps : na::fglive::kMaxGeneratedThisBuild) : kMaxGenerated;
+        const auto record_start = GetTickCount64();
         count = c->external_owner ? 0 : fg::Generate(c->list_gen.Get(), c->device.Get(), fi, outs, capacity);
+        const auto record_ms = GetTickCount64() - record_start;
+        if (record_ms >= 100)
+            na::eventlog::Emit("fg_live", "recording Frame Generation took %llu ms; generated=%u",
+                              static_cast<unsigned long long>(record_ms), count);
         if (live) {
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 2);
             // Still-area steadying (Astra): on the generated picture, before the HUD paste, from the two
