@@ -27,3 +27,14 @@ Reviewed Astra's PR 226 changes first and then Fable's changes through `1ae90b1`
 ## Boundaries
 
 Remaining system coverage includes reduced multisample worlds, DX12 dynamic render-extent continuity, the FSR-first cold switch, and unfamiliar layouts and ordering across both APIs. No game was deployed or launched. The x3 model fixture does not establish the cause of the campaign freeze.
+
+## Validation on the RTX 5070 Ti
+
+**Audit complete on the joined `1ae90b1` snapshot. Changes are in PR 227. The x3 timing check remains open.**
+
+- Ten focused CPU suites and ten focused host suites passed. After the final handover change, the 2560×1440 FP16 family-switch fixture passed again. After a last-moment withdrawal, DLSS rebuilt 12 of 12 frames and preserved the test picture.
+- Both native DX11 x3 cases cleared the original startup watchdog once the test followed normal background setup. With Home closed and open, the application accepted the model request and displayed 202 further generated pictures after the change. The fixture used its test settings store and the NVIDIA runtime. It could verify feature recreation and delivery. NVIDIA does not report the internal model in use.
+- The one-second stall assertion failed in both x3 cases. The longest frame after the change was 1,485 ms with Home closed and 1,421 ms with Home open. The matching presenter recordings spent 1,453 ms and 1,390 ms, respectively, in the Frame Generation recording call on the game thread, after the old feature had been released. Use the existing background preparation and keep presenting real frames during that work. The same tests must pass with the timing assertion intact.
+- The pre-audit baseline repeated 16 of the shared branch's 27 broad-suite failures. The remaining 11 failed the capture-directory assertion when available disk space fell below the capture floor. This comparison predates Sol's review changes.
+
+The focused runs qualify the exercised decisions and routes. Total Referee cost in a game, a real driver model-setting change, and the WWII campaign freeze remain unverified. Cort's attendance was zero.
