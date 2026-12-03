@@ -429,8 +429,9 @@ int main(int argc,char** argv){
         // each textured art with flat stretches between (some tiles hold nothing to measure and are answered by their neighbours). What is checked is the vector the arbiter hands on
         // (what DLSS is given): the sky is not pulled along, and a flat stretch inside a layer scrolls with its layer.
         // The control is the same picture moved as one (an ordinary pan): the fit stands and the sky goes with it.
-        if(!large) {
-            const auto band=[&](unsigned y){return y<h/4?-1:y<h/2?0:y<h*3/4?1:2;};
+        // `top` moves every edge between the bands down: 0 puts them on the regions' own edges (64 px), 20 inside regions and inside blocks, 52 leaves a region 12 px of a layer under 52 px of sky.
+        if(!large) for(const unsigned top:{0u,20u,52u}) {
+            const auto band=[&](unsigned y){return y<h/4+top?-1:y<h/2+top?0:y<h*3/4+top?1:2;};
             const auto textured=[](int x,unsigned){return ((x%192)+192)%192<112;}; // art 112 px wide with flat stretches of 80 px (wider than a tile) between
             auto layered_depth=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
             {auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);float* data=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&data));
@@ -464,8 +465,8 @@ int main(int argc,char** argv){
                 for(unsigned i=0;i<4;++i){
                     const float offset[]={sp.s[0]*i,sp.s[1]*i,sp.s[2]*i},earlier[]={sp.s[0]*(i-1.f),sp.s[1]*(i-1.f),sp.s[2]*(i-1.f)};
                     auto scene=layered_image(offset);
-                    cf::Frame tf;tf.total=true;tf.frame=7000+run*100+i;tf.previous=i?tf.frame-1:0;tf.generation=100+run;tf.source_generation=100+run;
-                    tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=7000+run*100;
+                    cf::Frame tf;tf.total=true;tf.frame=7000+top*100+run*100+i;tf.previous=i?tf.frame-1:0;tf.generation=100+top+run;tf.source_generation=100+top+run;
+                    tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=7000+top*100+run*100;
                     cf::Tier3 total_tier;auto ticket=cf::Record(l.list.Get(),d.queue.Get(),scene.Get(),layered_depth.Get(),independent,tf,total_tier);
                     REQUIRE(ticket.context);CHECK(ticket.pair==(i!=0));
                     if(i){
@@ -503,7 +504,7 @@ int main(int argc,char** argv){
                         if(!any){++flat;if(given){++flat_given;flat_error+=e;++layer_flat[b];layer_error[b]+=e;}}
                         else if(all){++tex;if(given){++tex_given;tex_error+=e;}}
                     }
-                    if(i==3){ // What was measured, block by block (the fit's samples sit at these 8x8 block centres): how far off its layer's own
+                    if(i==3&&!top){ // What was measured, block by block (the fit's samples sit at these 8x8 block centres): how far off its layer's own
                         // shift each is, in half pixels (0..9, + beyond, . nothing given), x then y; under it # art, - flat, in this picture.
                         for(int b=0;b<3;++b)for(unsigned r=0;r<h/4/8;++r){const unsigned y=h/4*(unsigned(b)+1)+4+8*r;std::string ex,ey,art;
                             for(unsigned x=4;x<w;x+=8){const size_t k=size_t(y)*w+x;const bool given=tags[size_t(y)*prov_stride+x]!=na::motion::NA_MOTION_INVALID;
@@ -513,16 +514,16 @@ int main(int argc,char** argv){
                     }
                     read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
                     const auto s=cf::GetStats();
-                    std::printf("layered pipeline %.0f/%.0f/%.0f px pair %u: not_a_camera=%u regions contradicting=%u speaking=%u cuts=%llu | sky given %u of %u (mean pull %.3f px) | "
+                    std::printf("layered pipeline (edges moved %u px) %.0f/%.0f/%.0f px pair %u: not_a_camera=%u regions contradicting=%u speaking=%u cuts=%llu | sky given %u of %u (mean pull %.3f px) | "
                                 "flat inside layers given %u of %u, mean %.3f px off their layer | textured given %u of %u, mean %.3f px off\n",
-                                sp.s[0],sp.s[1],sp.s[2],i,s.screen_not_one,s.screen_tiles_out,s.screen_tiles_speak,(unsigned long long)s.total_cuts,sky_given,sky,sky?sky_pull/sky:0.,
+                                top,sp.s[0],sp.s[1],sp.s[2],i,s.screen_not_one,s.screen_tiles_out,s.screen_tiles_speak,(unsigned long long)s.total_cuts,sky_given,sky,sky?sky_pull/sky:0.,
                                 flat_given,flat,flat_given?flat_error/flat_given:0.,tex_given,tex,tex_given?tex_error/tex_given:0.);
                     // Why: what the fit was made from and which layer's flat stretches it leaves off.
                     std::printf("    the fit: valid=%d samples=%.0f agree=%.0f steps=%u terms=[%.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f | %.1f %.1f %.1f] nearness_limit=%.4f | flat stretches off by layer: %.3f %.3f %.3f px\n",
                                 s.screen_last_valid?1:0,s.screen_samples,s.screen_agree,s.screen_steps,s.screen_theta[0],s.screen_theta[1],s.screen_theta[2],s.screen_theta[3],s.screen_theta[4],s.screen_theta[5],
                                 s.screen_theta[6],s.screen_theta[7],s.screen_theta[8],s.screen_theta[9],s.screen_theta[10],s.screen_nearness_limit,
                                 layer_flat[0]?layer_error[0]/layer_flat[0]:0.,layer_flat[1]?layer_error[1]/layer_flat[1]:0.,layer_flat[2]?layer_error[2]/layer_flat[2]:0.);
-                    CHECK(sky>10000&&flat>5000&&tex>1000);
+                    CHECK(sky>10000&&flat>(top<50?5000u:2000u)&&tex>1000);
                     CHECK(tex_given>tex*9/10);CHECK(tex_error/(std::max)(tex_given,1u)<.25);
                     CHECK(s.screen_not_one==(sp.one?0u:1u));
                     if(sp.one){ // an ordinary pan: the fit stands, the sky and the flat stretches go with it
