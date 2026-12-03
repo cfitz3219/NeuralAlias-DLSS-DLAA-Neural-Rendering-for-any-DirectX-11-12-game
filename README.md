@@ -1,8 +1,8 @@
 # NeuralAlias
 
-**Bring DLSS to games that never had it.**
+**Next-generation graphics for games that never got them.**
 
-NeuralAlias adds NVIDIA DLAA, DLSS upscaling and Frame Generation to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, and you get a sleek in-game menu to tune it all live while you play.
+NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Rendering** and **Frame Generation** to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, motion gets smoother, and the whole picture comes alive. A sleek in-game menu lets you tune it all live while you play.
 
 No game patches, no settings files to edit, no restarts. Drop it in, press **Home**, and play.
 
@@ -16,13 +16,14 @@ No game patches, no settings files to edit, no restarts. Drop it in, press **Hom
 |---|---|
 | **DLAA in games that never offered it** | NVIDIA's best anti-aliasing at full resolution: clean, steady edges with no blur and no crawling stairs on every line. |
 | **DLSS upscaling** | Quality, Balanced and Performance levels for more frames per second when you want speed. |
-| **Frame Generation** | Up to double the smoothness today, with triple on the way. Built so your HUD and menus stay sharp instead of smearing. |
+| **AMD FSR 3.1** | Anti-aliasing and upscaling for any modern graphics card. Switch between DLSS and FSR live, without leaving the game. |
+| **DLSS 5 Neural Rendering** | NVIDIA's newest AI makes the whole picture richer and more lifelike. One slider sets how strong. |
+| **Frame Generation, x2 and x3** | Two or three times the frames on screen for buttery motion, built so your HUD and menus stay sharp instead of smearing. |
 | **NeuralAlias Sharpening** | Our own sharpener, designed from scratch. It sharpens real edges and leaves noise and flat areas alone, with no bright halos. |
-| **The Referee** | A built-in brain that watches each game, works out where DLSS belongs in its frame, and keeps it locked on as you play. |
+| **The Referee** | A built-in brain that watches each game, works out where DLSS or FSR belongs in its frame, and keeps it locked on as you play. |
 | **Its own motion tracking** | NeuralAlias measures how the picture moves by itself, so it works even when the game offers no motion data. If the game does have some, it uses that too. |
 | **Glass in-game menu** | A frosted-glass menu that takes on each game's colours. Change settings live and see the difference instantly. |
 | **Sharper textures, automatically** | Texture detail and filtering are tuned to match the level you pick. |
-| **Not on an RTX card?** | AMD FSR 3.1 is built in as an alternative. |
 
 Works in Windowed, Borderless and Fullscreen.
 
@@ -32,7 +33,7 @@ Works in Windowed, Borderless and Fullscreen.
 2. **It finds the 3D world.** Every frame, it picks out the game's scene and depth before the HUD is drawn on top.
 3. **It measures motion.** It tracks how everything on screen moves, which is what DLSS needs to rebuild a clean picture.
 4. **The Referee decides.** It chooses where DLSS fits in that game's frame, how to place each sample, and when to back off, then remembers what worked for next time.
-5. **DLSS does its magic.** NVIDIA's AI rebuilds a sharper, steadier picture, NeuralAlias Sharpening adds the finishing touch, and the HUD goes back on top untouched.
+5. **The AI does its magic.** DLSS or FSR 3.1 rebuilds a sharper, steadier picture, Neural Rendering brings it to life, Frame Generation adds the in-between frames, NeuralAlias Sharpening adds the finishing touch, and the HUD goes back on top untouched.
 
 ## Games tested so far
 
@@ -46,8 +47,8 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 
 - **Turn off the game's own anti-aliasing.** NeuralAlias replaces it and cannot run on top of it.
 - **Skip online games that use anti-cheat.** Games that require anti-cheat are not supported. Where a game lets you play with its anti-cheat switched off, switch it off first.
-- **Update your graphics driver.** Older drivers can refuse Frame Generation.
-- **Requirements:** Windows 10 or 11, a DirectX 11 or 12 game. DLSS features need an NVIDIA RTX graphics card.
+- **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
+- **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
 
 ## Building from source
 
