@@ -343,11 +343,17 @@ footer a{color:var(--faint)}
     </div>
     <div class="grid3">
       <div class="glass card"><h3>README</h3><p>A hero clip, three one-line boasts, a supported-games table, install in four steps, the three warnings, Report and Support links.</p></div>
-      <div class="glass card"><h3>How it works</h3><p>One illustrated page: hook, find the scene, measure motion, Referee decides, DLSS draws, menu on top. Pictures first, words second.</p></div>
+      <div class="glass card"><h3>How it works</h3><p>One illustrated page: hook, find the scene, measure motion, Referee decides, DLSS draws, NeuralAlias Sharpening finishes, menu on top. Pictures first, words second.</p></div>
       <div class="glass card"><h3>Games &amp; status</h3><p>A living compatibility list players can add to, like OptiScaler's wiki. Green, yellow, red, with the build each was tested on.</p></div>
       <div class="glass card"><h3>FAQ</h3><p>Is it safe? Will I get banned? Why does my antivirus warn? Why must game AA be off? Where do my logs go?</p></div>
       <div class="glass card"><h3>Current limits</h3><p>Short and plain: games with required anti-cheat, Vulkan and DX9 not yet, RTX needed for DLSS (FSR covers the rest).</p></div>
       <div class="glass card"><h3>Changelog</h3><p>One player-facing line per change. Engineering detail lives in the archive, not here.</p></div>
+    </div>
+    <div class="glass card" style="border-left:3px solid var(--teal)">
+      <span class="eyebrow">For the How it works page · draft paragraph</span>
+      <h3>NeuralAlias Sharpening: our own method</h3>
+      <p>Most sharpeners boost every difference between neighbouring pixels, which is why they leave bright halos and crawling noise. NeuralAlias Sharpening was designed from scratch to sharpen only real edges. For every pixel it compares the colour change coming in with the colour change going out, and it moves a transition toward its nearer side only when both agree on a direction. A soft edge becomes crisp, while flat areas, grain and noise are left alone. It also reads the game's depth, so it can tell the outline of an object from a pattern painted on a surface, and guards on bright and one-sided edges keep halos away (our halo test counts zero). A light touch of colour lifts washed-out tones without pushing vivid ones. All of it happens in a single fast pass after DLAA, in HDR and SDR, on DX11 and DX12 alike, and the Referee can turn it down in scenes where it would do more harm than good. It is tested on NVIDIA and Intel graphics and in thirty extra comparisons covering five strengths, missing depth, and the brightest and dimmest HDR values.</p>
+      <p class="muted" style="font-size:.82rem">Every claim here comes from the sharpening design notes and its test results. Before publishing, the final version gets a side-by-side picture: no sharpening, a typical sharpener, NeuralAlias Sharpening.</p>
     </div>
   </div>
 </section>
