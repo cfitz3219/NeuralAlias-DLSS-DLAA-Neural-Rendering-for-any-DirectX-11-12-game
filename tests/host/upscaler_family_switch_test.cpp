@@ -314,8 +314,8 @@ int main(int argc, char** argv)
             CHECK(na::dlss::UsingFsr316() && na::dlss::NvidiaProductsHeld());
             Seen("FSR 3.1 (Native AA)");
             CHECK(Switch(Family::Dlss, frame_ms, "FSR 3.1 -> DLSS"));
-            // NVIDIA's runtime starts ahead on its own thread: the game's thread is not held for its 1.5 s.
-            // What is left on the switching frame is attaching it and making DLSS's first feature.
+            // NVIDIA's runtime is kept started since DLSS was left, and DLSS's first feature is made ahead on a
+            // thread of its own: what is left on the switching frame is attaching both (the `log:` lines say so).
             CHECK(last_refused <= 3 && last_longest < 400.0);
             CHECK(!na::dlss::UsingFsr316() && !na::dlss::NvidiaProductsHeld());
             Seen("DLSS (DLAA) again");
