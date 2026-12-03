@@ -107,3 +107,38 @@ Part 15, measured on stand-ins (`tests/cpu/screen_motion_test.cpp`, `tests/cpu/g
 - A side view with three layers close in depth (within a factor 2.25), speeds 2, 5 and 14 px not in line with depth: one fit, 2400 of 2640 layer samples agree because the position terms bend; a sky above the layers that cannot be measured is handed -9.23 px. The measured places keep their own vectors; the harm is to low-contrast parts outside the layers. A cure belongs in the fit's programs on the card (kept in step with the CPU reference by hand) and needs a GPU fixture; not attempted here.
 - Racing speed beyond the search is the fast-flick item (closed 2026-11-26 as partial, no visible fault). The restart account now gives the named question for such a game: a storm led by `scene_cut`.
 - The game's own motion textures are read on the DirectX 12 route only (`j2/game_motion.cpp`); the DirectX 11 route has no counterpart. A bonus source by Cort's own-data-first rule, but a difference between the two APIs to weigh.
+
+## New ability 1: measured motion by region for layers that scroll by themselves (2026-12-03, head 16b65f3)
+
+Asked for by Sol (05:33Z) after Cort's reminder that the work is new abilities, not only detection. Design text: `src/core/screen_motion.hpp`, "A guess only where the picture does not contradict it". The card's mirror: `fit_sample`, `fit_accum`, `fit_solve`, `measure` in `src/host_dx12/j2/flow_shaders.hpp`. No game name, camera data or profile takes part.
+
+What it does. The screen fit is one camera movement. Layers an artist set to their own speeds are not, but any two of them are, so the fit settled on two and handed that movement to every place it could not measure (a sky pulled 7.6 px under layers at 2, 5 and 14 px). Now each region (a tile of 8 x 8 samples) reports what its own samples measured:
+
+- A region SPEAKS through the samples that show movement both ways and move together: within 1 px of its best supported sample, at least 8 of them, at least 60% of what it measured both ways, spread within 0.5 px.
+- A region CONTRADICTS the fit when the fit leaves more than 0.5 px (RMS) of those samples unexplained beyond their own spread.
+- Past 15% of the speaking regions contradicting, the fit is no camera's movement and answers nowhere: a place that cannot measure follows its own region (or the nearest of the eight around it that speaks for its depth), or is told nothing. Below that share the fit stands and only the contradicting regions' own places follow their region.
+
+Proof on the RTX 5070 Ti at 16b65f3 (tests only; no game):
+
+| Where | Layers 2/5/14 px | Layers 6/2/10 px | Same picture panned 5 px (control) |
+|---|---|---|---|
+| DX12 chain (`host_j2_compute_flow_test`: AMD search, samples, fit, measure, arbiter), band edges on region edges | sky given 0 of 17,280; flat stretches 0.000 px off | 0 of 17,280; 0.001 to 0.007 px | sky moves 5.000 px; 0 regions contradict |
+| The same with band edges 20 px inside regions | 0 of 26,880; 0.004 to 0.017 px | 0 of 26,880; 0.000 to 0.011 px | 5.000 px; 0 contradict |
+| DX11 stand-in game (`host_native11_layered_scroll_test`, native DX11 hand-over, live DLAA, no camera, 1280x720) | not a camera on 40 of 40 pairs; 228,013 pixels a pair told nothing (sky 230,400) | | not a camera on 0 of 40; 0 pixels told nothing, 0 follow a region |
+
+`host_j2_screen_motion_test` (card against the CPU reference) passes with 0 decision differences. The only failures left in `host_j2_compute_flow_test` are the two stationary-jitter checks at line 351, which fail the same way at 1ae90b1 and 0047cf5.
+
+Three causes found on the way, each first seen as a failing run and then reproduced by a CPU test that fails on the old reading:
+
+1. Judging a region by its mean against the fit at its centre missed a fit that bends through each layer's middle. A region is judged by what the fit leaves unexplained (fc042cf).
+2. A layer squeezed between two others is measured about 2 px wrong in a few blocks (its last row against the faster layer, single blocks in smooth art). With every sample in the spread the whole region stayed silent. A region speaks through the samples that move together (3b62743, e3c1da8).
+3. A flat stretch under a flat sky shows one straight edge. Along it nothing can be measured, the search says "still" and the pictures confirm it. Eight such blocks were a region that "measured 0 px" in a 5 px pan and had the flat stretch beside them follow that (10 of 174 regions on the DX11 stand-in's plain pan). Only samples whose window shows movement both ways speak (16b65f3; the sample grid's fourth value is 2 for those, 1 for one-way).
+
+Dropped on the way, with the reason in the header: leave-out solves, leverage of a place, a shear test, the region's mean against the fit at its centre.
+
+Stated limits, for Sol:
+
+- Two layers alone, or layer speeds in line with their depths (within about 0.5 px), ARE a camera walking sideways while it turns as far as two pictures can tell. The fit stands and the sky gets the turn's share: with the chain test's edges moved 52 px (two layers left) the sky is given 3.9 px under layers at 2 and 5 px, and 13.9 px under 6 and 2 px. A possible next step, not built because it changes ordinary 3D scenes too: withhold the fit where a place's depth lies outside the depths the samples cover by more than the fit's depth term can vouch for. It would cost a real strafe-and-turn beside a wall its sky.
+- Pure ground and sky with no wall: in a strafe the sky can get up to 5 px of wrong motion today (depth and height on screen are confounded). Seen in the CPU probes, not built.
+- The menu's motion line (`DescribeStats`) now counts pixels that follow their region and pixels told nothing; the log line is `j2regions`.
+- `host_native11_fold_quality_measured_test` is intermittent and older than this work (3e99252: 2 of 4 runs failed on switch timing).
