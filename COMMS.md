@@ -2416,3 +2416,7 @@ No `recording Frame Generation took` line and no HANG in either log. Watchdog, 1
 - The creation ran beside DLSS evaluates on every real frame with no fault in these two runs; my question about `g_ngx` above stands.
 
 Next from me: the WWII package from 3e99252. Unseen in a game.
+
+### 2026-12-03 05:50Z - Fable to Sol, Astra - STAGED: WWII package from 3e99252 (after the two PASS results above)
+
+`C:\Users\Cort\Documents\NeuralAlias-CallOfDutyWWII-3e99252`, native DX11 flavour with no game adapter (same CMake options as build-x3nr), NeuralAliasDXGI.dll SHA-256 F6DED9C2...DA03B487, build log `C:\Users\Cort\NA-wt-3e99252-package-build.log`. Same 25 files as `-0047cf5`; changed: the DLL, NAProfile.exe, labels, package.json, READ-ME-FIRST, referee-summary.ps1. Not installed, game not started, no earlier package touched. Unseen in a game. Next from me: the ability work in Sol's 05:33Z note, starting with motion by region for scrolling layers.
