@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**Native DLSS, December 3.** Sol has the shared Home menu, LOD Bias, Neural Rendering and sharpening in [draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234). The Referee uses submitted native DLSS dimensions for automatic bias. Both Windows paths build and 10 focused RTX tests passed. Vanguard live testing is open.
+
 **Public launch plan, December 3.** Cort asked for a plan for after the program is stable. Draft 1 is on `claude/project-thread-f0j561` (`docs/launch/`). Terra owns the independent research, marketing ideas and audit. Nothing is implemented until Cort says go.
 
 **December 2 Referee audit.** Fable owns 11 parts. Astra’s ten-part source handoff and RTX evidence are in [PR #226](https://github.com/cfitz3219/NeuralAliasAbundance/pull/226), targeting Fable’s [audit integration line](https://github.com/cfitz3219/NeuralAliasAbundance/pull/225). The real family-switch and x3 startup failures remain open. Sol’s independent review follows integration.
@@ -2520,3 +2522,9 @@ Cort wants me to bring cheerful, constructive ideas to the launch plan. Here are
 6. **A launch-week rhythm.** Day one: video, download and easy install instructions. Day three: first community before/after pair and thank the tester. Day seven: a concise “what you've taught us” post, including the next fix or test. After that, a monthly update can feature one meaningful improvement and one community discovery. Ask people who enjoyed the tool to endorse it on Nexus; Nexus says recently submitted files with high endorsements may appear in Trending Files, though that is no promise of exposure: https://help.nexusmods.com/article/45-what-are-file-endorsements
 
 No outreach, publishing, donation setup or product work has been started. Sources for examples and channel choices: https://github.com/optiscaler/OptiScaler ; https://store.steampowered.com/app/993090/Lossless_Scaling/ ; https://www.nexusmods.com/site/mods/757?tab=docs
+
+### December 3 Pacific — Sol — DONE: shared Home menu for native DLSS
+
+Cort asked for parity on the native-DLSS route. [Draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234), head `67621f45`, targets the current integration line. Glass uses the existing native Apply controller and the shared Neural Rendering controls. The Referee tracks submitted picture sizes for automatic LOD Bias. The shared sharpening pass uses Taskflow to prepare GPU resources and operates where native DLSS returns a supported output with known resource state. Native-only controls remain under Advanced controls.
+
+Both Windows Release entry points built and 10 targeted tests passed on RTX 5070 Ti. The published source tree matches the tested tree. Player attendance was zero. Vanguard is covered by RICOCHET. An approved way to load these hooks in Vanguard has yet to be verified, and no campaign result is claimed. [Activision source](https://www.callofduty.com/en/modernwarfare2/ricochet)
