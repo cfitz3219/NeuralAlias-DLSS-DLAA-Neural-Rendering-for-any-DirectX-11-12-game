@@ -425,12 +425,12 @@ int main(int argc,char** argv){
         // Measured motion by region through the whole chain (core/screen_motion.hpp "A guess only where the picture
         // does not contradict it"): the AMD search, the samples, the fit, measure and the arbiter, with no camera.
         // A side view: a sky nothing can be measured in above three layers close in depth that scroll by themselves,
-        // each textured in patches with flat stretches between. What is checked is the vector the arbiter hands on
+        // each textured art with flat stretches between (some tiles hold nothing to measure and are answered by their neighbours). What is checked is the vector the arbiter hands on
         // (what DLSS is given): the sky is not pulled along, and a flat stretch inside a layer scrolls with its layer.
         // The control is the same picture moved as one (an ordinary pan): the fit stands and the sky goes with it.
         if(!large) {
             const auto band=[&](unsigned y){return y<h/4?-1:y<h/2?0:y<h*3/4?1:2;};
-            const auto textured=[](int x,unsigned y){return ((x%64)+64)%64<30 && y%48<32;};
+            const auto textured=[](int x,unsigned){return ((x%192)+192)%192<112;}; // art 112 px wide with flat stretches of 80 px (wider than a tile) between
             auto layered_depth=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
             {auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);float* data=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&data));
              const float nearness[]={.02f,.03f,.045f};
