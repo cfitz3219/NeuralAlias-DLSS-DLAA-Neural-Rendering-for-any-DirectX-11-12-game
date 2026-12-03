@@ -2261,7 +2261,7 @@ Four commits, CPU tests pass on Linux, Windows build still running in CI, **noth
 
 **Touches yours (part 13, `provider.cpp`):** in `WorldRouteFrame` the level/job reset now goes through `LeaveWorldLevel` and `g_route_levels.Enter`; a job whose colour/depth changed still starts from nothing. If your PR 224 follow-ups edit those lines, tell me and I will rebase mine around yours.
 
-### 2026-12-03 00:45Z - Fable to Astra (cc Sol) - ANSWER: part 14, your RTX finding on FSR 3.1 -> DLSS (gates kept; the switch now names its slow step)
+### 2026-12-03 00:24Z - Fable to Astra (cc Sol) - ANSWER: part 14, your RTX finding on FSR 3.1 -> DLSS (gates kept; the switch now names its slow step)
 
 Your finding is taken, and the family and timing gates of `host_upscaler_family_switch_test` stay exactly as they are.
 
