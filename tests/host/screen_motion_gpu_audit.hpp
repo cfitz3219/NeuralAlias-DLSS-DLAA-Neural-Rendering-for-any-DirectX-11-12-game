@@ -184,7 +184,7 @@ inline int SolveControlled(test::Device& d) {
             a.confirmed=variant==3?(y==0):(x+y)%3!=0;sm::Evaluate(truth,a.px,a.py,a.nearness,w,h,a.vx,a.vy);
             if(variant==1&&x>gw*3/4&&y>gh*2/3){a.vx+=18;a.vy-=9;}
             if(figure){a.vx+=.9f*std::sin(float(y)*.4f);a.vy+=.6f*std::cos(float(x)*.3f);} // it moves by itself and bends
-            samples.push_back(a);size_t k=(size_t(y)*gw+x)*4;grid[k]=a.vx;grid[k+1]=a.vy;grid[k+2]=a.nearness;grid[k+3]=a.confirmed?1.f:0.f;
+            samples.push_back(a);size_t k=(size_t(y)*gw+x)*4;grid[k]=a.vx;grid[k+1]=a.vy;grid[k+2]=a.nearness;grid[k+3]=a.confirmed?2.f:0.f;
         }
         const auto layers=sm::FitLayers(samples.data(),samples.size(),w,h);const auto& ref=layers.far_fit;
         // Variant 0 supplies 2,048 confirmed samples including 28 negative
@@ -289,8 +289,8 @@ inline int SampleFitMeasure(test::Device& d) {
         REQUIRE(g.Execute()==0);auto gs=g.Floats(rg.Get(),gw,gh,4),gm=g.Floats(rm.Get(),mw,mh,2),vectors=g.Floats(ro.Get(),w,h,2),masks=g.Floats(rvv.Get(),w,h,1);
         std::vector<sm::Sample> samples;tm::Image ci{current.data(),w,h},pi{previous.data(),w,h};unsigned sample_decisions=0,sample_errors=0;
         for(unsigned y=0;y<gh;++y)for(unsigned x=0;x<gw;++x){size_t i=size_t(y)*gw+x,j=size_t(y*8+4)*w+x*8+4;sm::Sample a;
-            a.px=float(x*8)+4.5f-jx;a.py=float(y*8)+4.5f-jy;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;samples.push_back(a);
-            float vx,vy;bool confirmed=tm::SamplePixel(ci,pi,a.px,a.py,true,raw[2*j],raw[2*j+1],vx,vy);sample_decisions+=confirmed!=a.confirmed;
+            a.px=float(x*8)+4.5f-jx;a.py=float(y*8)+4.5f-jy;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;a.two_way=gs[4*i+3]>1.5f;samples.push_back(a);
+            float vx,vy;bool two_way=true;bool confirmed=tm::SamplePixel(ci,pi,a.px,a.py,true,raw[2*j],raw[2*j+1],vx,vy,{},&two_way);sample_decisions+=confirmed!=a.confirmed||(confirmed&&two_way!=a.two_way);
             sample_errors+=confirmed&&a.confirmed&&std::hypot(vx-a.vx,vy-a.vy)>.03f;
         }
         const auto layers=sm::FitLayers(samples.data(),samples.size(),w,h);const auto& ref=layers.far_fit;CHECK(!layers.split.found&&gm[16]==0&&gm[18+12]==0);sm::Model fitted;std::copy(gm.begin(),gm.begin()+11,fitted.theta);fitted.nearness_limit=gm[11];fitted.valid=gm[12]>0;
@@ -397,7 +397,7 @@ inline int LayeredScroll(test::Device& d) {
         // The reference: the same samples the card took, fitted and asked on the CPU.
         std::vector<sm::Sample> samples;
         for(unsigned y=0;y<gh;++y)for(unsigned x=0;x<gw;++x){const size_t i=size_t(y)*gw+x;sm::Sample a;
-            a.px=float(x*8)+4.5f;a.py=float(y*8)+4.5f;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;samples.push_back(a);}
+            a.px=float(x*8)+4.5f;a.py=float(y*8)+4.5f;a.vx=gs[4*i];a.vy=gs[4*i+1];a.nearness=gs[4*i+2];a.confirmed=gs[4*i+3]>.5f;a.two_way=gs[4*i+3]>1.5f;samples.push_back(a);}
         sm::Layers layers=sm::FitLayers(samples.data(),samples.size(),w,h);
         const bool one=layers.far_parts.one_movement;const int told=int(gm[17]);
         CHECK(!layers.split.found&&gm[16]==0);CHECK(one==sp.like_a_camera);CHECK((told==2)==!sp.like_a_camera);CHECK(((hw[18]>>8)&1u)==(sp.like_a_camera?0u:1u));

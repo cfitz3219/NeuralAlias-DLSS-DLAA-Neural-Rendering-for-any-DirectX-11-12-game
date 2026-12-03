@@ -87,6 +87,7 @@ struct Sample {
     float px = 0, py = 0, nearness = 0;
     float vx = 0, vy = 0;
     bool confirmed = false;
+    bool two_way = true; // its window shows movement both ways (total_motion.hpp TwoWay); false: an edge, measured across it only
 };
 
 struct Model {
@@ -135,7 +136,13 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // of blocks against the faster layer, and single blocks inside smooth art, some 2 px off; RTX,
 // b1cab99, layers at 2, 5 and 14 px: 8 to 13 of a tile's 44 to 56 samples). Those few put the whole
 // tile's spread at 0.6 to 1.0 px, every tile of that layer stayed silent, and the one layer that
-// showed the fit was no camera had no voice. A speaking tile CONTRADICTS the fit when the fit explains its samples
+// showed the fit was no camera had no voice.
+// Only samples that show movement BOTH ways count here at all (Sample::two_way). A block on the straight edge
+// between two flat areas shows movement across the edge and none along it; along it the search reports "still",
+// and the pictures confirm that, as they would confirm anything. Eight such blocks in a row (a flat stretch of a
+// layer under a flat sky) were a region of their own that "measured 0 px" in a picture panning 5 px, contradicted
+// a fit that was right, and had the flat stretch beside them follow that 0 (RTX, 3e61518 and the DX11 stand-in
+// at 763eea6: 10 of 174 regions on a plain pan). The fit itself keeps such samples: its weights let go of them. A speaking tile CONTRADICTS the fit when the fit explains its samples
 // worse than that one shift does, by more than consensus_px RMS (Contradiction below): the fit is
 // off by a shift there, or it bends across a tile that moves as one. (With layers dense in art the
 // position terms bend to pass through all three layers' middles, and are wrong inside each: on the
@@ -248,7 +255,7 @@ struct TileGrid {
     std::vector<double> un, ux, uy, u2; // n, vx, vy, v^2 of their own vectors
     std::vector<float> ulo, uhi;        // the least and the largest nearness among them
     std::vector<double> iw, i2;         // sw and s2 over them alone
-    std::vector<double> uall;           // all the tile measured
+    std::vector<double> uall;           // all the tile measured both ways
     struct Own { float vx, vy, nearness, ws, rr; };
     std::vector<std::vector<Own>> own;  // the pass's samples per tile, in the order they came
     void Shape(uint32_t width, uint32_t height, float px)
@@ -291,7 +298,7 @@ inline float ScaleAt(int step, const Params& p)
 
 // A tile's samples that move together: those within region_reach_px of its best supported sample, the
 // one with the most of the tile's samples that near it (the first of equals, in the order they came:
-// row by row). Their sums go to un..uhi, iw, i2; uall is all the tile measured.
+// row by row). Their sums go to un..uhi, iw, i2; uall is all the tile measured both ways (Sample::two_way).
 inline void Together(TileGrid& tiles, const Params& p)
 {
     const float reach2 = p.region_reach_px * p.region_reach_px;
@@ -356,7 +363,7 @@ inline void Accumulate(const Sample* samples, size_t count, uint32_t width, uint
         for (int i = 0; i < kTerms; ++i)
             for (int j = i; j < kTerms; ++j) sums[idx++] += double(w * (bu[i] * bu[j] + bv[i] * bv[j]));
         for (int i = 0; i < kTerms; ++i) sums[kPairs + i] += double(w * (bu[i] * rx + bv[i] * ry));
-        if (regions && tiles) tiles->own[at].push_back({a.vx, a.vy, a.nearness, q * q, rr});
+        if (regions && tiles && a.two_way) tiles->own[at].push_back({a.vx, a.vy, a.nearness, q * q, rr});
         sums[kCount] += 1.0;
         sums[kEnergy] += double(0.5f * rr / (1.0f + rr / c2));
         if (rr <= c2) {

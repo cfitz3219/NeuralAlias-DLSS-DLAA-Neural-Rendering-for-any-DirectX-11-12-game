@@ -815,5 +815,39 @@ int main()
                 CHECK(widest < 0.5f * screen::Params{}.consensus_px);
             }
         }},
+        {"a straight edge between two flat areas does not speak for its region", [] {
+            // A picture panning 5 px. In some regions the only thing to see is the straight edge between a flat sky and a
+            // flat stretch of ground: one row of eight blocks. Along that edge nothing can be measured; the search says
+            // "still" and the pictures confirm it (RTX, 3e61518: 8 samples at 0.00 px in a 5 px pan). Such samples show
+            // movement one way only and do not speak. Counted as if they showed both, the same samples contradict a fit
+            // that is right and the flat stretch under them is told to stand still.
+            for (const bool both_ways : {false, true}) {
+                std::vector<screen::Sample> samples;
+                Rng rng{23};
+                for (uint32_t by = 0; by < kH / 8; ++by)
+                    for (uint32_t bx = 0; bx < kW / 8; ++bx) {
+                        screen::Sample a;
+                        a.px = float(bx * 8 + 4) + 0.5f; a.py = float(by * 8 + 4) + 0.5f;
+                        const bool edge_region = (bx / 8) % 3 == 2 && by / 8 == 1;
+                        if (by >= 8) { a.nearness = 0.03f; a.vx = -5.0f + 0.1f * rng.Gauss(); a.vy = 0.1f * rng.Gauss(); a.confirmed = rng.Next() < 0.4f; }
+                        if (edge_region) { a.confirmed = by == 8; a.vx = 0.0f; a.vy = 0.0f; a.two_way = both_ways; }
+                        samples.push_back(a);
+                    }
+                const screen::Layers l = screen::FitLayers(samples.data(), samples.size(), kW, kH);
+                CHECK(l.far_fit.valid);
+                int flat = 0, right = 0;
+                for (const auto& a : samples) {
+                    const uint32_t bx = uint32_t(a.px) / 8, by = uint32_t(a.py) / 8;
+                    if (!((bx / 8) % 3 == 2 && by / 8 == 1) || by == 8) continue;
+                    ++flat;
+                    float x, y;
+                    if (screen::Given(l, a.px, a.py, 0.03f, kW, kH, {}, x, y) && std::fabs(x + 5.0f) < 0.25f && std::fabs(y) < 0.25f) ++right;
+                }
+                std::printf("  edge samples counted as %s: %d regions contradict the fit, %d of %d flat places under the edge are given the pan\n",
+                            both_ways ? "showing movement both ways (the old reading)" : "what they are", l.far_parts.contradicting, right, flat);
+                if (both_ways) { CHECK(l.far_parts.contradicting > 0 && right < flat); }
+                else { CHECK(l.far_parts.contradicting == 0 && right == flat && l.far_parts.one_movement); }
+            }
+        }},
     });
 }

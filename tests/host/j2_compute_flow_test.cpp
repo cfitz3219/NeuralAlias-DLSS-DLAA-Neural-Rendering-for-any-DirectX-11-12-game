@@ -429,7 +429,9 @@ int main(int argc,char** argv){
         // each textured art with flat stretches between (some tiles hold nothing to measure and are answered by their neighbours). What is checked is the vector the arbiter hands on
         // (what DLSS is given): the sky is not pulled along, and a flat stretch inside a layer scrolls with its layer.
         // The control is the same picture moved as one (an ordinary pan): the fit stands and the sky goes with it.
-        // `top` moves every edge between the bands down: 0 puts them on the regions' own edges (64 px), 20 inside regions and inside blocks, 52 leaves a region 12 px of a layer under 52 px of sky.
+        // `top` moves every edge between the bands down: 0 puts them on the regions' own edges (64 px), 20 inside regions and inside blocks, 52 leaves a region 12 px of a layer under 52 px of sky
+        // (and of the third layer only 12 px). With the edges inside regions a flat stretch of a layer under the flat sky shows one straight edge and nothing else:
+        // those samples show movement one way only and must not speak for their region (screen_motion.hpp Sample::two_way).
         if(!large) for(const unsigned top:{0u,20u,52u}) {
             const auto band=[&](unsigned y){return y<h/4+top?-1:y<h/2+top?0:y<h*3/4+top?1:2;};
             const auto textured=[](int x,unsigned){return ((x%192)+192)%192<112;}; // art 112 px wide with flat stretches of 80 px (wider than a tile) between
@@ -525,11 +527,15 @@ int main(int argc,char** argv){
                                 layer_flat[0]?layer_error[0]/layer_flat[0]:0.,layer_flat[1]?layer_error[1]/layer_flat[1]:0.,layer_flat[2]?layer_error[2]/layer_flat[2]:0.);
                     CHECK(sky>10000&&flat>(top<50?5000u:2000u)&&tex>1000);
                     CHECK(tex_given>tex*9/10);CHECK(tex_error/(std::max)(tex_given,1u)<.25);
-                    CHECK(s.screen_not_one==(sp.one?0u:1u));
+                    // Edges moved 52 px leave the third layer 12 px at the bottom: two layers, which ARE a camera walking sideways while it
+                    // turns as far as two pictures can tell (screen_motion.hpp, the stated limit). The fit stands there; what is asked is that it is right inside the layers.
+                    const bool two_layers=top>=50;
+                    if(!two_layers)CHECK(s.screen_not_one==(sp.one?0u:1u));
+                    else if(sp.one)CHECK(s.screen_not_one==0u);
                     if(sp.one){ // an ordinary pan: the fit stands, the sky and the flat stretches go with it
                         CHECK(sky_given>sky*99/100);CHECK(sky_error/sky<.25);CHECK(flat_given>flat*99/100);CHECK(flat_error/(std::max)(flat_given,1u)<.25);
                     } else {
-                        CHECK(sky_given<=sky/100);            // nothing in the picture says how the sky moves: it is not pulled along
+                        if(!two_layers)CHECK(sky_given<=sky/100); // nothing in the picture says how the sky moves: it is not pulled along
                         CHECK(flat_given>flat*8/10);CHECK(flat_error/(std::max)(flat_given,1u)<.25); // a flat stretch scrolls with its own layer
                     }
                 }

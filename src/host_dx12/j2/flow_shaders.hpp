@@ -264,6 +264,13 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
     }
     return float4(best, e, e0);
 }
+// Whether a window shows movement both ways (total_motion.hpp TwoWay; refine's one_way).
+bool window_two_way(Window win) {
+    float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;
+    float mid = 0.5 * (a11 + a22);
+    float spread = sqrt(max(0.0, 0.25 * (a11 - a22) * (a11 - a22) + a12 * a12));
+    return !(mid - spread < kTotalEdge * (mid + spread));
+}
 // The vector that explains the window best, among the refined hypothesis `hyp` and the refined
 // search vector (total_motion.hpp BestVector). False: the pictures cannot measure here (flat, or
 // neither explains them). e_with: the error `hyp` leaves exactly; limit: what counts as explaining;
@@ -375,7 +382,8 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
 // One sample per 8x8 block, at its centre: the best vector itself, with no preference for
 // stillness (total_motion.hpp SamplePixel). t_color is bound as the depth; u_enc as the fit's grid
 // (RGBA32F, one texel per block): xy the vector, z the depth's distance from its far end, w 1 when
-// the pictures confirm the vector.
+// the pictures confirm the vector and 2 when its window also shows movement both ways (only such a
+// sample may speak for its region; screen_motion.hpp Sample::two_way).
 [numthreads(8, 8, 1)]
 void fit_sample(uint3 id : SV_DispatchThreadID) {
     if (id.x >= gw || id.y >= gh) return;
@@ -393,7 +401,7 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
         // A coherent brightness change is not a shift. Without this, a
         // changing light on a strong slope biases the fitted camera motion.
         bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap);
-        o = float4(best, nearness_of(t_color[c].x), confirmed ? 1.0 : 0.0);
+        o = float4(best, nearness_of(t_color[c].x), !confirmed ? 0.0 : window_two_way(window_at(p, true)) ? 2.0 : 1.0);
     }
     u_enc[id.xy] = o;
 }
@@ -402,7 +410,7 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
 // its own sample's values, then lane t sums value t (and t + 64) over the group's samples in lane
 // order: one barrier, and the 81 sums are made and stored side by side.
 groupshared float gf[64 * FIT_GATHER];
-groupshared uint gc[64];
+groupshared uint gc[64]; // bit 0: the lane's sample is used; bit 1: it shows movement both ways
 groupshared uint gsup[64]; // how many of the tile's samples lie within kFitRegionReach of this lane's
 [numthreads(64, 1, 1)]
 void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -415,7 +423,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     if (!idle && cell.x < gw && cell.y < gh) {
         const float4 a = t_hist[cell];
         if (fit_usable(a) && fit_holds(a.z, asfloat(u_cnt.Load(FIT_SPLIT * 4)))) {
-            used = 1u;
+            used = a.w > 1.5 ? 3u : 1u; // bit 1: shows movement both ways, and may speak for the tile
             const uint base = gi * FIT_GATHER;
             const float2 p = float2(cell * block + block / 2) + 0.5 - float2(jitter_x, jitter_y);
             float bu[FIT_TERMS], bv[FIT_TERMS];
@@ -455,7 +463,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             gf[base + FIT_VALUES + 9] = a.z; // the largest
             gf[base + FIT_VALUES + 10] = ws;
             gf[base + FIT_VALUES + 11] = ws * rr;
-            gf[base + FIT_VALUES + 12] = 1.0; // all the tile measured
+            gf[base + FIT_VALUES + 12] = 1.0; // all the tile measured both ways
         }
     }
     gc[gi] = used;
@@ -465,10 +473,10 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // take only the samples within reach of it.
     const float reach2 = kFitRegionReach * kFitRegionReach;
     uint support = 0u;
-    if (!idle && used != 0u) {
+    if (!idle && (used & 2u) != 0u) {
         const float2 mine = float2(gf[gi * FIT_GATHER + FIT_VALUES + 5], gf[gi * FIT_GATHER + FIT_VALUES + 6]);
         [loop] for (uint other = 0; other < 64; ++other) {
-            if (gc[other] != 0u) {
+            if ((gc[other] & 2u) != 0u) {
                 const float2 dv = float2(gf[other * FIT_GATHER + FIT_VALUES + 5], gf[other * FIT_GATHER + FIT_VALUES + 6]) - mine;
                 support += dot(dv, dv) <= reach2 ? 1u : 0u;
             }
@@ -484,12 +492,12 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             const uint t = gi + part * 64;
             if (t < FIT_GATHER) {
                 const bool least = t == FIT_VALUES + 8, largest = t == FIT_NEAREST || t == FIT_VALUES + 9;
-                const bool together = t >= FIT_VALUES + 4 && t <= FIT_VALUES + 11;
+                const bool together = t >= FIT_VALUES + 4 && t <= FIT_VALUES + 11, both_ways = t >= FIT_VALUES + 4;
                 float sum = least ? 3.0e38 : 0.0;
                 [loop] for (uint lane = 0; lane < 64; ++lane) {
                     if (gc[lane] != 0u) {
-                        bool counts = true;
-                        if (together) {
+                        bool counts = !both_ways || (gc[lane] & 2u) != 0u;
+                        if (counts && together) {
                             const float2 dc = float2(gf[lane * FIT_GATHER + FIT_VALUES + 5], gf[lane * FIT_GATHER + FIT_VALUES + 6]) - centre;
                             counts = most != 0u && dot(dc, dc) <= reach2;
                         }

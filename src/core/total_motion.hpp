@@ -249,14 +249,27 @@ inline bool RawOn(const Image& cur, float px, float py, bool have_raw, float raw
     return have_raw && px + raw_x >= 0.0f && py + raw_y >= 0.0f && px + raw_x <= float(cur.width) && py + raw_y <= float(cur.height);
 }
 
+// Whether a window shows movement both ways. A window with one gradient direction only (an edge between two flat
+// areas, Refine's `edge`) shows movement across the edge and none along it: whatever is reported along it was
+// not measured.
+inline bool TwoWay(const Window& w, const Params& p = {})
+{
+    const float a11 = w.a11 + p.damp, a22 = w.a22 + p.damp, a12 = w.a12;
+    const float half = 0.5f * (a11 + a22);
+    const float spread = std::sqrt((std::max)(0.0f, 0.25f * (a11 - a22) * (a11 - a22) + a12 * a12));
+    return !(half - spread < p.edge * (half + spread));
+}
+
 // One sample for the screen's motion (screen_motion.hpp): the best vector itself, below a pixel,
 // with no preference for exact stillness. A single pixel prefers "still" so that jitter is not
 // reported as motion; over thousands of samples that preference would be a bias (every slow
 // parallax read as zero), and their noise averages out instead. False: not a sample.
+// `two_way`: the sample's window shows movement both ways (TwoWay); only such a sample may speak for its region.
 inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py, bool have_raw, float raw_x, float raw_y,
-                        float& vx, float& vy, const Params& p = {})
+                        float& vx, float& vy, const Params& p = {}, bool* two_way = nullptr)
 {
     float eb, e_with, limit, e_snap;
+    if (two_way) *two_way = TwoWay(WindowAt(cur, px, py, p.lone, true), p);
     return BestVector(cur, prev, px, py, RawOn(cur, px, py, have_raw, raw_x, raw_y), raw_x, raw_y, 0.0f, 0.0f, p,
                       vx, vy, eb, e_with, limit, e_snap, true);
 }
