@@ -176,7 +176,7 @@ struct State {
     bool done_screen = false, done_tiles = false, done_pair = false;
     bool scaled_tiles = false;
     uint32_t padded_layouts = 0;
-    uint32_t centered_in_window = 0;
+    uint32_t centered_in_window = 0, outside_in_window = 0;
     RegionalTiles regional_anchor;
     shadow::Context regional_context;
     const void* regional_source = nullptr;
@@ -514,7 +514,8 @@ void emit_window(bool force)
     char line[2048];
     const auto verdicts = na::referee::Judge(g.window);
     na::referee::Format(line, sizeof line, g.window, verdicts);
-    na::eventlog::Emit("referee", "%s centered_screen_samples=%u", line, g.centered_in_window);
+    na::eventlog::Emit("referee", "%s centered_screen_samples=%u picture_outside_screen_own_cells_samples=%u", line, g.centered_in_window,
+                       g.outside_in_window);
     {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
         const uint32_t traits_before = g.kind.Traits();
         const bool changed = g.kind.Close();
@@ -591,6 +592,7 @@ void emit_window(bool force)
     ++g.stats.logged;
     g.window = na::referee::Window();
     g.centered_in_window = 0;
+    g.outside_in_window = 0;
     g.window_at = now;
 }
 
@@ -640,6 +642,16 @@ void collect_sample()
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
         score = na::referee::Score(observations);
+        // Part 1: where a quarter of the screen or more is the screen's own (interface panels, bars: cells that
+        // stay as they are while DLSS's input under them changes), the picture question is asked outside it.
+        // Whole-screen edges of a game that is mostly interface say "does not look like the screen" of the
+        // right image. When too little is left to compare, the whole-screen answer stands.
+        if (g.done_screen && g.kind.OwnCellCount() * 4 >= kThumbFloats) {
+            const float in_outside = g.kind.PictureOutsideOwnCells(samples, kThumbInput);
+            const float out_outside = g.kind.PictureOutsideOwnCells(samples, kThumbOutput);
+            if (std::isfinite(in_outside)) { score.picture = in_outside; ++g.outside_in_window; }
+            if (std::isfinite(out_outside)) score.picture_output = out_outside;
+        }
         if (!g.kind_seeded) {
             g.kind_seeded = true;
             const uint32_t remembered = na::referee::memory::RememberedKind();
@@ -719,7 +731,9 @@ void collect_sample()
         const bool ambiguous = g.done_tiles && score.tiles_textured >= kTiles / 2 &&
             score.tiles_input + score.tiles_output < 2 && !trial.delivered && !trial.bypassed;
         relocate = g.done_tiles && (score.tiles_textured < kTiles / 2 || ambiguous);
-        if (relocate) suggested_tiles = FindTexturedTiles(samples, ambiguous, g.sampled_locations);
+        // Probes are never moved under the screen's own cells (a panel's text over scene texture is not shared detail).
+        if (relocate) suggested_tiles = FindTexturedTiles(samples, ambiguous, g.sampled_locations,
+                                                          g.kind.OwnCells().empty() ? nullptr : g.kind.OwnCells().data());
         bool keep_receipt;
         {
             std::lock_guard<std::mutex> lock(g.m);

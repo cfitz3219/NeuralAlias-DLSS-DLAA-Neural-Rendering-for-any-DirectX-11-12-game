@@ -90,6 +90,60 @@ int main() { return test::run({
         });
         CHECK(!(u & Bit(Trait::Interface)));
     }},
+    {"mostly interface: the picture is compared outside the screen's own cells, and a wrong image still fails there", [] {
+        // Panels cover everything but a window in the middle; the 3D picture slides under them.
+        const auto window = [](uint32_t x, uint32_t y) { return x > 44 && x < 84 && y > 20 && y < 52; };
+        const auto panel = [](uint32_t x, uint32_t y) { return -2.f + float((x * 5 + y * 3) % 7) * .3f; }; // text-like detail
+        FrameKind kind;
+        Frame last;
+        for (unsigned k = 0; k < 8; ++k) {
+            auto in = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k) * 3); };
+            auto screen = [&, k](uint32_t x, uint32_t y) { return window(x, y) ? Scene(x, y, int(k) * 3) : panel(x, y); };
+            last = Make(in, screen, Pan);
+            kind.Add(last.data.data(), true, true, 2560, 1440, last.score);
+        }
+        // The map: most of the panel cells, none of the window's.
+        const uint32_t panel_cells = kThumbFloats - 39 * 31;
+        CHECK(kind.OwnCellCount() > panel_cells * 8 / 10 && kind.OwnCellCount() <= panel_cells);
+        for (uint32_t y = 22; y < 51; ++y) for (uint32_t x = 46; x < 83; ++x) CHECK(!kind.OwnCells()[y * kThumbW + x]);
+        // The whole screen says "does not look like the screen" of the right image; outside the panels it matches.
+        const Sample sample{last.data.data(), true, false, false, 0.f, nullptr};
+        const float whole = Score(sample).picture;
+        const float outside = kind.PictureOutsideOwnCells(last.data.data());
+        CHECK(std::isfinite(whole) && whole < Params().picture_match);
+        CHECK(outside > .95f);
+        // A wrong image under the same panels (another layer: unrelated detail) fails outside them as well.
+        Frame wrong = last;
+        for (uint32_t y = 0; y < kThumbH; ++y) for (uint32_t x = 0; x < kThumbW; ++x) wrong.in()[y * kThumbW + x] = -3.f + float((x * 3 + y * 11) % 5) * .4f;
+        CHECK(kind.PictureOutsideOwnCells(wrong.data.data()) < Params().picture_partial);
+        // The panels close (the screen shows the scene everywhere): the cells are given back at once.
+        Frame open = Make([](uint32_t x, uint32_t y) { return Scene(x, y, 40); }, [](uint32_t x, uint32_t y) { return Scene(x, y, 40); }, Pan);
+        kind.Add(open.data.data(), true, true, 2560, 1440, open.score);
+        CHECK(kind.OwnCellCount() < panel_cells / 20);
+        // Before two screens were seen there is no map, and no answer.
+        FrameKind fresh;
+        CHECK(fresh.OwnCells().empty() && !std::isfinite(fresh.PictureOutsideOwnCells(last.data.data())));
+    }},
+    {"a clipped sky and black bars hide what is under them without being interface", [] {
+        // The top third of the screen is clipped to white while the input under it keeps changing (clouds in HDR).
+        FrameKind sky;
+        const uint32_t t = Run(sky, 4, [](unsigned k) {
+            auto in = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k) * 3); };
+            auto screen = [k](uint32_t x, uint32_t y) { return y < 40 ? 0.f : Scene(x, y, int(k) * 3); };
+            return Make(in, screen, Pan);
+        });
+        CHECK(!(t & Bit(Trait::Interface)) && sky.Last().value[unsigned(Trait::Interface)] < .05f);
+        // The same area drawn as a panel with something on it is interface.
+        FrameKind panel;
+        const uint32_t u = Run(panel, 4, [](unsigned k) {
+            auto in = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k) * 3); };
+            auto screen = [k](uint32_t x, uint32_t y) { return y < 40 ? -2.f + float((x * 5 + y * 3) % 7) * .3f : Scene(x, y, int(k) * 3); };
+            return Make(in, screen, Pan);
+        });
+        CHECK((u & Bit(Trait::Interface)) && panel.Last().value[unsigned(Trait::Interface)] > .45f);
+        // Either way the cells are the screen's own for the picture comparison.
+        CHECK(sky.OwnCellCount() > kThumbW * 36 && panel.OwnCellCount() > kThumbW * 36);
+    }},
     {"racing and flying: motion that grows from the middle outward is told as rush, a pan is not", [] {
         FrameKind kind;
         const uint32_t t = Run(kind, 4, [](unsigned k) {

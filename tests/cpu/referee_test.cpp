@@ -455,6 +455,40 @@ void TestPictureScoring()
             if (p < kThumbFloats && std::fabs(in[p] - out[p]) > .05f) ++witnesses;
         }
         check(witnesses == 4 && controls == 4, "ambiguous textured views: four probes find distinguishing detail and four retain independent coverage");
+        // The screen's own cells (interface panels): no probe is moved under them. Here the left half is a panel.
+        std::vector<uint8_t> own(kThumbFloats, 0);
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW / 2; ++x) own[y * kThumbW + x] = 1;
+        const auto clear = FindTexturedTiles(data.data(), false, {}, own.data());
+        unsigned under = 0, moved = 0;
+        for (unsigned k = 0; k < kTiles; ++k) {
+            if (!clear.cell[k]) continue;
+            ++moved;
+            if ((clear.cell[k] - 1) % kThumbW < kThumbW / 2 + 1) ++under;
+        }
+        check(moved == 4 && under == 0, "probes are placed only where the screen is not the screen's own (the four regions under the panel keep their places)");
+    }
+    { // A black scene under a black screen with only the interface showing is neither a match nor a mismatch.
+        std::vector<float> data(kResultFloats, 0.f);
+        float* in = data.data() + BlockOffset(kThumbInput);
+        float* out = data.data() + BlockOffset(kThumbOutput);
+        float* shown = data.data() + BlockOffset(kThumbScreen);
+        const float black = LogLuma(0.f);
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW; ++x) {
+            const unsigned i = y * kThumbW + x;
+            in[i] = out[i] = black;
+            shown[i] = y > 60 ? -2.f + float((x * 5 + y * 3) % 7) * .3f : black; // a HUD strip along the bottom
+        }
+        const Sample faded{data.data(), true, false, false, 0.f, nullptr};
+        check(!std::isfinite(Score(faded).picture) && !std::isfinite(Score(faded).picture_output),
+              "picture: a black scene (fade, loading, unlit night) under a black screen with a HUD is not measured");
+        Window w;
+        w.Add(Score(faded));
+        check(Judge(w).picture == Verdict::NotMeasured, "picture: such samples do not count as 'does not look like the screen'");
+        // The same black image under a screen full of lit detail is still a mismatch (an empty layer).
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW; ++x)
+            shown[y * kThumbW + x] = -3.f + float((x * 3 + y * 11) % 5) * .4f;
+        const Sample empty{data.data(), true, false, false, 0.f, nullptr};
+        check(Score(empty).picture == 0.f, "picture: a black image under a lit screen still looks nothing like it");
     }
 }
 

@@ -53,11 +53,14 @@ struct KindNumbers {
 
 class FrameKind {
 public:
-    static constexpr float kNearBlack = -8.f;     // log2 luminance: under about 1/250 of white
+    static constexpr float kNearBlack = kNearBlackLog; // log2 luminance: under about 1/250 of white (core/referee.hpp)
     static constexpr float kEdge = .03f;          // log2 step to a neighbour that counts as an edge
     static constexpr float kStatic = .01f;        // a screen cell that changed less than this stayed as it was
     static constexpr float kChanged = .08f;       // an input cell that changed more than this shows something else
     static constexpr unsigned kRaise = 2, kDrop = 3;
+    // A cell of the screen is the screen's own (interface, a bar, a clipped sky) once it stayed as it was this
+    // many times while DLSS's input under it changed, with no change of its own in between.
+    static constexpr uint8_t kCellOwn = 3, kCellMost = 6;
     // Raise above `on`, drop below `off`.
     static constexpr float kOn[kTraits] = {.60f, .70f, .45f, .08f, .50f, .50f, .40f};
     static constexpr float kOff[kTraits] = {.45f, .55f, .30f, .04f, .25f, .10f, .25f};
@@ -90,12 +93,28 @@ public:
         }
         // interface: the screen kept a cell exactly while the input under it changed
         if (have_screen && have_prev_) {
-            uint32_t changed = 0, kept = 0;
+            if (cells_.size() != kThumbFloats) { cells_.assign(kThumbFloats, 0); own_.assign(kThumbFloats, 0); }
+            float top = -1e30f;
+            for (uint32_t i = 0; i < kThumbFloats; ++i) top = (std::max)(top, screen[i]);
+            uint32_t changed = 0, kept = 0, own = 0;
             for (uint32_t i = 0; i < kThumbFloats; ++i) {
-                if (std::fabs(in[i] - prev_in_[i]) < kChanged) continue;
+                const float moved = std::fabs(screen[i] - prev_screen_[i]);
+                const bool under = std::fabs(in[i] - prev_in_[i]) >= kChanged;
+                // The map of the screen's own cells (part 1: the picture is compared outside them).
+                if (moved >= kChanged) cells_[i] = 0;
+                else if (under && moved < kStatic && cells_[i] < kCellMost) ++cells_[i];
+                own_[i] = cells_[i] >= kCellOwn ? 1 : 0;
+                own += own_[i];
+                if (!under) continue;
                 ++changed;
-                if (std::fabs(screen[i] - prev_screen_[i]) < kStatic) ++kept;
+                if (moved >= kStatic) continue;
+                // The interface NUMBER counts only cells that show something: a black cell (a bar, a crushed
+                // shadow) or a flat cell at the picture's brightest value (a clipped sky, snow) hides the change
+                // under it without any interface being drawn there.
+                if (screen[i] < kNearBlack || (screen[i] >= top - .02f && Flat(screen, i))) continue;
+                ++kept;
             }
+            own_cells_ = own;
             // Judged only when the picture really moved: a still camera says nothing about the interface.
             if (changed * 10 >= kThumbFloats) { interface_ += float(kept) / float(kThumbFloats); ++interface_n_; }
         }
@@ -170,6 +189,21 @@ public:
 
     uint32_t Traits() const { return traits_; }
     bool Has(Trait t) const { return traits_ & Bit(t); }
+    // The screen's own cells: where the screen does not show what DLSS's input does (interface panels, bars,
+    // clipped or crushed areas). 0/1 a thumbnail cell; empty until two screens were seen.
+    const std::vector<uint8_t>& OwnCells() const { return own_; }
+    uint32_t OwnCellCount() const { return own_cells_; }
+    // The picture question asked outside those cells: edge correlation of `which` (kThumbInput or kThumbOutput)
+    // and the screen, the screen's own cells left out as holes. NaN when too little is left to compare.
+    float PictureOutsideOwnCells(const float* data, Block which = kThumbInput) const
+    {
+        if (!data || own_.size() != kThumbFloats) return std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> a(data + BlockOffset(which), data + BlockOffset(which) + kThumbFloats);
+        std::vector<float> b(data + BlockOffset(kThumbScreen), data + BlockOffset(kThumbScreen) + kThumbFloats);
+        const float hole = std::numeric_limits<float>::quiet_NaN();
+        for (uint32_t i = 0; i < kThumbFloats; ++i) if (own_[i]) a[i] = b[i] = hole;
+        return EdgeCorrelation(a.data(), b.data(), kThumbW, kThumbH);
+    }
     const KindNumbers& Last() const { return last_; }
     uint32_t Windows() const { return windows_; }
     // Another swap chain or another game picture: nothing is carried over.
@@ -186,11 +220,20 @@ public:
             if (traits_ & (1u << t)) at += std::snprintf(names + at, sizeof names - size_t(at), "%s%s", at ? "," : "", TraitName(t));
         const auto& v = last_.value;
         return std::snprintf(out, size,
-            "traits=\"%s\" windows=%u samples=%u dark=%.2f low_texture=%.2f interface=%.2f bars_screen=%.2f bars_picture=%.2f rush=%.2f motion_px=%.1f size_moves=%.1f unexplained=%.2f",
-            at ? names : "ordinary", windows_, last_.samples, v[0], v[1], v[2], last_.bars_screen, last_.bars_picture, v[4], last_.motion_px, v[5], v[6]);
+            "traits=\"%s\" windows=%u samples=%u dark=%.2f low_texture=%.2f interface=%.2f bars_screen=%.2f bars_picture=%.2f rush=%.2f motion_px=%.1f size_moves=%.1f unexplained=%.2f screen_own_cells=%.2f",
+            at ? names : "ordinary", windows_, last_.samples, v[0], v[1], v[2], last_.bars_screen, last_.bars_picture, v[4], last_.motion_px, v[5], v[6],
+            float(own_cells_) / float(kThumbFloats));
     }
 
 private:
+    // No edge to the right or below (the same measure as low texture).
+    static bool Flat(const float* t, uint32_t i)
+    {
+        const uint32_t x = i % kThumbW, y = i / kThumbW;
+        const float right = x + 1 < kThumbW ? std::fabs(t[i + 1] - t[i]) : 0.f;
+        const float below = y + 1 < kThumbH ? std::fabs(t[i + kThumbW] - t[i]) : 0.f;
+        return right + below < kEdge;
+    }
     // Share of the thumbnail's rows and columns that belong to near-black bands running in from an edge.
     static float Bands(const float* t)
     {
@@ -215,6 +258,8 @@ private:
     uint32_t screens_ = 0, interface_n_ = 0, motion_n_ = 0, rush_ = 0, unexplained_n_ = 0, size_changes_ = 0;
     uint32_t last_w_ = 0, last_h_ = 0, traits_ = 0, windows_ = 0;
     std::vector<float> prev_in_, prev_screen_;
+    std::vector<uint8_t> cells_, own_; // per screen cell: times kept while the input changed; and the 0/1 map from it
+    uint32_t own_cells_ = 0;
     bool have_prev_ = false;
 };
 
