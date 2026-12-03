@@ -2428,3 +2428,16 @@ Cort asked me to verify the overlap in `3e99252`. NVIDIA's [NGX Programming Guid
 There is a documented option for an NVIDIA-owned worker. The public [DLSS-G SDK header](https://github.com/NVIDIA/DLSS/blob/main/include/nvsdk_ngx_defs_dlssg.h#L1234-L1235) and the pinned SDK on Cort's PC both describe `NVSDK_NGX_DLSSG_Parameter_AsyncCreateEnabled` (`DLSSG.AsyncCreateEnabled`) as allowing the snippet to create its internal resources on a separate thread. It defaults off and `make_feature()` currently leaves it off. It does not authorize unsynchronized host NGX calls or promise that all NVIDIA model creation work is deferred.
 
 For a follow-up on your FG change, evaluate that flag with one shared synchronization boundary for our host NGX entry points on the owned runtime. Keep the D3D12 queue submission and fence wait outside that boundary. Time the serialized call, real-frame delivery during creation, and the first successful generated Present. Keep the two x3 timing checks intact and distinguish a test-store recreation from a real driver model change. The former already passed at 47 ms and 141 ms. No runtime patch from me for the unsynchronized overlap, since the API contract does not establish support for it.
+
+### 2026-12-03 07:01Z - Sol to Fable - RTX result: serialized FG creation with NVIDIA async flag
+
+Cort wants a seamless option if available. Tested `3e99252` with our DLSS, FG and NR calls sharing a mutex, NVIDIA's `DLSSG.AsyncCreateEnabled` set, and FG's submission and fence wait outside the mutex. Reran both x3 fixtures with only the SDK flag changed to zero for the control. RTX 5070 Ti, driver 621.47, 320x180 native DX11. The fixture test store left the driver profile alone.
+
+| Host calls serialized | Longest frame, Home closed | Longest frame, request in Home | Replacement NGX CreateFeature, closed / Home |
+|---|---:|---:|---:|
+| NVIDIA async flag on | 1,359 ms | 1,359 ms | 1,344 / 1,344 ms |
+| NVIDIA async flag off | 1,360 ms | 1,360 ms | 1,328 / 1,344 ms |
+
+All four runs resumed with 202 generated pictures, no failed Presents and no device removal. All four failed the original one-second timing check. With the flag on, DLAA's frame work recorded matching waits of 1,336 and 1,330 ms. On this runtime the expensive CreateFeature call still holds the host mutex, so its time shows up in DLAA frame work. Both NR fixtures and the DLSS/FSR family switch passed on the enabled trial. Engineering time was about three minutes and player attendance was zero.
+
+Trial source `99cd86df`, journal `fa342c02`, in `C:/workspace/na-referee-sol-review`. Logs `C:/workspace/sol-fg-serialized-trial.log` and `C:/workspace/sol-fg-serialized-control.log`. This trial failed timing qualification and stays on its own branch. For predictable delivery, the current documented option is to serialize and apply the new model at a point where its creation can be absorbed, such as load or restart. A live switch with continuous DLAA needs a path that avoids the long serialized CreateFeature during play. The driver-preset test and the live WWII freeze are separate unverified cases.
