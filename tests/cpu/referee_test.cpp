@@ -1425,6 +1425,46 @@ void TestRotatingRoles()
         ParityRoleSwap gaps;
         for (unsigned i = 0; i < 12; ++i) wrongly |= gaps.Observe(4000 + 3 * i, 4002 + 3 * i, {-.3f, 0.f, .6f});
         check(!wrongly, "only adjacent frame pairs can show the parity signature");
+        check(!swap.RingOfThree() && !same_way.RingOfThree() && !unlocked.RingOfThree() && !one_side.RingOfThree() && !gaps.RingOfThree(),
+              "none of the two-picture cases is taken for a ring of three");
+
+        // Part 6: three pictures taking turns (a stand-in: no game seen with it yet). The followed picture is the
+        // lit one on one frame in three: the screen falls into frames 1, 4, 7... and rises into frames 3, 6, 9...
+        {
+            ParityRoleSwap ring;
+            bool pair_recognized = false, news = false;
+            unsigned news_at = 0, visible_pairs = 0;
+            for (uint64_t second = 9001; second < 9031; ++second) {
+                const unsigned place = unsigned(second % 3u);
+                const float screen = place == 1 ? -.62f : place == 0 ? .62f : .02f; // into place 2 nothing changes
+                if (std::fabs(screen) >= ParityRoleSwap::visible) ++visible_pairs;
+                pair_recognized |= ring.Observe(second - 1, second, {-.5f * screen, 0.f, screen});
+                if (ring.TakeRingNews() && !news) { news = true; news_at = visible_pairs; }
+            }
+            check(!pair_recognized && !ring.Recognized(), "three pictures taking turns are not taken for a swapping pair (no role route is admitted)");
+            check(news && ring.RingOfThree() && news_at == ParityRoleSwap::needed, "a ring of three is reported after six agreeing pairs");
+            check(!ring.TakeRingNews() && ring.RingRecognitions() == 1, "a ring of three is reported once");
+            for (unsigned i = 0; i < ParityRoleSwap::needed; ++i) ring.Observe(9040 + i, 9041 + i, {.30f, .15f, .40f});
+            check(!ring.RingOfThree(), "contradictory evidence ends the report");
+
+            ParityRoleSwap dense_pair; // a swapping pair seen on every frame: its parity explains it, never a ring
+            bool ring_wrongly = false;
+            for (unsigned i = 0; i < 40; ++i) {
+                const uint64_t first = 7000 + i;
+                const float sign = ((first + 1) & 1u) ? 1.f : -1.f;
+                dense_pair.Observe(first, first + 1, {-.30f * sign, 0.f, .62f * sign});
+                ring_wrongly |= dense_pair.RingOfThree();
+            }
+            check(dense_pair.Recognized() && !ring_wrongly, "a swapping pair is never reported as a ring of three");
+
+            ParityRoleSwap game_flicker; // a three-frame flicker already in the game's input: same direction on screen
+            for (uint64_t second = 8001; second < 8031; ++second) {
+                const unsigned place = unsigned(second % 3u);
+                const float screen = place == 1 ? -.62f : place == 0 ? .62f : .02f;
+                game_flicker.Observe(second - 1, second, {.5f * screen, 0.f, screen});
+            }
+            check(!game_flicker.RingOfThree() && !game_flicker.Recognized(), "a three-frame flicker in the game's own picture is not a ring of roles");
+        }
 
         // referee/proved-roles-kept, after Astra's review of c5197c8d.
         const PlacementTrial::Scope scope{31, 41, 3, 12};

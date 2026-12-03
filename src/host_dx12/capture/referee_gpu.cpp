@@ -981,6 +981,14 @@ void collect_sample()
                     (unsigned long long)g.parity.Matched(), g.parity.Phase() > 0 ? "odd" : "even",
                     (unsigned long long)g.captured_context.color, (unsigned long long)g.captured_context.generation);
             }
+            if (g.parity.TakeRingNews())
+                na::eventlog::Emit("referee_parity_swap", "frames=%llu,%llu region=%u,%u change_stops=%.3f/%.3f/%.3f period=3 acted=0 "
+                    "color=%llu generation=%llu why=\"the screen flips brightness opposite to the DLAA input in step with every third "
+                    "frame: three scene pictures take turns. Reported only: the routes follow a pair of roles, not a ring of three\"",
+                    (unsigned long long)g.pre_ordinal, (unsigned long long)g.main_ordinal,
+                    transition.region % FlickerTransition::columns, transition.region / FlickerTransition::columns,
+                    transition.stops[0], transition.stops[1], transition.stops[2],
+                    (unsigned long long)g.captured_context.color, (unsigned long long)g.captured_context.generation);
             if (g.parity.Matched() != matched) g.parity_at = now;
             g.stats.parity_matched = g.parity.Matched();
             g.trace_source = g.swapchain;
