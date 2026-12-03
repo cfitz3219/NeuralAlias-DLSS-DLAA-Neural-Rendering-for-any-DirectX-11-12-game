@@ -118,7 +118,7 @@ int main() { return test::run({
         WorldCheck c; uint64_t tag = 0;
         c.Begin();
         CHECK(CompareWorld(Fast(0), Fast(1)).fraction > WorldCheck::kTooMuchMotion);
-        for (uint32_t i = 0; i + 1 < WorldCheck::kUnseenTries; ++i)
+        for (uint32_t i = 0; i + 1 < WorldCheck::kCoarsePasses; ++i)
             CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Retry);
         // A judged pass (so both APIs deliver the small picture), still marked for a closer look when the view calms.
         CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Passed);
@@ -134,21 +134,35 @@ int main() { return test::run({
         uint32_t looks = 0, next = 0;
         for (; looks < 64 && v != WorldCheck::Verdict::Failed; ++looks) {
             v = Look(c, tag, Fast(0), Fast(1), Wrong(Fast(2)));
-            CHECK(v != WorldCheck::Verdict::Passed && v != WorldCheck::Verdict::PassedUnseen);
+            CHECK(v != WorldCheck::Verdict::Passed && v != WorldCheck::Verdict::Inconclusive);
             if (v == WorldCheck::Verdict::NextInputs) ++next;
         }
         CHECK(v == WorldCheck::Verdict::Failed && c.Coarse() && next >= 1 && looks == (next + 1) * WorldCheck::kStrikes);
     }},
-    {"when even the coarse comparison cannot tell (the comparison pictures are different scenes), it is let through unjudged as before", [] {
+    {"a changed world span cannot borrow coarse results from before the change", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Begin();
+        CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Retry);
+        CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Retry);
+        c.Begin(); // adapter reports a changed draw span
+        CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Retry);
+    }},
+    {"one coarse success cannot qualify an otherwise unjudgeable trial", [] {
         WorldCheck c; uint64_t tag = 0;
         c.Begin();
         WorldGrid bright = Scene(0);
         for (auto& v : bright) v = uint8_t(v + 50);
         CHECK(CompareWorldCoarse(Scene(0), bright) > WorldCheck::kCoarseTooMuch);
-        for (uint32_t i = 0; i + 1 < WorldCheck::kUnseenTries; ++i)
+        for (uint32_t i = 0; i + 1 < WorldCheck::kFastLooks; ++i)
             CHECK(Look(c, tag, Scene(0), bright, Scene(5)) == WorldCheck::Verdict::Retry);
-        CHECK(Look(c, tag, Scene(0), bright, Scene(5)) == WorldCheck::Verdict::PassedUnseen);
-        CHECK(c.Steady() && c.Unjudged() && !c.Coarse());
+        CHECK(Look(c, tag, Fast(0), Fast(1), Fast(2)) == WorldCheck::Verdict::Inconclusive);
+        CHECK(c.Inconclusive() && c.Next() == WorldCheck::Frame::Reference);
+        WorldLevels levels;
+        WorldRehearsal rehearsal;
+        levels.Leave(1, 50, c, rehearsal, 70);
+        c.Reset();
+        CHECK(levels.Enter(1, 50, c, rehearsal, 100));
+        CHECK(c.Inconclusive() && c.Rested() == 30 && c.Next() == WorldCheck::Frame::Reference);
     }},
     {"a look whose pictures never come back starts again", [] {
         WorldCheck c; uint64_t tag = 0;

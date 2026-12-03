@@ -116,6 +116,7 @@ struct State {
     } geometry;
     // What kind of frames this game shows (core/referee_kind.hpp): read from every sample, both APIs.
     FrameKind kind;
+    const void* kind_screen = nullptr;
     // What the last scene of each route hands to the scene after it on the same swap chain: the classes it had
     // proved and those it had put back with their waits (CoverageTrial::Carry), and how often the dropout and
     // overlay watches had reached the same answer (their waits keep growing across scenes).
@@ -127,13 +128,13 @@ struct State {
     };
     SceneCarry coverage_carry[2]{};
     const void* coverage_carry_source[2]{};
-    std::atomic<uint32_t> kind_traits{0};
     ULONGLONG kind_logged_at = 0;
     // Part 11: how often DLSS's history restarts on this game, and why (both routes report here).
     na::referee::RestartLedger restarts;
     ULONGLONG restarts_logged_at = 0;
     std::atomic<bool> restarts_stale{false}; // the Referee was switched off: the account starts again
     bool kind_seeded = false;
+    std::atomic<bool> kind_screen_stale{false};
     struct JitterControl {
         const void* source = nullptr;
         shadow::Context scene;
@@ -510,6 +511,14 @@ void copy(ID3D12GraphicsCommandList* l, Img which, ID3D12Resource* src, D3D12_RE
     l->ResourceBarrier(n, b);
 }
 
+void forget_kind_screen_locked()
+{
+    g.kind.ForgetScreen();
+    g.kind_screen = nullptr;
+    na::referee::belief::ClearInterface();
+    na::referee::belief::Publish(g.kind.Traits(), -1.f);
+}
+
 void emit_window(bool force)
 {
     const ULONGLONG now = GetTickCount64();
@@ -523,7 +532,6 @@ void emit_window(bool force)
     {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
         const uint32_t traits_before = g.kind.Traits();
         const bool changed = g.kind.Close();
-        g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
         // The notice board other libraries read (core/referee_belief.hpp): the HUD-free picture's judge, both APIs.
         na::referee::belief::Publish(g.kind.Traits(), g.kind.Windows() ? g.kind.Last().value[unsigned(Trait::Interface)] : -1.f);
         // Launch memory: a trait raised or dropped is noted, so the next launch knows the game from its first frame.
@@ -645,29 +653,31 @@ void collect_sample()
         const float* screen_tiles = layout ? padded + (layout - 1) * kTileFloats : nullptr;
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
-        score = na::referee::Score(observations);
-        // Parts 1 and 7: where an eighth of the screen or more is the screen's own (interface panels, cutscene
-        // bars: cells that stay as they are while DLSS's input under them changes), the picture question is asked outside it.
-        // Whole-screen edges of a game that is mostly interface say "does not look like the screen" of the
-        // right image. When too little is left to compare, the whole-screen answer stands.
-        if (g.done_screen && g.kind.ComparesOutsideOwnCells()) {
-            const float in_outside = g.kind.PictureOutsideOwnCells(samples, kThumbInput);
-            const float out_outside = g.kind.PictureOutsideOwnCells(samples, kThumbOutput);
-            if (std::isfinite(in_outside)) { score.picture = in_outside; ++g.outside_in_window; }
-            if (std::isfinite(out_outside)) score.picture_output = out_outside;
+        if (g.kind_screen_stale.exchange(false, std::memory_order_acq_rel) ||
+            (g.done_screen && g.kind_screen && g.kind_screen != g.swapchain)) {
+            forget_kind_screen_locked();
         }
+        if (g.done_screen) g.kind_screen = g.swapchain;
+        score = na::referee::Score(observations);
         if (!g.kind_seeded) {
             g.kind_seeded = true;
             const uint32_t remembered = na::referee::memory::RememberedKind();
             if (remembered) {
                 g.kind.Seed(remembered);
-                g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
+                na::referee::belief::Publish(g.kind.Traits(), -1.f);
                 char kind[512];
                 g.kind.Format(kind, sizeof kind);
                 na::eventlog::Emit("referee_kind", "%s changed=1 why=\"remembered from earlier launches of this game; measured again from now on\"", kind);
             }
         }
         g.kind.Add(samples, g.done_screen, g.done_pair, uint32_t(g.img[kInput].desc.Width), uint32_t(g.img[kInput].desc.Height), score);
+        // Judge the current screen outside its panels and bars using the same
+        // mask for both candidates. An empty comparison stays unknown.
+        if (g.done_screen && g.kind.ComparesOutsideOwnCells()) {
+            score.picture = g.kind.PictureOutsideOwnCells(samples, kThumbInput);
+            score.picture_output = g.kind.PictureOutsideOwnCells(samples, kThumbOutput);
+            if (std::isfinite(score.picture)) ++g.outside_in_window;
+        }
         shadow::ScreenVote vote = shadow::ScreenVote::Unknown;
         if (g.done_screen && comparable && (!g.padded_layouts || layout || scaled_matches) &&
             (g.trial_adjacent || g.raster_adjacent || (score.local.input && score.local.output))) {
@@ -833,7 +843,7 @@ void collect_sample()
                     control.win_black_cells += float(pair.black);
                     if (control.flashes.Note(pair, same_view)) control.win_black_flashes += 1.f;
                     {   // The frame kind (core/referee_kind.hpp): in a dark picture black coming and going is the picture.
-                        const bool dark = (g.kind_traits.load(std::memory_order_acquire) & Bit(Trait::Dark)) != 0;
+                        const bool dark = g.kind.Has(Trait::Dark);
                         control.overlay.BlackIsNormal(dark);
                         control.dropout.BlackIsNormal(dark);
                     }
@@ -1421,6 +1431,7 @@ bool Wanted()
 {
     if (!enabled()) {
         na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
+        g.kind_screen_stale.store(true, std::memory_order_release);
         g.restarts_stale.store(true, std::memory_order_release);
         if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
@@ -1844,11 +1855,10 @@ bool SceneStillMeshes(const void* swapchain, shadow::Path path, uint64_t color, 
     return control.dropout.MoveStillMeshes() || control.trial.MoveUnjittered();
 }
 
-uint32_t KindTraits() { return enabled() ? g.kind_traits.load(std::memory_order_acquire) : 0u; }
-
 void InvalidatePresentation(const void* swapchain)
 {
     std::lock_guard<std::mutex> lock(g.m);
+    if (swapchain && g.kind_screen == swapchain) forget_kind_screen_locked();
     for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
         if (g.jitter_controls[i].source == swapchain) { g.jitter_controls[i] = {}; publish_jitter(i); }
         // The swap chain is gone: nothing of it is carried to another one.

@@ -210,17 +210,20 @@ inline void SamplePoints(const MotionInputs& in, float* out)
 
 // Correlation of two equally sized arrays after removing each value's 3x3 neighbourhood mean
 // (edges, not brightness). Values below -1e30 or not finite are holes. Returns NaN with too few.
-inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_t h, uint32_t border = 1)
+inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_t h, uint32_t border = 1,
+                             const uint8_t* masked = nullptr)
 {
-    auto hp = [&](const float* s, uint32_t x, uint32_t y, float& out) {
-        float sum = 0;
+    auto high_pass = [&](uint32_t x, uint32_t y, float& u, float& v) {
+        float sum_a = 0, sum_b = 0;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
-                const float v = s[(y + dy) * w + (x + dx)];
-                if (!std::isfinite(v)) return false;
-                sum += v;
+                const auto i = (y + dy) * w + (x + dx);
+                if ((masked && masked[i]) || !std::isfinite(a[i]) || !std::isfinite(b[i])) return false;
+                sum_a += a[i];
+                sum_b += b[i];
             }
-        out = s[y * w + x] - sum / 9.f;
+        u = a[y * w + x] - sum_a / 9.f;
+        v = b[y * w + x] - sum_b / 9.f;
         return true;
     };
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
@@ -229,7 +232,7 @@ inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_
     for (uint32_t y = m; y + m < h; ++y)
         for (uint32_t x = m; x + m < w; ++x) {
             float u, v;
-            if (!hp(a, x, y, u) || !hp(b, x, y, v)) continue;
+            if (!high_pass(x, y, u, v)) continue;
             sa += u; sb += v; saa += double(u) * u; sbb += double(v) * v; sab += double(u) * v; ++n;
         }
     if (n < 16) return std::numeric_limits<float>::quiet_NaN();

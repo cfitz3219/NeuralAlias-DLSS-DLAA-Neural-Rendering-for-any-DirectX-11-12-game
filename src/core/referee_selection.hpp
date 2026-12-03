@@ -169,7 +169,8 @@ inline ScreenVote DistinguishTrialOutput(const SampleScore& score, const Sample&
         }
         return left < int(width / 2) && right >= int(width / 2) &&
                top < int(height / 2) && bottom >= int(height / 2) &&
-               (right - left >= int(kTile) || bottom - top >= int(kTile));
+               right - left >= (std::max)(int(kTile), int(width / 4)) &&
+               bottom - top >= (std::max)(int(kTile), int(height / 4));
     };
     if (!input_tiles && !score.tiles_input && independent(output_tiles)) return ScreenVote::Output;
     if (!output_tiles && !score.tiles_output && independent(input_tiles)) return ScreenVote::Input;

@@ -8,7 +8,7 @@
 
 using namespace na::referee;
 namespace {
-shadow::ScreenVote SparsePicture(unsigned changed, float background, bool show_output) {
+shadow::ScreenVote SparsePicture(unsigned changed, float background, bool show_output, TileLocations locations = {}) {
     std::vector<float> pixels(kResultFloats, background);
     auto* output = pixels.data() + BlockOffset(kTileOutput);
     auto* screen = pixels.data() + BlockOffset(kTileScreen);
@@ -21,16 +21,20 @@ shadow::ScreenVote SparsePicture(unsigned changed, float background, bool show_o
     Sample sample{};
     sample.data = pixels.data();
     sample.have_screen = sample.tiles_comparable = true;
-    return shadow::DistinguishTrialOutput({}, sample, 1280, 720, {});
+    return shadow::DistinguishTrialOutput({}, sample, 1280, 720, locations);
 }
 }
 int main() { return test::run({
     {"fog, darkness and bright panels do not turn local delivery into whole-screen proof", [] {
         using V = shadow::ScreenVote;
+        TileLocations inset{};
+        inset.cell[0] = 31 * kThumbW + 59 + 1;
+        inset.cell[7] = 37 * kThumbW + 65 + 1;
         for (float background : {-4.f, .0f, 3.f}) {
             CHECK(SparsePicture(0, background, true) == V::Unknown);
             CHECK(SparsePicture(0x33, background, true) == V::Unknown); // left split
             CHECK(SparsePicture(0x0f, background, false) == V::Unknown); // upper inset
+            CHECK(SparsePicture(0x81, background, true, inset) == V::Unknown); // centered inset
             CHECK(SparsePicture(0x81, background, true) == V::Output);
             CHECK(SparsePicture(0x81, background, false) == V::Input);
         }
@@ -43,12 +47,14 @@ int main() { return test::run({
         CHECK(old_ticket != 0);
         CHECK(!placement.BeginVerified(second, 2, 1001));
         placement.Invalidate(1100);
+        CHECK(!placement.KeepProvedRoles(first, true, 60, 2000));
         CHECK(placement.BeginVerified(second, 100, 9200));
         placement.Invalidate(9300);
         CHECK(placement.BeginVerified(first, 200, 17400));
         CHECK(placement.Ticket(201 + RouteTrial::warmup_frames) != old_ticket);
         placement.Invalidate(17500);
         CHECK(!placement.BeginVerified(first, 300, 26000));
+        CHECK(!placement.KeepProvedRoles(first, true, 300, 26000));
         CHECK(placement.BeginVerified(second, 300, 26000));
         placement.ClearPresentation();
         CHECK(placement.BeginVerified(first, 1, 27000));

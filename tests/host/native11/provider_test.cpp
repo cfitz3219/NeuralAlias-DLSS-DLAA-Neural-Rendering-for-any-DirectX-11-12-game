@@ -2839,7 +2839,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
     const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
     const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
-    na::first_setup::InlineForTests().store(!first_setup);
     const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start") ||
                                   !std::strcmp(arg1, "--camera-off-start-nvidia");
     // One presenter for both APIs, stage 3: live x2 on a DX11 game (proxy chain, native DLAA inputs,
@@ -2858,6 +2857,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // open, closed again some seconds later), Frame Generation is made again and must keep running: no frame may
     // stall (Call of Duty WWII 0bd0894b, 2026-12-02: the picture stopped 6 frames after the first use of the new model).
     const int fg_model_case = !std::strcmp(arg1, "--fg-x3-model") ? 1 : !std::strcmp(arg1, "--fg-x3-model-menu") ? 2 : 0;
+    // The model-change case needs the same cold-start order as a game.
+    // Inline setup can hit its watchdog before the model is ever requested.
+    na::first_setup::InlineForTests().store(!first_setup && !fg_model_case);
     const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
@@ -3183,11 +3185,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 Sleep(1000);
                 if (GetTickCount64() - last_frame_at.load() < 8000) continue;
                 std::printf("HANG: a frame did not return within 8 s\n");
-                // Where everything stood: the last events before the frame stopped returning. This case asks for
-                // first-time set-up inside its first call (core/first_setup.hpp), so a frame that ends after
-                // "upscaler start: DLSS" with no "first_setup" line was still inside NVIDIA's own start.
                 const auto events = na::eventlog::Drain();
-                std::printf("  the last events before it (%zu queued; first-time set-up runs inside the first call in this case):\n", events.size());
+                std::printf("  the last events before it (%zu queued, setup=%s):\n", events.size(),
+                            na::first_setup::InlineForTests().load() ? "inline" : "background");
                 for (size_t i = events.size() > 16 ? events.size() - 16 : 0; i < events.size(); ++i) std::printf("    %s", events[i].c_str());
                 std::fflush(stdout);
                 ExitProcess(3);
@@ -3232,6 +3232,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                     if (pr.generated_shown >= shown_at_change + 200) phase = 4;
                     else if (frame - phase_frame > 900) break;
                 }
+                Sleep(8); // give the background workers time within the fixed frame budget
             }
             Sleep(300);
             const auto pr = na::present::GetStats();
@@ -4032,6 +4033,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(cf.engine_pairs >= 20 && nf.taken >= 20, "NVIDIA's vectors fed the motion measurement on at least 20 pairs");
         };
         if (replay_handoff) {
+            na::settings::Get().j2_object_replay_auto.store(0);
             na::settings::Get().j2_draw_replay.store(1);
             na::settings::Get().j2_replay_budget.store(0);
             na::settings::Get().j2_replay_movers.store(0);

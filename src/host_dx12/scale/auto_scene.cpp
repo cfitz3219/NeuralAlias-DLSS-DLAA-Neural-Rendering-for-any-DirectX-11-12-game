@@ -816,15 +816,10 @@ static void WorldPresent(Automatic& a) {
                 if(verdict==Check::Verdict::Passed&&!a.check.Coarse())referee::memory::NoteWorldInputs(true,way,true);
                 else if(verdict==Check::Verdict::NextInputs)referee::memory::NoteWorldInputs(true,way,false);
                 const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
+                    verdict==Check::Verdict::Inconclusive?"waiting-for-comparable-pictures":
                     verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
                 na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",
                     name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
-                // Unjudged motion cannot qualify this route.
-                if(verdict==Check::Verdict::PassedUnseen){
-                    a.unavailable_until=a.epoch+Check::kFirstRest;
-                    a.check.Reset();
-                    a.rehearsal.Reset();
-                }
             }
         }
         if(!changed&&previous_small&&!s.delivered_level){
@@ -833,7 +828,8 @@ static void WorldPresent(Automatic& a) {
             why="The redirected frame did not reach a verified DLSS reader.";
         }else a.rehearsal.Frame(ready);
         if(a.check.Failed()){
-            why="The reduced world failed the Referee picture check.";
+            why=a.check.Inconclusive() ? "Waiting for comparable pictures before drawing the 3D world small." :
+                                         "The reduced world failed the Referee picture check.";
             if(a.check.Rest())a.rehearsal.Reset();
         }
         if(a.unavailable_until>a.epoch)

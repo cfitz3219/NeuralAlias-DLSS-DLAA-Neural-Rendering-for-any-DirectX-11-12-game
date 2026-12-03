@@ -4179,6 +4179,7 @@ struct Native11Present {
         if (!observed) return;
         const bool accepted = accepted_picture(flags, result, parameters);
         na::native11::ObservePresentResult(chain, receipt.ordinal, accepted);
+        if (accepted) na::native_d3d11::NoteGamePresent();
         na::referee::gpu::PresentResult(chain, receipt.ordinal, accepted);
     }
     ~Native11Present() { if (outer) t_native11_present = false; }

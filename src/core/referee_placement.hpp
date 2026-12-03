@@ -92,8 +92,8 @@ public:
         if (OwnsComparison()) {
             if (!(offer == scope_)) return false;
             if (trial_.Structural()) return true;
-        } else if (offer == scope_ && trial_.WasStructural() &&
-                   (trial_.RuledOut() || !trial_.CanStart(now))) return false;
+        } else if (Resting(offer, now) ||
+                   (offer == scope_ && trial_.WasStructural() && !trial_.CanStart(now))) return false;
         trial_ = {};
         configuration_ = 0;
         incumbent_ = {};
