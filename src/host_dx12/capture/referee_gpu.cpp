@@ -646,11 +646,11 @@ void collect_sample()
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
         score = na::referee::Score(observations);
-        // Part 1: where a quarter of the screen or more is the screen's own (interface panels, bars: cells that
-        // stay as they are while DLSS's input under them changes), the picture question is asked outside it.
+        // Parts 1 and 7: where an eighth of the screen or more is the screen's own (interface panels, cutscene
+        // bars: cells that stay as they are while DLSS's input under them changes), the picture question is asked outside it.
         // Whole-screen edges of a game that is mostly interface say "does not look like the screen" of the
         // right image. When too little is left to compare, the whole-screen answer stands.
-        if (g.done_screen && g.kind.OwnCellCount() * 4 >= kThumbFloats) {
+        if (g.done_screen && g.kind.ComparesOutsideOwnCells()) {
             const float in_outside = g.kind.PictureOutsideOwnCells(samples, kThumbInput);
             const float out_outside = g.kind.PictureOutsideOwnCells(samples, kThumbOutput);
             if (std::isfinite(in_outside)) { score.picture = in_outside; ++g.outside_in_window; }

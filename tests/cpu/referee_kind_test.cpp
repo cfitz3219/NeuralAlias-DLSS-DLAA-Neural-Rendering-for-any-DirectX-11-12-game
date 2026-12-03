@@ -124,6 +124,35 @@ int main() { return test::run({
         FrameKind fresh;
         CHECK(fresh.OwnCells().empty() && !std::isfinite(fresh.PictureOutsideOwnCells(last.data.data())));
     }},
+    {"cutscene bars drawn over the picture: the picture is compared between the bars", [] {
+        // Bars over a full picture, about an eighth of the height each (a 2.39:1 cutscene on a 16:9 screen).
+        // Under them the game goes on drawing, so the cells are the screen's own.
+        const uint32_t bar = kThumbH / 8;
+        const auto in_bar = [bar](uint32_t y) { return y < bar || y >= kThumbH - bar; };
+        FrameKind kind;
+        Frame last;
+        for (unsigned k = 0; k < 8; ++k) {
+            auto in = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k) * 3); };
+            auto screen = [&, k](uint32_t x, uint32_t y) { return in_bar(y) ? -12.f : Scene(x, y, int(k) * 3); };
+            last = Make(in, screen, Pan);
+            kind.Add(last.data.data(), true, true, 2560, 1440, last.score);
+        }
+        const uint32_t bar_cells = 2 * bar * kThumbW;
+        CHECK(kind.OwnCellCount() > bar_cells * 8 / 10 && kind.OwnCellCount() <= bar_cells);
+        CHECK(kind.ComparesOutsideOwnCells()); // under a quarter of the screen, and still compared between the bars
+        CHECK(kind.PictureOutsideOwnCells(last.data.data()) > .95f);
+        // The whole screen, bars included, agrees less well with the same right image (0.61 on this stand-in).
+        CHECK(Score(Sample{last.data.data(), true, false, false, 0.f, nullptr}).picture < .8f);
+        // A small HUD is not worth a map: the whole screen is compared, as before.
+        FrameKind hud;
+        for (unsigned k = 0; k < 8; ++k) {
+            auto in = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k) * 3); };
+            auto screen = [k](uint32_t x, uint32_t y) { return y > 68 && x < 30 ? -2.f + float((x * 5 + y * 3) % 7) * .3f : Scene(x, y, int(k) * 3); };
+            Frame f = Make(in, screen, Pan);
+            hud.Add(f.data.data(), true, true, 2560, 1440, f.score);
+        }
+        CHECK(hud.OwnCellCount() > 0 && !hud.ComparesOutsideOwnCells());
+    }},
     {"a clipped sky and black bars hide what is under them without being interface", [] {
         // The top third of the screen is clipped to white while the input under it keeps changing (clouds in HDR).
         FrameKind sky;

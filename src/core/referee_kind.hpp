@@ -201,6 +201,11 @@ public:
     // clipped or crushed areas). 0/1 a thumbnail cell; empty until two screens were seen.
     const std::vector<uint8_t>& OwnCells() const { return own_; }
     uint32_t OwnCellCount() const { return own_cells_; }
+    // Whether enough of the screen is its own for the picture question to be asked outside it: an eighth or
+    // more. That takes in cutscene bars drawn over the picture (2.39:1 on a 16:9 screen: a quarter of the
+    // height, part 7) and big panels; an ordinary HUD stays under it and the whole screen is compared.
+    static constexpr uint32_t kOwnCompareShare = 8;
+    bool ComparesOutsideOwnCells() const { return own_cells_ * kOwnCompareShare >= kThumbFloats; }
     // The picture question asked outside those cells: edge correlation of `which` (kThumbInput or kThumbOutput)
     // and the screen, the screen's own cells left out as holes. NaN when too little is left to compare.
     float PictureOutsideOwnCells(const float* data, Block which = kThumbInput) const
