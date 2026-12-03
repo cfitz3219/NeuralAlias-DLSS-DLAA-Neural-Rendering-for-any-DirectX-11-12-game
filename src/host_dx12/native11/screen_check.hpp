@@ -66,7 +66,13 @@ public:
 
     void ResetPlacement()
     {
-        SetScene(0, 0);
+        empty_frames_ = 0;
+        color_ = depth_ = 0;
+        verified_ = {};
+        steering_ = ordinary_this_frame_ = false;
+        consecutive_proven_ = ordinary_gaps_ = 0;
+        legacy_rejected_.clear();
+        ResetAttempt();
         adaptive_ = false;
         adaptive_scenes_.clear();
         routes_.clear();
@@ -310,6 +316,14 @@ public:
             ResetFrame();
             return outcome;
         };
+        // A menu or video can keep the same textures and shaders alive, then
+        // composite them differently. Earn a new marker before steering again.
+        if (scene_draws || attempted || delivered_this_frame_) empty_frames_ = 0;
+        else if (empty_frames_ < screen_marker::kSession && ++empty_frames_ == screen_marker::kSession &&
+                 (candidate_ || verified_ || !routes_.empty())) {
+            ResetPlacement();
+            return finish("scene_absent_reprove");
+        }
         const bool ordinary_completed = ordinary_this_frame_ && ordinary_draws_ == scene_draws;
         ordinary_this_frame_ = false;
         const bool early = ordinal_draws_ && scene_draws > ordinal_draws_;
@@ -429,13 +443,17 @@ public:
             std::any_of(slots_.begin(), slots_.end(), [](const auto& slot) { return slot.pending; }))) return finish(nullptr);
         const bool sampled_all = samples_ == screen_marker::kSession;
         bool confirmed = false, any_response = false;
-        bool refuted = sampled_all;
+        bool tested_layout = false, all_flat = true;
         for (size_t i = centered_only && !candidate_.scaled ? 1 : 0; i < votes_.size(); ++i) {
             const auto& layout = votes_[i];
             confirmed |= sampled_all && (layout.follow == samples_ || layout.invert == samples_);
             any_response |= layout.follow || layout.invert;
-            if (layout.seen && layout.flat != samples_) refuted = false;
+            if (layout.seen == screen_marker::kSession) {
+                tested_layout = true;
+                if (layout.flat != samples_) all_flat = false;
+            } else if (layout.seen) all_flat = false;
         }
+        const bool refuted = tested_layout && all_flat;
         const bool intermittent = sampled_all && any_response && !confirmed;
         if (confirmed) {
             if (adaptive_) {
@@ -659,6 +677,7 @@ private:
     uint64_t proof_ = 0;
     uint32_t issued_ = 0, reader_draws_ = 0, recent_miss_ = 0, delivered_draws_ = 0;
     uint32_t ordinary_gaps_ = 0, ordinary_draws_ = 0;
+    uint32_t empty_frames_ = 0;
     bool marked_ = false, seen_ = false;
     bool delivered_this_frame_ = false, ordinary_this_frame_ = false;
     uint64_t confirmed_ = 0, refuted_ = 0, paired_ = 0, delivered_ = 0;

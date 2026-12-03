@@ -164,7 +164,9 @@ int Frame(uint64_t id,uint32_t w= W,DXGI_FORMAT fmt=DXGI_FORMAT_R32G32B32A32_FLO
     list.list->ResourceBarrier(2,guides);
     test::FakeParams p;Params(p,b,h,depth.Get(),mv.Get(),id,w);na::nr::native::Prepare(list.list.Get());
     na::nr::native::MarkSwapchainBuffer(b.texture.Get());
-    na::settings::Get().nr_enabled=enabled;const auto before=evaluates;
+    na::settings::Get().nr_enabled=enabled;
+    enabled = enabled && na::settings::Get().nr_intensity.load()!=0;
+    const auto before=evaluates;
     if(id==0){
         // Diagnostic-only observations: do not submit these artificial barriers.
         using E=na::nr::states::Evidence;
@@ -482,8 +484,11 @@ int main(){
     REQUIRE(Frame(1,W,DXGI_FORMAT_R32G32B32A32_FLOAT,true)==0); // discard and retry same identity
     check_busy_status=false;
     REQUIRE(Frame(1)==0);
-    for(uint64_t i=2;i<24;++i)REQUIRE(Frame(i,i<18 || i%2?W:W+2)==0); // stable feature pool recycling, then quality/extent changes
-    REQUIRE(Frame(24,W,DXGI_FORMAT_R32G32B32A32_FLOAT,false,false,false)==0);
+    for(uint64_t i=2;i<23;++i)REQUIRE(Frame(i,i<18 || i%2?W:W+2)==0); // stable feature pool recycling, then quality/extent changes
+    REQUIRE(Frame(23,W,DXGI_FORMAT_R32G32B32A32_FLOAT,false,false,false)==0);
+    na::settings::Get().nr_intensity=0;
+    REQUIRE(Frame(24)==0); // enabled at zero must preserve both native FG inputs
+    na::settings::Get().nr_intensity=37;
     REQUIRE(Frame(25)==0); // off/on
     fail=true;REQUIRE(Frame(26)==0);fail=false;REQUIRE(Frame(26)==0); // failed recorded evaluation retires before retry
     delta=0;REQUIRE(Frame(27,W,DXGI_FORMAT_R16G16B16A16_FLOAT)==0);REQUIRE(Frame(28,W,DXGI_FORMAT_R10G10B10A2_UNORM)==0);

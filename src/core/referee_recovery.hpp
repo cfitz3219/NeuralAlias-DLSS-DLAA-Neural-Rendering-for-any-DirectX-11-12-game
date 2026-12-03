@@ -93,8 +93,9 @@ public:
     void Add(uint64_t ticket, const TrialSample& s, uint64_t next_frame, uint64_t now)
     {
         if (!ticket || ticket != Ticket(s.ordinal) || !s.ordinal || s.ordinal <= last_ || s.broad_light ||
+            s.origin.region >= s.image.size() ||
             s.ordinal >= next_frame || next_frame - s.ordinal > 240 ||
-            (s.observed_at && now > s.observed_at && now - s.observed_at > 4000)) return;
+            (s.observed_at && (now < s.observed_at || now - s.observed_at > 4000))) return;
         last_ = s.ordinal;
         if (Busy()) {
             auto& e = entries_[entry_];
@@ -131,14 +132,15 @@ public:
             trial_.Add(ticket, s, next_frame);
             if (trial_.Current() == RouteTrial::Phase::Kept && !kept_reported_) {
                 kept_reported_ = true;
+                for (unsigned i = 0; i < e.wait_ms.size(); ++i)
+                    if (Bit(tool_) == (1u << i)) e.wait_ms[i] = 0;
                 result_ = {tool_, e.example.origin.stage, TrialOutcome::Improved, trial_.VerifiedReduction(), hinted_};
             }
             if (s.comparable && s.delivered) last_witness_ = now;
             if (trial_.Current() == RouteTrial::Phase::Rejected) Finish(now, trial_.RuledOut(), trial_.Reason());
             return;
         }
-        if (!s.comparable || !s.delivered || s.origin.stage == FlickerStage::Unknown ||
-            s.origin.region >= FlickerTransition::count) return;
+        if (!s.comparable || !s.delivered || s.origin.stage == FlickerStage::Unknown) return;
         // An earlier stage that moves strongly in the opposite direction is
         // ambiguous (e.g. a nonlinear composite). It cannot authorize a tool.
         const unsigned first = unsigned(s.origin.stage) - 1;
@@ -230,6 +232,7 @@ private:
         bool reported = false;
         uint8_t last_available = 0;
         std::array<uint64_t, 5> after{};
+        std::array<uint32_t, 5> wait_ms{};
     };
     static bool SameSetup(const TrialSample& a, const TrialSample& b)
     {
@@ -291,7 +294,10 @@ private:
                        -1.f, hinted_};
         if (ruled_out) e.ruled_out |= Bit(tool_);
         else for (unsigned i = 0; i < e.after.size(); ++i)
-            if (Bit(tool_) == (1u << i)) e.after[i] = now + 30000;
+            if (Bit(tool_) == (1u << i)) {
+                e.wait_ms[i] = e.wait_ms[i] ? (std::min)(e.wait_ms[i] * 2u, 300000u) : 30000u;
+                e.after[i] = now + e.wait_ms[i];
+            }
         why_ = reason;
         Observe();
     }

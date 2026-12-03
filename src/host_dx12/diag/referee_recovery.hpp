@@ -6,6 +6,7 @@
 #include "core/referee_kind.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/settings.hpp"
 
 #include <windows.h>
@@ -37,6 +38,10 @@ inline uint64_t EvaluationConfiguration(uint32_t preset, uint32_t cf, uint32_t d
     };
     uint64_t hash = 14695981039346656037ull;
     for (const auto value : configuration) hash = (hash ^ value) * 1099511628211ull;
+    if (nr::Requested(set)) {
+        for (uint64_t value : {nr::ReadLook(set).Signature(), uint64_t(set.nr_model.load()), uint64_t(set.nr_hdr_mode.load())})
+            hash = (hash ^ value) * 1099511628211ull;
+    }
     return hash;
 }
 

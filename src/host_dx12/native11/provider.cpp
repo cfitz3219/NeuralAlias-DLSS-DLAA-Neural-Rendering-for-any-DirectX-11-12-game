@@ -262,6 +262,7 @@ struct Ctx {
         std::atomic<bool> ready{false};
         std::atomic<bool> refused{false}, proof_current{true};
         uint64_t last_receipt = 0;
+        uint32_t after_query_draw = 0, query_free_frames = 0;
         unsigned missed_evaluations = 0;
         CornerCopies corners; // full-size pictures the world reads, made small in a corner (the game's main thread only)
         WorldProbe probe;     // the Referee's eye on the small picture
@@ -309,6 +310,7 @@ struct Ctx {
     bool world_inputs_new = false;
     // This frame's count of the world's draws: the rehearsal and the WHY log read it at the frame's end.
     struct WorldTally {
+        uint32_t world_draws = 0, last_query_draw = 0;
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
         uint32_t held[size_t(WorldHold::kCount)] = {};
@@ -3402,6 +3404,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     // After the reader has drawn, the pictures are the game's again for the rest of the frame.
     if ((!first_color && !depth) || x->world_closed_frame == g_frame) return WorldDraw::NotWorld;
     if (x->tally_frame != g_frame) { x->tally = {}; x->tally_frame = g_frame; }
+    ++x->tally.world_draws;
     const auto held = [&](WorldHold why) {
         ++x->tally.held[size_t(why)];
         if (x->tally.last_passed) {
@@ -3416,7 +3419,13 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return held(WorldHold::Reader);
     if (x->depth && !depth) return held(WorldHold::SeveralTargets);
     if (x->vp_n != 1) return held(WorldHold::Viewports);
-    if (x->raster_queries) return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+    if (x->raster_queries) {
+        x->tally.last_query_draw = x->tally.world_draws;
+        return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+    }
+    // A repeatedly interrupted prefix can stay native while a long, contiguous
+    // suffix earns its own screen rehearsal. Every actual query still runs native.
+    if (x->tally.world_draws <= job.after_query_draw) return held(WorldHold::Interleaved);
     if (x->world_given_up_frame == g_frame) return held(WorldHold::Interleaved);
     Inside own;
     if (!x->world_uavs.has_value()) {
@@ -3626,7 +3635,7 @@ void WorldRouteFrame(uint64_t ended)
     Ctx* owner = nullptr;
     for (auto& entry : g_ctx)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
-    const auto* job = owner ? owner->world.get() : nullptr;
+    auto* job = owner ? owner->world.get() : nullptr;
     {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
         static const referee::WorldInputs remembered = referee::memory::PreferredWorldInputs(false);
         r.check.Prefer(remembered);
@@ -3661,6 +3670,20 @@ void WorldRouteFrame(uint64_t ended)
         else if (tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) why = most != WorldHold::None ? most : WorldHold::Interleaved;
         else if (job->last_receipt != ended) why = WorldHold::Reader;
         else clean = true;
+        if (tally.last_query_draw) {
+            job->query_free_frames = 0;
+            if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) &&
+                tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw) {
+                // VARIANT: world/after-visibility-queries
+                job->after_query_draw = tally.last_query_draw;
+                r.check.Begin(); // changed span needs fresh evidence; a failed check keeps its rest
+                na::eventlog::Emit("native11_world_span", "frame=%llu native_prefix=%u trailing_draws=%u",
+                    (unsigned long long)ended, job->after_query_draw, tally.world_draws - tally.last_query_draw);
+            }
+        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8) {
+            job->after_query_draw = job->query_free_frames = 0;
+            r.check.Begin();
+        }
         owner->world->corners.Trim(ended);
     }
     r.rehearsal.Frame(clean);
