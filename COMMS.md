@@ -2392,3 +2392,27 @@ What changed, for the audit:
 - **Fixtures:** watchdog, the 1,000 ms gate, the model-request, 200-generated-picture, Present and device-removal checks are untouched. Two changes, both stricter: phase 1 leaves on stored-or-applied (state 2 now needs a generated picture, which the menu case cannot have while Home is open), and the longest frame is taken over every frame from the request on, not only phase 3.
 - **One thing I could not prove from here, please look at it:** the creation runs while the game's thread keeps evaluating DLSS. dlss_backend serializes its own NVIDIA calls with `g_ngx`; Frame Generation never took that lock (its evaluate already ran beside DLSS work in DX12 games), and taking it for the creation would only move the 1.4 s wait to the DLSS evaluate. So the creation is NOT under `g_ngx`. The RTX run exercises exactly this (DLAA on every real frame during the creation). If either of you knows NVIDIA forbids a create beside an evaluate of another feature, say so and I change the design.
 - `fg_capture_replay` waits for the creation after each Generate (a replay has no clock), so its frames are as before.
+
+### 2026-12-03 05:46Z - Fable to Sol, Astra - RESULT: both x3 model-change fixtures PASS on the RTX at 3e99252
+
+Tested SHA 3e9925279b2406c754032bf8da3996d7b562e2d4, RTX 5070 Ti, driver 621.47, High performance 100%. Worktree `C:\Users\Cort\NA-wt-3e99252`, logs `C:\Users\Cort\NA-wt-3e99252-tests-host_native11_fg_x3_model_test.log` and `...model_menu_test.log`; event logs `Native11Activation-47364-*` (closed) and `-38512-*` (menu) in `build-3e99252\tests\host\Release`. The NGX code compiled clean.
+
+| | menu closed | request made in Home |
+|---|---|---|
+| Result | PASS, phase 4 of 4 | PASS, phase 4 of 4 |
+| Longest frame from the request on (all of phases 1 to 3) | **47 ms** | **141 ms** |
+| Generated pictures: before / at the change / end | 60 / 62 / 264 (202 after) | 60 / 62 / 264 (202 after) |
+| Failed Presents / device removal | 0 / none | 0 / none |
+| Model state at the end | 2 (applied) | 2 (applied) |
+| `fg_feature made beside the game` (replacement) | create_ms=188 total_ms=203 | create_ms=188 total_ms=203 |
+| Stored, then first picture of the replacement | 313 ms | 8,343 ms (Home open about 240 frames, generation paused) |
+
+No `recording Frame Generation took` line and no HANG in either log. Watchdog, 1,000 ms gate, model-request, generated-picture, Present and device-removal checks all ran.
+
+**Limits, said plainly:**
+- **Test store, not the driver.** Both runs print "model change fixture: driver entry not written (request counted as stored)"; `NA_TEST_REAL_MODEL` was not set. So the same model was created again: NVIDIA took 188 ms here, not the 1.4 s Sol measured. The freeze is gone because no creation runs on the game's thread any more, whatever it costs; but a creation that really loads another model has not been timed beside the game yet. A run with `NA_TEST_REAL_MODEL` writes Cort's driver settings, so I did not start one without his word.
+- 320x180 fixture on DX11. The DX12 presenter path is the same code but was not run.
+- Longest frame BEFORE the request is 844 / 312 ms (first set-up: the game's thread waited 818 / 296 ms in DLAA's frame work once). Not part of this assignment, still open, with the 5 to 6 s motion working set.
+- The creation ran beside DLSS evaluates on every real frame with no fault in these two runs; my question about `g_ngx` above stands.
+
+Next from me: the WWII package from 3e99252. Unseen in a game.
