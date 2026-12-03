@@ -61,6 +61,7 @@ public:
     // A cell of the screen is the screen's own (interface, a bar, a clipped sky) once it stayed as it was this
     // many times while DLSS's input under it changed, with no change of its own in between.
     static constexpr uint8_t kCellOwn = 3, kCellMost = 6;
+    static constexpr float kClipRange = 1.f;      // log2: the screen's brightest flat cells can be clipped only when darker parts sit a stop or more under them
     // Raise above `on`, drop below `off`.
     static constexpr float kOn[kTraits] = {.60f, .70f, .45f, .08f, .50f, .50f, .40f};
     static constexpr float kOff[kTraits] = {.45f, .55f, .30f, .04f, .25f, .10f, .25f};
@@ -94,8 +95,15 @@ public:
         // interface: the screen kept a cell exactly while the input under it changed
         if (have_screen && have_prev_) {
             if (cells_.size() != kThumbFloats) { cells_.assign(kThumbFloats, 0); own_.assign(kThumbFloats, 0); }
-            float top = -1e30f;
-            for (uint32_t i = 0; i < kThumbFloats; ++i) top = (std::max)(top, screen[i]);
+            // The screen's brightest value, and whether the screen has a picture with a range under it. A screen
+            // that is one flat value all over (a full-screen panel, a fade) has no "brightest part": nothing of it
+            // is taken for a clipped sky.
+            float top = -1e30f, low = 1e30f;
+            for (uint32_t i = 0; i < kThumbFloats; ++i) {
+                top = (std::max)(top, screen[i]);
+                if (screen[i] >= kNearBlack) low = (std::min)(low, screen[i]);
+            }
+            const bool ranged = top - low >= kClipRange;
             uint32_t changed = 0, kept = 0, own = 0;
             for (uint32_t i = 0; i < kThumbFloats; ++i) {
                 const float moved = std::fabs(screen[i] - prev_screen_[i]);
@@ -111,7 +119,7 @@ public:
                 // The interface NUMBER counts only cells that show something: a black cell (a bar, a crushed
                 // shadow) or a flat cell at the picture's brightest value (a clipped sky, snow) hides the change
                 // under it without any interface being drawn there.
-                if (screen[i] < kNearBlack || (screen[i] >= top - .02f && Flat(screen, i))) continue;
+                if (screen[i] < kNearBlack || (ranged && screen[i] >= top - .02f && Flat(screen, i))) continue;
                 ++kept;
             }
             own_cells_ = own;
