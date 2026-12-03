@@ -121,6 +121,7 @@ struct State {
     const void* coverage_carry_source[2]{};
     std::atomic<uint32_t> kind_traits{0};
     ULONGLONG kind_logged_at = 0;
+    bool kind_seeded = false;
     struct JitterControl {
         const void* source = nullptr;
         shadow::Context scene;
@@ -501,8 +502,12 @@ void emit_window(bool force)
     na::referee::Format(line, sizeof line, g.window, verdicts);
     na::eventlog::Emit("referee", "%s centered_screen_samples=%u", line, g.centered_in_window);
     {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
+        const uint32_t traits_before = g.kind.Traits();
         const bool changed = g.kind.Close();
         g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
+        // Launch memory: a trait raised or dropped is noted, so the next launch knows the game from its first frame.
+        for (unsigned t = 0; changed && t < kTraits; ++t)
+            if ((traits_before ^ g.kind.Traits()) & (1u << t)) na::referee::memory::NoteKind(t, (g.kind.Traits() >> t) & 1u);
         if (changed || now - g.kind_logged_at >= 60000) {
             char kind[512];
             g.kind.Format(kind, sizeof kind);
@@ -616,6 +621,17 @@ void collect_sample()
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
         score = na::referee::Score(observations);
+        if (!g.kind_seeded) {
+            g.kind_seeded = true;
+            const uint32_t remembered = na::referee::memory::RememberedKind();
+            if (remembered) {
+                g.kind.Seed(remembered);
+                g.kind_traits.store(g.kind.Traits(), std::memory_order_release);
+                char kind[512];
+                g.kind.Format(kind, sizeof kind);
+                na::eventlog::Emit("referee_kind", "%s changed=1 why=\"remembered from earlier launches of this game; measured again from now on\"", kind);
+            }
+        }
         g.kind.Add(samples, g.done_screen, g.done_pair, uint32_t(g.img[kInput].desc.Width), uint32_t(g.img[kInput].desc.Height), score);
         shadow::ScreenVote vote = shadow::ScreenVote::Unknown;
         if (g.done_screen && comparable && (!g.padded_layouts || layout || scaled_matches) &&

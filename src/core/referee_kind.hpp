@@ -174,6 +174,9 @@ public:
     uint32_t Windows() const { return windows_; }
     // Another swap chain or another game picture: nothing is carried over.
     void Reset() { *this = {}; }
+    // Traits this game showed in earlier launches (launch memory) hold from the first frame. A hint: every
+    // window still measures them, and one that is no longer true is dropped like any other.
+    void Seed(uint32_t traits) { if (!windows_) traits_ = traits & ((1u << kTraits) - 1u); }
 
     // `traits="dark,rush"` (or "ordinary") and the numbers behind them, for the status log.
     int Format(char* out, size_t size) const

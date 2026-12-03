@@ -1530,9 +1530,13 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
     referee::WorldGrid cells;
     if (!probe.Poll(c, tag, cells)) return;
     using V = referee::WorldCheck::Verdict;
+    const auto way = g_route.check.Inputs();
     const V verdict = g_route.check.Sampled(tag, cells);
     if (verdict == V::None) return;
     if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
+    // Launch memory: the way that held up (judged cell by cell) is looked at first next time; one that failed is noted too.
+    if (verdict == V::Passed && !g_route.check.Coarse()) referee::memory::NoteWorldInputs(false, way, true);
+    else if (verdict == V::NextInputs) referee::memory::NoteWorldInputs(false, way, false);
     na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
         (unsigned long long)g_frame,
         verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
@@ -3623,6 +3627,10 @@ void WorldRouteFrame(uint64_t ended)
     for (auto& entry : g_ctx)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
     const auto* job = owner ? owner->world.get() : nullptr;
+    {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
+        static const referee::WorldInputs remembered = referee::memory::PreferredWorldInputs(false);
+        r.check.Prefer(remembered);
+    }
     // Another level, another world or another proven reader: counted and looked at afresh. What the level
     // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
     // levels and back does not try a world that just failed again at once.

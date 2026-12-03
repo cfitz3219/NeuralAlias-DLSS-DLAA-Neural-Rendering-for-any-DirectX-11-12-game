@@ -101,14 +101,22 @@ public:
         waited_ = 0;
     }
     // Another scene or another level: everything is to be looked at again, from the first way.
-    void Reset() { *this = {}; }
+    void Reset() { const auto first = first_; *this = {}; Prefer(first); }
+    // The way that held up in an earlier launch of this game (launch memory) is looked at first. It is a
+    // hint: the look still judges it, and when it fails the other ways are all tried before the world fails.
+    void Prefer(WorldInputs first)
+    {
+        first_ = first < WorldInputs::kCount ? first : WorldInputs::ByShader;
+        if (phase_ == Phase::Unseen && !looks_) inputs_ = first_;
+    }
+    WorldInputs Preferred() const { return first_; }
     // One frame at full size after every way failed. True when the rest is over: everything is to be looked
     // at again from the first way, and the next rest (should it fail again) is four times longer.
     bool Rest()
     {
         if (phase_ != Phase::Failed || ++rested_ < rest_) return false;
         const uint32_t next = rest_ >= kLongestRest / 4 ? kLongestRest : rest_ * 4;
-        *this = {};
+        Reset();
         rest_ = next;
         return true;
     }
@@ -119,7 +127,7 @@ public:
     // (the frames spent away count as rest), and the next rest keeps its length.
     void Resume(bool failed, uint32_t rest, uint32_t rested)
     {
-        *this = {};
+        Reset();
         rest_ = rest < kFirstRest ? kFirstRest : rest > kLongestRest ? kLongestRest : rest;
         if (failed) { phase_ = Phase::Failed; rested_ = rested < rest_ ? rested : rest_ - 1; }
     }
@@ -199,7 +207,14 @@ public:
         }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
-        const auto next = static_cast<WorldInputs>(static_cast<uint8_t>(inputs_) + 1);
+        // Otherwise the next way not tried yet, in order after this one and round to the start (the first
+        // way looked at may be one remembered from an earlier launch, not the first of the list).
+        tried_ |= uint8_t(1u << static_cast<uint8_t>(inputs_));
+        auto next = WorldInputs::kCount;
+        for (uint8_t i = 1; i < static_cast<uint8_t>(WorldInputs::kCount); ++i) {
+            const auto way = static_cast<uint8_t>((static_cast<uint8_t>(inputs_) + i) % static_cast<uint8_t>(WorldInputs::kCount));
+            if (!(tried_ & (1u << way))) { next = static_cast<WorldInputs>(way); break; }
+        }
         if (!policy_matters_ || next == WorldInputs::kCount) {
             phase_ = Phase::Failed;
             return Verdict::Failed;
@@ -212,7 +227,8 @@ public:
 private:
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
-    WorldInputs inputs_ = WorldInputs::ByShader;
+    WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
+    uint8_t tried_ = 0;
     std::array<uint64_t, 3> tags_{};
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};

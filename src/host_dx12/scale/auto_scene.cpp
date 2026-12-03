@@ -4,6 +4,7 @@
 #include "scene_frame.hpp"
 #include "world_probe.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -788,6 +789,10 @@ static void WorldPresent(Automatic& a) {
             na::eventlog::Emit("dx12_world_levels","level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
                 requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
     }
+    {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
+        static const referee::WorldInputs remembered=referee::memory::PreferredWorldInputs(true);
+        a.check.Prefer(remembered);
+    }
     const char* why=nullptr;
     const bool ready=a.built&&a.built->probe&&a.built->ready&&a.built->mode==a.mode()&&
         a.built->model==a.model&&!a.work_pending.load()&&!a.unsupported&&a.execution_queue;
@@ -799,8 +804,12 @@ static void WorldPresent(Automatic& a) {
             uint64_t tag=0;
             referee::WorldGrid cells;
             while(a.built->probe->Poll(tag,cells)){
+                const auto way=a.check.Inputs();
                 const auto verdict=a.check.Sampled(tag,cells);
                 if(verdict==Check::Verdict::None)continue;
+                // Launch memory: the way that held up is looked at first next time; one that failed is noted too.
+                if(verdict==Check::Verdict::Passed&&!a.check.Coarse())referee::memory::NoteWorldInputs(true,way,true);
+                else if(verdict==Check::Verdict::NextInputs)referee::memory::NoteWorldInputs(true,way,false);
                 const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
                     verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
                 na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",

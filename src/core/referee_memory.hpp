@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace na::referee {
 
@@ -28,7 +29,13 @@ namespace na::referee {
 class Memory {
 public:
     // Schema 2 (2026-11-27): also the coverage trial's classes (core/referee_coverage.hpp), as "c" rows.
-    static constexpr unsigned schema = 2;
+    // Schema 3 (2026-12-03): also named choices, as "k" rows: any part of the Referee can remember how often
+    // one of its choices held up or did not, under a short name, without another change of schema (the way
+    // the small world is given its inputs, the kind of frames the game shows, and whatever comes next).
+    static constexpr unsigned schema = 3;
+    static constexpr unsigned choices = 64, choice_name = 48;
+    struct Choice { std::string name; uint32_t kept = 0, harm = 0; };
+    enum class Hint : uint8_t { Unknown, Preferred, Avoided };
     static constexpr unsigned apis = 2, stages = 3, tools = 5;
     struct Entry {
         uint32_t kept = 0, harm = 0, inconclusive = 0;
@@ -40,7 +47,32 @@ public:
     {
         for (const auto& e : entries_) if (e.kept || e.harm || e.inconclusive) return false;
         for (const auto& e : coverage_) if (e.kept || e.harm) return false;
+        for (const auto& api : choices_) if (!api.empty()) return false;
         return true;
+    }
+    // A named choice held up on the screen (kept) or did not. Returns true when the record changed.
+    bool NoteChoice(bool dx12, const std::string& name, bool kept)
+    {
+        if (!Identity(name) || name.size() > choice_name) return false;
+        auto& list = choices_[dx12 ? 1 : 0];
+        auto it = std::find_if(list.begin(), list.end(), [&](const Choice& c) { return c.name == name; });
+        if (it == list.end()) {
+            if (list.size() >= choices) return false;
+            list.push_back({name, 0, 0});
+            it = list.end() - 1;
+        }
+        constexpr uint32_t limit = 1000000;
+        if (kept) { if (it->kept < limit) ++it->kept; }
+        else if (it->harm < limit) ++it->harm;
+        return true;
+    }
+    // Hints, never verdicts: held up at least once and at least as often as not -> Preferred; never held up
+    // and failed -> Avoided.
+    Hint ChoiceHint(bool dx12, const std::string& name) const
+    {
+        for (const auto& c : choices_[dx12 ? 1 : 0])
+            if (c.name == name) return c.kept && c.kept >= c.harm ? Hint::Preferred : c.harm && !c.kept ? Hint::Avoided : Hint::Unknown;
+        return Hint::Unknown;
     }
     // VARIANT: referee/coverage-trial: a class of draws left off the jitter was kept on the sample, or put back.
     bool NoteCoverage(bool dx12, unsigned cls, bool kept)
@@ -117,6 +149,8 @@ public:
             if (!e.kept && !e.harm) continue;
             out << "c " << i / kLeftClasses << ' ' << i % kLeftClasses << ' ' << e.kept << ' ' << e.harm << '\n';
         }
+        for (unsigned api = 0; api < apis; ++api)
+            for (const auto& c : choices_[api]) out << "k " << api << ' ' << c.name << ' ' << c.kept << ' ' << c.harm << '\n';
         return out.str();
     }
     enum class Load { Loaded, Missing, Invalid, Stale };
@@ -124,7 +158,7 @@ public:
     {
         Clear();
         if (text.empty()) return Load::Missing;
-        if (text.size() > 8192) return Load::Invalid;
+        if (text.size() > 16384) return Load::Invalid;
         std::istringstream in(text);
         std::string magic, stored_game, stored_runtime;
         unsigned version = 0;
@@ -145,6 +179,16 @@ public:
                 auto& slot = read.coverage_[capi * kLeftClasses + cls];
                 if (slot.kept || slot.harm) return Load::Invalid;
                 slot = ce;
+                continue;
+            }
+            if (in.peek() == 'k') {
+                char tag = 0;
+                unsigned kapi = 0;
+                Choice k;
+                in >> tag >> kapi >> k.name >> k.kept >> k.harm;
+                if (!in || kapi >= apis || !Identity(k.name) || k.name.size() > choice_name || read.choices_[kapi].size() >= choices) return Load::Invalid;
+                for (const auto& have : read.choices_[kapi]) if (have.name == k.name) return Load::Invalid; // a row may appear once
+                read.choices_[kapi].push_back(k);
                 continue;
             }
             in >> api;
@@ -187,6 +231,7 @@ private:
     }
     std::array<Entry, apis * stages * tools> entries_{};
     std::array<Entry, apis * kLeftClasses> coverage_{};
+    std::array<std::vector<Choice>, apis> choices_{};
 };
 
 } // namespace na::referee

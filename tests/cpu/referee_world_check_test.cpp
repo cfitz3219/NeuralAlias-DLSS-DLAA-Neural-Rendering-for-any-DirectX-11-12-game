@@ -2,6 +2,7 @@
 // (core/referee_world_check.hpp), and the rehearsal that decides when drawing small may start.
 #include "test_support.hpp"
 #include "core/referee_world_check.hpp"
+#include <vector>
 using namespace na::referee;
 namespace {
 WorldGrid Scene(int shift = 0)
@@ -230,5 +231,31 @@ int main() { return test::run({
         levels.Leave(3, 11, c, r, 100);
         levels.Forget();
         CHECK(!levels.Enter(3, 11, c, r, 101));
+    }},
+    {"launch memory: the way that held up before is looked at first, and when it fails every other way is still tried", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Prefer(WorldInputs::AsDrawn);
+        c.Begin();
+        CHECK(c.Inputs() == WorldInputs::AsDrawn);
+        CHECK(Look(c, tag, Scene(), Scene(), Scene()) == WorldCheck::Verdict::Passed && c.Inputs() == WorldInputs::AsDrawn);
+        // A reset (another level, another world) keeps the hint.
+        c.Reset();
+        CHECK(c.Inputs() == WorldInputs::AsDrawn && c.Preferred() == WorldInputs::AsDrawn);
+        // The remembered way is wrong this time: corner, then by-shader (round to the start), then failed.
+        c.Begin();
+        std::vector<WorldInputs> order{c.Inputs()};
+        WorldCheck::Verdict v = WorldCheck::Verdict::None;
+        for (int i = 0; i < 64 && v != WorldCheck::Verdict::Failed; ++i) {
+            v = Look(c, tag, Scene(), Scene(), Wrong(Scene()));
+            if (v == WorldCheck::Verdict::NextInputs) order.push_back(c.Inputs());
+        }
+        CHECK(v == WorldCheck::Verdict::Failed);
+        CHECK(order.size() == 3 && order[0] == WorldInputs::AsDrawn && order[1] == WorldInputs::Corner && order[2] == WorldInputs::ByShader);
+        // A hint that arrives while a look is under way does not change the way being looked at.
+        WorldCheck d;
+        d.Begin();
+        Look(d, tag, Scene(), Scene(), Wrong(Scene()));
+        d.Prefer(WorldInputs::Corner);
+        CHECK(d.Inputs() == WorldInputs::ByShader);
     }},
 }); }

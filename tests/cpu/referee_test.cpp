@@ -1211,13 +1211,13 @@ void TestLaunchMemory()
         check(again.Decode(text, game, "runtime-new") == Memory::Load::Stale && again.Empty(),
               "memory: a changed runtime discards the record");
         auto newer = text;
-        newer.replace(newer.find(" 2\n"), 3, " 3\n");
+        newer.replace(newer.find(" 3\n"), 3, " 2\n");
         check(again.Decode(newer, game, runtime) == Memory::Load::Stale && again.Empty(), "memory: another schema is not read");
         check(again.Decode("", game, runtime) == Memory::Load::Missing &&
               again.Decode(text + "9 9 9 1 1 1 0\n", game, runtime) == Memory::Load::Invalid && again.Empty() &&
               again.Decode(text + text.substr(text.rfind('\n', text.size() - 2) + 1), game, runtime) == Memory::Load::Invalid &&
               again.Decode(text.substr(0, text.size() - 8), game, runtime) == Memory::Load::Invalid &&
-              again.Decode(std::string(9000, 'x'), game, runtime) == Memory::Load::Invalid && again.Empty(),
+              again.Decode(std::string(17000, 'x'), game, runtime) == Memory::Load::Invalid && again.Empty(),
               "memory: missing, out-of-range, repeated, truncated or oversized records leave no hints");
         check(m.Encode("has space", runtime).empty() && m.Encode(game, "").empty(), "memory: identities must be plain tokens");
         {   // VARIANT: referee/coverage-trial rows ("c"): read back; a class put back and never kept is tried after the others.
@@ -1231,6 +1231,33 @@ void TestLaunchMemory()
                   back.CoverageAvoided(true) == (1u << unsigned(LeftClass::StationarySource)) &&
                   back.Preferred(true, S::Input) == Bit(T::AmbientHistory),
                   "memory: coverage rows are read back beside the stage rows");
+        }
+        {   // Schema 3, named choices ("k" rows): any part remembers whether a choice of its own held up.
+            Memory k = m;
+            check(k.ChoiceHint(false, "world.inputs.corner") == Memory::Hint::Unknown, "memory: a choice never noted gives no hint");
+            check(k.NoteChoice(false, "world.inputs.corner", true) && k.NoteChoice(false, "world.inputs.by-shader", false) &&
+                  k.NoteChoice(true, "world.inputs.as-drawn", true) && k.NoteChoice(false, "kind.dark", true) &&
+                  k.NoteChoice(false, "kind.rush", true) && k.NoteChoice(false, "kind.rush", false) && k.NoteChoice(false, "kind.rush", false),
+                  "memory: named choices are noted per API");
+            check(!k.NoteChoice(false, "has space", true) && !k.NoteChoice(false, "", true) && !k.NoteChoice(false, std::string(49, 'a'), true),
+                  "memory: a choice's name must be a short plain token");
+            Memory back;
+            check(back.Decode(k.Encode(game, runtime), game, runtime) == Memory::Load::Loaded &&
+                  back.ChoiceHint(false, "world.inputs.corner") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "world.inputs.by-shader") == Memory::Hint::Avoided &&
+                  back.ChoiceHint(true, "world.inputs.corner") == Memory::Hint::Unknown &&
+                  back.ChoiceHint(true, "world.inputs.as-drawn") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "kind.dark") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "kind.rush") == Memory::Hint::Unknown &&
+                  back.Preferred(true, S::Input) == Bit(T::AmbientHistory),
+                  "memory: named choices are read back beside the other rows; held up less often than not is no hint");
+            check(back.Decode(k.Encode(game, runtime) + "k 0 kind.dark 1 0\n", game, runtime) == Memory::Load::Invalid && back.Empty() &&
+                  back.Decode(k.Encode(game, runtime) + "k 5 kind.bars 1 0\n", game, runtime) == Memory::Load::Invalid,
+                  "memory: a repeated or out-of-range named choice leaves no hints");
+            Memory full;
+            for (unsigned i = 0; i < Memory::choices; ++i) check(full.NoteChoice(true, "n" + std::to_string(i), true), "memory: room for named choices");
+            check(!full.NoteChoice(true, "one-too-many", true) && full.NoteChoice(true, "n3", false) &&
+                  back.Decode(full.Encode(game, runtime), game, runtime) == Memory::Load::Loaded, "memory: the list of named choices is bounded");
         }
     }
     // The chooser. Flicker first measured at the input stage with both input
