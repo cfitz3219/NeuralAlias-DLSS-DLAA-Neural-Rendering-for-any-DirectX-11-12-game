@@ -346,7 +346,10 @@ bool ensure_feature_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
     p->Set(NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags, never);
     p->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, (ui || ui_alpha) ? 1u : 0u);
     void* handle = nullptr;
+    const auto create_start = GetTickCount64();
     int32_t r = reinterpret_cast<PfnCreate>(g.rt.create_feature)(list, kFeatureFrameGeneration, g.params, &handle);
+    na::eventlog::Emit("fg_feature", "create_ms=%llu output=%ux%u input=%ux%u result=0x%08X",
+        static_cast<unsigned long long>(GetTickCount64() - create_start), f.width, f.height, g.in_w, g.in_h, unsigned(r));
     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !handle) {
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation could not start (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
