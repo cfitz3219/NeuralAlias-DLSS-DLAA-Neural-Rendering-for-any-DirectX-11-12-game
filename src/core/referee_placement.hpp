@@ -43,6 +43,7 @@ public:
 
     void Invalidate(uint64_t now)
     {
+        if (OwnsComparison()) RestScope(now);
         trial_ = {};
         scope_ = {};
         next_attempt_ = now + 8000;
@@ -55,6 +56,7 @@ public:
         scope_ = {};
         observed_count_ = 0;
         damage_count_ = next_damage_ = 0;
+        rests_ = {};
         next_attempt_ = 0;
         // Keep serial_ monotonic so outstanding GPU receipts cannot match a new trial.
     }
@@ -64,7 +66,7 @@ public:
     // any replacement is tried.
     bool BeginVerified(Scope offer, uint64_t frame, uint64_t now)
     {
-        if (!offer || OwnsComparison() || Damaged(offer) || now < next_attempt_ ||
+        if (!offer || OwnsComparison() || Damaged(offer) || Resting(offer, now) || now < next_attempt_ ||
             (offer == scope_ && !trial_.CanStart(now))) return false;
         if (!(offer == scope_)) trial_ = {};
         configuration_ = 0;
@@ -90,8 +92,8 @@ public:
         if (OwnsComparison()) {
             if (!(offer == scope_)) return false;
             if (trial_.Structural()) return true;
-        } else if (offer == scope_ && trial_.WasStructural() &&
-                   (trial_.RuledOut() || !trial_.CanStart(now))) return false;
+        } else if (Resting(offer, now) ||
+                   (offer == scope_ && trial_.WasStructural() && !trial_.CanStart(now))) return false;
         trial_ = {};
         configuration_ = 0;
         incumbent_ = {};
@@ -124,7 +126,7 @@ public:
 
     bool Begin(Scope offer, const TrialSample& witness, uint64_t frame, uint64_t now)
     {
-        if (!offer || OwnsComparison() || Damaged(offer) || now < next_attempt_ || !Fresh(witness, frame, now) || witness.broad_light ||
+        if (!offer || OwnsComparison() || Damaged(offer) || Resting(offer, now) || now < next_attempt_ || !Fresh(witness, frame, now) || witness.broad_light ||
             !witness.comparable || !HasSymptom(witness)) return false;
         const bool same = offer == scope_ && witness.configuration == configuration_ &&
             witness.layout == layout_ && witness.width == width_ && witness.height == height_;
@@ -141,7 +143,7 @@ public:
     {
         if (!OwnsComparison()) return;
         trial_.Tick(now, delivered_candidate);
-        if (trial_.Current() == Phase::Rejected) next_attempt_ = now + 8000;
+        if (trial_.Current() == Phase::Rejected) RestScope(now);
     }
 
     void Add(Scope scope, uint64_t ticket, const TrialSample& sample, uint64_t frame, uint64_t now)
@@ -160,7 +162,7 @@ public:
             if (damage_count_ < damaged_.size()) ++damage_count_;
         }
         if (!configuration_ && sample.comparable && ticket == trial_.Ticket(sample.ordinal)) Remember(sample);
-        if (trial_.Current() == Phase::Rejected) next_attempt_ = now + 8000;
+        if (trial_.Current() == Phase::Rejected) RestScope(now);
     }
     // The adapter's own scene test refused a receipt meant for this trial.
     void Refused(TrialGate gate) { trial_.Note(gate); }
@@ -171,6 +173,23 @@ public:
     }
 
 private:
+    // Alternating views can replace the active trial. Keep the retry clock
+    // with its reader so returning to the same view cannot restart it early.
+    struct Rest { Scope scope{}; uint64_t until = 0; uint32_t delay = 0; };
+    std::array<Rest, 8> rests_{};
+    bool Resting(const Scope& offer, uint64_t now) const {
+        return std::any_of(rests_.begin(), rests_.end(), [&](const Rest& r) { return r.scope == offer && now < r.until; });
+    }
+    void RestScope(uint64_t now) {
+        auto r = std::find_if(rests_.begin(), rests_.end(), [&](const Rest& entry) { return entry.scope == scope_; });
+        if (r == rests_.end()) {
+            r = std::min_element(rests_.begin(), rests_.end(), [](const Rest& a, const Rest& b) { return a.until < b.until; });
+            *r = {scope_, 0, 0};
+        }
+        r->delay = r->delay ? (std::min)(60000u, 2u * r->delay) : 8000u;
+        r->until = now + r->delay;
+        next_attempt_ = now + 8000;
+    }
     bool Damaged(const Scope& scope) const {
         return std::find(damaged_.begin(), damaged_.begin() + damage_count_, scope) != damaged_.begin() + damage_count_;
     }

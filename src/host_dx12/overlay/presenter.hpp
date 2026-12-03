@@ -127,11 +127,52 @@ using MenuFn = void (*)(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Res
 // that frame shows no generated picture (never a warped HUD).
 void SetLiveFrameGeneration(bool on);
 bool LiveFrameGeneration();
+// "DLSS | FSR 3.1" (More; both APIs): the upscaler family asked for, 0 DLSS / 1 FSR 3.1 (core/upscaler_choice.hpp).
+// The one place both Home menus set it. No restart: the choice is stored for this game and the program switches
+// once the graphics card has finished the old family's frames; Frame Generation and Neural Rendering let go first.
+void SetUpscalerFamily(uint32_t stored);
+// "Frame Gen Models" (Route B, both APIs): Fast (na::fglive::kModelFast, NVIDIA's model C) or Quality
+// (kModelQuality, model B). The one place both Home menus set it. No restart: the choice is stored for this
+// game, the request is written off the caller's thread, and NVIDIA's feature is then made again while real
+// frames only are shown. Which model NVIDIA's runtime really runs is its own answer and cannot be read back;
+// the log says what was asked and the graphics-card time per generated picture before and after.
+void SetFrameGenModel(uint32_t model);
+// Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
+// Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
+void SetFrameGeneration(uint32_t generated);
+struct FrameGenModel {
+    uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
+    uint32_t state = 0;    // na::fglive::kModelState*: 0 nothing asked, 1 being applied, 2 applied (the replacement has
+                           // generated a picture, or Frame Generation is off and its next start uses the request),
+                           // 3 refused, 4 request stored and the replacement not generating yet
+    char why[160] = "";    // plain words, only when state is 1, 3 or 4
+};
+FrameGenModel GetFrameGenModel();
 // The HUD-free picture of the frame now being presented: back-buffer size and format; null with `why`
 // (plain words) when there is none for this frame. `state` receives its resting state (DX12: the game's
 // recording leaves it in RENDER_TARGET; DX11 proxy: a shared image, COMMON).
 using HudFreeFn = ID3D12Resource* (*)(const char** why, D3D12_RESOURCE_STATES* state);
 void SetHudFreeProvider(HudFreeFn fn);
+// The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
+// frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
+// (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold
+// shows the real frame only, while the variant is still finding its copy point. Fed only while the moving-interface
+// paste classifies frames ([fg] hud_move=1).
+using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
+void SetHudCoverJudge(HudCoverFn fn);
+
+// Neural Rendering at Present, for both APIs (replaces a direct nr::OnPresent call). `frame` is the finished
+// picture in PRESENT state. When a HUD-free picture exists for this frame, Neural Rendering runs on a copy of
+// THAT picture and the frame's interface is put back exactly (the same paste Frame Generation uses), so text
+// and icons are never processed; Frame Generation then gets the processed HUD-free picture, which keeps its
+// interface mask exact (x2 and x3 work unchanged). Without a HUD-free picture the whole picture is processed
+// and NrScope() says why. Never waits on the GPU except when its small allocator ring is still busy.
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE color_space);
+// What Neural Rendering last worked on, in plain words ("" before its first frame). Thread-safe copy.
+void NrScope(char* out, size_t capacity);
+// Tests only: the HUD-free picture NeuralRendering holds for Frame Generation this frame (the processed one
+// when it ran, the game's own otherwise) and its state; nullptr when none is held. Not addref'd.
+ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state);
 // The HUD sheet was learned again (live DLAA): the still-area steadying drops its pair of frames.
 void NoteHudRelearn();
 // F8 with x2 on: the pictures actually presented next are saved, `triples` generated pictures with the
@@ -143,6 +184,7 @@ struct LiveStats {
     uint32_t live = 0, ready = 0, preparing = 0, inline_owner = 1;
     uint64_t frames_inline = 0, frames_worker = 0;
     uint64_t skipped_no_hudfree = 0, skipped_menu = 0, skipped_preparing = 0, skipped_veto = 0;
+    uint64_t skipped_hud_search = 0; // generated pictures held back while the HUD-free variant found its copy point
     // GPU milliseconds, last and smoothed: Off path copy; x2 path: real-frame copy, HUD-free copy,
     // Frame Generation evaluate, HUD paste.
     float off_ms = 0, off_avg = 0, copy_ms = 0, copy_avg = 0, hudcopy_ms = 0, hudcopy_avg = 0;
@@ -184,6 +226,7 @@ struct PresentArgs {
     const DXGI_PRESENT_PARAMETERS* pp = nullptr; // Present1 only
     ID3D12CommandQueue* queue = nullptr;         // the game's direct queue
     bool hdr = false;                            // colour buffer is HDR (for Frame Generation)
+    DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_CUSTOM; // the chain's last SetColorSpace1 value (CUSTOM: never set)
     bool menu_open = false;
     FrameFn frame = nullptr;
     MenuFn menu = nullptr;

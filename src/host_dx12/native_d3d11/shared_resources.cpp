@@ -198,4 +198,17 @@ bool SharedFences::Retired(uint64_t native_value, uint64_t effects_value) const
     return native12_ && effects12_ && Completed(native12_->GetCompletedValue(), effects12_->GetCompletedValue(),
                                               native_value, effects_value);
 }
+SharedFences::~SharedFences() { if (retire_event_) CloseHandle(static_cast<HANDLE>(retire_event_)); }
+
+bool SharedFences::WaitRetired(uint64_t native_value, uint64_t effects_value, uint32_t timeout_ms)
+{
+    if (FAILED(failure_) || !native12_ || !effects12_ || !native_value || native_value > native_submitted_) return false;
+    if (Retired(native_value, effects_value)) return true;
+    if (!retire_event_) retire_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!retire_event_) return false;
+    // The slot's last signal is the native one (the output copy's), issued after the effects completed.
+    if (FAILED(native12_->SetEventOnCompletion(native_value, static_cast<HANDLE>(retire_event_)))) return false;
+    if (WaitForSingleObject(static_cast<HANDLE>(retire_event_), timeout_ms) != WAIT_OBJECT_0) return false;
+    return Retired(native_value, effects_value);
+}
 } // namespace na::native_d3d11

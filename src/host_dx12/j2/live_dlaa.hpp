@@ -45,7 +45,7 @@ bool Paused();
 bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
-                      uint32_t slot, bool reversed);
+                      uint32_t slot, bool reversed, uint32_t depth_w = 0, uint32_t depth_h = 0); // depth size when it is not w x h (an upscaled frame)
 // Debug view (replaces the DLAA result): 0 off, 1 motion vectors, 2 fine motion
 // (sub-pixel), 3 depth.
 void SetDebugView(int mode);
@@ -523,6 +523,10 @@ void SetLiveFrameGeneration(bool on);
 // The presenter asks once per frame: this frame's HUD-free picture (RENDER_TARGET at rest), or
 // null and why in plain words.
 ID3D12Resource* LiveHudFree(const char** why);
+// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by the
+// presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers na::fglive::kCoverShow,
+// kCoverHold (the copy point inside the interface run is still being searched for) or kCoverDropped.
+uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 struct LiveHudStats {
     uint32_t learned = 0;          // the sheet and the final draw are known
     uint64_t sheet = 0, learn_attempts = 0;
@@ -530,9 +534,12 @@ struct LiveHudStats {
     uint64_t grabs = 0, redraws = 0, skipped = 0, blended_backgrounds = 0;
     uint64_t submitted = 0, relearns = 0; // HUD-free pictures whose list was submitted; shape changes relearned
     char skip_counts[1200] = "";   // "count x reason; ..." for every skip reason seen
-    char verdict[160] = "";        // what learning found (plain words)
+    char verdict[320] = "";        // what learning found (plain words)
+    uint64_t cover_judged = 0, cover_dropped = 0; // hudfree/sheet-after-scene: frames judged on the picture, times dropped by it
+    float cover_share = 0.f;                      //   share of the screen last separated as interface
+    uint32_t split_state = 0, split_skip = 0, split_run = 0, split_trials = 0; // SplitSearch: 0 trying, 1 settled, 2 failed
     char last_skip[112] = "";      // why the last redraw did not happen
-    char method[96] = "";          // the HUD method in use (for the results log)
+    char method[128] = "";         // the HUD method in use (for the results log)
     float grab_ms = 0, grab_avg = 0, redraw_ms = 0, redraw_avg = 0; // GPU time in the game's lists
 };
 LiveHudStats GetLiveHudStats();

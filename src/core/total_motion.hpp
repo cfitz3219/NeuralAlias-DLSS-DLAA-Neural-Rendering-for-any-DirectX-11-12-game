@@ -93,7 +93,10 @@ constexpr int kSpacing = 2;          // pixels between the window's 3x3 samples 
 // kStill: measured, and moving with the screen (exactly still when there is no screen motion).
 // kScreen: not measurable, follows the screen's motion. kOutside and kUnconfirmed (the search's raw
 // vector handed on) are no longer produced; their slots stay so old logs keep their meaning.
-enum Why : uint8_t { kMoving = 0, kNothing = 1, kScreen = 2, kOutside = 4, kUnconfirmed = 5, kStill = 7 };
+// kRegion: not measurable, follows its own region's measured motion, because the picture's parts do not
+// agree on one movement there (screen_motion.hpp Given). kWithheld: not measurable and told nothing for
+// the same reason, no region speaking for it (the sky above layers that scroll by themselves).
+enum Why : uint8_t { kMoving = 0, kNothing = 1, kScreen = 2, kRegion = 3, kOutside = 4, kUnconfirmed = 5, kWithheld = 6, kStill = 7 };
 
 struct Result {
     float x = 0, y = 0;
@@ -246,14 +249,27 @@ inline bool RawOn(const Image& cur, float px, float py, bool have_raw, float raw
     return have_raw && px + raw_x >= 0.0f && py + raw_y >= 0.0f && px + raw_x <= float(cur.width) && py + raw_y <= float(cur.height);
 }
 
+// Whether a window shows movement both ways. A window with one gradient direction only (an edge between two flat
+// areas, Refine's `edge`) shows movement across the edge and none along it: whatever is reported along it was
+// not measured.
+inline bool TwoWay(const Window& w, const Params& p = {})
+{
+    const float a11 = w.a11 + p.damp, a22 = w.a22 + p.damp, a12 = w.a12;
+    const float half = 0.5f * (a11 + a22);
+    const float spread = std::sqrt((std::max)(0.0f, 0.25f * (a11 - a22) * (a11 - a22) + a12 * a12));
+    return !(half - spread < p.edge * (half + spread));
+}
+
 // One sample for the screen's motion (screen_motion.hpp): the best vector itself, below a pixel,
 // with no preference for exact stillness. A single pixel prefers "still" so that jitter is not
 // reported as motion; over thousands of samples that preference would be a bias (every slow
 // parallax read as zero), and their noise averages out instead. False: not a sample.
+// `two_way`: the sample's window shows movement both ways (TwoWay); only such a sample may speak for its region.
 inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py, bool have_raw, float raw_x, float raw_y,
-                        float& vx, float& vy, const Params& p = {})
+                        float& vx, float& vy, const Params& p = {}, bool* two_way = nullptr)
 {
     float eb, e_with, limit, e_snap;
+    if (two_way) *two_way = TwoWay(WindowAt(cur, px, py, p.lone, true), p);
     return BestVector(cur, prev, px, py, RawOn(cur, px, py, have_raw, raw_x, raw_y), raw_x, raw_y, 0.0f, 0.0f, p,
                       vx, vy, eb, e_with, limit, e_snap, true);
 }
@@ -261,10 +277,12 @@ inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py,
 // One pixel, at most 33 + 2 * 27 samples. (px, py): its position in the stabilised pictures (raster pixel centre minus the
 // frame's jitter). `raw`: the block search's vector there after the depth-aware expansion, and
 // whether that expansion vouches for it. `screen`: the screen's own motion at this pixel
-// (screen_motion.hpp Evaluate), when there is a valid one.
+// (screen_motion.hpp Given), when there is one. `by_region`: it is the place's own region's measured motion
+// and not the fit; `withheld`: there is none because the picture's parts disagree and no region speaks
+// (both only name the reason in the result; the decisions are the same).
 inline Result MeasurePixel(const Image& cur, const Image& prev, float px, float py, bool have_raw, float raw_x,
                            float raw_y, const Params& p = {}, bool have_screen = false, float screen_x = 0.0f,
-                           float screen_y = 0.0f)
+                           float screen_y = 0.0f, bool by_region = false, bool withheld = false)
 {
     Result r;
     const float hx = have_screen ? screen_x : 0.0f, hy = have_screen ? screen_y : 0.0f;
@@ -274,7 +292,9 @@ inline Result MeasurePixel(const Image& cur, const Image& prev, float px, float 
             r.x = hx;
             r.y = hy;
             r.valid = kApproximate;
-            r.why = kScreen;
+            r.why = by_region ? kRegion : kScreen;
+        } else if (withheld) {
+            r.why = kWithheld;
         }
         return r;
     }

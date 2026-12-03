@@ -85,6 +85,10 @@ int wmain(int argc,wchar_t** argv) {
     p.Set("DLSSG.CameraNear",.1f);p.Set("DLSSG.CameraFar",1000.f);p.Set("DLSSG.CameraFOV",1.f);p.Set("DLSSG.CameraAspectRatio",float(w)/h);
     p.Set("DLSSG.ColorBuffersHDR",1u);p.Set("DLSSG.MvecScaleX",1.f);p.Set("DLSSG.MvecScaleY",1.f);
     na::settings::Get().nr_enabled.store(1);int handle;
+    // NA_NR_MODEL=0 (Fast, default) or 1 (Quality): which NR model the feature is created with.
+    {char model[8]{};if(GetEnvironmentVariableA("NA_NR_MODEL",model,sizeof model))na::settings::Get().nr_model.store(static_cast<uint32_t>(atoi(model)));}
+    printf("nr_model=%u at %ux%u\n",na::settings::Get().nr_model.load(),w,h);
+    uint32_t timed_seen=0,timed=0;double timed_sum=0,timed_min=1e9,timed_max=0;
     test::List ring[8];uint64_t receipts[8]{};
     for(auto& slot:ring){REQUIRE(slot.Create(d.device.Get()));REQUIRE(SUCCEEDED(slot.list->Close()));}
     for(unsigned long long frame=1;frame<=32;++frame)for(unsigned inner=1;inner<=2;++inner){
@@ -104,9 +108,15 @@ int wmain(int argc,wchar_t** argv) {
         receipts[index]=++d.fence_value;REQUIRE(SUCCEEDED(d.queue->Signal(d.fence.Get(),d.fence_value)));
         REQUIRE(presentation.Show(d,generated.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS)==0);
         if(inner==2)REQUIRE(presentation.Show(d,inputs[0].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)==0);
+        na::nr::native::Maintain(); // what each game Present does: reads completed GPU timestamps
+        auto t=na::nr::native::GetStatus();
+        if(t.gpu_samples!=timed_seen){timed_seen=t.gpu_samples;if(frame>4){timed_sum+=t.last_ms;++timed;timed_min=t.last_ms<timed_min?t.last_ms:timed_min;timed_max=t.last_ms>timed_max?t.last_ms:timed_max;}}
     }
     d.WaitIdle();for(auto& slot:ring){slot.Reset();na::nr::OnCommandListReset(slot.list.Get());slot.list->Close();}
     list.Reset();na::nr::OnCommandListReset(list.list.Get());list.list->Close();na::nr::native::Maintain();
+    {auto t=na::nr::native::GetStatus();
+        printf("NR GPU time (nr_model=%u, %ux%u): mean %.3f ms over %u timed evaluates after warm-up (min %.3f, max %.3f); module running avg %.3f ms, samples %u\n",
+            na::settings::Get().nr_model.load(),w,h,timed?timed_sum/timed:0.0,timed,timed?timed_min:0.0,timed_max,t.avg_ms,t.gpu_samples);}
     puts("release NR");na::nr::native::Release(core,&handle);puts("released NR");
     if(fg_handle)reinterpret_cast<Object>(rt.release_feature)(fg_handle);
     reinterpret_cast<Object>(rt.destroy_parameters)(&p);

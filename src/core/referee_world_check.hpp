@@ -50,10 +50,30 @@ inline WorldMismatch CompareWorld(const WorldGrid& a, const WorldGrid& b)
     return {float(differ) / float(kWorldCells), float(sum) / float(kWorldCells) / 255.f};
 }
 
+// The same question asked coarsely, for a view that moves too fast for the cell-by-cell comparison (a racing
+// or flying game moves like that all the time): the picture as 8 x 4 blocks of mean brightness. A fast camera
+// moves things between cells but changes a block's mean little; a draw that read the wrong place of a
+// full-size picture (the wrong half, a wrong scale, black) changes whole blocks.
+constexpr uint32_t kWorldBlocksW = 8, kWorldBlocksH = 4;
+constexpr int kWorldBlockStep = 12;
+inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
+{
+    const uint32_t bw = kWorldGridW / kWorldBlocksW, bh = kWorldGridH / kWorldBlocksH;
+    uint32_t differ = 0;
+    for (uint32_t by = 0; by < kWorldBlocksH; ++by)
+        for (uint32_t bx = 0; bx < kWorldBlocksW; ++bx) {
+            int sa = 0, sb = 0;
+            for (uint32_t y = by * bh; y < (by + 1) * bh; ++y)
+                for (uint32_t x = bx * bw; x < (bx + 1) * bw; ++x) { sa += a[y * kWorldGridW + x]; sb += b[y * kWorldGridW + x]; }
+            if (std::abs(sa - sb) > kWorldBlockStep * int(bw * bh)) ++differ;
+        }
+    return float(differ) / float(kWorldBlocksW * kWorldBlocksH);
+}
+
 class WorldCheck {
 public:
     enum class Frame : uint8_t { Small, Reference };
-    enum class Verdict : uint8_t { None, Passed, PassedUnseen, Retry, NextInputs, Failed };
+    enum class Verdict : uint8_t { None, Passed, Inconclusive, Retry, NextInputs, Failed };
     // More than this share of cells differing between the two comparison pictures: the view is moving too
     // fast to judge anything; look again.
     static constexpr float kTooMuchMotion = 0.20f;
@@ -61,7 +81,11 @@ public:
     // two comparison pictures differ in.
     static constexpr float kAllowed = 0.05f;
     static constexpr uint32_t kStrikes = 2;      // failures in a row before the inputs are judged wrong
-    static constexpr uint32_t kUnseenTries = 6;  // looks spoiled by motion before the small picture is let through unjudged
+    static constexpr uint32_t kFastLooks = 6;    // limit the trial when the fine comparison cannot see through motion
+    static constexpr uint32_t kCoarsePasses = 3; // consecutive coarse comparisons that can actually judge the picture
+    // The coarse comparison (CompareWorldCoarse): the two comparison pictures may differ in this share of
+    // blocks for it to say anything, and the small frame in kCoarseAllowed plus twice what they differ in.
+    static constexpr float kCoarseTooMuch = 0.25f, kCoarseAllowed = 0.10f;
     static constexpr uint32_t kAwaitFrames = 40; // frames a look may wait for its pictures to come back
     // Frames a failed world rests at full size before it is looked at again; four times longer after each failure.
     static constexpr uint32_t kFirstRest = 1800, kLongestRest = 108000;
@@ -71,29 +95,51 @@ public:
     void Begin()
     {
         if (phase_ == Phase::Failed) return;
-        phase_ = Phase::Ref0;
-        tags_ = {};
-        have_ = {};
-        waited_ = 0;
+        strikes_ = coarse_strikes_ = coarse_passes_ = fast_looks_ = 0;
+        StartLook();
     }
     // Another scene or another level: everything is to be looked at again, from the first way.
-    void Reset() { *this = {}; }
+    void Reset() { const auto first = first_; *this = {}; Prefer(first); }
+    // The way that held up in an earlier launch of this game (launch memory) is looked at first. It is a
+    // hint: the look still judges it, and when it fails the other ways are all tried before the world fails.
+    void Prefer(WorldInputs first)
+    {
+        first_ = first < WorldInputs::kCount ? first : WorldInputs::ByShader;
+        if (phase_ == Phase::Unseen && !looks_) inputs_ = first_;
+    }
+    WorldInputs Preferred() const { return first_; }
     // One frame at full size after every way failed. True when the rest is over: everything is to be looked
     // at again from the first way, and the next rest (should it fail again) is four times longer.
     bool Rest()
     {
         if (phase_ != Phase::Failed || ++rested_ < rest_) return false;
         const uint32_t next = rest_ >= kLongestRest / 4 ? kLongestRest : rest_ * 4;
-        *this = {};
+        Reset();
         rest_ = next;
         return true;
     }
     uint32_t RestFrames() const { return rest_; }
+    uint32_t Rested() const { return rested_; }
+    // Coming back to a level that was left (WorldLevels below): a fresh look, but what the earlier stay
+    // learned about waiting is kept. A world that had failed every way goes on resting where it stopped
+    // (the frames spent away count as rest), and the next rest keeps its length.
+    void Resume(bool failed, uint32_t rest, uint32_t rested, bool inconclusive)
+    {
+        Reset();
+        rest_ = rest < kFirstRest ? kFirstRest : rest > kLongestRest ? kLongestRest : rest;
+        if (failed) {
+            phase_ = Phase::Failed;
+            rested_ = rested < rest_ ? rested : rest_ - 1;
+            inconclusive_ = inconclusive;
+        }
+    }
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
     bool Failed() const { return phase_ == Phase::Failed; }
-    bool Unjudged() const { return unjudged_; } // let through without a verdict (motion): the caller looks again later
+    bool Inconclusive() const { return Failed() && inconclusive_; }
+    bool Unjudged() const { return unjudged_; } // only a coarse check passed: look again for the finer verdict
+    bool Coarse() const { return coarse_; }     // the last pass or failure was decided by the coarse comparison
     WorldInputs Inputs() const { return inputs_; }
     uint32_t Looks() const { return looks_; }
     float LastFraction() const { return last_.fraction; }
@@ -126,27 +172,60 @@ public:
         ++looks_;
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
+        coarse_ = false;
         if (base_.fraction > kTooMuchMotion) {
-            if (++unseen_ >= kUnseenTries) {
-                unseen_ = 0;
-                unjudged_ = true;
-                phase_ = Phase::Steady;
-                return Verdict::PassedUnseen;
+            // The view moves too fast for the cells. Before: six such looks and the small picture went through
+            // unjudged (DX11) or the route was put aside (DX12), for as long as the game kept moving, which a
+            // racing game always does. Now the coarse comparison decides when it can.
+            const float coarse_base = CompareWorldCoarse(grids_[0], grids_[1]);
+            const float coarse_small = CompareWorldCoarse(grids_[1], grids_[2]);
+            const bool can_tell = coarse_base <= kCoarseTooMuch;
+            ++fast_looks_;
+            if (!can_tell || coarse_small <= kCoarseAllowed + 2.f * coarse_base) {
+                coarse_strikes_ = 0;
+                coarse_passes_ = can_tell ? coarse_passes_ + 1 : 0;
+                if (coarse_passes_ >= kCoarsePasses) {
+                    fast_looks_ = coarse_passes_ = 0;
+                    unjudged_ = true;
+                    coarse_ = true;
+                    phase_ = Phase::Steady;
+                    return Verdict::Passed;
+                }
+            } else {
+                coarse_passes_ = 0;
+                ++coarse_strikes_;
             }
-            Begin();
-            return Verdict::Retry;
+            if (coarse_strikes_ < kStrikes) {
+                if (fast_looks_ >= kFastLooks) {
+                    inconclusive_ = true;
+                    phase_ = Phase::Failed;
+                    return Verdict::Inconclusive;
+                }
+                StartLook();
+                return Verdict::Retry;
+            }
+            fast_looks_ = coarse_passes_ = coarse_strikes_ = 0;
+            coarse_ = true;
+        } else {
+            fast_looks_ = coarse_passes_ = coarse_strikes_ = 0;
+            if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
+                strikes_ = 0;
+                unjudged_ = false;
+                phase_ = Phase::Steady;
+                return Verdict::Passed;
+            }
+            if (++strikes_ < kStrikes) { StartLook(); return Verdict::Retry; }
         }
-        unseen_ = 0;
-        if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
-            strikes_ = 0;
-            unjudged_ = false;
-            phase_ = Phase::Steady;
-            return Verdict::Passed;
-        }
-        if (++strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
-        const auto next = static_cast<WorldInputs>(static_cast<uint8_t>(inputs_) + 1);
+        // Otherwise the next way not tried yet, in order after this one and round to the start (the first
+        // way looked at may be one remembered from an earlier launch, not the first of the list).
+        tried_ |= uint8_t(1u << static_cast<uint8_t>(inputs_));
+        auto next = WorldInputs::kCount;
+        for (uint8_t i = 1; i < static_cast<uint8_t>(WorldInputs::kCount); ++i) {
+            const auto way = static_cast<uint8_t>((static_cast<uint8_t>(inputs_) + i) % static_cast<uint8_t>(WorldInputs::kCount));
+            if (!(tried_ & (1u << way))) { next = static_cast<WorldInputs>(way); break; }
+        }
         if (!policy_matters_ || next == WorldInputs::kCount) {
             phase_ = Phase::Failed;
             return Verdict::Failed;
@@ -157,15 +236,24 @@ public:
     }
 
 private:
+    void StartLook()
+    {
+        phase_ = Phase::Ref0;
+        tags_ = {};
+        have_ = {};
+        waited_ = 0;
+    }
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
-    WorldInputs inputs_ = WorldInputs::ByShader;
+    WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
+    uint8_t tried_ = 0;
     std::array<uint64_t, 3> tags_{};
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};
     WorldMismatch base_{}, last_{};
-    uint32_t strikes_ = 0, unseen_ = 0, waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
-    bool policy_matters_ = false, unjudged_ = false;
+    uint32_t strikes_ = 0, coarse_strikes_ = 0, coarse_passes_ = 0, fast_looks_ = 0;
+    uint32_t waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
+    bool policy_matters_ = false, unjudged_ = false, coarse_ = false, inconclusive_ = false;
 };
 
 // When redirecting may start, and when it must stop: the world's draws are first only COUNTED for a few
@@ -185,9 +273,55 @@ public:
     uint32_t Clean() const { return clean_; }
     uint32_t Needed() const { return need_; }
     void Reset() { *this = {}; }
+    // Coming back to a level that was left: counting starts again, the clean run asked for is kept.
+    void Resume(uint32_t need) { clean_ = 0; need_ = need < kFirst ? kFirst : need > kLongest ? kLongest : need; }
 
 private:
     uint32_t clean_ = 0, need_ = kFirst;
+};
+
+// What each level learned about waiting, kept while the player is on another level (or has the levels off).
+// Before, a change of level started every count from nothing, so going Quality -> Balanced -> Quality tried a
+// world that had just failed every way again at once, and a game that kept slipping out of the small picture
+// got its short first clean run back each time. Only the waiting is kept: the picture check itself always
+// looks afresh on the way back, so a level is never trusted on memory alone. `scope` names the world (the
+// game's own pictures); what was learned about another world is not used.
+class WorldLevels {
+public:
+    static constexpr uint32_t kLevels = 8;
+    void Leave(uint32_t level, uint64_t scope, const WorldCheck& check, const WorldRehearsal& rehearsal, uint64_t frame,
+               uint64_t hold_until = 0)
+    {
+        if (!level || level >= kLevels) return;
+        auto& m = kept_[level];
+        m = {true, check.Failed(), check.Inconclusive(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
+    }
+    // True when something was kept for this level and world. `hold_until`: the caller's own wait, if it has one.
+    bool Enter(uint32_t level, uint64_t scope, WorldCheck& check, WorldRehearsal& rehearsal, uint64_t frame,
+               uint64_t* hold_until = nullptr)
+    {
+        check.Reset();
+        rehearsal.Reset();
+        if (hold_until) *hold_until = 0;
+        if (!level || level >= kLevels) return false;
+        const auto& m = kept_[level];
+        if (!m.known || m.scope != scope || frame < m.left) return false;
+        const uint64_t away = frame - m.left;
+        const uint64_t rested = m.rested + away;
+        check.Resume(m.failed, m.rest, rested > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(rested), m.inconclusive);
+        rehearsal.Resume(m.need);
+        if (hold_until) *hold_until = m.hold_until;
+        return true;
+    }
+    void Forget() { *this = {}; }
+
+private:
+    struct Kept {
+        bool known = false, failed = false, inconclusive = false;
+        uint32_t rest = WorldCheck::kFirstRest, rested = 0, need = WorldRehearsal::kFirst;
+        uint64_t scope = 0, left = 0, hold_until = 0;
+    };
+    std::array<Kept, kLevels> kept_{};
 };
 
 } // namespace na::referee

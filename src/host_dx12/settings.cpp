@@ -21,7 +21,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(xegtao_enabled) F(xegtao_amount) F(xegtao_quality) F(xegtao_radius_x1000) F(xegtao_denoise) F(xegtao_radius_multiplier) F(xegtao_falloff) F(xegtao_sample_distribution) F(xegtao_thin_occluder) F(xegtao_final_power) F(xegtao_depth_mip_offset) F(xegtao_temporal) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(xegtao_enabled) F(xegtao_amount) F(xegtao_quality) F(xegtao_radius_x1000) F(xegtao_denoise) F(xegtao_radius_multiplier) F(xegtao_falloff) F(xegtao_sample_distribution) F(xegtao_thin_occluder) F(xegtao_final_power) F(xegtao_depth_mip_offset) F(xegtao_temporal) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -127,6 +127,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.xegtao_depth_mip_offset.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"depth_mip_offset",3300,ini),30000u));
     target.xegtao_temporal.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"temporal",850,ini),950u));
     target.nr_intensity.store(pct(L"intensity", 100));
+    const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
+    if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
+    else if (!only_if_present) target.nr_style.store(0);
     {
         const int current = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v2", -1, ini));
         const int legacy = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen", -1, ini));
@@ -152,9 +155,12 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         }
         {
             wchar_t js[16] = {};
-            GetPrivateProfileStringW(L"j2", L"jitter_sequence", L"halton", js, 16, ini);
-            target.j2_jitter_r2.store(_wcsicmp(js, L"r2") == 0 ? 1u : 0u);
+            // _v2 (2026-12-01): R2 became the default; a Halton saved under the old key was only the old default
+            GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
+            target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
+        // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
+        target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
         wchar_t mb[32] = {};
         GetPrivateProfileStringW(L"j2", L"mip_bias", L"-1.0", mb, 32, ini);
         double mbv = _wtof(mb);
@@ -354,6 +360,7 @@ void BindFrameGenerationToGame(const wchar_t* game)
     g_loaded_values.fg_enabled.store(g_settings.fg_enabled.load());
     g_loaded_values.fg_mode.store(0);
     g_loaded_values.fg_multiplier.store(g_settings.fg_multiplier.load());
+    g_settings.fg_model.store(na::fglive::ModelFromStored(g_ini_user[0] ? GetPrivateProfileIntW(L"fg_model_games", key, 0, g_ini_user) : 0u));
     g_settings.fg_steady.store(g_ini_user[0] ? (GetPrivateProfileIntW(L"fg_steady_games", key, 1, g_ini_user) ? 1u : 0u) : 1u);
 }
 const wchar_t* FrameGenerationGameKey() { return g_fg_game; }
@@ -437,7 +444,8 @@ bool SaveFromWorker()
         {L"enabled", PersistedSwitch(1,g_settings.nr_enabled.load())},   {L"intensity", g_settings.nr_intensity.load()},
         {L"structure", g_settings.nr_structure.load()}, {L"tone", g_settings.nr_tone.load()},
         {L"skin", g_settings.nr_skin.load()},         {L"paper_white", g_settings.nr_paper_white.load()},
-        {L"hdr_mode", g_settings.nr_hdr_mode.load()}, {L"model", g_settings.nr_model.load()}};
+        {L"hdr_mode", g_settings.nr_hdr_mode.load()}, {L"model", g_settings.nr_model.load()},
+        {L"style", g_settings.nr_style.load()}};
     for (const auto& kv : nr) {
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"nr", kv.key, v, ini) != 0;
@@ -485,7 +493,8 @@ bool SaveFromWorker()
     ok &= WritePrivateProfileStringW(L"j2", L"hud_nis", v, ini) != 0;
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.
     WritePrivateProfileStringW(L"j2", L"anisotropic", nullptr, ini);
-    ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
+    ok &= WritePrivateProfileStringW(L"j2", L"jitter_sequence_v2", g_settings.j2_jitter_r2.load() ? L"r2" : L"halton", ini) != 0;
+    ok &= WritePrivateProfileStringW(L"j2", L"upscaler", g_settings.j2_upscaler.load() == 1 ? L"1" : L"0", ini) != 0;
     WritePrivateProfileStringW(L"j2", L"draw_replay", nullptr, ini); // the removed menu control's key
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
     ok &= WritePrivateProfileStringW(L"j2", L"camera", v, ini) != 0;
@@ -521,6 +530,8 @@ bool SaveFromWorker()
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;
+        swprintf_s(v, L"%u", na::fglive::ModelFromStored(g_settings.fg_model.load()));
+        ok &= WritePrivateProfileStringW(L"fg_model_games", g_fg_game, v, ini) != 0;
     } else {
         struct { const wchar_t* key; uint32_t value; } fg[] = {
             {L"enabled", PersistedSwitch(3,g_settings.fg_enabled.load())}, {L"mode", g_settings.fg_mode.load()}, {L"preset", g_settings.fg_preset.load()},

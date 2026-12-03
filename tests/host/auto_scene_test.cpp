@@ -3,6 +3,7 @@
 // Tests may wait/read back. This is not a neural-model image-quality test.
 #include "test_support.hpp"
 #include "fake_ngx_runtime.hpp"
+#include "core/fold_shading.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
@@ -107,6 +108,7 @@ int main(int argc,char** argv){
     const bool split=real_dlss||(argc>1&&std::strcmp(argv[1],"--split")==0);
     const bool unsupported=argc>1&&std::strcmp(argv[1],"--unsupported")==0;
     const bool materials=argc>1&&std::strcmp(argv[1],"--materials")==0;
+    const bool mrt=argc>1&&std::strcmp(argv[1],"--mrt")==0;
     const bool repeat=argc>1&&std::strcmp(argv[1],"--repeat")==0;
     const bool indirect=argc>1&&std::strcmp(argv[1],"--indirect")==0;
     const bool render_ahead=argc>1&&std::strcmp(argv[1],"--render-ahead")==0;
@@ -146,6 +148,9 @@ int main(int argc,char** argv){
     const auto depth_resource=stencil?DXGI_FORMAT_R32G8X24_TYPELESS:DXGI_FORMAT_R32_TYPELESS;
     const auto depth_view=stencil?DXGI_FORMAT_D32_FLOAT_S8X24_UINT:DXGI_FORMAT_D32_FLOAT;
     auto depth=test::CreateTexture(dev,w,h,depth_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto auxiliary=mrt?test::CreateTexture(dev,w,h,DXGI_FORMAT_R32_UINT,
+        D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET):nullptr;
+    REQUIRE(!mrt||auxiliary);
     auto cb=test::CreateBuffer(dev,4096,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);REQUIRE(color&&depth&&cb);
     auto color_copy=test::CreateTexture(dev,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);
     auto depth_copy=test::CreateTexture(dev,w,h,depth_resource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_NONE);REQUIRE(color_copy&&depth_copy);
@@ -159,6 +164,9 @@ int main(int argc,char** argv){
     code+=R"(
 Texture2D<float4> CopiedColor:register(t0);Texture2D<float> CopiedDepth:register(t1);
 Texture2D<float4> Material:register(t2);
+#ifdef MRT
+Texture2D<uint> Attachment:register(t2);
+#endif
 float4 vs(uint i:SV_VertexID):SV_Position{return float4(float2((i<<1)&2,i&2)*2-1,.5,1);}
 float4 hud():SV_Target{return float4(8,2,4,.75);}
 #ifdef REAL_DLSS
@@ -166,13 +174,24 @@ float4 ps(float4 position:SV_Position):SV_Target{return float4(.25+.25*position.
 float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));return float4(c.xy,c.b+.04*CopiedDepth.Load(int3(p,0)),.75);}
 #else
 float4 ps():SV_Target{return float4(ScreenSize.xy,marker+INVERSE_ERROR+MATERIAL,.75);}
-float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);}
+#ifdef MRT
+struct Mrt {float4 color:SV_Target0;uint auxiliary:SV_Target1;};
+Mrt world_mrt(){Mrt output;output.color=ps();output.auxiliary=0x12345678u;return output;}
+#endif
+float4 water(float4 position:SV_Position):SV_Target{
+    uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));float d=CopiedDepth.Load(int3(p,0));
+#ifdef MRT
+    if(Attachment.Load(int3(p,0))!=0x12345678u) return float4(0,0,0,1);
+#endif
+    return float4(c.xy+float2(d,0),marker+INVERSE_ERROR,.75);
+}
 #endif
 )";
     code=std::string(materials?"#define MATERIAL Material.Load(int3(0,0,0)).x\n":"#define MATERIAL 0\n")+code;
     if(real_dlss)code="#define REAL_DLSS\n"+code;
+    if(mrt)code="#define MRT\n"+code;
     test::ComPtr<ID3DBlob> vs,ps,blob,error;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vs,&error)));
-    REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"ps","ps_5_0",0,0,&ps,&error)));
+    REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,mrt?"world_mrt":"ps","ps_5_0",0,0,&ps,&error)));
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,3,0,0,0};D3D12_ROOT_PARAMETER rp[2]{};rp[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;rp[0].Descriptor={0,0};
     rp[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;rp[1].DescriptorTable={1,&range};
     D3D12_ROOT_SIGNATURE_DESC rs{};rs.NumParameters=2;rs.pParameters=rp;
@@ -185,16 +204,26 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     // draws as a game does (nearer wins, cleared to the far end).
     pd.DepthStencilState.DepthFunc=measured_flow?D3D12_COMPARISON_FUNC_LESS_EQUAL:D3D12_COMPARISON_FUNC_ALWAYS;pd.DepthStencilState.FrontFace=pd.DepthStencilState.BackFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
     pd.SampleMask=UINT_MAX;pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R16G16B16A16_FLOAT;pd.DSVFormat=depth_view;pd.SampleDesc.Count=1;
+    if(mrt){pd.NumRenderTargets=2;pd.RTVFormats[1]=DXGI_FORMAT_R32_UINT;}
     test::ComPtr<ID3D12PipelineState> pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&pso))));
+    pd.NumRenderTargets=1;pd.RTVFormats[1]=DXGI_FORMAT_UNKNOWN;
     test::ComPtr<ID3DBlob> water;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"water","ps_5_0",0,0,&water,&error)));
     pd.PS={water->GetBufferPointer(),water->GetBufferSize()};test::ComPtr<ID3D12PipelineState> water_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&water_pso))));
     test::ComPtr<ID3DBlob> hud_shader=ps;
-    if(real_dlss)REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"hud","ps_5_0",0,0,&hud_shader,&error)));
+    if(real_dlss||mrt)REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"hud","ps_5_0",0,0,&hud_shader,&error)));
     pd.PS={hud_shader->GetBufferPointer(),hud_shader->GetBufferSize()};pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.StencilEnable=FALSE;pd.DSVFormat=DXGI_FORMAT_UNKNOWN;
     test::ComPtr<ID3D12PipelineState> hud_pso;REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&hud_pso))));
     test::ComPtr<ID3D12DescriptorHeap> rt,ds;D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
-    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rt))));hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&ds))));
+    hd.NumDescriptors=mrt?2u:1u;
+    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&rt))));
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV;hd.NumDescriptors=1;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&ds))));
     const auto rtv=rt->GetCPUDescriptorHandleForHeapStart(),dsv=ds->GetCPUDescriptorHandleForHeapStart();dev->CreateRenderTargetView(color.Get(),nullptr,rtv);
+    auto aux_rtv=rtv;
+    if(mrt){
+        aux_rtv.ptr+=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        dev->CreateRenderTargetView(auxiliary.Get(),nullptr,aux_rtv);
+    }
+    const D3D12_CPU_DESCRIPTOR_HANDLE targets[]{rtv,aux_rtv};
     D3D12_DEPTH_STENCIL_VIEW_DESC dd{};dd.Format=depth_view;dd.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;dev->CreateDepthStencilView(depth.Get(),&dd,dsv);
     hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,3,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};test::ComPtr<ID3D12DescriptorHeap> texture_heap;REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&texture_heap))));
     auto view=texture_heap->GetCPUDescriptorHandleForHeapStart();D3D12_SHADER_RESOURCE_VIEW_DESC srv{};srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Texture2D.MipLevels=1;dev->CreateShaderResourceView(color_copy.Get(),&srv,view);
@@ -208,7 +237,8 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
             auto transition=test::Transition(material_textures[i].Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);init.list->ResourceBarrier(1,&transition);
             const float values[4]={i?.75f:.25f,0,0,0};init.list->ClearRenderTargetView(target,values,0,nullptr);std::swap(transition.Transition.StateBefore,transition.Transition.StateAfter);init.list->ResourceBarrier(1,&transition);target.ptr+=dev->GetDescriptorHandleIncrementSize(desc.Type);}
         init.list->Close();ID3D12CommandList* lists[]={init.list.Get()};d.queue->ExecuteCommandLists(1,lists);d.WaitIdle();}
-    srv.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;dev->CreateShaderResourceView(material_textures[0].Get(),&srv,material_slot);
+    srv.Format=mrt?DXGI_FORMAT_R32_UINT:DXGI_FORMAT_R16G16B16A16_FLOAT;
+    dev->CreateShaderResourceView(mrt?auxiliary.Get():material_textures[0].Get(),&srv,material_slot);
     na::observe::SetLiveSelection(na::observe::IdOf(depth.Get()),na::observe::IdOf(color.Get()));
     test::ComPtr<ID3D12CommandSignature> indirect_signature;
     auto indirect_args=test::CreateBuffer(dev,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);REQUIRE(indirect_args);
@@ -246,11 +276,22 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
         D3D12_RESOURCE_BARRIER start[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_DEPTH_WRITE)};list->ResourceBarrier(2,start);
         list->SetGraphicsRootSignature(root.Get());list->SetPipelineState(pso.Get());list->SetGraphicsRootConstantBufferView(0,cb->GetGPUVirtualAddress());
         ID3D12DescriptorHeap* heap=texture_heap.Get();list->SetDescriptorHeaps(1,&heap);list->SetGraphicsRootDescriptorTable(1,texture_heap->GetGPUDescriptorHandleForHeapStart());
-        list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,float(w),float(h),0,1};D3D12_RECT scissor{0,0,LONG(w),LONG(h)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_RESOURCE_BARRIER aux_write{};
+        if(mrt){
+            aux_write=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list->ResourceBarrier(1,&aux_write);
+        }
+        list->OMSetRenderTargets(mrt?2u:1u,targets,FALSE,&dsv);D3D12_VIEWPORT viewport{0,0,float(w),float(h),0,1};D3D12_RECT scissor{0,0,LONG(w),LONG(h)};list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const float clear[4]={0,0,0,0};list->ClearRenderTargetView(rtv,clear,0,nullptr);
+        if(mrt)list->ClearRenderTargetView(aux_rtv,clear,0,nullptr);
         list->ClearDepthStencilView(dsv,static_cast<D3D12_CLEAR_FLAGS>(D3D12_CLEAR_FLAG_DEPTH|(stencil?D3D12_CLEAR_FLAG_STENCIL:0)),1,0x5a,0,nullptr);
         if(indirect)list->ExecuteIndirect(indirect_signature.Get(),1,indirect_args.Get(),0,nullptr,0);else list->DrawInstanced(3,1,0,0);
         if(repeat)for(int i=0;i<31;++i)list->DrawInstanced(3,1,0,0);
+        if(mrt){
+            const auto sample_aux=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            list->ResourceBarrier(1,&sample_aux);
+            list->OMSetRenderTargets(1,&rtv,FALSE,&dsv);
+        }
         D3D12_RESOURCE_BARRIER copies[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COPY_SOURCE),
             test::Transition(color_copy.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST),test::Transition(depth_copy.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)};
         list->ResourceBarrier(4,copies);list->CopyResource(color_copy.Get(),color.Get());list->CopyResource(depth_copy.Get(),depth.Get());
@@ -271,6 +312,10 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
             for(auto& barrier:reads)std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(2,reads);
             list->ExecuteIndirect(changing_signature.Get(),1,changing_args.Get(),0,nullptr,0);
             for(auto& barrier:reads)std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);list->ResourceBarrier(2,reads);
+        }
+        if(mrt){
+            const auto aux_end=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+            list->ResourceBarrier(1,&aux_end);
         }
         D3D12_RESOURCE_BARRIER finish[]={test::Transition(color.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON),test::Transition(depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_COMMON)};list->ResourceBarrier(2,finish);CHECK(SUCCEEDED(list->Close()));
         ID3D12CommandList* lists[]={scene.list.Get(),tail.list.Get()};const UINT count=split?2:1;
@@ -355,12 +400,14 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
             if(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,&options,sizeof options))&&
                options.VariableShadingRateTier!=D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
                 CHECK(na::j2::FoldDeliveredFrames()>fold_frames);
-        }else for(uint32_t level:{1u,3u,2u}){
+        }else for(uint32_t level:{1u,3u,2u,3u,1u}){
             na::settings::Get().j2_fold_mode.store(level);
             const auto before=status.small_frames;
             for(unsigned i=0;i<70&&status.small_frames<before+6;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
             CHECK(status.delivered_level==level&&status.small_frames>=before+6&&status.comparison_frames>=2);
             const auto j2=na::j2::GetStats();
+            CHECK(na::scale::AutomaticWorldLevelNextFrame()==level);
+            CHECK(j2.jitter_phases==na::fold::JitterCycle(level));
             std::printf("world level %u: %ux%u to %ux%u; %llu reduced frames, %llu comparison frames total\n",
                 level,j2.render_w,j2.render_h,j2.out_w,j2.out_h,
                 (unsigned long long)(status.small_frames-before),(unsigned long long)status.comparison_frames);
@@ -415,7 +462,7 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
         const auto operations=recovered.operations;na::settings::Get().j2_scale_mode.store(0);frame(false);
         CHECK(na::scale::GetAutomaticSceneStats().operations==operations);REQUIRE(pixels(d,color.Get(),float(w)+.5f,float(h))==0);
     }else{
-    CHECK(status.plans>0&&status.members==4&&status.redirected>0);
+    CHECK(status.plans>0&&status.members==(mrt?5u:4u)&&status.redirected>0);
     if(repeat)CHECK(replayed&&status.constant_reuses>status.constant_copies);
     if(materials){const auto attempts=status.poll_builds,snapshots=status.snapshots,misses=status.misses;
         for(int i=0;i<24;++i){frame(false);REQUIRE(pixels(d,color_copy.Get(),float(status.render_w),float(status.render_h),9+material_value)==0);}
@@ -441,6 +488,27 @@ float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);f
     CHECK(status.generation==learned_generation&&status.group_builds==learned_builds);
     REQUIRE(pixels(d,color.Get(),float(boundary?w:status.render_w)+.5f,float(boundary?h:status.render_h))==0);
     REQUIRE(pixels(d,color_copy.Get(),float(boundary?w:status.render_w),float(boundary?h:status.render_h),9+material_value)==0);
+    if(mrt){
+        // Also check the integer bits promoted for a later, fully native reader.
+        const na::observe::HostWorkScope host;
+        auto read=test::CreateBuffer(dev,256,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        test::List copy;REQUIRE(read&&copy.Create(dev));
+        auto barrier=test::Transition(auxiliary.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        copy.list->ResourceBarrier(1,&barrier);
+        D3D12_TEXTURE_COPY_LOCATION source{},target{};
+        source.pResource=auxiliary.Get();source.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        target.pResource=read.Get();target.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        target.PlacedFootprint.Footprint={DXGI_FORMAT_R32_UINT,1,1,1,256};
+        const D3D12_BOX pixel{w/2,h/2,0,w/2+1,h/2+1,1};
+        copy.list->CopyTextureRegion(&target,0,0,0,&source,&pixel);
+        std::swap(barrier.Transition.StateBefore,barrier.Transition.StateAfter);copy.list->ResourceBarrier(1,&barrier);
+        REQUIRE(SUCCEEDED(copy.list->Close()));
+        ID3D12CommandList* lists[]{copy.list.Get()};d.queue->ExecuteCommandLists(1,lists);d.WaitIdle();
+        void* mapped_tag=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,&mapped_tag)));
+        const auto tag=*static_cast<const uint32_t*>(mapped_tag);read->Unmap(0,nullptr);
+        std::printf("native MRT integer tag: 0x%08x\n",tag);
+        CHECK(tag==0x12345678u);
+    }
     CHECK(status.fast_hits>0);
     if(boundary){const auto redirected=status.redirected,misses=status.misses;frame(false);frame(false);
         CHECK(na::scale::GetAutomaticSceneStats().redirected==redirected&&na::scale::GetAutomaticSceneStats().misses==misses);}

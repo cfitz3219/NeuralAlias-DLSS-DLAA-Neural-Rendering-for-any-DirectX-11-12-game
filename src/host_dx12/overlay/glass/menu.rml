@@ -1,0 +1,452 @@
+<rml>
+<head>
+<title>NeuralAlias</title>
+<style>
+/* The glass Home menu (Cort's choice, 2026-12-01). One document for DX11 and DX12 games.
+   Sizes are in em of the body text, which is set in dp, so the whole menu follows the menu scale.
+   Timings Cort set: the bar slides up in 1 s, the light glides across in 0.88 s, More fades in 0.5 s. */
+body {
+	font-family: Poise;
+	font-weight: 400;
+	font-size: 25dp;
+	color: #F2F2EA;
+	width: 100%;
+	height: 100%;
+}
+div { display: block; }
+
+@spritesheet glass {
+	src: na-soft;
+	soft: 0px 0px 160px 160px;
+	soft-inner: 72px 72px 16px 16px;
+}
+
+#dock {
+	position: absolute;
+	left: 0; right: 0; bottom: 4.5vh;
+}
+
+/* ---- the bar ---- */
+#bar {
+	position: relative;
+	width: 88vw;
+	max-width: 68em;
+	margin: 0 auto;
+	transform: translateY(9em);
+	opacity: 0;
+	transition: transform 1s exponential-out, opacity 0.45s cubic-out;
+}
+#bar.open { transform: translateY(0em); opacity: 1; }
+/* Opening always starts from the closed look. While "snap" is set, taking "open" away moves nothing:
+   without it the bar would glide down for a moment and turn round (Cort saw it jerk and bounce), and
+   cards left open last time would show while they faded out. */
+body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: none; }
+
+.shadow {
+	position: absolute;
+	left: -1.6em; right: -1.6em; top: -0.9em; bottom: -2.4em;
+	decorator: ninepatch(soft, soft-inner, 2.88em);
+	image-color: #000000A0;
+}
+.glass {
+	position: absolute;
+	left: 0; right: 0; top: 0; bottom: 0;
+	border-radius: 1.3em;
+	decorator: linear-gradient(180deg, #2B3935E6 0%, #0C1110F0 100%);
+	border: 1dp #FFFFFF16;
+	border-top-color: #FFFFFF3A;
+}
+/* Frosted glass: the game's picture, blurred, behind the glass (drawn by the game-side renderer).
+   When the game's picture is there the document gets the class "frosted" and the glass lets it
+   through; otherwise the glass stays as dense as before. */
+.frost {
+	position: absolute;
+	left: 0; right: 0; top: 0; bottom: 0;
+	border-radius: 1.3em;
+	display: none;
+	decorator: shader(frost);
+}
+body.frosted .frost { display: block; }
+body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588 100%); border-top-color: #FFFFFF55; }
+.aura {
+	position: absolute;
+	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
+	decorator: radial-gradient(ellipse closest-side at 38% 50%, #9BDBB542 0%, #9BDBB500 100%);
+}
+.sheen {
+	position: absolute;
+	left: 0; right: 0; top: 0; bottom: 0;
+	border-radius: 1.3em;
+	decorator: linear-gradient(100deg, #FFFFFF00 -34%, #FFFFFF24 -17%, #FFFFFF00 0%);
+}
+#bar.open .sheen { animation: 0.88s 0.75s cubic-out sheen; }
+@keyframes sheen {
+	from { decorator: linear-gradient(100deg, #FFFFFF00 -34%, #FFFFFF24 -17%, #FFFFFF00 0%); }
+	to   { decorator: linear-gradient(100deg, #FFFFFF00 100%, #FFFFFF24 117%, #FFFFFF00 134%); }
+}
+
+.row {
+	position: relative;
+	display: flex;
+	align-items: center;
+	padding: 1.05em 1.1em;
+}
+.row > div { margin-right: 0.8em; }
+.row > div.more { margin-right: 0; }
+
+/* each control arrives a little after the one before it */
+.stg { opacity: 0; transform: translateY(0.9em); transition: opacity transform 0.55s cubic-out; }
+#bar.open .stg { opacity: 1; transform: translateY(0em); }
+#bar.open .d0 { transition: opacity transform 0.55s 0.45s cubic-out; }
+#bar.open .d1 { transition: opacity transform 0.55s 0.52s cubic-out; }
+#bar.open .d2 { transition: opacity transform 0.55s 0.59s cubic-out; }
+#bar.open .d3 { transition: opacity transform 0.55s 0.66s cubic-out; }
+#bar.open .d4 { transition: opacity transform 0.55s 0.73s cubic-out; }
+
+.st { flex: 0 0 9.6em; }
+.word {
+	font-weight: 300;
+	font-size: 1.9em;
+	line-height: 1.05em;
+	letter-spacing: 0.02em;
+	color: #DFF5E6;
+	font-effect: glow(0.5em #9BDBB57A);
+}
+.word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
+.sub { color: #B8C2BB; font-size: 0.9em; line-height: 1.25em; }
+
+.c { flex: 0 0 auto; }
+.grow { flex: 1 1 9em; min-width: 8.8em; }
+/* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
+.cap.two { display: block; line-height: 1.15em; }
+.cap { display: flex; justify-content: space-between; color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; margin-bottom: 0.4em; }
+.cap .rw { color: #B7CF97; font-effect: glow(0.4em #B7CF9770); margin-left: 1em; }
+
+/* level selector: the highlight is one element that glides between the choices */
+.seg { position: relative; display: flex; padding: 0.28em; border-radius: 0.85em; background-color: #00000058; }
+.seg .hl {
+	position: absolute; left: 0; top: 0; width: 0; height: 0;
+	border-radius: 0.6em;
+	decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%);
+	transition: left width 0.45s back-out;
+}
+.seg .hlglow {
+	position: absolute; left: 0; top: 0; width: 0; height: 0;
+	decorator: ninepatch(soft, soft-inner, 1.35em);
+	image-color: #B7CF9778;
+	transition: left width 0.45s back-out;
+}
+.seg .opt {
+	display: block; position: relative;
+	padding: 0.5em 0.6em; line-height: 1.3em;
+	color: #B8C2BB;
+	transition: color 0.25s cubic-out;
+}
+.seg .opt.on { color: #0F1514; font-weight: 500; }
+.seg .opt.na { color: #62675F; }
+
+/* sharpness slider */
+.sharpening-caption { align-items: center; }
+#sharpening-name { color: #DFF5E6; margin-right: 0.45em; }
+#sharpening-name.wordmark { font-family: NeuralAliasSharpening; font-size: 2.25em; line-height: 1em; margin-right: 0.13em; }
+/* the percentage sits at the end of the slider's own line, in a box wide enough for "100%", so the wordmark
+   above can never cover it and the line does not change length as the number changes (Cort, 2026-12-01) */
+.sharp-line { display: flex; align-items: center; }
+.sharpening-value { flex: 0 0 auto; width: 2.9em; text-align: right; color: #B8C2BB; font-size: 0.85em; }
+input.range { display: block; flex: 1 1 auto; height: 1.5em; }
+/* Neural Rendering: its switch and its one strength slider share a line; the HDR brightness line under More */
+/* Opacity does not multiply down from the hidden sheet: dimmed only while More is open, or the slider shows through a closed More. */
+#sheet.open .rowl.na input.range { opacity: 0.35; }
+.rowl.na { color: #62675F; }
+.card h4.second { margin-top: 1.1em; }
+/* one small button in the card's corner closes the menu (Cort, 2026-12-01: less clutter than a row of its own) */
+.card .body { position: relative; }
+.closebtn { position: absolute; right: 2.1em; top: 0.75em; padding-top: 0.2em; padding-bottom: 0.2em; padding: 0.3em 0.8em; border-radius: 0.6em; font-size: 0.8em; color: #DFF5E6; background-color: #FFFFFF14; }
+.closebtn:hover { background-color: #FFFFFF26; }
+.nr-paper { width: 12em; }
+.sharpening-value.wide { width: 4.6em; }
+/* the track's see-through borders make the whole height of the control take a click, not only the thin line */
+input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
+/* the lit line runs on to the middle of the knob (the padding), so it ends under the white circle and no
+   dark corners show between its round end and the circle (Cort, 2026-12-01) */
+input.range sliderprogress { height: 0.45em; padding-right: 0.6em; border-radius: 0.3em; decorator: horizontal-gradient(#6F9B82 #CFE3AE); }
+/* round knobs are a smooth-edged picture, not a shape cut from triangles (Cort saw the stair-steps) */
+input.range sliderbar { width: 1.2em; height: 1.2em; margin-top: 0.14em; decorator: image(na-dot); image-color: #F4F5EC; }
+input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
+
+/* switch */
+.sw { position: relative; width: 3.1em; height: 1.75em; border-radius: 0.9em; background-color: #00000066; transition: background-color 0.3s cubic-out; }
+.sw .knob { position: absolute; left: 0.2em; top: 0.2em; width: 1.35em; height: 1.35em; decorator: image(na-dot); image-color: #F2F2EA; transition: left 0.35s back-out; }
+.sw.on { decorator: linear-gradient(180deg, #86B095 0%, #5F8A70 100%); }
+.sw.on .knob { left: 1.55em; }
+/* Opacity does not multiply down the tree here: a child that sets its own replaces what its hidden parent
+   gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
+   dimmed button would show through a hidden card (Cort saw "Capture", "Off", "Start" floating). */
+#bar.open .sw.na { opacity: 0.4; }
+/* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
+   look and glide, sized to sit under a caption or in a card row */
+.seg.small { padding: 0.22em; border-radius: 0.7em; }
+.seg.small .opt { padding: 0.3em 0.6em; }
+.seg.small .hl { border-radius: 0.5em; }
+/* the card's bar takes the focus only while More is open, like the card's buttons */
+#sheet .opt { tab-index: none; nav: none; }
+#sheet.open #main .opt { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .opt { tab-index: none; nav: none; }
+/* the main on/off switch: first thing on the strip, larger than the others */
+.pw { flex: 0 0 auto; text-align: center; }
+.row > div.pw { margin-right: 0.9em; }
+.sw.big { width: 3.9em; height: 2.15em; border-radius: 1.08em; }
+.sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
+.sw.big.on .knob { left: 1.98em; }
+.pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
+/* LOD Bias: the total as a number, and a slider to set any total */
+/* LOD Bias: the total as a number. Pressing the number opens a short list of totals above it;
+   choosing one sets it and the list goes away (Cort, 2026-12-01: no slider). */
+.lod { position: relative; }
+.lod .num { min-width: 5.4em; text-align: center; }
+.lod.open .num { decorator: linear-gradient(180deg, #FFFFFF40 0%, #FFFFFF22 100%); border-top-color: #FFFFFF50; }
+.pop {
+	position: absolute; right: 0; bottom: 2.7em; width: 6.6em; z-index: 5;
+	opacity: 0; transform: translateY(0.5em); pointer-events: none;
+	transition: opacity transform 0.16s cubic-out;
+}
+.lod.open .pop { opacity: 1; transform: translateY(0em); pointer-events: auto; }
+.pop .glass { border-radius: 0.8em; decorator: linear-gradient(180deg, #33423EF6 0%, #141B19FA 100%); }
+.pop .frost { border-radius: 0.8em; }
+body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141B19B8 100%); }
+.pop .shadow { top: -0.6em; bottom: -1.6em; left: -1.2em; right: -1.2em; }
+.pop .list { position: relative; padding: 0.3em; }
+.pi { display: block; padding: 0.3em 0.75em; line-height: 1.3em; border-radius: 0.5em; text-align: right; color: #C6CFC8; border: 2dp #C7E4CE00; tab-index: none; nav: none; }
+.pi:hover { background-color: #FFFFFF1C; color: #F2F2EA; }
+.pi.on { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; font-weight: 500; }
+.pi:focus-visible { border-color: #C7E4CE; }
+#sheet.open #main .lod.open .pi { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .lod.open .pi { tab-index: none; nav: none; }
+#sheet.open #main .lod.na, #sheet.open #main .val.na { opacity: 0.4; }
+#sheet.open.debug #main .lod.na, #sheet.open.debug #main .val.na { opacity: 0; }
+#sheet.open.debug #dbg .val.na { opacity: 0.4; }
+.val.lit { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; }
+.note { color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; min-height: 1.3em; margin-top: 0.3em; }
+/* the state word rises into place when it changes; while preparing it breathes */
+@keyframes wordin { from { opacity: 0; transform: translateY(0.3em); } to { opacity: 1; transform: translateY(0em); } }
+@keyframes breathe { from { opacity: 1; } to { opacity: 0.55; } }
+.word.in0, .word.in1 { animation: 0.22s cubic-out wordin; }
+.word.prep { animation: 0.8s sine-in-out infinite alternate breathe; }
+/* the small word beside a setting (Cort: keep it like this) */
+.rw2 { color: #B7CF97; font-weight: 500; font-size: 0.66em; letter-spacing: 0.13em; text-transform: uppercase; margin-left: 1em; }
+
+.more, .val {
+	padding: 0.5em 0.95em; line-height: 1.3em; border-radius: 0.65em;
+	decorator: linear-gradient(180deg, #FFFFFF22 0%, #FFFFFF0C 100%);
+	border: 1dp #FFFFFF00;
+	border-top-color: #FFFFFF30;
+}
+.more:hover, .val:hover { decorator: linear-gradient(180deg, #FFFFFF34 0%, #FFFFFF18 100%); }
+.opt:hover { color: #F2F2EA; }
+.opt.on:hover { color: #0F1514; }
+.opt.na:hover { color: #62675F; }
+/* controller: every control can take the focus, the D-pad moves between them, the ring shows where it is.
+   The ring's room is always there (transparent), so showing it moves nothing. */
+.opt, .sw, .more, .val, input.range { tab-index: auto; nav: auto; }
+/* the cards' controls take the focus only while More is open */
+#sheet .val, #sheet input.range { tab-index: none; nav: none; }
+#sheet.open #main .val, #sheet.open #main input.range { tab-index: auto; nav: auto; }
+#sheet.open.debug #main .val, #sheet.open.debug #main input.range { tab-index: none; nav: none; }
+#sheet.open.debug #dbg .val { tab-index: auto; nav: auto; }
+.opt, .sw, input.range { border: 2dp #C7E4CE00; }
+.opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
+.more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
+
+/* the floating highlight: one white outline, no glow behind it (Cort 2026-12-01), that glides to whatever control
+   the pointer is over (glass_view PlaceHover) */
+#hov { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; z-index: 8;
+	border: 2dp #F4F5EC; border-radius: 0.85em;
+	transition: left top width height 0.28s back-out, opacity 0.2s cubic-out; }
+#hov.show { opacity: 1; }
+#hov.jump { transition: opacity 0.2s cubic-out; }
+
+/* drawn only when the game hides the system pointer while the menu is open */
+#cursor {
+	position: absolute; display: none; pointer-events: none;
+	width: 0.56em; height: 0.56em; margin: -0.28em 0 0 -0.28em;
+	border-radius: 0.28em; background-color: #F4F5ECE0; border: 1dp #0F1514C0;
+}
+
+/* ---- More: two cards that tip up into place ---- */
+#sheet {
+	position: relative;
+	width: 88vw; max-width: 68em; margin: 0 auto 1em auto;
+	perspective: 60em;
+	pointer-events: none;
+}
+/* two sets of cards share the place: More's own, and the Debug menu's, which fades in over them */
+.deck { display: flex; pointer-events: none; }
+#dbg { position: absolute; left: 0; right: 0; bottom: 0; }
+#sheet.open #main { pointer-events: auto; }
+#sheet.open.debug #main { pointer-events: none; }
+#sheet.open.debug #dbg { pointer-events: auto; }
+.card {
+	position: relative;
+	flex: 1 1 0;
+	margin-right: 1em;
+	opacity: 0;
+	transform: translateY(1.4em) rotateX(-14deg);
+	transform-origin: 50% 100%;
+	transition: opacity transform 0.34s cubic-out;
+}
+.card.last { margin-right: 0; }
+#sheet.open #main .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
+#sheet.open .card.last { transition: opacity transform 0.34s 0.08s cubic-out; }
+#sheet.open.debug #main .card { opacity: 0; transform: translateY(-0.9em) rotateX(0deg); }
+#sheet.open.debug #dbg .card { opacity: 1; transform: translateY(0em) rotateX(0deg); }
+.card .shadow { top: -0.6em; bottom: -2em; }
+.card .glass { border-radius: 1.2em; }
+.card .frost { border-radius: 1.2em; }
+.card .body { position: relative; padding: 1.1em 1.3em; }
+.card h4 { display: block; font-weight: 500; font-size: 0.82em; letter-spacing: 0.12em; color: #B8C2BB; margin-bottom: 0.5em; }
+.rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.38em 0; }
+.rowl .val { padding: 0.35em 0.85em; }
+</style>
+</head>
+<body data-model="na" data-event-mousedown="body_down">
+<div id="dock">
+	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
+		<div class="deck" id="main">
+			<div class="card">
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
+				<div class="body">
+					<h4>PICTURE DETAIL</h4>
+					<div class="rowl" data-if="upscaler_offered"><span>Upscaler</span>
+						<div class="seg small" id="upseg">
+							<div class="hlglow" id="uphlglow"/><div class="hl" id="uphl"/>
+							<div class="opt" data-class-on="upscaler == 0" data-class-na="!dlss_offered" data-event-click="set_upscaler(0)">DLSS</div>
+							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
+						</div>
+					</div>
+					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
+						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
+								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
+								<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
+									<div class="pi" data-for="o : lod_options" data-class-on="o.x100 == lod" data-event-click="pick_lod(o.x100)">{{o.text}}</div>
+								</div></div>
+							</div>
+					</div>
+					<div class="rowl" data-if="!fsr"><span>DLSS Model</span>
+						<div class="seg small" id="dmseg">
+							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>
+							<div class="opt" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
+							<div class="opt" data-class-on="dlss_model == 12" data-event-click="set_dlss_model(12)">L</div>
+							<div class="opt" data-class-on="dlss_model == 13" data-event-click="set_dlss_model(13)">M</div>
+							<div class="opt" data-class-on="dlss_model == 11" data-event-click="set_dlss_model(11)">K</div>
+							<div class="opt" data-class-on="dlss_model == 10" data-event-click="set_dlss_model(10)">J</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Model</span>
+						<div class="seg small" id="fmseg">
+							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
+							<div class="opt" data-class-on="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
+							<div class="opt" data-class-on="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
+						</div>
+					</div>
+					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
+				</div>
+			</div>
+			<div class="card last">
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
+				<div class="body">
+					<h4>SUPPORT</h4>
+					<div class="closebtn" data-event-click="close">Close Menu</div>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
+					<h4 class="second" data-if="nr_offered">NEURAL RENDERING SETTINGS</h4>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Intensity</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrstrength" type="range" aria-label="Neural Rendering Intensity" min="0" max="100" step="1" data-value="nr_strength"/>
+							<span class="sharpening-value wide">{{nr_strength}}%</span>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered"><span>Model</span>
+						<div class="seg small" id="nmseg">
+							<div class="hlglow" id="nmhlglow"/><div class="hl" id="nmhl"/>
+							<div class="opt" data-class-on="nr_model == 0" data-event-click="set_nr_model(0)">Fast</div>
+							<div class="opt" data-class-on="nr_model == 1" data-event-click="set_nr_model(1)">Quality</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered &amp;&amp; nr_style_count > 1"><span>Style</span>
+						<div class="seg small" id="nsseg">
+							<div class="hlglow" id="nshlglow"/><div class="hl" id="nshl"/>
+							<div class="opt" data-for="st, i : nr_styles" data-class-on="i == nr_style" data-event-click="set_nr_style(i)">{{st}}</div>
+						</div>
+					</div>
+					<div class="rowl" data-if="nr_offered" data-class-na="!nr_hdr"><span>HDR Brightness</span>
+						<div class="sharp-line nr-paper">
+							<input id="nrpaper" type="range" aria-label="Neural Rendering HDR Brightness" min="80" max="1000" step="10" data-value="nr_paper_white"/>
+							<span class="sharpening-value wide">{{nr_paper_white}} nits</span>
+						</div>
+					</div>
+				</div>
+			</div>
+		</div>
+		<div class="deck" id="dbg">
+			<div class="card">
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
+				<div class="body">
+					<h4>DEBUG: CAPTURE</h4>
+					<div class="rowl" data-for="it : debug_capture"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="note">{{debug_note}}</div>
+				</div>
+			</div>
+			<div class="card last">
+				<div class="shadow"/><div class="frost"/><div class="glass"/>
+				<div class="body">
+					<h4>DEBUG: DIAGNOSE</h4>
+					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
+				</div>
+			</div>
+		</div>
+	</div>
+	<div id="bar">
+		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/>
+		<div class="row">
+			<div class="pw stg d0">
+				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
+				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
+			</div>
+			<div class="st stg d0">
+				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
+				<div class="sub" data-if="state != 0">{{reason}}</div>
+			</div>
+			<div class="c stg d1">
+				<div class="seg" id="seg">
+					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
+					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
+				</div>
+			</div>
+			<div class="c grow stg d2">
+				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span></div>
+				<div class="sharp-line">
+					<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>
+					<span class="sharpening-value">{{sharpness}}%</span>
+				</div>
+			</div>
+			<div class="c stg d3" data-if="fg_offered">
+				<div class="cap"><span>Frame Generation</span></div>
+				<div class="seg small" id="fgseg">
+					<div class="hlglow" id="fghlglow"/><div class="hl" id="fghl"/>
+					<div class="opt" data-class-on="fg_count == 0" data-event-click="set_fg(0)">Off</div>
+					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
+					<div class="opt" data-if="!fsr" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
+				</div>
+			</div>
+			<div class="c stg d4" data-if="nr_offered">
+				<div class="cap two">Neural<br/>Rendering</div>
+				<div class="sw" data-class-on="nr_on" data-class-na="!nr_can" data-event-click="toggle_nr"><div class="knob"/></div>
+			</div>
+			<div class="more stg d4" data-event-click="toggle_more">More</div>
+		</div>
+	</div>
+</div>
+<div id="hov"/>
+<div id="cursor"/>
+</body>
+</rml>

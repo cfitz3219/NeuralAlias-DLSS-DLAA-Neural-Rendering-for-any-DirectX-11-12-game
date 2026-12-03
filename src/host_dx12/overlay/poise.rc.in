@@ -3,3 +3,6 @@
 111 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/fonts/poise/Poise-Regular.ttf"
 112 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/fonts/poise/Poise-Medium.ttf"
 113 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/fonts/poise/OFL.txt"
+114 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/fonts/sharpening/NeuralAliasSharpening.ttf"
+// The glass Home menu's document (overlay/glass/glass_menu.cpp reads it).
+120 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/src/host_dx12/overlay/glass/menu.rml"

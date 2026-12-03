@@ -32,6 +32,15 @@ SDK compiles that feature out and the build stays green:
 | Reflex PCL stats | `<root>/pclstats/pclstats.h` | `NA_HAVE_PCL_STATS` | PCL stats inert |
 | DLSS runtime `nvngx_dlss.dll` | `<root>/nvidia-dlss-sdk/lib/Windows_x86_64/rel/` | (tests only) | DLSS GPU tests skipped |
 
+### RmlUi and FreeType (glass Home menu)
+
+Fetched at configure time by `cmake/rmlui.cmake`, built from source as static libraries, nothing vendored:
+
+| Library | Version | Commit | License | Used for |
+|---|---|---|---|---|
+| RmlUi | 6.3 | ba95ffe8bfb6370efb2cdcca927eaad4710c5413 | MIT | layout, styling and animation of the glass Home menu (`src/host_dx12/overlay/glass`); our own Direct3D 12 drawing, none of its backends or samples |
+| FreeType | 2.13.3 | 534ad3456055ee1f65ecde3bcf22a656a31514d1 | FreeType License (BSD-style, credit required) | turns the Poise font into glyphs for RmlUi; built without zlib, PNG, bzip2, HarfBuzz and Brotli |
+
 ### Optional NVRHI backend
 
 Pinned MIT NVRHI and Microsoft DirectX-Headers are fetched at configure time by cmake/nvrhi.cmake. Pins and redistribution licences are preserved in third_party/nvrhi. Runtime off by default; no restricted NVIDIA SDK/model content is vendored.

@@ -479,7 +479,16 @@ int main(int argc, char** argv)
 {
     {
         using namespace na::screen_marker;
+        for (uint16_t bad : {uint16_t(0x7c00),uint16_t(0x7e00),uint16_t(0xfc00)}) {
+            const uint16_t pixel[]{bad,0,0,0x3c00};
+            CHECK(!std::isfinite(Luma(reinterpret_cast<const uint8_t*>(pixel), DXGI_FORMAT_R16G16B16A16_FLOAT)));
+        }
+        const uint16_t negative[]{0xbc00,0xbc00,0xbc00,0x3c00};
+        CHECK(std::abs(Luma(reinterpret_cast<const uint8_t*>(negative),DXGI_FORMAT_R16G16B16A16_FLOAT)+1.f)<.0001f);
         Vote real, inverted, parity, discarded;
+        const float valid[3]{}, invalid[3]{NAN, NAN, NAN};
+        real.Add(0, valid, 7, invalid);
+        CHECK(real.steps[0] == 0 && real.steps[1] == 0 && real.steps[2] == 0);
         for (uint32_t i = 1; i < kSession; ++i) {
             float prev[3], next[3], inv_prev[3], inv_next[3], natural_prev[3], natural_next[3], flat[3]{};
             for (uint32_t k = 0; k < 3; ++k) {

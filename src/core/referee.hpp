@@ -40,6 +40,7 @@ constexpr uint32_t kTiles = 8, kTile = 32;       // result tiles, full resolutio
 constexpr uint32_t kGridW = 96, kGridH = 54;     // motion points
 constexpr uint32_t kPointValues = 9;             // per motion point, see Point
 constexpr float kLumaFloor = 1e-4f;              // log2(luma + floor): black is not minus infinity
+constexpr float kNearBlackLog = -8.f;            // log2 luminance under about 1/250 of white: near black
 
 // Tile centres as a share of the image: off the middle (crosshair, reticle) and the outer band
 // (most HUD elements), spread so that one HUD panel covers at most two.
@@ -209,17 +210,20 @@ inline void SamplePoints(const MotionInputs& in, float* out)
 
 // Correlation of two equally sized arrays after removing each value's 3x3 neighbourhood mean
 // (edges, not brightness). Values below -1e30 or not finite are holes. Returns NaN with too few.
-inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_t h, uint32_t border = 1)
+inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_t h, uint32_t border = 1,
+                             const uint8_t* masked = nullptr)
 {
-    auto hp = [&](const float* s, uint32_t x, uint32_t y, float& out) {
-        float sum = 0;
+    auto high_pass = [&](uint32_t x, uint32_t y, float& u, float& v) {
+        float sum_a = 0, sum_b = 0;
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) {
-                const float v = s[(y + dy) * w + (x + dx)];
-                if (!std::isfinite(v)) return false;
-                sum += v;
+                const auto i = (y + dy) * w + (x + dx);
+                if ((masked && masked[i]) || !std::isfinite(a[i]) || !std::isfinite(b[i])) return false;
+                sum_a += a[i];
+                sum_b += b[i];
             }
-        out = s[y * w + x] - sum / 9.f;
+        u = a[y * w + x] - sum_a / 9.f;
+        v = b[y * w + x] - sum_b / 9.f;
         return true;
     };
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
@@ -228,7 +232,7 @@ inline float EdgeCorrelation(const float* a, const float* b, uint32_t w, uint32_
     for (uint32_t y = m; y + m < h; ++y)
         for (uint32_t x = m; x + m < w; ++x) {
             float u, v;
-            if (!hp(a, x, y, u) || !hp(b, x, y, v)) continue;
+            if (!high_pass(x, y, u, v)) continue;
             sa += u; sb += v; saa += double(u) * u; sbb += double(v) * v; sab += double(u) * v; ++n;
         }
     if (n < 16) return std::numeric_limits<float>::quiet_NaN();
@@ -304,6 +308,18 @@ inline uint32_t RegisterScreenTiles(const float* data, const float* padded, uint
     return selected;
 }
 
+// Nine tenths of the image near black, and the screen near black on at least seven tenths of those cells.
+inline bool BlackOnBoth(const float* image, const float* screen)
+{
+    uint32_t dark = 0, both = 0;
+    for (uint32_t i = 0; i < kThumbFloats; ++i) {
+        if (!(image[i] < kNearBlackLog)) continue;
+        ++dark;
+        if (screen[i] < kNearBlackLog) ++both;
+    }
+    return dark * 10 >= kThumbFloats * 9 && both * 10 >= dark * 7;
+}
+
 struct Params {
     float picture_match = .45f, picture_partial = .2f;      // edge correlation, input vs screen
     float screen_edges = .01f;         // a screen thumbnail with this much edge can be compared
@@ -353,9 +369,12 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
         r.picture = EdgeCorrelation(d + BlockOffset(kThumbInput), d + BlockOffset(kThumbScreen), kThumbW, kThumbH);
         r.picture_output = EdgeCorrelation(d + BlockOffset(kThumbOutput), d + BlockOffset(kThumbScreen), kThumbW, kThumbH);
         // An input without edges under a screen with edges (a flat or smooth layer) looks nothing like it.
+        // Unless both are black: a black scene (a fade, a loading screen, a night with nothing lit) under a
+        // screen that is black too wherever the scene is, with only the interface showing, is neither a match
+        // nor a mismatch. It was scored 0 and counted as "does not look like the screen" (2026-12-03).
         const float screen_edges = EdgeEnergy(d + BlockOffset(kThumbScreen), kThumbW, kThumbH);
-        if (!std::isfinite(r.picture) && screen_edges >= p.screen_edges) r.picture = 0;
-        if (!std::isfinite(r.picture_output) && screen_edges >= p.screen_edges) r.picture_output = 0;
+        if (!std::isfinite(r.picture) && screen_edges >= p.screen_edges && !BlackOnBoth(d + BlockOffset(kThumbInput), d + BlockOffset(kThumbScreen))) r.picture = 0;
+        if (!std::isfinite(r.picture_output) && screen_edges >= p.screen_edges && !BlackOnBoth(d + BlockOffset(kThumbOutput), d + BlockOffset(kThumbScreen))) r.picture_output = 0;
     }
     if (s.have_screen && s.tiles_comparable) {
         for (uint32_t k = 0; k < kTiles; ++k) {
@@ -434,7 +453,10 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
 // ---------------------------------------------------------------------------------------------
 // Relocate empty probes using the thumbnails already read back. Choose shared scene and
 // screen detail in each of eight regions. Never use which candidate won to choose a location.
-inline TileLocations FindTexturedTiles(const float* data, bool distinguish = false, TileLocations loc = {})
+// `own`: the screen's own cells (core/referee_kind.hpp OwnCells: interface panels, bars), 0/1 a thumbnail cell
+// or null. A probe is never moved under one: scene texture below a panel and the panel's own text would both
+// count as "shared detail", and the tile would then show neither DLSS's input nor its output.
+inline TileLocations FindTexturedTiles(const float* data, bool distinguish = false, TileLocations loc = {}, const uint8_t* own = nullptr)
 {
     const float* input = data + BlockOffset(kThumbInput);
     const float* output = data + BlockOffset(kThumbOutput);
@@ -449,6 +471,7 @@ inline TileLocations FindTexturedTiles(const float* data, bool distinguish = fal
         for (uint32_t y = y0 + 3; y + 3 < y0 + kThumbH / 2; y += 2)
             for (uint32_t x = x0 + 3; x + 3 < x0 + kThumbW / 4; x += 2) {
                 const uint32_t centre = y * kThumbW + x;
+                if (own && (own[centre] || own[centre - 1] || own[centre + 1] || own[centre - kThumbW] || own[centre + kThumbW])) continue;
                 float strength = 0;
                 for (int dy : {-1, 1}) for (int dx : {-1, 1}) {
                     const int i = int(centre) + dy * int(kThumbW) + dx;

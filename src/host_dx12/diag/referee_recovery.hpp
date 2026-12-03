@@ -2,11 +2,15 @@
 #include "core/referee_recovery.hpp"
 #include "core/referee_placement.hpp"
 #include "core/referee_memory.hpp"
+#include "core/referee_world_check.hpp"
+#include "core/referee_kind.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/settings.hpp"
 
 #include <windows.h>
+#include <atomic>
 #include <cwctype>
 #include <functional>
 #include <mutex>
@@ -34,6 +38,10 @@ inline uint64_t EvaluationConfiguration(uint32_t preset, uint32_t cf, uint32_t d
     };
     uint64_t hash = 14695981039346656037ull;
     for (const auto value : configuration) hash = (hash ^ value) * 1099511628211ull;
+    if (nr::Requested(set)) {
+        for (uint64_t value : {nr::ReadLook(set).Signature(), uint64_t(set.nr_model.load()), uint64_t(set.nr_hdr_mode.load())})
+            hash = (hash ^ value) * 1099511628211ull;
+    }
     return hash;
 }
 
@@ -232,6 +240,62 @@ inline uint32_t CoverageAvoided(bool dx12)
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
     return store.enabled ? store.record.CoverageAvoided(dx12) : 0u;
+}
+// Named choices (core/referee_memory.hpp schema 3): any part of the Referee remembers whether a choice of its
+// own held up, and asks at the next launch. Hints only: the part still proves the choice on the screen.
+inline void NoteChoice(bool dx12, const char* name, bool kept)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled || !store.record.NoteChoice(dx12, name, kept)) return;
+    store.dirty = true;
+    store.save_failed = false;
+    ScheduleLocked(store);
+    eventlog::Emit("referee_memory", "action=note api=%s choice=%s outcome=%s", dx12 ? "dx12" : "dx11", name, kept ? "held" : "did_not_hold");
+}
+inline Memory::Hint ChoiceHint(bool dx12, const char* name)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    return store.enabled ? store.record.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
+}
+// The small world's inputs (core/referee_world_check.hpp): which way of giving a draw its full-size picture
+// held up in this game before, so that way is looked at first at the next launch. Each API has its own.
+inline const char* WorldInputsChoice(WorldInputs way)
+{
+    return way == WorldInputs::ByShader ? "world.inputs.by-shader" : way == WorldInputs::AsDrawn ? "world.inputs.as-drawn" : "world.inputs.corner";
+}
+inline WorldInputs PreferredWorldInputs(bool dx12)
+{
+    for (uint8_t w = 0; w < uint8_t(WorldInputs::kCount); ++w)
+        if (ChoiceHint(dx12, WorldInputsChoice(WorldInputs(w))) == Memory::Hint::Preferred) return WorldInputs(w);
+    return WorldInputs::ByShader;
+}
+// Noted once per way and outcome in a launch (a look repeats every few seconds; the count is per launch).
+inline void NoteWorldInputs(bool dx12, WorldInputs way, bool held)
+{
+    static std::atomic<uint32_t> noted{0};
+    if (way >= WorldInputs::kCount) return;
+    const uint32_t bit = 1u << ((dx12 ? 8u : 0u) + uint32_t(way) * 2u + (held ? 1u : 0u));
+    if (noted.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    NoteChoice(dx12, WorldInputsChoice(way), held);
+}
+// The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
+inline uint32_t RememberedKind()
+{
+    uint32_t traits = 0;
+    char name[32];
+    for (unsigned t = 0; t < kTraits; ++t) {
+        std::snprintf(name, sizeof name, "kind.%s", TraitName(t));
+        if (ChoiceHint(false, name) == Memory::Hint::Preferred) traits |= 1u << t;
+    }
+    return traits;
+}
+inline void NoteKind(unsigned trait, bool raised)
+{
+    char name[32];
+    std::snprintf(name, sizeof name, "kind.%s", TraitName(trait));
+    NoteChoice(false, name, raised);
 }
 } // namespace memory
 

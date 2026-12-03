@@ -128,6 +128,16 @@ target_compile_definitions(imgui PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX IMGUI_DISAB
 target_compile_options(imgui PRIVATE /W3)
 target_link_libraries(imgui PUBLIC d3d12 dxgi d3dcompiler)
 
+# The glass Home menu (hidden switch, [overlay] menu=glass): RmlUi + FreeType, pinned in cmake/rmlui.cmake.
+include(cmake/rmlui.cmake)
+add_library(host_glass STATIC
+  src/host_dx12/overlay/glass/glass_view.cpp
+  src/host_dx12/overlay/glass/glass_renderer.cpp
+  src/host_dx12/overlay/glass/glass_menu.cpp)
+get_target_property(NA_RMLUI_INCLUDES rmlui_core INTERFACE_INCLUDE_DIRECTORIES)
+target_include_directories(host_glass SYSTEM PRIVATE ${NA_RMLUI_INCLUDES}) # their headers are not held to our /W4 /WX
+target_link_libraries(host_glass PUBLIC abundance_options PRIVATE RmlUi::Core d3d12 dxgi d3dcompiler)
+
 add_library(nvapi_headers INTERFACE) # MIT (github.com/NVIDIA/nvapi); runtime is the driver's nvapi64.dll
 target_include_directories(nvapi_headers SYSTEM INTERFACE third_party/nvapi)
 
@@ -229,6 +239,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
   src/host_dx12/overlay/route_a_panel.cpp
+  src/host_dx12/overlay/glass/glass_bridge.cpp
   src/host_dx12/overlay/presenter.cpp
   src/host_dx12/overlay/freeze_watchdog.cpp
   src/host_dx12/fg/camera.cpp
@@ -319,7 +330,7 @@ target_sources(host_dx12 PRIVATE src/host_dx12/native_d3d11/live_dlaa.cpp)
 target_link_libraries(host_dx12 PUBLIC host_native_d3d11_shared host_native11)
 target_include_directories(host_dx12 SYSTEM PRIVATE third_party/nis)
 target_link_libraries(host_dx12
-  PUBLIC abundance_options d3d12ma host_hooking host_native_present host_scale host_settings host_capture host_nvof host_ffx_flow core_gpu imgui nvapi_headers host_dlss host_upscalers host_observe_producers host_scene_scale
+  PUBLIC abundance_options d3d12ma host_glass host_hooking host_native_present host_scale host_settings host_capture host_nvof host_ffx_flow core_gpu imgui nvapi_headers host_dlss host_upscalers host_observe_producers host_scene_scale
          d3d12 dxgi d3dcompiler user32 gdi32 shell32 ole32 bcrypt dbghelp winmm)
 if(NA_HAVE_NGX_SDK)
   target_compile_definitions(host_dx12 PUBLIC NA_HAVE_NGX_SDK)
@@ -368,8 +379,9 @@ target_include_directories(ffx_breadcrumbs SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE
 target_compile_definitions(ffx_breadcrumbs PRIVATE UNICODE _UNICODE)
 add_library(host_diag STATIC src/host_dx12/diag/dred.cpp src/host_dx12/diag/gpu_breadcrumbs.cpp)
 target_link_libraries(host_diag PUBLIC abundance_options d3d12 PRIVATE ffx_breadcrumbs)
-add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp)
-target_link_libraries(host_dlss PUBLIC abundance_options abundance_core d3d12 host_diag)
+add_library(host_dlss STATIC src/host_dx12/dlss/dlss_backend.cpp src/host_dx12/fsr316/backend.cpp)
+target_include_directories(host_dlss SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316")
+target_link_libraries(host_dlss PUBLIC abundance_options abundance_core d3d12 dxgi host_diag)
 if(NA_HAVE_NGX_SDK)
   target_compile_definitions(host_dlss PUBLIC NA_HAVE_NGX_SDK)
   target_include_directories(host_dlss SYSTEM PUBLIC "${NA_NGX_SDK_INCLUDE}")
@@ -422,8 +434,31 @@ endif()
 # Bundle approved typography with each UI module, independent of installer or working directory.
 configure_file(src/host_dx12/overlay/poise.rc.in generated/poise.rc @ONLY)
 set(NA_UI_RESOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated/poise.rc")
+set_source_files_properties("${NA_UI_RESOURCES}" PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/overlay/glass/menu.rml")
 add_library(NeuralAliasDXGI SHARED ${NA_UI_RESOURCES} src/runtime/dxgi_proxy.cpp src/runtime/dxgi_proxy.def)
 target_link_libraries(NeuralAliasDXGI PRIVATE host_dx12)
+
+# Offline packaging input from AMD SDK 2.4.0. The host loads these two effect
+# libraries directly. This target only stages beside the local x64 output.
+set(NA_FSR316_RUNTIME_DIR "" CACHE PATH "Folder containing AMD's signed FSR 3.1.6 DX12 effect libraries")
+if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND NA_FSR316_RUNTIME_DIR)
+  set(fsr316_binaries
+    "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_upscaler_dx12.dll"
+    "${NA_FSR316_RUNTIME_DIR}/amd_fidelityfx_framegeneration_dx12.dll")
+  foreach(file IN LISTS fsr316_binaries)
+    if(NOT EXISTS "${file}")
+      message(FATAL_ERROR "FSR 3.1.6 packaging input is missing: ${file}")
+    endif()
+  endforeach()
+  set(fsr316_destination "$<TARGET_FILE_DIR:NeuralAliasDXGI>/fsr316")
+  add_custom_target(na_fsr316_runtime
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${fsr316_destination}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${fsr316_binaries}
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fsr316/LICENSE.md" "${fsr316_destination}"
+    VERBATIM)
+  add_dependencies(NeuralAliasDXGI na_fsr316_runtime)
+  add_dependencies(NeuralAliasDlaa64 na_fsr316_runtime)
+endif()
 
 # sl.interposer forwarding proxy (Route A, Streamline titles such as TLOU).
 add_library(NeuralAliasSLProxy SHARED ${NA_UI_RESOURCES} src/host_dx12/sl_proxy/sl_proxy.cpp)

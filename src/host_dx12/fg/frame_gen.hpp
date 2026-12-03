@@ -65,6 +65,8 @@ struct EvalInputs {
     // Why `reset` is set (counted for the results log): 1 our confirmed scene cut, 2 any other
     // DLSS history restart (resize, mode change, first frame of a pair, resume).
     uint32_t reset_reason = 0;
+    float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
+    bool infinite_depth = false;
 };
 // Route B: where the package keeps NVIDIA's Frame Generation file (read-only; nothing is copied).
 // Used for the plain-words reason when the runtime is missing or too old.
@@ -77,6 +79,18 @@ struct RuntimeFile { char path[260]; char version[32]; bool loaded; };
 RuntimeFile GetRuntimeFile();
 constexpr uint32_t kNeededMajor = 310, kNeededMinor = 9; // driver-store 310.2.1 fails (Backbuffer extent)
 bool WantsInputs(); // enabled, runtime present, not latched
+// Releasing while the game keeps running (another count or model chosen with Frame Generation on): the
+// depth and motion copies are written by lists the game's side records and submits, so they may not be
+// released on the presenter's word alone. HoldInputs(true) stops new recordings; InputsQuiet() says that
+// every recorded list was submitted and the graphics card finished the last one. Only then Shutdown().
+// `unsubmitted`: how many recorded lists have not been submitted yet (for the log).
+void HoldInputs(bool hold);
+bool InputsQuiet(uint32_t* unsubmitted = nullptr);
+bool Holding();     // something made on a device is still held (released by Shutdown), or NVIDIA's feature is being made
+// NVIDIA's feature is made beside the game, on a thread of its own (never inside Generate: Sol's RTX run
+// 2026-12-03 measured 1.4 s there). Before NVIDIA's runtime itself is let go, wait for a running creation.
+bool WaitIdle(uint32_t timeout_ms);
+uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
 // Publish recorded inputs only after their actual queue submission. Nested
 // inside NR's submission wrapper; its small input lock never calls into NR.
@@ -108,13 +122,15 @@ struct FrameInfo {
     // ui_alpha: one channel, 0..1. Either is enough. Both NON_PIXEL_SHADER_RESOURCE, back-buffer size.
     ID3D12Resource* ui = nullptr;
     ID3D12Resource* ui_alpha = nullptr;
+    float min_luminance = 0.f, max_luminance = 1000.f; // display nits when available
 };
 
 // Records the generated frames for `f` on `list` (open, ours, executed by
 // the caller on the game's direct queue AFTER the game's frame). Writes
 // outputs[0..n-1] (UNORDERED_ACCESS at rest, back-buffer format, display
 // size) and returns n (0 when off, starting, paused or latched; `reason`
-// then says why in plain words). Never more than `capacity`.
+// then says why in plain words). Never more than `capacity`. NVIDIA's feature is never created
+// inside this call: while it is being made beside the game the answer is 0 ("starting").
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,
                   ID3D12Resource* const* outputs, uint32_t capacity);
 
@@ -153,7 +169,12 @@ Stats GetStats();
 // the last Generate did not use prepared motion (Route A, or the format has no typed UAV stores).
 struct UsedMotion { ID3D12Resource* filled; float mv_scale_x, mv_scale_y; uint32_t reset; uint64_t frame_id; };
 UsedMotion LastUsedMotion(); // call on the presenter's thread right after Generate (same lock order)
+void SubmittedGeneration(ID3D12GraphicsCommandList*, ID3D12Fence*, uint64_t value);
 void ResetLatch();
+// Route B live Frame Generation, the one place both Home menus set it: generated pictures per
+// rendered frame (0 = Off, 1 = x2, 2 = x3), clamped to what this build offers. Applies at once
+// (no restart), remembered for this game, and logged.
+void SetLiveChoice(uint32_t generated);
 void Shutdown(); // releases the feature and resources (game exit / tests)
 // A73: the presenter is not offering frames right now for a reason of its
 // own (the NeuralAlias menu is open, the format allows no generation): the

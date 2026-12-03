@@ -264,6 +264,13 @@ float4 refine(float2 p, float2 v0, Window win, bool match_light) {
     }
     return float4(best, e, e0);
 }
+// Whether a window shows movement both ways (total_motion.hpp TwoWay; refine's one_way).
+bool window_two_way(Window win) {
+    float a11 = win.a.x + kTotalDamp, a22 = win.a.z + kTotalDamp, a12 = win.a.y;
+    float mid = 0.5 * (a11 + a22);
+    float spread = sqrt(max(0.0, 0.25 * (a11 - a22) * (a11 - a22) + a12 * a12));
+    return !(mid - spread < kTotalEdge * (mid + spread));
+}
 // The vector that explains the window best, among the refined hypothesis `hyp` and the refined
 // search vector (total_motion.hpp BestVector). False: the pictures cannot measure here (flat, or
 // neither explains them). e_with: the error `hyp` leaves exactly; limit: what counts as explaining;
@@ -321,16 +328,37 @@ static const float kFitGapStray = 0.002;
 // thread group's FIT_VALUES partial sums, and after the last group's each group's FIT_TILE words. A
 // thread group is one TILE of 8 x 8 samples (screen_motion.hpp TileGrid). Its tile words: the sums
 // over its samples of w rx, w ry, w, w r^2 with the sample weight alone, as this pass found them,
-// and the tile's weight for the next pass (fit_solve writes it; screen_motion.hpp WeighTiles).
+// the tile's weight for the next pass (fit_solve writes it; screen_motion.hpp WeighTiles), and from
+// word 5 the own vectors of the tile's samples that move together (those within kFitRegionReach of its
+// best supported sample; screen_motion.hpp Together), every one counting alike: how many, the sums of
+// x, y and x^2 + y^2, the least and the largest nearness among them, the sums of w and w r^2 over them
+// alone, and last how many samples the tile measured in all (screen_motion.hpp TileGrid un..uhi, iw,
+// i2, uall: measured motion by region).
+// After the final evaluation word 18 also carries, above its low byte: bit 8 the fit is not a camera's
+// movement, bits 9..19 the tiles that contradict it, bits 20..31 the tiles that speak for themselves
+// (both capped).
 // Word 19: the nearness that parts the far group from the near group; 0 with one group
 // (screen_motion.hpp FindSplit). fit_solve's mode 2 writes it and the fits of both groups read it.
 #define FIT_HEAD 20
 #define FIT_STOP 18
 #define FIT_SPLIT 19
-#define FIT_TILE 5
-#define FIT_GATHER (FIT_VALUES + 4) // what a lane gathers per sample: the 81 values and the four tile sums
+#define FIT_TILE 14
+#define FIT_GATHER (FIT_VALUES + 13) // what a lane gathers per sample: the 81 values, the four tile sums and the nine of the samples' own vectors
+// screen_motion.hpp "A guess only where the picture does not contradict it": Params::consensus_px,
+// consensus_share, region_samples, region_spread_px, region_reach_px, region_share.
+static const float kFitConsensus = 0.5, kFitConsensusShare = 0.15, kFitRegionSamples = 8.0, kFitRegionSpread = 0.5, kFitRegionReach = 1.0, kFitRegionShare = 0.6;
+// The model texture below its two rows of terms: per group of depths (row) four planes of one texel
+// per tile, each `down` rows high. Plane 0: the tile's own measured motion; plane 1: the least and the
+// largest nearness of its samples; plane 2: x 1 unless the tile speaks and contradicts the fit,
+// y 1 when the tile speaks for itself (a texel never written reads 0: neither). Plane 3 says WHY a tile
+// is silent, for the log and the tests: the samples it measured, and how many of them move together
+// (plane 0 holds their mean whenever there are any; only plane 2 says whether the tile speaks).
+uint fit_tiles_down() { return (gh + 7u) / 8u; }
+uint2 fit_plane(uint tx, uint ty, uint row, uint plane) { return uint2(tx, 2u + (row * 4u + plane) * fit_tiles_down() + ty); }
 uint fit_tiles_across() { return (gw + 7u) / 8u; }
 uint fit_tiles() { return fit_tiles_across() * ((gh + 7u) / 8u); }
+// The tile word a gathered tile value is kept in: 0..3 as they are, word 4 is the weight, the rest follow it.
+uint fit_tile_slot(uint k) { return k < 4u ? k : k + 1u; }
 uint fit_tile_word(uint tile, uint k) { return (FIT_HEAD + fit_tiles() * FIT_VALUES + tile * FIT_TILE + k) * 4; }
 // Whether a sample of this nearness belongs to the group this fit is for (screen_motion.hpp Window).
 bool fit_holds(float nearness, float split) { return fit_row == 0u ? (split <= 0.0 || nearness < split) : (split > 0.0 && nearness >= split); }
@@ -354,7 +382,8 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
 // One sample per 8x8 block, at its centre: the best vector itself, with no preference for
 // stillness (total_motion.hpp SamplePixel). t_color is bound as the depth; u_enc as the fit's grid
 // (RGBA32F, one texel per block): xy the vector, z the depth's distance from its far end, w 1 when
-// the pictures confirm the vector.
+// the pictures confirm the vector and 2 when its window also shows movement both ways (only such a
+// sample may speak for its region; screen_motion.hpp Sample::two_way).
 [numthreads(8, 8, 1)]
 void fit_sample(uint3 id : SV_DispatchThreadID) {
     if (id.x >= gw || id.y >= gh) return;
@@ -372,7 +401,7 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
         // A coherent brightness change is not a shift. Without this, a
         // changing light on a strong slope biases the fitted camera motion.
         bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap);
-        o = float4(best, nearness_of(t_color[c].x), confirmed ? 1.0 : 0.0);
+        o = float4(best, nearness_of(t_color[c].x), !confirmed ? 0.0 : window_two_way(window_at(p, true)) ? 2.0 : 1.0);
     }
     u_enc[id.xy] = o;
 }
@@ -381,19 +410,20 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
 // its own sample's values, then lane t sums value t (and t + 64) over the group's samples in lane
 // order: one barrier, and the 81 sums are made and stored side by side.
 groupshared float gf[64 * FIT_GATHER];
-groupshared uint gc[64];
+groupshared uint gc[64]; // bit 0: the lane's sample is used; bit 1: it shows movement both ways
+groupshared uint gsup[64]; // how many of the tile's samples lie within kFitRegionReach of this lane's
 [numthreads(64, 1, 1)]
 void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // The fit has stopped and its final pass is already in the buffer: nothing to do. (No lane
     // leaves before the barrier.)
-    const bool idle = u_cnt.Load(FIT_STOP * 4) >= 2u || (fit_row==1u && u_cnt.Load(FIT_SPLIT * 4)==0u);
+    const bool idle = (u_cnt.Load(FIT_STOP * 4) & 255u) >= 2u || (fit_row==1u && u_cnt.Load(FIT_SPLIT * 4)==0u);
     const uint across = fit_tiles_across();
     const uint2 cell = uint2((gid.x % across) * 8u + (gi & 7u), (gid.x / across) * 8u + (gi >> 3));
     uint used = 0u;
     if (!idle && cell.x < gw && cell.y < gh) {
         const float4 a = t_hist[cell];
         if (fit_usable(a) && fit_holds(a.z, asfloat(u_cnt.Load(FIT_SPLIT * 4)))) {
-            used = 1u;
+            used = a.w > 1.5 ? 3u : 1u; // bit 1: shows movement both ways, and may speak for the tile
             const uint base = gi * FIT_GATHER;
             const float2 p = float2(cell * block + block / 2) + 0.5 - float2(jitter_x, jitter_y);
             float bu[FIT_TERMS], bv[FIT_TERMS];
@@ -424,23 +454,60 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             gf[base + FIT_VALUES + 1] = ws * r.y;
             gf[base + FIT_VALUES + 2] = ws;
             gf[base + FIT_VALUES + 3] = ws * rr;
+            // The sample's own vector, every sample counting alike (measured motion by region).
+            gf[base + FIT_VALUES + 4] = 1.0;
+            gf[base + FIT_VALUES + 5] = a.x;
+            gf[base + FIT_VALUES + 6] = a.y;
+            gf[base + FIT_VALUES + 7] = dot(a.xy, a.xy);
+            gf[base + FIT_VALUES + 8] = a.z; // the least of the tile
+            gf[base + FIT_VALUES + 9] = a.z; // the largest
+            gf[base + FIT_VALUES + 10] = ws;
+            gf[base + FIT_VALUES + 11] = ws * rr;
+            gf[base + FIT_VALUES + 12] = 1.0; // all the tile measured both ways
         }
     }
     gc[gi] = used;
     GroupMemoryBarrierWithGroupSync();
+    // The tile's samples that move together (screen_motion.hpp Together): each lane counts the samples within
+    // reach of its own, the best supported sample (the first of equals) is the centre, and the own-vector sums
+    // take only the samples within reach of it.
+    const float reach2 = kFitRegionReach * kFitRegionReach;
+    uint support = 0u;
+    if (!idle && (used & 2u) != 0u) {
+        const float2 mine = float2(gf[gi * FIT_GATHER + FIT_VALUES + 5], gf[gi * FIT_GATHER + FIT_VALUES + 6]);
+        [loop] for (uint other = 0; other < 64; ++other) {
+            if ((gc[other] & 2u) != 0u) {
+                const float2 dv = float2(gf[other * FIT_GATHER + FIT_VALUES + 5], gf[other * FIT_GATHER + FIT_VALUES + 6]) - mine;
+                support += dot(dv, dv) <= reach2 ? 1u : 0u;
+            }
+        }
+    }
+    gsup[gi] = support;
+    GroupMemoryBarrierWithGroupSync();
     if (!idle) {
+        uint best = 0u, most = 0u;
+        [loop] for (uint cand = 0; cand < 64; ++cand) { if (gsup[cand] > most) { most = gsup[cand]; best = cand; } }
+        const float2 centre = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
         [unroll] for (uint part = 0; part < 2; ++part) {
             const uint t = gi + part * 64;
             if (t < FIT_GATHER) {
-                float sum = 0;
+                const bool least = t == FIT_VALUES + 8, largest = t == FIT_NEAREST || t == FIT_VALUES + 9;
+                const bool together = t >= FIT_VALUES + 4 && t <= FIT_VALUES + 11, both_ways = t >= FIT_VALUES + 4;
+                float sum = least ? 3.0e38 : 0.0;
                 [loop] for (uint lane = 0; lane < 64; ++lane) {
                     if (gc[lane] != 0u) {
+                        bool counts = !both_ways || (gc[lane] & 2u) != 0u;
+                        if (counts && together) {
+                            const float2 dc = float2(gf[lane * FIT_GATHER + FIT_VALUES + 5], gf[lane * FIT_GATHER + FIT_VALUES + 6]) - centre;
+                            counts = most != 0u && dot(dc, dc) <= reach2;
+                        }
+                        if (!counts) continue;
                         const float x = gf[lane * FIT_GATHER + t];
-                        sum = t == FIT_NEAREST ? max(sum, x) : sum + x;
+                        sum = largest ? max(sum, x) : least ? min(sum, x) : sum + x;
                     }
                 }
                 if (t < FIT_VALUES) u_cnt.Store((FIT_HEAD + gid.x * FIT_VALUES + t) * 4, asuint(sum));
-                else u_cnt.Store(fit_tile_word(gid.x, t - FIT_VALUES), asuint(sum));
+                else u_cnt.Store(fit_tile_word(gid.x, fit_tile_slot(t - FIT_VALUES)), asuint(sum));
             }
         }
     }
@@ -462,6 +529,7 @@ groupshared float gt[FIT_VALUES];
 groupshared float gq[512];             // each lane's share of the tiles' spread and weight
 groupshared float gvar;                // the samples' spread about their tiles' means
 groupshared uint gbin[64 * FIT_BINS];  // mode 2: 64 lanes' own counts per bin
+groupshared uint gout[512];            // the final evaluation: each lane's tiles that contradict the fit, and its tiles that speak
 uint fit_bin(float nearness) { // screen_motion.hpp DepthBin
     if (!(nearness > 5.9604645e-8)) return 0u;
     return uint(clamp(49 + int(floor(2.0 * log2(nearness))), 1, FIT_BINS - 1));
@@ -513,7 +581,7 @@ groupshared float cachedTerms[8*256];
 void fit_reduce(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
     const uint tiles=fit_tiles(), chain=group.x%3u, band=group.x/3u;
     const uint term=band*8u+(lane%8u);
-    const bool active=!(mode==0u && u_cnt.Load(FIT_STOP*4u)>=1u);
+    const bool active=!(mode==0u && (u_cnt.Load(FIT_STOP*4u)&255u)>=1u);
     float sum=0;
     const uint rows=(tiles+2u-chain)/3u;
     for(uint base=0;base<rows;base+=256u){
@@ -546,7 +614,7 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
     }
     if (mode == 2u) { fit_split(gi); return; }
     const uint groups = fit_tiles();
-    const uint stop = u_cnt.Load(FIT_STOP * 4);
+    const uint stop = u_cnt.Load(FIT_STOP * 4) & 255u;
     // A solving step after the fit has stopped: 1 keeps this pass's sums as the final evaluation,
     // 2 has nothing left to do. Either way nothing is reduced or solved.
     const bool absent=fit_row==1u && u_cnt.Load(FIT_SPLIT * 4)==0u;
@@ -599,6 +667,47 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
             u_cnt.Store(fit_tile_word(g2, 4), asuint(tw));
         }
     }
+    // ---- The final evaluation: every tile says what its own samples measured, and whether that contradicts
+    // the fit (screen_motion.hpp Regions, Contradiction, JudgeMovement). One more barrier, outside every
+    // condition; in a solving step the lanes pass it with nothing to do.
+    const bool failed0 = u_cnt.Load(16 * 4) != 0u;
+    const bool ask = mode == 1u && !idle && !failed0;
+    uint tiles_out = 0u, tiles_speak = 0u;
+    if (ask) {
+        const uint tiles_across = fit_tiles_across();
+        const float n1 = gt[FIT_COUNT];
+        const bool valid1 = n1 >= kFitMinSamples && gt[FIT_INLIERS] >= kFitMinAgree * n1;
+        [loop] for (uint g3 = gi; g3 < groups; g3 += 256u) {
+            const uint tx = g3 % tiles_across, ty = g3 / tiles_across;
+            const float un = asfloat(u_cnt.Load(fit_tile_word(g3, 5)));
+            const float lo = asfloat(u_cnt.Load(fit_tile_word(g3, 9))), hi = asfloat(u_cnt.Load(fit_tile_word(g3, 10)));
+            float2 mean = 0;
+            float own2 = 0;
+            if (un > 0.0) {
+                mean = float2(asfloat(u_cnt.Load(fit_tile_word(g3, 6))), asfloat(u_cnt.Load(fit_tile_word(g3, 7)))) / un;
+                own2 = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0);
+            }
+            const float uall = asfloat(u_cnt.Load(fit_tile_word(g3, 13)));
+            const bool speaks = un >= kFitRegionSamples && un >= kFitRegionShare * uall && own2 <= kFitRegionSpread * kFitRegionSpread;
+            // The fit explains this tile's samples worse than the tile's own single shift does, by more than
+            // kFitConsensus RMS (screen_motion.hpp Contradiction): this pass's weighted mean square distance from
+            // the fit over the samples that move together, less their spread about their own mean.
+            bool contradicts = false;
+            if (speaks && valid1) {
+                const float sw = asfloat(u_cnt.Load(fit_tile_word(g3, 11)));
+                contradicts = sw > 0.0 && asfloat(u_cnt.Load(fit_tile_word(g3, 12))) / sw - own2 > kFitConsensus * kFitConsensus;
+            }
+            u_enc[fit_plane(tx, ty, fit_row, 0u)] = float4(mean, 0, 0);
+            u_enc[fit_plane(tx, ty, fit_row, 1u)] = float4(lo, hi, 0, 0);
+            u_enc[fit_plane(tx, ty, fit_row, 2u)] = float4(contradicts ? 0.0 : 1.0, speaks ? 1.0 : 0.0, 0, 0);
+            u_enc[fit_plane(tx, ty, fit_row, 3u)] = float4(uall, un, 0, 0);
+            tiles_out += contradicts ? 1u : 0u;
+            tiles_speak += speaks ? 1u : 0u;
+        }
+    }
+    gout[gi] = tiles_out;
+    gout[256 + gi] = tiles_speak;
+    GroupMemoryBarrierWithGroupSync();
     if (gi != 0) return;
     if(absent) {
         if (mode==1u) { [unroll] for(uint px=0;px<9u;++px) u_enc[uint2(px,1)] = float4(0,0,0,0); }
@@ -705,7 +814,15 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
     [unroll] for (uint k4 = 0; k4 < 6; ++k4) u_enc[uint2(k4, fit_row)] = float4(th2[2 * k4], th2[2 * k4 + 1], 0, 0);
     u_enc[uint2(6, fit_row)] = float4(valid ? 1.0 : 0.0, n, 0, 0);
     u_enc[uint2(7, fit_row)] = float4(agree, energy, 0, 0);
-    u_enc[uint2(8, fit_row)] = float4(asfloat(u_cnt.Load(FIT_SPLIT * 4)), 0, 0, 0);
+    // What `measure` is to do with this group's fit (screen_motion.hpp Given): 0 the fit answers everywhere it is
+    // valid, and no tile is looked at; 1 it answers except in the tiles that contradict it; 2 it is not a camera's
+    // movement (or the samples agree on none): every place is answered by a tile or not at all.
+    uint not_agreed = 0u, speaking = 0u;
+    [loop] for (uint lane2 = 0; lane2 < 256u; ++lane2) { not_agreed += gout[lane2]; speaking += gout[256 + lane2]; }
+    const bool one_movement = valid && float(not_agreed) <= kFitConsensusShare * float(speaking);
+    const uint code = failed ? 0u : !one_movement ? 2u : not_agreed != 0u ? 1u : 0u; // a failed solve asked nobody: nothing is known, as in screen_motion.hpp Fit
+    u_enc[uint2(8, fit_row)] = float4(asfloat(u_cnt.Load(FIT_SPLIT * 4)), float(code), 0, 0);
+    u_cnt.Store(FIT_STOP * 4, (u_cnt.Load(FIT_STOP * 4) & 255u) | (code == 2u ? 256u : 0u) | (min(not_agreed, 2047u) << 9) | (min(speaking, 4095u) << 20));
 }
 // The model at a position (screen_motion.hpp Evaluate). t_res is bound as fit_solve's model; with
 // nothing bound there every read is 0 and there is no model.
@@ -719,6 +836,38 @@ float2 screen_at(float2 p, float nearness, int row) {
         v += ((k & 1u) != 0u ? pr.y : pr.x) * float2(bu[k], bv[k]);
     }
     return v;
+}
+// Measured motion by region (screen_motion.hpp Consensus::Region): the pixel's own tile when it speaks for the
+// pixel's depth, else the nearest of the eight around it that does. `row`: the group of depths whose tiles are asked.
+bool region_speaks(int tx, int ty, int row, float nearness, int down, out float2 v) {
+    const float2 depths = t_res[int2(tx, 2 + (row * 4 + 1) * down + ty)];
+    v = t_res[int2(tx, 2 + (row * 4 + 0) * down + ty)];
+    return t_res[int2(tx, 2 + (row * 4 + 2) * down + ty)].y > 0.5 && nearness >= 0.9 * depths.x && nearness <= 1.1 * depths.y;
+}
+bool region_at(uint2 px, int row, float nearness, out float2 v) {
+    const int across = int(fit_tiles_across()), down = int(fit_tiles_down());
+    const float tile_px = float(8u * block);
+    const int tx = min(int(px.x / (8u * block)), across - 1), ty = min(int(px.y / (8u * block)), down - 1);
+    if (region_speaks(tx, ty, row, nearness, down, v)) return true;
+    const float2 at = float2(px) + 0.5;
+    float nearest = 3.0e38;
+    bool found = false;
+    float2 best = 0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+            const int x = tx + dx, y = ty + dy;
+            if ((dx != 0 || dy != 0) && x >= 0 && y >= 0 && x < across && y < down) {
+                float2 c;
+                if (region_speaks(x, y, row, nearness, down, c)) {
+                    const float2 d = (float2(x, y) + 0.5) * tile_px - at;
+                    const float dd = dot(d, d);
+                    if (dd < nearest) { nearest = dd; best = c; found = true; }
+                }
+            }
+        }
+    }
+    v = best;
+    return found;
 }
 // The fit a pixel of this depth is given (screen_motion.hpp ModelFor): its own group's when that is
 // valid, else the other group's; -1: no model at all. A model texture of one row has one fit.
@@ -748,6 +897,8 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (inside && px.x < w && px.y < h) {
         // 0 measured, moving by itself; 1 nothing known; 2 not measurable, follows the screen's
         // motion; 7 measured, moving with the screen (exactly still when there is no model).
+        // 3 not measurable, follows its own region's measured motion (the picture contradicts the fit);
+        // 6 not measurable and told nothing for the same reason, no region speaking.
         // 4 and 5 (the search's vector handed on) are no longer written. Slot 8: a scene cut.
         uint why = 1;
         float2 v = 0;
@@ -769,7 +920,28 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             const int row = screen_row(own_nearness);
             bool have_screen = row >= 0;
             float2 hyp = 0;
-            if (have_screen) hyp = screen_at(p, min(own_nearness, t_res[int2(5, row)].y), row);
+            // The fit answers unless the picture contradicts it; then the pixel's own region does, or nobody
+            // (screen_motion.hpp Given). The tiles asked are the fit's own group's; with no fit at all,
+            // the group the pixel's depth belongs to.
+            const int tiles_row = row >= 0 ? row : (t_res[int2(8, 0)].x > 0.0 && own_nearness >= t_res[int2(8, 0)].x ? 1 : 0);
+            const uint parts_code = uint(t_res[int2(8, tiles_row)].y);
+            bool by_region = false, withheld = false;
+            if (parts_code != 0u) {
+                const int tiles_down = int(fit_tiles_down());
+                const int ttx = min(int(px.x / (8u * block)), int(fit_tiles_across()) - 1), tty = min(int(px.y / (8u * block)), tiles_down - 1);
+                const bool agreed = have_screen && parts_code == 1u && t_res[int2(ttx, 2 + (tiles_row * 4 + 2) * tiles_down + tty)].x > 0.5;
+                if (!agreed) {
+                    float2 rv;
+                    by_region = region_at(px, tiles_row, own_nearness, rv);
+                    // A contradicting tile that does not speak for this depth, under a fit that is still a camera's
+                    // movement: the fit answers.
+                    const bool fit_stands = have_screen && parts_code == 1u && !by_region;
+                    withheld = !by_region && !fit_stands;
+                    have_screen = by_region || fit_stands;
+                    if (by_region) hyp = rv;
+                }
+            }
+            if (have_screen && !by_region) hyp = screen_at(p, min(own_nearness, t_res[int2(5, row)].y), row);
             float2 best; float e_best, e_with, limit, e_snap;
             if (best_vector(p, hyp, raw_on, raw, false, best, e_best, e_with, limit, e_snap)) {
                 valid = 1.0;
@@ -786,7 +958,8 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 if (with_screen) { why = 7; v = hyp; }
                 else { why = 0; v = best; }
-            } else if (have_screen) { v = hyp; valid = kTotalApproximate; why = 2; }
+            } else if (have_screen) { v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2; }
+            else if (withheld) why = 6;
         }
         u_enc[px] = float4(v, 0, 0);
         u_mask[px] = valid;

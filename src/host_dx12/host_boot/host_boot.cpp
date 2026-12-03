@@ -218,6 +218,12 @@ DWORD WINAPI InitThread(LPVOID)
         GetPrivateProfileStringA("overlay", "font_body", "", body, sizeof(body), ini_a);
         GetPrivateProfileStringA("overlay", "font_title", "", title, sizeof(title), ini_a);
         na::ui::SetFontPaths(body, title);
+        // Hidden while it is being built: menu=glass makes Home open the glass menu (overlay/glass).
+        wchar_t menu[16] = {};
+        GetPrivateProfileStringW(L"overlay", L"menu", L"", menu, 16, g_ini);
+        na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
+        // frost=0: the glass menu with plain glass and its designed colours (to compare the cost).
+        na::overlay::SetGlassFrost(GetPrivateProfileIntW(L"overlay", L"frost", 1, g_ini) != 0);
     }
     // A61: Route A services for a DLSS game WITHOUT Streamline (the game loads
     // nvngx_dlss.dll itself and talks to the driver's NGX core directly). The
@@ -391,7 +397,35 @@ DWORD WINAPI InitThread(LPVOID)
             GetPrivateProfileStringW(L"fg", L"search_path", L"", folder, MAX_PATH, g_ini);
             na::dlss::SetOwnSearchFolder(folder);
             na::fg::SetRuntimeFolder(folder);
+            // Neural Rendering where NeuralAlias adds DLSS: the same NVIDIA runtime makes it, and it needs NVIDIA's
+            // own file where that runtime looks (the search folder, NeuralAlias's DLSS folder or beside the game).
+            // Without the file the menu does not offer it, and the log says where it was looked for.
+            static bool nr_file_found = false;
+            {
+                wchar_t beside[MAX_PATH] = {};
+                GetModuleFileNameW(nullptr, beside, MAX_PATH);
+                if (wchar_t* slash = wcsrchr(beside, L'\\')) *slash = 0;
+                const wchar_t* places[] = {folder, na::dlss::OwnDlssFolder(), beside};
+                for (const wchar_t* place : places) {
+                    if (!place || !place[0]) continue;
+                    wchar_t file[MAX_PATH] = {};
+                    swprintf_s(file, L"%s\\nvngx_dlssnr.dll", place);
+                    if (GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES) { nr_file_found = true; break; }
+                }
+                boot_log(nr_file_found ? "neural rendering: NVIDIA's file nvngx_dlssnr.dll found; offered in the menu once the DLSS connection is made"
+                                       : "neural rendering: NOT offered in the menu (nvngx_dlssnr.dll is not in [fg] search_path, NeuralAlias-DLSS or beside the game)");
+            }
             na::dlss::SetOwnAttachedListener([](const na::dlss::Api& api) {
+                if (nr_file_found) {
+                    na::nr::Runtime nr;
+                    nr.create_feature = api.create_feature;
+                    nr.evaluate_feature = api.evaluate_feature;
+                    nr.release_feature = api.release_feature;
+                    nr.allocate_parameters = api.allocate_parameters;
+                    nr.destroy_parameters = api.destroy_parameters;
+                    nr.get_capability_parameters = api.get_capability_parameters;
+                    na::nr::SetRuntime(nr);
+                }
                 na::fg::Runtime fr;
                 fr.create_feature = api.create_feature;
                 fr.evaluate_feature = api.evaluate_feature;
@@ -418,6 +452,10 @@ DWORD WINAPI InitThread(LPVOID)
                 if (na::on12::NativeRoute()) { if (state) *state = D3D12_RESOURCE_STATE_COMMON; return na::native11::hud_free::EffectsPicture(why); }
                 if (state) *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 return na::j2::LiveHudFree(why);
+            });
+            na::present::SetHudCoverJudge([](uint64_t interface_px, uint64_t total_px, uint32_t frames) -> uint32_t {
+                return na::on12::NativeRoute() ? na::native11::hud_free::JudgeCover(interface_px, total_px, frames)
+                                               : na::j2::LiveHudJudgeCover(interface_px, total_px, frames);
             });
             na::j2::SetLiveFrameGeneration(true);
             char line[400], folder8[MAX_PATH] = {};
@@ -471,8 +509,14 @@ DWORD WINAPI InitThread(LPVOID)
     na::j2::SetProjectionWindowScissor(GetPrivateProfileIntW(L"j2", L"window_scissor", 1, g_ini) != 0);
     if (projection_window) { na::j2::InstallProjectionWindowScissor(); boot_log("projection window: enabled"); }
     const bool legacy_scene = scene_asked || GetPrivateProfileIntW(L"layer2", L"enabled", 0, g_ini) == 1;
-    const bool scene_resources = added_upscaling && !native11 && !native_scale_asked && !render_small &&
+    // Drawing the world small on DX12 (the level route, first choice on every level as on DX11) is part of the
+    // levels every added-DLSS game gets; it is not behind the master switch that holds the older injected
+    // upscaling modes off. Until 2026-12-02 it was, so no DX12 game ever got it: the Fold carried every level
+    // and Balanced stayed greyed out. [scale] world_small=0 keeps it off for one game.
+    const bool world_small_dx12 = !legacy_scene && !route_a && GetPrivateProfileIntW(L"scale", L"world_small", 1, g_ini) != 0;
+    const bool scene_resources = (added_upscaling || world_small_dx12) && !native11 && !native_scale_asked && !render_small &&
         !projection_window && na::j2::Configured() && (legacy_scene || !route_a);
+    if (scene_resources && !legacy_scene) boot_log("world drawn small (DX12): on; the Fold carries a level while the world cannot be drawn small");
     na::scale::ConfigureAutomaticScene(scene_resources, !legacy_scene);
     if(scene_resources && legacy_scene){
         na::present::SetPresentDlaa(false);

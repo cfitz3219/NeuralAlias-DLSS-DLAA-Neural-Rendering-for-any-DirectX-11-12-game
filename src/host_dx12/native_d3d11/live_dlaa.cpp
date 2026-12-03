@@ -1,5 +1,6 @@
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
+#include "host_dx12/fsr316/projection.hpp"
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/temporal_jitter.hpp"
 #include "core/referee_companion.hpp"
@@ -33,6 +34,7 @@
 #include "host_dx12/settings.hpp"
 #include "dlaa_remote/client.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
 #include "core/fold_shading.hpp"
@@ -52,12 +54,15 @@ namespace na::native_d3d11 {
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr UINT kSlots = 3;
+constexpr uint32_t kSlotWaitMs = 100; // longest the game's thread waits for the graphics card to free a frame slot (four frames at the 40 fps floor)
 constexpr auto kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 constexpr auto kWrite = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
 struct Slot {
     SharedTexture color, depth, output;
+    // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
+    SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -150,6 +155,7 @@ std::atomic<int> g_first_setup{0};
 constexpr char kGettingReady[] = "DLAA is getting ready (first-time set-up runs beside the game; the game keeps drawing).";
 std::atomic<const char*> reason{"Waiting for a native scene."};
 std::atomic<uint64_t> delivered{0}, busy{0}, rejected{0};
+std::atomic<uint64_t> slot_waits{0}, slot_wait_ms{0}; // all slots in use: waited for the graphics card and delivered; time waited in all
 // WHY log: frames on which DLSS was told to drop its history, by cause. A reset on every frame
 // leaves nothing to accumulate, and the output is then just the jittered frame.
 std::atomic<uint64_t> resets_cut{0}, resets_changed{0}, resets_gap{0}, resets_jitter_switch{0};
@@ -233,6 +239,7 @@ bool Start(Session& s, ID3D11Device* native)
     wcscat_s(path, L"NeuralAlias-ngx");
     CreateDirectoryW(path, nullptr);
     s.companion = dlaa_remote::Wanted();
+    dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
     if (s.companion ? !dlaa_remote::Start(s.device.Get(), s.queue.Get(), path) : !dlss::EnsureOn(s.device.Get(), path)) return false;
     s.native = native;
     return true;
@@ -335,12 +342,15 @@ bool Prepare(Session& s, Slot& slot, const ImageDesc& color, const ImageDesc& de
     if (s.companion && (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(),
                                                       nullptr, IID_PPV_ARGS(&slot.after))) ||
                         FAILED(slot.after->Close()))) return false;
+    // Sharpening writes into a second picture of the output's size. At DLAA size `color` is that picture; an
+    // upscaled frame needs its own (without it such a frame is delivered unsharpened, as before).
+    if ((output_w != color.width || output_h != color.height) && FAILED(slot.sharp.Create(s.native.Get(), dev, out))) slot.sharp.Reset();
     slot.depth_format = packed;
     const bool ok = packed == DXGI_FORMAT_R32_FLOAT || PreparePackedDepth(s, slot, depth, packed);
     uint64_t bytes = 0;
     for (const auto& sl : s.slots) {
         if (!sl) continue;
-        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) +
+        bytes += na::vram::SizeOf(sl->color.Effects()) + na::vram::SizeOf(sl->depth.Effects()) + na::vram::SizeOf(sl->output.Effects()) + na::vram::SizeOf(sl->sharp.Effects()) +
                  na::vram::SizeOf(sl->motion.Get()) + na::vram::SizeOf(sl->provenance.Get());
     }
     na::vram::Set("dlaa_core_dx11", bytes, "DLAA's working pictures for each frame in flight (colour, depth, output, motion, provenance)");
@@ -463,6 +473,15 @@ bool FailSession(Session& s, const char* why)
 }
 } // namespace
 
+void NoteGamePresent()
+{
+    if (!j2::Enabled() || j2::Paused()) return;
+    replay_auto::Frame(true, [] {
+        const auto d = native11::draw_replay::GetStats();
+        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+    });
+}
+
 void SyncCameraUse()
 {
     const bool paused = !j2::Enabled() || j2::Paused();
@@ -481,11 +500,6 @@ void SyncCameraUse()
     native11::SetDepthReads(!paused && j2::Jitter());
     // Apply the switch at Present even when a frame supplies no scene to DLAA.
     const auto& options = settings::Get();
-    // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
-    if (!paused) replay_auto::Frame(true, [] {
-        const auto d = native11::draw_replay::GetStats();
-        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
-    });
     native11::draw_replay::Configure(!paused && options.j2_draw_replay.load(std::memory_order_relaxed) != 0 &&
                                      SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed)),
                                      options.j2_replay_budget.load(std::memory_order_relaxed),
@@ -671,7 +685,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     };
     observe::HostWorkScope own;
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0 && na::first_setup::InlineForTests().load(std::memory_order_relaxed)) {
-        Start(s, native.Get()); // tests that count frames from the first call (core/first_setup.hpp)
+        const uint64_t began = GetTickCount64();
+        const bool ok = Start(s, native.Get()); // tests that count frames from the first call (core/first_setup.hpp)
+        na::eventlog::Emit("first_setup", "api=dx11 %s inside the first call (tests only; the product runs it on its own thread): device, queue and DLSS start %llu ms",
+                           ok ? "ready" : "FAILED", static_cast<unsigned long long>(GetTickCount64() - began));
         g_first_setup.store(2, std::memory_order_release);
     }
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0) {
@@ -750,8 +767,21 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!slot || s.fences.Retired(slot->native_done, slot->effects_done)) break;
     }
     if (index == kSlots) {
-        busy.fetch_add(1, std::memory_order_relaxed);
-        return Skip("Waiting for a free native frame slot.");
+        // The game's thread is ahead of the graphics card (it happens whenever the card is the limit, e.g. with
+        // Neural Rendering on): skipping here showed the game's raw picture for a frame and restarted DLAA's
+        // history, about six times a second in Crusader Kings III (f4174a0e, 2026-12-01: a hard flicker).
+        // Instead the thread waits a moment for the oldest slot, as a Present would make it wait.
+        UINT oldest = 0;
+        for (UINT i = 1; i < kSlots; ++i) if (s.slots[i]->native_done < s.slots[oldest]->native_done) oldest = i;
+        const ULONGLONG wait_from = GetTickCount64();
+        const bool freed = s.fences.WaitRetired(s.slots[oldest]->native_done, s.slots[oldest]->effects_done, kSlotWaitMs);
+        slot_wait_ms.fetch_add(GetTickCount64() - wait_from, std::memory_order_relaxed);
+        if (!freed) {
+            busy.fetch_add(1, std::memory_order_relaxed);
+            return Skip("Waiting for a free native frame slot.");
+        }
+        slot_waits.fetch_add(1, std::memory_order_relaxed);
+        index = oldest;
     }
     auto& owned = s.slots[index];
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
@@ -853,6 +883,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                                                    frame.raster.applied, debug_jitter);
     const bool jitter_switched = neural_alias::JitterHistoryChanged(s.jitter_history, jitter_history);
     reset_history |= jitter_switched || s.last_world_level != frame.world_level;
+    // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
+    using RestartWhy = referee::RestartWhy;
+    RestartWhy restart_why = !reset_history ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange :
+                             s.last_world_level != frame.world_level ? RestartWhy::Level :
+                             !measured && cam.camera_cut ? RestartWhy::SceneCut :
+                             (measured ? frame.scene_changed : frame.selection_changed) ? RestartWhy::SceneChanged : RestartWhy::Gap;
+    bool restart_noted = false;
     // Sampled motion (as on DX12): while a folded level is settled on screen and nothing else needs the
     // whole motion field, the per-pixel passes decide only the pixel that level keeps of each block,
     // written straight into its folded motion plane.
@@ -935,15 +972,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     j2::compute_flow::Ticket flow;
     ID3D12Resource* screen_model = nullptr; // the measured supplier's fitted screen motion (what replay learns movers against)
-    // NVIDIA's optical flow first (Cort 2026-11-28), AMD's when NVIDIA's cannot run: this route owns its
-    // queue, so the engine runs between a small list of its own (the picture's encode) and this
-    // frame's list. A ticket not submitted on any way out of this function is given back.
+    // For measured motion, FSR uses the AMD search and DLSS prefers NVIDIA's flow on compatible pairs.
+    // This route can run the engine between the picture's encode and the effects list.
+    const bool fsr = dlss::UsingFsr316();
     struct NvidiaFlow {
         j2::flow::Ticket ticket; ID3D12CommandQueue* queue = nullptr;
         ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
     } nvidia_flow;
     nvidia_flow.queue = s.queue.Get();
-    const char* nvidia_why = "";
     if (measured || j2::flow::Enabled()) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
@@ -1013,9 +1049,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
         if (measured && !folded_flow) {
-            nvidia_why = !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
-                         (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
-                         !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
+            const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
+                !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
+                !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;
                 fs.color = slot.color.Effects(); fs.subresource = 0; fs.state = static_cast<uint32_t>(kCommon); // this frame's list has not run yet
@@ -1035,8 +1072,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             static uint64_t last_change = 0;
             if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
                 last_why = nvidia_why; last_change = frame.frame;
-                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
-                else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", nvidia_why, j2::flow::GetStats().reason);
+                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 measured motion: NVIDIA optical flow supplies the vectors");
+                else if (fsr) na::eventlog::Emit("flow_engine", "api=dx11 FSR selects AMD optical flow for measured motion");
+                else na::eventlog::Emit("flow_engine", "api=dx11 measured motion: AMD optical flow supplies the vectors, because %s (%s)",
+                                        nvidia_why, j2::flow::GetStats().reason);
             }
         }
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
@@ -1063,6 +1102,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                     // A scene cut measured on an earlier pair, learned without waiting on the GPU:
                     // this frame carries the reset. Until then those frames showed their own picture.
                     reset_history = true;
+                    restart_why = RestartWhy::SceneCut;
                     resets_measured_cut.fetch_add(1, std::memory_order_relaxed);
                     char numbers[256] = "";
                     j2::compute_flow::FormatCutNumbers(numbers, sizeof numbers);
@@ -1073,7 +1113,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 // The first picture of a pair: nothing to measure against yet. DLSS starts a new
                 // history on it (a reset needs no motion), and the next frame is measured against it.
                 last_no_pair.store(flow.no_pair, std::memory_order_relaxed);
-                if (!reset_history) resets_no_pair.fetch_add(1, std::memory_order_relaxed);
+                if (!reset_history) {
+                    resets_no_pair.fetch_add(1, std::memory_order_relaxed);
+                    restart_why = RestartWhy::NoPair;
+                }
                 reset_history = true;
             }
         } else {
@@ -1281,6 +1324,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     eval.quality = physical ? quality(frame.world_level) : dlss::Quality::DLAA;
     eval.hdr = eval.auto_exposure = hdr;
     eval.depth_inverted = frame.reversed_depth;
+    if (fsr && cam.valid) fsr316::SetPerspective(eval, cam.view_proj_current_row);
     const auto declared = debug_jitter.Declared(in.jitter_current_px[0], in.jitter_current_px[1]);
     eval.jitter_x = declared.x;
     eval.jitter_y = declared.y;
@@ -1314,6 +1358,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto previous = s.fold.hand.shown;
         if (s.fold.hand.Begin(na::fold::Mode::Off, false, true).switched) {
             s.fold_release_view_after = kFoldView + static_cast<uint64_t>(previous);
+            if (!eval.reset) restart_why = RestartWhy::Level;
             eval.reset = true;
         }
         s.fold_next = na::fold::Mode::Off;
@@ -1409,11 +1454,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         s.fold.Collect();
         fold_log_frame = step.prepare != Mode::Off || step.switched;
         const bool coarse = g_fold_rate.load(std::memory_order_relaxed) != 0 && frame.frame > s.fold_rate_frame;
-        if (step.show_reset) eval.reset = true;
+        if (step.show_reset) {
+            if (!eval.reset) restart_why = RestartWhy::Level;
+            eval.reset = true;
+        }
         // Sampled motion holds only the kept pixels of the level decided before this point. Should the screen
         // not show that level after all, this frame has no usable motion: DLSS restarts its history on it.
         const bool sampled_ok = sampled_mode != Mode::Off && step.show == sampled_mode && s.fold.PlanesFor(sampled_mode).motion.Get() == sampled_motion;
         if (sampled_mode != Mode::Off && !sampled_ok) {
+            if (!eval.reset) restart_why = RestartWhy::Motion;
             eval.reset = true;
             na::eventlog::Emit("fold11", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(frame.frame), na::fold::Name(step.show));
@@ -1516,7 +1565,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (evaluated && s.last_world_level && s.last_world_level != frame.world_level)
             dlss::ReleaseView(kNativeView + 0x100 + s.last_world_level);
         if (s.fold_release_view_after) { dlss::ReleaseView(s.fold_release_view_after); s.fold_release_view_after = 0; }
-        if (!evaluated && fold_shown != na::fold::Mode::Off && !s.companion) {
+        // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
+        if (!evaluated && fold_shown != na::fold::Mode::Off && !s.companion && !dlss::UpscalerSwitchPending()) {
             s.fold.hand.Refuse(fold_shown);
             g_fold_status.Why("fold11", "DLSS did not accept the folded picture");
             na::eventlog::Emit("fold11", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",
@@ -1553,8 +1603,27 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         fi.reset_reason = eval.reset ? (!measured && cam.camera_cut ? 1u : 2u) : 0u;
         fi.depth_inverted = eval.depth_inverted ? 1u : 0u;
         fi.mv_jittered = eval.mv_jittered ? 1u : 0u;
+        fi.camera_near = eval.camera_near; fi.camera_far = eval.camera_far;
+        fi.vertical_fov = eval.vertical_fov; fi.infinite_depth = eval.infinite_depth;
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
+    }
+    if (evaluated && nr::WantsInputs()) {
+        // Neural Rendering, as on the DX12 route (API parity): this frame's depth and motion, copied on this
+        // list of our own D3D12 device and published when it is submitted (the hooked ExecuteCommandLists).
+        nr::EvalInputs ni{};
+        ni.depth = eval.depth;
+        ni.motion = eval.motion;
+        ni.render_w = eval.render_w;
+        ni.render_h = eval.render_h;
+        ni.out_w = eval.out_w;
+        ni.out_h = eval.out_h;
+        ni.mv_scale_x = eval.mv_scale_x;
+        ni.mv_scale_y = eval.mv_scale_y;
+        ni.mv_low_res = 1;
+        ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
+        ni.reset = eval.reset ? 1u : 0u;
+        nr::OnEvaluate(list, ni);
     }
     uint32_t capture_token = 0;
     const bool capture_armed = evaluated && capture::j2::Armed();
@@ -1586,6 +1655,11 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         capture_token = capture::j2::RecordReferee(list, planes, id, eval.render_w, eval.render_h, eval.out_w, eval.out_h, identity);
     } else if (evaluated && eval.reset) {
         referee::gpu::NotifyEvaluationReset();
+    }
+    // The Referee's account: once for every frame DLSS was given with a restart (as on the DX12 route).
+    if (evaluated && eval.reset) {
+        referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
+        restart_noted = true;
     }
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
@@ -1651,17 +1725,21 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const uint32_t slider = (std::min)(settings::Get().j2_sharpness.load(), 100u);
     const bool reduced = tool == Tool::Sharpen;
     const uint32_t sharpness = settings::RcasStrength(slider, reduced);
-    if (!physical && evaluated && sharpness) {
+    // Sharpening runs on every level, as on the DX12 route (Cort 2026-11-29: the slider did nothing on Quality,
+    // Balanced and Performance when the world was drawn small; such frames were left out here).
+    auto& sharp_target = physical ? slot.sharp : slot.color;
+    if (evaluated && sharpness && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
-        Barrier(list, slot.color.Effects(), kRead, kWrite);
-        if (j2::RecordNativeRcas(s.device.Get(), list, slot.output.Effects(), slot.color.Effects(), shared_depth,
-                                 ci.width, ci.height, sharpness, cf, index, frame.reversed_depth)) {
-            result = slot.color.Native();
+        Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
+        if (j2::RecordNativeRcas(s.device.Get(), list, slot.output.Effects(), sharp_target.Effects(), shared_depth,
+                                 out_w, out_h, sharpness, cf, index, frame.reversed_depth, ci.width, ci.height)) {
+            result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = reduced ? slider / 2 : slider;
         }
         Barrier(list, slot.output.Effects(), kRead, kCommon);
-        Barrier(list, slot.color.Effects(), kWrite, kCommon);
+        Barrier(list, sharp_target.Effects(), kWrite, kCommon);
+        if (physical) Barrier(list, slot.color.Effects(), kRead, kCommon);
     } else {
         Barrier(list, slot.output.Effects(), kWrite, kCommon);
         Barrier(list, slot.color.Effects(), kRead, kCommon);
@@ -1712,6 +1790,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // when DLSS did not: it returns the shared images to their resting state.
         dlaa_remote::Handoff sent;
         evaluated = dlaa_remote::Evaluate(rf, &sent);
+        if (evaluated && eval.reset && !restart_noted) // the companion's frames count the same
+            referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
         // Gap audit 2026-11-21 item 12: the Referee judges a companion frame only when the
         // prepared inputs, the companion's result and (through the present result that the
         // capture already waits for) the accepted screen are the same frame.
@@ -1998,11 +2078,12 @@ int FormatStatus(char* out, size_t capacity)
     // resets (the first picture of a pair, with the last reason code of compute_flow's Ticket::no_pair;
     // a measured scene cut), frames left alone because nothing could be measured, and jitter samples
     // kept in sequence after a frame that was not delivered.
-    int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
+    int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu slot_waits=%llu slot_wait_ms=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
                          "camera_cuts{reported=%llu measured_instead=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
                          "restart_ramp{frames=%u ramped=%llu} \"%s\"",
                          static_cast<unsigned long long>(delivered.load()), last_ms,
                          static_cast<unsigned long long>(busy.load()),
+                         static_cast<unsigned long long>(slot_waits.load()), static_cast<unsigned long long>(slot_wait_ms.load()),
                          static_cast<unsigned long long>(rejected.load()), applied_preset.load(), applied_sharpness.load(),
                          raster_slot.load(), static_cast<unsigned long long>(resets_cut.load()),
                          static_cast<unsigned long long>(resets_changed.load()), static_cast<unsigned long long>(resets_gap.load()),

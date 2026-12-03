@@ -90,11 +90,27 @@ int main() { return test::run({
     {"the menu choice is stored as the shown multiplier and clamped to this build", [] {
         CHECK(GeneratedFromStored(0) == 0 && GeneratedFromStored(1) == 0);
         CHECK(GeneratedFromStored(2) == 1);
-        CHECK(GeneratedFromStored(3) == 1);       // x3 saved by a later build: this build offers x2 at most
-        CHECK(GeneratedFromStored(3, 2) == 2);    // a build that offers x3 reads it back
+        CHECK(GeneratedFromStored(3) == 2);       // x3 is offered and read back
+        CHECK(GeneratedFromStored(3, 1) == 1);    // a build limited to x2 shows x2
+        CHECK(GeneratedFromStored(4) == 2);       // x4 saved by a later build: this build offers x3 at most
         CHECK(StoredFromGenerated(0) == 0 && StoredFromGenerated(1) == 2 && StoredFromGenerated(2) == 3);
         for (uint32_t g = 0; g <= kMaxGeneratedThisBuild; ++g) CHECK(GeneratedFromStored(StoredFromGenerated(g)) == g);
-        CHECK(!std::strcmp(ChoiceLabel(0), "Off") && !std::strcmp(ChoiceLabel(1), "x2"));
+        CHECK(!std::strcmp(ChoiceLabel(0), "Off") && !std::strcmp(ChoiceLabel(1), "x2") && !std::strcmp(ChoiceLabel(2), "x3"));
+        CHECK(kChoices == 3);
+    }},
+    {"x3 is offered unless the card's own maximum rules it out", [] {
+        CHECK(ChoiceOffered(0, 0) && ChoiceOffered(1, 0) && ChoiceOffered(2, 0)); // maximum not known yet: accepted, applied when known
+        CHECK(ChoiceOffered(1, 1) && !ChoiceOffered(2, 1));                       // a card that generates one picture: x2 only
+        CHECK(ChoiceOffered(2, 2) && ChoiceOffered(2, 3));
+        CHECK(ChoiceOffered(0, 1) && !ChoiceOffered(3, 5));                       // Off always; x4 is not in this build
+    }},
+    {"x3 shows three pictures a third of the frame apart, and its textures follow the chosen count", [] {
+        const Plan p = PlanPictures(30.0, 2);
+        CHECK(p.pictures == 3);
+        CHECK(std::fabs(p.offset_ms[0]) < 1e-9 && std::fabs(p.offset_ms[1] - 10.0) < 1e-9 && std::fabs(p.offset_ms[2] - 20.0) < 1e-9);
+        CHECK(!TexturesNeedRemake(1, 0) && !TexturesNeedRemake(2, 0)); // nothing held yet: the ordinary first preparation
+        CHECK(!TexturesNeedRemake(1, 1) && !TexturesNeedRemake(2, 2));
+        CHECK(TexturesNeedRemake(2, 1) && TexturesNeedRemake(1, 2));   // x2 <-> x3: made again, no memory kept for a count not chosen
     }},
     {"presentation goes back to the game's thread only once the presenter thread is idle", [] {
         CHECK(NextOwner(false, Owner::GameThread, 0) == Owner::GameThread);
@@ -165,6 +181,141 @@ int main() { return test::run({
         for (auto v : {SheetVerdict::Found, SheetVerdict::NoShownWrite, SheetVerdict::ShownNotDrawn, SheetVerdict::NoRun,
                        SheetVerdict::ShortRun, SheetVerdict::OtherWrites})
             CHECK(std::strlen(SheetWhy(v)) > 10);
+    }},
+    {"interface over the scene in one picture: the third variant, its copy point and its refusals", [] {
+        // The scene is finished into the picture, the interface drawn over it there, one draw to the shown picture.
+        auto over_scene = [](uint32_t hud) {
+            std::vector<Op> ops;
+            ops.push_back(draw(kScene, W, H, false, true));
+            ops.push_back(draw(kSheet, W, H, false, false)); // the scene's finishing pass into the picture
+            for (uint32_t i = 0; i < hud; ++i) ops.push_back(draw(kSheet, W, H, true, false));
+            ops.push_back(draw(kShown, W, H, false, false));
+            return ops;
+        };
+        Sheet sheet; Snapshot snap;
+        auto ops = over_scene(30);
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene);
+        CHECK(sheet.verdict == SheetVerdict::OtherWrites && sheet.run == 30 && sheet.run_start == 2 && sheet.other_after == 0 && sheet.edge_visible);
+        CHECK(sheet.final_op == ops.size() - 1);
+        CHECK(std::strstr(HudVariantName(HudVariant::SheetAfterScene), "hudfree/sheet-after-scene") != nullptr);
+        CHECK(std::strstr(SheetAfterSceneWhy(sheet), "copied where the interface starts") != nullptr);
+        // The two older variants keep winning on their own shapes.
+        CHECK(ChooseHudVariant(typical(85), kShown, W, H, &sheet, &snap) == HudVariant::SheetRedraw);
+        CHECK(ChooseHudVariant(on_screen(20), kShown, W, H, &sheet, &snap) == HudVariant::Snapshot);
+        // Earlier interface-like draws (a blended effect before the scene's last pass) do not matter: the run is the last one.
+        ops = over_scene(30);
+        ops.insert(ops.begin() + 1, 3, draw(kSheet, W, H, true, false));
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene);
+        CHECK(sheet.run == 30 && sheet.run_start == 5);
+        // A copy into the picture in the middle of the interface run: the copy point would miss it.
+        ops = over_scene(30);
+        ops.insert(ops.begin() + 10, copy(kSheet, W, H));
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::None);
+        CHECK(sheet.other_after == 1 && std::strstr(SheetAfterSceneWhy(sheet), "in the middle") != nullptr);
+        // Too few interface draws.
+        CHECK(ChooseHudVariant(over_scene(3), kShown, W, H, &sheet, &snap) == HudVariant::None);
+        // The scene arrives by a copy, which the live hooks do not see: fine unless the last draw before it was interface-like.
+        ops = over_scene(30);
+        ops[1] = copy(kSheet, W, H);
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene && sheet.edge_visible);
+        ops.insert(ops.begin() + 1, draw(4242, 256, 256, false, false));  // some other picture in between
+        ops.insert(ops.begin() + 1, draw(kSheet, W, H, true, false));     // an interface-like draw, another picture, the copy, the run
+        CHECK(ChooseHudVariant(ops, kShown, W, H, &sheet, &snap) == HudVariant::SheetAfterScene && !sheet.edge_visible);
+        ops[1].recording = 7; // drawn from another recording: the run's own recording starts clean
+        CHECK(LearnSheet(ops, kShown, W, H).edge_visible);
+    }},
+    {"the start of an interface run, draw by draw", [] {
+        RunEdge e;
+        CHECK(e.Draw(true));              // the first draw seen is interface-like: a start
+        CHECK(!e.Draw(true) && !e.Draw(true));
+        CHECK(!e.Draw(false));            // the scene writes again
+        CHECK(e.Draw(true) && !e.Draw(true));
+        e.Other();                        // a copy into the picture
+        CHECK(e.Draw(true));
+        e.Reset();
+        CHECK(!e.Draw(false) && e.Draw(true));
+    }},
+    {"judged on the picture: a layer over most of the screen is not an interface", [] {
+        const uint64_t px = uint64_t(W) * H;
+        CoverJudge j;
+        for (int i = 0; i < 500; ++i) CHECK(!j.Feed(px / 10, px, 1)); // an interface: a tenth of the screen
+        CHECK(j.dropped == 0 && j.last_share < 0.11f);
+        for (uint32_t i = 0; i + 1 < j.need; ++i) CHECK(!j.Feed(px * 9 / 10, px, 1));
+        CHECK(!j.Feed(px / 10, px, 1));   // one normal frame starts the count again (a map screen that closed)
+        for (uint32_t i = 0; i + 1 < j.need; ++i) CHECK(!j.Feed(px * 9 / 10, px, 1));
+        CHECK(j.Feed(px * 9 / 10, px, 1));
+        CHECK(j.dropped == 1 && j.over == 0);
+        CHECK(!j.Feed(0, 0, 0));
+        // several frames judged at once
+        CoverJudge k;
+        CHECK(!k.Feed(px * 8 * 40 / 10, px * 40, 40) && !k.Feed(px * 8 * 40 / 10, px * 40, 40) && k.Feed(px * 8 * 40 / 10, px * 40, 40));
+    }},
+    {"the limit on an interface's share follows what the screen itself shows (games with big panels)", [] {
+        // Not measured, or a small interface: the fixed limits stand.
+        CHECK(CoverLimit(.5f, -1.f) == .5f && CoverLimit(.25f, -1.f) == .25f);
+        CHECK(CoverLimit(.5f, .10f) == .5f && CoverLimit(.25f, .05f) == .25f);
+        // Panels that stay put over 55% of the screen while the map under them moves: 70% may be separated.
+        CHECK(std::fabs(CoverLimit(.5f, .55f) - .70f) < 1e-5f && std::fabs(CoverLimit(.25f, .55f) - .70f) < 1e-5f);
+        CHECK(CoverLimit(.5f, .99f) == .90f); // never the whole screen
+        const uint64_t px = uint64_t(W) * H;
+        // The fixed limit drops such a game's interface; the limit read from the screen keeps it.
+        CoverJudge fixed, read;
+        read.limit = CoverLimit(.5f, .55f);
+        bool fixed_dropped = false;
+        for (uint32_t i = 0; i < 400; ++i) { fixed_dropped |= fixed.Feed(px * 62 / 100, px, 1); CHECK(!read.Feed(px * 62 / 100, px, 1)); }
+        CHECK(fixed_dropped && read.dropped == 0);
+        // A layer over the whole screen that is not an interface is still refused there.
+        bool dropped = false;
+        for (uint32_t i = 0; i < read.need; ++i) dropped |= read.Feed(px, px, 1);
+        CHECK(dropped);
+        // The copy point: a run whose real interface covers 40% settles with the raised mark and fails with the fixed one.
+        auto share_at = [](uint32_t skip) { return skip < 2 ? 0.95 : 0.40; };
+        for (const bool raised : {false, true}) {
+            SplitSearch s;
+            s.Start(20, 0, raised ? CoverLimit(.25f, .35f) : .25f);
+            for (int i = 0; i < 4000 && s.state == SplitSearch::State::Trying; ++i) s.Feed(uint64_t(share_at(s.skip) * double(px)), px, 1);
+            CHECK(raised ? s.state == SplitSearch::State::Settled && s.skip == 2 : s.state == SplitSearch::State::Failed);
+        }
+    }},
+    {"the copy point inside the interface run is found on the picture", [] {
+        const uint64_t px = uint64_t(W) * H;
+        // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).
+        auto share_at = [](uint32_t skip, uint32_t layers) { return skip < layers ? 0.60 : 0.05; };
+        auto run_search = [&](uint32_t run, uint32_t layers, uint32_t* frames_held) {
+            SplitSearch s;
+            s.Start(run);
+            uint32_t held = 0;
+            for (int i = 0; i < 4000; ++i) {
+                const auto step = s.Feed(uint64_t(share_at(s.skip, layers) * double(px)), px, 1);
+                if (step != SplitSearch::Step::Hold) break;
+                ++held;
+            }
+            if (frames_held) *frames_held = held;
+            return s;
+        };
+        uint32_t held = 0;
+        SplitSearch s = run_search(30, 3, &held);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 3);
+        CHECK(s.trials <= 6 && held < 6 * (s.settle + s.sample));
+        s = run_search(30, 0, &held);                 // an ordinary HUD: settled at the run's start after one trial
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 0 && s.trials == 1);
+        s = run_search(30, 29, nullptr);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 29);
+        s = run_search(30, 30, nullptr);              // the whole run is full-screen layers: not an interface
+        CHECK(s.state == SplitSearch::State::Failed && s.skip == 30);
+        s = run_search(4, 1, nullptr);
+        CHECK(s.state == SplitSearch::State::Settled && s.skip == 1);
+        // Once settled it shows; a remembered skip is tried first.
+        CHECK(s.Feed(px, px, 1) == SplitSearch::Step::Show);
+        SplitSearch r; r.Start(30, 3);
+        CHECK(r.skip == 3);
+        for (int i = 0; i < 4000 && r.state == SplitSearch::State::Trying; ++i) r.Feed(uint64_t(share_at(r.skip, 3) * double(px)), px, 1);
+        CHECK(r.state == SplitSearch::State::Settled && r.skip == 3);
+        // The copy inside a streak.
+        StreakCopy c; c.Begin();
+        CHECK(!c.Draw(2) && !c.Draw(2) && c.Draw(2) && !c.Draw(2));
+        c.Begin();
+        CHECK(c.Draw(0) && !c.Draw(0));
     }},
     {"sheet state at the final draw: only states proven inside this recording, all agreeing", [] {
         constexpr uint32_t PSR = 0x80, NPSR_PSR = 0xC0, RT = 0x4;
@@ -247,5 +398,28 @@ int main() { return test::run({
         CHECK(!HudPixel(b1, b2, kPicturePq)); // both above 80 nits: clipped in display terms, as FP16
         // The default stays the proven linear FP16 rule.
         CHECK(HudPixel(dark, dark2) == HudPixel(dark, dark2, kPictureLinear));
+    }},
+    {"turning Frame Generation on selects Fast when no model was chosen for the game", [] {
+        using namespace na::fglive;
+        CHECK(ModelToAskWhenTurnedOn(1, kModelNotChosen, true) == kModelFast); // x2
+        CHECK(ModelToAskWhenTurnedOn(2, kModelNotChosen, true) == kModelFast); // x3
+        CHECK(ModelToAskWhenTurnedOn(1, 7, true) == kModelFast);               // an unknown stored value counts as not chosen
+        CHECK(ModelToAskWhenTurnedOn(1, kModelQuality, true) == kModelNotChosen); // the player's choice stays
+        CHECK(ModelToAskWhenTurnedOn(2, kModelFast, true) == kModelNotChosen);    // nothing to ask again
+        CHECK(ModelToAskWhenTurnedOn(0, kModelNotChosen, true) == kModelNotChosen); // Off asks nothing
+        CHECK(ModelToAskWhenTurnedOn(1, kModelNotChosen, false) == kModelNotChosen); // FSR 3.1 has no NVIDIA model
+    }},
+    {"a stored model request is not called applied before the replacement generates a picture", [] {
+        using namespace na::fglive;
+        // Frame Generation on: stored, not applied.
+        CHECK(ModelStateOnceStored(true) == kModelStateStored);
+        CHECK(NextModelState(kModelStateStored, true, 500, 500) == kModelStateStored); // being made, or the menu is open: nothing new yet
+        CHECK(NextModelState(kModelStateStored, true, 501, 500) == kModelStateApplied); // its first picture
+        // Off: nothing is waiting to be made; the next start uses the request.
+        CHECK(ModelStateOnceStored(false) == kModelStateApplied);
+        CHECK(NextModelState(kModelStateStored, false, 500, 500) == kModelStateApplied); // turned off while it was made
+        // Every other state is left alone, whatever was generated.
+        for (uint32_t st : {kModelStateNone, kModelStateChanging, kModelStateApplied, kModelStateRefused})
+            CHECK(NextModelState(st, true, 900, 500) == st);
     }},
 }); }

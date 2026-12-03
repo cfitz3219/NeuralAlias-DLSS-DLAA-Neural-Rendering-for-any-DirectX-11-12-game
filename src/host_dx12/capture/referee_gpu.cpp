@@ -28,6 +28,8 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "core/referee_mixed_raster.hpp"
 #include "core/referee_parity.hpp"
+#include "core/referee_kind.hpp"
+#include "core/referee_belief.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -112,6 +114,27 @@ struct State {
         JitterVibration::Estimate reported;
         uint8_t amount = 0;
     } geometry;
+    // What kind of frames this game shows (core/referee_kind.hpp): read from every sample, both APIs.
+    FrameKind kind;
+    const void* kind_screen = nullptr;
+    // What the last scene of each route hands to the scene after it on the same swap chain: the classes it had
+    // proved and those it had put back with their waits (CoverageTrial::Carry), and how often the dropout and
+    // overlay watches had reached the same answer (their waits keep growing across scenes).
+    struct SceneCarry {
+        CoverageCarry coverage;
+        unsigned dropout_rule_outs = 0, overlay_same = 0;
+        bool overlay_off = false;
+        bool Any() const { return coverage.Any() || dropout_rule_outs || overlay_same; }
+    };
+    SceneCarry coverage_carry[2]{};
+    const void* coverage_carry_source[2]{};
+    ULONGLONG kind_logged_at = 0;
+    // Part 11: how often DLSS's history restarts on this game, and why (both routes report here).
+    na::referee::RestartLedger restarts;
+    ULONGLONG restarts_logged_at = 0;
+    std::atomic<bool> restarts_stale{false}; // the Referee was switched off: the account starts again
+    bool kind_seeded = false;
+    std::atomic<bool> kind_screen_stale{false};
     struct JitterControl {
         const void* source = nullptr;
         shadow::Context scene;
@@ -128,7 +151,8 @@ struct State {
         CoverageTrial coverage;
         bool coverage_hinted = false;
         uint32_t win_pairs = 0;
-        float win_black_events = 0, win_black_cells = 0;
+        float win_black_events = 0, win_black_cells = 0, win_black_flashes = 0;
+        FlashCount flashes;
         std::array<float, FlickerTransition::count> dropout_view{};
         bool dropout_view_known = false;
         ULONGLONG dropout_observed_at = 0;
@@ -157,7 +181,7 @@ struct State {
     bool done_screen = false, done_tiles = false, done_pair = false;
     bool scaled_tiles = false;
     uint32_t padded_layouts = 0;
-    uint32_t centered_in_window = 0;
+    uint32_t centered_in_window = 0, outside_in_window = 0;
     RegionalTiles regional_anchor;
     shadow::Context regional_context;
     const void* regional_source = nullptr;
@@ -201,6 +225,21 @@ unsigned jitter_index(shadow::Path path)
     return path == shadow::Path::Native11 ? 0 : 1;
 }
 
+// referee/coverage-trial: what this route's scene had proved is noted before its control is given up.
+void remember_coverage(unsigned index)
+{
+    const auto& control = g.jitter_controls[index];
+    if (!control.source) return;
+    State::SceneCarry out;
+    out.coverage = control.coverage.CarryOut();
+    out.dropout_rule_outs = control.dropout.RuleOuts();
+    out.overlay_same = control.overlay.SameAnswers();
+    out.overlay_off = control.overlay.LastAnswerOff();
+    if (!out.Any() && g.coverage_carry_source[index] == control.source) return; // an empty scene in between forgets nothing
+    g.coverage_carry[index] = out;
+    g.coverage_carry_source[index] = control.source;
+}
+
 void publish_jitter(unsigned index)
 {
     if (g.jitter_controls[index].trial.NeedsReference()) g.jitter_active.fetch_or(1u << index, std::memory_order_release);
@@ -233,10 +272,11 @@ void log_dropout(const DropoutWatch& watch, shadow::Path path, uint64_t frame, c
                             watch.BlackSample(i).x, watch.BlackSample(i).y);
     na::eventlog::Emit("referee_dropout",
         "frame=%llu path=%s phase=%s move_still_meshes=%d why=\"%s\" pair{gone=%u back=%u cells=%u} onsets=%u returns=%u "
-        "black_samples_px=\"%s\" trial{pairs=%u events=%u challenges=%u} recurred=%u",
+        "black_samples_px=\"%s\" trial{pairs=%u events=%u challenges=%u} recurred=%u ruled_out_in_a_row=%u looked_at_again_in_pairs=%llu",
         static_cast<unsigned long long>(frame), path == shadow::Path::Native11 ? "native11" : "dx12",
         dropout_phase(watch.Current()), watch.MoveStillMeshes() ? 1 : 0, watch.Why(), pair.gone, pair.back, pair.cells,
-        watch.Onsets(), watch.Returns(), samples, watch.TrialPairs(), watch.TrialEvents(), watch.Challenges(), watch.Recurred());
+        watch.Onsets(), watch.Returns(), samples, watch.TrialPairs(), watch.TrialEvents(), watch.Challenges(), watch.Recurred(),
+        watch.RuleOuts(), static_cast<unsigned long long>(watch.RetryIn()));
 }
 
 void log_jitter(const JitterTrial& trial, shadow::Path path, uint64_t frame)
@@ -471,6 +511,14 @@ void copy(ID3D12GraphicsCommandList* l, Img which, ID3D12Resource* src, D3D12_RE
     l->ResourceBarrier(n, b);
 }
 
+void forget_kind_screen_locked()
+{
+    g.kind.ForgetScreen();
+    g.kind_screen = nullptr;
+    na::referee::belief::ClearInterface();
+    na::referee::belief::Publish(g.kind.Traits(), -1.f);
+}
+
 void emit_window(bool force)
 {
     const ULONGLONG now = GetTickCount64();
@@ -479,7 +527,23 @@ void emit_window(bool force)
     char line[2048];
     const auto verdicts = na::referee::Judge(g.window);
     na::referee::Format(line, sizeof line, g.window, verdicts);
-    na::eventlog::Emit("referee", "%s centered_screen_samples=%u", line, g.centered_in_window);
+    na::eventlog::Emit("referee", "%s centered_screen_samples=%u picture_outside_screen_own_cells_samples=%u", line, g.centered_in_window,
+                       g.outside_in_window);
+    {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
+        const uint32_t traits_before = g.kind.Traits();
+        const bool changed = g.kind.Close();
+        // The notice board other libraries read (core/referee_belief.hpp): the HUD-free picture's judge, both APIs.
+        na::referee::belief::Publish(g.kind.Traits(), g.kind.Windows() ? g.kind.Last().value[unsigned(Trait::Interface)] : -1.f);
+        // Launch memory: a trait raised or dropped is noted, so the next launch knows the game from its first frame.
+        for (unsigned t = 0; changed && t < kTraits; ++t)
+            if ((traits_before ^ g.kind.Traits()) & (1u << t)) na::referee::memory::NoteKind(t, (g.kind.Traits() >> t) & 1u);
+        if (changed || now - g.kind_logged_at >= 60000) {
+            char kind[512];
+            g.kind.Format(kind, sizeof kind);
+            na::eventlog::Emit("referee_kind", "%s changed=%d", kind, changed ? 1 : 0);
+            g.kind_logged_at = now;
+        }
+    }
     {   // VARIANT: referee/coverage-trial: one window of the scene on screen.
         const unsigned index = jitter_index(g.captured_context.placement.path);
         auto& control = g.jitter_controls[index];
@@ -490,9 +554,11 @@ void emit_window(bool force)
         cw.share = decided ? float(t.jitter_none) / float(decided) : 0.f;
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
+        cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
+        cw.dark = g.kind.Has(Trait::Dark); // black is the picture here: only flashes of black count against a class
         for (unsigned c = 0; c < kLeftClasses; ++c) cw.left[c] = g.left_by_class[index][c].exchange(0, std::memory_order_relaxed);
         control.win_pairs = 0;
-        control.win_black_events = control.win_black_cells = 0;
+        control.win_black_events = control.win_black_cells = control.win_black_flashes = 0;
         if (!control.coverage_hinted) {
             control.coverage_hinted = true;
             control.coverage.SetAvoided(na::referee::memory::CoverageAvoided(index == 1));
@@ -515,10 +581,11 @@ void emit_window(bool force)
                                     static_cast<unsigned long long>(cw.left[c]));
             na::eventlog::Emit("referee_coverage_trial",
                 "path=%s phase=%s trial=%s moved_mask=0x%02x share_pct=%.3f judged=%d baseline_pct=%.3f measured_pct=%.3f "
-                "black{events_per_pair=%.3f lasting_cells_per_pair=%.3f} left{%s} why=\"%s\"",
+                "black{events_per_pair=%.3f lasting_cells_per_pair=%.3f flashes_per_pair=%.3f dark_picture=%d} left{%s} why=\"%s\"",
                 index == 0 ? "native11" : "dx12", control.coverage.Name(), LeftClassName(unsigned(control.coverage.TrialClass())),
                 control.coverage.MoveMask(), cw.share * 100.f, cw.judged ? 1 : 0, control.coverage.Baseline() * 100.f,
-                control.coverage.Measured() * 100.f, cw.black_events, cw.black_cells, left, control.coverage.Why());
+                control.coverage.Measured() * 100.f, cw.black_events, cw.black_cells, cw.black_flashes, cw.dark ? 1 : 0, left,
+                control.coverage.Why());
         }
     }
     if (g.preview_pending) {
@@ -537,6 +604,7 @@ void emit_window(bool force)
     ++g.stats.logged;
     g.window = na::referee::Window();
     g.centered_in_window = 0;
+    g.outside_in_window = 0;
     g.window_at = now;
 }
 
@@ -585,7 +653,31 @@ void collect_sample()
         const float* screen_tiles = layout ? padded + (layout - 1) * kTileFloats : nullptr;
         const bool comparable = g.scaled_tiles || scaled_matches || layout != 0;
         const Sample observations{samples, g.done_screen, comparable, g.done_pair, g.done_jitter_change, screen_tiles};
+        if (g.kind_screen_stale.exchange(false, std::memory_order_acq_rel) ||
+            (g.done_screen && g.kind_screen && g.kind_screen != g.swapchain)) {
+            forget_kind_screen_locked();
+        }
+        if (g.done_screen) g.kind_screen = g.swapchain;
         score = na::referee::Score(observations);
+        if (!g.kind_seeded) {
+            g.kind_seeded = true;
+            const uint32_t remembered = na::referee::memory::RememberedKind();
+            if (remembered) {
+                g.kind.Seed(remembered);
+                na::referee::belief::Publish(g.kind.Traits(), -1.f);
+                char kind[512];
+                g.kind.Format(kind, sizeof kind);
+                na::eventlog::Emit("referee_kind", "%s changed=1 why=\"remembered from earlier launches of this game; measured again from now on\"", kind);
+            }
+        }
+        g.kind.Add(samples, g.done_screen, g.done_pair, uint32_t(g.img[kInput].desc.Width), uint32_t(g.img[kInput].desc.Height), score);
+        // Judge the current screen outside its panels and bars using the same
+        // mask for both candidates. An empty comparison stays unknown.
+        if (g.done_screen && g.kind.ComparesOutsideOwnCells()) {
+            score.picture = g.kind.PictureOutsideOwnCells(samples, kThumbInput);
+            score.picture_output = g.kind.PictureOutsideOwnCells(samples, kThumbOutput);
+            if (std::isfinite(score.picture)) ++g.outside_in_window;
+        }
         shadow::ScreenVote vote = shadow::ScreenVote::Unknown;
         if (g.done_screen && comparable && (!g.padded_layouts || layout || scaled_matches) &&
             (g.trial_adjacent || g.raster_adjacent || (score.local.input && score.local.output))) {
@@ -653,7 +745,9 @@ void collect_sample()
         const bool ambiguous = g.done_tiles && score.tiles_textured >= kTiles / 2 &&
             score.tiles_input + score.tiles_output < 2 && !trial.delivered && !trial.bypassed;
         relocate = g.done_tiles && (score.tiles_textured < kTiles / 2 || ambiguous);
-        if (relocate) suggested_tiles = FindTexturedTiles(samples, ambiguous, g.sampled_locations);
+        // Probes are never moved under the screen's own cells (a panel's text over scene texture is not shared detail).
+        if (relocate) suggested_tiles = FindTexturedTiles(samples, ambiguous, g.sampled_locations,
+                                                          g.kind.OwnCells().empty() ? nullptr : g.kind.OwnCells().data());
         bool keep_receipt;
         {
             std::lock_guard<std::mutex> lock(g.m);
@@ -715,10 +809,26 @@ void collect_sample()
                 const unsigned index = jitter_index(scene.placement.path);
                 auto& control = g.jitter_controls[index];
                 if (control.source != g.swapchain || !same_jitter_scene(control.scene, scene)) {
-                    // A result belongs to the scene that supplied its evidence.
+                    // A result belongs to the scene that supplied its evidence. The classes of draws it had
+                    // proved go with the game picture to the next scene, on probation.
+                    remember_coverage(index);
                     control = {};
                     control.source = g.swapchain;
                     control.scene = scene;
+                    if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index].Any()) {
+                        const State::SceneCarry& from = g.coverage_carry[index];
+                        control.coverage.Carry(from.coverage, GetTickCount64());
+                        control.dropout.CarryRuleOuts(from.dropout_rule_outs);
+                        control.overlay.CarrySameAnswers(from.overlay_same, from.overlay_off);
+                        g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
+                        uint32_t waiting = 0;
+                        for (unsigned c = 0; c < kLeftClasses; ++c)
+                            if (control.coverage.VerdictOf(c) == CoverageTrial::Verdict::Still) waiting |= 1u << c;
+                        na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch carried_mask=0x%02x still_waiting_mask=0x%02x "
+                            "dropout_rule_outs=%u overlay_same_answers=%u why=\"%s\"",
+                            index == 0 ? "native11" : "dx12", control.coverage.Carried(), waiting, from.dropout_rule_outs, from.overlay_same,
+                            control.coverage.Carried() ? control.coverage.Why() : "what the scene before this one had learned goes with the game picture");
+                    }
                     publish_jitter(index);
                 }
                 control.ordinal = g.main_ordinal;
@@ -731,6 +841,12 @@ void collect_sample()
                     ++control.win_pairs;
                     control.win_black_events += pair.Any() ? 1.f : 0.f;
                     control.win_black_cells += float(pair.black);
+                    if (control.flashes.Note(pair, same_view)) control.win_black_flashes += 1.f;
+                    {   // The frame kind (core/referee_kind.hpp): in a dark picture black coming and going is the picture.
+                        const bool dark = g.kind.Has(Trait::Dark);
+                        control.overlay.BlackIsNormal(dark);
+                        control.dropout.BlackIsNormal(dark);
+                    }
                     // Keep comparing against the symptom's picture until the trial ends.
                     if (control.dropout.Current() != DropoutWatch::Phase::Trial) {
                         control.dropout_view = trial.image;
@@ -741,9 +857,9 @@ void collect_sample()
                     const bool overlay_changed = control.overlay.Observe(pair, same_view,
                         g.overlays_moved[index].load(std::memory_order_relaxed) != 0);
                     if (overlay_changed) {
-                        na::eventlog::Emit("referee_overlays", "frame=%llu path=%s phase=%s why=\"%s\" pair{gone=%u back=%u cells=%u}",
+                        na::eventlog::Emit("referee_overlays", "frame=%llu path=%s phase=%s why=\"%s\" pair{gone=%u back=%u cells=%u} same_answer_in_a_row=%u",
                             static_cast<unsigned long long>(g.main_ordinal), scene.placement.path == shadow::Path::Native11 ? "native11" : "dx12",
-                            control.overlay.Name(), control.overlay.Why(), pair.gone, pair.back, pair.cells);
+                            control.overlay.Name(), control.overlay.Why(), pair.gone, pair.back, pair.cells, control.overlay.SameAnswers());
                         publish_jitter(index);
                     }
                     const bool changed = !control.overlay.Busy() &&
@@ -875,6 +991,14 @@ void collect_sample()
                     (unsigned long long)g.parity.Matched(), g.parity.Phase() > 0 ? "odd" : "even",
                     (unsigned long long)g.captured_context.color, (unsigned long long)g.captured_context.generation);
             }
+            if (g.parity.TakeRingNews())
+                na::eventlog::Emit("referee_parity_swap", "frames=%llu,%llu region=%u,%u change_stops=%.3f/%.3f/%.3f period=3 acted=0 "
+                    "color=%llu generation=%llu why=\"the screen flips brightness opposite to the DLAA input in step with every third "
+                    "frame: three scene pictures take turns. Reported only: the routes follow a pair of roles, not a ring of three\"",
+                    (unsigned long long)g.pre_ordinal, (unsigned long long)g.main_ordinal,
+                    transition.region % FlickerTransition::columns, transition.region / FlickerTransition::columns,
+                    transition.stops[0], transition.stops[1], transition.stops[2],
+                    (unsigned long long)g.captured_context.color, (unsigned long long)g.captured_context.generation);
             if (g.parity.Matched() != matched) g.parity_at = now;
             g.stats.parity_matched = g.parity.Matched();
             g.trace_source = g.swapchain;
@@ -1273,6 +1397,29 @@ bool Supported()
 #endif
 }
 
+// With g.m held: a window of the restart account closed.
+static void restarts_closed_locked(ULONGLONG now)
+{
+    const auto& w = g.restarts.Last();
+    na::referee::belief::PublishRestarts(w.per_minute, g.restarts.Storm(), g.restarts.StormLead());
+    // Said when a storm starts or ends, and once a minute while there is anything to say.
+    if (g.restarts.StormChanged() || ((w.total || g.restarts.Storm()) && now - g.restarts_logged_at >= 60000)) {
+        char line[640];
+        g.restarts.Format(line, sizeof line);
+        na::eventlog::Emit("referee_restarts", "%s changed=%d", line, g.restarts.StormChanged() ? 1 : 0);
+        g.restarts_logged_at = now;
+    }
+}
+
+void NoteRestart(RestartWhy why)
+{
+    if (!enabled()) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    const ULONGLONG now = GetTickCount64();
+    if (g.restarts_stale.exchange(false, std::memory_order_acq_rel)) g.restarts.Clear();
+    if (g.restarts.Note(why, now)) restarts_closed_locked(now);
+}
+
 void NotifyEvaluationReset()
 {
     if (!enabled()) return;
@@ -1283,8 +1430,12 @@ void NotifyEvaluationReset()
 bool Wanted()
 {
     if (!enabled()) {
+        na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
+        g.kind_screen_stale.store(true, std::memory_order_release);
+        g.restarts_stale.store(true, std::memory_order_release);
         if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
+            for (unsigned i = 0; i < g.jitter_controls.size(); ++i) remember_coverage(i);
             g.jitter_controls = {};
             g.jitter_active.store(0, std::memory_order_release);
             g.still_meshes_active.store(0, std::memory_order_release);
@@ -1295,6 +1446,11 @@ bool Wanted()
     std::lock_guard<std::mutex> lock(g.m);
     watchdog();
     maintain();
+    {   // The restart account closes its windows also when nothing restarts (a storm has to be able to end).
+        const ULONGLONG now = GetTickCount64();
+        if (g.restarts_stale.load(std::memory_order_relaxed) && g.restarts_stale.exchange(false, std::memory_order_acq_rel)) g.restarts.Clear();
+        if (g.restarts.Tick(now)) restarts_closed_locked(now);
+    }
     if (g.phase == Phase::Idle) return GetTickCount64() >= g.next_at;
     return g.phase == Phase::PreSubmitted && g.swapchain;
 }
@@ -1702,8 +1858,11 @@ bool SceneStillMeshes(const void* swapchain, shadow::Path path, uint64_t color, 
 void InvalidatePresentation(const void* swapchain)
 {
     std::lock_guard<std::mutex> lock(g.m);
+    if (swapchain && g.kind_screen == swapchain) forget_kind_screen_locked();
     for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
         if (g.jitter_controls[i].source == swapchain) { g.jitter_controls[i] = {}; publish_jitter(i); }
+        // The swap chain is gone: nothing of it is carried to another one.
+        if (i < 2 && g.coverage_carry_source[i] == swapchain) { g.coverage_carry_source[i] = nullptr; g.coverage_carry[i] = {}; }
     }
     if (g.trial_source == swapchain) {
         g.trial_source = nullptr;

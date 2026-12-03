@@ -1,16 +1,21 @@
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
+#include "core/live_frame_gen.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "host_dx12/settings.hpp"
@@ -47,6 +52,7 @@ using PfnDestroyParams = int32_t(__cdecl*)(void*);
 struct State {
     std::mutex m;
     Runtime rt;
+    fsr316::Generation fsr;
     std::atomic<uint32_t> has_rt{0};
     ComPtr<ID3D12Device> device;
     // Inputs (NeuralAlias-owned copies at render size).
@@ -72,6 +78,12 @@ struct State {
     InputReceipt pending[16], ready;
     ComPtr<ID3D12Resource> recording_depth, recording_motion;
     std::atomic<uint32_t> pending_count{0};
+    // The input copies are used by lists the GAME's side records and submits, on a queue of its own. Before they
+    // are released while the game keeps running (another count or model chosen), recording is held and this
+    // fence, signalled behind every submitted input list, says when the graphics card has finished the last one.
+    std::atomic<uint32_t> inputs_held{0};
+    ComPtr<ID3D12Fence> input_fence; // guarded by input_m
+    uint64_t input_fence_value = 0;
     std::atomic<uint64_t> inputs_recorded{0}, inputs_submitted{0}, inputs_overwritten{0}, missing_inputs{0};
     // Feature.
     void* params = nullptr;
@@ -80,7 +92,23 @@ struct State {
     DXGI_FORMAT feat_format = DXGI_FORMAT_UNKNOWN;
     uint32_t feat_hudless = 0; // the feature was created told that HUD-less colour comes with each frame
     uint32_t feat_ui = 0;      // bit 0: UI colour given, bit 1: UI alpha given (UI recomposition on when either, with HUD-less)
-    uint32_t feature_pending = 0; // created on this frame's list; evaluate from the next frame
+    // NVIDIA's feature is made BESIDE the game (2026-12-03, Sol's RTX run of the x3 model change: the creation
+    // took 1,390 to 1,453 ms inside Generate, on the game's thread, one frozen frame). Generate now only asks for
+    // it: make_feature() creates it on a thread and a queue of its own, real frames are shown meanwhile, and the
+    // finished feature is taken over here once the graphics card ran its creation list. That holds for every
+    // creation alike: the first start, another model, another size, a HUD-free picture appearing.
+    struct FeatureKey {
+        uint32_t w = 0, h = 0, rw = 0, rh = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        uint32_t hudless = 0, ui = 0;
+        bool operator==(const FeatureKey& o) const { return w == o.w && h == o.h && rw == o.rw && rh == o.rh && format == o.format && hudless == o.hudless && ui == o.ui; }
+    };
+    struct Made { void* feature = nullptr; FeatureKey key{}; size_t vram = 0; };
+    Made made;                     // finished beside the game, not yet taken over
+    uint32_t making = 0;           // a creation is running on its own thread (NVIDIA's calls are not made under g.m)
+    uint64_t epoch = 0;            // Shutdown advances it: a creation started before is not taken over
+    std::vector<void*> orphans, orphan_params; // what Shutdown could not release while a creation ran: that thread releases them
+    std::condition_variable idle_cv;           // with g.m: no creation is running
     uint32_t need_reset = 1;
     uint32_t max_supported = 0;
     uint32_t last_count = 0;
@@ -233,21 +261,23 @@ void drain_retired_locked(bool all)
     for (size_t i = 0; i < g.retired.size();) {
         State::Retired& r = g.retired[i];
         if (all || r.due <= g.generate_calls) {
-            if (r.feature && g.rt.release_feature) reinterpret_cast<PfnRelease>(g.rt.release_feature)(r.feature);
+            if (r.feature && g.making) { // NVIDIA is inside a creation on another thread: no second call into it from here
+                if (!all) { ++i; continue; }
+                g.orphans.push_back(r.feature); // the creating thread releases it when it is done
+            } else if (r.feature && g.rt.release_feature) reinterpret_cast<PfnRelease>(g.rt.release_feature)(r.feature);
             g.retired.erase(g.retired.begin() + static_cast<std::ptrdiff_t>(i));
         } else {
             ++i;
         }
     }
     if (!g.feature && std::none_of(g.retired.begin(), g.retired.end(), [](const State::Retired& r) { return r.feature != nullptr; }))
-        na::vram::Set("fg_feature", 0, all ? "x2 is off or the picture size changed: its feature is released" : "x2's old feature released");
+        na::vram::Set("fg_feature", 0, all ? "Frame Generation is off or the picture size changed: its feature is released" : "Previous Frame Generation resources released");
 }
 
 void release_feature_locked()
 {
     if (g.feature) g.retired.push_back({g.feature, {}, g.generate_calls + kRetireAfter}); // A74 review: deferred
     g.feature = nullptr;
-    g.feature_pending = 0;
     g.need_reset = 1;
 }
 
@@ -289,19 +319,162 @@ bool capability_locked(char* why, size_t n, unsigned* max_count)
     return false;
 }
 
-bool ensure_feature_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
+// The creation itself, on its own thread: its own settings object, list and queue. g.m is taken only to hand the
+// result over, never across NVIDIA's call, so the game's frames (and DLSS on them) go on meanwhile.
+void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12Device> dev, uint32_t mv_format, uint32_t depth_format)
 {
-    if (g.feature && g.feat_w == f.width && g.feat_h == f.height && g.feat_format == f.format &&
-        g.feat_rw == g.in_w && g.feat_rh == g.in_h && g.feat_hudless == (f.hudless ? 1u : 0u) &&
-        g.feat_ui == ((f.hudless && f.ui ? 1u : 0u) | (f.hudless && f.ui_alpha ? 2u : 0u)))
-        return true;
-    release_feature_locked();
-    if (!g.params) {
+    dlss::BackgroundThreadInit(); // the host's own work: its hooks leave this thread's lists and queue alone
+    const auto t0 = GetTickCount64();
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    bool ok = SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) &&
+              SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
+              SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list))) &&
+              SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    if (ok) queue->SetName(L"NeuralAlias Frame Generation feature creation");
+    const char* stage = ok ? "" : "its own list and queue could not be made";
+    void* params = nullptr;
+    void* handle = nullptr;
+    int32_t r = 0;
+    ULONGLONG create_ms = 0;
+    if (ok) {
+        r = reinterpret_cast<PfnAllocParams>(rt.allocate_parameters)(&params);
+        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && params;
+        if (!ok) stage = "its settings object could not be allocated";
+    }
+    if (ok) {
+        auto* p = static_cast<NVSDK_NGX_Parameter*>(params);
+        p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
+        p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_Width, k.w);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_Height, k.h);
+        p->Set(NVSDK_NGX_Parameter_Width, k.w);
+        p->Set(NVSDK_NGX_Parameter_Height, k.h);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, static_cast<unsigned>(k.format));
+        p->Set(NVSDK_NGX_DLSSG_Parameter_InternalWidth, k.rw);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_InternalHeight, k.rh);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 0u);
+        // No distortion field; HUD-less colour and UI layers only when the caller supplies them.
+        // UI recomposition needs HUD-less colour plus UI colour or UI alpha (SDK header).
+        const bool ui = (k.ui & 1u) != 0, ui_alpha = (k.ui & 2u) != 0;
+        unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField;
+        if (!k.hudless) never |= NVSDK_NGX_DLSSG_ResourceFlags_HUDLess;
+        if (!ui) never |= NVSDK_NGX_DLSSG_ResourceFlags_UI;
+        if (!ui_alpha) never |= NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha;
+        p->Set(NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags, never);
+        p->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, (ui || ui_alpha) ? 1u : 0u);
+        const auto create_start = GetTickCount64();
+        r = reinterpret_cast<PfnCreate>(rt.create_feature)(list.Get(), kFeatureFrameGeneration, params, &handle);
+        create_ms = GetTickCount64() - create_start;
+        ok = NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) && handle;
+        if (!ok) stage = "NVIDIA refused the creation";
+    }
+    if (handle) { // whatever NVIDIA recorded runs to its end before the feature is used or released
+        bool submitted = SUCCEEDED(list->Close());
+        if (submitted) {
+            ID3D12CommandList* lists[] = {list.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            submitted = SUCCEEDED(queue->Signal(fence.Get(), 1));
+            if (submitted && fence->GetCompletedValue() < 1) fence->SetEventOnCompletion(1, nullptr); // a removed device completes it
+        }
+        if (!submitted && ok) { ok = false; stage = "its creation list could not be submitted"; }
+    }
+    size_t bytes = 0;
+    if (ok) {   // Its video memory: NVIDIA's own estimate for these sizes and formats (it reports no exact figure).
+        void* cap = nullptr;
+        if (rt.get_capability_parameters &&
+            NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(rt.get_capability_parameters)(&cap))) && cap) {
+            void* cb = nullptr;
+            static_cast<NVSDK_NGX_Parameter*>(cap)->Get(NVSDK_NGX_DLSSG_Parameter_EstimateVRAMCallback, &cb);
+            if (cb && NVSDK_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
+                          k.rw, k.rh, k.w, k.h, static_cast<uint32_t>(k.format), mv_format, depth_format,
+                          k.hudless ? static_cast<uint32_t>(k.format) : 0u, 0u, &bytes)))
+                bytes = 0;
+            if (rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(rt.destroy_parameters)(cap);
+        }
+        note_loaded_file();
+    }
+    if (params && rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(rt.destroy_parameters)(params);
+    na::eventlog::Emit("fg_feature", "%s beside the game: create_ms=%llu total_ms=%llu output=%ux%u input=%ux%u hudless=%u ui=%u result=0x%08X%s%s",
+        ok ? "made" : "NOT made", static_cast<unsigned long long>(create_ms), static_cast<unsigned long long>(GetTickCount64() - t0),
+        k.w, k.h, k.rw, k.rh, k.hudless, k.ui, unsigned(r), ok ? "" : " why=", stage);
+    // Handed over, or let go again when nobody wants it any more (Shutdown since it was asked for). Releases are
+    // NVIDIA calls: made here, outside g.m, together with what Shutdown left for this thread meanwhile.
+    bool first = true;
+    for (;;) {
+        std::vector<void*> release, release_params;
+        {
+            std::lock_guard<std::mutex> lock(g.m);
+            if (first) {
+                first = false;
+                const bool wanted = g.epoch == epoch;
+                if (ok && wanted) {
+                    if (g.made.feature) release.push_back(g.made.feature);
+                    g.made = {handle, k, bytes};
+                } else if (handle) {
+                    release.push_back(handle);
+                }
+                if (!ok && wanted) {
+                    char buf[112];
+                    snprintf(buf, sizeof(buf), "Frame Generation could not start (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
+                    latch(buf);
+                }
+            }
+            release.insert(release.end(), g.orphans.begin(), g.orphans.end());
+            g.orphans.clear();
+            release_params.swap(g.orphan_params);
+            if (release.empty() && release_params.empty()) { g.making = 0; break; }
+        }
+        for (void* h : release) if (rt.release_feature) reinterpret_cast<PfnRelease>(rt.release_feature)(h);
+        for (void* p : release_params) if (rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(rt.destroy_parameters)(p);
+    }
+    g.idle_cv.notify_all();
+}
+
+// What Generate may do this frame. Ready: the feature for this frame's sizes is here. Starting: it is being made
+// beside the game (asked for now, or still running); real frames only meanwhile. Failed: latched, with the reason.
+enum class FeatureNow { Failed, Ready, Starting };
+FeatureNow ensure_feature_locked(const FrameInfo& f)
+{
+    const bool ui = f.hudless && f.ui, ui_alpha = f.hudless && f.ui_alpha;
+    const State::FeatureKey want{f.width, f.height, g.in_w, g.in_h, f.format, f.hudless ? 1u : 0u, (ui ? 1u : 0u) | (ui_alpha ? 2u : 0u)};
+    const State::FeatureKey have{g.feat_w, g.feat_h, g.feat_rw, g.feat_rh, g.feat_format, g.feat_hudless, g.feat_ui};
+    if (g.feature && have == want) return FeatureNow::Ready;
+    release_feature_locked(); // the previous one stays owned by the retired list until the graphics card is past it
+    if (g.made.feature) {
+        if (g.made.key == want) { // made beside the game and already run by the graphics card: usable on this frame
+            g.feature = g.made.feature;
+            g.feat_w = want.w;
+            g.feat_h = want.h;
+            g.feat_rw = want.rw;
+            g.feat_rh = want.rh;
+            g.feat_format = want.format;
+            g.feat_hudless = want.hudless;
+            g.feat_ui = want.ui;
+            g.need_reset = 1;
+            na::vram::Set("fg_feature", g.made.vram ? g.made.vram : (256ull << 20), g.made.vram ? "NVIDIA Frame Generation (NVIDIA's estimate)"
+                                                                                           : "NVIDIA Frame Generation (no estimate from NVIDIA: 256 MB assumed)");
+            g.made = {};
+            char d[160];
+            snprintf(d, sizeof d, "%ux%u format %u from %ux%u, HUD-less %u", f.width, f.height, static_cast<unsigned>(f.format), g.in_w, g.in_h, f.hudless ? 1u : 0u);
+            milestone("NVIDIA Frame Generation feature created", true, d);
+            return FeatureNow::Ready;
+        }
+        // Made for sizes nobody asks for any more (the picture changed while it was made): never used, let go.
+        g.retired.push_back({g.made.feature, {}, g.generate_calls});
+        g.made = {};
+    }
+    if (g.making) return FeatureNow::Starting;
+    if (!g.params) { // the settings object the evaluations use
         void* p = nullptr;
         int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.allocate_parameters)(&p);
         if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !p) {
             latch("Frame Generation could not allocate its settings object.");
-            return false;
+            return FeatureNow::Failed;
         }
         g.params = p;
     }
@@ -310,75 +483,17 @@ bool ensure_feature_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
         unsigned mx = 0;
         if (!capability_locked(why, sizeof why, &mx)) {
             latch(why);
-            return false;
+            return FeatureNow::Failed;
         }
         g.max_supported = mx ? (mx > kHardMaxCount ? kHardMaxCount : mx) : 1;
     } else {
         g.max_supported = 1;
     }
-    NVSDK_NGX_Parameter* p = P();
-    p->Set(NVSDK_NGX_Parameter_CreationNodeMask, 1u);
-    p->Set(NVSDK_NGX_Parameter_VisibilityNodeMask, 1u);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_Width, f.width);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_Height, f.height);
-    p->Set(NVSDK_NGX_Parameter_Width, f.width);
-    p->Set(NVSDK_NGX_Parameter_Height, f.height);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFormat, static_cast<unsigned>(f.format));
-    p->Set(NVSDK_NGX_DLSSG_Parameter_InternalWidth, g.in_w);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_InternalHeight, g.in_h);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 0u);
-    // No distortion field; HUD-less colour and UI layers only when the caller supplies them.
-    // UI recomposition needs HUD-less colour plus UI colour or UI alpha (SDK header).
-    const bool ui = f.hudless && f.ui, ui_alpha = f.hudless && f.ui_alpha;
-    unsigned never = NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField;
-    if (!f.hudless) never |= NVSDK_NGX_DLSSG_ResourceFlags_HUDLess;
-    if (!ui) never |= NVSDK_NGX_DLSSG_ResourceFlags_UI;
-    if (!ui_alpha) never |= NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha;
-    p->Set(NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags, never);
-    p->Set(NVSDK_NGX_DLSSG_Parameter_UserInterfaceRecompositionEnabled, (ui || ui_alpha) ? 1u : 0u);
-    void* handle = nullptr;
-    int32_t r = reinterpret_cast<PfnCreate>(g.rt.create_feature)(list, kFeatureFrameGeneration, g.params, &handle);
-    if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !handle) {
-        char buf[112];
-        snprintf(buf, sizeof(buf), "Frame Generation could not start (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
-        latch(buf);
-        return false;
-    }
-    g.feature = handle;
-    {
-        char d[160];
-        snprintf(d, sizeof d, "%ux%u format %u from %ux%u, HUD-less %u", f.width, f.height, static_cast<unsigned>(f.format), g.in_w, g.in_h, f.hudless ? 1u : 0u);
-        milestone("NVIDIA Frame Generation feature created", true, d);
-    }
-    note_loaded_file();
-    g.feat_w = f.width;
-    g.feat_h = f.height;
-    g.feat_rw = g.in_w;
-    g.feat_rh = g.in_h;
-    g.feat_format = f.format;
-    g.feat_hudless = f.hudless ? 1u : 0u;
-    g.feat_ui = (ui ? 1u : 0u) | (ui_alpha ? 2u : 0u);
-    g.feature_pending = 1;
-    g.need_reset = 1;
-    {   // Its video memory: NVIDIA's own estimate for these sizes and formats (it reports no exact figure).
-        size_t bytes = 0;
-        void* cap = nullptr;
-        if (g.rt.get_capability_parameters &&
-            NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(reinterpret_cast<PfnAllocParams>(g.rt.get_capability_parameters)(&cap))) && cap) {
-            void* cb = nullptr;
-            static_cast<NVSDK_NGX_Parameter*>(cap)->Get(NVSDK_NGX_DLSSG_Parameter_EstimateVRAMCallback, &cb);
-            const uint32_t mv_format = g.motion_copy ? static_cast<uint32_t>(g.motion_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-            const uint32_t depth_format = g.depth_copy ? static_cast<uint32_t>(g.depth_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
-            if (cb && NVSDK_NGX_FAILED(reinterpret_cast<PFN_NVSDK_NGX_DLSSG_EstimateVRAMCallback>(cb)(
-                          g.in_w, g.in_h, f.width, f.height, static_cast<uint32_t>(f.format), mv_format, depth_format,
-                          f.hudless ? static_cast<uint32_t>(f.format) : 0u, 0u, &bytes)))
-                bytes = 0;
-            if (g.rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(g.rt.destroy_parameters)(cap);
-        }
-        na::vram::Set("fg_feature", bytes ? bytes : (256ull << 20), bytes ? "x2's NVIDIA Frame Generation feature (NVIDIA's estimate)"
-                                                                     : "x2's NVIDIA Frame Generation feature (no estimate from NVIDIA: 256 MB assumed)");
-    }
-    return true;
+    const uint32_t mv_format = g.motion_copy ? static_cast<uint32_t>(g.motion_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+    const uint32_t depth_format = g.depth_copy ? static_cast<uint32_t>(g.depth_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
+    g.making = 1;
+    std::thread(make_feature, want, g.epoch, g.rt, g.device, mv_format, depth_format).detach();
+    return FeatureNow::Starting;
 }
 
 bool evaluate_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f, ID3D12Resource* output, uint32_t count, uint32_t index)
@@ -516,12 +631,34 @@ void SetRuntime(const Runtime& rt)
     bool ok = rt.create_feature && rt.evaluate_feature && rt.release_feature && rt.allocate_parameters;
     g.has_rt.store(ok ? 1u : 0u, std::memory_order_release);
 }
-bool HasRuntime() { return g.has_rt.load(std::memory_order_acquire) != 0; }
+bool HasRuntime() { return dlss::UsingFsr316() ? dlss::Fsr316GenerationAvailable() : g.has_rt.load(std::memory_order_acquire) != 0; }
 
 bool WantsInputs()
 {
     return na::settings::EffectsReady() && HasRuntime() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 &&
-           !g.latched.load(std::memory_order_acquire);
+           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire) && !g.inputs_held.load(std::memory_order_acquire);
+}
+void HoldInputs(bool hold) { g.inputs_held.store(hold ? 1u : 0u, std::memory_order_release); }
+bool InputsQuiet(uint32_t* unsubmitted)
+{
+    std::lock_guard<std::mutex> inputs(g.input_m);
+    const uint32_t waiting = g.pending_count.load(std::memory_order_acquire);
+    if (unsubmitted) *unsubmitted = waiting;
+    if (waiting) return false; // recorded on a list that has not been submitted yet
+    return !g.input_fence || g.input_fence->GetCompletedValue() >= g.input_fence_value; // a removed device answers UINT64_MAX
+}
+// DLSS | FSR 3.1: Frame Generation still has a device's worth of things made with the family in use
+// (its feature or context, its copies). Shutdown lets them go.
+bool Holding()
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.device != nullptr || g.making; // a creation beside the game is still inside NVIDIA's call
+}
+uint64_t GeneratedCount() { return g.generated.load(std::memory_order_relaxed); }
+bool WaitIdle(uint32_t timeout_ms)
+{
+    std::unique_lock<std::mutex> lock(g.m);
+    return g.idle_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [] { return !g.making; });
 }
 
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
@@ -573,7 +710,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         g.recording_depth = depth_new;
         g.recording_motion = motion_new;
         na::vram::Set("fg_inputs", 2 * (na::vram::SizeOf(depth_new.Get()) + na::vram::SizeOf(motion_new.Get())),
-                      "x2's copies of the depth and motion DLSS used (the one being recorded and the one in use)");
+                      "Frame Generation copies of the depth and motion used for reconstruction (the one being recorded and the one in use)");
     }
     D3D12_RESOURCE_BARRIER pre[4] = {
         transition(in.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -630,6 +767,14 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         g.inputs_submitted.fetch_add(1, std::memory_order_relaxed);
         milestone("inputs submitted with the game's list", true, nullptr);
     }
+    // Behind the list that reads and writes the input copies: when this value completes, the graphics card no
+    // longer uses them (InputsQuiet). A queue that cannot be signalled leaves the copies counted as in use.
+    if (!g.input_fence) {
+        ComPtr<ID3D12Device> dev;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&dev)))) dev->CreateFence(g.input_fence_value, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.input_fence));
+    }
+    ++g.input_fence_value;
+    if (g.input_fence) queue->Signal(g.input_fence.Get(), g.input_fence_value);
 }
 
 uint32_t ChooseCount(float base_frame_ms, float target_fps, uint32_t max_count, uint32_t previous)
@@ -675,11 +820,39 @@ void NotePaused(const char* why)
     g.need_reset=1; // resume must not interpolate across a menu/pause gap
 }
 
+static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
+{
+    // Route B: fill "nothing known" motion, and give Frame Generation a 1-render-pixel dead zone
+    // (motion_prep.hpp). Without typed UAV stores for the motion format, the copy goes as it is.
+    g.mvecs = nullptr;
+    g.used = {};
+    if (g.last_in.camera_free && g.motion_copy) {
+        if (ID3D12Resource* old = g.prep.Filled()) {
+            const auto a = old->GetDesc(), b = g.motion_copy->GetDesc();
+            if (a.Width != b.Width || a.Height != b.Height || a.Format != b.Format) {
+                g.retired.push_back({nullptr, {g.prep.Filled(), g.prep.ForFg()}, g.generate_calls + kRetireAfter});
+                g.prep.Release();
+            }
+        }
+        if (g.prep.Record(list, g.device.Get(), g.motion_copy.Get(), g.last_in.mv_scale_x, g.last_in.mv_scale_y, 1.0f,
+                          static_cast<uint32_t>(g.generate_calls % MotionPrep::kPages))) {
+            g.mvecs = g.prep.ForFg();
+            g.used.filled = g.prep.Filled();
+            g.used.mv_scale_x = g.last_in.mv_scale_x;
+            g.used.mv_scale_y = g.last_in.mv_scale_y;
+            g.used.frame_id = f.frame_id;
+            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", true, nullptr);
+        } else {
+            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", false, "typed UAV stores of the motion format are not supported, or no memory; the motion goes as measured");
+        }
+    }
+}
+
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,
                   ID3D12Resource* const* outputs, uint32_t capacity)
 {
     const na::settings::Settings& st = na::settings::Get();
-    if (!na::settings::EffectsReady() || !st.fg_enabled.load(std::memory_order_relaxed)) {
+    if (!na::settings::EffectsReady() || !st.fg_enabled.load(std::memory_order_relaxed) || dlss::UpscalerSwitchPending()) {
         g.active.store(0, std::memory_order_release);
         return 0;
     }
@@ -688,7 +861,8 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     ++g.generate_calls;
     drain_retired_locked(false); // A74 review: what the GPU can no longer be using
     if (!list || !device || !f.color || !outputs || !capacity) { g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
-    if (!HasRuntime()) { set_reason("Frame Generation is waiting for the DLSS connection."); g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
+    const bool fsr = dlss::UsingFsr316();
+    if (!HasRuntime()) { set_reason(fsr ? "FSR Frame Generation needs a supported device and the 3.1.6 frame-generation provider." : "Frame Generation is waiting for the DLSS connection."); g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (g.latched.load(std::memory_order_acquire)) { g.skipped.fetch_add(1, std::memory_order_relaxed); return 0; }
     if (!g.device) g.device = device;
     {
@@ -717,7 +891,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         if (g.mv_size_mismatch.load(std::memory_order_acquire))
             set_reason("Frame Generation is not available in this game: its motion vectors are not at the rendering size (output-size motion vectors are not supported yet).");
         else
-            set_reason("Waiting for the game's first DLSS frame.");
+            set_reason(fsr ? "Waiting for depth and motion from the first FSR frame." : "Waiting for the game's first DLSS frame.");
         g.active.store(0, std::memory_order_release);
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         return 0;
@@ -726,7 +900,8 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         // Menus, videos, loading screens: the game did not draw through DLSS
         // for this frame, so there is no motion to interpolate with.
-        set_reason("Frame Generation is paused: the game is not drawing through DLSS right now (menus, videos).");
+        set_reason(fsr ? "Frame Generation is paused while FSR waits for a new scene frame." :
+                         "Frame Generation is paused: the game is not drawing through DLSS right now (menus, videos).");
         g.active.store(0, std::memory_order_release);
         g.need_reset = 1;
         g.last_count = 0;
@@ -746,38 +921,38 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         set_reason("Frame Generation is paused: the game's camera is not available for this frame.");
         return 0;
     }
+    if (fsr) {
+        prepare_live_motion_locked(list, f);
+        bool show = false;
+        const char* why = nullptr;
+        const bool reset = g.need_reset || g.last_in.reset;
+        auto* motion = g.mvecs ? g.mvecs : g.motion_copy.Get();
+        const bool ok = g.fsr.Record(device, list, f, g.last_in, g.depth_copy.Get(), motion,
+                                     outputs[0], reset, &show, &why);
+        g.used.reset = show ? 0u : 1u;
+        set_reason(why);
+        g.need_reset = !ok;
+        g.last_count = show ? 1u : 0u;
+        g.active.store(show ? 1u : 0u, std::memory_order_release);
+        if (ok) {
+            g.evaluates.fetch_add(1);
+            g.feat_w = f.width; g.feat_h = f.height; g.max_supported = 1;
+        }
+        if (show) g.generated.fetch_add(1);
+        else g.skipped.fetch_add(1);
+        return g.last_count;
+    }
 #if defined(NA_HAVE_NGX_SDK)
-    if (!ensure_feature_locked(list, f)) return 0;
-    if (g.feature_pending) { // created on this frame's list; the runtime needs it executed first
-        g.feature_pending = 0;
-        set_reason("Frame Generation is starting.");
-        g.skipped.fetch_add(1, std::memory_order_relaxed);
+    const FeatureNow feature = ensure_feature_locked(f);
+    if (feature != FeatureNow::Ready) {
+        if (feature == FeatureNow::Starting) { // NVIDIA is making it beside the game: this frame is shown as it is
+            set_reason("Frame Generation is starting; real frames are shown meanwhile.");
+            g.active.store(0, std::memory_order_release);
+            g.skipped.fetch_add(1, std::memory_order_relaxed);
+        }
         return 0;
     }
-    // Route B: fill "nothing known" motion, and give Frame Generation a 1-render-pixel dead zone
-    // (motion_prep.hpp). Without typed UAV stores for the motion format, the copy goes as it is.
-    g.mvecs = nullptr;
-    g.used = {};
-    if (g.last_in.camera_free && g.motion_copy) {
-        if (ID3D12Resource* old = g.prep.Filled()) {
-            const auto a = old->GetDesc(), b = g.motion_copy->GetDesc();
-            if (a.Width != b.Width || a.Height != b.Height || a.Format != b.Format) {
-                g.retired.push_back({nullptr, {g.prep.Filled(), g.prep.ForFg()}, g.generate_calls + kRetireAfter});
-                g.prep.Release();
-            }
-        }
-        if (g.prep.Record(list, g.device.Get(), g.motion_copy.Get(), g.last_in.mv_scale_x, g.last_in.mv_scale_y, 1.0f,
-                          static_cast<uint32_t>(g.generate_calls % MotionPrep::kPages))) {
-            g.mvecs = g.prep.ForFg();
-            g.used.filled = g.prep.Filled();
-            g.used.mv_scale_x = g.last_in.mv_scale_x;
-            g.used.mv_scale_y = g.last_in.mv_scale_y;
-            g.used.frame_id = f.frame_id;
-            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", true, nullptr);
-        } else {
-            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", false, "typed UAV stores of the motion format are not supported, or no memory; the motion goes as measured");
-        }
-    }
+    prepare_live_motion_locked(list, f);
     uint32_t mult = st.fg_multiplier.load(std::memory_order_relaxed);
     if (mult < 2) mult = 2;
     if (mult > 6) mult = 6;
@@ -804,10 +979,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     g.last_count = count;
     g.generated.fetch_add(count, std::memory_order_relaxed);
     g.active.store(1, std::memory_order_release);
-    char why[112];
-    snprintf(why, sizeof(why), "Frame Generation is active: %ux (%u picture%s per rendered frame%s).", count + 1, count, count == 1 ? "" : "s",
-             f.hdr ? ", HDR picture" : "");
-    set_reason(why);
+    set_reason(f.hdr ? "Frame Generation is active (HDR)." : "Frame Generation is active.");
     return count;
 #else
     (void)capacity;
@@ -830,8 +1002,8 @@ Stats GetStats()
     s.enabled = st.fg_enabled.load(std::memory_order_relaxed);
     s.active = g.active.load(std::memory_order_acquire);
     s.latched_off = g.latched.load(std::memory_order_acquire);
-    s.mode = st.fg_mode.load(std::memory_order_relaxed);
-    s.multiplier = st.fg_multiplier.load(std::memory_order_relaxed);
+    s.mode = dlss::UsingFsr316() ? 0u : st.fg_mode.load(std::memory_order_relaxed);
+    s.multiplier = dlss::UsingFsr316() ? 2u : st.fg_multiplier.load(std::memory_order_relaxed);
     s.evaluates = g.evaluates.load(std::memory_order_relaxed);
     s.generated = g.generated.load(std::memory_order_relaxed);
     s.real_frames = g.real_frames.load(std::memory_order_relaxed);
@@ -865,6 +1037,7 @@ void SetRuntimeFolder(const wchar_t* folder)
 
 RuntimeFile GetRuntimeFile()
 {
+    if (dlss::UsingFsr316()) return fsr316::GenerationFile();
     std::lock_guard<std::mutex> lock(g.file_m);
     return g.file;
 }
@@ -875,6 +1048,12 @@ bool Available(char* reason, size_t reason_size)
     reason[0] = 0;
     std::lock_guard<std::mutex> lock(g.m);
     if (g.latched.load(std::memory_order_acquire)) { strncpy_s(reason, reason_size, g.reason, _TRUNCATE); return false; }
+    if (dlss::UsingFsr316()) {
+        const bool available = dlss::Fsr316GenerationAvailable();
+        snprintf(reason, reason_size, "%s", available ? "FSR Frame Generation is available." :
+                 "FSR Frame Generation needs a supported device and the bundled 3.1.6 frame-generation provider.");
+        return available;
+    }
 #if defined(NA_HAVE_NGX_SDK)
     if (!HasRuntime()) {
         if (!check_folder_file(reason, reason_size)) return false;
@@ -888,21 +1067,42 @@ bool Available(char* reason, size_t reason_size)
 #endif
 }
 
+void SubmittedGeneration(ID3D12GraphicsCommandList* list, ID3D12Fence* fence, uint64_t value)
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    g.fsr.Submitted(list, fence, value);
+}
+
 void ResetLatch()
 {
     std::lock_guard<std::mutex> lock(g.m);
     g.latched.store(0, std::memory_order_release);
     g.need_reset = 1;
+    g.fsr.Retry();
     set_reason("Frame Generation is starting.");
+}
+
+void SetLiveChoice(uint32_t generated)
+{
+    na::settings::Settings& st = na::settings::Get();
+    if (generated > na::fglive::kMaxGeneratedThisBuild) generated = na::fglive::kMaxGeneratedThisBuild;
+    if (generated) { st.fg_mode.store(0); st.fg_multiplier.store(generated + 1); ResetLatch(); }
+    st.fg_enabled.store(generated ? 1u : 0u);
+    na::settings::Save();
+    na::eventlog::Emit("fg_live", "menu: Frame Generation %s", na::fglive::ChoiceLabel(generated));
 }
 
 void Shutdown()
 {
     std::lock_guard<std::mutex> lock(g.m);
     std::lock_guard<std::mutex> inputs(g.input_m);
+    if (!g.fsr.Shutdown()) return; // another chain may still own an FSR submission
+    ++g.epoch; // a creation still running beside the game is not taken over: its thread lets the feature go itself
     release_feature_locked();
+    if (g.made.feature) { g.retired.push_back({g.made.feature, {}, 0}); g.made = {}; } // made, never used
     drain_retired_locked(true); // the caller (presenter resize / stop) has waited for the GPU
-    if (g.params && g.rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(g.rt.destroy_parameters)(g.params);
+    if (g.params && g.making) g.orphan_params.push_back(g.params); // no second call into NVIDIA while it creates
+    else if (g.params && g.rt.destroy_parameters) reinterpret_cast<PfnDestroyParams>(g.rt.destroy_parameters)(g.params);
     g.params = nullptr;
     g.depth_copy.Reset();
     g.motion_copy.Reset();
@@ -910,10 +1110,12 @@ void Shutdown()
     g.mvecs = nullptr;
     g.used = {};
     g.recording_depth.Reset(); g.recording_motion.Reset();
-    na::vram::Set("fg_inputs", 0, "x2 is off or the picture size changed: its depth and motion copies are released");
+    na::vram::Set("fg_inputs", 0, "Frame Generation is off or the picture size changed: its depth and motion copies are released");
     for (auto& p : g.pending) p = {};
     g.ready = {};
     g.pending_count.store(0);
+    g.input_fence.Reset();
+    g.input_fence_value = 0;
     g.device.Reset();
     g.have_inputs = 0;
     g.inputs_fresh = 0;

@@ -33,6 +33,21 @@ inline constexpr uint32_t RcasStrength(uint32_t percent, bool reduced = false) {
     return reduced ? strength / 2 : strength;
 }
 
+// Both API routes already pass the effective strength, including the Referee's
+// reduced setting. Recover its nearest slider position, then map 100% to 125%
+// of the former detail drive, rounding to even when exactly halfway.
+inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
+    if (strength > kMaxRcasStrength) strength = kMaxRcasStrength;
+    const uint32_t slider = (2 * strength + 1) / 3;
+    const uint32_t steps = slider * 15;
+    const uint32_t rounded_down = steps / 8;
+    const uint32_t remainder = steps % 8;
+    return rounded_down + (remainder > 4 || (remainder == 4 && rounded_down % 2));
+}
+static_assert(ClarityDetailStrength(0) == 0);
+static_assert(ClarityDetailStrength(RcasStrength(75)) == 141);
+static_assert(ClarityDetailStrength(RcasStrength(100)) == 188);
+
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
 inline constexpr uint32_t kObjectFlowLoosen = 50;
 
@@ -99,7 +114,8 @@ struct Settings {
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
-    std::atomic<uint32_t> j2_jitter_r2{0}; // jitter sequence: 0 Halton 2,3 (default), 1 R2; [j2] jitter_sequence; live
+    std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
+    std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2 (default, Cort 2026-12-01), 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.
     std::atomic<uint32_t> j2_fold_mode{0};
@@ -190,6 +206,9 @@ struct Settings {
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
     std::atomic<uint32_t> fg_preset{1}; // NVIDIA driver-profile request: A=1 (default), B=2, C=3; restart after change
     std::atomic<uint32_t> fg_multiplier{2};
+    // Route B "Frame Gen Models" (Cort 2026-12-01): 0 = not chosen (NVIDIA's own default model), 2 = Quality
+    // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
+    std::atomic<uint32_t> fg_model{0};
     std::atomic<uint32_t> fg_target_fps{0};
     // Route B live x2: Astra's still-area steadying on the generated picture (fg/steady_pass.hpp).
     // 1 On (default), 0 Off. Remembered per game under [fg_steady_games] <game key>; applies live.
@@ -206,6 +225,7 @@ struct Settings {
     //  frames: generated frames per real frame (1 = 2x ... 5 = 6x); 0 = the game's
     std::atomic<uint32_t> native_fg_mode{0};
     std::atomic<uint32_t> native_fg_frames{0};
+    std::atomic<uint32_t> nr_style{0}; // user choice under More, zero-based
 };
 
 Settings& Get();
@@ -217,7 +237,7 @@ constexpr int32_t LevelLodBiasX100(uint32_t level) { return level == 1 ? -158 : 
 inline int32_t LodBiasX100(const Settings& s, uint32_t level)
 {
     const int32_t c = s.j2_texture_detail_x100.load(std::memory_order_relaxed);
-    return c > 0 ? LevelLodBiasX100(level) : (c < -225 ? -225 : c);
+    return c > 0 ? LevelLodBiasX100(level) : (c < -300 ? -300 : c); // a hand-picked total: 0 to -3.00
 }
 // For the level on screen now.
 inline int32_t LodBiasX100(const Settings& s) { return LodBiasX100(s, s.j2_level_shown.load(std::memory_order_relaxed)); }

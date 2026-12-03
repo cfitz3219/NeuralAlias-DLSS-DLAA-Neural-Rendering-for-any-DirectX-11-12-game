@@ -2,7 +2,7 @@
 // decisions, kept apart from D3D12 so the host tests can check them.
 //
 //  - The menu choice: how many pictures are generated per rendered frame, remembered per game.
-//    It is a count, not an on/off switch (this build offers Off and x2 only).
+//    It is a count, not an on/off switch (this build offers Off, x2 and x3).
 //  - Who presents: the game's own thread (Frame Generation Off, exactly one picture per Present)
 //    or the presenter's thread (pictures paced across the frame interval).
 //  - The pacing plan: when each picture of one rendered frame is shown.
@@ -10,6 +10,7 @@
 //    of blended, depth-less draws ends right before the one draw into the shown buffer.
 #pragma once
 
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -17,9 +18,23 @@
 namespace na::fglive {
 
 // ---- The menu choice -------------------------------------------------------------------------
-// Generated pictures per rendered frame this build offers at most (x2). The count stays a value
-// so x3 and Dynamic can be added without changing what is stored.
-constexpr uint32_t kMaxGeneratedThisBuild = 1;
+// Generated pictures per rendered frame this build offers at most (x3: two generated pictures). The
+// count stays a value so x4 and Dynamic can be added without changing what is stored. What a card
+// can really do is NVIDIA's answer (its maximum count); the menu greys a choice above it.
+constexpr uint32_t kMaxGeneratedThisBuild = 2;
+// The menu's choices: Off, x2 ... up to the build's limit.
+constexpr uint32_t kChoices = kMaxGeneratedThisBuild + 1;
+// A choice can be picked when the build offers it and the card's own maximum (0 = not known yet,
+// before NVIDIA's feature was first made) does not rule it out.
+inline bool ChoiceOffered(uint32_t generated, uint32_t card_max_generated)
+{
+    if (generated > kMaxGeneratedThisBuild) return false;
+    return generated == 0 || card_max_generated == 0 || generated <= card_max_generated;
+}
+// The presenter keeps one picture per generated frame of the chosen count. Another count than it
+// holds means its textures are made again (while real frames only are shown): no memory is kept
+// for a count that is not chosen.
+inline bool TexturesNeedRemake(uint32_t wanted, uint32_t held) { return held != 0 && wanted != held; }
 
 // Stored per game as the shown multiplier: 0 = Off, 2 = x2, 3 = x3 ... (1 is read as Off).
 inline uint32_t GeneratedFromStored(uint32_t stored, uint32_t max_generated = kMaxGeneratedThisBuild)
@@ -39,6 +54,39 @@ inline const char* ChoiceLabel(uint32_t generated)
     case 3: return "x4";
     default: return "x?";
     }
+}
+
+// ---- The model choice ("Frame Gen Models: Fast | Quality") -------------------------------------
+// NVIDIA's Frame Generation has lettered models. Cort's mapping (2026-12-01): Quality = model B,
+// Fast = model C. The stored value is NVIDIA's own number for the letter (B = 2, C = 3), 0 = not
+// chosen: NVIDIA's default model is used and nothing is asked of it.
+constexpr uint32_t kModelNotChosen = 0, kModelQuality = 2, kModelFast = 3;
+inline uint32_t ModelFromStored(uint32_t stored) { return stored == kModelQuality || stored == kModelFast ? stored : kModelNotChosen; }
+inline const char* ModelLabel(uint32_t model) { return model == kModelFast ? "Fast" : model == kModelQuality ? "Quality" : "NVIDIA default"; }
+inline char ModelLetter(uint32_t model) { return model == kModelFast ? 'C' : model == kModelQuality ? 'B' : '-'; }
+// Cort's rule (2026-12-01): turning x2 or x3 on selects Fast by itself when no model was chosen yet for
+// this game. A model the player chose stays. Returns the model to ask for, or kModelNotChosen = ask nothing.
+inline uint32_t ModelToAskWhenTurnedOn(uint32_t generated, uint32_t stored_model, bool nvidia_family)
+{
+    return generated > 0 && nvidia_family && ModelFromStored(stored_model) == kModelNotChosen ? kModelFast : kModelNotChosen;
+}
+// A model change is applied with no restart: once the request is stored, NVIDIA's feature is made
+// again while real frames only are shown. Nothing is remade when the store failed (the old model
+// keeps running and the menu says why) or while the store is still being written.
+enum class ModelStep { Wait, Remake, Drop };
+inline ModelStep NextModelStep(bool store_pending, bool store_ok) { return store_pending ? ModelStep::Wait : store_ok ? ModelStep::Remake : ModelStep::Drop; }
+// What the menu and the log may say about a model change (Sol's audit 2026-12-03: "applied" was said the moment the
+// request was stored and the old feature released, before the replacement had made one picture). A stored request
+// is its own state; "applied" is said only once the replacement has generated a picture, or when Frame Generation
+// is off and nothing is waiting to be made (the next start uses the request).
+constexpr uint32_t kModelStateNone = 0, kModelStateChanging = 1, kModelStateApplied = 2, kModelStateRefused = 3, kModelStateStored = 4;
+inline uint32_t ModelStateOnceStored(bool fg_enabled) { return fg_enabled ? kModelStateStored : kModelStateApplied; }
+// Each frame while a request is stored. generated_now / generated_then: pictures generated in total, now and when
+// the request was stored.
+inline uint32_t NextModelState(uint32_t state, bool fg_enabled, uint64_t generated_now, uint64_t generated_then)
+{
+    if (state != kModelStateStored) return state;
+    return generated_now > generated_then || !fg_enabled ? kModelStateApplied : kModelStateStored;
 }
 
 // ---- Who presents ----------------------------------------------------------------------------
@@ -93,6 +141,10 @@ struct Sheet {
     uint64_t sheet = 0;
     uint32_t run = 0, other = 0;
     size_t final_op = 0; // index of the draw into the shown buffer
+    // For hudfree/sheet-after-scene (the sheet also carries the scene):
+    size_t run_start = 0;        // index of the first interface draw of the run that ends at the final draw
+    uint32_t other_after = 0;    // non-interface writes to the sheet after run_start (a copy or compute pass inside the run)
+    bool edge_visible = false;   // the run's start can be seen from draws alone in its recording (see LearnSheet)
 };
 inline const char* SheetWhy(SheetVerdict v)
 {
@@ -129,15 +181,36 @@ Sheet LearnSheet(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t show
         const auto& o = op.out[0];
         if (!r.sheet) {
             if (!op.blend || op.depth || o.id == shown || o.w != shown_w || o.h != shown_h) break;
-            r.sheet = o.id; r.run = 1; continue;
+            r.sheet = o.id; r.run = 1; r.run_start = i; continue;
         }
-        if (o.id == r.sheet && op.blend && !op.depth) { ++r.run; continue; }
+        if (o.id == r.sheet && op.blend && !op.depth) { ++r.run; r.run_start = i; continue; }
         break;
     }
     if (!r.sheet) { r.verdict = SheetVerdict::NoRun; return r; }
-    for (const auto& op : ops)
+    for (size_t i = 0; i < n; ++i) {
+        const auto& op = ops[i];
         for (const auto& o : op.out)
-            if (o.id == r.sheet && !(op.blend && !op.depth)) ++r.other;
+            if (o.id == r.sheet && !(op.blend && !op.depth)) { ++r.other; if (i > r.run_start) ++r.other_after; }
+    }
+    {   // The run's start as the live hooks see it: they see draws, not copies or compute passes, and take
+        // the copy when an interface-like draw follows a draw that was not one (or is the first in its
+        // recording). A copy or compute pass into the sheet right before the run is only missed when the
+        // last DRAW into the sheet before it, in the run's own recording, was interface-like too.
+        r.edge_visible = true;
+        bool unseen_write = false;
+        const auto& first = ops[r.run_start];
+        for (size_t i = r.run_start; i-- > 0;) {
+            const auto& op = ops[i];
+            bool writes = false;
+            for (const auto& o : op.out) if (o.id == r.sheet) writes = true;
+            if (!writes) continue;
+            const bool is_draw = !op.compute && !op.transfer && !op.out.empty() && op.out[0].id == r.sheet;
+            if (!is_draw) { unseen_write = true; continue; }
+            if (op.list != first.list || op.recording != first.recording) break;
+            if (unseen_write && op.blend && !op.depth) r.edge_visible = false;
+            break;
+        }
+    }
     if (r.run < min_run) { r.verdict = SheetVerdict::ShortRun; return r; }
     if (r.other) { r.verdict = SheetVerdict::OtherWrites; return r; }
     r.verdict = SheetVerdict::Found;
@@ -218,15 +291,34 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
 
 // Which HUD-free variant a traced frame supports (docs/VARIANTS.md names): the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
-enum class HudVariant { None, SheetRedraw, Snapshot };
+enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
 inline const char* HudVariantName(HudVariant v)
 {
     return v == HudVariant::SheetRedraw ? "hudfree/sheet-redraw: the HUD-free picture by running the game's final draw again (separate HUD sheet)"
          : v == HudVariant::Snapshot    ? "hudfree/snapshot-before-interface: the HUD-free picture copied just before the first interface draw (interface on the shown picture)"
+         : v == HudVariant::SheetAfterScene ? "hudfree/sheet-after-scene: the final draw run again without the interface (interface drawn over the scene in one picture)"
                                         : "none: HUD not separable, real frames only";
 }
 // VARIANT: hudfree/sheet-redraw
 // VARIANT: hudfree/snapshot-before-interface
+// VARIANT: hudfree/sheet-after-scene
+// The third shape: the game finishes its scene INTO a screen-size picture, draws the interface over it there, and
+// one draw then carries that picture to the shown one. LearnSheet names that picture and refuses it (OtherWrites)
+// because the scene is in it too. It still separates: the picture is copied at the START of the interface run
+// (whenever an interface-like draw follows a write that is not one, the copy is taken again, so the last copy
+// before the final draw is the scene alone), and the final draw is run again with that copy, as sheet-redraw does.
+// Refused when something that is not an interface draw writes the picture inside the run (the copy would miss it).
+// Whether the run really was an interface is then judged on the picture (CoverJudge below).
+inline bool SheetAfterSceneFits(const Sheet& s, uint32_t min_run = 4)
+{
+    return s.verdict == SheetVerdict::OtherWrites && s.sheet && s.run >= min_run && s.other_after == 0;
+}
+inline const char* SheetAfterSceneWhy(const Sheet& s, uint32_t min_run = 4)
+{
+    if (SheetAfterSceneFits(s, min_run)) return "interface drawn over the scene in one picture: it is copied where the interface starts, and the final draw is run again with that copy";
+    if (s.verdict != SheetVerdict::OtherWrites) return "no picture that holds both the scene and a closing run of interface draws";
+    return "a copy or compute pass writes the picture in the middle of its interface draws";
+}
 template <class Ops>
 HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t shown_h, Sheet* sheet, Snapshot* snap)
 {
@@ -235,7 +327,186 @@ HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, ui
     if (a.verdict == SheetVerdict::Found) return HudVariant::SheetRedraw;
     const Snapshot b = LearnSnapshot(ops, shown);
     if (snap) *snap = b;
-    return b.verdict == SnapshotVerdict::Found ? HudVariant::Snapshot : HudVariant::None;
+    if (b.verdict == SnapshotVerdict::Found) return HudVariant::Snapshot;
+    return SheetAfterSceneFits(a) ? HudVariant::SheetAfterScene : HudVariant::None;
+}
+
+// The start of an interface run, as the live hooks follow it draw by draw (both APIs): true when this
+// interface-like draw into the sheet follows a write that was not one (or is the first seen).
+struct RunEdge {
+    bool other = true;
+    bool Draw(bool interface_like) { const bool edge = interface_like && other; other = !interface_like; return edge; }
+    void Other() { other = true; }
+    void Reset() { other = true; }
+};
+constexpr uint32_t kMaxRunCopies = 8; // copies of the sheet in one frame (one recording on DX12); more is not an interface layout
+
+// The judgement on the picture for hudfree/sheet-after-scene. The shape alone cannot tell an interface from a
+// closing run of full-screen passes (grain, a fade, a colour pass). The picture can: what is separated as
+// "interface" is every pixel where the HUD-free picture differs from the real one, and an interface leaves most of
+// the screen alone. When the separated layer covers more than half the screen for `need` judged frames in a row,
+// the generated pictures would only repeat the real ones, so the variant is dropped for this game (looked for
+// again later: a full-screen map or pause screen ends).
+//
+// How much of the screen an interface may cover is not the same for every game (2026-12-03, games not seen yet:
+// cards, management and map games keep panels over half the screen all the time, and a fixed "half the screen"
+// would drop the variant there for good). The Referee measures how much of the screen stays exactly as it was
+// while the picture under it changes (core/referee_kind.hpp, the interface number; read from
+// core/referee_belief.hpp). That share is real interface by what it does on the screen, so the limit is raised
+// to it plus a margin. It is never lowered: without the Referee's number the fixed limit stands. A layer that
+// is not an interface (grain, a tint, a colour pass) changes with the picture under it, is not counted by the
+// Referee, and is still refused.
+inline float CoverLimit(float fixed_limit, float screen_static, float margin = .15f, float most = .90f)
+{
+    if (!(screen_static >= 0.f)) return fixed_limit; // not measured
+    const float explained = screen_static + margin;
+    return explained <= fixed_limit ? fixed_limit : explained < most ? explained : most;
+}
+struct CoverJudge {
+    uint32_t over = 0, need = 90;
+    uint64_t judged = 0, dropped = 0;
+    float last_share = 0.f;
+    float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
+    // `interface_px` of `total_px` over the frames judged since the last call. True: drop the variant now.
+    bool Feed(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    {
+        if (!total_px || !frames) return false;
+        last_share = float(double(interface_px) / double(total_px));
+        judged += frames;
+        if (last_share <= limit) { over = 0; return false; }
+        over += frames;
+        if (over < need) return false;
+        over = 0; ++dropped;
+        return true;
+    }
+    void Reset() { over = 0; }
+};
+
+// What the judgement on the picture answers for a frame's generated pictures.
+constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
+
+// Where inside the interface run the copy belongs (hudfree/sheet-after-scene). Games draw more than the HUD in
+// that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
+// Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
+// hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
+// The copy may instead be taken after the first `skip` draws of the run, and the picture says which skip is
+// right: the share separated as interface can only fall as skip grows, so the smallest skip whose share is at or
+// under `limit` is found by halving (about log2(run) trials). While it is searched for no generated picture is
+// shown (Hold). No skip short of the whole run fits: the run is not an interface at all (Fail).
+struct SplitSearch {
+    enum class State : uint8_t { Trying, Settled, Failed };
+    enum class Step : uint8_t { Hold, Show, Fail };
+    State state = State::Trying;
+    uint32_t run = 0, lo = 0, hi = 0, skip = 0;
+    uint32_t settle = 12, sample = 24;   // judged frames passed over after a change (the counts arrive a few frames late), then averaged
+    float limit = 0.25f;
+    uint32_t waited = 0, frames = 0, trials = 0;
+    double px = 0, total = 0;
+    float last_share = 0.f;
+    // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
+    // needs one mark).
+    void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
+    {
+        *this = SplitSearch{};
+        run = run_draws; hi = run_draws;
+        skip = first_skip < run_draws ? first_skip : 0;
+        limit = share_limit;
+    }
+    // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
+    Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
+    {
+        if (decided) *decided = false;
+        if (state == State::Settled) return Step::Show;
+        if (state == State::Failed) return Step::Fail;
+        if (!total_px || !judged) return Step::Hold;
+        if (waited < settle) { waited += judged; return Step::Hold; }
+        px += double(interface_px); total += double(total_px); frames += judged;
+        if (frames < sample) return Step::Hold;
+        last_share = float(px / total);
+        ++trials;
+        if (decided) *decided = true;
+        if (last_share > limit) lo = skip + 1; else hi = skip;
+        waited = frames = 0; px = total = 0;
+        if (lo >= hi) {
+            skip = lo;
+            state = skip >= run ? State::Failed : State::Settled;
+            return state == State::Settled ? Step::Show : Step::Fail;
+        }
+        skip = lo + (hi - lo) / 2;
+        return Step::Hold;
+    }
+};
+// The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
+struct StreakCopy {
+    uint32_t seen = 0;
+    void Begin() { seen = 0; }
+    bool Draw(uint32_t skip) { return seen++ == skip; }
+};
+
+// ---- The end of the frame in words (log) -----------------------------------------------------
+// When no variant fits, the log must show the shape that did not fit, or the next variant is a
+// guess. ShapeSheet: every write to the candidate sheet, sorted by kind and by where it falls
+// against the run of interface-like draws that ends before the final draw. ShapeTail: the last
+// `count` operations that write a picture, oldest first, one token each:
+//   D draw, C copy, K compute; target S = the shown picture, T = the sheet, else its size;
+//   b1 blended, z1 depth test on.   e.g.  "D T b1 z0"
+template <class Ops>
+int ShapeSheet(const Ops& ops, const Sheet& s, uint64_t shown, char* out, size_t cap)
+{
+    if (!s.sheet) return std::snprintf(out, cap, "no candidate sheet (final_op=%zu of %zu)", s.final_op, ops.size());
+    size_t run_start = s.final_op;
+    {
+        uint32_t left = s.run;
+        for (size_t i = s.final_op; i-- > 0 && left;) {
+            const auto& op = ops[i];
+            if (op.compute || op.transfer || op.out.empty() || op.out[0].id != s.sheet) continue;
+            run_start = i; --left;
+        }
+    }
+    uint32_t hud = 0, opaque = 0, depth = 0, copies = 0, computes = 0, extra = 0, switches = 0, after = 0, w = 0, h = 0;
+    size_t first = ops.size(), last_other = ops.size();
+    bool previous_other = true;
+    for (size_t i = 0; i < ops.size(); ++i) {
+        const auto& op = ops[i];
+        bool writes = false, first_out = false;
+        for (size_t k = 0; k < op.out.size(); ++k) if (op.out[k].id == s.sheet) { writes = true; first_out = k == 0; if (op.out[k].w) { w = op.out[k].w; h = op.out[k].h; } }
+        if (!writes) continue;
+        if (first == ops.size()) first = i;
+        const bool interface_like = !op.compute && !op.transfer && first_out && op.blend && !op.depth;
+        if (interface_like) { ++hud; if (previous_other) ++switches; }
+        else {
+            if (op.transfer) ++copies; else if (op.compute) ++computes; else if (!first_out) ++extra; else if (op.depth) ++depth; else ++opaque;
+            last_other = i;
+            if (i > run_start) ++after;
+        }
+        previous_other = !interface_like;
+    }
+    bool final_reads_only = true; // the final draw's first output is the shown picture
+    if (s.final_op < ops.size() && (ops[s.final_op].out.empty() || ops[s.final_op].out[0].id != shown)) final_reads_only = false;
+    return std::snprintf(out, cap,
+        "sheet=%ux%u writes{interface_like=%u opaque_draws=%u depth_draws=%u copies=%u computes=%u as_second_target=%u} order{first=%zu last_other=%zu run_start=%zu run=%u final=%zu ops=%zu} "
+        "other_after_run_start=%u interface_runs=%u final{blend=%d depth=%d to_shown=%d}",
+        w, h, hud, opaque, depth, copies, computes, extra, first, last_other == ops.size() ? size_t(0) : last_other, run_start, s.run, s.final_op, ops.size(),
+        after, switches, s.final_op < ops.size() ? int(ops[s.final_op].blend) : -1, s.final_op < ops.size() ? int(ops[s.final_op].depth) : -1, int(final_reads_only));
+}
+template <class Ops>
+int ShapeTail(const Ops& ops, uint64_t shown, uint64_t sheet, size_t count, char* out, size_t cap)
+{
+    if (!cap) return 0;
+    out[0] = 0;
+    size_t start = ops.size(), seen = 0;
+    for (size_t i = ops.size(); i-- > 0 && seen < count;) if (!ops[i].out.empty()) { start = i; ++seen; }
+    int n = 0;
+    for (size_t i = start; i < ops.size() && n >= 0 && size_t(n) + 24 < cap; ++i) {
+        const auto& op = ops[i];
+        if (op.out.empty()) continue;
+        const auto& o = op.out[0];
+        const char kind = op.transfer ? 'C' : op.compute ? 'K' : 'D';
+        if (o.id == shown) n += std::snprintf(out + n, cap - size_t(n), "%c S b%d z%d | ", kind, int(op.blend), int(op.depth));
+        else if (sheet && o.id == sheet) n += std::snprintf(out + n, cap - size_t(n), "%c T b%d z%d | ", kind, int(op.blend), int(op.depth));
+        else n += std::snprintf(out + n, cap - size_t(n), "%c %ux%u b%d z%d | ", kind, o.w, o.h, int(op.blend), int(op.depth));
+    }
+    return n;
 }
 
 // ---- The sheet's state at the final draw -----------------------------------------------------
