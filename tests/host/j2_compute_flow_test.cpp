@@ -542,6 +542,79 @@ int main(int argc,char** argv){
             }
         }
     }
+    // Fast forward motion (a racer, a flight low over ground): ground under a flat sky rushes at the camera and streams
+    // outward from the horizon's middle. A stand-in to say WHERE measuring stops as the speed grows: the search, the
+    // samples the fit is made of, the fit's agreement, or a scene cut. `most` is the movement at the picture's lower
+    // corners in pixels a frame; every pixel's true movement is known exactly. Reported, not yet judged.
+    if(!large) {
+        const float cx=.5f*w,cy=.4f*h,focal=float(w);
+        const auto ground=[&](float x,float y,float pos,float& X,float& Z){const float z=focal/(y-cy);X=(x-cx)*z/focal;Z=z+pos;return z;};
+        auto forward_depth=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+        {auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);float* fd=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&fd));
+         for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){const float yy=float(y)+.5f;fd[y*w+x]=yy<=cy+1.f?1.f:1.f-(std::min)(.16f*(yy-cy)/focal,.05f);} // nearness .16 / z; the sky at the far end
+         up->Unmap(0,nullptr);D3D12_TEXTURE_COPY_LOCATION a{},b{};
+         a.pResource=up.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R32_FLOAT,w,h,1,w*4};
+         b.pResource=forward_depth.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+         auto bar=test::Transition(forward_depth.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);}
+        const auto forward_image=[&](float pos){
+            auto tex=test::CreateTexture(d.device.Get(),w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+            auto up=test::CreateBuffer(d.device.Get(),w*h*4,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+            unsigned* px=nullptr;up->Map(0,nullptr,reinterpret_cast<void**>(&px));
+            for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+                unsigned v=150; // the sky: one grey
+                const float yy=float(y)+.5f;
+                if(yy>cy+1.f){float X,Z;ground(float(x)+.5f,yy,pos,X,Z);
+                    const float t=.5f+.2f*std::sin(3.1f*X)*std::sin(2.7f*Z)+.15f*std::sin(11.f*X+1.3f)*std::sin(9.4f*Z)+.1f*std::sin(37.f*X)*std::cos(31.f*Z);
+                    v=unsigned(std::lround(255.f*t));}
+                px[y*w+x]=0xff000000u|v*0x010101u;
+            }
+            up->Unmap(0,nullptr);D3D12_TEXTURE_COPY_LOCATION a{},b{};
+            a.pResource=up.Get();a.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;a.PlacedFootprint.Footprint={DXGI_FORMAT_R8G8B8A8_UNORM,w,h,1,w*4};
+            b.pResource=tex.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
+            auto bar=test::Transition(tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);return tex;
+        };
+        const float corner=std::hypot(.5f*w,float(h)-cy),nearest=focal/(float(h)-cy);
+        unsigned turn=0;
+        for(const float most:{8.f,16.f,32.f,64.f,128.f}) {
+            ++turn;
+            const float speed=nearest*most/(corner-most); // the corner moves corner * speed / (nearest + speed)
+            const auto cuts_before=cf::GetStats().total_cuts;
+            for(unsigned i=0;i<4;++i){
+                auto scene=forward_image(speed*float(i));
+                cf::Frame tf;tf.total=true;tf.frame=9000+turn*100+i;tf.previous=i?tf.frame-1:0;tf.generation=300+turn;tf.source_generation=300+turn;
+                tf.raster_sample=tf.raster_confirmed=true;tf.last_reset_frame=9000+turn*100;
+                cf::Tier3 total_tier;auto ticket=cf::Record(l.list.Get(),d.queue.Get(),scene.Get(),forward_depth.Get(),independent,tf,total_tier);
+                REQUIRE(ticket.context);
+                if(i){
+                    REQUIRE(total_tier.total && total_tier.total_valid);
+                    independent.tier1_motion=total_tier.total;independent.tier1_valid=total_tier.total_valid;independent.tier1_valid_flag=true;
+                    na::motion::gpu::Outputs mo{motion.Get(),provenance.Get(),nullptr,w,h};REQUIRE(arbiter.Dispatch(l.list.Get(),independent,mo,0));
+                    copy(motion.Get(),DXGI_FORMAT_R32G32_FLOAT,w*8,read.Get());copy(provenance.Get(),DXGI_FORMAT_R8_UINT,prov_stride,read_prov.Get());
+                }
+                execute();cf::Committed(ticket);reset();
+                if(i!=3)continue;
+                float* mv=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&mv))));
+                REQUIRE(SUCCEEDED(read_prov->Map(0,nullptr,reinterpret_cast<void**>(&tags))));
+                // By how fast the place truly moves: under 8, 8 to 32, over 32 px. Right: within half a pixel or 5% of its movement.
+                unsigned all[3]{},given[3]{},right[3]{};double off[3]{};
+                for(unsigned y=unsigned(cy)+12;y<h-16;++y)for(unsigned x=16;x<w-16;++x){const size_t k=size_t(y)*w+x;
+                    float X,Z;const float z=ground(float(x)+.5f,float(y)+.5f,0.f,X,Z),shrink=z/(z+speed);
+                    const float tx=(float(x)+.5f-cx)*(shrink-1.f),ty=(float(y)+.5f-cy)*(shrink-1.f),size=std::hypot(tx,ty);
+                    const int bin=size<8.f?0:size<32.f?1:2;++all[bin];
+                    if(tags[size_t(y)*prov_stride+x]==na::motion::NA_MOTION_INVALID)continue;
+                    const float e=std::hypot(mv[k*2]-tx,mv[k*2+1]-ty);++given[bin];off[bin]+=e;right[bin]+=e<=(std::max)(.5f,.05f*size);}
+                read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
+                const auto fs=cf::GetStats();
+                std::printf("fast forward, corners moving %.0f px a frame: fit valid=%d samples=%.0f agree=%.0f not_a_camera=%u regions contradicting=%u speaking=%u cuts in these pairs=%llu | "
+                            "last pair's pixels: measured=%llu not known=%llu following the screen=%llu\n",
+                            most,fs.screen_last_valid?1:0,fs.screen_samples,fs.screen_agree,fs.screen_not_one,fs.screen_tiles_out,fs.screen_tiles_speak,(unsigned long long)(fs.total_cuts-cuts_before),
+                            (unsigned long long)fs.accepted,(unsigned long long)fs.rejected_invalid,(unsigned long long)fs.rejected_image);
+                const char* names[3]={"under 8 px","8 to 32 px","over 32 px"};
+                for(int bin=0;bin<3;++bin)if(all[bin])std::printf("    places truly moving %s: %u, given a movement %u, right %u (%.1f%%), mean %.3f px off\n",names[bin],all[bin],given[bin],right[bin],
+                                                                 100.*right[bin]/all[bin],given[bin]?off[bin]/given[bin]:0.);
+            }
+        }
+    }
     cf::Reset();CHECK(d.device->GetDeviceRemovedReason()==S_OK);execute();
     if(info){unsigned errors=0;for(UINT64 i=0;i<info->GetNumStoredMessages();++i){
         SIZE_T bytes=0;info->GetMessage(i,nullptr,&bytes);std::vector<uint8_t> data(bytes);auto* message=reinterpret_cast<D3D12_MESSAGE*>(data.data());
