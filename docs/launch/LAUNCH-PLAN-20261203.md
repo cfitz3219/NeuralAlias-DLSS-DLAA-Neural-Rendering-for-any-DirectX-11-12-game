@@ -10,14 +10,14 @@ TRY (find, trust, install in 2 minutes) · TELL (one-click bug report with logs)
 1. The repo is public today with no LICENSE file: anyone can read COMMS/worklogs; nobody may legally reuse the code.
 2. Moving files into an archive does not hide them: every old commit still shows them. Plan: fresh public repo, old one private.
 3. NVIDIA DLSS terms (RTX SDKs License Jan 2023, NGX EULA): ship nvngx_dlss.dll only inside an application with material extra function, never stand-alone, never under an open-source license; attribute NVIDIA in the About screen; no NVIDIA marks without approval; notify NVIDIA before release. Nexus once pulled mods over the "stand-alone" clause; a moderator later said NVIDIA is fine with mods. Get it in writing.
-4. RCAS is AMD MIT code: if any remains in the build, AMD's copyright line must stay in THIRD-PARTY-NOTICES (only there).
+4. Player logs (written on the player's PC while a game runs) are not construction notes: they stay in the program so the Report a Bug button can send them.
 5. An unsigned dxgi.dll beside a game trips Defender/SmartScreen: sign releases (SignPath free for OSS, or Microsoft signing ~$10/mo), publish SHA-256 + VirusTotal link.
 6. Logs contain `C:\Users\<name>`: the bug button must scrub paths and show what is sent. 40 repo files carry Cort's own user path.
 
 ## Stages (in order)
 0. **Gate:** Cort says stable.
-1. **Clean house.** `Construction History.7z` (AES-256, passcode held only by Cort) with all notes + a `git bundle` of every branch. Old repo goes private and stays. New public repo "NeuralAlias" with only what builds/runs + new docs. Remove Fable/Opus/Astra/Sol/Claude names (now: Astra 193 files, Opus 79, Fable 65, Claude 64, Sol 33; 103 are src/tests, mostly comments) and RCAS (24 files) everywhere; credit all in CONTRIBUTORS.md (Terra included). Rename RCAS-named settings with a silent read of the old key. Rewrite the stale README (still says "Milestone 1"). Trim repeated text. New files: LICENSE, CONTRIBUTORS, THIRD-PARTY-NOTICES, PRIVACY, .github/FUNDING.yml, issue templates.
-2. **Legal & safety.** MIT recommended for our code. NVIDIA notice email. AMD/Intel/Microsoft notices. Cort's approved three install notes word for word everywhere. Name/trademark check and handle grab on one day.
+1. **Clean house.** `Construction History.7z` (AES-256, passcode held only by Cort) with all notes + a `git bundle` of every branch. Old repo goes private and stays. New public repo "NeuralAlias" with only what builds/runs + new docs. Remove Fable/Opus/Astra/Sol/Claude names (now: Astra 193 files, Opus 79, Fable 65, Claude 64, Sol 33; 103 are src/tests, mostly comments) everywhere; credit all in CONTRIBUTORS.md (Terra included; no AMD). Rename the old sharpener's leftover internal names (silent read of the old setting key). Remove the retired contact-shadow effect, its files and credits. Rewrite the stale README (still says "Milestone 1"). Trim repeated text. New files: LICENSE, CONTRIBUTORS, THIRD-PARTY-NOTICES, PRIVACY, .github/FUNDING.yml, issue templates.
+2. **Legal & safety.** **MIT license (decided by Cort 2026-12-03).** NVIDIA notice email. Third-party copyright lines (FSR 3.1, optical flow, allocator, Detours) in THIRD-PARTY-NOTICES only, as their licenses require. Cort's approved three install notes word for word everywhere. Name/trademark check and handle grab on one day.
 3. **Docs, with a brag rule.** Every writer leads with what NeuralAlias does that nothing else does; one short limits section near the end; every boast has a picture; "first"/"only" where true; no hedging in headlines; never criticise other tools' makers. Pages: README, How it works (illustrated, **with a paragraph on how we built our own NeuralAlias Sharpening**, Cort 2026-12-03 07:58Z; draft in the visual plan, needs a three-way picture: none / typical sharpener / ours), Games & status (community-editable), FAQ, Limits, Changelog. Comparison table vs OptiScaler, DLSS Enabler, Lossless Scaling (each cell verified before publishing).
 4. **Two buttons** (glass menu, both APIs, no restart, one package, Cort tests):
    - **Report a Bug**: Home menu + installer + offer after a crash. Auto-attaches every log we write today plus settings, build hash, GPU, driver, Windows. Optional screenshot. Path scrub + "see exactly what is sent". Email field optional, labelled "Only needed if you want a direct reply and a fix." Destination: Sentry free tier or our own small relay (Cloudflare Worker -> private GitHub issue). "Suggest an idea" tab, same window.
@@ -29,4 +29,7 @@ TRY (find, trust, install in 2 minutes) · TELL (one-click bug report with logs)
 9. **Grow.** Monthly update, players vote the next game, "Found by" credits.
 
 ## Decisions for Cort (my pick first)
-Fresh repo vs history rewrite (fresh) · MIT vs GPL-3 vs all-rights-reserved (MIT) · Ko-fi + Sponsors (yes) · repo private until launch (yes, now).
+Fresh repo vs history rewrite (fresh) · License: MIT (decided) · Ko-fi + Sponsors (yes) · repo private until launch (yes, now).
+
+## Reddit post template
+In the visual plan (section "One Reddit post for every game community"): one post, swap game, pictures and numbers per community.

@@ -54,8 +54,8 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 
 Run `./build.ps1` in PowerShell with Visual Studio 2022 or newer and CMake. NVIDIA SDK headers are not stored in this repository; see [third_party/README.md](third_party/README.md) for what to download and where it goes.
 
-## Credits and licences
+## Licences
 
-NeuralAlias uses NVIDIA DLSS and Streamline, AMD FidelityFX, Intel XeGTAO, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12 Memory Allocator and MinHook. Each keeps its own licence, listed in [third_party/README.md](third_party/README.md). The Poise interface font is based on Jost and released under the SIL Open Font License.
+NeuralAlias uses NVIDIA DLSS and Streamline, AMD FidelityFX, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12 Memory Allocator and MinHook. Each keeps its own licence, listed in [third_party/README.md](third_party/README.md). The Poise interface font is based on Jost and released under the SIL Open Font License.
 
 NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. NeuralAlias is an independent project and is not affiliated with or endorsed by NVIDIA or AMD.

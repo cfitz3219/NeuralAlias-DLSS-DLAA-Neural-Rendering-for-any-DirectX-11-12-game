@@ -190,7 +190,7 @@ footer a{color:var(--faint)}
   <div style="display:flex;flex-direction:column;gap:16px">
     <span class="eyebrow">Plan for after the program is stable · draft 2, with Terra's audit · 3 Dec 2026</span>
     <h1>Taking NeuralAlias public</h1>
-    <p class="lead">Clean the house, tell the story, put two buttons in the menu, recruit testers, then launch where PC players already look for upscaler mods. Nothing here runs until you say the program is stable.</p>
+    <p class="lead">DLSS and DLAA, AMD FSR 3.1, DLSS 5 Neural Rendering and Frame Generation for games that never had them. Clean the house, tell the story, put two buttons in the menu, recruit testers, then launch where PC players already look for upscaler mods. Nothing here runs until you say the program is stable.</p>
   </div>
   <aside class="glass hero-side">
     <span class="eyebrow">The four goals</span>
@@ -211,9 +211,23 @@ footer a{color:var(--faint)}
     <li><div class="dot">3</div><div><b>Docs &amp; brag sheet</b><small>how, why, what's best</small></div></li>
     <li><div class="dot">4</div><div><b>Two buttons</b><small>Report a Bug · Support</small></div></li>
     <li><div class="dot">5</div><div><b>Closed beta</b><small>30–50 testers</small></div></li>
-    <li class="launch"><div class="dot">6</div><div><b>Launch day</b><small>Nexus, GitHub, Reddit</small></div></li>
+    <li class="launch"><div class="dot">6</div><div><b>Launch day</b><small>Nexus Mods first, GitHub, Reddit</small></div></li>
     <li><div class="dot">7</div><div><b>Grow</b><small>monthly updates</small></div></li>
   </ol>
+</section>
+
+<section class="glass card" style="padding:24px;border:1.5px solid var(--amber);gap:16px">
+  <div class="sec-head">
+    <span class="eyebrow">Our main home</span>
+    <h2>Nexus Mods</h2>
+    <p class="muted">Nexus is where PC players go looking for mods like ours. Upscaler mods spread there first, and the press writes its stories from Nexus pages. NeuralAlias launches on Nexus and GitHub on the same day, with Nexus as the page we point everyone to.</p>
+  </div>
+  <div class="grid3">
+    <div><h3>The pages</h3><ul class="ticks"><li>One main page in Nexus's site-wide tools section, where OptiScaler and other universal tools live.</li><li>A short page on each tested game's own Nexus section, linking back to the main one, so players searching their game find us.</li><li>Official download links named on every page, so fakes are easy to spot.</li></ul></div>
+    <div><h3>What each page shows</h3><ul class="ticks"><li>All four up front: DLSS and DLAA, FSR 3.1, DLSS 5 Neural Rendering, Frame Generation.</li><li>A before/after video and an image gallery from that game.</li><li>Install in four steps, the three warnings, requirements.</li><li>Report a Bug and Support links.</li></ul></div>
+    <div><h3>What Nexus gives us</h3><ul class="ticks"><li><b>Money:</b> Nexus pays authors through its Donation Points program, based on unique downloads of opted-in files, on top of our own Ko-fi link.</li><li><b>Counts:</b> unique downloads, endorsements and views per file.</li><li><b>Feedback:</b> each page has Bugs and Posts tabs, which we answer and point toward the Report button.</li><li><b>Reach:</b> well-endorsed new files can show up in Trending.</li></ul></div>
+  </div>
+  <div class="glass card" style="border-left:3px solid var(--rose)"><h3>One thing to settle first</h3><p>Nexus has removed mods before for carrying NVIDIA's DLSS files, then allowed them again after NVIDIA told a moderator mods were fine. Before our first upload we get NVIDIA's OK in writing and include NVIDIA's license text in the download, so our page stays up.</p></div>
 </section>
 
 <section class="heads">
@@ -226,7 +240,7 @@ footer a{color:var(--faint)}
     <div class="glass card"><span class="pill rose">today</span><h3>The repository is already public</h3><p>Anyone can read the code, COMMS and worklogs right now, and it has no license file, so legally nobody may reuse it. You chose to switch it to private until launch. Going private can't recall copies people already made, which is one more reason for a fresh public repository at launch.</p></div>
     <div class="glass card"><span class="pill amber">cleanup</span><h3>Moving files does not hide history</h3><p>Every old commit still shows the construction notes and agent names. A truly clean public page needs either a rewrite of history (permanent) or a fresh public repository. The plan below uses the fresh one, which loses nothing.</p></div>
     <div class="glass card"><span class="pill amber">NVIDIA</span><h3>DLSS has rules for who ships it</h3><p>We may ship NVIDIA's DLSS file inside our program, never on its own, never under an open-source license, with NVIDIA credited in an About screen, and NVIDIA wants a heads-up before a release. Nexus once removed mods over this; NVIDIA later told a moderator mods are fine. A short email to NVIDIA settles it.</p></div>
-    <div class="glass card"><span class="pill amber">RCAS</span><h3>AMD's license asks for one credit line</h3><p>RCAS comes from AMD under the MIT license. If any of its code is still in the build, AMD's copyright notice has to stay in a third-party notices file. It can vanish from every menu, document and comment. Once Astra's own sharpener fully replaces it, the notice goes too.</p></div>
+    <div class="glass card"><span class="pill teal">logs</span><h3>Two very different kinds of "logs"</h3><p>Our construction notes (COMMS, worklogs, research) go into the locked archive. The logs the Report a Bug button sends are something else: small text files NeuralAlias writes on the player's own PC while a game runs, saying what it found and what went wrong. They are how we fix a problem on a computer we have never seen, so they stay in the program.</p></div>
     <div class="glass card"><span class="pill amber">trust</span><h3>Antivirus dislikes unsigned DLLs</h3><p>A <code>dxgi.dll</code> placed beside a game looks like malware to Windows Defender and SmartScreen. Code signing plus a VirusTotal link in every release keeps first impressions clean. Free signing exists for open-source projects (SignPath); Microsoft's own service costs about $10 a month.</p></div>
     <div class="glass card"><span class="pill amber">privacy</span><h3>Logs contain the player's name</h3><p>Log paths look like <code>C:\Users\&lt;name&gt;\…</code>. The bug button must swap those for <code>%USERPROFILE%</code> and show the player what is sent. 40 repository files carry your own Windows user name too; the cleanup scrubs them.</p></div>
   </div>
@@ -260,10 +274,10 @@ footer a{color:var(--faint)}
             <tr><td>Fable 5, 5.1, 5.2</td><td class="num">65</td><td class="num">1,107</td><td>CONTRIBUTORS</td></tr>
             <tr><td>Claude</td><td class="num">64</td><td class="num">862</td><td>CONTRIBUTORS</td></tr>
             <tr><td>Sol (6, 6.1, 6.2)</td><td class="num">33</td><td class="num">563</td><td>CONTRIBUTORS</td></tr>
-            <tr><td>RCAS</td><td class="num">24</td><td class="num">240</td><td>Gone; AMD notice only if code remains</td></tr>
+            <tr><td>Retired contact-shadow effect</td><td class="num">65</td><td class="num">&ndash;</td><td>Removed, code and files</td></tr>
           </tbody>
         </table></div>
-        <p class="muted" style="font-size:.84rem">103 of these files are source or tests, mostly comments. Settings names that mention RCAS get renamed with a quiet read of the old name, so nobody's saved settings break.</p>
+        <p class="muted" style="font-size:.84rem">103 of these files are source or tests, mostly comments. The old sharpener's leftover internal names get renamed too, with a quiet read of the old setting name so nobody's saved settings break.</p>
       </div>
       <div class="glass card">
         <h3>What stays, what goes</h3>
@@ -278,7 +292,7 @@ footer a{color:var(--faint)}
     </div>
     <div class="glass card">
       <h3>CONTRIBUTORS.md, first draft</h3>
-      <p><b>Cort</b>, creator, director and tester. Built with AI engineering partners: <b>Astra</b> (6.1, 6.2), <b>Sol</b> (6, 6.1, 6.2), <b>Claude</b> with <b>Fable</b> (5, 5.1, 5.2) and <b>Opus 5.5</b>, and <b>Terra</b>. Third-party work: NVIDIA DLSS and Streamline, AMD FidelityFX, Intel XeGTAO, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12MA, MinHook, Jost (the base of our Poise font).</p>
+      <p><b>Cort</b>, creator, director and tester. Built with AI engineering partners: <b>Astra</b> (6.1, 6.2), <b>Sol</b> (6, 6.1, 6.2), <b>Claude</b> with <b>Fable</b> (5, 5.1, 5.2) and <b>Opus 5.5</b>, and <b>Terra</b>. Third-party work: NVIDIA DLSS and Streamline, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, MinHook, Jost (the base of our Poise font).</p>
       <p class="muted" style="font-size:.84rem">Your name as you want it shown is your choice; this is a placeholder.</p>
     </div>
   </div>
@@ -294,9 +308,9 @@ footer a{color:var(--faint)}
       <div class="who"><span class="pill teal">Claude drafts</span><span class="pill">Terra checks</span></div>
     </div>
     <div class="grid3">
-      <div class="glass card"><h3>Our own license</h3><p>MIT is the safest fit beside NVIDIA's closed DLSS file: anyone may use our code, credit stays with us. GPL-3 (OptiScaler's choice) forces copies to stay open, but sits uneasily next to closed NVIDIA parts.</p><span class="pill teal">recommend MIT</span></div>
+      <div class="glass card"><h3>Our own license</h3><p>MIT: anyone may use our code, credit stays with us, and it sits comfortably beside NVIDIA's closed DLSS file. Added to the fresh public repository at launch.</p><span class="pill teal">decided: MIT · Cort, 3 Dec</span></div>
       <div class="glass card"><h3>NVIDIA</h3><ul class="ticks"><li>DLSS DLL only inside the release zip, never in the repository, never alone.</li><li>NVIDIA credited in the About screen.</li><li>No NVIDIA logos without their approval; plain words "uses NVIDIA DLSS" are fine.</li><li>A short notice email to NVIDIA before launch, and an ask for written OK for mod use.</li></ul></div>
-      <div class="glass card"><h3>AMD, Intel, Microsoft</h3><p>FSR, optical flow, XeGTAO, Detours: MIT-style licenses. Each needs only its copyright line in <code>THIRD-PARTY-NOTICES.md</code> and in the release zip.</p></div>
+      <div class="glass card"><h3>Third-party notices</h3><p>Not credits: a legal file. FSR 3.1, the optical flow and the memory allocator come from AMD, and Detours from Microsoft, under MIT-style licenses that require their copyright lines to ship with the program. They live in <code>THIRD-PARTY-NOTICES.md</code> and the release zip only.</p></div>
       <div class="glass card"><h3>Anti-cheat wording</h3><p>Your approved three notes (game AA off, no anti-cheat games, latest driver) go in the README, the Nexus page, the first-open popup and the FAQ, word for word.</p></div>
       <div class="glass card"><h3>Signing &amp; scanning</h3><p>Every release signed, with its SHA-256 and a VirusTotal link in the notes. Microsoft's Artifact Signing (about $9.99 a month) is the likely fit; SignPath's free program may not accept a package that carries NVIDIA's closed DLLs. Warnings fade as a signed release builds a reputation.</p></div>
       <div class="glass card"><h3>The name</h3><p>Search "NeuralAlias" for trademark clashes, then claim the same name on Nexus, Reddit, Discord, YouTube, Ko-fi and a domain on one day.</p></div>
@@ -317,7 +331,8 @@ footer a{color:var(--faint)}
       <span class="eyebrow">Standing instruction for every writer</span>
       <p class="rule" style="margin:10px 0 14px">Brag. Lead every page with what NeuralAlias does that nothing else does. Limitations get one short, plain section near the end, never the opening line.</p>
       <ol>
-        <li>Open with the result a player sees: sharp, steady edges in games that never had DLSS.</li>
+        <li>Name all four every time: DLSS and DLAA, AMD FSR 3.1, DLSS 5 Neural Rendering, Frame Generation. NeuralAlias is never "just DLSS".</li>
+        <li>Open with the result a player sees: sharp, steady, lifelike pictures and smoother motion in games that never had any of it.</li>
         <li>Every boast gets a picture: a before/after slider or a 10-second clip. A picture is the proof.</li>
         <li>Say "first" and "only" where it is true, and name what it beats.</li>
         <li>Limitations are written as "coming next" where work is planned, and as one plain line where it is not.</li>
@@ -331,6 +346,8 @@ footer a{color:var(--faint)}
         <thead><tr><th>What a player wants</th><th>NeuralAlias</th><th>OptiScaler</th><th>DLSS Enabler</th><th>Lossless Scaling</th></tr></thead>
         <tbody>
           <tr class="us"><td>DLAA / DLSS in a game that ships no upscaler at all</td><td class="yes">Yes, in tested games</td><td class="no">Needs one to swap</td><td class="no">DX12 games with DLSS</td><td class="part">Own scalers, no DLAA</td></tr>
+          <tr class="us"><td>AMD FSR 3.1 added to games without it, switchable live with DLSS</td><td class="yes">Yes</td><td class="part">Swaps an existing upscaler</td><td class="part">To check</td><td class="no">Own scalers</td></tr>
+          <tr class="us"><td>DLSS 5 Neural Rendering in games that never shipped it</td><td class="yes">Yes</td><td class="part">To check</td><td class="part">To check</td><td class="no">No</td></tr>
           <tr><td>DirectX 11 and DirectX 12</td><td class="yes">Both</td><td class="yes">Both</td><td class="part">DX12</td><td class="part">Windowed or borderless</td></tr>
           <tr><td>Works without the game's motion data</td><td class="yes">Measures motion itself</td><td class="no">Uses the game's</td><td class="no">Uses the game's</td><td class="part">Works on the picture</td></tr>
           <tr><td>Frame Generation that keeps the HUD sharp</td><td class="yes">Yes, in tested games</td><td class="part">Experimental HUD fix</td><td class="part">HUD detection</td><td class="part">Whole picture</td></tr>
@@ -505,6 +522,36 @@ footer a{color:var(--faint)}
       <div class="ch"><span class="pill">steady</span><h4>PCGamingWiki</h4><p>Add NeuralAlias under each supported game's anti-aliasing and upscaling section.</p></div>
       <div class="ch"><span class="pill">steady</span><h4>Discord</h4><p>The community home: #announcements, #bug-reports, #suggestions, #screenshots, #beta.</p></div>
     </div>
+    <div class="glass card" id="reddit-post">
+      <span class="eyebrow">Paste-ready · swap the bracketed parts</span>
+      <h3>One Reddit post for every game community</h3>
+      <p class="muted" style="font-size:.86rem">Same post everywhere; only the game, the pictures and the numbers change. Posted as the people who made it, one community a day so spam filters don't trip, and we answer every comment in the first few hours.</p>
+      <div style="display:flex;justify-content:flex-end"><button type="button" class="btn" id="copypost">Copy post</button></div>
+      <pre id="posttext" style="white-space:pre-wrap;font:.84rem/1.55 var(--mono);background:var(--bg2);border-radius:10px;padding:16px;margin:0;overflow-x:auto">Title: [GAME] never had DLSS. Now it does. Free mod, before and after inside.
+
+Hi r/[SUBREDDIT]! We've been building NeuralAlias, a free tool that brings next-generation graphics to PC games that never got them: DLSS and DLAA, AMD FSR 3.1, DLSS 5 Neural Rendering and Frame Generation.
+
+Here's [GAME] with it off and on, same spot, same settings:
+[PICTURE 1: off / on]
+[PICTURE 2: off / on, a close-up of [DETAIL, e.g. trees, map borders, rooftops]]
+[VIDEO: 30 to 60 seconds]
+
+What changes in [GAME]:
+- Clean, steady edges with DLAA. No more shimmering on [DETAIL].
+- Frame Generation: [X] fps to [Y] fps on [GRAPHICS CARD] at [RESOLUTION].
+- Neural Rendering makes the whole picture richer, with one slider for strength.
+- Everything is tuned live from an in-game menu. Press Home.
+
+Try it:
+1. Download it from our official page: [NEXUS LINK]
+2. Turn off [GAME]'s own anti-aliasing.
+3. Run the installer, start the game, press Home.
+
+Good to know: works in windowed, borderless and fullscreen. Not for online games with anti-cheat. Update your graphics driver first. DLSS needs an NVIDIA RTX card; FSR 3.1 works on other cards.
+
+It's free. If it makes your games look better, there's a Support button in the menu. Spot a problem? The Report a Bug button sends us everything we need to fix it. Ask us anything below!</pre>
+      <p class="muted" style="font-size:.82rem">Every number in a post comes from our own run of that game, with the build noted on our side. Each community's rules get read before posting; some want a flair or a set day for self-promotion.</p>
+    </div>
     <div class="glass card">
       <h3>Launch kit, made once and reused everywhere</h3>
       <div class="grid3">
@@ -529,11 +576,28 @@ footer a{color:var(--faint)}
   </div>
 </section>
 
+<section>
+  <div class="sec-head">
+    <span class="eyebrow">Terra's launch ideas · added 3 Dec</span>
+    <div class="who"><span class="pill rose">very low priority · Cort, 3 Dec</span></div>
+    <h2>Six ways to make the launch feel exciting</h2>
+    <p class="muted">Kept on file only. Nothing here gets work or time until everything else in this plan is done and you ask for it.</p>
+  </div>
+  <div class="grid3">
+    <div class="glass card"><span class="pill amber">the reveal</span><h3>"Old favorite. New clarity."</h3><p>A 45 to 60 second video in a game you've verified: the same camera move with NeuralAlias off and on, fine edges, distant detail, the Home menu in action, and the build, card and settings on screen. It ends on "Your games. A clearer view." A second video in a different kind of game follows, plus lossless stills so video compression can't hide the difference.</p></div>
+    <div class="glass card"><span class="pill amber">invitation</span><h3>"Find your game"</h3><p>The release page opens with community-tested games and a search box, with the build and hardware beside each result. It asks "Which game would you love to see clearer?" Volunteers who test a new game are credited as Community Explorers, with their permission, once it's confirmed.</p></div>
+    <div class="glass card"><span class="pill teal">testers</span><h3>Testing feels like joining</h3><p>A welcome card says: install, play a familiar scene, switch it on and off, then press Report a Bug or send a "this works" report. A regular "You found it, we improved it" post names the problem, the fix and the build. Discord collects clips, and a web form covers players who don't use Discord.</p></div>
+    <div class="glass card"><span class="pill teal">creators</span><h3>Creator kit</h3><p>A small page or zip with the release, a 30-second walkthrough, tested scenes, comparison images, a logo and one plain paragraph on how NeuralAlias works. Creators pick their own games. Candidates include Digital Foundry for image-quality analysis and Digital Dreams for graphics showcases, plus smaller channels for the genres we've tested, each with a short personal pitch.</p></div>
+    <div class="glass card"><span class="pill amber">donations</span><h3>Giving with a purpose</h3><p>"Enjoying the clearer picture? Help fund the next round of testing." One clear goal, such as more varied test hardware, a public progress bar, and a post showing what the money paid for. Never during play, and the program stays free.</p></div>
+    <div class="glass card"><span class="pill teal">rhythm</span><h3>Launch week</h3><p><b>Day 1:</b> video, download, easy install. <b>Day 3:</b> the first community before/after, with thanks to that tester. <b>Day 7:</b> "What you've taught us" and the next fix. After that, a monthly update with one big improvement and one community find. Ask happy players to endorse on Nexus, since well-endorsed new files can reach Trending.</p></div>
+  </div>
+</section>
+
 <section class="decide">
   <div class="sec-head"><span class="eyebrow">For you</span><h2>Four choices, with what I would pick</h2></div>
   <div class="grid2">
     <div class="glass card"><h3>Where the construction history lives</h3><p>Fresh public repository plus a private old one and the passcode archive, or rewrite the current repository's history.</p><div class="rec">Fresh repository: nothing is lost and every step can be undone.</div></div>
-    <div class="glass card"><h3>Our license</h3><p>MIT, GPL-3, or "source visible, all rights reserved".</p><div class="rec">MIT: simplest beside NVIDIA's closed DLSS file, and the one players and press trust.</div></div>
+    <div class="glass card"><h3>Our license</h3><p>MIT.</p><div class="rec">Decided by you on 3 December.</div></div>
     <div class="glass card"><h3>Donation platforms</h3><p>Ko-fi, Buy Me a Coffee, Patreon, GitHub Sponsors.</p><div class="rec">Ko-fi for the button, GitHub Sponsors on the repository. Both keep the whole donation.</div></div>
     <div class="glass card"><h3>Make the repository private until launch?</h3><p>Today the notes and code are open to anyone, unlicensed.</p><div class="rec">Yes, now. One click, undone just as easily.</div></div>
   </div>
@@ -560,4 +624,9 @@ footer a{color:var(--faint)}
 </div>
 <script>
 document.getElementById('bugform').addEventListener('submit',function(e){e.preventDefault();document.getElementById('sentnote').hidden=false;});
+document.getElementById('copypost').addEventListener('click',function(){
+  var b=this,t=document.getElementById('posttext');
+  function sel(){var r=document.createRange();r.selectNodeContents(t);var s=window.getSelection();s.removeAllRanges();s.addRange(r);b.textContent='Selected, press Ctrl+C';}
+  try{navigator.clipboard.writeText(t.textContent).then(function(){b.textContent='Copied';},sel);}catch(e){sel();}
+});
 </script>
