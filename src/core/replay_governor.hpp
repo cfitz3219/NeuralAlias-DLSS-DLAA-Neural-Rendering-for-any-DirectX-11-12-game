@@ -26,6 +26,8 @@ enum class Why : uint32_t {
     FpsLow,     // off: the frame rate fell to the floor while replay ran (stays the reason through the rest)
     NothingMoves, // off: replay found nothing moving by itself
     NoRoom,     // off: flow is short, but the frame rate is too near the floor to start
+    SparseInterface, // off: this mostly flat interface has no fresh motion measurement
+    ScoutInconclusive, // off: the interface scout got neither a flow nor a mover measurement
 };
 
 inline const char* Name(Why w)
@@ -36,6 +38,8 @@ inline const char* Name(Why w)
     case Why::FpsLow: return "frame rate at or under the floor";
     case Why::NothingMoves: return "nothing on screen moves by itself";
     case Why::NoRoom: return "frame rate too near the floor to start";
+    case Why::SparseInterface: return "waiting for motion evidence on a mostly flat interface";
+    case Why::ScoutInconclusive: return "flat-interface scout received no motion evidence";
     default: return "starting";
     }
 }
@@ -60,16 +64,21 @@ public:
     // One second. `unmeasured_pct` < 0: no flow measurement in that second. `movers` < 0: not known.
     // Returns true when the
     // decision or its reason changed (the caller logs it).
-    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1)
+    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false)
     {
         const bool was_on = on_;
         const Why was = why_;
         const uint32_t share = unmeasured_pct < 0 ? 100u : uint32_t(unmeasured_pct);
+        // A blank panel often produces no flow receipts at all. Allow a
+        // bounded scout for moving sprites even if the panel never changes.
+        const bool quiet = sparse_interface && unmeasured_pct < 0;
+        quiet_run_ = quiet ? (quiet_run_ < 15 ? quiet_run_ + 1 : 15) : 0;
         short_run_ = share >= p_.short_pct ? short_run_ + 1 : 0;
         enough_run_ = share <= p_.enough_pct ? enough_run_ + 1 : 0;
         if (on_) {
             low_run_ = fps <= p_.fps_floor ? low_run_ + 1 : 0;
-            still_run_ = movers == 0 ? still_run_ + 1 : 0;
+            const bool unmeasured_scout = quiet && movers < 0;
+            still_run_ = movers == 0 || unmeasured_scout ? still_run_ + 1 : 0;
             if (low_run_ >= p_.fps_seconds) {
                 on_ = false; why_ = Why::FpsLow;
                 rest_left_ = rest_ ? rest_ : p_.first_rest;
@@ -79,13 +88,15 @@ public:
                 on_ = false; why_ = Why::FlowEnough; low_run_ = 0;
                 rest_ = 0; // replay ran without costing the floor: the next frame-rate stop rests the first rest again
             } else if (still_run_ >= p_.still_seconds) {
-                on_ = false; why_ = Why::NothingMoves; low_run_ = 0; rest_left_ = p_.still_rest;
+                on_ = false; why_ = unmeasured_scout ? Why::ScoutInconclusive : Why::NothingMoves;
+                low_run_ = 0; rest_left_ = p_.still_rest;
             }
             if (!on_) still_run_ = 0;
         } else if (rest_left_) {
-            if (!--rest_left_) { short_run_ = 0; why_ = Why::Starting; } // the picture is looked at afresh after the rest
+            if (!--rest_left_) { short_run_ = quiet_run_ = 0; why_ = Why::Starting; } // the picture is looked at afresh after the rest
         } else if (short_run_ >= p_.short_seconds) {
-            if (fps >= p_.fps_room) { on_ = true; why_ = Why::FlowShort; low_run_ = 0; enough_run_ = 0; }
+            if (quiet && quiet_run_ < 15) why_ = Why::SparseInterface;
+            else if (fps >= p_.fps_room) { on_ = true; why_ = Why::FlowShort; low_run_ = 0; enough_run_ = 0; }
             else why_ = Why::NoRoom;
         } else if (enough_run_ >= p_.enough_seconds) {
             why_ = Why::FlowEnough;
@@ -93,6 +104,7 @@ public:
         return on_ != was_on || why_ != was;
     }
     bool On() const { return on_; }
+    void BreakSequence() { short_run_ = enough_run_ = low_run_ = still_run_ = quiet_run_ = 0; }
     Why Reason() const { return why_; }
     uint32_t RestLeft() const { return rest_left_; }
     uint32_t NextRest() const { return rest_ ? rest_ : p_.first_rest; }
@@ -100,9 +112,39 @@ public:
 
 private:
     Params p_;
+    uint32_t quiet_run_ = 0;
     bool on_ = false;
     Why why_ = Why::Starting;
     uint32_t short_run_ = 0, enough_run_ = 0, low_run_ = 0, still_run_ = 0, rest_left_ = 0, rest_ = 0, fps_stops_ = 0;
+};
+
+// DX11 may present through DX12. Count time on the active game presenter.
+class FrameClock {
+public:
+    enum class Sample { Skip, Baseline, Second };
+    Sample Frame(bool native, uint64_t now, uint32_t& fps) {
+        if (!native && native_ && now - last_native_ < 2000) return Sample::Skip;
+        if (native) last_native_ = now;
+        if (!started_ || native != native_ || now - last_ > 3000) {
+            started_ = true;
+            native_ = native;
+            frames_ = 0;
+            start_ = last_ = now;
+            return Sample::Baseline;
+        }
+        last_ = now;
+        ++frames_;
+        const uint64_t elapsed = now - start_;
+        if (elapsed < 1000) return Sample::Skip;
+        fps = uint32_t((uint64_t(frames_) * 1000 + elapsed / 2) / elapsed);
+        start_ = now;
+        frames_ = 0;
+        return Sample::Second;
+    }
+private:
+    uint64_t last_native_ = 0, start_ = 0, last_ = 0;
+    uint32_t frames_ = 0;
+    bool native_ = false, started_ = false;
 };
 
 } // namespace na::replay_governor

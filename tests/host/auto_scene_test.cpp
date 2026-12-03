@@ -3,6 +3,7 @@
 // Tests may wait/read back. This is not a neural-model image-quality test.
 #include "test_support.hpp"
 #include "fake_ngx_runtime.hpp"
+#include "core/fold_shading.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
@@ -399,12 +400,14 @@ float4 water(float4 position:SV_Position):SV_Target{
             if(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6,&options,sizeof options))&&
                options.VariableShadingRateTier!=D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
                 CHECK(na::j2::FoldDeliveredFrames()>fold_frames);
-        }else for(uint32_t level:{1u,3u,2u}){
+        }else for(uint32_t level:{1u,3u,2u,3u,1u}){
             na::settings::Get().j2_fold_mode.store(level);
             const auto before=status.small_frames;
             for(unsigned i=0;i<70&&status.small_frames<before+6;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
             CHECK(status.delivered_level==level&&status.small_frames>=before+6&&status.comparison_frames>=2);
             const auto j2=na::j2::GetStats();
+            CHECK(na::scale::AutomaticWorldLevelNextFrame()==level);
+            CHECK(j2.jitter_phases==na::fold::JitterCycle(level));
             std::printf("world level %u: %ux%u to %ux%u; %llu reduced frames, %llu comparison frames total\n",
                 level,j2.render_w,j2.render_h,j2.out_w,j2.out_h,
                 (unsigned long long)(status.small_frames-before),(unsigned long long)status.comparison_frames);

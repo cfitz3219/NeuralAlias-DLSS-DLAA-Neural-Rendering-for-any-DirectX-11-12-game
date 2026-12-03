@@ -312,6 +312,8 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 
 struct Game {
     bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    bool referee_switches = false;
+    ComPtr<ID3D11Query> prefix_visibility;
     ComPtr<ID3D11RenderTargetView> world_material, world_tag;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -648,6 +650,8 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         else c->Begin(g.main_stats);
     }
     for (int i = 0; i < 40; ++i) {
+        const bool visibility = g.prefix_visibility && i < 16 && (i & 1);
+        if (visibility) c->Begin(g.prefix_visibility.Get());
         // Rewrite the same buffer to an identity-basis object pose. These
         // draws must never get the support of the earlier world-buffer version.
         if (g.campaign_split_camera && i == (g.split_tie ? 20 : 39)) UploadSplitWorld(c, g, 7.f);
@@ -677,6 +681,7 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
             c->DrawInstanced(3, 350, 0, 0); // 1,050 positions span two packed rows.
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         } else c->Draw(4, 0);
+        if (visibility) c->End(g.prefix_visibility.Get());
     }
     if (g.overlays) {
         // Map overlays: depth test off, the scene depth still bound, into the scene picture (Hearts of Iron IV).
@@ -1324,7 +1329,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         if (state.live) {
             const bool delivered = na::native_d3d11::EvaluateFrame(nullptr, context, f);
             if (delivered && f.world_level <= 3) {
-                if (f.world_level && (f.world_draws != 40 || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
+                const bool draw_count_ok = g.prefix_visibility ? f.world_draws == 24 : f.world_draws == 40;
+                if (f.world_level && (!draw_count_ok || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
                     f.color.active_w >= g.w || f.depth.active_h != f.color.active_h ||
                     f.color.d3d11_resource == g.color.Get() || f.depth.d3d11_resource == g.depth.Get())) ++g_failed;
                 state.width[f.world_level] = f.color.active_w; state.height[f.world_level] = f.color.active_h;
@@ -1661,7 +1667,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 if (input) game.ctx->PSSetShaderResources(5, 1, &input);
                 const auto delivered = consumer.count[level];
                 const bool pixels_ok = frame(true);
-                if (consumer.count[level] == delivered || (level && na::native11::WorldRoute().small_draws != 40)) continue;
+                const uint32_t expected_draws = game.prefix_visibility ? 24u : 40u;
+                if (consumer.count[level] == delivered || (level && na::native11::WorldRoute().small_draws != expected_draws)) continue;
                 if (pixels_ok) { ++pictures; if (measure) invocations[level] = scene_pixels; }
                 else ++wrong_small;
             }
@@ -1700,6 +1707,76 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(small_pictures(1, 180, 4) == 4,
                    "a companion-only batch can share the scene depth and reach native lighting");
             game.world_mrt_shared_depth = false;
+            if (game.referee_switches) {
+                enum Control { Pause, Judge, World, Sequence, Sharpen, Neural, Home, Generation, Model, Family, Count };
+                auto& settings = na::settings::Get();
+                const bool fsr = na::dlss::GetUpscalerMenu().fsr_offered;
+                unsigned generated = 1;
+                const auto set = [&](int control, bool on) {
+                    switch (control) {
+                    case Pause: na::j2::SetPaused(on); break;
+                    case Judge: settings.referee_enabled.store(on ? 0u : 1u); break;
+                    case World: settings.j2_fold_mode.store(on ? 3u : 0u); break;
+                    case Sequence: settings.j2_jitter_r2.store(on); break;
+                    case Sharpen: settings.j2_sharpness.store(on ? 100u : 0u); break;
+                    case Neural: settings.nr_intensity.store(on ? 100u : 0u); settings.nr_enabled.store(on); break;
+                    case Home: na::overlay::SetOpen(on); break;
+                    case Generation: na::present::SetFrameGeneration(on ? generated : 0u); break;
+                    case Model: na::present::SetFrameGenModel(on ? na::fglive::kModelQuality : na::fglive::kModelFast); break;
+                    case Family: na::dlss::SetUpscalerWanted(on ? na::upscaler::Family::Fsr : na::upscaler::Family::Dlss); break;
+                    }
+                };
+                const int count = fsr ? Count : Family;
+                unsigned pairs = 0;
+                for (int i = 0; i < count; ++i) set(i, false);
+                for (int a = 0; a < count; ++a) {
+                    for (int b = 0; b < count; ++b) if (a != b) {
+                        generated = 1 + (pairs % 2); // request both x2 and x3
+                        set(a, true); frame(true);
+                        set(b, true); frame(true);
+                        set(a, false); frame(true);
+                        set(a, true); frame(true);
+                        set(b, false); frame(true);
+                        set(a, false); frame(true);
+                        ++pairs;
+                    }
+                    unsigned restored = 0;
+                    for (unsigned i = 0; i < 150 && restored < 3; ++i) {
+                        const auto before = consumer.count[0];
+                        restored = frame(true) && consumer.count[0] > before ? restored + 1 : 0;
+                    }
+                    expect(restored == 3 && SUCCEEDED(game.device->GetDeviceRemovedReason()),
+                           "switches return to three consecutive displayed native-resolution DLAA frames");
+                }
+                std::printf("ordered switch pairs=%u controls=%d FSR offered=%d\n", pairs, count, int(fsr));
+                settings.j2_fold_mode.store(1);
+                expect(small_pictures(1, 240, 4) == 4, "the world qualifies again before the stable-minute check");
+                using State = na::native11::WorldRouteStatus::State;
+                auto decision = [] {
+                    const auto state = na::native11::WorldRoute().state;
+                    return state == State::Checking ? State::Small : state; // both use the proved reader
+                };
+                auto previous = decision();
+                unsigned changes = 0, frames = 0;
+                const auto start = GetTickCount64();
+                do {
+                    frame(true);
+                    const auto current = decision();
+                    changes += current != previous;
+                    previous = current;
+                    ++frames;
+                    Sleep(16);
+                } while (GetTickCount64() - start < 60000);
+                std::printf("stable world minute: frames=%u decisions changed=%u\n", frames, changes);
+                expect(frames >= 30 && changes <= 2 && previous == State::Small,
+                       "an unchanged world stays qualified with at most two uncommanded route changes in a minute");
+                return g_failed ? 1 : 0;
+            }
+            const D3D11_QUERY_DESC prefix_query{D3D11_QUERY_OCCLUSION, 0};
+            if (FAILED(game.device->CreateQuery(&prefix_query, &game.prefix_visibility))) return 1;
+            na::settings::Get().j2_fold_mode.store(3);
+            expect(small_pictures(3, 240, 4) == 4, "a long world suffix still reaches lighting after eight native visibility checks");
+            game.prefix_visibility.Reset();
             deliberately_bad_mrt = true;
             const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
             if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
@@ -2577,6 +2654,21 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
         }
         expect(recovered, "a returning reader can earn a fresh screen proof after cooldown");
 #endif
+        // A menu can keep the exact same textures alive without drawing a world.
+        const auto before_menu = na::native11::Stats().screen_confirmed;
+        for (unsigned i = 0; i < 12; ++i) {
+            const float menu[]{.08f, .08f, .08f, 1.f};
+            game.ctx->ClearRenderTargetView(game.back_rtv.Get(), menu);
+            expect(SUCCEEDED(game.swap->Present(0, 0)), "present the menu without scene draws");
+        }
+        bool got_fresh_reader = false, reused = false;
+        for (int i = 0; i < 180 && !got_fresh_reader; ++i) {
+            evaluator.proof = 0;
+            const bool shown_again = render(i & 1, true);
+            if (evaluator.proof == proof[0] || evaluator.proof == proof[1]) reused |= evaluator.proof != 0;
+            got_fresh_reader = shown_again && evaluator.proof && na::native11::Stats().screen_confirmed > before_menu;
+        }
+        expect(!reused && got_fresh_reader, "returning from a draw-free menu earns new proof on the displayed pixels");
         std::printf("adaptive DX11 screen: %d/32 alternating, %llu confirmed, %llu rejected, %llu paired\n",
                     alternating, (unsigned long long)discovered.screen_confirmed,
                     (unsigned long long)discovered.screen_refuted, (unsigned long long)discovered.screen_pairs);
@@ -2738,7 +2830,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
     const bool world_measured = !std::strcmp(arg1, "--world-measured");
     const bool world_uav = !std::strcmp(arg1, "--world-uav");
-    const bool world_mrt = !std::strcmp(arg1, "--world-mrt");
+    const bool referee_switches = !std::strcmp(arg1, "--referee-switches");
+    const bool world_mrt = referee_switches || !std::strcmp(arg1, "--world-mrt");
     const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
@@ -2857,6 +2950,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.world_uav = world_uav;
     g.world_mrt = world_mrt;
+    g.referee_switches = referee_switches;
     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
 #endif

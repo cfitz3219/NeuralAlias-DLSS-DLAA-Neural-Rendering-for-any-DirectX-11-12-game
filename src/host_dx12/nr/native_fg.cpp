@@ -144,6 +144,7 @@ struct Context {
     uint32_t identity_mode=0;
     std::optional<uint64_t> setting_frame;
     bool frame_enabled=false;
+    Look frame_look{};
     std::shared_ptr<Feature> feature;
     std::shared_ptr<Packet> packets[FgFrameCache::Capacity];
     bool live[FgFrameCache::Capacity]{};
@@ -494,7 +495,9 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     // A preference change takes effect on the next real image, not between
     // the generated images of one pair. Resolve identity even while off.
     if(!ctx->setting_frame || f.frame_id>*ctx->setting_frame){
-        ctx->setting_frame=f.frame_id;ctx->frame_enabled=settings::Get().nr_enabled.load()!=0;
+        ctx->setting_frame=f.frame_id;
+        ctx->frame_look=ReadLook(settings::Get());
+        ctx->frame_enabled=settings::Get().nr_enabled.load()!=0 && ctx->frame_look.intensity!=0;
         if(!ctx->frame_enabled)ctx->feature.reset();
     }
     bool frame_enabled=f.frame_id==*ctx->setting_frame && ctx->frame_enabled;
@@ -567,7 +570,7 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     const auto fmt=f.hudless.resource->GetDesc().Format;
     const uint32_t mode=f.hdr ? (fmt==DXGI_FORMAT_R16G16B16A16_FLOAT?2u:1u):0u;
     if(mode==1 && fmt!=DXGI_FORMAT_R10G10B10A2_UNORM){Reason("Neural Rendering needs a supported HDR encoding.");return false;}
-    const Look look = ReadLook(settings::Get());
+    const Look look = ctx->frame_look;
     if(!ctx->feature || ctx->feature->w!=f.color.region.width || ctx->feature->h!=f.color.region.height ||
         ctx->feature->mode!=mode || ctx->feature->format!=fmt || ctx->feature->device.Get()!=device.Get() ||
         ctx->feature->model!=settings::Get().nr_model.load()) {

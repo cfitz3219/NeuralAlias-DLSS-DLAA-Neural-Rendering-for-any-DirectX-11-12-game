@@ -39,4 +39,9 @@ inline Look ReadLook(const settings::Settings& settings) {
             settings.nr_paper_white.load()};
 }
 
+inline bool Requested(const settings::Settings& settings) {
+    return settings.nr_enabled.load(std::memory_order_relaxed) != 0 &&
+           settings.nr_intensity.load(std::memory_order_relaxed) != 0;
+}
+
 }

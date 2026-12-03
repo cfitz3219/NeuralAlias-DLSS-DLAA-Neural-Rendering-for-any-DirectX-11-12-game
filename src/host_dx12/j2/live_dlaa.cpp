@@ -2195,7 +2195,7 @@ void probe_collect_locked(){
             for (UINT k = 0; k < DeliveryProbe::kPoints; ++k) {
                 auto& luma = x.luma[layout][k];
                 luma = na::screen_marker::Luma(data + (layout * DeliveryProbe::kPoints + k) * DeliveryProbe::kStride, s.format);
-                ok &= luma >= 0;
+                ok &= std::isfinite(luma); // signed scRGB is valid
             }
         }
         D3D12_RANGE none{0,0};s.rb->Unmap(0,&none);
@@ -3143,6 +3143,7 @@ neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 }
 uint32_t jitter_phases()
 {
+    if (const auto level = na::scale::AutomaticWorldLevelNextFrame()) return na::fold::JitterCycle(level);
     // Render-small: the output is the window, known once PresentUpscale has run.
     if (g_render_small.load(std::memory_order_relaxed) && g.rw && g.stats.small_ow) return JitterPhasesFor(g.rw, g.stats.small_ow);
     const uint32_t phases = g.ow && g.rw ? JitterPhasesFor(g.rw, g.ow) : kDlaaJitterPhases;

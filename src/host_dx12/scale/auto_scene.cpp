@@ -174,7 +174,8 @@ public:
     uint32_t level=0, unsampled=0;
     uint64_t sample_frame=0, next_log=0, unavailable_until=0, checked_model=0;
     bool sample_small=false;
-    std::atomic<bool> owns_next{false}, redirect_next{false};
+    std::atomic<bool> redirect_next{false};
+    std::atomic<uint32_t> next_level{0};
     std::atomic<uint32_t> delivered_level{0};
     referee::WorldCheck check;
     referee::WorldRehearsal rehearsal;
@@ -736,8 +737,12 @@ void PollAutomaticScene(){
 bool AutomaticSceneWorkPending(){auto a=automatic();return a&&a->work_pending.load();}
 
 bool AutomaticWorldOwnsNextFrame() {
+    return AutomaticWorldLevelNextFrame()!=0;
+}
+
+uint32_t AutomaticWorldLevelNextFrame() {
     auto a=automatic();
-    return a&&a->manage_levels&&a->owns_next.load(std::memory_order_relaxed);
+    return a&&a->manage_levels?a->next_level.load(std::memory_order_relaxed):0;
 }
 
 uint32_t AutomaticWorldLevelShown() {
@@ -769,7 +774,7 @@ static void WorldPresent(Automatic& a) {
     const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
-    const bool previous_trial=a.owns_next.load(std::memory_order_relaxed);
+    const bool previous_trial=a.next_level.load(std::memory_order_relaxed)!=0;
     const bool previous_small=a.redirect_next.load(std::memory_order_relaxed);
     const bool changed=a.level!=requested||a.checked_model!=a.model;
     s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
@@ -843,7 +848,7 @@ static void WorldPresent(Automatic& a) {
     const bool reference=can_check&&!previous_small&&previous_trial;
     a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
     if(can_check&&a.check.Steady()&&a.epoch%600==0)a.check.Begin();
-    a.owns_next.store(can_check,std::memory_order_relaxed);
+    a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
     a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);

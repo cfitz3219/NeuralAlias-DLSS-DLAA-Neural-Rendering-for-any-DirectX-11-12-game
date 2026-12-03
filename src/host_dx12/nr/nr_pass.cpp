@@ -582,7 +582,7 @@ void FailNextDeviceInitializationForTests() { fail_device_init_for_tests.store(t
 
 bool WantsInputs()
 {
-    return na::settings::EffectsReady() && !native::OwnsRoute() && HasRuntime() && na::settings::Get().nr_enabled.load(std::memory_order_relaxed) != 0 &&
+    return na::settings::EffectsReady() && !native::OwnsRoute() && Requested(na::settings::Get()) && HasRuntime() &&
            !na::dlss::NvidiaProductsHeld() && !g.latched.load(std::memory_order_acquire);
 }
 
@@ -837,8 +837,9 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (native::OwnsRoute()) return; // already enhanced both FG inputs, never process generated frames
     if (!queue || !backbuffer) return;
     const na::settings::Settings& st = na::settings::Get();
+    const Look look = ReadLook(st);
     // FSR 3.1 is the family in use, or DLSS <-> FSR 3.1 is being switched: treated as Off (the feature is let go below).
-    if (!na::settings::EffectsReady() || !st.nr_enabled.load(std::memory_order_relaxed) || na::dlss::NvidiaProductsHeld()) {
+    if (!na::settings::EffectsReady() || !st.nr_enabled.load(std::memory_order_relaxed) || !look.intensity || na::dlss::NvidiaProductsHeld()) {
         g.active.store(0, std::memory_order_release);
         std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
         if (!lock.owns_lock()) return;
@@ -909,7 +910,6 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     g.motion_format = g.ready->motion->GetDesc().Format;
     g.last_consumed_input = g.ready->serial;
     g.inputs_fresh = g.input_value > g.last_consumed_input;
-    const Look look = ReadLook(st);
     const uint64_t signature = look.Signature();
     if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
     g.setting_signature = signature;

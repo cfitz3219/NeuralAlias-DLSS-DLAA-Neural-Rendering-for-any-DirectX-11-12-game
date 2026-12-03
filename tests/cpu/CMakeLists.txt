@@ -77,6 +77,7 @@ na_add_cpu_test(replay_movers)
 na_add_cpu_test(replay_governor)
 # The referee's scoring (stage 1 of the unify plan): picture, result, motion, jitter on known pictures.
 na_add_cpu_test(referee)
+na_add_cpu_test(referee_scene_switch)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
 # What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).
