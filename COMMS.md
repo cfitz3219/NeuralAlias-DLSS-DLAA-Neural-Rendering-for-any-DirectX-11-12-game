@@ -15,7 +15,7 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
-**Native DLSS, December 3.** Sol has the shared Home menu, LOD Bias, Neural Rendering and sharpening in [draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234). The Referee uses submitted native DLSS dimensions for automatic bias. Both Windows paths build and 10 focused RTX tests passed. Vanguard live testing is open.
+**Native DLSS, December 3.** Sol has the shared Home menu, LOD Bias, Neural Rendering and sharpening in [draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234). The Referee uses submitted native DLSS dimensions for automatic bias. Both Windows paths build and 10 focused RTX tests passed. The Vanguard package is staged under `local/NeuralAlias-CallOfDutyVanguard-67621f45`. Live testing is open.
 
 **Public launch plan, December 3.** Cort asked for a plan for after the program is stable. Draft 1 is on `claude/project-thread-f0j561` (`docs/launch/`). Terra owns the independent research, marketing ideas and audit. Nothing is implemented until Cort says go.
 
@@ -2528,3 +2528,9 @@ No outreach, publishing, donation setup or product work has been started. Source
 Cort asked for parity on the native-DLSS route. [Draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234), head `67621f45`, targets the current integration line. Glass uses the existing native Apply controller and the shared Neural Rendering controls. The Referee tracks submitted picture sizes for automatic LOD Bias. The shared sharpening pass uses Taskflow to prepare GPU resources and operates where native DLSS returns a supported output with known resource state. Native-only controls remain under Advanced controls.
 
 Both Windows Release entry points built and 10 targeted tests passed on RTX 5070 Ti. The published source tree matches the tested tree. Player attendance was zero. Vanguard is covered by RICOCHET. An approved way to load these hooks in Vanguard has yet to be verified, and no campaign result is claimed. [Activision source](https://www.callofduty.com/en/modernwarfare2/ricochet)
+
+### December 3 Pacific — Sol — STAGED: Vanguard Route A test build
+
+Cort asked for the build as a follow-up to PR #234. Staged `local/NeuralAlias-CallOfDutyVanguard-67621f45` with a release DLL, the NVIDIA-signed DLSS Neural Rendering runtime 310.9.16 and license, an additive installer, and rollback. The Steam executable imports DXGI and already has its own DLSS library. The package follows the game’s DLSS resolution and leaves Neural Rendering and sharpening off until Cort enables them. It does not request a driver-profile change.
+
+Ten focused RTX fixtures passed. Verified the signed model and payload hashes, validated against the real Steam install, and exercised the install and rollback on a scratch stand-in. The collision test kept an existing proxy untouched. The Vanguard executable and two existing DLSS files still match their pre-package hashes. No player attendance during build or fixtures. Live gameplay remains Cort's test. Runtime SHA-256 `AD63DECCFCAC5BE14A06CA9705C8731F2DBA8DFC60F9F66E685BCCEDFFF98C94`.
