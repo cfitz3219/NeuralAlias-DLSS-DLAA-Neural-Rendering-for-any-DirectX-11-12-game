@@ -331,7 +331,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
-					<div class="rowl" data-if="!fsr"><span>DLSS Model</span>
+					<div class="rowl" data-if="!fsr &amp;&amp; dlss_model_offered"><span>DLSS Model</span>
 						<div class="seg small" id="dmseg">
 							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>
 							<div class="opt" data-class-on="dlss_model == 255" data-event-click="set_dlss_model(255)">Auto</div>
@@ -341,7 +341,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="dlss_model == 10" data-event-click="set_dlss_model(10)">J</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr"><span>Frame Gen Model</span>
+					<div class="rowl" data-if="fg_offered &amp;&amp; !fsr &amp;&amp; fg_model_offered"><span>Frame Gen Model</span>
 						<div class="seg small" id="fmseg">
 							<div class="hlglow" id="fmhlglow"/><div class="hl" id="fmhl"/>
 							<div class="opt" data-class-on="fg_model == 3" data-event-click="set_fg_model(3)">Fast</div>
@@ -356,8 +356,10 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="body">
 					<h4>SUPPORT</h4>
 					<div class="closebtn" data-event-click="close">Close Menu</div>
+					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Open</div></div>
 					<h4 class="second" data-if="nr_offered">NEURAL RENDERING SETTINGS</h4>
+					<div class="note" data-if="nr_note != ''">{{nr_note}}</div>
 					<div class="rowl" data-if="nr_offered" data-class-na="!nr_on"><span>Intensity</span>
 						<div class="sharp-line nr-paper">
 							<input id="nrstrength" type="range" aria-label="Neural Rendering Intensity" min="0" max="100" step="1" data-value="nr_strength"/>
@@ -400,6 +402,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="body">
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="rowl" data-if="native_dlss"><span>Advanced controls</span><div class="val" data-event-click="full_menu">Open</div></div>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
@@ -414,7 +417,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 			</div>
 			<div class="st stg d0">
 				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
-				<div class="sub" data-if="state != 0">{{reason}}</div>
+				<div class="sub" data-if="state != 0 || native_dlss">{{reason}}</div>
 			</div>
 			<div class="c stg d1">
 				<div class="seg" id="seg">
@@ -422,7 +425,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
 				</div>
 			</div>
-			<div class="c grow stg d2">
+			<div class="c grow stg d2" data-if="sharpness_offered">
 				<div class="cap sharpening-caption"><span id="sharpening-name" aria-label="NeuralAlias Sharpening">NeuralAlias Sharpening</span></div>
 				<div class="sharp-line">
 					<input id="sharp" type="range" aria-label="NeuralAlias Sharpening" min="0" max="100" step="1" data-value="sharpness"/>

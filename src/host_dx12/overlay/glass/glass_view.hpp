@@ -55,6 +55,9 @@ private:
 
     // Bound data
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
+    bool native_dlss_ = false;
+    bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true;
+    Rml::String nr_note_;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
     int dlss_model_ = 255;

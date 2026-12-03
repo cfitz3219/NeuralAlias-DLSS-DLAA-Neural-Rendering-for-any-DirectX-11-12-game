@@ -1,6 +1,10 @@
 #include "host_dx12/fg/camera.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
+#include "host_dx12/adapters/mode_control.hpp"
+#include "host_dx12/background/work.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
+#include "host_dx12/observe/producers.hpp"
 #include "host_dx12/adapters/tlou1/apply.hpp"
 #include "host_dx12/adapters/tsushima/apply.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
@@ -141,6 +145,12 @@ DWORD WINAPI InitThread(LPVOID)
     na::ngx::SetDetailLogging(GetPrivateProfileIntW(L"observe", L"detail", 0, ini) == 1);
     // GPU timestamps around the DLSS evaluate ([observe] gpu_timing=0 to disable).
     na::gputime::SetEnabled(GetPrivateProfileIntW(L"observe", L"gpu_timing", 1, ini) == 1);
+    na::mode::Start();
+    na::referee::route_a::Configure(ini);
+    na::settings::ConfigureReferee(false, na::referee::gpu::Supported());
+    na::observe::RequestInstall(GetPrivateProfileIntW(L"observe", L"producers", 1, ini) == 1);
+    na::background::Start();
+    na::observe::SetBackgroundSubmitter(&na::background::Submit);
     na::overlay::RegisterRouteAMenu();
     wchar_t status_path[MAX_PATH];
     wsprintfW(status_path,L"%s\\NeuralAliasSL-status.log",dir);
@@ -158,6 +168,10 @@ DWORD WINAPI InitThread(LPVOID)
         GetPrivateProfileStringA("overlay", "font_body", "", body, sizeof(body), ini_a);
         GetPrivateProfileStringA("overlay", "font_title", "", title, sizeof(title), ini_a);
         na::ui::SetFontPaths(body, title);
+        wchar_t menu[16] = {};
+        GetPrivateProfileStringW(L"overlay", L"menu", L"glass", menu, 16, ini);
+        na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
+        na::overlay::SetGlassFrost(GetPrivateProfileIntW(L"overlay", L"frost", 1, ini) != 0);
         for(unsigned attempt=0;attempt<3;++attempt){
             na::overlay::StartMenu();if(na::overlay::GetStats().input_hooks==8)break;
             if(attempt<2)Sleep(50);

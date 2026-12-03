@@ -34,6 +34,11 @@ struct Snapshot {
     std::vector<Level> levels;
     int level = 0;              // index into levels
     std::string level_word;     // one word beside the level control: "Applied", "Preparing"
+    bool native_dlss = false;
+    bool sharpness_offered = true;
+    bool dlss_model_offered = true;
+    bool fg_model_offered = true;
+    std::string nr_note;
     int sharpness = 67;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now

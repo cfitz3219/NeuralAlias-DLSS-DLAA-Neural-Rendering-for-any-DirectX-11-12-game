@@ -3,8 +3,8 @@
 // list. Right after a successful evaluation the Referee's existing capture is
 // recorded into that same list; it counts only once the game has submitted the
 // list, and it is judged against the present that follows. Witness only: the
-// existing picture, result, motion and jitter verdicts are logged. No trial is
-// started and nothing in the game's frame is changed.
+// existing picture, result, motion and jitter verdicts are logged. The observed
+// render and output sizes also select the automatic LOD Bias for later frames.
 //
 // Used only while no other route owns the frame's present receipt (the added
 // DLAA routes own it themselves), so two routes never feed one sample.
@@ -12,6 +12,17 @@
 #include "host_dx12/capture/referee_gpu.hpp"
 
 namespace na::referee::route_a {
+
+void Configure(const wchar_t* ini);
+bool Configured();
+
+struct Picture {
+    uint32_t render_w = 0, render_h = 0, output_w = 0, output_h = 0;
+    explicit operator bool() const { return render_w && render_h && output_w && output_h; }
+};
+Picture LastPicture();
+int32_t LodBiasX100(const Picture& picture);
+void OnReset(ID3D12GraphicsCommandList* list);
 
 struct Evaluated {
     uint64_t feature = 0; // the game's DLSS feature: its history is the temporal sequence

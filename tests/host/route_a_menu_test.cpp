@@ -1,5 +1,7 @@
 #include "test_support.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
+#include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/motion/live_flow.hpp"
 #include "host_dx12/overlay/route_a_panel.hpp"
@@ -107,7 +109,70 @@ int main() {
         if(!strcmp(section->title,"Lighting")||!strcmp(section->title,"GPU infrastructure")){CHECK(section->page==na::menu::Page::Experimental);++effects;}
     }
     CHECK(effects==3);
-    na::j2::SetEnabled(false);na::observe::SetProcessExiting();
+    na::j2::SetEnabled(false);
+    {
+        namespace native = na::referee::route_a;
+        native::Configure(L"");
+        st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+        CHECK(native::LodBiasX100({1920,1080,1920,1080}) == -100);
+        CHECK(native::LodBiasX100({1280,720,1920,1080}) == -158);
+        CHECK(native::LodBiasX100({960,540,1920,1080}) == -200);
+        st.j2_texture_detail_x100.store(-50);
+        CHECK(native::LodBiasX100({1280,720,1920,1080}) == -50);
+        na::glass::Snapshot glass;
+        CHECK(na::glass::Applies());
+        na::glass::FillSnapshot(glass, "Native DLSS fixture");
+        CHECK(glass.native_dlss && glass.levels.size() == 5);
+        CHECK(glass.nr_offered && !glass.nr_can && !glass.lod_can);
+        CHECK(glass.state == na::glass::StateKind::Preparing && !glass.levels[0].offered);
+        na::glass::HostActions(nullptr, nullptr).set_enabled(false);
+        na::glass::FillSnapshot(glass, "Native DLSS fixture");
+        CHECK(!glass.enabled && glass.word == "Off");
+        test::Device d;
+        if (test::CreateDevice(d)) {
+            test::ComPtr<ID3D12CommandAllocator> allocator;
+            test::ComPtr<ID3D12GraphicsCommandList> list;
+            test::ComPtr<ID3D12CommandQueue> queue;
+            D3D12_COMMAND_QUEUE_DESC queue_desc{};
+            REQUIRE(SUCCEEDED(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+            REQUIRE(SUCCEEDED(d.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+            REQUIRE(SUCCEEDED(d.device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))));
+            auto color = test::CreateTexture(d.device.Get(), 320, 180, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_NONE);
+            auto output = test::CreateTexture(d.device.Get(), 640, 360, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_NONE);
+            REQUIRE(color && output);
+            native::Evaluated eval;
+            eval.feature = 1;
+            eval.color = color.Get();
+            eval.output = output.Get();
+            eval.render_w = 320; eval.render_h = 180; eval.output_w = 640; eval.output_h = 360;
+            int chain = 0;
+            auto present = [&] {
+                na::referee::gpu::Presentation receipt{0, &chain};
+                native::OnPresent(receipt);
+            };
+            REQUIRE(SUCCEEDED(list->Close()));
+            native::OnEvaluated(list.Get(), eval);
+            present();
+            CHECK(!native::LastPicture()); // recorded only
+            native::OnEvaluated(list.Get(), eval);
+            native::OnReset(list.Get());
+            ID3D12CommandList* lists[] = {list.Get()};
+            native::OnExecuted(queue.Get(), 1, lists);
+            present();
+            CHECK(!native::LastPicture()); // abandoned recording
+            native::OnEvaluated(list.Get(), eval);
+            queue->ExecuteCommandLists(1, lists);
+            native::OnExecuted(queue.Get(), 1, lists);
+            present();
+            CHECK(native::LastPicture().output_w == 640 && native::LastPicture().render_w == 320);
+            st.enabled.store(1);
+            na::glass::FillSnapshot(glass, "Native DLSS fixture");
+            CHECK(glass.word == "Upscaled" && glass.reason.find("320x180 to 640x360") != std::string::npos);
+        }
+    }
+    na::observe::SetProcessExiting();
     ImGui::DestroyContext();
     return test::finish("route_a_menu_test");
 }

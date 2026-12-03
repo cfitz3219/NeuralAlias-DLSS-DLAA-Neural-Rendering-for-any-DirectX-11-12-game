@@ -16,6 +16,7 @@
 #include "host_dx12/adapters/unreal/screen_percentage.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -220,7 +221,7 @@ DWORD WINAPI InitThread(LPVOID)
         na::ui::SetFontPaths(body, title);
         // Hidden while it is being built: menu=glass makes Home open the glass menu (overlay/glass).
         wchar_t menu[16] = {};
-        GetPrivateProfileStringW(L"overlay", L"menu", L"", menu, 16, g_ini);
+        GetPrivateProfileStringW(L"overlay", L"menu", GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1 ? L"glass" : L"", menu, 16, g_ini);
         na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
         // frost=0: the glass menu with plain glass and its designed colours (to compare the cost).
         na::overlay::SetGlassFrost(GetPrivateProfileIntW(L"overlay", L"frost", 1, g_ini) != 0);
@@ -236,6 +237,7 @@ DWORD WINAPI InitThread(LPVOID)
     bool route_a = GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1;
     bool route_a_started = false;
     if (route_a) {
+        na::referee::route_a::Configure(g_ini);
         // Driver profile writes are deferred until renderer persistence authority.
         na::fg::preset::ReadUpscalerOverrides(); // read-only: does the NVIDIA app force a DLSS preset?
         // Game-facing Streamline boundary: observes the game's tags and its Present
@@ -326,7 +328,7 @@ DWORD WINAPI InitThread(LPVOID)
     // C8: discovery observation producers (H1/H2). Off by default until a
     // consumer (A5 classifier) runs; [observe] producers=1 turns them on.
     const bool native11 = na::on12::NativeRoute();
-    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1;
+    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", route_a ? 1 : 0, g_ini) == 1;
     na::observe::RequestInstall(dx12_producers);
     // Each route supplies scene inputs through its own observer.
     na::j2::SetEnabled(GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&
