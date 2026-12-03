@@ -144,5 +144,125 @@ int main()
             t.Carry(0);
             CHECK(t.MoveMask() == 0 && t.Carried() == 0 && !t.Observe(W(.003f, {}, 2.f, 9.f), 0));
         }},
+        {"a class put back again and again waits 5, 10, 20, then 40 minutes; black counts double", [] {
+            const uint64_t minute = 60000;
+            // Runs one trial of OtherTarget from `at`; returns the time of its decision.
+            const auto Fail = [&](CoverageTrial& t, uint64_t at, bool black) {
+                const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
+                t.Observe(high, at); t.Observe(high, at + 5000);
+                CHECK(t.TrialClass() == int(LeftClass::OtherTarget));
+                if (black) { CHECK(t.Observe(W(.02f, {}, 1.f, 0), at + 10000)); return at + 10000; }
+                t.Observe(high, at + 10000); t.Observe(high, at + 15000);
+                CHECK(t.Observe(high, at + 20000));
+                return at + 20000;
+            };
+            CoverageTrial t;
+            uint64_t at = 0;
+            for (const uint64_t wait : {5 * minute, 10 * minute, 20 * minute, 40 * minute, 40 * minute}) {
+                const uint64_t decided = Fail(t, at, false);
+                CHECK(t.StillUntil(unsigned(LeftClass::OtherTarget)) == decided + wait);
+                at = decided + wait + 1;
+            }
+            // Black is seen by the player: the first such put-back already waits ten minutes, the second forty.
+            CoverageTrial b;
+            uint64_t decided = Fail(b, 0, true);
+            CHECK(b.StillUntil(unsigned(LeftClass::OtherTarget)) == decided + 10 * minute);
+            decided = Fail(b, decided + 10 * minute + 1, true);
+            CHECK(b.StillUntil(unsigned(LeftClass::OtherTarget)) == decided + 40 * minute);
+            // A class that is kept starts from nothing again.
+            CoverageTrial k;
+            decided = Fail(k, 0, false);
+            const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
+            at = decided + 5 * minute + 1;
+            k.Observe(high, at); k.Observe(high, at + 5000);
+            k.Observe(W(.004f, {}), at + 10000); k.Observe(W(.004f, {}), at + 15000); k.Observe(W(.004f, {}), at + 20000);
+            CHECK(k.KeptMask() == 1u << unsigned(LeftClass::OtherTarget) && k.PutBacks(unsigned(LeftClass::OtherTarget)) == 0);
+        }},
+        {"dark picture (night, space): black that comes and goes with things moving does not take a class back", [] {
+            // The stand-in: most pairs have cells turning black and back (things moving in front of a black
+            // background), and thousands of cells are black on both frames, a number that moves with the view.
+            const auto Dark = [](float share, std::initializer_list<std::pair<LeftClass, uint64_t>> left, float cells, float flashes) {
+                auto w = W(share, left, .9f, cells);
+                w.dark = true;
+                w.black_flashes = flashes;
+                return w;
+            };
+            // Without the trait the same numbers take the class back "for black": such a game could keep nothing.
+            {
+                CoverageTrial t;
+                t.Observe(W(.02f, {{LeftClass::Deferred, 50}}, .9f, 3000.f), 0);
+                t.Observe(W(.02f, {{LeftClass::Deferred, 50}}, .9f, 3100.f), 5000);
+                CHECK(t.TrialClass() == int(LeftClass::Deferred));
+                CHECK(t.Observe(W(.004f, {}, .9f, 3600.f), 10000));
+                CHECK(t.VerdictOf(unsigned(LeftClass::Deferred)) == CoverageTrial::Verdict::Still);
+            }
+            // With it: the share decides, and the class is kept.
+            {
+                CoverageTrial t;
+                t.Observe(Dark(.02f, {{LeftClass::Deferred, 50}}, 3000.f, .01f), 0);
+                t.Observe(Dark(.02f, {{LeftClass::Deferred, 50}}, 3100.f, .01f), 5000);
+                CHECK(t.TrialClass() == int(LeftClass::Deferred));
+                t.Observe(Dark(.004f, {}, 3600.f, .01f), 10000);
+                t.Observe(Dark(.004f, {}, 2500.f, .02f), 15000);
+                CHECK(t.Observe(Dark(.004f, {}, 4100.f, .0f), 20000));
+                CHECK(t.KeptMask() == 1u << unsigned(LeftClass::Deferred));
+            }
+            // A dark picture still shows a real fault: surfaces flashing black with the class moved.
+            {
+                CoverageTrial t;
+                t.Observe(Dark(.02f, {{LeftClass::Deferred, 50}}, 3000.f, .01f), 0);
+                t.Observe(Dark(.02f, {{LeftClass::Deferred, 50}}, 3100.f, .01f), 5000);
+                t.Observe(Dark(.004f, {}, 3000.f, .01f), 10000);
+                CHECK(t.Observe(Dark(.004f, {}, 3000.f, .25f), 15000)); // the capture's rate: 4 black samples of 16
+                CHECK(t.VerdictOf(unsigned(LeftClass::Deferred)) == CoverageTrial::Verdict::Still && t.MoveMask() == 0);
+            }
+        }},
+        {"DLAA off and on: a class put back keeps waiting in the next scene, and its waits keep growing", [] {
+            const uint64_t minute = 60000;
+            CoverageTrial before;
+            const auto high = W(.02f, {{LeftClass::RuleOff, 30}, {LeftClass::Other, 30}});
+            before.Observe(high, 0); before.Observe(high, 5000);
+            CHECK(before.TrialClass() == int(LeftClass::RuleOff));
+            CHECK(before.Observe(W(.02f, {}, 1.f, 0), 10000)); // black while settling
+            const CoverageCarry carry = before.CarryOut();
+            CHECK(carry.Any() && carry.kept == 0 && carry.put_backs[unsigned(LeftClass::RuleOff)] == 2);
+            // The next scene, one minute later: RuleOff is not tried, the next class is.
+            CoverageTrial next;
+            next.Carry(carry, minute);
+            CHECK(next.VerdictOf(unsigned(LeftClass::RuleOff)) == CoverageTrial::Verdict::Still);
+            next.Observe(high, minute); next.Observe(high, minute + 5000);
+            CHECK(next.TrialClass() == int(LeftClass::Other));
+            // A scene that starts after the wait is over tries it again, and a second black waits forty minutes.
+            CoverageTrial later;
+            later.Carry(carry, 10000 + 10 * minute + 1);
+            CHECK(later.VerdictOf(unsigned(LeftClass::RuleOff)) == CoverageTrial::Verdict::Unknown);
+            const uint64_t at = 11 * minute;
+            later.Observe(high, at); later.Observe(high, at + 5000);
+            CHECK(later.TrialClass() == int(LeftClass::RuleOff));
+            CHECK(later.Observe(W(.02f, {}, 1.f, 0), at + 10000));
+            CHECK(later.StillUntil(unsigned(LeftClass::RuleOff)) == at + 10000 + 40 * minute);
+        }},
+        {"probation compares black with what the scene before had, and in a dark picture counts flashes only", [] {
+            const uint32_t mask = 1u << unsigned(LeftClass::OwnViewport);
+            CoverageCarry from;
+            from.kept = mask;
+            from.black_cells = 6.f; // the scene before had six lasting black cells with the class moved
+            CoverageTrial same;
+            same.Carry(from, 0);
+            CHECK(!same.Observe(W(.003f, {}, 0.f, 7.f), 0) && same.MoveMask() == mask);  // about the same: stays
+            CoverageTrial more;
+            more.Carry(from, 0);
+            CHECK(more.Observe(W(.003f, {}, 0.f, 12.f), 0) && more.MoveMask() == 0);      // clearly more: afresh
+            // Dark: thousands of black cells are the picture; only a flash takes the carried class back.
+            CoverageTrial dark;
+            dark.Carry(from, 0);
+            auto w = W(.003f, {}, .9f, 4000.f);
+            w.dark = true;
+            CHECK(!dark.Observe(w, 0) && dark.MoveMask() == mask);
+            CoverageTrial flash;
+            flash.Carry(from, 0);
+            w.black_flashes = .2f;
+            CHECK(flash.Observe(w, 0) && flash.MoveMask() == 0);
+        }},
     });
 }

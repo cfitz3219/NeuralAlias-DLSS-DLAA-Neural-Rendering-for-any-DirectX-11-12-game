@@ -164,6 +164,99 @@ int main()
             for (unsigned i = 0; i < 40; ++i) CHECK(!w.Observe(i % 2 ? back : gone, true, false));
             CHECK(w.Current() == OverlayWatch::Phase::On);
         }},
+        {"a trial that keeps failing is looked at again 2, 4, 8, 16 times less often (on, off, on)", [] {
+            DropoutWatch w;
+            unsigned at = 0;
+            unsigned trials = 0;
+            uint64_t expected = DropoutWatch::kRetryAfter;
+            for (unsigned round = 0; round < 6; ++round) {
+                CHECK(Run(w, at, 200, [] { return true; }) > 0);                       // the symptom: a trial
+                CHECK(w.Current() == DropoutWatch::Phase::Trial);
+                ++trials;
+                CHECK(Run(w, at, 700, [] { return true; }) > 0);                       // it continues: ruled out
+                CHECK(w.Current() == DropoutWatch::Phase::RuledOut && w.RuleOuts() == trials);
+                CHECK(w.RetryIn() == expected);
+                unsigned waited = 0;
+                while (w.Current() == DropoutWatch::Phase::RuledOut && waited < 70000) waited += Run(w, at, 70000, [] { return true; });
+                CHECK(waited == expected);
+                if (round < DropoutWatch::kRetryGrowth) expected *= 2;
+            }
+            CHECK(expected == uint64_t(DropoutWatch::kRetryAfter) << DropoutWatch::kRetryGrowth);
+            // A move that then holds for a whole retry period was a real answer: the count starts again.
+            CHECK(Run(w, at, 200, [] { return true; }) > 0);
+            CHECK(Run(w, at, 700, [] { return false; }) > 0);
+            CHECK(w.Current() == DropoutWatch::Phase::Kept && w.RuleOuts() == trials);
+            const DropoutPair clean{0, 0, kCells};
+            for (unsigned i = 0; i <= DropoutWatch::kRetryAfter; ++i) w.Observe(clean, kSamples[i % 16], kSamples[(i + 1) % 16], true);
+            CHECK(w.Current() == DropoutWatch::Phase::Kept && w.RuleOuts() == 0);
+        }},
+        {"dark picture (night, space): things moving in front of black start no trial; the capture's flashes still do", [] {
+            // Things moving: on every pair some cells uncover black while others cover it.
+            DropoutPair moving; moving.cells = kCells; moving.gone = 5; moving.back = 4; moving.black = 3000;
+            DropoutWatch plain, dark;
+            dark.BlackIsNormal(true);
+            bool plain_changed = false;
+            for (unsigned i = 0; i < 400; ++i) {
+                plain_changed |= plain.Observe(moving, kSamples[i % 16], kSamples[(i + 1) % 16], true);
+                CHECK(!dark.Observe(moving, kSamples[i % 16], kSamples[(i + 1) % 16], true));
+            }
+            CHECK(plain_changed);                                   // without the trait: trial after trial
+            CHECK(dark.Current() == DropoutWatch::Phase::Watch && dark.Onsets() == 0);
+            // The sample-locked fault is one-sided (black on one frame, back on the next): found in the dark too.
+            unsigned at = 0;
+            CHECK(Run(dark, at, 200, [] { return true; }) > 0);
+            CHECK(dark.Current() == DropoutWatch::Phase::Trial);
+            // In its trial, lasting black (which is the picture here) does not rule the move out.
+            DropoutPair black; black.cells = kCells; black.black = 3000;
+            for (unsigned i = 0; i < 12; ++i) dark.Observe(black, kSamples[0], kSamples[1], true);
+            CHECK(dark.Current() == DropoutWatch::Phase::Trial);
+        }},
+        {"flashes of black are counted; things moving, lasting black and flashes of light are not", [] {
+            const auto P = [](unsigned gone, unsigned back) { DropoutPair p; p.cells = kCells; p.gone = gone; p.back = back; return p; };
+            FlashCount f;
+            CHECK(!f.Note(P(6, 0), true) && f.Note(P(0, 6), true));            // black for one frame
+            CHECK(!f.Note(P(4, 0), true) && !f.Note(P(0, 0), true) && f.Note(P(0, 5), true)); // black for two frames
+            CHECK(f.Flashes() == 2);
+            for (unsigned i = 0; i < 50; ++i) CHECK(!f.Note(P(5, 4), true));    // things moving: both directions at once
+            CHECK(!f.Note(P(0, 6), true) && !f.Note(P(6, 0), true));            // a flash of light: the other order
+            for (unsigned i = 0; i < FlashCount::kGap + 1; ++i) f.Note(P(0, 0), true);
+            CHECK(!f.Note(P(6, 0), true));
+            for (unsigned i = 0; i < FlashCount::kGap; ++i) CHECK(!f.Note(P(0, 0), true));
+            CHECK(!f.Note(P(0, 6), true));                                      // too late: something left, something else arrived
+            CHECK(!f.Note(P(6, 0), true) && !f.Note(P(0, 60), true));           // not the same surfaces coming back
+            CHECK(!f.Note(P(6, 0), true) && !f.Note(P(0, 6), false));           // the view changed in between
+            CHECK(f.Flashes() == 2);
+        }},
+        {"overlay watch: the same answer again and again is looked at less often; another answer starts over", [] {
+            OverlayWatch w;
+            DropoutPair gone; gone.cells = kCells; gone.gone = 3;
+            DropoutPair back; back.cells = kCells; back.back = 3;
+            const DropoutPair none{0, 0, kCells};
+            uint64_t expected = OverlayWatch::kRetryAfter;
+            for (unsigned round = 0; round < 4; ++round) {
+                // Overlays on the sample: dropouts. On the game's grid: none. The earlier rule is kept (Off).
+                for (unsigned i = 0; i < 6 && w.Current() == OverlayWatch::Phase::On; ++i) w.Observe(i % 2 ? back : gone, true, true);
+                CHECK(w.Current() == OverlayWatch::Phase::TrialOff);
+                while (w.Current() == OverlayWatch::Phase::TrialOff) w.Observe(none, true, false);
+                CHECK(w.Current() == OverlayWatch::Phase::Off && w.SameAnswers() == round + 1);
+                uint64_t waited = 0;
+                while (w.Current() == OverlayWatch::Phase::Off && waited < 70000) { w.Observe(none, true, false); ++waited; }
+                CHECK(waited == expected);   // the dropouts are shown again only this often
+                expected *= 2;
+            }
+            // This time the dropouts continue without the move: the other answer, looked at again as soon as usual.
+            for (unsigned i = 0; i < 6 && w.Current() == OverlayWatch::Phase::On; ++i) w.Observe(i % 2 ? back : gone, true, true);
+            for (unsigned i = 0; i < 20 && w.Current() == OverlayWatch::Phase::TrialOff; ++i) w.Observe(i % 2 ? back : gone, true, false);
+            CHECK(w.Current() == OverlayWatch::Phase::RuledOut && w.SameAnswers() == 1);
+        }},
+        {"overlay watch, dark picture: lasting black starts no trial", [] {
+            OverlayWatch plain, dark;
+            dark.BlackIsNormal(true);
+            DropoutPair black; black.cells = kCells; black.black = 3000;
+            for (unsigned i = 0; i < OverlayWatch::kTrialLeast * 2; ++i) { plain.Observe(black, true, true); dark.Observe(black, true, true); }
+            CHECK(plain.Current() == OverlayWatch::Phase::TrialOff);
+            CHECK(dark.Current() == OverlayWatch::Phase::On && dark.OverlaysOn());
+        }},
         {"two isolated events far apart are forgotten", [] {
             DropoutWatch w;
             DropoutPair gone; gone.cells = kCells; gone.gone = 2;

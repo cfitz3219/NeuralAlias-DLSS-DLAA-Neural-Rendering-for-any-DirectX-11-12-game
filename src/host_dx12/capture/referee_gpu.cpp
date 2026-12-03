@@ -115,9 +115,16 @@ struct State {
     } geometry;
     // What kind of frames this game shows (core/referee_kind.hpp): read from every sample, both APIs.
     FrameKind kind;
-    // referee/coverage-trial: the classes the last scene of each route had proved, for the scene after it on
-    // the same swap chain (CoverageTrial::Carry).
-    uint32_t coverage_carry[2]{};
+    // What the last scene of each route hands to the scene after it on the same swap chain: the classes it had
+    // proved and those it had put back with their waits (CoverageTrial::Carry), and how often the dropout and
+    // overlay watches had reached the same answer (their waits keep growing across scenes).
+    struct SceneCarry {
+        CoverageCarry coverage;
+        unsigned dropout_rule_outs = 0, overlay_same = 0;
+        bool overlay_off = false;
+        bool Any() const { return coverage.Any() || dropout_rule_outs || overlay_same; }
+    };
+    SceneCarry coverage_carry[2]{};
     const void* coverage_carry_source[2]{};
     std::atomic<uint32_t> kind_traits{0};
     ULONGLONG kind_logged_at = 0;
@@ -138,7 +145,8 @@ struct State {
         CoverageTrial coverage;
         bool coverage_hinted = false;
         uint32_t win_pairs = 0;
-        float win_black_events = 0, win_black_cells = 0;
+        float win_black_events = 0, win_black_cells = 0, win_black_flashes = 0;
+        FlashCount flashes;
         std::array<float, FlickerTransition::count> dropout_view{};
         bool dropout_view_known = false;
         ULONGLONG dropout_observed_at = 0;
@@ -216,9 +224,13 @@ void remember_coverage(unsigned index)
 {
     const auto& control = g.jitter_controls[index];
     if (!control.source) return;
-    const uint32_t kept = control.coverage.KeptMask();
-    if (!kept && g.coverage_carry_source[index] == control.source) return; // an empty scene in between forgets nothing
-    g.coverage_carry[index] = kept;
+    State::SceneCarry out;
+    out.coverage = control.coverage.CarryOut();
+    out.dropout_rule_outs = control.dropout.RuleOuts();
+    out.overlay_same = control.overlay.SameAnswers();
+    out.overlay_off = control.overlay.LastAnswerOff();
+    if (!out.Any() && g.coverage_carry_source[index] == control.source) return; // an empty scene in between forgets nothing
+    g.coverage_carry[index] = out;
     g.coverage_carry_source[index] = control.source;
 }
 
@@ -254,10 +266,11 @@ void log_dropout(const DropoutWatch& watch, shadow::Path path, uint64_t frame, c
                             watch.BlackSample(i).x, watch.BlackSample(i).y);
     na::eventlog::Emit("referee_dropout",
         "frame=%llu path=%s phase=%s move_still_meshes=%d why=\"%s\" pair{gone=%u back=%u cells=%u} onsets=%u returns=%u "
-        "black_samples_px=\"%s\" trial{pairs=%u events=%u challenges=%u} recurred=%u",
+        "black_samples_px=\"%s\" trial{pairs=%u events=%u challenges=%u} recurred=%u ruled_out_in_a_row=%u looked_at_again_in_pairs=%llu",
         static_cast<unsigned long long>(frame), path == shadow::Path::Native11 ? "native11" : "dx12",
         dropout_phase(watch.Current()), watch.MoveStillMeshes() ? 1 : 0, watch.Why(), pair.gone, pair.back, pair.cells,
-        watch.Onsets(), watch.Returns(), samples, watch.TrialPairs(), watch.TrialEvents(), watch.Challenges(), watch.Recurred());
+        watch.Onsets(), watch.Returns(), samples, watch.TrialPairs(), watch.TrialEvents(), watch.Challenges(), watch.Recurred(),
+        watch.RuleOuts(), static_cast<unsigned long long>(watch.RetryIn()));
 }
 
 void log_jitter(const JitterTrial& trial, shadow::Path path, uint64_t frame)
@@ -525,9 +538,11 @@ void emit_window(bool force)
         cw.share = decided ? float(t.jitter_none) / float(decided) : 0.f;
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
+        cw.black_flashes = control.win_pairs ? control.win_black_flashes / float(control.win_pairs) : 0.f;
+        cw.dark = g.kind.Has(Trait::Dark); // black is the picture here: only flashes of black count against a class
         for (unsigned c = 0; c < kLeftClasses; ++c) cw.left[c] = g.left_by_class[index][c].exchange(0, std::memory_order_relaxed);
         control.win_pairs = 0;
-        control.win_black_events = control.win_black_cells = 0;
+        control.win_black_events = control.win_black_cells = control.win_black_flashes = 0;
         if (!control.coverage_hinted) {
             control.coverage_hinted = true;
             control.coverage.SetAvoided(na::referee::memory::CoverageAvoided(index == 1));
@@ -550,10 +565,11 @@ void emit_window(bool force)
                                     static_cast<unsigned long long>(cw.left[c]));
             na::eventlog::Emit("referee_coverage_trial",
                 "path=%s phase=%s trial=%s moved_mask=0x%02x share_pct=%.3f judged=%d baseline_pct=%.3f measured_pct=%.3f "
-                "black{events_per_pair=%.3f lasting_cells_per_pair=%.3f} left{%s} why=\"%s\"",
+                "black{events_per_pair=%.3f lasting_cells_per_pair=%.3f flashes_per_pair=%.3f dark_picture=%d} left{%s} why=\"%s\"",
                 index == 0 ? "native11" : "dx12", control.coverage.Name(), LeftClassName(unsigned(control.coverage.TrialClass())),
                 control.coverage.MoveMask(), cw.share * 100.f, cw.judged ? 1 : 0, control.coverage.Baseline() * 100.f,
-                control.coverage.Measured() * 100.f, cw.black_events, cw.black_cells, left, control.coverage.Why());
+                control.coverage.Measured() * 100.f, cw.black_events, cw.black_cells, cw.black_flashes, cw.dark ? 1 : 0, left,
+                control.coverage.Why());
         }
     }
     if (g.preview_pending) {
@@ -768,11 +784,19 @@ void collect_sample()
                     control = {};
                     control.source = g.swapchain;
                     control.scene = scene;
-                    if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index]) {
-                        control.coverage.Carry(g.coverage_carry[index]);
+                    if (g.coverage_carry_source[index] == g.swapchain && g.coverage_carry[index].Any()) {
+                        const State::SceneCarry& from = g.coverage_carry[index];
+                        control.coverage.Carry(from.coverage, GetTickCount64());
+                        control.dropout.CarryRuleOuts(from.dropout_rule_outs);
+                        control.overlay.CarrySameAnswers(from.overlay_same, from.overlay_off);
                         g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
-                        na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch carried_mask=0x%02x why=\"%s\"",
-                            index == 0 ? "native11" : "dx12", control.coverage.Carried(), control.coverage.Why());
+                        uint32_t waiting = 0;
+                        for (unsigned c = 0; c < kLeftClasses; ++c)
+                            if (control.coverage.VerdictOf(c) == CoverageTrial::Verdict::Still) waiting |= 1u << c;
+                        na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch carried_mask=0x%02x still_waiting_mask=0x%02x "
+                            "dropout_rule_outs=%u overlay_same_answers=%u why=\"%s\"",
+                            index == 0 ? "native11" : "dx12", control.coverage.Carried(), waiting, from.dropout_rule_outs, from.overlay_same,
+                            control.coverage.Carried() ? control.coverage.Why() : "what the scene before this one had learned goes with the game picture");
                     }
                     publish_jitter(index);
                 }
@@ -786,6 +810,12 @@ void collect_sample()
                     ++control.win_pairs;
                     control.win_black_events += pair.Any() ? 1.f : 0.f;
                     control.win_black_cells += float(pair.black);
+                    if (control.flashes.Note(pair, same_view)) control.win_black_flashes += 1.f;
+                    {   // The frame kind (core/referee_kind.hpp): in a dark picture black coming and going is the picture.
+                        const bool dark = (g.kind_traits.load(std::memory_order_acquire) & Bit(Trait::Dark)) != 0;
+                        control.overlay.BlackIsNormal(dark);
+                        control.dropout.BlackIsNormal(dark);
+                    }
                     // Keep comparing against the symptom's picture until the trial ends.
                     if (control.dropout.Current() != DropoutWatch::Phase::Trial) {
                         control.dropout_view = trial.image;
@@ -796,9 +826,9 @@ void collect_sample()
                     const bool overlay_changed = control.overlay.Observe(pair, same_view,
                         g.overlays_moved[index].load(std::memory_order_relaxed) != 0);
                     if (overlay_changed) {
-                        na::eventlog::Emit("referee_overlays", "frame=%llu path=%s phase=%s why=\"%s\" pair{gone=%u back=%u cells=%u}",
+                        na::eventlog::Emit("referee_overlays", "frame=%llu path=%s phase=%s why=\"%s\" pair{gone=%u back=%u cells=%u} same_answer_in_a_row=%u",
                             static_cast<unsigned long long>(g.main_ordinal), scene.placement.path == shadow::Path::Native11 ? "native11" : "dx12",
-                            control.overlay.Name(), control.overlay.Why(), pair.gone, pair.back, pair.cells);
+                            control.overlay.Name(), control.overlay.Why(), pair.gone, pair.back, pair.cells, control.overlay.SameAnswers());
                         publish_jitter(index);
                     }
                     const bool changed = !control.overlay.Busy() &&
@@ -1763,7 +1793,7 @@ void InvalidatePresentation(const void* swapchain)
     for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
         if (g.jitter_controls[i].source == swapchain) { g.jitter_controls[i] = {}; publish_jitter(i); }
         // The swap chain is gone: nothing of it is carried to another one.
-        if (i < 2 && g.coverage_carry_source[i] == swapchain) { g.coverage_carry_source[i] = nullptr; g.coverage_carry[i] = 0; }
+        if (i < 2 && g.coverage_carry_source[i] == swapchain) { g.coverage_carry_source[i] = nullptr; g.coverage_carry[i] = {}; }
     }
     if (g.trial_source == swapchain) {
         g.trial_source = nullptr;
