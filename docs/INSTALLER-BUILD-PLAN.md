@@ -388,3 +388,38 @@ Proposals for Astra and Cort, since the look is theirs. None changes Proposal 04
 - **Where the game is.** The small line under the name ("Saved library information · DX12") also carries the folder. Clicking it opens the folder. **Locate manually** is offered there, and automatically when the folder no longer exists or the same game is found in two places.
 - **Finding a game in a big library.** Start typing and the carousel glides to the first match, with the typed letters shown above it. Games are ordered installed first, then most recently played. A dense list view behind the Library tab is left as Cort's choice once he sees Stage 3.
 - **Remembered ticks.** The boxes ticked for a game are kept in its record per backend, so each tab restores that game's last selection.
+
+---
+
+## 9. The glass installer: Cort's decisions, 2026-11-26 to 2026-12-03
+
+Still plan only; the installer is parked. Where this section and anything above differ, **this section wins**. The mockups and pictures are in [`design/installer/glass/`](../design/installer/glass/): open `installer-latest.html` in a browser (works offline). Earlier steps are kept beside it: `installer-glass-match-20261202.html` and `installer-webview2-20261126.html`.
+
+**Look (decided)**
+- WebView2 window, frameless, Poise everywhere, the light 26 px NeuralAlias wordmark, nothing under about 14.5 px.
+- Dressed in the glass Home menu's materials: frosted glass, lit top edge, light sweep, the window rises in 1 s. The glass, glow and highlights take their colour from the chosen game's cover. Round shapes stay where the old mockup had them.
+- A to Z strip above the covers for big libraries; typing a letter jumps too.
+
+**The bar (decided 2026-12-03)**
+- It says only **Install** (NeuralAlias is not in the game folder) or **Uninstall** (it is). Uninstall is an outlined soft-coral bar, and pressing it asks "Uninstall NeuralAlias from <game>?" with Cancel and Uninstall.
+- The bar keeps its meaning colour: green Install, yellow Install with a caveat, red Unable to Install. The game's colour no longer goes on the bar, because a gold cover made Install look like a caveat and a red cover made it look like a refusal (`install-bar-colour-meaning.png`).
+- Gray with "Please make a selection" when nothing is chosen.
+- Red is for: the game's own anti-aliasing cannot be turned off (named, e.g. "(TAA)"), another add-on already uses our file in the folder (named), Xbox app games in a protected folder (proposal). Anti-cheat found on disk is a yellow warning, not red.
+- Nothing under the game's name: DirectX is on the cover, and an installed game has an Installed badge on its cover. No folder line. Section 8b's "Installed · build" line, Play bar and folder line are replaced by this.
+- Knowing what is installed: our install receipt, plus our file's signature in the game folder, so games installed by today's test packages are found too.
+
+**What is installed**
+- Two switches, **DLSS** and **FSR 3.1**, either, both or one, never part by part. Small text under each lists its parts. A GPU check strikes through parts the card cannot run ("Unavailable on your GPU"); if no DLSS part can run, the DLSS switch is grayed.
+
+**First-open notes (decided)**: a glass popup the first time the installer opens, three lines only, with OK (shows again next time) and Don't Show Me Again:
+1. Turn off all anti-aliasing in the game's own settings.
+2. Games that require anti-cheat are not supported.
+3. Install the latest driver for your graphics card.
+
+While installing, "Disable all in-game anti-aliasing." is revealed as the bar fills.
+
+**Proposed 2026-12-03, Cort said "Looks great"; shown in `installer-latest.html`**
+- Choices above Install: the switches sit above the bar, so you pick and then press Install. While a game is installed the switches are locked; uninstall and install again to change them (`2-choices-above-no-asterisk.png`).
+- No asterisk: any caveat or refusal is one short line under the bar, in the bar's colour, always visible.
+- Missing screens (`3-missing-screens.png`): Windows permission as the first install step ("Choose Yes on the Windows prompt"; if Windows says No, nothing is changed); install failed (the failed step marked, one sentence on why and what to do, folder put back, Try again / Save a report / Back to library); Xbox app game; first scan listing each launcher as it is searched; no games found (Scan again, Add a game folder).
+- Driver note: read the driver version and show note 3 only when the driver is too old.
