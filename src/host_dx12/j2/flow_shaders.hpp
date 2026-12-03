@@ -337,7 +337,7 @@ static const float kFitGapStray = 0.002;
 #define FIT_GATHER (FIT_VALUES + 10) // what a lane gathers per sample: the 81 values, the four tile sums and the six of the samples' own vectors
 // screen_motion.hpp "A guess only where the picture does not contradict it": Params::consensus_px,
 // consensus_share, region_samples, region_spread_px.
-static const float kFitConsensus = 0.75, kFitConsensusShare = 0.15, kFitRegionSamples = 8.0, kFitRegionSpread = 0.5;
+static const float kFitConsensus = 0.5, kFitConsensusShare = 0.15, kFitRegionSamples = 8.0, kFitRegionSpread = 0.5;
 // The model texture below its two rows of terms: per group of depths (row) three planes of one texel
 // per tile, each `down` rows high. Plane 0: the tile's own measured motion; plane 1: the least and the
 // largest nearness of its samples; plane 2: x 1 unless the tile speaks and contradicts the fit,
@@ -488,14 +488,6 @@ groupshared float gq[512];             // each lane's share of the tiles' spread
 groupshared float gvar;                // the samples' spread about their tiles' means
 groupshared uint gbin[64 * FIT_BINS];  // mode 2: 64 lanes' own counts per bin
 groupshared uint gout[512];            // the final evaluation: each lane's tiles that contradict the fit, and its tiles that speak
-// The fitted terms' answer at a place (screen_motion.hpp Evaluate), from the state's head.
-float2 fit_answer(float2 p, float nearness) {
-    float bu[FIT_TERMS], bv[FIT_TERMS];
-    fit_terms(p, nearness, bu, bv);
-    float2 v = 0;
-    [loop] for (uint k = 0; k < FIT_TERMS; ++k) v += asfloat(u_cnt.Load(k * 4)) * float2(bu[k], bv[k]);
-    return v;
-}
 uint fit_bin(float nearness) { // screen_motion.hpp DepthBin
     if (!(nearness > 5.9604645e-8)) return 0u;
     return uint(clamp(49 + int(floor(2.0 * log2(nearness))), 1, FIT_BINS - 1));
@@ -643,7 +635,6 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
         const uint tiles_across = fit_tiles_across();
         const float n1 = gt[FIT_COUNT];
         const bool valid1 = n1 >= kFitMinSamples && gt[FIT_INLIERS] >= kFitMinAgree * n1;
-        const float limit1 = gt[FIT_NEAREST];
         [loop] for (uint g3 = gi; g3 < groups; g3 += 256u) {
             const uint tx = g3 % tiles_across, ty = g3 / tiles_across;
             const float un = asfloat(u_cnt.Load(fit_tile_word(g3, 5)));
@@ -654,17 +645,14 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
                 mean = float2(asfloat(u_cnt.Load(fit_tile_word(g3, 6))), asfloat(u_cnt.Load(fit_tile_word(g3, 7)))) / un;
                 speaks = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0) <= kFitRegionSpread * kFitRegionSpread;
             }
+            // The fit explains this tile's samples worse than the tile's own single shift does, by more than
+            // kFitConsensus RMS (screen_motion.hpp Contradiction): this pass's weighted mean square distance from
+            // the fit, less the samples' spread about their own mean.
             bool contradicts = false;
             if (speaks && valid1) {
-                // How far the tile's measured motion lies from the nearest of the fit's answers at its centre over
-                // the depths of its samples (the fit runs evenly between the two ends).
-                const float2 centre = (float2(tx, ty) + 0.5) * float(8u * block);
-                const float2 a = fit_answer(centre, min(lo, limit1)), b = fit_answer(centre, min(hi, limit1));
-                const float2 d = b - a, o = mean - a;
-                const float len2 = dot(d, d);
-                const float along = len2 > 0.0 ? saturate(dot(o, d) / len2) : 0.0;
-                const float2 off = o - along * d;
-                contradicts = dot(off, off) > kFitConsensus * kFitConsensus;
+                const float sw = asfloat(u_cnt.Load(fit_tile_word(g3, 2)));
+                const float spread2 = max(asfloat(u_cnt.Load(fit_tile_word(g3, 8))) / un - dot(mean, mean), 0.0);
+                contradicts = sw > 0.0 && asfloat(u_cnt.Load(fit_tile_word(g3, 3))) / sw - spread2 > kFitConsensus * kFitConsensus;
             }
             u_enc[fit_plane(tx, ty, fit_row, 0u)] = float4(speaks ? mean : float2(0, 0), 0, 0);
             u_enc[fit_plane(tx, ty, fit_row, 1u)] = float4(lo, hi, 0, 0);

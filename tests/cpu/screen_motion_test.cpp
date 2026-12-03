@@ -804,8 +804,8 @@ int main()
                         regions += by_region ? 1 : 0;
                     }
                 for (size_t t = 0; t < l.far_parts.measured.size(); ++t)
-                    if (l.far_parts.measured[t]) widest = (std::max)(widest, screen::Contradiction(l.far_fit, l.far_parts, t, kW, kH));
-                std::printf("  pan/walk: %d of %d places given the fit's own answer; %d regions speak, the furthest %.3f px from the fit, %d contradict\n", same, places, l.far_parts.speaking, widest, l.far_parts.contradicting);
+                    if (l.far_parts.measured[t]) widest = (std::max)(widest, screen::Contradiction(l.far_parts, t));
+                std::printf("  pan/walk: %d of %d places given the fit's own answer; %d regions speak, the most the fit leaves unexplained in one %.3f px, %d contradict\n", same, places, l.far_parts.speaking, widest, l.far_parts.contradicting);
                 CHECK(l.far_parts.one_movement && l.far_parts.contradicting == 0);
                 CHECK(same == places && regions == 0);
                 CHECK(widest < 0.5f * screen::Params{}.consensus_px);

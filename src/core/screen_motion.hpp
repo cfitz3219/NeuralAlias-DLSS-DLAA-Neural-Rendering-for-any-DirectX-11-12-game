@@ -72,7 +72,7 @@ struct Params {
     float tile_noise = 9.0f;       // how many of its own standard errors a tile's mean is allowed besides
     int tile_first_step = 2;       // the first solve that uses tile weights (after the plain one and one reweighted)
     // What the picture's regions measured against the fit (see "A guess only where the picture does not contradict it" below).
-    float consensus_px = 0.75f;    // a region whose own measured motion lies further than this from the fit's answer contradicts it; 0: not asked
+    float consensus_px = 0.5f;     // a region the fit explains worse than its own single shift does by more than this (RMS) contradicts it; 0: not asked
     float consensus_share = 0.15f; // past this share of the regions that speak contradicting it, the fit is no camera's movement at all
     float region_samples = 8.0f;   // a tile's own measured motion counts from this many samples (of its 64) on,
     float region_spread_px = 0.5f; // when they move together to within this (RMS about their mean): two layers 2 px apart in one tile do not
@@ -126,9 +126,12 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // not where the fit says. The picture's regions are the tiles of "Things that move by themselves"
 // (8 x 8 samples). A tile SPEAKS when enough of its samples were measured and they move together
 // (region_samples, region_spread_px); what it says is the mean of its samples' own vectors, with
-// nothing of the fit in it. A speaking tile CONTRADICTS the fit when that mean lies further than
-// consensus_px from every answer the fit gives at the tile's centre over the depths of the tile's
-// samples (the fit runs evenly between its answers at the least and the largest: a segment).
+// nothing of the fit in it. A speaking tile CONTRADICTS the fit when the fit explains its samples
+// worse than that one shift does, by more than consensus_px RMS (Contradiction below): the fit is
+// off by a shift there, or it bends across a tile that moves as one. (With layers dense in art the
+// position terms bend to pass through all three layers' middles, and are wrong inside each: on the
+// RTX, layers at 2, 5 and 14 px left every tile's mean within 0.75 px of the fit while the sky was
+// pulled 7.6 px.)
 //
 // - Past consensus_share of the speaking tiles contradicting it, the fit is not a camera's movement
 //   and is used nowhere. EVERY place that cannot measure is answered by MEASURED MOTION BY REGION or
@@ -140,9 +143,9 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // - Below that share the fit stands, and only the contradicting tiles' own places follow their tile
 //   (a flat patch inside something large that moves by itself moves with it).
 // - Where no tile contradicts, nothing changes at all and the tiles are not looked at: an ordinary
-//   camera movement (a turn, a walk, both) leaves every speaking tile within about half a pixel of the fit.
+//   camera movement (a turn, a walk, both) leaves nothing in any speaking tile but the measurement's noise.
 //
-// The stated limit. Layer speeds that lie in line with the layers' depths (to within consensus_px)
+// The stated limit. Layer speeds that lie in line with the layers' depths (to within about consensus_px)
 // ARE a camera walking sideways while it turns, as far as any pair of pictures can tell: nothing
 // contradicts, the fit stands, and the sky is given the turn's share. So do two layers alone.
 // Tried and dropped on the way (2026-12-03): solving the fit again with parts of the picture left out
@@ -158,6 +161,7 @@ struct Consensus {
     uint32_t across = 0, down = 0;
     float tile_px = 0;
     std::vector<float> rx, ry, lo, hi; // lo..hi: the depths the tile's samples lie at
+    std::vector<float> against;        // per speaking tile: Contradiction() below
     std::vector<uint8_t> measured;
     size_t TileAt(float px, float py) const
     {
@@ -420,29 +424,24 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
     c = Consensus{};
     c.across = tiles.across; c.down = tiles.down; c.tile_px = tiles.tile_px;
     const size_t n = tiles.weight.size();
-    c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.measured.assign(n, 0);
+    c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.against.assign(n, 0.0f); c.measured.assign(n, 0);
     for (size_t t = 0; t < n; ++t) {
         if (tiles.un[t] < double(p.region_samples)) continue;
         const double mx = tiles.ux[t] / tiles.un[t], my = tiles.uy[t] / tiles.un[t];
         const double spread2 = (std::max)(tiles.u2[t] / tiles.un[t] - (mx * mx + my * my), 0.0);
         if (spread2 > double(p.region_spread_px) * double(p.region_spread_px)) continue; // not one thing moving: no answer
         c.rx[t] = float(mx); c.ry[t] = float(my); c.lo[t] = tiles.ulo[t]; c.hi[t] = tiles.uhi[t]; c.measured[t] = 1;
+        // The same pass's disagreement with the fit (TileGrid sw, s2: with the sample weight alone).
+        if (tiles.sw[t] > 0) c.against[t] = float(std::sqrt((std::max)(tiles.s2[t] / tiles.sw[t] - spread2, 0.0)));
     }
 }
 
-// How far a speaking tile's measured motion lies from the fit: from the nearest of the fit's answers at the
-// tile's centre over the depths of the tile's samples (pixels).
-inline float Contradiction(const Model& m, const Consensus& c, size_t tile, uint32_t width, uint32_t height)
-{
-    const float px = (float(tile % c.across) + 0.5f) * c.tile_px, py = (float(tile / c.across) + 0.5f) * c.tile_px;
-    float ax, ay, bx, by;
-    Evaluate(m, px, py, c.lo[tile], width, height, ax, ay);
-    Evaluate(m, px, py, c.hi[tile], width, height, bx, by);
-    const float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
-    const float ox = c.rx[tile] - ax, oy = c.ry[tile] - ay;
-    const float along = len2 > 0 ? (std::min)((std::max)((ox * dx + oy * dy) / len2, 0.0f), 1.0f) : 0.0f;
-    return std::hypot(ox - along * dx, oy - along * dy);
-}
+// How much worse the fit explains a speaking tile's samples than one shift of the whole tile does (pixels, RMS):
+// the samples' mean square distance from the fit's answers, each at its own place and depth, less their
+// spread about their own mean. A fit that is right leaves only the measurement's noise, which the spread
+// holds too: nothing. A tile that moves as one where the fit says something else leaves the difference,
+// whether the fit is off by a shift there or bends across a tile that does not.
+inline float Contradiction(const Consensus& c, size_t tile) { return c.against[tile]; }
 // The fit may answer for this place: it is a camera's movement, and the place's own region does not contradict it.
 inline bool Agreed(const Model&, const Consensus& c, float px, float py, float, uint32_t, uint32_t, const Params& p = {})
 {
@@ -451,7 +450,7 @@ inline bool Agreed(const Model&, const Consensus& c, float px, float py, float, 
     return c.agreed.empty() || c.agreed[c.TileAt(px, py)] != 0;
 }
 // Over the whole picture: is the fit a camera's movement, as far as the regions that speak can tell?
-inline void JudgeMovement(const Model& m, Consensus& c, uint32_t width, uint32_t height, const Params& p)
+inline void JudgeMovement(Consensus& c, const Params& p)
 {
     c.one_movement = true;
     c.disagreed = 0;
@@ -461,7 +460,7 @@ inline void JudgeMovement(const Model& m, Consensus& c, uint32_t width, uint32_t
     for (size_t t = 0; t < c.agreed.size(); ++t) {
         if (!c.measured[t]) continue;
         ++c.speaking;
-        if (Contradiction(m, c, t, width, height) <= p.consensus_px) continue;
+        if (Contradiction(c, t) <= p.consensus_px) continue;
         c.agreed[t] = 0;
         ++c.contradicting;
     }
@@ -508,7 +507,7 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
     m.nearness_limit = float(sums[kNearest]);
     for (int k = 0; k < kTerms; ++k) m.theta[k] = theta[k];
     m.valid = m.agree >= p.min_agree * m.samples;
-    if (consensus && m.valid) JudgeMovement(m, *consensus, width, height, p);
+    if (consensus && m.valid) JudgeMovement(*consensus, p);
     else if (consensus) consensus->one_movement = false; // no fit the samples agree with: the tiles may still speak for themselves
     return m;
 }
