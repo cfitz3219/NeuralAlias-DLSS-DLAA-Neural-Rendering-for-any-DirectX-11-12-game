@@ -428,10 +428,9 @@ While installing, "Disable all in-game anti-aliasing." is revealed as the bar fi
 
 Only **Library** sits at the top of the window. **REPORT A BUG** is a small all-capitals link in the bottom-right corner; it opens a popup (`4-report-a-bug.png`, `installer-latest.html`). While any popup is open (Report a Bug, Before you start, the Uninstall question), nothing behind it can be clicked or reached with the keyboard until it is closed.
 
-- **What happened?** box (required; Send report stays gray until something is written).
-- **Your email (optional)**, with "Only used to reply to you and fix it."
-- A box that lists exactly what is sent: NeuralAlias logs from the last 24 hours (games and size), the graphics card and driver version, and the NeuralAlias build in each game. The Windows user name is removed from the logs before sending; nothing else on the PC is read.
-- Cancel, the × or Send report closes it. After sending: "Thanks. Your report is on its way." with a report number (for example NA-4F7K) the player can quote.
+- The popup holds only: **What happened?** (required; Send report stays gray until something is written), **Your email (optional)**, and Cancel / Send report. No explanation lines (Cort, 2026-12-03).
+- Sent automatically and not listed in the popup: NeuralAlias logs from the last 24 hours, the graphics card and driver version, and the NeuralAlias build in each game. The Windows user name is removed from the logs before sending.
+- After sending: "Thank you! Feedback is always appreciated." with a report number (for example NA-4F7K) and Close.
 
 **How it reaches Cort (decided 2026-12-03):** the program emails the report itself through Gmail, with the logs zipped and attached and the subject starting with the codeword **[NA-BUG]** plus the report number. Cort's decision (2026-12-03 09:52Z): send from Cort's own Gmail account, risk understood. Gmail no longer accepts an account's normal password from a program, so the program uses a Google **app password** made for that account (needs 2-Step Verification; it can be revoked on its own at any time without changing the account password). The app password is supplied at build time and never committed to this repository. Keep attachments under Gmail's 25 MB limit; one report per player every few minutes. Reports are delivered to that same address.
 
