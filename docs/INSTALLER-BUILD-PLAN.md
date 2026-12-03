@@ -423,3 +423,16 @@ While installing, "Disable all in-game anti-aliasing." is revealed as the bar fi
 - No asterisk: any caveat or refusal is one short line under the bar, in the bar's colour, always visible.
 - Missing screens (`3-missing-screens.png`): Windows permission as the first install step ("Choose Yes on the Windows prompt"; if Windows says No, nothing is changed); install failed (the failed step marked, one sentence on why and what to do, folder put back, Try again / Save a report / Back to library); Xbox app game; first scan listing each launcher as it is searched; no games found (Scan again, Add a game folder).
 - Driver note: read the driver version and show note 3 only when the driver is too old.
+
+## 10. Report a Bug (Cort, 2026-12-03)
+
+A **Report a Bug** tab sits beside Library (`4-report-a-bug.png`, and the tab in `installer-latest.html`).
+
+- **What happened?** box (required; Send report stays gray until something is written).
+- **Your email (optional)**, with "Only used to reply to you and fix it."
+- A box that lists exactly what is sent: NeuralAlias logs from the last 24 hours (games and size), the graphics card and driver version, and the NeuralAlias build in each game. The Windows user name is removed from the logs before sending; nothing else on the PC is read.
+- After sending: "Thanks. Your report is on its way." with a report number (for example NA-4F7K) the player can quote.
+
+**How it reaches Cort (decided 2026-12-03):** the program emails the report itself through Gmail, with the logs zipped and attached and the subject starting with the codeword **[NA-BUG]** plus the report number. Planned safeguards: send from a separate Gmail account made only for reports, using a Google app password (never Cort's own sign-in), so a password pulled out of the program can only reach that account; keep attachments under Gmail's 25 MB limit; one report per player every few minutes. Reports are delivered to Cort's own address.
+
+**Reading them:** a daily scheduled check reads Cort's Gmail for subjects starting with [NA-BUG], saves the logs to the project's files and posts one summary in the project. Set up when the installer ships, since nothing sends reports before then.
