@@ -475,7 +475,7 @@ int main(int argc,char** argv){
                     if(!i)continue;
                     float* data=nullptr;unsigned char* tags=nullptr;REQUIRE(SUCCEEDED(read->Map(0,nullptr,reinterpret_cast<void**>(&data))));
                     REQUIRE(SUCCEEDED(read_prov->Map(0,nullptr,reinterpret_cast<void**>(&tags))));
-                    unsigned sky=0,sky_given=0,flat=0,flat_given=0,tex=0,tex_given=0;double sky_pull=0,flat_error=0,tex_error=0,sky_error=0;
+                    unsigned sky=0,sky_given=0,flat=0,flat_given=0,tex=0,tex_given=0;double sky_pull=0,flat_error=0,tex_error=0,sky_error=0;unsigned layer_flat[3]{};double layer_error[3]{};
                     for(unsigned y=16;y<h-16;++y)for(unsigned x=16;x<w-16;++x){const size_t k=size_t(y)*w+x;const int b=band(y);
                         if(band(y-12)!=b||band(y+12)!=b)continue; // well inside its band
                         const bool given=tags[size_t(y)*prov_stride+x]!=na::motion::NA_MOTION_INVALID;
@@ -485,7 +485,7 @@ int main(int argc,char** argv){
                         for(int dy=-12;dy<=12;dy+=6)for(int dx=-12;dx<=12;dx+=6)for(const float* o:{offset,earlier}){
                             const bool t=textured(int(x)+dx-int(std::lround(o[b])),unsigned(int(y)+dy));any|=t;all&=t;}
                         const double e=std::hypot(data[k*2]+sp.s[b],data[k*2+1]);
-                        if(!any){++flat;if(given){++flat_given;flat_error+=e;}}
+                        if(!any){++flat;if(given){++flat_given;flat_error+=e;++layer_flat[b];layer_error[b]+=e;}}
                         else if(all){++tex;if(given){++tex_given;tex_error+=e;}}
                     }
                     read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
@@ -494,6 +494,11 @@ int main(int argc,char** argv){
                                 "flat inside layers given %u of %u, mean %.3f px off their layer | textured given %u of %u, mean %.3f px off\n",
                                 sp.s[0],sp.s[1],sp.s[2],i,s.screen_not_one,s.screen_tiles_out,s.screen_tiles_speak,(unsigned long long)s.total_cuts,sky_given,sky,sky?sky_pull/sky:0.,
                                 flat_given,flat,flat_given?flat_error/flat_given:0.,tex_given,tex,tex_given?tex_error/tex_given:0.);
+                    // Why: what the fit was made from and which layer's flat stretches it leaves off.
+                    std::printf("    the fit: valid=%d samples=%.0f agree=%.0f steps=%u terms=[%.3f %.3f %.3f | %.3f %.3f %.3f | %.3f %.3f | %.1f %.1f %.1f] nearness_limit=%.4f | flat stretches off by layer: %.3f %.3f %.3f px\n",
+                                s.screen_last_valid?1:0,s.screen_samples,s.screen_agree,s.screen_steps,s.screen_theta[0],s.screen_theta[1],s.screen_theta[2],s.screen_theta[3],s.screen_theta[4],s.screen_theta[5],
+                                s.screen_theta[6],s.screen_theta[7],s.screen_theta[8],s.screen_theta[9],s.screen_theta[10],s.screen_nearness_limit,
+                                layer_flat[0]?layer_error[0]/layer_flat[0]:0.,layer_flat[1]?layer_error[1]/layer_flat[1]:0.,layer_flat[2]?layer_error[2]/layer_flat[2]:0.);
                     CHECK(sky>10000&&flat>5000&&tex>1000);
                     CHECK(tex_given>tex*9/10);CHECK(tex_error/(std::max)(tex_given,1u)<.25);
                     CHECK(s.screen_not_one==(sp.one?0u:1u));
