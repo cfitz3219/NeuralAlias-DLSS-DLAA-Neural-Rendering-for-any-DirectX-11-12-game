@@ -403,7 +403,7 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
 // order: one barrier, and the 81 sums are made and stored side by side.
 groupshared float gf[64 * FIT_GATHER];
 groupshared uint gc[64];
-groupshared uint gs[64]; // how many of the tile's samples lie within kFitRegionReach of this lane's
+groupshared uint gsup[64]; // how many of the tile's samples lie within kFitRegionReach of this lane's
 [numthreads(64, 1, 1)]
 void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     // The fit has stopped and its final pass is already in the buffer: nothing to do. (No lane
@@ -474,11 +474,11 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             }
         }
     }
-    gs[gi] = support;
+    gsup[gi] = support;
     GroupMemoryBarrierWithGroupSync();
     if (!idle) {
         uint best = 0u, most = 0u;
-        [loop] for (uint cand = 0; cand < 64; ++cand) { if (gs[cand] > most) { most = gs[cand]; best = cand; } }
+        [loop] for (uint cand = 0; cand < 64; ++cand) { if (gsup[cand] > most) { most = gsup[cand]; best = cand; } }
         const float2 centre = float2(gf[best * FIT_GATHER + FIT_VALUES + 5], gf[best * FIT_GATHER + FIT_VALUES + 6]);
         [unroll] for (uint part = 0; part < 2; ++part) {
             const uint t = gi + part * 64;
