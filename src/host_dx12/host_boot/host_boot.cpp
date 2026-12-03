@@ -269,9 +269,15 @@ DWORD WINAPI InitThread(LPVOID)
         startup_checkpoint("startup: start native resolution control begin");
         na::mode::Start();
         startup_checkpoint("startup: start native resolution control end");
-        startup_checkpoint("startup: NGX core setup begin");
-        const bool ngx_preloaded = na::ngx::PreloadAndHookNgxCore();
-        startup_checkpoint(ngx_preloaded ? "startup: NGX core setup succeeded" : "startup: NGX core setup unavailable");
+        // A native renderer may need to initialize the driver runtime itself.
+        // The same module watcher handles attachment without an eager load.
+        if (GetPrivateProfileIntW(L"observe", L"preload_ngx", 1, g_ini) != 0) {
+            startup_checkpoint("startup: NGX core setup begin");
+            const bool ngx_preloaded = na::ngx::PreloadAndHookNgxCore();
+            startup_checkpoint(ngx_preloaded ? "startup: NGX core setup succeeded" : "startup: NGX core setup unavailable");
+        } else {
+            startup_checkpoint("startup: waiting for the game to load NGX");
+        }
 
         bool sync_hook = GetPrivateProfileIntW(L"observe", L"sync_loader_hook", 0, g_ini) == 1;
         startup_checkpoint("startup: start NGX module watch begin");
