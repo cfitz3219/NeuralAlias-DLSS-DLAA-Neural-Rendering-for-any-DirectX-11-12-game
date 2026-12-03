@@ -100,6 +100,10 @@ int main() { return test::run({
             CHECK(!l.Tick(now));
         }
         CHECK(l.Storm() && l.Windows() == windows);
+        now = Run(l, now, 2, 0, RestartWhy::Extent);
+        l.Note(RestartWhy::Resume, now + 1000);
+        now += 300000;
+        CHECK(!l.Tick(now) && l.Storm()); // neither the partial window nor the pause counts as calm
         now = Run(l, now, 3, 0, RestartWhy::Extent); // then the game really is calm
         CHECK(!l.Storm());
     }},

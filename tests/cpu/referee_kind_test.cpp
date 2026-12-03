@@ -123,6 +123,11 @@ int main() { return test::run({
         // Before two screens were seen there is no map, and no answer.
         FrameKind fresh;
         CHECK(fresh.OwnCells().empty() && !std::isfinite(fresh.PictureOutsideOwnCells(last.data.data())));
+        const auto n = kind.Windows();
+        kind.ForgetScreen();
+        CHECK(kind.Windows() == n && kind.OwnCells().empty() && !kind.Has(Trait::Interface));
+        kind.Add(last.data.data(), true, true, 2560, 1440, last.score);
+        CHECK(kind.OwnCells().empty()); // the first image from the replacement chain has no predecessor
     }},
     {"cutscene bars drawn over the picture: the picture is compared between the bars", [] {
         // Bars over a full picture, about an eighth of the height each (a 2.39:1 cutscene on a 16:9 screen).

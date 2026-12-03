@@ -32,10 +32,14 @@ inline void PublishRestarts(float per_minute, bool storm, RestartWhy lead)
     g_restarts_per_minute.store(per_minute, std::memory_order_release);
     g_restart_storm.store(storm ? uint8_t(1u + unsigned(lead)) : uint8_t(0), std::memory_order_release);
 }
+inline void ClearInterface()
+{
+    g_interface.store(-1.f, std::memory_order_release);
+}
 inline void Clear()
 {
     g_traits.store(0, std::memory_order_release);
-    g_interface.store(-1.f, std::memory_order_release);
+    ClearInterface();
     g_restarts_per_minute.store(-1.f, std::memory_order_release);
     g_restart_storm.store(0, std::memory_order_release);
 }

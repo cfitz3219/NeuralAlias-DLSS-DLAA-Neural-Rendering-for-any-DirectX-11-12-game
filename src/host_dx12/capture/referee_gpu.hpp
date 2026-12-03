@@ -110,7 +110,6 @@ struct Stats {
 Stats GetStats();
 // What kind of frames this game shows, as the Referee reads it from its own samples: referee::Trait bits
 // (core/referee_kind.hpp; 0 = ordinary, or not judged yet). The same for both APIs. Status line `referee_kind`.
-uint32_t KindTraits();
 // VARIANT: referee/parity-role-swap
 // True once the trace recognized the
 // parity signature on the current presentation; consulted for admission of

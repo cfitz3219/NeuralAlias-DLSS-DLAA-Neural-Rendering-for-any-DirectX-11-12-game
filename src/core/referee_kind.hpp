@@ -107,13 +107,17 @@ public:
             uint32_t changed = 0, kept = 0, own = 0;
             for (uint32_t i = 0; i < kThumbFloats; ++i) {
                 const float moved = std::fabs(screen[i] - prev_screen_[i]);
-                const bool under = std::fabs(in[i] - prev_in_[i]) >= kChanged;
+                const float under = std::fabs(in[i] - prev_in_[i]);
+                if (!std::isfinite(moved) || !std::isfinite(under)) {
+                    cells_[i] = own_[i] = 0;
+                    continue;
+                }
                 // The map of the screen's own cells (part 1: the picture is compared outside them).
                 if (moved >= kChanged) cells_[i] = 0;
-                else if (under && moved < kStatic && cells_[i] < kCellMost) ++cells_[i];
+                else if (under >= kChanged && moved < kStatic && cells_[i] < kCellMost) ++cells_[i];
                 own_[i] = cells_[i] >= kCellOwn ? 1 : 0;
                 own += own_[i];
-                if (!under) continue;
+                if (under < kChanged) continue;
                 ++changed;
                 if (moved >= kStatic) continue;
                 // The interface NUMBER counts only cells that show something: a black cell (a bar, a crushed
@@ -211,11 +215,19 @@ public:
     float PictureOutsideOwnCells(const float* data, Block which = kThumbInput) const
     {
         if (!data || own_.size() != kThumbFloats) return std::numeric_limits<float>::quiet_NaN();
-        std::vector<float> a(data + BlockOffset(which), data + BlockOffset(which) + kThumbFloats);
-        std::vector<float> b(data + BlockOffset(kThumbScreen), data + BlockOffset(kThumbScreen) + kThumbFloats);
-        const float hole = std::numeric_limits<float>::quiet_NaN();
-        for (uint32_t i = 0; i < kThumbFloats; ++i) if (own_[i]) a[i] = b[i] = hole;
-        return EdgeCorrelation(a.data(), b.data(), kThumbW, kThumbH);
+        return EdgeCorrelation(data + BlockOffset(which), data + BlockOffset(kThumbScreen), kThumbW, kThumbH, 1, own_.data());
+    }
+    void ForgetScreen()
+    {
+        have_prev_ = false;
+        cells_.clear();
+        own_.clear();
+        own_cells_ = screens_ = interface_n_ = 0;
+        interface_ = 0.f;
+        bars_screen_ = 2.f;
+        run_[unsigned(Trait::Interface)] = 0;
+        traits_ &= ~Bit(Trait::Interface);
+        last_.value[unsigned(Trait::Interface)] = -1.f;
     }
     const KindNumbers& Last() const { return last_; }
     uint32_t Windows() const { return windows_; }

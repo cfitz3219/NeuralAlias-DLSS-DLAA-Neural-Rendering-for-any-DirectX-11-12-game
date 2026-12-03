@@ -6,8 +6,8 @@
 // both routes already follow. Every change is logged with its reason (`object_replay`).
 // [j2] object_replay = auto (default) | 0 | 1: 0 and 1 hold it off or on by hand, for diagnosis.
 #include "core/replay_governor.hpp"
+#include "core/referee_belief.hpp"
 #include "core/referee_kind.hpp"
-#include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
@@ -85,7 +85,7 @@ inline void Frame(bool native11, int64_t (*movers)())
     const int64_t known = governor.On() ? int64_t(movers()) : -1;
     // VARIANT: replay/sparse-interface
     constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
-    const bool sparse_interface = (referee::gpu::KindTraits() & flat_panel) == flat_panel;
+    const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
     const bool changed = governor.Step(fps, pct, known, sparse_interface);
     set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed);
     Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2) | (uint64_t(fps > 0xFFFFu ? 0xFFFFu : fps) << 8) |

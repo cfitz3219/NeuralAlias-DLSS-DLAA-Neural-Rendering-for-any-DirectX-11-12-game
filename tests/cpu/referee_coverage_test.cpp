@@ -144,6 +144,14 @@ int main()
             t.Carry(0);
             CHECK(t.MoveMask() == 0 && t.Carried() == 0 && !t.Observe(W(.003f, {}, 2.f, 9.f), 0));
         }},
+        {"a new draw class cannot start on the first probation window", [] {
+            CoverageTrial t;
+            t.Carry(1u << unsigned(LeftClass::OwnViewport));
+            const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
+            t.Kick();
+            CHECK(!t.Observe(high, 0) && t.TrialClass() < 0 && t.Carried());
+            CHECK(t.Observe(high, 5000) && t.TrialClass() == int(LeftClass::OtherTarget) && !t.Carried());
+        }},
         {"a class put back again and again waits 5, 10, 20, then 40 minutes; black counts double", [] {
             const uint64_t minute = 60000;
             // Runs one trial of OtherTarget from `at`; returns the time of its decision.

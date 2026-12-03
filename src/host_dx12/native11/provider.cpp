@@ -1535,13 +1535,14 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
     const auto way = g_route.check.Inputs();
     const V verdict = g_route.check.Sampled(tag, cells);
     if (verdict == V::None) return;
-    if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
+    if (verdict == V::Passed) g_route.steady_frame = g_frame;
     // Launch memory: the way that held up (judged cell by cell) is looked at first next time; one that failed is noted too.
     if (verdict == V::Passed && !g_route.check.Coarse()) referee::memory::NoteWorldInputs(false, way, true);
     else if (verdict == V::NextInputs) referee::memory::NoteWorldInputs(false, way, false);
     na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
         (unsigned long long)g_frame,
-        verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
+        verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") :
+        verdict == V::Inconclusive ? "waiting-for-comparable-pictures" :
         verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
         referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
 }
@@ -3258,7 +3259,8 @@ enum : uint32_t { kCreatePixelShader = 15 }; // ID3D11Device
 const char* WorldHoldName(WorldHold why)
 {
     static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
-        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check", "evaluator"};
+        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
+        "uncompared", "evaluator"};
     static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
     return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
 }
@@ -3698,7 +3700,7 @@ void WorldRouteFrame(uint64_t ended)
     if (r.check.Rest())
         na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-after-rest next_rest_frames=%u",
             (unsigned long long)ended, r.check.RestFrames());
-    if (r.check.Failed()) why = WorldHold::PictureCheck;
+    if (r.check.Failed()) why = r.check.Inconclusive() ? WorldHold::Uncompared : WorldHold::PictureCheck;
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
         // Nothing drawn small goes unjudged: the first small frame, a shader that reads a full-size picture met
@@ -5306,6 +5308,7 @@ const char* WorldHoldText(WorldHold why)
     case WorldHold::FullSizeInput: return "a 3D draw reads a full-size picture that cannot be made small";
     case WorldHold::Interleaved: return "too many draws that must stay full size (visibility queries, other pictures) sit between the game's 3D draws";
     case WorldHold::PictureCheck: return "the Referee saw a wrong picture with every way of drawing this game's 3D picture small";
+    case WorldHold::Uncompared: return "waiting for comparable pictures before drawing the 3D world small";
     case WorldHold::Evaluator: return "DLSS refused the smaller picture three times";
     default: return "?";
     }

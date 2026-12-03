@@ -473,6 +473,15 @@ bool FailSession(Session& s, const char* why)
 }
 } // namespace
 
+void NoteGamePresent()
+{
+    if (!j2::Enabled() || j2::Paused()) return;
+    replay_auto::Frame(true, [] {
+        const auto d = native11::draw_replay::GetStats();
+        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
+    });
+}
+
 void SyncCameraUse()
 {
     const bool paused = !j2::Enabled() || j2::Paused();
@@ -491,11 +500,6 @@ void SyncCameraUse()
     native11::SetDepthReads(!paused && j2::Jitter());
     // Apply the switch at Present even when a frame supplies no scene to DLAA.
     const auto& options = settings::Get();
-    // Replay decides for itself whether it runs (flow enough, nothing moving, frame rate at the floor).
-    if (!paused) replay_auto::Frame(true, [] {
-        const auto d = native11::draw_replay::GetStats();
-        return d.movers_on ? int64_t(d.movers) : int64_t(-1);
-    });
     native11::draw_replay::Configure(!paused && options.j2_draw_replay.load(std::memory_order_relaxed) != 0 &&
                                      SUCCEEDED(State().replay_handoff_hr.load(std::memory_order_relaxed)),
                                      options.j2_replay_budget.load(std::memory_order_relaxed),

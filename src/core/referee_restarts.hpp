@@ -71,7 +71,20 @@ public:
     // Called now and then (restarts or not). True when a window closed: Last() and Storm() are new.
     bool Tick(uint64_t now_ms)
     {
-        if (!began_) { began_ = now_ms ? now_ms : 1; return false; }
+        if (!began_) {
+            began_ = now_ms ? now_ms : 1;
+            last_tick_ = now_ms;
+            return false;
+        }
+        if (now_ms >= last_tick_ && now_ms - last_tick_ > 3 * kWindowMs) {
+            // A half-filled window followed by a long pause is still a pause.
+            began_ = last_tick_ = now_ms;
+            open_ = {};
+            busy_ = calm_ = 0;
+            changed_ = false;
+            return false;
+        }
+        if (now_ms > last_tick_) last_tick_ = now_ms;
         if (now_ms < began_ + kWindowMs) return false;
         const uint64_t span = now_ms - began_;
         // A long silence (a pause, the Referee switched off) is not a window of calm frames: it is dropped
@@ -134,7 +147,7 @@ public:
 
 private:
     Window open_{}, last_{};
-    uint64_t began_ = 0, total_ = 0;
+    uint64_t began_ = 0, last_tick_ = 0, total_ = 0;
     uint32_t windows_ = 0;
     unsigned busy_ = 0, calm_ = 0;
     bool storm_ = false, changed_ = false;

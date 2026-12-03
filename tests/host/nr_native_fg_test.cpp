@@ -36,7 +36,7 @@ void STDMETHODCALLTYPE ReentrantForward(ID3D12CommandQueue*,UINT,ID3D12CommandLi
 float delta=.125f;
 bool fail=false;
 bool check_busy_status=false;
-uint32_t last_nr_reset=~0u;
+uint32_t last_nr_reset=~0u, last_nr_preset=0;
 int core,fg;
 constexpr uint32_t W=8,H=4;
 auto ReadState=D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
@@ -57,6 +57,7 @@ int32_t __cdecl Eval(void* list,const void*,const void* params,void*) {
     }
     if(fail)return static_cast<int32_t>(NVSDK_NGX_Result_Fail);
     auto* p=static_cast<const test::FakeParams*>(params);
+    p->Get("DLSSNR.Hint.Render.Preset",&last_nr_preset);
     const auto& look = na::settings::Get();
     const float expected = look.nr_intensity.load() / 100.f;
     for (const char* key : {"DLSSNR.Intensity", "DLSSNR.LocalStructureStrength",
@@ -481,10 +482,15 @@ int main(){
     REQUIRE(Frame(0)==0); // zero identity, MFG evaluates NR once
     check_busy_status=true;
     CHECK(na::nr::native::GetStatus().gpu_samples>0);
+    na::settings::Get().nr_model=1;
     REQUIRE(Frame(1,W,DXGI_FORMAT_R32G32B32A32_FLOAT,true)==0); // discard and retry same identity
+    CHECK(last_nr_preset==1);
     check_busy_status=false;
+    na::settings::Get().nr_model=2;
     REQUIRE(Frame(1)==0);
-    for(uint64_t i=2;i<23;++i)REQUIRE(Frame(i,i<18 || i%2?W:W+2)==0); // stable feature pool recycling, then quality/extent changes
+    CHECK(last_nr_preset==1);
+    REQUIRE(Frame(2)==0);CHECK(last_nr_preset==2);
+    for(uint64_t i=3;i<23;++i)REQUIRE(Frame(i,i<18 || i%2?W:W+2)==0); // stable feature pool recycling, then quality/extent changes
     REQUIRE(Frame(23,W,DXGI_FORMAT_R32G32B32A32_FLOAT,false,false,false)==0);
     na::settings::Get().nr_intensity=0;
     REQUIRE(Frame(24)==0); // enabled at zero must preserve both native FG inputs

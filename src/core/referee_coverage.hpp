@@ -188,6 +188,7 @@ public:
                 return true;
             }
             if (w.judged && !--probation_) carried_ = 0;
+            if (probation_) return false; // isolate carried decisions before moving another class
         }
         switch (phase_) {
         case Phase::Watch: {

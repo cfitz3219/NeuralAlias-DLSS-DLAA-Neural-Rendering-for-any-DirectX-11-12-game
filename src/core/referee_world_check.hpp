@@ -73,7 +73,7 @@ inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
 class WorldCheck {
 public:
     enum class Frame : uint8_t { Small, Reference };
-    enum class Verdict : uint8_t { None, Passed, PassedUnseen, Retry, NextInputs, Failed };
+    enum class Verdict : uint8_t { None, Passed, Inconclusive, Retry, NextInputs, Failed };
     // More than this share of cells differing between the two comparison pictures: the view is moving too
     // fast to judge anything; look again.
     static constexpr float kTooMuchMotion = 0.20f;
@@ -81,8 +81,8 @@ public:
     // two comparison pictures differ in.
     static constexpr float kAllowed = 0.05f;
     static constexpr uint32_t kStrikes = 2;      // failures in a row before the inputs are judged wrong
-    static constexpr uint32_t kUnseenTries = 6;  // looks spoiled by motion before the coarse comparison decides (or, when
-                                                 // even that cannot tell, the small picture is let through unjudged)
+    static constexpr uint32_t kFastLooks = 6;    // limit the trial when the fine comparison cannot see through motion
+    static constexpr uint32_t kCoarsePasses = 3; // consecutive coarse comparisons that can actually judge the picture
     // The coarse comparison (CompareWorldCoarse): the two comparison pictures may differ in this share of
     // blocks for it to say anything, and the small frame in kCoarseAllowed plus twice what they differ in.
     static constexpr float kCoarseTooMuch = 0.25f, kCoarseAllowed = 0.10f;
@@ -95,10 +95,8 @@ public:
     void Begin()
     {
         if (phase_ == Phase::Failed) return;
-        phase_ = Phase::Ref0;
-        tags_ = {};
-        have_ = {};
-        waited_ = 0;
+        strikes_ = coarse_strikes_ = coarse_passes_ = fast_looks_ = 0;
+        StartLook();
     }
     // Another scene or another level: everything is to be looked at again, from the first way.
     void Reset() { const auto first = first_; *this = {}; Prefer(first); }
@@ -125,17 +123,22 @@ public:
     // Coming back to a level that was left (WorldLevels below): a fresh look, but what the earlier stay
     // learned about waiting is kept. A world that had failed every way goes on resting where it stopped
     // (the frames spent away count as rest), and the next rest keeps its length.
-    void Resume(bool failed, uint32_t rest, uint32_t rested)
+    void Resume(bool failed, uint32_t rest, uint32_t rested, bool inconclusive)
     {
         Reset();
         rest_ = rest < kFirstRest ? kFirstRest : rest > kLongestRest ? kLongestRest : rest;
-        if (failed) { phase_ = Phase::Failed; rested_ = rested < rest_ ? rested : rest_ - 1; }
+        if (failed) {
+            phase_ = Phase::Failed;
+            rested_ = rested < rest_ ? rested : rest_ - 1;
+            inconclusive_ = inconclusive;
+        }
     }
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
     bool Failed() const { return phase_ == Phase::Failed; }
-    bool Unjudged() const { return unjudged_; } // let through without the cell-by-cell verdict (motion): the caller looks again later
+    bool Inconclusive() const { return Failed() && inconclusive_; }
+    bool Unjudged() const { return unjudged_; } // only a coarse check passed: look again for the finer verdict
     bool Coarse() const { return coarse_; }     // the last pass or failure was decided by the coarse comparison
     WorldInputs Inputs() const { return inputs_; }
     uint32_t Looks() const { return looks_; }
@@ -177,33 +180,41 @@ public:
             const float coarse_base = CompareWorldCoarse(grids_[0], grids_[1]);
             const float coarse_small = CompareWorldCoarse(grids_[1], grids_[2]);
             const bool can_tell = coarse_base <= kCoarseTooMuch;
-            const bool wrong = can_tell && coarse_small > kCoarseAllowed + 2.f * coarse_base;
-            if (!wrong) {
+            ++fast_looks_;
+            if (!can_tell || coarse_small <= kCoarseAllowed + 2.f * coarse_base) {
                 coarse_strikes_ = 0;
-                if (++unseen_ >= kUnseenTries) {
-                    unseen_ = 0;
+                coarse_passes_ = can_tell ? coarse_passes_ + 1 : 0;
+                if (coarse_passes_ >= kCoarsePasses) {
+                    fast_looks_ = coarse_passes_ = 0;
                     unjudged_ = true;
-                    coarse_ = can_tell;
+                    coarse_ = true;
                     phase_ = Phase::Steady;
-                    return can_tell ? Verdict::Passed : Verdict::PassedUnseen;
+                    return Verdict::Passed;
                 }
-                Begin();
+            } else {
+                coarse_passes_ = 0;
+                ++coarse_strikes_;
+            }
+            if (coarse_strikes_ < kStrikes) {
+                if (fast_looks_ >= kFastLooks) {
+                    inconclusive_ = true;
+                    phase_ = Phase::Failed;
+                    return Verdict::Inconclusive;
+                }
+                StartLook();
                 return Verdict::Retry;
             }
-            if (++coarse_strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
-            coarse_strikes_ = 0;
-            unseen_ = 0;
+            fast_looks_ = coarse_passes_ = coarse_strikes_ = 0;
             coarse_ = true;
         } else {
-            unseen_ = 0;
-            coarse_strikes_ = 0;
+            fast_looks_ = coarse_passes_ = coarse_strikes_ = 0;
             if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
                 strikes_ = 0;
                 unjudged_ = false;
                 phase_ = Phase::Steady;
                 return Verdict::Passed;
             }
-            if (++strikes_ < kStrikes) { Begin(); return Verdict::Retry; }
+            if (++strikes_ < kStrikes) { StartLook(); return Verdict::Retry; }
         }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
@@ -225,6 +236,13 @@ public:
     }
 
 private:
+    void StartLook()
+    {
+        phase_ = Phase::Ref0;
+        tags_ = {};
+        have_ = {};
+        waited_ = 0;
+    }
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
     WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
@@ -233,8 +251,9 @@ private:
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};
     WorldMismatch base_{}, last_{};
-    uint32_t strikes_ = 0, coarse_strikes_ = 0, unseen_ = 0, waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
-    bool policy_matters_ = false, unjudged_ = false, coarse_ = false;
+    uint32_t strikes_ = 0, coarse_strikes_ = 0, coarse_passes_ = 0, fast_looks_ = 0;
+    uint32_t waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
+    bool policy_matters_ = false, unjudged_ = false, coarse_ = false, inconclusive_ = false;
 };
 
 // When redirecting may start, and when it must stop: the world's draws are first only COUNTED for a few
@@ -275,7 +294,7 @@ public:
     {
         if (!level || level >= kLevels) return;
         auto& m = kept_[level];
-        m = {true, check.Failed(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
+        m = {true, check.Failed(), check.Inconclusive(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
     }
     // True when something was kept for this level and world. `hold_until`: the caller's own wait, if it has one.
     bool Enter(uint32_t level, uint64_t scope, WorldCheck& check, WorldRehearsal& rehearsal, uint64_t frame,
@@ -289,7 +308,7 @@ public:
         if (!m.known || m.scope != scope || frame < m.left) return false;
         const uint64_t away = frame - m.left;
         const uint64_t rested = m.rested + away;
-        check.Resume(m.failed, m.rest, rested > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(rested));
+        check.Resume(m.failed, m.rest, rested > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(rested), m.inconclusive);
         rehearsal.Resume(m.need);
         if (hold_until) *hold_until = m.hold_until;
         return true;
@@ -298,7 +317,7 @@ public:
 
 private:
     struct Kept {
-        bool known = false, failed = false;
+        bool known = false, failed = false, inconclusive = false;
         uint32_t rest = WorldCheck::kFirstRest, rested = 0, need = WorldRehearsal::kFirst;
         uint64_t scope = 0, left = 0, hold_until = 0;
     };

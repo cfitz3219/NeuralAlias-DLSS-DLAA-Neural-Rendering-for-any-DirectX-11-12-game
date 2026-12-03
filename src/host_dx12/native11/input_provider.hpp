@@ -199,6 +199,7 @@ enum class WorldHold : uint8_t {
     FullSizeInput,  // a world draw reads a full-size picture that cannot be made small
     Interleaved,    // too many draws that must stay full size sit between the world's draws
     PictureCheck,   // the Referee saw a wrong picture with every way of drawing it small
+    Uncompared,     // motion prevented a trustworthy comparison
     Evaluator,      // DLSS refused the smaller picture three times
     kCount
 };
