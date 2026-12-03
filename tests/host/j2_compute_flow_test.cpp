@@ -507,8 +507,8 @@ int main(int argc,char** argv){
                         // shift each is, in half pixels (0..9, + beyond, . nothing given), x then y; under it # art, - flat, in this picture.
                         for(int b=0;b<3;++b)for(unsigned r=0;r<h/4/8;++r){const unsigned y=h/4*(unsigned(b)+1)+4+8*r;std::string ex,ey,art;
                             for(unsigned x=4;x<w;x+=8){const size_t k=size_t(y)*w+x;const bool given=tags[size_t(y)*prov_stride+x]!=na::motion::NA_MOTION_INVALID;
-                                const auto mark=[&](float e){const int v=int(std::lround(std::fabs(e)*2.f));return !given?'.':v>9?'+':char('0'+v);};
-                                ex+=mark(data[k*2]+sp.s[b]);ey+=mark(data[k*2+1]);art+=textured(int(x)-int(std::lround(offset[b])),y)?'#':'-';}
+                                const auto half=[&](float e){const int v=int(std::lround(std::fabs(e)*2.f));return !given?'.':v>9?'+':char('0'+v);};
+                                ex+=half(data[k*2]+sp.s[b]);ey+=half(data[k*2+1]);art+=textured(int(x)-int(std::lround(offset[b])),y)?'#':'-';}
                             std::printf("    layer %d row %u x-off %s\n                  y-off %s\n                  art   %s\n",b,r,ex.c_str(),ey.c_str(),art.c_str());}
                     }
                     read->Unmap(0,nullptr);read_prov->Unmap(0,nullptr);
