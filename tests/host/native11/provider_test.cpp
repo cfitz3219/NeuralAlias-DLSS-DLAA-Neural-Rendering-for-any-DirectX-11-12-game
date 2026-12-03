@@ -119,6 +119,36 @@ float4 ps_map(float4 p : SV_Position) : SV_Target {
     if (fmod(abs(x * 0.7 + y * 0.3), 40.0) < 1.6) v += 0.1;
     return float4(v * 0.9, v * 1.1, v * 0.8, 1.0);
 }
+// The side-view fixture (--layered-scroll): a sky nothing can be measured in over three flat layers close in depth,
+// each art with flat stretches between, scrolling by themselves at 2, 5 and 14 px a frame (offset.y 0), or all at
+// 5 px, which is an ordinary pan (offset.y 1). offset.x: the frame; offset.zw: the picture's size. The picture is a
+// function of the interpolated place, so the viewport's sub-pixel shift moves it as it moves any drawn scene.
+struct SideVertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+SideVertex vs_side(uint id : SV_VertexID) {
+    SideVertex o;
+    const float2 c = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? 1.0 : -1.0);
+    o.pos = float4(c, 0.5, 1.0);
+    o.uv = float2(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
+    return o;
+}
+struct SidePixel { float4 colour : SV_Target; float depth : SV_Depth; };
+SidePixel ps_side(SideVertex i) {
+    SidePixel o;
+    const float2 px = i.uv * offset.zw;
+    const float quarter = offset.w * 0.25;
+    o.colour = float4(0.59, 0.59, 0.59, 1.0);
+    o.depth = 1.0;
+    if (px.y < quarter) return o;
+    const int band = px.y < 2.0 * quarter ? 0 : px.y < 3.0 * quarter ? 1 : 2;
+    const float speed = offset.y > 0.5 ? 5.0 : band == 0 ? 2.0 : band == 1 ? 5.0 : 14.0;
+    const float X = px.x - speed * offset.x, Y = px.y;
+    float v = 0.235;
+    if (X - 192.0 * floor(X / 192.0) < 112.0)
+        v = 0.5 + 0.18 * sin(0.17 * X) + 0.14 * sin(0.11 * X + 0.13 * Y) + 0.12 * cos(0.07 * Y) + 0.05 * sin(0.09 * X - 0.21 * Y);
+    o.colour = float4(v, v, v, 1.0);
+    o.depth = 1.0 - (band == 0 ? 0.02 : band == 1 ? 0.03 : 0.045);
+    return o;
+}
 Texture2D<float4> native_lighting : register(t5);
 float4 ps_world_lighting(float4 p : SV_Position) : SV_Target { return native_lighting.Load(int3(p.xy,0)); }
 float4 ps_scene_variant(float4 p : SV_Position) : SV_Target { return float4(0.3, 0.6, 0.25, 1.0); }
@@ -312,6 +342,8 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 
 struct Game {
     bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    bool referee_switches = false;
+    ComPtr<ID3D11Query> prefix_visibility;
     ComPtr<ID3D11RenderTargetView> world_material, world_tag;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -328,6 +360,12 @@ struct Game {
     ComPtr<ID3D11PixelShader> ps_scene_main, ps_hud_main;
     // The x2 names fixture (--fg-x2-names*): a map panned `pan` pixels a frame and names drawn after the hand-over
     // that move with it (and the HUD panel that does not).
+    // The side-view fixture (--layered-scroll): 1 = layers scrolling by themselves, 2 = the same picture moved as one.
+    int side_view = 0, side_frame = 0;
+    ComPtr<ID3D11VertexShader> vs_side;
+    ComPtr<ID3D11PixelShader> ps_side;
+    ComPtr<ID3D11DepthStencilState> side_depth; // always passes and writes: the picture and its depth replace the objects'
+    ComPtr<ID3D11RasterizerState> side_rs;
     ComPtr<ID3D11PixelShader> ps_map;
     ComPtr<ID3D11RasterizerState> names_rs; // no culling, no scissor: the full-screen passes and the names are drawn
     bool names = false;
@@ -648,6 +686,8 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         else c->Begin(g.main_stats);
     }
     for (int i = 0; i < 40; ++i) {
+        const bool visibility = g.prefix_visibility && i < 16 && (i & 1);
+        if (visibility) c->Begin(g.prefix_visibility.Get());
         // Rewrite the same buffer to an identity-basis object pose. These
         // draws must never get the support of the earlier world-buffer version.
         if (g.campaign_split_camera && i == (g.split_tie ? 20 : 39)) UploadSplitWorld(c, g, 7.f);
@@ -677,6 +717,26 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
             c->DrawInstanced(3, 350, 0, 0); // 1,050 positions span two packed rows.
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         } else c->Draw(4, 0);
+        if (visibility) c->End(g.prefix_visibility.Get());
+    }
+    if (g.side_view && g.ps_side) { // the side-view fixture: one draw over the whole picture, colour and depth
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(c->Map(g.obj_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            const float o[4] = {float(g.side_frame), g.side_view == 2 ? 1.f : 0.f, float(g.w), float(g.h)};
+            std::memcpy(m.pData, o, 16);
+            c->Unmap(g.obj_cb.Get(), 0);
+        }
+        ID3D11Buffer* ob = g.obj_cb.Get();
+        c->PSSetConstantBuffers(1, 1, &ob);
+        c->OMSetDepthStencilState(g.side_depth.Get(), 0);
+        c->RSSetState(g.side_rs.Get());
+        c->VSSetShader(g.vs_side.Get(), nullptr, 0);
+        c->PSSetShader(g.ps_side.Get(), nullptr, 0);
+        c->Draw(4, 0);
+        c->OMSetDepthStencilState(nullptr, 0);
+        c->RSSetState(g.scene_rs ? g.scene_rs.Get() : nullptr);
+        c->VSSetShader(g.vs.Get(), nullptr, 0);
+        c->PSSetShader(g.ps_scene_main ? g.ps_scene_main.Get() : g.ps_scene.Get(), nullptr, 0);
     }
     if (g.overlays) {
         // Map overlays: depth test off, the scene depth still bound, into the scene picture (Hearts of Iron IV).
@@ -1324,7 +1384,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         if (state.live) {
             const bool delivered = na::native_d3d11::EvaluateFrame(nullptr, context, f);
             if (delivered && f.world_level <= 3) {
-                if (f.world_level && (f.world_draws != 40 || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
+                const bool draw_count_ok = g.prefix_visibility ? f.world_draws == 24 : f.world_draws == 40;
+                if (f.world_level && (!draw_count_ok || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
                     f.color.active_w >= g.w || f.depth.active_h != f.color.active_h ||
                     f.color.d3d11_resource == g.color.Get() || f.depth.d3d11_resource == g.depth.Get())) ++g_failed;
                 state.width[f.world_level] = f.color.active_w; state.height[f.world_level] = f.color.active_h;
@@ -1661,7 +1722,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 if (input) game.ctx->PSSetShaderResources(5, 1, &input);
                 const auto delivered = consumer.count[level];
                 const bool pixels_ok = frame(true);
-                if (consumer.count[level] == delivered || (level && na::native11::WorldRoute().small_draws != 40)) continue;
+                const uint32_t expected_draws = game.prefix_visibility ? 24u : 40u;
+                if (consumer.count[level] == delivered || (level && na::native11::WorldRoute().small_draws != expected_draws)) continue;
                 if (pixels_ok) { ++pictures; if (measure) invocations[level] = scene_pixels; }
                 else ++wrong_small;
             }
@@ -1700,6 +1762,76 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(small_pictures(1, 180, 4) == 4,
                    "a companion-only batch can share the scene depth and reach native lighting");
             game.world_mrt_shared_depth = false;
+            if (game.referee_switches) {
+                enum Control { Pause, Judge, World, Sequence, Sharpen, Neural, Home, Generation, Model, Family, Count };
+                auto& settings = na::settings::Get();
+                const bool fsr = na::dlss::GetUpscalerMenu().fsr_offered;
+                unsigned generated = 1;
+                const auto set = [&](int control, bool on) {
+                    switch (control) {
+                    case Pause: na::j2::SetPaused(on); break;
+                    case Judge: settings.referee_enabled.store(on ? 0u : 1u); break;
+                    case World: settings.j2_fold_mode.store(on ? 3u : 0u); break;
+                    case Sequence: settings.j2_jitter_r2.store(on); break;
+                    case Sharpen: settings.j2_sharpness.store(on ? 100u : 0u); break;
+                    case Neural: settings.nr_intensity.store(on ? 100u : 0u); settings.nr_enabled.store(on); break;
+                    case Home: na::overlay::SetOpen(on); break;
+                    case Generation: na::present::SetFrameGeneration(on ? generated : 0u); break;
+                    case Model: na::present::SetFrameGenModel(on ? na::fglive::kModelQuality : na::fglive::kModelFast); break;
+                    case Family: na::dlss::SetUpscalerWanted(on ? na::upscaler::Family::Fsr : na::upscaler::Family::Dlss); break;
+                    }
+                };
+                const int count = fsr ? Count : Family;
+                unsigned pairs = 0;
+                for (int i = 0; i < count; ++i) set(i, false);
+                for (int a = 0; a < count; ++a) {
+                    for (int b = 0; b < count; ++b) if (a != b) {
+                        generated = 1 + (pairs % 2); // request both x2 and x3
+                        set(a, true); frame(true);
+                        set(b, true); frame(true);
+                        set(a, false); frame(true);
+                        set(a, true); frame(true);
+                        set(b, false); frame(true);
+                        set(a, false); frame(true);
+                        ++pairs;
+                    }
+                    unsigned restored = 0;
+                    for (unsigned i = 0; i < 150 && restored < 3; ++i) {
+                        const auto before = consumer.count[0];
+                        restored = frame(true) && consumer.count[0] > before ? restored + 1 : 0;
+                    }
+                    expect(restored == 3 && SUCCEEDED(game.device->GetDeviceRemovedReason()),
+                           "switches return to three consecutive displayed native-resolution DLAA frames");
+                }
+                std::printf("ordered switch pairs=%u controls=%d FSR offered=%d\n", pairs, count, int(fsr));
+                settings.j2_fold_mode.store(1);
+                expect(small_pictures(1, 240, 4) == 4, "the world qualifies again before the stable-minute check");
+                using State = na::native11::WorldRouteStatus::State;
+                auto decision = [] {
+                    const auto state = na::native11::WorldRoute().state;
+                    return state == State::Checking ? State::Small : state; // both use the proved reader
+                };
+                auto previous = decision();
+                unsigned changes = 0, frames = 0;
+                const auto start = GetTickCount64();
+                do {
+                    frame(true);
+                    const auto current = decision();
+                    changes += current != previous;
+                    previous = current;
+                    ++frames;
+                    Sleep(16);
+                } while (GetTickCount64() - start < 60000);
+                std::printf("stable world minute: frames=%u decisions changed=%u\n", frames, changes);
+                expect(frames >= 30 && changes <= 2 && previous == State::Small,
+                       "an unchanged world stays qualified with at most two uncommanded route changes in a minute");
+                return g_failed ? 1 : 0;
+            }
+            const D3D11_QUERY_DESC prefix_query{D3D11_QUERY_OCCLUSION, 0};
+            if (FAILED(game.device->CreateQuery(&prefix_query, &game.prefix_visibility))) return 1;
+            na::settings::Get().j2_fold_mode.store(3);
+            expect(small_pictures(3, 240, 4) == 4, "a long world suffix still reaches lighting after eight native visibility checks");
+            game.prefix_visibility.Reset();
             deliberately_bad_mrt = true;
             const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
             if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
@@ -2577,6 +2709,21 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
         }
         expect(recovered, "a returning reader can earn a fresh screen proof after cooldown");
 #endif
+        // A menu can keep the exact same textures alive without drawing a world.
+        const auto before_menu = na::native11::Stats().screen_confirmed;
+        for (unsigned i = 0; i < 12; ++i) {
+            const float menu[]{.08f, .08f, .08f, 1.f};
+            game.ctx->ClearRenderTargetView(game.back_rtv.Get(), menu);
+            expect(SUCCEEDED(game.swap->Present(0, 0)), "present the menu without scene draws");
+        }
+        bool got_fresh_reader = false, reused = false;
+        for (int i = 0; i < 180 && !got_fresh_reader; ++i) {
+            evaluator.proof = 0;
+            const bool shown_again = render(i & 1, true);
+            if (evaluator.proof == proof[0] || evaluator.proof == proof[1]) reused |= evaluator.proof != 0;
+            got_fresh_reader = shown_again && evaluator.proof && na::native11::Stats().screen_confirmed > before_menu;
+        }
+        expect(!reused && got_fresh_reader, "returning from a draw-free menu earns new proof on the displayed pixels");
         std::printf("adaptive DX11 screen: %d/32 alternating, %llu confirmed, %llu rejected, %llu paired\n",
                     alternating, (unsigned long long)discovered.screen_confirmed,
                     (unsigned long long)discovered.screen_refuted, (unsigned long long)discovered.screen_pairs);
@@ -2738,16 +2885,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool rotating_lights = compare_routes || padded_hdr || reuse_depth || (argc > 1 && std::strcmp(argv[1], "--lit-role") == 0);
     const bool world_measured = !std::strcmp(arg1, "--world-measured");
     const bool world_uav = !std::strcmp(arg1, "--world-uav");
-    const bool world_mrt = !std::strcmp(arg1, "--world-mrt");
+    const bool referee_switches = !std::strcmp(arg1, "--referee-switches");
+    const bool world_mrt = referee_switches || !std::strcmp(arg1, "--world-mrt");
     const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     const bool replay_handoff = !std::strcmp(arg1, "--replay-handoff");
+    // Measured motion by region on a DX11 game with no camera (core/screen_motion.hpp "A guess only where the
+    // picture does not contradict it"): a side view of layers scrolling by themselves, then the same picture panned.
+    const bool layered_scroll = !std::strcmp(arg1, "--layered-scroll");
     // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
     // counts delivered frames from its first call and asks for set-up inside that call.
     // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
     const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
     const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
-    na::first_setup::InlineForTests().store(!first_setup);
-    const bool camera_off_start = world_measured || replay_handoff || first_setup || !std::strcmp(arg1, "--camera-off-start") ||
+    const bool camera_off_start = world_measured || replay_handoff || first_setup || layered_scroll || !std::strcmp(arg1, "--camera-off-start") ||
                                   !std::strcmp(arg1, "--camera-off-start-nvidia");
     // One presenter for both APIs, stage 3: live x2 on a DX11 game (proxy chain, native DLAA inputs,
     // HUD-free picture, presenter), 8-bit SDR or FP16 back buffer.
@@ -2765,6 +2915,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // open, closed again some seconds later), Frame Generation is made again and must keep running: no frame may
     // stall (Call of Duty WWII 0bd0894b, 2026-12-02: the picture stopped 6 frames after the first use of the new model).
     const int fg_model_case = !std::strcmp(arg1, "--fg-x3-model") ? 1 : !std::strcmp(arg1, "--fg-x3-model-menu") ? 2 : 0;
+    // The model-change case needs the same cold-start order as a game.
+    // Inline setup can hit its watchdog before the model is ever requested.
+    na::first_setup::InlineForTests().store(!first_setup && !fg_model_case);
     const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
@@ -2828,7 +2981,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
     if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
+    if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post || layered_scroll) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
         unsigned fw = 0, fh = 0;
@@ -2857,6 +3010,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.world_uav = world_uav;
     g.world_mrt = world_mrt;
+    g.referee_switches = referee_switches;
     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it
 #endif
@@ -3089,13 +3243,20 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 Sleep(1000);
                 if (GetTickCount64() - last_frame_at.load() < 8000) continue;
                 std::printf("HANG: a frame did not return within 8 s\n");
+                const auto events = na::eventlog::Drain();
+                std::printf("  the last events before it (%zu queued, setup=%s):\n", events.size(),
+                            na::first_setup::InlineForTests().load() ? "inline" : "background");
+                for (size_t i = events.size() > 16 ? events.size() - 16 : 0; i < events.size(); ++i) std::printf("    %s", events[i].c_str());
                 std::fflush(stdout);
                 ExitProcess(3);
             }
         }).detach();
         if (fg_model_case) {
-            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until it is applied;
-            // 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            // Phases: 0 x3 runs with Fast; 1 the other model was asked for, waiting until its request is stored
+            // (state 4: stored, the replacement not generating yet) or already applied (state 2: the replacement
+            // has generated a picture); 2 (menu case) the menu stays open a while; 3 Frame Generation must run again.
+            // The longest frame is taken over EVERY frame from the request on (phases 1 to 3), not only phase 3:
+            // wherever the replacement is made, no frame may wait for it.
             int phase = 0, phase_frame = 0;
             uint64_t shown_at_change = 0, shown_before_change = 0;
             ULONGLONG worst_after = 0, worst_before = 0;
@@ -3123,15 +3284,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         phase = 1; phase_frame = frame;
                     }
                 } else if (phase == 1) {
-                    if (model.state == 2) { std::printf("  frame %d: model applied (%d frames after it was asked for)\n", frame, frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
+                    worst_after = (std::max)(worst_after, took);
+                    if (model.state == 2 || model.state == na::fglive::kModelStateStored) { std::printf("  frame %d: model request %s (%d frames after it was asked for)\n", frame, model.state == 2 ? "applied, the replacement generates" : "stored, the replacement not generating yet", frame - phase_frame); phase = fg_model_case == 2 ? 2 : 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
                     else if (model.state == 3 || frame - phase_frame > 900) { std::printf("  frame %d: model not applied, state=%u why=\"%s\"\n", frame, model.state, model.why); break; }
                 } else if (phase == 2) {
+                    worst_after = (std::max)(worst_after, took);
                     if (frame - phase_frame >= 240) { na::overlay::SetOpen(false); std::printf("  frame %d: Home menu closed\n", frame); phase = 3; phase_frame = frame; shown_at_change = pr.generated_shown; }
                 } else if (phase == 3) {
                     worst_after = (std::max)(worst_after, took);
                     if (pr.generated_shown >= shown_at_change + 200) phase = 4;
                     else if (frame - phase_frame > 900) break;
                 }
+                Sleep(8); // give the background workers time within the fixed frame budget
             }
             Sleep(300);
             const auto pr = na::present::GetStats();
@@ -3144,9 +3308,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         static_cast<unsigned long long>(shown_at_change), static_cast<unsigned long long>(pr.generated_shown),
                         worst_before, worst_after, failures_hr, model.state, fs.reason, lv.waiting);
             expect(shown_before_change >= 60, "x3 ran before the model change");
-            expect(model.state == 2, "the model change was applied with no restart");
+            expect(model.state == 2, "the model change was applied with no restart (said only once the replacement generates)");
             expect(phase == 4, "Frame Generation runs again after the model change (200 more generated pictures)");
-            expect(worst_after < 1000, "no frame stalls after the model change");
+            expect(worst_after < 1000, "no frame stalls from the model request on");
             expect(failures_hr == 0, "every Present the game makes succeeds");
             expect(pr.device_hr == S_OK, "no device removal");
             DeleteFileW(ini.c_str());
@@ -3932,6 +4096,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(cf.engine_pairs >= 20 && nf.taken >= 20, "NVIDIA's vectors fed the motion measurement on at least 20 pairs");
         };
         if (replay_handoff) {
+            na::settings::Get().j2_object_replay_auto.store(0);
             na::settings::Get().j2_draw_replay.store(1);
             na::settings::Get().j2_replay_budget.store(0);
             na::settings::Get().j2_replay_movers.store(0);
@@ -3975,6 +4140,63 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             nvidia_report();
             if (g_failed) std::printf("FAIL: %d first-set-up check(s) failed\n", g_failed);
             else std::printf("PASS: first-time set-up runs beside the game\n");
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
+        }
+        if (layered_scroll) {
+            const auto vs_code = Compile("vs_side", "vs_5_0"), ps_code = Compile("ps_side", "ps_5_0");
+            D3D11_DEPTH_STENCIL_DESC dd{};
+            dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_ALWAYS;
+            D3D11_RASTERIZER_DESC rd{};
+            rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+            expect(vs_code && ps_code &&
+                   SUCCEEDED(g.device->CreateVertexShader(vs_code->GetBufferPointer(), vs_code->GetBufferSize(), nullptr, &g.vs_side)) &&
+                   SUCCEEDED(g.device->CreatePixelShader(ps_code->GetBufferPointer(), ps_code->GetBufferSize(), nullptr, &g.ps_side)) &&
+                   SUCCEEDED(g.device->CreateDepthStencilState(&dd, &g.side_depth)) && SUCCEEDED(g.device->CreateRasterizerState(&rd, &g.side_rs)),
+                   "the side-view fixture's shaders and states");
+            struct Part { unsigned long long pairs, fitted, not_a_camera, follow_region, told_nothing; unsigned contradicting, speaking; };
+            // 40 frames to start and settle, then 40 counted.
+            const auto run = [&](int kind) {
+                g.side_view = kind;
+                na::j2::compute_flow::Stats a{};
+                for (int i = 0; i < 80; ++i) {
+                    if (i == 40) a = na::j2::compute_flow::GetStats();
+                    Pump();
+                    Scene(g.ctx.Get(), g, g.side_frame, false, false);
+                    Post(g.ctx.Get(), g, true);
+                    g.swap->Present(0, 0);
+                    ++g.side_frame;
+                }
+                const auto b = na::j2::compute_flow::GetStats();
+                return Part{b.total_sum_pairs - a.total_sum_pairs, b.screen_valid - a.screen_valid, b.screen_pairs_not_one - a.screen_pairs_not_one,
+                            b.total_sum[3] - a.total_sum[3], b.total_sum[6] - a.total_sum[6], b.screen_tiles_out, b.screen_tiles_speak};
+            };
+            const double picture = double(g.w) * double(g.h), sky = picture / 4.0;
+            const auto say = [&](const char* name, const Part& p) {
+                const double n = double((std::max)(p.pairs, 1ull));
+                std::printf("DX11 layered scroll, %s: pairs counted=%llu, screen motion fitted on %llu, not a camera's movement on %llu | per pair: "
+                            "%.0f pixels told nothing (the sky is %.0f), %.0f follow their own region | last pair: regions contradicting=%u speaking=%u\n",
+                            name, p.pairs, p.fitted, p.not_a_camera, double(p.told_nothing) / n, sky, double(p.follow_region) / n, p.contradicting, p.speaking);
+            };
+            const Part layers = run(1);
+            say("layers at 2, 5 and 14 px", layers);
+            const Part pan = run(2);
+            say("the same picture panned 5 px (control)", pan);
+            char wide[8192]{};
+            na::native_d3d11::FormatStatus(wide, sizeof wide);
+            std::printf("DX11 layered scroll: calls=%llu delivered=%llu | %s\n", static_cast<unsigned long long>(g_seen.calls),
+                        static_cast<unsigned long long>(evaluations), wide);
+            expect(evaluations >= 150, "DLAA is delivered through both parts");
+            expect(g_seen.without_camera == g_seen.calls && g_seen.camera_leak == 0, "no camera was used");
+            expect(layers.pairs >= 30 && pan.pairs >= 30, "motion was measured on the counted pairs of both parts");
+            expect(layers.not_a_camera * 10 >= layers.pairs * 9, "layers scrolling by themselves: the fit is not taken for a camera's movement");
+            expect(double(layers.told_nothing) >= 0.9 * sky * double(layers.pairs) && double(layers.told_nothing) <= 1.25 * sky * double(layers.pairs),
+                   "the sky is told nothing, and little else is");
+            expect(layers.follow_region > 0, "flat stretches inside a layer follow their own region");
+            expect(pan.not_a_camera == 0 && pan.told_nothing * 100 <= static_cast<unsigned long long>(picture) * pan.pairs && pan.follow_region == 0,
+                   "the same picture panned as one stays a camera's movement: nothing is withheld");
+            DeleteFileW(ini.c_str());
+            std::printf(g_failed ? "FAIL: %d layered-scroll check(s) failed\n" : "PASS: measured motion by region on the native DX11 route\n", g_failed);
             std::fflush(stdout);
             ExitProcess(g_failed ? 1u : 0u);
         }
@@ -4880,7 +5102,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     sampler.MaxLOD = D3D11_FLOAT32_MAX; sampler.MaxAnisotropy = 1;
     ComPtr<ID3D11SamplerState> material;
     expect(SUCCEEDED(g.device->CreateSamplerState(&sampler, &material)), "create native material sampler");
-    na::observe::SetSamplerMipBias(0.f); na::observe::SetSamplerAnisotropy(0);
+    // The DX11 samplers take the LOD bias from the menu's Texture detail setting (settings::LodBias: a number
+    // of 0 or below is that total; above 0 means the automatic total of the level on screen), so the checks
+    // drive that setting. The DX12 engine's own value is kept in step.
+    const auto set_mip_bias = [](float bias) {
+        na::settings::Get().j2_texture_detail_x100.store(static_cast<int32_t>(bias * 100.f));
+        na::observe::SetSamplerMipBias(bias);
+    };
+    set_mip_bias(0.f); na::observe::SetSamplerAnisotropy(0);
     auto* material_raw = material.Get();
     g.ctx->PSSetSamplers(0, 1, &material_raw);
     g.ctx->ClearState();
@@ -4897,15 +5126,15 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     Viewport(g.ctx.Get(), g.w, g.h);
     float before_bias[4]{}, after_bias[4]{}, restored_bias[4]{};
     g.ctx->Draw(4, 0); ReadCopy(g, before_bias, g.color.Get());
-    na::observe::SetSamplerMipBias(-1.f);
+    set_mip_bias(-1.f);
     g.ctx->Draw(4, 0); ReadCopy(g, after_bias, g.color.Get());
-    na::observe::SetSamplerMipBias(0.f);
+    set_mip_bias(0.f);
     g.ctx->Draw(4, 0); ReadCopy(g, restored_bias, g.color.Get());
     std::printf("native mip pixels: own %.2f/%.2f, -1 %.2f/%.2f, restored %.2f/%.2f\n",
                 before_bias[0], before_bias[1], after_bias[0], after_bias[1], restored_bias[0], restored_bias[1]);
     expect(before_bias[1] > .9f && after_bias[0] > .9f && after_bias[1] < .1f && restored_bias[1] > .9f,
            "live native mip bias changes sampled pixels and restores without another game sampler bind");
-    na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(16);
+    set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(16);
     g.ctx->Draw(4, 0);
     ComPtr<ID3D11SamplerState> bound;
     const auto get_applied_sampler = [&] {
@@ -4936,7 +5165,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(SUCCEEDED(dc->FinishCommandList(TRUE, &recorded)), "record native sampler change");
         if (recorded) g.ctx->ExecuteCommandList(recorded.Get(), TRUE);
         ReadCopy(g, deferred_on, g.color.Get());
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         dc->Draw(4, 0); recorded.Reset();
         expect(SUCCEEDED(dc->FinishCommandList(TRUE, &recorded)), "record native sampler restoration");
         if (recorded) g.ctx->ExecuteCommandList(recorded.Get(), TRUE);
@@ -4946,7 +5175,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(deferred_on[0] > .9f && deferred_off[1] > .9f,
                "deferred draws update and restore mip pixels without rebinding");
     } else expect(false, "create deferred material context");
-    na::observe::SetSamplerMipBias(-1.f);
+    set_mip_bias(-1.f);
     // A game sampler already at -1 must stay there, rather than receiving -2.
     sampler.MipLODBias = -1.f;
     ComPtr<ID3D11SamplerState> already;
@@ -4959,7 +5188,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // The startup sampler was never logged at creation. Check the result of a real draw.
     {
         const auto before = na::native11::GetSamplerStats();
-        na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(0);
+        set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(0);
         auto* unseen_raw = early_original.Get();
         g.ctx->PSSetSamplers(0, 1, &unseen_raw);
         float early_on[4]{}, early_off[4]{};
@@ -4970,7 +5199,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         g.ctx->PSGetSamplers(0, 1, &read_by_game);
         expect(bound.Get() == early_already_biased.Get() && read_by_game.Get() == early_original.Get(),
                "an interned replacement is reported to the game as this slot's original");
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         g.ctx->Draw(4, 0); ReadCopy(g, early_off, g.color.Get());
         const auto after = na::native11::GetSamplerStats();
         std::printf("native mip pixels, sampler made before the hooks: -1 %.2f/%.2f, own %.2f/%.2f adopted=%llu\n",
@@ -4988,11 +5217,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(bound.Get() == game_already_biased && early_game_bias[0] > .9f &&
                na::native11::GetSamplerStats().adopted == after.adopted + 1,
                "a pre-hook game sampler shared with an existing replacement keeps its own bias");
-        na::observe::SetSamplerMipBias(-1.f);
+        set_mip_bias(-1.f);
     }
     // After the frame's picture is handed to DLSS the game's later passes keep its own samplers;
     // the next frame's scene gets the policy again. Neither needs a new sampler bind by the game.
-    na::observe::SetSamplerMipBias(-1.f); na::observe::SetSamplerAnisotropy(16);
+    set_mip_bias(-1.f); na::observe::SetSamplerAnisotropy(16);
     material_raw = material.Get();
     g.ctx->PSSetSamplers(0, 1, &material_raw);
     g.ctx->Draw(4, 0);
@@ -5015,7 +5244,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // 16x when it follows the detector. When the game then creates its own 16x world samplers, the
     // decision flips live to the game's own filtering, with no new sampler bind by the game.
     {
-        na::observe::SetSamplerMipBias(0.f);
+        set_mip_bias(0.f);
         na::observe::SetSamplerAfFollow(2);
         expect(na::af::Global().Get().state == na::af::Detector::State::GameLacksAf &&
                na::observe::SamplerAfActionWanted() == na::af::kAuto16,
@@ -5063,7 +5292,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // Material textures: a published replacement is sampled in place of the game's view from the
     // next Present on, with no new bind by the game, and the game still reads back its own view.
     // The game's texture samples green at this LOD; the marker is white on every texel.
-    na::observe::SetSamplerMipBias(0.f); na::observe::SetSamplerAnisotropy(0);
+    set_mip_bias(0.f); na::observe::SetSamplerAnisotropy(0);
     D3D11_TEXTURE2D_DESC marker_desc = td;
     marker_desc.MipLevels = 1;
     std::vector<uint32_t> white(size_t(64) * 64, 0xffffffffu);

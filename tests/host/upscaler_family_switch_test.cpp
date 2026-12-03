@@ -5,6 +5,9 @@
 // The question it answers: when the player picks the other family in More, does the picture come back
 // from the other family on the same device, how many frames go without a rebuilt picture meanwhile, how
 // long is the game's thread held, and does the same hold on the way back and three times over?
+// Under each switch the fixture prints the switch's own log lines, so a switch that took long or was not
+// made says which step it was: NVIDIA's runtime starting, the graphics card finishing the old family's
+// frames, stopping the old family, starting the new one, or making its first feature.
 //
 // A frame loop like a game's: one full-size evaluation a frame (DLAA / FSR Native AA), submitted, then
 // the next frame is recorded while the graphics card may still be working on the last one (the loop
@@ -12,6 +15,7 @@
 //
 // Usage: upscaler_family_switch_test <data dir> [WxH]. SKIP (77) without an NVIDIA GPU or without AMD's files.
 #include "test_support.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 
@@ -163,8 +167,29 @@ void Blank(test::Device& d, ID3D12Resource* out, uint32_t w, uint32_t h)
     d.WaitIdle();
 }
 
+// The switch's own log lines since the last call (category "upscaler"), printed under its result.
+void PrintSwitchLog(bool print)
+{
+    for (const std::string& line : na::eventlog::Drain()) {
+        const size_t at = line.find(" upscaler ");
+        if (!print || at == std::string::npos) continue;
+        std::string text = line.substr(at + 10);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        std::printf("      log: %s\n", text.c_str());
+    }
+}
+
 bool g_held = false; // the test's stand-in for "Frame Generation still holds something"
-bool Held() { return g_held; }
+bool g_withdraw = false;
+bool Held()
+{
+    if (g_withdraw) {
+        g_withdraw = false;
+        // Change the choice after the new backend is ready and before commit.
+        na::dlss::SetUpscalerWanted(na::upscaler::Family::Dlss);
+    }
+    return g_held;
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -250,6 +275,7 @@ int main(int argc, char** argv)
     double last_longest = 0;
     // Asks for `to` and runs frames until it is in use (or 6 s pass). Says what the switch cost.
     const auto Switch = [&](Family to, double frame_ms, const char* label) {
+        PrintSwitchLog(false); // lines from before this switch are not its story
         const auto asked = std::chrono::steady_clock::now();
         na::dlss::SetUpscalerWanted(to);
         CHECK(na::dlss::UpscalerSwitchPending());
@@ -271,6 +297,7 @@ int main(int argc, char** argv)
         const double total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
         std::printf("  %-34s %s after %.0f ms: %d frame(s) without a rebuilt picture, the frame that switched held the thread %.1f ms\n",
                     label, arrived ? "in use" : "NOT in use", total, refused, longest);
+        PrintSwitchLog(true);
         last_refused = refused;
         last_longest = longest;
         return arrived;
@@ -296,12 +323,24 @@ int main(int argc, char** argv)
             CHECK(na::dlss::UsingFsr316() && na::dlss::NvidiaProductsHeld());
             Seen("FSR 3.1 (Native AA)");
             CHECK(Switch(Family::Dlss, frame_ms, "FSR 3.1 -> DLSS"));
-            // NVIDIA's runtime starts ahead on its own thread: the game's thread is not held for its 1.5 s.
-            // What is left on the switching frame is attaching it and making DLSS's first feature.
+            // NVIDIA's runtime is kept started since DLSS was left, and DLSS's first feature is made ahead on a
+            // thread of its own: what is left on the switching frame is attaching both (the `log:` lines say so).
             CHECK(last_refused <= 3 && last_longest < 400.0);
             CHECK(!na::dlss::UsingFsr316() && !na::dlss::NvidiaProductsHeld());
             Seen("DLSS (DLAA) again");
         }
+    }
+
+    {
+        g_withdraw = true;
+        na::dlss::SetUpscalerWanted(Family::Fsr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        while (g_withdraw && std::chrono::steady_clock::now() < deadline) {
+            CHECK(Run(1, 8.0) == 1);
+            CHECK(!na::dlss::UsingFsr316());
+        }
+        CHECK(!g_withdraw && !na::dlss::UpscalerSwitchPending());
+        Seen("DLSS after last-moment withdrawal");
     }
 
     // Frame Generation (or Neural Rendering) still holds work made with the old family: the switch waits

@@ -455,6 +455,40 @@ void TestPictureScoring()
             if (p < kThumbFloats && std::fabs(in[p] - out[p]) > .05f) ++witnesses;
         }
         check(witnesses == 4 && controls == 4, "ambiguous textured views: four probes find distinguishing detail and four retain independent coverage");
+        // The screen's own cells (interface panels): no probe is moved under them. Here the left half is a panel.
+        std::vector<uint8_t> own(kThumbFloats, 0);
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW / 2; ++x) own[y * kThumbW + x] = 1;
+        const auto clear = FindTexturedTiles(data.data(), false, {}, own.data());
+        unsigned under = 0, moved = 0;
+        for (unsigned k = 0; k < kTiles; ++k) {
+            if (!clear.cell[k]) continue;
+            ++moved;
+            if ((clear.cell[k] - 1) % kThumbW < kThumbW / 2 + 1) ++under;
+        }
+        check(moved == 4 && under == 0, "probes are placed only where the screen is not the screen's own (the four regions under the panel keep their places)");
+    }
+    { // A black scene under a black screen with only the interface showing is neither a match nor a mismatch.
+        std::vector<float> data(kResultFloats, 0.f);
+        float* in = data.data() + BlockOffset(kThumbInput);
+        float* out = data.data() + BlockOffset(kThumbOutput);
+        float* shown = data.data() + BlockOffset(kThumbScreen);
+        const float black = LogLuma(0.f);
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW; ++x) {
+            const unsigned i = y * kThumbW + x;
+            in[i] = out[i] = black;
+            shown[i] = y > 60 ? -2.f + float((x * 5 + y * 3) % 7) * .3f : black; // a HUD strip along the bottom
+        }
+        const Sample faded{data.data(), true, false, false, 0.f, nullptr};
+        check(!std::isfinite(Score(faded).picture) && !std::isfinite(Score(faded).picture_output),
+              "picture: a black scene (fade, loading, unlit night) under a black screen with a HUD is not measured");
+        Window w;
+        w.Add(Score(faded));
+        check(Judge(w).picture == Verdict::NotMeasured, "picture: such samples do not count as 'does not look like the screen'");
+        // The same black image under a screen full of lit detail is still a mismatch (an empty layer).
+        for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW; ++x)
+            shown[y * kThumbW + x] = -3.f + float((x * 3 + y * 11) % 5) * .4f;
+        const Sample empty{data.data(), true, false, false, 0.f, nullptr};
+        check(Score(empty).picture == 0.f, "picture: a black image under a lit screen still looks nothing like it");
     }
 }
 
@@ -1211,13 +1245,13 @@ void TestLaunchMemory()
         check(again.Decode(text, game, "runtime-new") == Memory::Load::Stale && again.Empty(),
               "memory: a changed runtime discards the record");
         auto newer = text;
-        newer.replace(newer.find(" 2\n"), 3, " 3\n");
+        newer.replace(newer.find(" 3\n"), 3, " 2\n");
         check(again.Decode(newer, game, runtime) == Memory::Load::Stale && again.Empty(), "memory: another schema is not read");
         check(again.Decode("", game, runtime) == Memory::Load::Missing &&
               again.Decode(text + "9 9 9 1 1 1 0\n", game, runtime) == Memory::Load::Invalid && again.Empty() &&
               again.Decode(text + text.substr(text.rfind('\n', text.size() - 2) + 1), game, runtime) == Memory::Load::Invalid &&
               again.Decode(text.substr(0, text.size() - 8), game, runtime) == Memory::Load::Invalid &&
-              again.Decode(std::string(9000, 'x'), game, runtime) == Memory::Load::Invalid && again.Empty(),
+              again.Decode(std::string(17000, 'x'), game, runtime) == Memory::Load::Invalid && again.Empty(),
               "memory: missing, out-of-range, repeated, truncated or oversized records leave no hints");
         check(m.Encode("has space", runtime).empty() && m.Encode(game, "").empty(), "memory: identities must be plain tokens");
         {   // VARIANT: referee/coverage-trial rows ("c"): read back; a class put back and never kept is tried after the others.
@@ -1231,6 +1265,33 @@ void TestLaunchMemory()
                   back.CoverageAvoided(true) == (1u << unsigned(LeftClass::StationarySource)) &&
                   back.Preferred(true, S::Input) == Bit(T::AmbientHistory),
                   "memory: coverage rows are read back beside the stage rows");
+        }
+        {   // Schema 3, named choices ("k" rows): any part remembers whether a choice of its own held up.
+            Memory k = m;
+            check(k.ChoiceHint(false, "world.inputs.corner") == Memory::Hint::Unknown, "memory: a choice never noted gives no hint");
+            check(k.NoteChoice(false, "world.inputs.corner", true) && k.NoteChoice(false, "world.inputs.by-shader", false) &&
+                  k.NoteChoice(true, "world.inputs.as-drawn", true) && k.NoteChoice(false, "kind.dark", true) &&
+                  k.NoteChoice(false, "kind.rush", true) && k.NoteChoice(false, "kind.rush", false) && k.NoteChoice(false, "kind.rush", false),
+                  "memory: named choices are noted per API");
+            check(!k.NoteChoice(false, "has space", true) && !k.NoteChoice(false, "", true) && !k.NoteChoice(false, std::string(49, 'a'), true),
+                  "memory: a choice's name must be a short plain token");
+            Memory back;
+            check(back.Decode(k.Encode(game, runtime), game, runtime) == Memory::Load::Loaded &&
+                  back.ChoiceHint(false, "world.inputs.corner") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "world.inputs.by-shader") == Memory::Hint::Avoided &&
+                  back.ChoiceHint(true, "world.inputs.corner") == Memory::Hint::Unknown &&
+                  back.ChoiceHint(true, "world.inputs.as-drawn") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "kind.dark") == Memory::Hint::Preferred &&
+                  back.ChoiceHint(false, "kind.rush") == Memory::Hint::Unknown &&
+                  back.Preferred(true, S::Input) == Bit(T::AmbientHistory),
+                  "memory: named choices are read back beside the other rows; held up less often than not is no hint");
+            check(back.Decode(k.Encode(game, runtime) + "k 0 kind.dark 1 0\n", game, runtime) == Memory::Load::Invalid && back.Empty() &&
+                  back.Decode(k.Encode(game, runtime) + "k 5 kind.bars 1 0\n", game, runtime) == Memory::Load::Invalid,
+                  "memory: a repeated or out-of-range named choice leaves no hints");
+            Memory full;
+            for (unsigned i = 0; i < Memory::choices; ++i) check(full.NoteChoice(true, "n" + std::to_string(i), true), "memory: room for named choices");
+            check(!full.NoteChoice(true, "one-too-many", true) && full.NoteChoice(true, "n3", false) &&
+                  back.Decode(full.Encode(game, runtime), game, runtime) == Memory::Load::Loaded, "memory: the list of named choices is bounded");
         }
     }
     // The chooser. Flicker first measured at the input stage with both input
@@ -1364,6 +1425,46 @@ void TestRotatingRoles()
         ParityRoleSwap gaps;
         for (unsigned i = 0; i < 12; ++i) wrongly |= gaps.Observe(4000 + 3 * i, 4002 + 3 * i, {-.3f, 0.f, .6f});
         check(!wrongly, "only adjacent frame pairs can show the parity signature");
+        check(!swap.RingOfThree() && !same_way.RingOfThree() && !unlocked.RingOfThree() && !one_side.RingOfThree() && !gaps.RingOfThree(),
+              "none of the two-picture cases is taken for a ring of three");
+
+        // Part 6: three pictures taking turns (a stand-in: no game seen with it yet). The followed picture is the
+        // lit one on one frame in three: the screen falls into frames 1, 4, 7... and rises into frames 3, 6, 9...
+        {
+            ParityRoleSwap ring;
+            bool pair_recognized = false, news = false;
+            unsigned news_at = 0, visible_pairs = 0;
+            for (uint64_t second = 9001; second < 9031; ++second) {
+                const unsigned place = unsigned(second % 3u);
+                const float screen = place == 1 ? -.62f : place == 0 ? .62f : .02f; // into place 2 nothing changes
+                if (std::fabs(screen) >= ParityRoleSwap::visible) ++visible_pairs;
+                pair_recognized |= ring.Observe(second - 1, second, {-.5f * screen, 0.f, screen});
+                if (ring.TakeRingNews() && !news) { news = true; news_at = visible_pairs; }
+            }
+            check(!pair_recognized && !ring.Recognized(), "three pictures taking turns are not taken for a swapping pair (no role route is admitted)");
+            check(news && ring.RingOfThree() && news_at == ParityRoleSwap::needed, "a ring of three is reported after six agreeing pairs");
+            check(!ring.TakeRingNews() && ring.RingRecognitions() == 1, "a ring of three is reported once");
+            for (unsigned i = 0; i < ParityRoleSwap::needed; ++i) ring.Observe(9040 + i, 9041 + i, {.30f, .15f, .40f});
+            check(!ring.RingOfThree(), "contradictory evidence ends the report");
+
+            ParityRoleSwap dense_pair; // a swapping pair seen on every frame: its parity explains it, never a ring
+            bool ring_wrongly = false;
+            for (unsigned i = 0; i < 40; ++i) {
+                const uint64_t first = 7000 + i;
+                const float sign = ((first + 1) & 1u) ? 1.f : -1.f;
+                dense_pair.Observe(first, first + 1, {-.30f * sign, 0.f, .62f * sign});
+                ring_wrongly |= dense_pair.RingOfThree();
+            }
+            check(dense_pair.Recognized() && !ring_wrongly, "a swapping pair is never reported as a ring of three");
+
+            ParityRoleSwap game_flicker; // a three-frame flicker already in the game's input: same direction on screen
+            for (uint64_t second = 8001; second < 8031; ++second) {
+                const unsigned place = unsigned(second % 3u);
+                const float screen = place == 1 ? -.62f : place == 0 ? .62f : .02f;
+                game_flicker.Observe(second - 1, second, {.5f * screen, 0.f, screen});
+            }
+            check(!game_flicker.RingOfThree() && !game_flicker.Recognized(), "a three-frame flicker in the game's own picture is not a ring of roles");
+        }
 
         // referee/proved-roles-kept, after Astra's review of c5197c8d.
         const PlacementTrial::Scope scope{31, 41, 3, 12};

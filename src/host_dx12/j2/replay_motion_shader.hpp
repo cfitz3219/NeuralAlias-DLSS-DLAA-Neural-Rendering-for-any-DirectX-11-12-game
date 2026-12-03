@@ -72,6 +72,9 @@ bool screen_at(float2 c, float depth, out float2 r) {
     int row = split > 0.0 && own >= split ? 1 : 0;
     if (!(t_model[int2(6, row)].x > 0.5)) row = 1 - row;
     if (!(t_model[int2(6, row)].x > 0.5)) return false;
+    // The picture's regions contradict this fit (flow_shaders.hpp fit_solve, texel 8's y at 2): it is not a camera's
+    // movement, so nothing can be learned to move against it.
+    if (t_model[int2(8, row)].y > 1.5) return false;
     const float2 a = t_model[int2(0, row)], b = t_model[int2(1, row)], e = t_model[int2(2, row)];
     const float2 f = t_model[int2(3, row)], g = t_model[int2(4, row)], k = t_model[int2(5, row)];
     const float nearness = min(own, k.y);

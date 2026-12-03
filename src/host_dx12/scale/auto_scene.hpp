@@ -12,6 +12,7 @@ void AutomaticScenePresent();
 void SampleAutomaticWorld(ID3D12CommandQueue*, ID3D12Resource*);
 // True when the next recording belongs to a physical or comparison frame.
 bool AutomaticWorldOwnsNextFrame();
+uint32_t AutomaticWorldLevelNextFrame();
 uint32_t AutomaticWorldLevelShown();
 struct AutomaticSceneStats {
     bool enabled=false,active=false,reconstructed=false;

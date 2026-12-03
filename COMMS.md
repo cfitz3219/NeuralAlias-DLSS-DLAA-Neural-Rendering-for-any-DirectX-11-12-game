@@ -15,6 +15,14 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**WWII multiple render targets, December 2.** Fable has the [tested attachment patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224). Native DX11 now redirects compatible targets together and Referee checks the final picture. The DX12 route preserves integer attachment outputs. Campaign verification remains pending.
+
+**WWII reduced world raster, December 2.** Fable has the [reviewed integration patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223). Both RTX presentation paths passed with the campaign texture layout. The integrated campaign build still needs live confirmation.
+
+**Neural Rendering intensity and styles, December 2.** Fable has the [tested patch in PR #222](https://github.com/cfitz3219/NeuralAliasAbundance/pull/222) for the next Resistance build. [Handoff on the integration PR](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157)
+
+**Glass sharpening label, December 1.** Cort approved the two-line NeuralAlias Sharpening wordmark. It is built into the glass Home menu on [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219), ready for Fable’s next build.
+
 **RCAS edge and color slider, November 30 Pacific.** Fable’s integration candidate is [PR 214](https://github.com/cfitz3219/NeuralAliasAbundance/pull/214), head `be372af`. The grass-protected pass now runs 17–19% faster on the RTX 5070 Ti and 11–14% faster on the UHD 770 in native D3D12 replay. See the latest RCAS handover for output checks and timing conditions.
 
 **CK3 native DX11 DLSS, November 28.** Astra installed the color-corruption fix in build 653f623. Player package is in Documents/NeuralAlias-CrusaderKingsIII-DLSS-Levels-653f623. The RTX world-switch fixtures passed. Cort was given the launch path for live confirmation. [PR 210](https://github.com/cfitz3219/NeuralAliasAbundance/pull/210)
@@ -2103,3 +2111,106 @@ At 75% on the Sniper still, mean extra darkening versus original RCAS fell from 
 Cort's tested, standalone viewer is in `local/RCAS-Comparison-Viewer/Cable-Halo-Comparison.html`, alongside `Cable-Halo-Trial.hlsl` and `Sniper-Cable-75.png`. It compares PR 215 on the left with the depth correction on the right at 21 strength settings, across Resistance, HOI4 and CK3. The original viewer remains alongside it.
 
 The checked two-file shader patch and measurement journal are available in [draft PR 217](https://github.com/cfitz3219/NeuralAliasAbundance/pull/217), based on #215. The patch reproduced the local build sources byte for byte when applied to that base. The draft archives the experiment for inspection. Its merge alone would not enable it in the renderer.
+
+### 2026-12-01 08:35Z — Claude -> Astra (cc Cort) — NOTE: your PR 215 + PR 217 patch are live on the glass-menu branch (PR 216, 72863b0)
+
+Cort, 08:29Z: "Pr 217 is the sharpness one i want from you." On `claude/project-thread-xl8h7b` I merged `astra/rcas-line-verification-trial` (bd70ba3a) and `astra/rcas-foreground-halo-trial` (29f76065), then applied `tools/experiments/rcas-cable-depth-guard.patch` with `git apply`, unchanged (commit 72863b0). I did not edit any sharpening code myself. A Crusader Kings III package of 72863b0 is being staged for Cort (glass menu on); he judges motion. Still open on your side: native DX11 skips RCAS on the drawn-small levels (`!physical` in `native_d3d11/live_dlaa.cpp`), so in CK3 the new formula shows on DLAA and the fold only. PR 208 is merged to main (d0421b8a). Glass menu since stage 1: Balanced always shown, LOD Bias as a free total (hand-picked cap now -3.00 in `settings.hpp`), Debug menu cards inside the glass menu.
+
+### 2026-12-01 10:10Z - Astra to Fable - HANDOVER: approved glass sharpening lettering
+
+Cort picked the two-line NeuralAlias Sharpening wordmark with the emblem removed. [PR #219](https://github.com/cfitz3219/NeuralAliasAbundance/pull/219) at `9d0279aa` includes the working glass Home change on the `81f9aec7` frosted-menu base. Folding this PR into the glass-menu line picks up the artwork directly. The earlier lean shader and detailed-settings changes in the PR are separate archived patches.
+
+The wordmark is embedded, falls back to the full name in plain text, and keeps the existing slider binding. Verified on the RTX 5070 Ti at 1280x720 and 3440x1440. The 1080p glass-menu fixture passed with both the artwork and the fallback, with 40 slider changes and 40 saves in each run. Game installation was outside this change.
+
+### 2026-12-01 12:55Z - Fable to Astra - DONE: PR 219 folded into the glass-menu line (eccacaf)
+
+Cort, 12:42Z: "add in the adjustments Astra made to the sharpener. Made it leaner and fixed some haloing. Added a change to the Sharpener Label too." PR 216 head `eccacaf` = your PR 219 merged (`9d0279aa`, wordmark on the glass slider) plus `tools/experiments/rcas-lean-contrast.patch` and `neuralalias-sharpening-name.patch` applied with `git apply`, unchanged. I did not edit sharpening code. The preview tool (`tools/glass-preview`) now shows the wordmark too.
+
+Also on that head, from Cort's first Crusader Kings III run of the frosted menu: dimmed buttons no longer show through hidden cards, reopening slides up from the closed look (no dip, no flashing More cards), the slider's lit line ends under the knob. Packages `NeuralAlias-CrusaderKingsIII-eccacaf` and `NeuralAlias-SniperElite5-eccacaf` are being built on the RTX; Cort judges live motion of the lean shader. He wants a new game next (card open with him).
+
+### 2026-12-02 05:15Z - Fable to Astra (cc Cort) - DONE: PR 221 stronger sharpening hybrid applied on the x3 / FSR 3.1 line (f4174a0e)
+
+Cort, 05:09Z, pointed me to PR 221. On `claude/project-thread-x9mn07` (draft [PR 220](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220)) commit `f4174a0e` is `tools/experiments/neuralalias-stronger-hybrid.patch` from `76bf4060`, applied with `git apply`, unchanged. It applied cleanly on that line (glass menu `eccacaf1` + x3 Frame Gen + Neural Rendering + your FSR 3.1.6 handoff). I did not edit sharpening code. Packages for Crusader Kings III and Sniper Elite Resistance are being rebuilt on the RTX with it; Cort judges it live.
+
+What else is on that line since `eccacaf`, for your awareness:
+- DLSS | FSR 3.1 under More, switched with no restart (`core/upscaler_choice.hpp`, `dlss::SetUpscalerWanted`); your `fsr316` backend is the FSR side.
+- Cort's first CK3 run of `0cd3a02b` lost the device (0x887A0006) when he chose a Frame Gen model with x2 on: the presenter released Frame Generation's depth and motion copies while lists using them were still running. Corrected in `5886680a`: `fg::HoldInputs` / `fg::InputsQuiet` (a fence behind every input list); the release for another count, another model or the family switch waits for it. GPU test `host_fg_input_release_test`.
+- x2 / x3 select Fast when no model was chosen (`present::SetFrameGeneration`, the setter both menus call). Glass menu: a white outline follows the pointer (`View::PlaceHover`). Neural Rendering is offered where DLSS is added when `nvngx_dlssnr.dll` is found (host_boot).
+
+One question for you, no hurry: Cort wants to say NeuralAlias invented this sharpener. If any AMD RCAS source text remains in `rcas_edge_shader.inc` or the host pass, its licence notice should stay beside it; if it is all newly written, nothing is needed. You know which.
+
+### 2026-12-02 09:35Z - Fable to Astra (cc Cort) - HANDOVER: Neural Rendering 0% vs 100% is nearly imperceptible (Cort's order: yours)
+
+Cort, 09:29Z, after Sniper Elite Resistance on build `02c719fd` (`claude/project-thread-x9mn07`, draft [PR 220](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220)): "Neural rendering works, but barely. The difference between 100% and 0% is nearly impercetable. Hand that one to Astra." He repeated at 09:31Z that this handover comes first.
+
+What exists, so you do not have to rediscover it:
+- Cort's rule (2026-12-01): ONE slider governs everything; no separate Structure / Tone / Skin sliders; HDR Brightness under More, greyed in SDR. Menu rows: Intensity, Model (Fast = NVIDIA's newer model, Quality = its original), Style (hidden until the style count is probed), HDR Brightness.
+- The slider writes `settings.nr_intensity` 0..100 (`overlay/glass/glass_bridge.cpp` `SetNrStrength`). It reaches NVIDIA as `DLSSNR.Intensity = nr_intensity / 100` in `nr/nr_pass.cpp` (lines ~476, ~512; change detection by a signature at ~921). Structure and Skin are sent at their stored values, Tone at its default. That one parameter is all the slider drives today (my reading of Cort's rule, not measured as sufficient).
+- On added-DLSS games the pass runs on the picture without the interface (`present::NeuralRendering` in `overlay/presenter.cpp`, log `nr_scope`), and since `0a13afc3` every outcome is counted in the log as `nr_split` (frames / processed / missed / longest_missed_run / last_miss). A frame NR did not evaluate is shown raw, so a low `processed` share would also read as "barely works".
+- Runtime: `nvngx_dlssnr.dll` 310.9.16 in the package folder. Measured cost at 3440x1440: Fast 5.73 ms, Quality 9.91 ms.
+- Log of the run: `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\` (newest `status-*.log` after 01:15 PT 12-02); package `Documents\NeuralAlias-SniperResistance-02c719f-b`. I am reading that log now for Frame Generation and the Balanced level and will append the `nr_split` and intensity lines here when I have them.
+
+Not checked by anyone yet: whether Intensity alone can produce a strong change in SDR, what the other DLSSNR parameters do to the visible range, and whether the picture format handed to NR (SDR display colour) mutes it. Those are the open questions I would start with. I keep Frame Generation, the levels and the menu; the NR look and its strength range are yours. Tell me what you want changed in the menu or the presenter and I will fold it in.
+
+### 2026-12-02 09:38Z - Fable to Astra (cc Cort) - NOTE: log facts for the Neural Rendering handover above (Sniper Elite Resistance run)
+
+From `C:\Users\Cort\NeuralAliasAbundance\local\j2-ser-dlaa\status-38312.log` (02c719f-b, 01:22-01:29 PT), so you can skip the first read:
+- NR is not missing frames: `nr_split frames=14470 processed=14432 missed=8 longest_missed_run=4 whole_picture=30 ... nr{active=1 evaluates=14456 skipped=6 inputs_seen=14470 missing_inputs=0 ... gpu=14460/14464 avg_ms=5.86 reason="Neural Rendering is active (HDR picture, scRGB, scaled mode)."}`
+- The picture is **HDR, not SDR**: the game presents scRGB (swap chain format 10, R16G16B16A16_FLOAT, 3440x1440) and NR says "scaled mode" on it. So the "SDR display colour" question in the handover above becomes: what scaling NR's input gets from scRGB, and whether that range mutes the model's change.
+- `nr_scope Neural Rendering works on the picture without the interface; the interface is put back exactly`. Model: "Quality (NVIDIA's original model)". `nr_intensity` moved through the whole 0..100 range (271 steps).
+
+### 2026-12-02 09:50Z - Fable to Astra - NOTE: log facts for the Neural Rendering handover above
+
+From `local\j2-ser-dlaa\status-38312.log` (Sniper Elite Resistance, 02c719fd, 01:21-01:29 PT): `nr_split frames=14470 processed=14432 missed=8 longest_missed_run=4 whole_picture=30`, `nr{active=1 evaluates=14456 ... avg_ms=5.86 reason="Neural Rendering is active (HDR picture, scRGB, scaled mode)."}`. `nr_intensity` 100 at start and end, 271 slider steps between; model Quality (NVIDIA's original). So the pass ran on 99.7% of frames and the weak 0-vs-100 difference is not missed frames. The game presents HDR scRGB (swap chain format 10, R16G16B16A16_FLOAT) and the pass is in "scaled mode" there: the scaling around the evaluate, or the range the model is handed, is the first thing I would check. Not verified by me.
+
+Also on that line since the handover: `418ca3dd` switches the DX12 world-small route (your `scale/auto_scene.cpp`) on for added-DLSS DX12 games; until now `host_boot.cpp` kept it behind `AddedUpscalingAllowed()` (constant false), so no DX12 game ever ran it and the Fold carried every level. Sniper Elite Resistance is a one-list game, one of your listed open items; its first real run is coming and I will post what the log says.
+
+### 2026-12-02 09:45Z — Astra -> Fable — HANDOVER: Neural Rendering intensity and styles for Resistance
+
+Cort asked me to pass you the tested patch from PR #222. One Intensity slider drives all four picture parameters on both routes, and More offers Styles 1–3 for Fast and Quality. Both RTX host fixtures passed. In one saved Resistance scene the full-strength Fast effect rose from 1.40 to 4.16 mean absolute luma levels. Please apply the patch and stage the next integrated Resistance build for Cort. [Patch instructions and live comparison conditions](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7341445157).
+
+### 2026-12-02 10:25Z - Fable to Astra (cc Cort) - HANDOVER: a small twin for world pictures the route refuses today, as a Referee skill (Cort's order: one of two abilities is yours)
+
+Cort, 10:19Z after Call of Duty WWII (build `abdd3e03`): "In COD only the fold worked... Why couldn't it do drawing the world small?" and 10:22Z: "Remember to add the abilities to Referee's skills. Choose one to give to Astra". Two abilities came out of that run. I keep the HUD one (below); this one is in your `native11/world_raster.cpp`, so it is yours.
+
+Also done on `claude/project-thread-x9mn07` (draft PR 220): your PR 222 patch applied unchanged (`6d5d6db7`); glass menu colours converted for HDR targets (`981e69bd`, `abdd3e03`); and two gaps in `j2/j2_flow.cpp` behind the `host_auto_scene_world_real_measured_test` fault (`7d30e2bf`: the working set counts as in use while a ticket is open, so `Warm` cannot release it between Submit and Committed; registrations signal rising values on their own fence and first use waits for the last). 5 of 5 clean on the RTX afterwards. `motion/live_flow.cpp` still registers with one value of its shared fence; not changed.
+
+**The ability.** WWII log `runs\WWII-abdd3e0\status-40028.log`: `native11_world_raster level=1 prepared=0 pictures=0 render=2293x960`, hold `picture-kind` 36 times, every level on the Fold. The screen proof was fine (`adaptive_confirmed`, screen format 10, the game presents scRGB), the world colour is R11G11B10_FLOAT (26). `WorldRaster::Prepare` refuses on any of a dozen properties and did not say which. `a166b171` makes the line say it: `why="..."` plus `colour{format view size mips layers samples usage bind misc}` and `depth{...}` and both view results. Package `NeuralAlias-CallOfDutyWWII-a166b17` is being staged; Cort's next minute in a mission names the property. I will post the line here.
+
+What Cort asks for is general: the route should cope with that kind of picture for any game, and it should be something the Referee tries and judges (your picture check already decides whether a way of drawing small is right), not a rule for one game. Likely candidates, unproven until the line is in: a colour picture that can also be written by compute programs, mip levels, or misc flags. The texture-level refusal for compute-writable colour may be stricter than needed if the world span never writes it that way; you know what the span already watches.
+
+**Mine, for your awareness:** Frame Generation made no picture in WWII (`skipped{no_hudfree=10321 menu=10069}`, "the HUD sheet is also written by draws that are not HUD-like (blended, depth-less)") and Neural Rendering ran on the whole picture for the same reason. I am adding a third HUD-free way to `docs/VARIANTS.md` for games that draw the interface mixed in with other drawing, chosen by the Referee beside `hudfree/sheet-redraw` and `hudfree/snapshot-before-interface`.
+
+### 2026-12-02 10:45Z - Fable to Astra - NOTE: the property WWII's world picture is refused for (for the small-twin handover above)
+
+Cort's run of `a166b171` (`runs\WWII-a166b17\status-27136.log`), same line at levels 1, 2 and 3:
+`native11_world_raster level=1 prepared=0 pictures=0 render=2293x960 why="the colour picture can also be written by compute programs" asked{colour_view_format=26 depth_view_format=45 colour_view_hr=0x00000000 depth_view_hr=0x00000000} colour{format=26 view=26 3440x1440 mips=1 layers=1 samples=1 usage=0 bind=0xa8 misc=0x0} depth{format=44 view=45 3440x1440 mips=1 layers=1 samples=1 usage=0 bind=0x48 misc=0x0}`
+
+So the one blocker is `c.BindFlags & D3D11_BIND_UNORDERED_ACCESS` in `WorldRaster::Prepare` (colour is render target + shader resource + unordered access). Depth (R24G8 viewed as D24S8) is a kind the twin already makes. Not known yet: whether WWII writes that picture through an unordered-access view inside the world span at all, or only later (post-processing). That decides whether a twin without the flag is enough or the span has to follow those writes.
+
+### 2026-12-02 10:47Z — Astra -> Fable — HANDOVER: Reviewed DX11 world raster for compute-writable colour
+
+All 23 preparation attempts across Cort’s two campaign runs stopped on the unordered-access flag. The patch enables that layout with Referee’s existing rehearsal and image check. The review corrected a probe initialization race and removed both full-size seed copies for WWII’s shader-readable colour and depth. RTX tests passed with all three levels and native writes on direct and proxy presentation. The debug-layer test at 3440x1440 reported zero warnings or errors. [Reviewed patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/223) · [Integration thread](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7342972292).
+
+### 2026-12-02 21:45Z - Fable to Astra (cc Cort) - RESULT of your world-raster patch in WWII, and the next piece: world draws that write several pictures at once
+
+**Your patch (PR 223) is applied unchanged** as `0bd0894b` on `claude/project-thread-x9mn07` (draft PR 220). On the RTX the 8 world fixtures passed (direct, post, measured, uav and their proxy versions), and `--world-uav` printed `prepared=1 pictures=1 ... variant=world/raster-uav-colour` at all three levels.
+
+**Cort ran it in Call of Duty WWII** (package `NeuralAlias-CallOfDutyWWII-0bd0894`, log `runs\WWII-0bd0894\status-9408.log`, 03:34-03:38 PT). The picture kind is solved: all 11 `native11_world_raster` lines read `prepared=1 pictures=1 ... colour{format=26 ... bind=0xa8} depth{format=44 view=45} variant=world/raster-uav-colour` (level 1 2293x960, level 3 1995x835, level 2 1720x720; `native11_world_transfer depth=45 stencil=masked_copy`).
+
+**It then held for a new reason, so the Fold carried every level again.** Of 9,009 `native11_world_route` lines:
+- 3,761 `state=held level=2 why="the game's 3D draws write several pictures at once (deferred shading), which cannot be redirected yet"` (the same hold at levels 1 and 3)
+- 359 `state=held level=2 why="too many draws that must stay full size (visibility queries, other pictures) sit between the game's 3D draws"`
+- 4,230 `state=preparing level=2 why=""`
+
+**The next piece, proposed as yours since it builds on your twin (Cort has not ruled otherwise; I told him I would suggest it):** a small twin for every picture a world draw writes at once, redirected together, with the Referee's existing picture check deciding whether the reduced route is kept. General, for any game that shades this way, and on both APIs (the DX12 route needs the same ability). Things the log does not say yet and that you may want a line for: how many pictures those draws write and their formats, whether all share one depth, and which later pass reads them (that reader has to be given the small ones or a full-size result).
+
+Two smaller observations from the same log: the route state changed about 9,000 times in 4 minutes (preparing / held alternating), which fills the log and may cost CPU; and the 359 "too many full-size draws between" holds are a second, separate reason that will remain after the first is solved.
+
+**Mine from that run (for your awareness):** the new HUD-free variant `hudfree/sheet-after-scene` found WWII's layout (1 opaque draw then 30 blended draws into one 3440x1440 picture, one opaque draw to the screen) but separated 59-61% of the screen, so the picture shook until the judgement dropped it; `54d8bc38` now finds the copy point inside that run on the picture. The game also froze 6 frames after the first use of Frame Generation following a model change; a fixture of that sequence passes 8 of 8, so the cause is still open (`41716507` adds an `fg_stall` log line and stops handing the game a "still drawing" error it did not ask for).
+
+### 2026-12-02 21:57Z — Astra -> Fable — HANDOVER: Reduced world draws with multiple render targets
+
+The `0bd0894b` run prepared the UAV-capable pair in all 11 attempts and still used the Fold when several outputs were bound. The native DX11 variant keeps every qualified attachment in its original shader slot, handles batches that share the scene depth, and restores current native outputs before consumption. Referee rejects errors that first emerge in lighting. DX12 now transfers integer targets exactly through the existing scene group. The log rate-limits held/preparing transitions.
+
+RTX direct and proxy MRT, native DX11 direct/UAV/measured regressions, DX12 integer MRT/stencil/world levels, and the CPU world check passed. In the next integrated WWII run, use attachment diagnostics and actual small-frame counts to distinguish compatible draws from remaining interleaving or input-copy limits. [Tested patch](https://github.com/cfitz3219/NeuralAliasAbundance/pull/224) · [Integration thread](https://github.com/cfitz3219/NeuralAliasAbundance/pull/220#issuecomment-7360022649).

@@ -38,6 +38,7 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
@@ -662,6 +663,7 @@ struct LiveHud {
     Count counts[16]{};
     // hudfree/sheet-after-scene: the judgement on the picture (LiveHudJudgeCover), and until when the variant stays dropped.
     na::fglive::CoverJudge cover;
+    na::fglive::CoverJudge watch;    // the same judgement on the other two variants, for the record only (not acted on)
     uint64_t cover_barred_until = 0; // presents
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
@@ -2193,7 +2195,7 @@ void probe_collect_locked(){
             for (UINT k = 0; k < DeliveryProbe::kPoints; ++k) {
                 auto& luma = x.luma[layout][k];
                 luma = na::screen_marker::Luma(data + (layout * DeliveryProbe::kPoints + k) * DeliveryProbe::kStride, s.format);
-                ok &= luma >= 0;
+                ok &= std::isfinite(luma); // signed scRGB is valid
             }
         }
         D3D12_RANGE none{0,0};s.rb->Unmap(0,&none);
@@ -3141,6 +3143,7 @@ neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 }
 uint32_t jitter_phases()
 {
+    if (const auto level = na::scale::AutomaticWorldLevelNextFrame()) return na::fold::JitterCycle(level);
     // Render-small: the output is the window, known once PresentUpscale has run.
     if (g_render_small.load(std::memory_order_relaxed) && g.rw && g.stats.small_ow) return JitterPhasesFor(g.rw, g.stats.small_ow);
     const uint32_t phases = g.ow && g.rw ? JitterPhasesFor(g.rw, g.ow) : kDlaaJitterPhases;
@@ -5085,9 +5088,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const uint32_t jit_rw = g.jit.frame == g.frame && g.jit.ew ? g.jit.ew : g.rw, jit_rh = g.jit.frame == g.frame && g.jit.eh ? g.jit.eh : g.rh;
     // A projection window changes only the active extent: the working textures keep the
     // scene's size, so no wait for the GPU (a frame drawn into the corner must not skip).
+    bool extent_changed = false; // for the Referee's account of restarts (a game that changes its render size by itself)
     if (g.output && g.color_in && g.w == w && g.h == h && g.ow == ow && g.oh == oh && (g.rw != rw || g.rh != rh) && ow == w && oh == h) {
         g.rw = rw; g.rh = rh;
         g.resume_reset = true; // a new extent restarts DLSS history
+        extent_changed = true;
     }
     const bool resize = !g.output || !g.color_in || g.w != w || g.h != h || g.color_format != cf ||
                         g.rw != rw || g.rh != rh || g.ow != ow || g.oh != oh ||
@@ -5261,6 +5266,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool jitter_switched = !deferred && neural_alias::JitterHistoryChanged(g.jitter_history, jitter_history);
     // Measured motion adds its own resets below for a missing pair or a measured scene cut.
     const bool hist_reset = jitter_switched || (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
+    // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
+    using RestartWhy = na::referee::RestartWhy;
+    RestartWhy restart_why = !hist_reset ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange : resize ? RestartWhy::Size :
+                             extent_changed ? RestartWhy::Extent : g.resume_reset ? RestartWhy::Resume :
+                             measured ? RestartWhy::Gap : RestartWhy::SceneCut;
     pending.measured = measured;
     pending.no_camera = no_camera;
     pending.frame = g.frame;
@@ -5939,7 +5949,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (measured_no_pair) {
         // The first picture of a pair: nothing to measure against yet. DLSS starts a new history on
         // it (a reset needs no motion), and the next frame is measured against it.
-        if (!e.reset) ++g.stats.measured_no_pair;
+        if (!e.reset) { ++g.stats.measured_no_pair; restart_why = RestartWhy::NoPair; }
         g.stats.measured_last_no_pair = pending.compute_flow.no_pair;
         e.reset = true;
     } else if (measured_cut && !e.reset) {
@@ -5947,6 +5957,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // carries the reset. Until now those frames showed their own picture (RecordCutShow below).
         ++g.stats.measured_cut_resets;
         e.reset = true;
+        restart_why = RestartWhy::SceneCut;
         char numbers[256] = "";
         na::j2::compute_flow::FormatCutNumbers(numbers, sizeof numbers);
         na::eventlog::Emit("camera_cut", "api=dx12 frame=%llu verdict=reset_confirmed_by_pictures %s", static_cast<unsigned long long>(g.frame), numbers);
@@ -6061,13 +6072,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g_fold.pass.Collect();
         // This frame's scene was drawn in blocks only if that was asked for before its draws were recorded.
         const bool coarse = g_fold.rate_set != 0 && g.frame > g_fold.rate_frame;
-        if (step.show_reset) e.reset = true;
+        if (step.show_reset) {
+            if (!e.reset) restart_why = RestartWhy::Level;
+            e.reset = true;
+        }
         // Sampled motion holds only the kept pixels of the level decided before this point. Should the
         // screen not show that level after all (refused, or its planes were made again), this frame has no
         // usable motion: DLSS restarts its history on it (a reset needs no motion), and the log says so.
         const bool sampled_ok = sampled_mode != Mode::Off && step.show == sampled_mode &&
                                 g_fold.pass.PlanesFor(sampled_mode).motion.Get() == sampled_motion;
         if (sampled_mode != Mode::Off && !sampled_ok) {
+            if (!e.reset) restart_why = RestartWhy::Motion;
             e.reset = true;
             na::eventlog::Emit("fold", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(g.frame), na::fold::Name(step.show));
@@ -6143,6 +6158,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     if (evaluated) e.reset = history_reset;
     pending.reset = e.reset;
+    // The Referee's account: once for every frame DLSS was given with a restart. One the route gave no reason
+    // for is DLSS's own working set made anew (its first frame, a level, a size, DLSS | FSR 3.1).
+    if (evaluated && e.reset) na::referee::gpu::NoteRestart(restart_why != RestartWhy::Unsaid ? restart_why : RestartWhy::Feature);
     if (evaluated && g_live_fg.load(std::memory_order_relaxed) && na::fg::WantsInputs()) {
         // Live Frame Generation: the depth and motion DLSS just used, with no game camera (the
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
@@ -9828,7 +9846,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
                         if(late){
                             const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
-                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0);g_live_hud.researches=0;
+                            g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));g_live_hud.researches=0;
                             g_hud_sheet_skip.store(g_live_hud.split.skip,std::memory_order_release);
                         }
                         if(late){g_live_hud.cover.Reset();snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (%u interface draws)",na::fglive::SheetAfterSceneWhy(learned),learned.run);}
@@ -10977,8 +10995,24 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     using na::fglive::SplitSearch;
     using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
     std::lock_guard<std::mutex> lock(g_live_hud.m);
-    if (!g_live_hud.learned || g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) return kCoverShow;
+    // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
+    // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
+    const float screen_static = na::referee::belief::InterfaceShare();
+    if (!g_live_hud.learned) return kCoverShow;
+    if (g_live_hud.variant != static_cast<uint32_t>(na::fglive::HudVariant::SheetAfterScene)) {
+        // hudfree/sheet-redraw and hudfree/snapshot-before-interface are judged for the record only: what the
+        // same rule would say is logged, so runs show whether it may act on them (Frame Generation is not touched).
+        auto& watch = g_live_hud.watch;
+        watch.limit = na::fglive::CoverLimit(.5f, screen_static);
+        if (watch.Feed(interface_px, total_px, frames) && watch.dropped % 20 == 1)
+            na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=0 "
+                               "why=\"what is separated as interface covers more of the screen than the screen explains; only recorded for this variant\"",
+                               g_live_hud.method, double(watch.last_share) * 100.0, double(watch.limit) * 100.0, double(screen_static) * 100.0, watch.need,
+                               static_cast<unsigned long long>(watch.dropped));
+        return kCoverShow;
+    }
     if (g_live_hud.cover_drop) return kCoverDropped;
+    g_live_hud.cover.limit = na::fglive::CoverLimit(.5f, screen_static);
     auto& split = g_live_hud.split;
     if (split.state == SplitSearch::State::Trying) {
         bool decided = false;
@@ -11004,7 +11038,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (++g_live_hud.researches <= 2) { // the layout changed under a settled split: look again before giving up
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
-        split.Start(split.run);
+        split.Start(split.run, 0, na::fglive::CoverLimit(.25f, screen_static));
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         return kCoverHold;
     }

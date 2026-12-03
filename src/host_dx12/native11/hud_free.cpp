@@ -2,6 +2,7 @@
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/referee_belief.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
 
 #include <wrl/client.h>
@@ -58,6 +59,7 @@ struct State {
     uint32_t pre_copies = 0;           //   copies of the sheet taken this frame
     bool pre_over = false;             //   more starts than kMaxRunCopies: no picture this frame
     na::fglive::CoverJudge cover;      //   the judgement on the picture (JudgeCover)
+    na::fglive::CoverJudge watch;      // the same judgement on the other two variants, for the record only (not acted on)
     uint64_t cover_barred_until = 0;   //   frame until which the variant is not taken again after the judgement dropped it
     na::fglive::SplitSearch split;     //   where inside the interface run the copy belongs (found on the picture)
     na::fglive::StreakCopy streak;     //   the run being drawn now
@@ -513,7 +515,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             g.cover.Reset();
             {   // the split found before is tried first when the run looks the same
                 const bool same = g.known_run && sheet.run + 4 >= g.known_run && sheet.run <= g.known_run + 4;
-                g.split.Start(sheet.run, same ? g.known_skip : 0);
+                g.split.Start(sheet.run, same ? g.known_skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()));
                 g.researches = 0;
             }
             snprintf(g.verdict, sizeof g.verdict, "%s (%u interface draws)", na::fglive::SheetAfterSceneWhy(sheet), sheet.run);
@@ -623,7 +625,22 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     using na::fglive::SplitSearch;
     using na::fglive::kCoverShow; using na::fglive::kCoverDropped; using na::fglive::kCoverHold;
     std::lock_guard<std::mutex> lock(g.m);
-    if (!g.learned || g.variant != na::fglive::HudVariant::SheetAfterScene) return kCoverShow;
+    // How much of the screen the Referee sees staying as it was while the picture under it changes: a game with
+    // big panels may have that much separated as interface (core/live_frame_gen.hpp CoverLimit).
+    const float screen_static = na::referee::belief::InterfaceShare();
+    if (!g.learned) return kCoverShow;
+    if (g.variant != na::fglive::HudVariant::SheetAfterScene) {
+        // hudfree/sheet-redraw and hudfree/snapshot-before-interface are judged for the record only: what the
+        // same rule would say is logged, so runs show whether it may act on them (Frame Generation is not touched).
+        g.watch.limit = na::fglive::CoverLimit(.5f, screen_static);
+        if (g.watch.Feed(interface_px, total_px, frames) && g.watch.dropped % 20 == 1)
+            na::eventlog::Emit("hud_cover", "variant=\"%s\" separated_pct=%.0f limit_pct=%.0f screen_static_pct=%.0f frames_in_a_row=%u times=%llu acted=0 "
+                               "why=\"what is separated as interface covers more of the screen than the screen explains; only recorded for this variant\"",
+                               g.method, double(g.watch.last_share) * 100.0, double(g.watch.limit) * 100.0, double(screen_static) * 100.0, g.watch.need,
+                               static_cast<unsigned long long>(g.watch.dropped));
+        return kCoverShow;
+    }
+    g.cover.limit = na::fglive::CoverLimit(.5f, screen_static);
     if (g.split.state == SplitSearch::State::Trying) {
         bool decided = false;
         const uint32_t tried = g.split.skip;
@@ -647,7 +664,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
         const uint32_t again = g.researches;
-        g.split.Start(g.split.run);
+        g.split.Start(g.split.run, 0, na::fglive::CoverLimit(.25f, screen_static));
         g.researches = again;
         return kCoverHold;
     }

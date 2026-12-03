@@ -262,6 +262,7 @@ struct Ctx {
         std::atomic<bool> ready{false};
         std::atomic<bool> refused{false}, proof_current{true};
         uint64_t last_receipt = 0;
+        uint32_t after_query_draw = 0, query_free_frames = 0;
         unsigned missed_evaluations = 0;
         CornerCopies corners; // full-size pictures the world reads, made small in a corner (the game's main thread only)
         WorldProbe probe;     // the Referee's eye on the small picture
@@ -309,6 +310,7 @@ struct Ctx {
     bool world_inputs_new = false;
     // This frame's count of the world's draws: the rehearsal and the WHY log read it at the frame's end.
     struct WorldTally {
+        uint32_t world_draws = 0, last_query_draw = 0;
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
         uint32_t held[size_t(WorldHold::kCount)] = {};
@@ -496,6 +498,15 @@ struct WorldRouteState { // under g_mu
     uint64_t job_color = 0, job_depth = 0, job_proof = 0;
     uint32_t job_level = 0;
 } g_route;
+// What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
+referee::WorldLevels g_route_levels;
+uint64_t WorldScope(uint64_t color, uint64_t depth) { return color * 0x9E3779B97F4A7C15ull ^ depth; }
+// The level the books are open for is being left (another level, levels off, another world).
+void LeaveWorldLevel(WorldRouteState& r, uint64_t frame)
+{
+    if (r.job_level) g_route_levels.Leave(r.job_level, WorldScope(r.job_color, r.job_depth), r.check, r.rehearsal, frame);
+    r.job_level = 0; r.job_color = r.job_depth = r.job_proof = 0;
+}
 bool g_was_discovering_scale = false;
 std::atomic<bool> g_adaptive_scene{false}; // skip writer tagging on stable frames
 std::unordered_map<ID3D11DeviceContext*, std::unique_ptr<Ctx>> g_ctx;
@@ -1521,12 +1532,17 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
     referee::WorldGrid cells;
     if (!probe.Poll(c, tag, cells)) return;
     using V = referee::WorldCheck::Verdict;
+    const auto way = g_route.check.Inputs();
     const V verdict = g_route.check.Sampled(tag, cells);
     if (verdict == V::None) return;
-    if (verdict == V::Passed || verdict == V::PassedUnseen) g_route.steady_frame = g_frame;
+    if (verdict == V::Passed) g_route.steady_frame = g_frame;
+    // Launch memory: the way that held up (judged cell by cell) is looked at first next time; one that failed is noted too.
+    if (verdict == V::Passed && !g_route.check.Coarse()) referee::memory::NoteWorldInputs(false, way, true);
+    else if (verdict == V::NextInputs) referee::memory::NoteWorldInputs(false, way, false);
     na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
         (unsigned long long)g_frame,
-        verdict == V::Passed ? "right" : verdict == V::PassedUnseen ? "let-through-unjudged(view moving)" :
+        verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") :
+        verdict == V::Inconclusive ? "waiting-for-comparable-pictures" :
         verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
         referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
 }
@@ -3243,7 +3259,8 @@ enum : uint32_t { kCreatePixelShader = 15 }; // ID3D11Device
 const char* WorldHoldName(WorldHold why)
 {
     static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
-        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check", "evaluator"};
+        "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
+        "uncompared", "evaluator"};
     static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
     return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
 }
@@ -3389,6 +3406,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     // After the reader has drawn, the pictures are the game's again for the rest of the frame.
     if ((!first_color && !depth) || x->world_closed_frame == g_frame) return WorldDraw::NotWorld;
     if (x->tally_frame != g_frame) { x->tally = {}; x->tally_frame = g_frame; }
+    ++x->tally.world_draws;
     const auto held = [&](WorldHold why) {
         ++x->tally.held[size_t(why)];
         if (x->tally.last_passed) {
@@ -3403,7 +3421,13 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return held(WorldHold::Reader);
     if (x->depth && !depth) return held(WorldHold::SeveralTargets);
     if (x->vp_n != 1) return held(WorldHold::Viewports);
-    if (x->raster_queries) return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+    if (x->raster_queries) {
+        x->tally.last_query_draw = x->tally.world_draws;
+        return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+    }
+    // A repeatedly interrupted prefix can stay native while a long, contiguous
+    // suffix earns its own screen rehearsal. Every actual query still runs native.
+    if (x->tally.world_draws <= job.after_query_draw) return held(WorldHold::Interleaved);
     if (x->world_given_up_frame == g_frame) return held(WorldHold::Interleaved);
     Inside own;
     if (!x->world_uavs.has_value()) {
@@ -3603,6 +3627,7 @@ void WorldRouteFrame(uint64_t ended)
         if (st.state != State::Off) {
             na::eventlog::Emit("native11_world_route", "state=off small_frames=%llu comparison_frames=%llu held_frames=%llu looks=%u",
                 (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames, (unsigned long long)st.held_frames, r.check.Looks());
+            LeaveWorldLevel(r, ended);
             r = {};
         }
         g_world_live.store(false, std::memory_order_relaxed);
@@ -3612,12 +3637,22 @@ void WorldRouteFrame(uint64_t ended)
     Ctx* owner = nullptr;
     for (auto& entry : g_ctx)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
-    const auto* job = owner ? owner->world.get() : nullptr;
-    // Another level, another world or another proven reader: counted and looked at afresh.
-    if (st.level != asked || !r.asked_frame) { r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
+    auto* job = owner ? owner->world.get() : nullptr;
+    {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
+        static const referee::WorldInputs remembered = referee::memory::PreferredWorldInputs(false);
+        r.check.Prefer(remembered);
+    }
+    // Another level, another world or another proven reader: counted and looked at afresh. What the level
+    // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
+    // levels and back does not try a world that just failed again at once.
+    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
-        r.check.Reset(); r.rehearsal.Reset(); r.live = false;
+        LeaveWorldLevel(r, ended);
+        r.live = false;
         r.job_color = job->color; r.job_depth = job->depth; r.job_proof = job->proof; r.job_level = job->level;
+        if (g_route_levels.Enter(job->level, WorldScope(job->color, job->depth), r.check, r.rehearsal, ended))
+            na::eventlog::Emit("native11_world_levels", "level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
+                job->level, r.check.Failed() ? 1 : 0, r.check.RestFrames(), r.check.Rested(), r.rehearsal.Needed());
     }
     WorldHold why = WorldHold::None;
     bool clean = false;
@@ -3637,6 +3672,20 @@ void WorldRouteFrame(uint64_t ended)
         else if (tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) why = most != WorldHold::None ? most : WorldHold::Interleaved;
         else if (job->last_receipt != ended) why = WorldHold::Reader;
         else clean = true;
+        if (tally.last_query_draw) {
+            job->query_free_frames = 0;
+            if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) &&
+                tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw) {
+                // VARIANT: world/after-visibility-queries
+                job->after_query_draw = tally.last_query_draw;
+                r.check.Begin(); // changed span needs fresh evidence; a failed check keeps its rest
+                na::eventlog::Emit("native11_world_span", "frame=%llu native_prefix=%u trailing_draws=%u",
+                    (unsigned long long)ended, job->after_query_draw, tally.world_draws - tally.last_query_draw);
+            }
+        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8) {
+            job->after_query_draw = job->query_free_frames = 0;
+            r.check.Begin();
+        }
         owner->world->corners.Trim(ended);
     }
     r.rehearsal.Frame(clean);
@@ -3651,7 +3700,7 @@ void WorldRouteFrame(uint64_t ended)
     if (r.check.Rest())
         na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-after-rest next_rest_frames=%u",
             (unsigned long long)ended, r.check.RestFrames());
-    if (r.check.Failed()) why = WorldHold::PictureCheck;
+    if (r.check.Failed()) why = r.check.Inconclusive() ? WorldHold::Uncompared : WorldHold::PictureCheck;
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
         // Nothing drawn small goes unjudged: the first small frame, a shader that reads a full-size picture met
@@ -5259,6 +5308,7 @@ const char* WorldHoldText(WorldHold why)
     case WorldHold::FullSizeInput: return "a 3D draw reads a full-size picture that cannot be made small";
     case WorldHold::Interleaved: return "too many draws that must stay full size (visibility queries, other pictures) sit between the game's 3D draws";
     case WorldHold::PictureCheck: return "the Referee saw a wrong picture with every way of drawing this game's 3D picture small";
+    case WorldHold::Uncompared: return "waiting for comparable pictures before drawing the 3D world small";
     case WorldHold::Evaluator: return "DLSS refused the smaller picture three times";
     default: return "?";
     }

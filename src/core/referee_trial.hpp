@@ -318,7 +318,7 @@ public:
     bool UsesCandidate() const { return phase_ == Phase::Candidate || phase_ == Phase::Kept; }
     bool CanStart(uint64_t now) const
     {
-        return phase_ == Phase::Idle || (phase_ == Phase::Rejected && retry_at_ && now >= retry_at_);
+        return phase_ == Phase::Idle || (phase_ == Phase::Rejected && !ruled_out_ && retry_at_ && now >= retry_at_);
     }
     static bool WatchTicket(uint64_t ticket)
     {

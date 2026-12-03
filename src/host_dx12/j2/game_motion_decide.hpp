@@ -10,6 +10,12 @@
 // predicts clearly better on most measured frames is used, and it is dropped again when it
 // stops doing so. An empty, stale or unrelated texture never predicts better, so it is never
 // used; nothing changes for a game without one.
+//
+// A frame with too little to score (nothing moves: the player stands still, a map at rest) says
+// nothing for or against an encoding, so it is left out of the remembered frames (Referee part 15,
+// 2026-12-03). It used to count against: an encoding in use was dropped after 25 still frames and
+// needed 24 good frames to come back, so every stop and go left the first moving frames without the
+// game's motion.
 #pragma once
 #include <array>
 #include <cmath>
@@ -122,6 +128,7 @@ public:
             }
         }
         last_best_ = best; last_ratio_ = best >= 0 ? rb : 0; last_second_ = best >= 0 ? r2 : 0;
+        if (m.scored < lim_.min_scored) { ++quiet_; return false; } // nothing to judge by: not a frame against
         const bool good = best >= 0 && rb <= lim_.good_ratio && rb <= lim_.margin * r2;
         if (!good) best = -1;
         auto& hist = hist_[c];
@@ -153,6 +160,7 @@ public:
     uint64_t GoodFrames() const { return good_frames_; }
     uint64_t Locked() const { return locked_; }
     uint64_t Dropped() const { return dropped_; }
+    uint64_t Quiet() const { return quiet_; } // frames with too little to score, left out
     const Measure& Last() const { return last_; }
     uint32_t LastCandidate() const { return last_c_; }
     int LastBest() const { return last_best_; }
@@ -170,7 +178,7 @@ private:
     std::array<std::array<int8_t, 64>, kCandidates> hist_{};
     uint32_t pos_[kCandidates]{}, filled_[kCandidates]{};
     int used_c_ = -1, used_h_ = -1;
-    uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0;
+    uint64_t measured_ = 0, good_frames_ = 0, locked_ = 0, dropped_ = 0, quiet_ = 0;
     Measure last_{};
     uint32_t last_c_ = 0;
     int last_best_ = -1;

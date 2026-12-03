@@ -144,6 +144,8 @@ struct Context {
     uint32_t identity_mode=0;
     std::optional<uint64_t> setting_frame;
     bool frame_enabled=false;
+    Look frame_look{};
+    uint32_t frame_model=0;
     std::shared_ptr<Feature> feature;
     std::shared_ptr<Packet> packets[FgFrameCache::Capacity];
     bool live[FgFrameCache::Capacity]{};
@@ -253,10 +255,10 @@ void SetRegion(NVSDK_NGX_Parameter* p,const char* name,const FgRegion& r) {
     for(int i=0;i<4;++i){snprintf(key,sizeof(key),"DLSSNR.%sSubrect%s",name,ends[i]);p->Set(key,values[i]);}
 }
 bool MakeFeature(ID3D12GraphicsCommandList* list,ID3D12Device* device,const Runtime& rt,
-    FgContract& f,uint32_t mode,const Look& look,std::shared_ptr<Feature>& feature) {
+    FgContract& f,uint32_t mode,const Look& look,uint32_t model,std::shared_ptr<Feature>& feature) {
     auto& n=*feature; n.rt=rt; n.w=f.color.region.width; n.h=f.color.region.height; n.mode=mode;
     n.device=device;n.format=f.hudless.resource->GetDesc().Format;
-    n.model=settings::Get().nr_model.load();
+    n.model=model;
     if(!rt.allocate_parameters || !rt.destroy_parameters || !rt.create_feature || !rt.evaluate_feature || !rt.release_feature)return false;
     if(!Texture(device,n.w,n.h,DXGI_FORMAT_R32G32B32A32_FLOAT,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,n.nr))return false;
     if(mode && (!Texture(device,n.w,n.h,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,n.color) ||
@@ -494,7 +496,11 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     // A preference change takes effect on the next real image, not between
     // the generated images of one pair. Resolve identity even while off.
     if(!ctx->setting_frame || f.frame_id>*ctx->setting_frame){
-        ctx->setting_frame=f.frame_id;ctx->frame_enabled=settings::Get().nr_enabled.load()!=0;
+        ctx->setting_frame=f.frame_id;
+        const auto& options=settings::Get();
+        ctx->frame_look=ReadLook(options);
+        ctx->frame_model=options.nr_model.load();
+        ctx->frame_enabled=options.nr_enabled.load()!=0 && ctx->frame_look.intensity!=0;
         if(!ctx->frame_enabled)ctx->feature.reset();
     }
     bool frame_enabled=f.frame_id==*ctx->setting_frame && ctx->frame_enabled;
@@ -567,13 +573,13 @@ static bool Record(ID3D12GraphicsCommandList* list,const void* core,const void* 
     const auto fmt=f.hudless.resource->GetDesc().Format;
     const uint32_t mode=f.hdr ? (fmt==DXGI_FORMAT_R16G16B16A16_FLOAT?2u:1u):0u;
     if(mode==1 && fmt!=DXGI_FORMAT_R10G10B10A2_UNORM){Reason("Neural Rendering needs a supported HDR encoding.");return false;}
-    const Look look = ReadLook(settings::Get());
+    const Look look = ctx->frame_look;
     if(!ctx->feature || ctx->feature->w!=f.color.region.width || ctx->feature->h!=f.color.region.height ||
         ctx->feature->mode!=mode || ctx->feature->format!=fmt || ctx->feature->device.Get()!=device.Get() ||
-        ctx->feature->model!=settings::Get().nr_model.load()) {
+        ctx->feature->model!=ctx->frame_model) {
         packet->feature=std::make_shared<Feature>();
         packet->feature->core=core;
-        if(!MakeFeature(list,device.Get(),runtime,f,mode,look,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
+        if(!MakeFeature(list,device.Get(),runtime,f,mode,look,ctx->frame_model,packet->feature)){ctx->feature.reset();Reason("Neural Rendering could not create its pre-FG feature.");return false;}
         ctx->feature=packet->feature;
     } else packet->feature=ctx->feature;
     auto& n=*packet->feature; auto* p=n.params;

@@ -97,5 +97,37 @@ int main() {
             d.ResetCandidate(0);
             CHECK(d.UsedCandidate() == -1 && d.Dropped() == 2);
         }},
+        {"stop and go: frames where nothing moves do not count against an encoding in use", [] {
+            Decider d; Scene s;
+            for (int f = 0; f < 40; ++f) { s.make(static_cast<float>(f % 5), 3.5f, -1.0f); d.Add(0, measure(uv_candidate(s, static_cast<float>(f % 5), 3.5f, -1.0f), s)); }
+            CHECK(d.UsedCandidate() == 0 && d.UsedEncoding() == 7);
+            const std::vector<float> still(W * H * 2, 0.f);
+            for (int round = 0; round < 5; ++round) { // the player stops for five seconds, then moves again, five times
+                s.make(0, 0, 0);
+                for (int f = 0; f < 300; ++f) CHECK(!d.Add(0, measure(still, s)));
+                CHECK(d.UsedCandidate() == 0 && d.UsedEncoding() == 7); // still in use on the first moving frame
+                for (int f = 0; f < 10; ++f) { s.make(static_cast<float>(f % 5), 3.5f, -1.0f); d.Add(0, measure(uv_candidate(s, static_cast<float>(f % 5), 3.5f, -1.0f), s)); }
+            }
+            CHECK(d.Locked() == 1 && d.Dropped() == 0 && d.Quiet() == 1500);
+        }},
+        {"stop and go: still frames do not help a texture that never predicted", [] {
+            Decider d; Scene s;
+            const std::vector<float> still(W * H * 2, 0.f);
+            for (int round = 0; round < 20; ++round) {
+                for (int f = 0; f < 6; ++f) { s.make(static_cast<float>(f), 3.5f, 0); d.Add(0, measure(uv_candidate(s, static_cast<float>(f), 0.0f, 6.0f), s)); }
+                s.make(0, 0, 0);
+                for (int f = 0; f < 60; ++f) d.Add(0, measure(still, s));
+            }
+            CHECK(d.UsedCandidate() == -1 && d.Locked() == 0);
+        }},
+        {"a texture that stops predicting while the picture is still paused is dropped as before", [] {
+            Decider d; Scene s;
+            for (int f = 0; f < 40; ++f) { s.make(static_cast<float>(f % 5), 3.5f, -1.0f); d.Add(0, measure(uv_candidate(s, static_cast<float>(f % 5), 3.5f, -1.0f), s)); }
+            CHECK(d.UsedCandidate() == 0);
+            const auto stale = uv_candidate(s, 4.0f, 3.5f, -1.0f); // the last motion, kept by a game that froze its picture
+            s.make(0, 0, 0);
+            for (int f = 0; f < 40; ++f) d.Add(0, measure(stale, s));
+            CHECK(d.UsedCandidate() == -1 && d.Dropped() == 1);
+        }},
     });
 }

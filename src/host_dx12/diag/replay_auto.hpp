@@ -6,6 +6,8 @@
 // both routes already follow. Every change is logged with its reason (`object_replay`).
 // [j2] object_replay = auto (default) | 0 | 1: 0 and 1 hold it off or on by hand, for diagnosis.
 #include "core/replay_governor.hpp"
+#include "core/referee_belief.hpp"
+#include "core/referee_kind.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
@@ -30,51 +32,61 @@ inline Shown Get()
 // `movers`: callable returning the draws replay knows as movers now, or -1 when it cannot say.
 // `native11`: the caller is the native DirectX 11 route. While it calls, the DirectX 12 side's calls are
 // not counted (both run on that route, and one game frame must count once).
-template <typename Movers>
-inline void Frame(bool native11, Movers&& movers)
+inline void Frame(bool native11, int64_t (*movers)())
 {
     static std::atomic_flag busy = ATOMIC_FLAG_INIT;
     if (busy.test_and_set(std::memory_order_acquire)) return;
     struct Release { ~Release() { busy.clear(std::memory_order_release); } } release;
     static replay_governor::Governor governor;
-    static ULONGLONG second_start = 0;
-    static uint32_t frames = 0;
+    static replay_governor::FrameClock clock;
     static uint64_t last_flow[2] = {}; // unmeasured, all
+    static bool last_total = false;
     static bool was_automatic = false;
     auto& set = settings::Get();
     const bool automatic = set.j2_object_replay_auto.load(std::memory_order_relaxed) != 0;
     if (!automatic) {
-        if (was_automatic) { was_automatic = false; governor = replay_governor::Governor(); Packed().store(0, std::memory_order_relaxed); }
+        if (was_automatic) { was_automatic = false; governor = replay_governor::Governor(); clock = {}; Packed().store(0, std::memory_order_relaxed); }
         return;
     }
-    const ULONGLONG now = GetTickCount64();
-    static ULONGLONG native_seen = 0;
-    if (native11) native_seen = now;
-    else if (native_seen && now - native_seen < 2000) return;
-    if (!was_automatic || !second_start || now - second_start > 3000) { // first frame, or a pause: nothing is judged from it
-        if (!was_automatic) { set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed); eventlog::Emit("object_replay", "automatic: starts off; it turns on when optical flow leaves too much of the picture unmeasured and the frame rate has room"); }
-        was_automatic = true; second_start = now; frames = 0;
+    if (!set.referee_enabled.load(std::memory_order_relaxed)) {
+        if (was_automatic) { governor = replay_governor::Governor(); clock = {}; was_automatic = false; }
+        set.j2_draw_replay.store(0, std::memory_order_relaxed);
+        Packed().store(0, std::memory_order_relaxed);
         return;
     }
-    ++frames;
-    if (now - second_start < 1000) return;
-    const uint32_t fps = uint32_t((uint64_t(frames) * 1000 + (now - second_start) / 2) / (now - second_start));
-    second_start = now; frames = 0;
+    uint32_t fps = 0;
+    const auto sample = clock.Frame(native11, GetTickCount64(), fps);
+    using Sample = replay_governor::FrameClock::Sample;
+    if (sample == Sample::Skip) return;
     // Flow's unmeasured share over this second's completed pairs.
     const auto cf = j2::compute_flow::GetStats();
     uint64_t unmeasured, all;
-    if (cf.total_mode) { // no camera: measure codes 1 (nothing known), 2, 4, 5 (not measurable) against 0 and 7 (measured)
-        unmeasured = cf.total_sum[1] + cf.total_sum[2] + cf.total_sum[4] + cf.total_sum[5];
+    if (cf.total_mode) { // no camera: measure codes 1, 6 (nothing known), 2, 3, 4, 5 (not measurable) against 0 and 7 (measured)
+        unmeasured = cf.total_sum[1] + cf.total_sum[2] + cf.total_sum[3] + cf.total_sum[4] + cf.total_sum[5] + cf.total_sum[6];
         all = unmeasured + cf.total_sum[0] + cf.total_sum[7];
     } else {             // camera: accepted and small are measured; invalid, cost, offscreen, image, flicker are not
         unmeasured = cf.sum[1] + cf.sum[3] + cf.sum[4] + cf.sum[5] + cf.sum[6];
         all = unmeasured + cf.sum[0] + cf.sum[2];
     }
     int32_t pct = -1;
-    if (all > last_flow[1] && unmeasured >= last_flow[0]) pct = int32_t(((unmeasured - last_flow[0]) * 100) / (all - last_flow[1]));
+    if (last_total == bool(cf.total_mode) && all > last_flow[1] && unmeasured >= last_flow[0] &&
+        unmeasured - last_flow[0] <= all - last_flow[1])
+        pct = int32_t(((unmeasured - last_flow[0]) * 100) / (all - last_flow[1]));
     last_flow[0] = unmeasured; last_flow[1] = all;
+    last_total = bool(cf.total_mode);
+    if (sample == Sample::Baseline) {
+        governor.BreakSequence();
+        if (!was_automatic) eventlog::Emit("object_replay", "Referee is measuring game frames and optical-flow coverage");
+        was_automatic = true;
+        set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed);
+        Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2), std::memory_order_relaxed);
+        return;
+    }
     const int64_t known = governor.On() ? int64_t(movers()) : -1;
-    const bool changed = governor.Step(fps, pct, known);
+    // VARIANT: replay/sparse-interface
+    constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
+    const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
+    const bool changed = governor.Step(fps, pct, known, sparse_interface);
     set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed);
     Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2) | (uint64_t(fps > 0xFFFFu ? 0xFFFFu : fps) << 8) |
                    (uint64_t(uint32_t(pct + 1) & 0xFFu) << 24), std::memory_order_relaxed);

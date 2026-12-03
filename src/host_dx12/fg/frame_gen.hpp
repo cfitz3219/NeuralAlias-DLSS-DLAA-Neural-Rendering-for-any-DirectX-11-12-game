@@ -86,7 +86,11 @@ bool WantsInputs(); // enabled, runtime present, not latched
 // `unsubmitted`: how many recorded lists have not been submitted yet (for the log).
 void HoldInputs(bool hold);
 bool InputsQuiet(uint32_t* unsubmitted = nullptr);
-bool Holding();     // something made on a device is still held (released by Shutdown)
+bool Holding();     // something made on a device is still held (released by Shutdown), or NVIDIA's feature is being made
+// NVIDIA's feature is made beside the game, on a thread of its own (never inside Generate: Sol's RTX run
+// 2026-12-03 measured 1.4 s there). Before NVIDIA's runtime itself is let go, wait for a running creation.
+bool WaitIdle(uint32_t timeout_ms);
+uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in);
 // Publish recorded inputs only after their actual queue submission. Nested
 // inside NR's submission wrapper; its small input lock never calls into NR.
@@ -125,7 +129,8 @@ struct FrameInfo {
 // the caller on the game's direct queue AFTER the game's frame). Writes
 // outputs[0..n-1] (UNORDERED_ACCESS at rest, back-buffer format, display
 // size) and returns n (0 when off, starting, paused or latched; `reason`
-// then says why in plain words). Never more than `capacity`.
+// then says why in plain words). Never more than `capacity`. NVIDIA's feature is never created
+// inside this call: while it is being made beside the game the answer is 0 ("starting").
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,
                   ID3D12Resource* const* outputs, uint32_t capacity);
 

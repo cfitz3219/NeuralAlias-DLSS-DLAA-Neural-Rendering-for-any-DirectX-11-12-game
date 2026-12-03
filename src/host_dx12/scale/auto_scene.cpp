@@ -4,6 +4,7 @@
 #include "scene_frame.hpp"
 #include "world_probe.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -173,10 +174,12 @@ public:
     uint32_t level=0, unsampled=0;
     uint64_t sample_frame=0, next_log=0, unavailable_until=0, checked_model=0;
     bool sample_small=false;
-    std::atomic<bool> owns_next{false}, redirect_next{false};
+    std::atomic<bool> redirect_next{false};
+    std::atomic<uint32_t> next_level{0};
     std::atomic<uint32_t> delivered_level{0};
     referee::WorldCheck check;
     referee::WorldRehearsal rehearsal;
+    referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
         const auto requested = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
@@ -734,8 +737,12 @@ void PollAutomaticScene(){
 bool AutomaticSceneWorkPending(){auto a=automatic();return a&&a->work_pending.load();}
 
 bool AutomaticWorldOwnsNextFrame() {
+    return AutomaticWorldLevelNextFrame()!=0;
+}
+
+uint32_t AutomaticWorldLevelNextFrame() {
     auto a=automatic();
-    return a&&a->manage_levels&&a->owns_next.load(std::memory_order_relaxed);
+    return a&&a->manage_levels?a->next_level.load(std::memory_order_relaxed):0;
 }
 
 uint32_t AutomaticWorldLevelShown() {
@@ -767,18 +774,29 @@ static void WorldPresent(Automatic& a) {
     const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
-    const bool previous_trial=a.owns_next.load(std::memory_order_relaxed);
+    const bool previous_trial=a.next_level.load(std::memory_order_relaxed)!=0;
     const bool previous_small=a.redirect_next.load(std::memory_order_relaxed);
     const bool changed=a.level!=requested||a.checked_model!=a.model;
     s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
     a.delivered_level.store(s.delivered_level,std::memory_order_relaxed);
     if(changed) {
+        // Another level: the one being left keeps what it learned about waiting (referee::WorldLevels, as
+        // on DX11), named by the game's own scene pictures so another world starts from nothing. A change of
+        // the scene's model on the same level is looked at afresh, as before.
+        const uint64_t scope=a.color*0x9E3779B97F4A7C15ull^a.depth;
+        const bool other_level=a.level!=requested;
+        if(other_level)a.levels.Leave(a.level,scope,a.check,a.rehearsal,a.epoch,a.unavailable_until);
         a.level=requested;
         a.checked_model=a.model;
-        a.check.Reset();
-        a.rehearsal.Reset();
         a.unsampled=0;
-        a.unavailable_until=0;
+        if(!other_level){a.check.Reset();a.rehearsal.Reset();a.unavailable_until=0;}
+        else if(a.levels.Enter(requested,scope,a.check,a.rehearsal,a.epoch,&a.unavailable_until))
+            na::eventlog::Emit("dx12_world_levels","level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
+                requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
+    }
+    {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
+        static const referee::WorldInputs remembered=referee::memory::PreferredWorldInputs(true);
+        a.check.Prefer(remembered);
     }
     const char* why=nullptr;
     const bool ready=a.built&&a.built->probe&&a.built->ready&&a.built->mode==a.mode()&&
@@ -791,18 +809,17 @@ static void WorldPresent(Automatic& a) {
             uint64_t tag=0;
             referee::WorldGrid cells;
             while(a.built->probe->Poll(tag,cells)){
+                const auto way=a.check.Inputs();
                 const auto verdict=a.check.Sampled(tag,cells);
                 if(verdict==Check::Verdict::None)continue;
-                const char* name=verdict==Check::Verdict::Passed?"right":
-                    verdict==Check::Verdict::Failed?"wrong:every-way":"look-again";
+                // Launch memory: the way that held up is looked at first next time; one that failed is noted too.
+                if(verdict==Check::Verdict::Passed&&!a.check.Coarse())referee::memory::NoteWorldInputs(true,way,true);
+                else if(verdict==Check::Verdict::NextInputs)referee::memory::NoteWorldInputs(true,way,false);
+                const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
+                    verdict==Check::Verdict::Inconclusive?"waiting-for-comparable-pictures":
+                    verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
                 na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",
                     name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
-                // Unjudged motion cannot qualify this route.
-                if(verdict==Check::Verdict::PassedUnseen){
-                    a.unavailable_until=a.epoch+Check::kFirstRest;
-                    a.check.Reset();
-                    a.rehearsal.Reset();
-                }
             }
         }
         if(!changed&&previous_small&&!s.delivered_level){
@@ -811,7 +828,8 @@ static void WorldPresent(Automatic& a) {
             why="The redirected frame did not reach a verified DLSS reader.";
         }else a.rehearsal.Frame(ready);
         if(a.check.Failed()){
-            why="The reduced world failed the Referee picture check.";
+            why=a.check.Inconclusive() ? "Waiting for comparable pictures before drawing the 3D world small." :
+                                         "The reduced world failed the Referee picture check.";
             if(a.check.Rest())a.rehearsal.Reset();
         }
         if(a.unavailable_until>a.epoch)
@@ -826,7 +844,7 @@ static void WorldPresent(Automatic& a) {
     const bool reference=can_check&&!previous_small&&previous_trial;
     a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
     if(can_check&&a.check.Steady()&&a.epoch%600==0)a.check.Begin();
-    a.owns_next.store(can_check,std::memory_order_relaxed);
+    a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
     a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);

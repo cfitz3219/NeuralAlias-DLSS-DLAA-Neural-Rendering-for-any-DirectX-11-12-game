@@ -22,6 +22,16 @@ namespace na::referee {
 // Adapters answer it by following the role (referee_trial.hpp,
 // referee/proved-roles-kept); a recognized signature that keeps growing on
 // the kept route means the role route did not remove it.
+//
+// A ring of three (part 6, 2026-12-03; no game seen with it yet): three
+// pictures taking turns give the same opposed flip, but locked to the frame
+// number modulo three instead of its parity, so the parity test above
+// contradicts itself and never recognizes it. It is watched for beside the
+// parity test and REPORTED only (RingOfThree, TakeRingNews): the adapters
+// follow a pair of roles, nothing follows a ring of three yet, and
+// Recognized() stays the pair's alone. A flip that comes round every fourth
+// frame is left unrecognized on purpose (referee_test: "a flicker not locked
+// to frame parity is not a role swap").
 class ParityRoleSwap {
 public:
     static constexpr unsigned needed = 6;
@@ -38,6 +48,7 @@ public:
         const int parity = (second & 1u) ? 1 : -1;
         const int phase = (stops[2] > 0.f ? 1 : -1) * parity;
         const bool opposed = std::fabs(stops[0]) >= upstream && stops[0] * stops[2] < 0.f;
+        ObserveRing(second, stops[2] > 0.f ? 1 : -1, phase, opposed);
         if (recognized_phase_) {
             if (opposed && phase == recognized_phase_) lapsed_ = 0;
             else if (++lapsed_ >= needed) recognized_phase_ = 0;
@@ -66,12 +77,23 @@ public:
     }
     void Reset()
     {
-        const auto matched = matched_, contradicted = contradicted_, recognitions = recognitions_;
+        const auto matched = matched_, contradicted = contradicted_, recognitions = recognitions_, rings = ring_recognitions_;
         *this = {};
         matched_ = matched;
         contradicted_ = contradicted;
         recognitions_ = recognitions;
+        ring_recognitions_ = rings;
     }
+    // Three pictures taking turns (see the top): reported, never acted on.
+    bool RingOfThree() const { return ring_recognized_; }
+    // True once for each time a ring of three is first recognized (the caller logs it).
+    bool TakeRingNews()
+    {
+        const bool news = ring_news_;
+        ring_news_ = false;
+        return news;
+    }
+    uint64_t RingRecognitions() const { return ring_recognitions_; }
     bool Recognized() const { return recognized_phase_ != 0; }
     // +1: odd frames brighter on screen; -1: even frames brighter.
     int Phase() const { return recognized_phase_ ? recognized_phase_ : phase_; }
@@ -80,6 +102,44 @@ public:
     uint64_t Recognitions() const { return recognitions_; }
 
 private:
+    // The same six agreeing pairs as the parity test, each place of the three-frame cycle always flipping
+    // the same way, a rise and a return each seen twice, and frame parity NOT explaining the run.
+    void ObserveRing(uint64_t second, int sign, int parity_phase, bool opposed)
+    {
+        const auto lapse = [&] {
+            ring_ = {};
+            if (ring_recognized_ && ++ring_lapsed_ >= needed) ring_recognized_ = false;
+        };
+        if (!opposed) { lapse(); return; }
+        const unsigned place = unsigned(second % 3u);
+        if (ring_.sign[place] && ring_.sign[place] != sign) lapse();
+        else if (ring_recognized_) ring_lapsed_ = 0;
+        ring_.sign[place] = static_cast<int8_t>(sign);
+        if (ring_.seen[place] < 2) ++ring_.seen[place];
+        if (ring_.run < needed) ++ring_.run;
+        if (!ring_.parity_phase) ring_.parity_phase = parity_phase;
+        else if (ring_.parity_phase != parity_phase) ring_.parity_broken = true;
+        bool rise = false, fall = false;
+        for (unsigned i = 0; i < 3; ++i) {
+            rise |= ring_.sign[i] > 0 && ring_.seen[i] >= 2;
+            fall |= ring_.sign[i] < 0 && ring_.seen[i] >= 2;
+        }
+        if (ring_.run >= needed && rise && fall && ring_.parity_broken && !recognized_phase_ && !ring_recognized_) {
+            ring_recognized_ = ring_news_ = true;
+            ring_lapsed_ = 0;
+            ++ring_recognitions_;
+        }
+    }
+    struct Ring {
+        std::array<int8_t, 3> sign{};
+        std::array<uint8_t, 3> seen{};
+        unsigned run = 0;
+        int parity_phase = 0;
+        bool parity_broken = false;
+    } ring_{};
+    bool ring_recognized_ = false, ring_news_ = false;
+    unsigned ring_lapsed_ = 0;
+    uint64_t ring_recognitions_ = 0;
     int phase_ = 0;
     unsigned run_ = 0, lapsed_ = 0;
     std::array<unsigned, 2> parity_counts_{};

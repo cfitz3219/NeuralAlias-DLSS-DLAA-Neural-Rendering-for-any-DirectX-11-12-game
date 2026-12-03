@@ -241,7 +241,10 @@ function Get-RefereeSummary([string[]] $Lines) {
         }
     }
     $out.Add('  last window: ' + ($windows[-1] -replace '^.*?referee\s+(?=samples=)', ''))
-    foreach ($kind in 'referee_choice', 'referee_coverage') {
+    # What kind of frames the Referee saw this game show (core/referee_kind.hpp): every set of traits of the run.
+    $kinds = @($Lines | Where-Object { $_ -match '\breferee_kind traits="([^"]*)"' } | ForEach-Object { $Matches[1] } | Select-Object -Unique)
+    if ($kinds.Count) { $out.Add('  kind of frames seen: ' + ($kinds -join ' | ')) }
+    foreach ($kind in 'referee_choice', 'referee_coverage', 'referee_kind') {
         $last = $Lines | Where-Object { $_ -match "(^|\s)$kind\s" } | Select-Object -Last 1
         if ($last) { $out.Add("  ${kind}: " + ($last -replace "^.*?$kind\s+", '')) }
     }

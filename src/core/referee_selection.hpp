@@ -157,12 +157,20 @@ inline ScreenVote DistinguishTrialOutput(const SampleScore& score, const Sample&
     }
     if (!whole) return vote;
     const auto independent = [&](unsigned votes) {
-        for (unsigned i = 0; i < kTiles; ++i) if (votes & (1u << i))
-            for (unsigned j = 0; j < i; ++j) if (votes & (1u << j)) {
-                if (std::abs(TileLeft(i, width, locations) - TileLeft(j, width, locations)) >= int(kTile) ||
-                    std::abs(TileTop(i, height, locations) - TileTop(j, height, locations)) >= int(kTile)) return true;
-            }
-        return false;
+        // On a flat background two distinguishable patches may both belong
+        // to one inset view. Keep that regional evidence, but require spread
+        // across both screen axes to infer delivery for the whole frame.
+        int left = int(width), right = 0, top = int(height), bottom = 0;
+        for (unsigned i = 0; i < kTiles; ++i) if (votes & (1u << i)) {
+            const int x = TileLeft(i, width, locations) + int(kTile / 2);
+            const int y = TileTop(i, height, locations) + int(kTile / 2);
+            left = (std::min)(left, x); right = (std::max)(right, x);
+            top = (std::min)(top, y); bottom = (std::max)(bottom, y);
+        }
+        return left < int(width / 2) && right >= int(width / 2) &&
+               top < int(height / 2) && bottom >= int(height / 2) &&
+               right - left >= (std::max)(int(kTile), int(width / 4)) &&
+               bottom - top >= (std::max)(int(kTile), int(height / 4));
     };
     if (!input_tiles && !score.tiles_input && independent(output_tiles)) return ScreenVote::Output;
     if (!output_tiles && !score.tiles_output && independent(input_tiles)) return ScreenVote::Input;

@@ -142,8 +142,10 @@ void SetFrameGenModel(uint32_t model);
 void SetFrameGeneration(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
-    uint32_t state = 0;    // 0 nothing asked, 1 being applied, 2 asked and feature remade, 3 refused
-    char why[160] = "";    // plain words, only when state is 1 or 3
+    uint32_t state = 0;    // na::fglive::kModelState*: 0 nothing asked, 1 being applied, 2 applied (the replacement has
+                           // generated a picture, or Frame Generation is off and its next start uses the request),
+                           // 3 refused, 4 request stored and the replacement not generating yet
+    char why[160] = "";    // plain words, only when state is 1, 3 or 4
 };
 FrameGenModel GetFrameGenModel();
 // The HUD-free picture of the frame now being presented: back-buffer size and format; null with `why`

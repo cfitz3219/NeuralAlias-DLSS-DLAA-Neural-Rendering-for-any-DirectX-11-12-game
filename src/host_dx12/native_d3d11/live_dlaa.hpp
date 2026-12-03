@@ -18,6 +18,7 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
 // be handed over, or whether one is looked for at all. Cheap; called at install and at every
 // present, so the menu's choice takes effect on the next frame.
 void SyncCameraUse();
+void NoteGamePresent();
 int FormatStatus(char* out, size_t capacity);
 bool FormatMenuStatus(char* out, size_t capacity);
 // Draw replay on this route (native11/draw_replay.hpp): one line for the menu, empty when the switch is off.
