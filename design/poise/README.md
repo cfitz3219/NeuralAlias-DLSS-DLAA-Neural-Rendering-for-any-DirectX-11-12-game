@@ -16,7 +16,7 @@ This is a **modified Jost derivative**, not a wholly original alphabet and not a
 
 Changes: the capital A crossbar is lowered 12 units (1000-unit em); lowercase l gets a small curved foot to distinguish it from I; its advance increases 22 units; nonzero advances receive 6 units of extra breathing room. All three faces receive consistent changes. Composite accented glyphs inherit changed bases where they reference them. Original kerning/layout data remain. Edited outlines have hinting removed rather than retaining invalid upstream instructions. Family/style/version names identify Poise, while copyright and license information remain.
 
-Original design: Owen Earl / The Jost Project Authors. Font adaptation and specimen: Astra for NeuralAlias, 2026-10-29. Original source and derivatives remain SIL OFL 1.1; see `OFL.txt`. No upstream endorsement is implied.
+Original design: Owen Earl / The Jost Project Authors. Font adaptation and specimen made for NeuralAlias, 2026-10-29. Original source and derivatives remain SIL OFL 1.1; see `OFL.txt`. No upstream endorsement is implied.
 
 Source downloaded from `https://raw.githubusercontent.com/google/fonts/main/ofl/jost/Jost%5Bwght%5D.ttf`; SHA-256 `6343b70971000b04c5d401c96ae08ce371086135e999d5e1e1413039c0213076`. The exact source bytes are included, so rebuilding does not depend on the moving URL. Initial attempt to obtain the metadata-listed upstream commit path returned 404; Google Fonts source was used instead. License obtained from Google Fonts `ofl/jost/OFL.txt` on 2026-10-29.
 

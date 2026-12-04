@@ -49,7 +49,7 @@ for style, weight in [('Light', 300), ('Regular', 400), ('Medium', 500)]:
     for id in (1,2,3,4,5,6,16,17,18,21,22,25): names.removeNames(nameID=id)
     family = 'Poise' if style == 'Regular' else 'Poise ' + style
     values = {1:family, 2:'Regular', 3:f'Poise-0.1-{style}', 4:f'Poise {style}', 5:'Version 0.100', 6:f'Poise-{style}', 16:'Poise', 17:style,
-              10:'Poise prototype: modified from Jost by Owen Earl / The Jost Project Authors. Adaptation by Astra for NeuralAlias. Not an entirely original typeface.',
+              10:'Poise prototype: modified from Jost by Owen Earl / The Jost Project Authors. Adapted for NeuralAlias. Not an entirely original typeface.',
               13:'Licensed under the SIL Open Font License, Version 1.1. See OFL.txt.', 14:'https://openfontlicense.org'}
     for id, value in values.items():
         names.setName(value, id, 3, 1, 0x409)
