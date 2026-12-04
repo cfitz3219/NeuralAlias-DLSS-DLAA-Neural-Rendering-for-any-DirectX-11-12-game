@@ -8,7 +8,19 @@
 
 namespace na::glass {
 
-enum class StateKind { Running = 0, Preparing = 1, Stopped = 2 };
+enum class PictureStatus { Quiet, Preparing, Upscaled, UpscaledShaders, FailedToStart };
+
+inline const char* StatusLabel(PictureStatus status)
+{
+    switch (status) {
+    case PictureStatus::Preparing: return "Preparing";
+    case PictureStatus::Upscaled: return "Upscaled";
+    case PictureStatus::UpscaledShaders: return "Upscaled Shaders";
+    case PictureStatus::FailedToStart: return "Failed to start";
+    case PictureStatus::Quiet: return "";
+    }
+    return "";
+}
 
 struct Level {
     std::string name;     // "DLAA", "Quality", ...
@@ -28,12 +40,9 @@ struct DebugItem {
 struct Snapshot {
     std::string game;           // window title, for the support card
     bool enabled = true;        // NeuralAlias picture work on
-    StateKind state = StateKind::Running;
-    std::string word;           // one word: "DLAA", "Upscaled", "Preparing", "Stopped", "Off"
-    std::string reason;         // one short line under the word
+    PictureStatus status = PictureStatus::Quiet;
     std::vector<Level> levels;
     int level = 0;              // index into levels
-    std::string level_word;     // one word beside the level control: "Applied", "Preparing"
     int sharpness = 67;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
