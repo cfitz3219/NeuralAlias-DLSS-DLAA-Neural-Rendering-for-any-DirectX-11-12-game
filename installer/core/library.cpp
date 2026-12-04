@@ -359,7 +359,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
                 const std::string name = lower(u8(it->path().filename()));
                 if (it->is_directory(ec)) {
                     for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
-                    if (name == "neuralalias-dlss") continue; // our own DLSS folder
+                    if (name.compare(0, 11, "neuralalias") == 0) continue; // our own folders (our DLSS copy lives in one)
                     const bool skip = name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || name == "vcredist" || name == "dotnet"
                         || name == "prerequisites" || name == "installers" || (name == "support" && depth == 0);
                     if (skip) continue;

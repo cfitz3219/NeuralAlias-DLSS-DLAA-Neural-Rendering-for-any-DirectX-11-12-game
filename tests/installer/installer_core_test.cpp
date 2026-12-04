@@ -237,6 +237,7 @@ int main()
         const LauncherGame o = game("t:known", "our-dlss-only");
         write_pe(o.root / "play.exe", { "d3d11.dll" });
         write_text(o.root / "NeuralAlias-DLSS" / "nvngx_dlss.dll", "x");
+        write_text(o.root / "NeuralAliasOlder" / "nvngx_dlss.dll", "x");
         f = inspect(o, cat);
         CHECK(f.found && !f.own_dlss && json::parse(game_json(o, f, cat, build, ""), v) && !v.has("block"));
     }
