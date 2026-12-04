@@ -52,7 +52,7 @@ namespace {
 const wchar_t* const kClass = L"NeuralAliasInstallerWindow";
 const wchar_t* const kHost = L"neuralalias.example"; // the page's make-believe address; it never leaves this PC
 const UINT WM_APP_JSON = WM_APP + 1;
-const int kBaseW = 1100, kBaseH = 952; // the window the design was drawn for, before screen scaling
+const int kBaseW = 1440, kBaseH = 884; // the window the design was drawn for, before screen scaling
 
 // ---- small helpers --------------------------------------------------------------------------------------------
 std::wstring widen(std::string_view s)
@@ -653,6 +653,14 @@ void on_message(const std::string& text)
         save_report();
     } else if (cmd == "addfolder") {
         add_folder();
+    } else if (cmd == "openfolder") {
+        // The folder the game's program sits in, in Explorer. Nothing in it is changed.
+        std::wstring dir;
+        {
+            std::lock_guard<std::mutex> hold(g_lock);
+            for (const Entry& g : g_games) if (g.game.id == m.str("id")) { dir = g.facts.dir.wstring(); break; }
+        }
+        if (!dir.empty()) ShellExecuteW(g_hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == "notesnever") {
         write_file(g_state / "notes-never", "1");
     } else if (cmd == "win") {
@@ -671,7 +679,7 @@ void fit_webview()
     RECT rc{};
     GetClientRect(g_hwnd, &rc);
     g_controller->put_Bounds(rc);
-    // The page is drawn for a 1100 x 952 window. A smaller or larger window scales the whole page, never crops it.
+    // The page is drawn for a 1440 x 884 window. A smaller or larger window scales the whole page, never crops it.
     const double scale = GetDpiForWindow(g_hwnd) / 96.0;
     const double zoom = std::min((rc.right - rc.left) / (kBaseW * scale), (rc.bottom - rc.top) / (kBaseH * scale));
     g_controller->put_ZoomFactor(std::max(0.4, std::min(2.5, zoom)));

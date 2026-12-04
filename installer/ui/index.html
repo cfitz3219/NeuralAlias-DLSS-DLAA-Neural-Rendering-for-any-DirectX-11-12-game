@@ -7,45 +7,57 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="win fx-frame fx-glass fx-motion fx-depth mm-hue mm-frost mm-glass mm-lit mm-sw mm-word mm-btn mm-motion fixgo above reason" id="win">
-  <div class="bd" id="bd" aria-hidden="true"><div class="ly"></div><div class="ly"></div></div>
-  <div class="sheen" aria-hidden="true"></div>
+<div class="win" id="win">
+  <div class="bd" id="bd" aria-hidden="true"></div>
   <div class="bar">
     <span class="brand">NeuralAlias</span>
-    <div class="tabs" role="tablist">
-      <button role="tab" id="tab-lib" aria-selected="true">Library</button>
-    </div>
     <div class="wctl">
       <button tabindex="-1" id="w-min" aria-label="Minimise"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M1 6h10"/></svg></button>
-      <button tabindex="-1" id="w-max" aria-label="Maximise"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1.5" y="1.5" width="9" height="9" rx="1.5"/></svg></button>
+      <button tabindex="-1" id="w-max" aria-label="Maximise"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><rect x="1.5" y="1.5" width="9" height="9" rx="1"/></svg></button>
       <button tabindex="-1" class="x" id="w-close" aria-label="Close"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9"/></svg></button>
     </div>
   </div>
 
   <div class="views">
     <div class="view on" id="view-lib">
-      <h2 class="head stg s0">Your games. Sharper and smoother.</h2>
-      <p class="sub stg s0">Bring DLSS, Neural Rendering and Frame Generation to your games.</p>
-      <div class="count stg s1"><div class="azwrap"><span class="azhl" id="azhl" aria-hidden="true"></span><div class="az" id="az" role="group" aria-label="Jump to a letter"></div></div><button type="button" class="instchip" id="instchip" aria-label="Go to the next installed game"></button><span id="count"></span>
-        <button class="sync" id="sync" aria-label="Sync game library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12a7.5 7.5 0 0 1-12.9 5.2"/><path d="M4.5 12a7.5 7.5 0 0 1 12.9-5.2"/><path d="M17.6 3.4v3.6H14"/><path d="M6.4 20.6V17H10"/></svg></button></div>
-      <div class="stage stg s2" id="stage" tabindex="0" aria-label="Game carousel. Use the left and right arrow keys.">
-        <div class="scaler" id="scaler"><div class="ring" id="ring"></div></div>
+      <div class="top stg s0">
+        <div>
+          <h2>Game library</h2>
+          <p class="count"><span id="count"></span><button type="button" class="instchip" id="instchip" aria-label="Go to the next installed game"></button></p>
+        </div>
+        <div class="tools">
+          <label class="find"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg><input type="search" id="find" placeholder="Find a game" aria-label="Find a game" autocomplete="off" spellcheck="false"></label>
+          <button class="sync" id="sync" aria-label="Sync game library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 12a7.5 7.5 0 0 1-12.9 5.2"/><path d="M4.5 12a7.5 7.5 0 0 1 12.9-5.2"/><path d="M17.6 3.4v3.6H14"/><path d="M6.4 20.6V17H10"/></svg></button>
+        </div>
       </div>
-      <p class="picked stg s3"><span id="picked"></span><small id="pickedsub"></small><small class="fold" id="pickedfold"></small></p>
-      <div class="nav stg s4">
-        <button id="prev" aria-label="Previous game"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button>
-        <span id="idx"></span>
-        <button id="next" aria-label="Next game"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+      <div class="main">
+        <div class="left">
+          <div class="azwrap stg s1"><span class="azhl" id="azhl" aria-hidden="true"></span><div class="az" id="az" role="group" aria-label="Jump to a letter"></div></div>
+          <div class="stage stg s2" id="stage" tabindex="0" aria-label="Game carousel. Use the left and right arrow keys.">
+            <div class="scaler" id="scaler"><div class="ring" id="ring"></div></div>
+          </div>
+          <div class="nav stg s3">
+            <button id="prev" aria-label="Previous game"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg></button>
+            <span id="idx"></span>
+            <button id="next" aria-label="Next game"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+          </div>
+        </div>
+        <div class="rule stg s3" aria-hidden="true"></div>
+        <div class="right stg s4">
+          <div class="apitag" id="apitag"></div>
+          <h3 class="picked" id="picked"></h3>
+          <fieldset class="opts" id="opts"><legend>Install</legend>
+            <label class="opt" id="l-dlss"><span class="nm">DLSS</span><button type="button" class="info" id="i-dlss" aria-label="What DLSS adds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.6v.2"/></svg></button><input type="checkbox" id="c-dlss"><span class="bx"></span></label>
+            <label class="opt" id="l-fsr"><span class="nm">FSR 3.1</span><button type="button" class="info" id="i-fsr" aria-label="What FSR 3.1 adds"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.6v.2"/></svg></button><input type="checkbox" id="c-fsr"><span class="bx"></span></label>
+            <div class="gtip" id="gtip" role="tooltip"></div>
+          </fieldset>
+          <div class="btns">
+            <div class="gowrap"><div class="tip" id="tip" role="status"></div><button class="go" id="go" data-c="green">Install</button></div>
+            <button type="button" class="folder" id="folder">Open folder</button>
+          </div>
+          <p class="why" id="why"></p>
+        </div>
       </div>
-      <div class="gowrap stg s5"><div class="tip" id="tip" role="status"></div><button class="go" id="go" data-c="green">Install</button></div>
-      <p class="why" id="why" hidden></p>
-      <div class="sub2 stg s5" hidden><button type="button" id="unbtn" hidden>Uninstall</button></div>
-      <fieldset class="opts two stg s6" id="opts"><legend>Install</legend>
-        <label class="opt big" id="l-dlss"><input type="checkbox" id="c-dlss"><span class="bx"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg></span><span class="nm">DLSS<span class="parts" id="p-dlss"></span></span></label>
-        <label class="opt big" id="l-fsr"><input type="checkbox" id="c-fsr"><span class="bx"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg></span><span class="nm">FSR 3.1<span class="parts" id="p-fsr"></span></span></label>
-        <div class="gtip" id="gtip" role="tooltip">Unavailable on your GPU</div>
-      </fieldset>
-      <div class="foot"><span class="buildtag" id="buildtag"></span><button type="button" class="buglink" id="buglink">Report a Bug</button></div>
     </div>
 
     <div class="view" id="view-empty">
@@ -79,6 +91,7 @@
       </div>
     </div>
   </div>
+  <div class="foot"><span class="fl"><span>© 2026 Fitzer</span><i></i><span class="buildtag" id="buildtag">NeuralAlias</span></span><button type="button" class="buglink" id="buglink">Report a Bug</button></div>
   <div class="pop" id="cpop" role="dialog" aria-modal="true" aria-labelledby="cpop-h">
     <div class="pcard confirm">
       <p class="q" id="cpop-h">Uninstall NeuralAlias from <span id="cpop-g"></span>?</p>
@@ -93,6 +106,7 @@
           <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
         <label class="fld"><span>Your email <em>(optional)</em></span>
           <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email"></label>
+        <p class="buglogs">NeuralAlias logs from the last 6 hours are added automatically.</p>
         <p class="bugerr" id="bug-err" hidden></p>
             <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
       </form>

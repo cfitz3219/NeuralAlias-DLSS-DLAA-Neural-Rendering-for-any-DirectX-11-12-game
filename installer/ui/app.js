@@ -15,7 +15,6 @@
   var gpu={dlss:[1,1,1],fsr:[1,1]},build={hash:"",have:{dlss:true,fsr:true}};
   var win=$("win"),ring=$("ring"),stage=$("stage"),scaler=$("scaler");
   var reduce=window.matchMedia&&matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if(reduce)win.classList.remove("mm-motion");
   var CHK='<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6.5l2.8 2.8L10 3.5"/></svg>';
   var XS='<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M3 3l6 6M9 3l-6 6"/></svg>';
   function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
@@ -59,8 +58,7 @@
       if(g.hue0==null)g.hue0=hash(g.id)%360;
       if(g.tint==null)g.tint=(g.hue0+30)%360;
       var c=document.createElement("div");c.className="card";
-      c.innerHTML='<div class="lift"><div class="face'+(g.cover?" hasimg":"")+'">'+art(g)+'<span class="api">'+esc(g.api||"")+'</span><span class="inb"></span><span class="ttl">'+esc(g.n)+'</span></div><div class="shade"></div><div class="frame"></div></div>';
-      if(!g.api)c.querySelector(".api").style.display="none";
+      c.innerHTML='<div class="lift"><div class="face'+(g.cover?" hasimg":"")+'">'+art(g)+'<span class="inb"></span><span class="ttl">'+esc(g.n)+'</span></div><div class="shade"></div><div class="frame"></div><div class="glint"></div></div>';
       var im=c.querySelector("img");
       if(im){
         if(im.complete&&im.naturalWidth)readHue(g,im);else im.addEventListener("load",function(){readHue(g,im)});
@@ -75,14 +73,15 @@
   function lay(){
     for(var i=0;i<cards.length;i++){
       var d=i-pos,a=Math.abs(d),sg=d<0?-1:1,c=cards[i];
-      if(a>7){c.style.display="none";continue}
+      if(a>3.6){c.style.display="none";continue}
       c.style.display="";
-      var x=sg*(a<1?a*178:178+(a-1)*96),ry=-sg*Math.min(a,1)*50,z=-(a<1?a*90:90)-Math.min(a,5)*62;
+      var x=sg*(a<1?a*172:172+(a-1)*140),ry=-sg*Math.min(a,1)*40,z=-(a<1?a*120:120)-Math.max(0,Math.min(a,4)-1)*110;
       c.style.transform="translate3d("+x.toFixed(1)+"px,0,"+z.toFixed(1)+"px) rotateY("+ry.toFixed(2)+"deg)";
       c.style.zIndex=String(200-Math.round(a*10));
-      c.style.opacity=a>4.6?"0":"1";
-      c.children[0].children[1].style.opacity=String(Math.min(a,4)*0.19);
+      c.style.opacity=String(Math.max(0,Math.min(1,2.75-a)));
+      c.children[0].children[1].style.opacity=String(Math.min(a,3)*0.24);
       c.children[0].children[2].style.opacity=String(Math.max(0,1-a*2.2));
+      c.children[0].children[3].style.opacity=String(Math.max(0,1-a*2.2));
       c.classList.toggle("sel",a<0.5);
     }
   }
@@ -95,7 +94,7 @@
   function go(i){
     if(!G.length)return;
     target=Math.max(0,Math.min(G.length-1,i));
-    if(!win.classList.contains("mm-motion")){pos=target;lay()}
+    if(reduce){pos=target;lay()}
     else if(!raf){last=performance.now();raf=requestAnimationFrame(tick)}
     refresh();
   }
@@ -103,7 +102,7 @@
   stage.addEventListener("pointerdown",function(e){drag={x:e.clientX,p:pos};dragged=false});
   window.addEventListener("pointermove",function(e){
     if(!drag)return;var dx=e.clientX-drag.x;if(Math.abs(dx)>6)dragged=true;
-    if(dragged){if(raf){cancelAnimationFrame(raf);raf=0}pos=Math.max(-0.4,Math.min(G.length-0.6,drag.p-dx/(178*sc)));lay()}
+    if(dragged){if(raf){cancelAnimationFrame(raf);raf=0}pos=Math.max(-0.4,Math.min(G.length-0.6,drag.p-dx/(172*sc)));lay()}
   });
   window.addEventListener("pointerup",function(){if(!drag)return;drag=null;if(dragged){go(Math.round(pos));setTimeout(function(){dragged=false},0)}});
   stage.addEventListener("keydown",function(e){if(e.key==="ArrowLeft"){go(target-1);e.preventDefault()}if(e.key==="ArrowRight"){go(target+1);e.preventDefault()}});
@@ -122,7 +121,21 @@
     var at=hits.indexOf(target);go(hits[at<0?0:(at+1)%hits.length]);return true;
   }
   stage.addEventListener("keydown",function(e){if(e.key.length===1&&/[a-z]/i.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey){if(jump(e.key.toUpperCase()))e.preventDefault()}});
-  function fit(){sc=Math.max(0.6,Math.min(1,stage.clientWidth/820));scaler.style.transform="scale("+sc+")";stage.style.height=Math.round(340*sc)+"px"}
+  function fit(){sc=Math.max(0.6,Math.min(1,stage.clientWidth/833));scaler.style.transform="scale("+sc+")"}
+
+  /* ---------- find a game: the carousel goes to the best match as you type; Enter goes to the next one ---------- */
+  var find=$("find");
+  function matches(q){
+    q=q.trim().toLowerCase();if(!q)return[];
+    var first=[],rest=[];
+    G.forEach(function(g,i){var n=g.n.toLowerCase(),at=n.indexOf(q);if(at===0||(at>0&&/[^a-z0-9]/.test(n.charAt(at-1))))first.push(i);else if(at>0)rest.push(i)});
+    return first.concat(rest);
+  }
+  find.addEventListener("input",function(){var m=matches(find.value);if(m.length)go(m[0])});
+  find.addEventListener("keydown",function(e){
+    if(e.key==="Enter"){var m=matches(find.value);if(m.length){var at=m.indexOf(target);go(m[(at+1)%m.length])}e.preventDefault()}
+    else if(e.key==="Escape"){find.value="";find.blur()}
+  });
 
   /* ---------- the switches and the bar ---------- */
   var goBtn=$("go"),tip=$("tip");
@@ -131,7 +144,7 @@
   function refresh(){
     if(!G.length)return;
     var g=G[target],shortWhy="";
-    $("picked").textContent=g.n;$("pickedsub").innerHTML="";$("pickedfold").innerHTML="";
+    $("picked").textContent=g.n;$("apitag").textContent=g.api||"";
     $("idx").textContent=two(target+1)+" / "+two(G.length);$("count").textContent=G.length+(G.length===1?" game":" games");
     var cl=key(g).charAt(0);for(var L in azBtn)azBtn[L].setAttribute("aria-current",L===cl);
     var chosen=[];
@@ -140,7 +153,6 @@
       if(!any&&!g.inst)g.sel[k]=false;
       box.disabled=!any||!!g.inst;box.checked=g.inst?g.sel[k]:(any&&g.sel[k]);
       $("l-"+k).classList.toggle("off",!any);$("l-"+k).classList.toggle("locked",!!g.inst);
-      $("p-"+k).innerHTML=PARTS[k].map(function(n,i){return'<span class="pt'+(r[i]?'':' x')+'"'+(r[i]?'':' aria-label="'+n+', unavailable on your GPU"')+'>'+n+'</span>'}).join('<span class="sep">·</span>');
       if(any&&g.sel[k])chosen.push(k);
     });
     if(!g.inst&&!g.sel.dlss&&!g.sel.fsr&&!runs("dlss").some(Boolean)&&runs("fsr").some(Boolean)&&!g._fsrDefault){g._fsrDefault=1;g.sel.fsr=true;$("c-fsr").checked=true;chosen.push("fsr")}
@@ -150,30 +162,31 @@
     else if(!chosen.length){goBtn.dataset.c="none";goBtn.textContent="Install";tip.textContent="Please make a selection"}
     else if(g.cav){goBtn.dataset.c="yellow";goBtn.textContent="Install";tip.textContent=g.cav.tip||g.cav.why;shortWhy=g.cav.why}
     else{goBtn.dataset.c="green";goBtn.textContent="Install";tip.textContent="Ready to install "+chosen.map(function(k){return NAMES[k]}).join(" and ")+"."}
-    var rl=$("why");rl.textContent=shortWhy;rl.dataset.c=goBtn.dataset.c;rl.hidden=!shortWhy;
+    if(tip.textContent===shortWhy)tip.textContent=""; /* the line under the bar already says it */
+    var rl=$("why");rl.textContent=shortWhy;rl.dataset.c=goBtn.dataset.c;
     var nInst=0;G.forEach(function(gg,i){var b=cards[i].querySelector(".inb");
       if(gg.inst){nInst++;b.style.display="";b.className="inb";b.innerHTML=CHK+"Installed"}else b.style.display="none"});
-    $("instchip").innerHTML=CHK+nInst+" installed ·";$("instchip").style.display=nInst?"":"none";
+    $("instchip").textContent=nInst+" installed";$("instchip").style.display=nInst?"":"none";
     paint();
   }
   KEYS.forEach(function(k){$("c-"+k).addEventListener("change",function(){if(G[target]){G[target].sel[k]=this.checked;refresh()}})});
-  /* "Unavailable on your GPU": one popup that glides from struck part to struck part */
-  var gt=$("gtip"),opts=$("opts"),gtHide=0;
-  function gtAt(el){
-    var o=opts.getBoundingClientRect(),r=el.getBoundingClientRect(),shown=gt.classList.contains("on");
-    gt.textContent=build.have[el.closest("label").id.slice(2)]?"Unavailable on your GPU":"Not in this build";
-    gt.classList.toggle("glide",shown);
-    gt.style.left=(r.left+r.width/2-o.left)+"px";gt.style.top=(r.bottom-o.top)+"px";gt.classList.add("on");
-  }
-  opts.addEventListener("pointerover",function(e){
-    var x=e.target.closest&&e.target.closest(".pt.x");
-    if(x){clearTimeout(gtHide);gtAt(x)}
-    else if(gt.classList.contains("on")&&!e.target.closest(".sep")){clearTimeout(gtHide);gtHide=setTimeout(function(){gt.classList.remove("on")},140)}
+  /* the (i) beside each switch: what it adds, and which parts this graphics card cannot run */
+  var gt=$("gtip"),opts=$("opts");
+  KEYS.forEach(function(k){
+    var b=$("i-"+k);
+    function on(){
+      var r=runs(k),why=build.have[k]?"Unavailable on your GPU":"Not in this build";
+      gt.innerHTML="<b>"+NAMES[k]+" adds</b>"+PARTS[k].map(function(n,i){return r[i]?"<span>"+n+"</span>":'<span class="x"><s>'+n+"</s><em>"+why+"</em></span>"}).join("");
+      var o=opts.getBoundingClientRect(),q=b.getBoundingClientRect();
+      gt.style.left=(q.right-o.left+10)+"px";gt.style.top=(q.top-o.top-10)+"px";gt.classList.add("on");
+    }
+    function off(){gt.classList.remove("on")}
+    b.addEventListener("pointerenter",on);b.addEventListener("pointerleave",off);b.addEventListener("focus",on);b.addEventListener("blur",off);
+    b.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();on()});
   });
-  opts.addEventListener("pointerleave",function(){clearTimeout(gtHide);gt.classList.remove("on")});
 
   /* every popup locks the window behind it */
-  var behind=[].slice.call(document.querySelectorAll("#win > .bar,#win > .views"));
+  var behind=[].slice.call(document.querySelectorAll("#win > .bar,#win > .views,#win > .foot"));
   function lock(on){behind.forEach(function(el){if(on)el.setAttribute("inert","");else el.removeAttribute("inert")})}
 
   goBtn.onclick=function(){
@@ -188,11 +201,11 @@
   $("sync").onclick=function(){var b=this;b.classList.remove("spin");void b.offsetWidth;b.classList.add("spin");send({cmd:"sync"})};
   $("rescan").onclick=function(){firstScan=true;send({cmd:"sync"})};
   $("addfolder").onclick=function(){send({cmd:"addfolder"})};
+  $("folder").onclick=function(){if(G[target])send({cmd:"openfolder",id:G[target].id})};
 
   /* ---------- pages ---------- */
   var VIEWS=["lib","inst","empty","scan"],cur="scan";
   function show(v){VIEWS.forEach(function(k){$("view-"+k).classList.toggle("on",k===v)});cur=v}
-  $("tab-lib").onclick=function(){if(job&&!job.over)return;show(G.length?"lib":"empty");refresh()};
 
   /* ---------- install and uninstall: the program reports each step as it happens ---------- */
   var STEPS=["Saving a copy of the game's own files","Adding NeuralAlias beside the game","Adding the parts you picked","Checking the result"];
@@ -266,15 +279,31 @@
   }
 
   /* ---------- colour from the cover; the chosen game's art, frosted, behind the glass ---------- */
-  var bdl=$("bd").children,bdi=0,lastBd="";
+  var hueNow=null;
   function paint(){
     var g=G[target];if(!g)return;
-    win.style.setProperty("--ah",g.tint);win.style.setProperty("--gh",g.tint);
-    if(lastBd!==g.id+"|"+g.cover){lastBd=g.id+"|"+g.cover;bdi=1-bdi;bdl[bdi].innerHTML=art(g);bdl[bdi].classList.add("on");bdl[1-bdi].classList.remove("on")}
+    hueNow=hueNow==null?g.tint:hueNow+((g.tint-hueNow)%360+540)%360-180; /* the short way round the colour wheel */
+    win.style.setProperty("--ah",hueNow);
     var hl=$("azhl"),b=azBtn[key(g).charAt(0)];
-    if(b){hl.style.left=b.offsetLeft+"px";hl.style.top=b.offsetTop+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px"}
+    if(b){hl.style.left=(az.offsetLeft+b.offsetLeft)+"px";hl.style.top=(az.offsetTop+b.offsetTop)+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px";hl.style.opacity="1"}else hl.style.opacity="0";
   }
-  function openWin(){win.classList.remove("opening","sweep");void win.offsetWidth;win.classList.add("opening","sweep")}
+  /* fine contour lines behind everything, drawn once; their colour follows the game through currentColor */
+  (function(){
+    var W=1440,H=884,out='<svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="xMidYMid slice" fill="none" stroke="currentColor" stroke-width="1">';
+    function bundle(n,f){
+      for(var k=0;k<n;k++){
+        var d="";
+        for(var x=-40;x<=1480;x+=20)d+=(x===-40?"M":"L")+x+" "+f(x,k).toFixed(1);
+        out+='<path d="'+d+'"/>';
+      }
+    }
+    /* one ribbon arching over the carousel, one sweeping under it, one thin drift across the floor */
+    bundle(20,function(x,k){var t=x/900;return 520-(300-k*9)*Math.pow(Math.sin(Math.PI*Math.min(1,Math.max(0,t))),1.25)+k*4+26*Math.sin(t*7+k*0.16)});
+    bundle(18,function(x,k){var t=x/920;return 585+(190-k*7)*Math.pow(Math.sin(Math.PI*Math.min(1,Math.max(0,t))),1.1)-k*3+22*Math.sin(t*6.2+1.4+k*0.14)});
+    bundle(9,function(x,k){var t=x/1000;return 690+k*8+40*Math.sin(t*5.1+k*0.2)});
+    $("bd").innerHTML=out+"</svg>";
+  })();
+  function openWin(){win.classList.remove("opening");void win.offsetWidth;win.classList.add("opening")}
 
   /* ---------- first-open notes ---------- */
   var pop=$("pop"),NEVER="na-installer-notes-never",notesShown=false;
@@ -319,9 +348,8 @@
     if(!m||!m.ev)return;
     if(m.ev==="hello"){
       if(m.gpu)gpu=m.gpu;if(m.build)build=m.build;
-      $("buildtag").textContent=build.hash?"NeuralAlias build "+build.hash:"";
+      $("buildtag").textContent=build.hash?"NeuralAlias Build "+build.hash:"NeuralAlias";
       $("note-driver").style.display=m.gpu&&m.gpu.driverCurrent?"none":"";
-      if(m.maximised!=null)win.classList.toggle("maxed",!!m.maximised);
       notesOnce(!!m.notesNever);
     }
     else if(m.ev==="scan"){lstate[m.launcher]={state:m.state,count:m.count||0};launchers();if(firstScan&&!G.length&&cur!=="inst")show("scan")}
@@ -342,14 +370,15 @@
   function standIn(o){
     var later=function(m,ms){setTimeout(function(){onMsg(m)},ms)};
     var S=standIn.games||(standIn.games=[
-      {id:"s:1",n:"Hearts of Iron IV",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."},inst:{b:"e39bbca",parts:["dlss"]}},
-      {id:"s:2",n:"Call of Duty: WWII",api:"DX11",cover:""},
-      {id:"s:3",n:"Anno 1800",api:"DX11/12",cover:""},
-      {id:"s:4",n:"Sniper Elite 5",api:"DX12",cover:"",cav:{why:"This game has anti-cheat. Switch it off before you play."}},
-      {id:"s:5",n:"Sniper Elite: Resistance",api:"DX12",cover:""},
-      {id:"s:6",n:"Battlefield 4",api:"DX11",cover:"",block:{why:"ReShade is already in this game's folder. Remove it first."}},
-      {id:"s:7",n:"Total War: Pharaoh Dynasties",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."}},
-      {id:"s:8",n:"Star Wars Battlefront II",api:"DX11",cover:"",block:{why:"This game's own anti-aliasing (TAA) can't be turned off."}}]);
+      {id:"s:0",n:"Assassin's Creed Shadows",api:"DX12",cover:"",cav:{why:"Not tried yet on this game."},tint:356,hue0:350},
+      {id:"s:1",tint:205,hue0:205,n:"Hearts of Iron IV",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."},inst:{b:"e39bbca",parts:["dlss"]}},
+      {id:"s:2",tint:28,hue0:28,n:"Call of Duty: WWII",api:"DX11",cover:""},
+      {id:"s:3",tint:42,hue0:42,n:"Anno 1800",api:"DX11/12",cover:""},
+      {id:"s:4",tint:130,hue0:130,n:"Sniper Elite 5",api:"DX12",cover:"",cav:{why:"This game has anti-cheat. Switch it off before you play."}},
+      {id:"s:5",tint:275,hue0:275,n:"Sniper Elite: Resistance",api:"DX12",cover:""},
+      {id:"s:6",tint:215,hue0:215,n:"Battlefield 4",api:"DX11",cover:"",block:{why:"ReShade is already in this game's folder. Remove it first."}},
+      {id:"s:7",tint:48,hue0:48,n:"Total War: Pharaoh Dynasties",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."}},
+      {id:"s:8",tint:318,hue0:318,n:"Star Wars Battlefront II",api:"DX11",cover:"",block:{why:"This game's own anti-aliasing (TAA) can't be turned off."}}]);
     function find(id){for(var i=0;i<S.length;i++)if(S[i].id===id)return S[i]}
     if(o.cmd==="ready"){
       later({ev:"hello",gpu:{dlss:[1,1,0],fsr:[1,1],name:"Stand-in GPU"},build:{hash:"0000000",have:{dlss:true,fsr:true}}},10);
@@ -362,6 +391,7 @@
       if(fail)later({ev:"done",id:o.id,ok:false,why:"A file in the game's folder is in use.",todo:"Close the game and its launcher, then try again. Everything was put back the way it was."},1300);
       else{if(o.cmd==="install")g.inst={b:"0000000",parts:o.parts};else delete g.inst;
         later({ev:"done",id:o.id,ok:true,game:JSON.parse(JSON.stringify(g))},2300)}
+    }else if(o.cmd==="openfolder"){
     }else if(o.cmd==="bug"){later({ev:"bugdone",ok:true,id:"NA-"+Math.random().toString(36).slice(2,6).toUpperCase()},600)}
     else if(o.cmd==="savereport"){later({ev:"report",path:"Documents\\NeuralAlias-install-report.txt"},100)}
   }
