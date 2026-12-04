@@ -1,0 +1,87 @@
+// What the desktop installer knows about one game, and how it gets there from files on disk.
+// Nothing here names a game: facts come from the game's own folder, and anything learned from our own tests
+// lives in the catalog file (data), keyed by the launcher's own id for the game.
+#pragma once
+#include "json.hpp"
+
+#include <filesystem>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace na::installer {
+
+namespace fs = std::filesystem;
+
+// ---- launcher files -------------------------------------------------------------------------------------------
+// Valve's text format (libraryfolders.vdf, appmanifest_*.acf): quoted keys with a quoted value or a { block }.
+struct Vdf {
+    std::string value;
+    std::vector<std::pair<std::string, Vdf>> kids;
+    const Vdf* get(std::string_view key) const; // key match ignores case, as Steam does
+    std::string str(std::string_view key) const;
+};
+bool parse_vdf(std::string_view text, Vdf& out);
+
+struct LauncherGame {
+    std::string id;        // e.g. "steam:476600", "epic:<name>", "folder:<path>"
+    std::string name;
+    fs::path root;         // the game's install folder
+    std::string exe_hint;  // the launcher's own idea of the program, relative to root; may be empty
+    fs::path cover;        // a cover picture on disk; may be empty
+    bool xbox = false;     // Xbox app game in a protected Windows folder
+};
+// Library folders named by Steam's libraryfolders.vdf text (the Steam folder itself is added by the caller).
+std::vector<fs::path> steam_library_folders(std::string_view libraryfolders_vdf);
+// One game from an appmanifest_*.acf text; false for anything that is not an installed game entry.
+bool steam_game_from_manifest(std::string_view acf, const fs::path& steamapps, LauncherGame& out);
+// Steam keeps covers in appcache/librarycache, in a layout that has changed over the years.
+fs::path steam_cover(const fs::path& steam_root, std::string_view appid);
+
+// ---- the catalog: what our own tests have shown, as data ------------------------------------------------------
+struct CatalogEntry {
+    std::string exe;                      // which program to sit beside, when the folder holds several
+    std::vector<std::string> also_close;  // other programs of the same game that must be closed too
+    std::string verdict;                  // "ok" = confirmed on a real run, "no" = cannot work, "" = not tried
+    std::string forced_aa;                // the game's own anti-aliasing that cannot be turned off, e.g. "TAA"
+    std::string note;                     // a short caveat shown under the bar
+};
+struct Catalog {
+    std::map<std::string, CatalogEntry> games;
+    std::vector<std::string> anticheat_names;  // file or folder names that mean anti-cheat is present
+    std::vector<std::string> addon_names;      // words found inside another add-on's dxgi.dll / d3d11.dll
+    std::string min_nvidia_driver;             // "" = unknown: the driver note is always shown
+};
+bool load_catalog(std::string_view json_text, Catalog& out);
+
+// ---- one game's folder ----------------------------------------------------------------------------------------
+struct Facts {
+    bool found = false;      // a game program was found
+    fs::path dir;            // the folder that program sits in
+    std::string exe;         // its file name
+    int bits = 0;
+    bool dx9 = false, dx11 = false, dx12 = false, other_api = false;
+    std::string anticheat;   // the name that was found, "" when none
+    std::string foreign;     // another add-on already using our file's place ("" when none)
+    bool installed = false;  // NeuralAlias is beside the program
+    std::string build;       // its build, 7 characters, "" when unknown
+    std::vector<std::string> parts; // "dlss", "fsr"
+    fs::path record;         // the installation record, empty when none survives
+};
+Facts inspect(const LauncherGame& game, const Catalog& catalog);
+
+// What this installer carries.
+struct Build {
+    std::string hash;   // 7 characters
+    bool dlss = false, fsr = false, dx11 = false, dx12 = false, x86 = false;
+};
+Build read_build(std::string_view package_json);
+
+// The game as the window wants it (one JSON object). `cover_url` is where the window can load the cover from.
+std::string game_json(const LauncherGame& game, const Facts& facts, const Catalog& catalog, const Build& build, std::string_view cover_url);
+// "steam:476600" -> "steam-476600": the name of this game's record folder.
+std::string label_for(std::string_view id);
+// Lower case, ASCII only (file names and library names).
+std::string lower(std::string_view text);
+
+} // namespace na::installer

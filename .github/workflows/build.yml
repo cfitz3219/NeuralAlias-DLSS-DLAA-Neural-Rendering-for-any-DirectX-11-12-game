@@ -145,6 +145,41 @@ jobs:
           $ok = (Select-String -Path deploy-log.txt -Pattern '^ok ').Count
           Write-Output "::notice::deploy-sl-proxy tests: $ok checks ok, $($fails.Count) failed"
           exit $code
+      - name: Desktop installer, install step self-test (made-up game folder; install, check, uninstall, check)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\installer\engine\na-engine.selftest.ps1 *> installer-selftest.txt
+          $code = $LASTEXITCODE
+          Get-Content installer-selftest.txt
+          Select-String -Path installer-selftest.txt -Pattern '^FAIL ' | ForEach-Object { Write-Output "::error::installer self-test: $($_.Line)" }
+          $ok = @(Select-String -Path installer-selftest.txt -Pattern '^ok ').Count
+          Write-Output "::notice::installer install-step self-test: $ok checks ok, exit code $code"
+          # Report a Bug: the report and its zip are built, nothing is sent.
+          Set-Content -Path words.txt -Value 'self-test words'
+          powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\installer\engine\na-bug-report.ps1 -MessageFile words.txt -ResultFile bug-result.json -DataRoot "$env:RUNNER_TEMP\na-bug" -DryRun *> bug-selftest.txt
+          $bug = $LASTEXITCODE
+          Get-Content bug-selftest.txt
+          if ($bug -ne 0) { Get-Content bug-selftest.txt | Select-Object -Last 6 | ForEach-Object { Write-Output "::error::installer bug-report dry run: $_" } }
+          Write-Output "::notice::installer bug-report dry run exit code $bug"
+          if ($code -ne 0 -or $bug -ne 0) { exit 1 }
+      - name: Desktop installer program was built with its window files
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build -Recurse -Filter NeuralAliasInstaller.exe | Select-Object -First 1
+          if (-not $exe) { Write-Output '::error::NeuralAliasInstaller.exe was not built (see the configure output for the WebView2 fetch)'; exit 1 }
+          foreach ($n in 'ui/index.html', 'ui/app.js', 'ui/style.css', 'ui/fonts/Poise-Light.woff2', 'engine/na-engine.ps1', 'catalog.json') {
+            if (-not (Test-Path (Join-Path $exe.DirectoryName $n))) { Write-Output "::error::missing beside the installer: $n"; exit 1 }
+          }
+          Write-Output "::notice::NeuralAliasInstaller.exe $($exe.Length) bytes at $($exe.FullName)"
+          "INSTALLER_DIR=$($exe.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
+      - name: Keep the desktop installer (program and window files, no NVIDIA or AMD files)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-installer
+          path: ${{ env.INSTALLER_DIR }}
+          if-no-files-found: warn
       - name: Report failing tests as annotations
         if: failure()
         shell: pwsh

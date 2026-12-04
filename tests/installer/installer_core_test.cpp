@@ -1,0 +1,221 @@
+// The desktop installer's library logic, on made-up game folders: reading launcher files, picking the game's
+// program, telling DirectX 11 from 12, finding our own install and another add-on, and the bar's colour.
+#include "json.hpp"
+#include "library.hpp"
+#include "pe.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace na;
+using namespace na::installer;
+
+static int g_failed = 0;
+#define CHECK(x) do { if (!(x)) { std::printf("FAILED line %d: %s\n", __LINE__, #x); ++g_failed; } } while (0)
+
+static void put(std::string& b, size_t at, uint32_t v, int bytes) { for (int i = 0; i < bytes; ++i) b[at + i] = char((v >> (8 * i)) & 0xFF); }
+// A smallest-possible 64-bit program file that asks for the given libraries (normal imports) and, optionally,
+// one more as a delay-loaded import. `pad` grows the file, since the installer picks the largest program.
+static void write_pe(const fs::path& file, const std::vector<std::string>& imports, const std::string& delayed = {}, size_t pad = 200 * 1024, uint16_t machine = 0x8664, const std::string& extra = {})
+{
+    std::string b(0x400, '\0');
+    b[0] = 'M'; b[1] = 'Z';
+    put(b, 0x3c, 0x80, 4);
+    std::memcpy(&b[0x80], "PE\0\0", 4);
+    put(b, 0x84, machine, 2);
+    put(b, 0x86, 1, 2);        // one section
+    put(b, 0x94, 240, 2);      // optional header size (PE32+)
+    const size_t opt = 0x98;
+    put(b, opt, 0x20b, 2);
+    put(b, opt + 108, 16, 4);  // number of directories
+    const size_t dirs = opt + 112;
+    const size_t sect = opt + 240;
+    const uint32_t va = 0x1000, raw = 0x400;
+    std::string body(0x800, '\0');
+    size_t names = 0x400;
+    size_t at = 0;
+    for (const std::string& n : imports) {
+        put(body, at + 12, uint32_t(va + names), 4);
+        put(body, at + 16, 1, 4);
+        std::memcpy(&body[names], n.c_str(), n.size());
+        names += n.size() + 1;
+        at += 20;
+    }
+    put(b, dirs + 8, va, 4); put(b, dirs + 12, uint32_t(at + 20), 4);
+    if (!delayed.empty()) {
+        const size_t d = 0x300;
+        put(body, d, 1, 4);
+        put(body, d + 4, uint32_t(va + names), 4);
+        std::memcpy(&body[names], delayed.c_str(), delayed.size());
+        put(b, dirs + 13 * 8, uint32_t(va + d), 4); put(b, dirs + 13 * 8 + 4, 64, 4);
+    }
+    std::memcpy(&b[sect], ".rdata\0\0", 8);
+    put(b, sect + 8, uint32_t(body.size()), 4); put(b, sect + 12, va, 4); put(b, sect + 16, uint32_t(body.size()), 4); put(b, sect + 20, raw, 4);
+    fs::create_directories(file.parent_path());
+    std::ofstream out(file, std::ios::binary);
+    out << b << body << extra << std::string(pad, 'x');
+}
+static void write_text(const fs::path& file, const std::string& text)
+{
+    fs::create_directories(file.parent_path());
+    std::ofstream(file, std::ios::binary) << text;
+}
+
+int main()
+{
+    const fs::path tmp = fs::temp_directory_path() / "na-installer-core-test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+
+    // JSON
+    {
+        json::Value v;
+        CHECK(json::parse("\xEF\xBB\xBF{ \"a\": [1, true, null, \"x\\u00e9\\n\"], \"b\": {\"c\": \"d\"} }", v));
+        CHECK(v.get("a") && v.get("a")->a.size() == 4 && v.get("a")->a[3].s == "x\xC3\xA9\n");
+        CHECK(v.get("b")->str("c") == "d");
+        CHECK(!json::parse("{\"a\":", v));
+        CHECK(json::quote("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\"");
+    }
+    // Steam's files
+    {
+        const char* lib = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"apps\" { \"10\" \"1\" }\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}\n";
+        const auto folders = steam_library_folders(lib);
+        CHECK(folders.size() == 2);
+        if (folders.size() == 2) CHECK(folders[1].u8string() == fs::u8path("D:\\SteamLibrary").u8string());
+        LauncherGame g;
+        CHECK(steam_game_from_manifest("\"AppState\"\n{\n\t\"appid\"\t\t\"476600\"\n\t\"name\"\t\t\"Some Game\"\n\t\"installdir\"\t\t\"Some Game Dir\"\n}\n", tmp / "steamapps", g));
+        CHECK(g.id == "steam:476600" && g.name == "Some Game" && g.root == tmp / "steamapps" / "common" / "Some Game Dir");
+        CHECK(!steam_game_from_manifest("\"AppState\" { \"appid\" \"1\" }", tmp, g));
+        write_text(tmp / "steam" / "appcache" / "librarycache" / "42" / "abcdef" / "library_600x900.jpg", "jpg");
+        CHECK(steam_cover(tmp / "steam", "42").filename() == "library_600x900.jpg");
+        CHECK(steam_cover(tmp / "steam", "43").empty());
+    }
+    // Program files
+    {
+        write_pe(tmp / "pe" / "a.exe", { "KERNEL32.dll", "d3d11.dll" }, "D3D12.dll");
+        const pe::Info info = pe::read(tmp / "pe" / "a.exe");
+        CHECK(info.ok && info.bits == 64);
+        CHECK(info.imports_any("d3d11.dll") && info.imports_any("d3d12.dll") && info.imports_any("kernel32.dll"));
+        write_pe(tmp / "pe" / "b.exe", { "d3d9.dll" }, {}, 1000, 0x014c);
+        CHECK(pe::read(tmp / "pe" / "b.exe").bits == 32);
+        write_text(tmp / "pe" / "c.exe", "not a program");
+        CHECK(!pe::read(tmp / "pe" / "c.exe").ok);
+    }
+
+    Catalog cat;
+    CHECK(load_catalog("{\"games\":{\"t:known\":{\"verdict\":\"ok\"},\"t:taa\":{\"verdict\":\"no\",\"forced_aa\":\"TAA\"},\"t:pick\":{\"exe\":\"second.exe\",\"verdict\":\"ok\",\"note\":\"Campaign only.\"}},"
+                       "\"anticheat_names\":[\"EasyAntiCheat\"],\"addon_names\":[\"ReShade\"]}", cat));
+    Build build = read_build("{\"source_commit\":\"0123456789abcdef\",\"files\":[{\"name\":\"dx11\\\\NeuralAliasDXGI.dll\"},{\"name\":\"dx12/NeuralAliasDXGI.dll\"},{\"name\":\"nvngx_dlss.dll\"},{\"name\":\"fsr316/amd_fidelityfx_upscaler_dx12.dll\"}]}");
+    CHECK(build.hash == "0123456" && build.dlss && build.fsr && build.dx11 && build.dx12 && !build.x86);
+
+    const auto game = [&](const char* id, const char* folder) { LauncherGame g; g.id = id; g.name = folder; g.root = tmp / "games" / folder; return g; };
+
+    // The largest program that asks for DirectX is the game; a bigger set-up program is not.
+    {
+        const LauncherGame g = game("t:known", "plain");
+        write_pe(g.root / "bin" / "game.exe", { "d3d11.dll", "dxgi.dll" }, {}, 400 * 1024);
+        write_pe(g.root / "bin" / "small.exe", { "d3d11.dll" }, {}, 200 * 1024);
+        write_pe(g.root / "setup_big.exe", { "d3d11.dll" }, {}, 900 * 1024);
+        write_pe(g.root / "tool.exe", { "kernel32.dll" }, {}, 800 * 1024);
+        const Facts f = inspect(g, cat);
+        CHECK(f.found && f.exe == "game.exe" && f.dir == g.root / "bin" && f.bits == 64 && f.dx11 && !f.dx12 && !f.installed && f.foreign.empty());
+        const std::string j = game_json(g, f, cat, build, "covers/x.jpg");
+        json::Value v;
+        CHECK(json::parse(j, v));
+        CHECK(v.str("api") == "DX11" && !v.has("block") && !v.has("cav") && !v.has("inst") && v.str("cover") == "covers/x.jpg");
+    }
+    // DirectX 12 through a delay-loaded import; never tried = yellow.
+    {
+        const LauncherGame g = game("t:new", "twelve");
+        write_pe(g.root / "g12.exe", { "d3d11.dll" }, "d3d12.dll");
+        const Facts f = inspect(g, cat);
+        json::Value v;
+        CHECK(f.dx11 && f.dx12 && json::parse(game_json(g, f, cat, build, ""), v));
+        CHECK(v.str("api") == "DX11/12" && v.get("cav") && v.get("cav")->str("why") == "Not tried yet on this game.");
+    }
+    // The renderer sits in a library beside the program.
+    {
+        const LauncherGame g = game("t:new", "engine-lib");
+        write_pe(g.root / "player.exe", { "kernel32.dll" });
+        write_pe(g.root / "Renderer.dll", { "d3d11.dll" }, {}, 600 * 1024);
+        const Facts f = inspect(g, cat);
+        CHECK(f.found && f.exe == "player.exe" && f.dx11);
+    }
+    // The catalog names which program; its note shows as a caveat.
+    {
+        const LauncherGame g = game("t:pick", "two-programs");
+        write_pe(g.root / "first.exe", { "d3d11.dll" }, {}, 900 * 1024);
+        write_pe(g.root / "second.exe", { "d3d11.dll" }, {}, 300 * 1024);
+        const Facts f = inspect(g, cat);
+        json::Value v;
+        CHECK(f.exe == "second.exe" && json::parse(game_json(g, f, cat, build, ""), v));
+        CHECK(v.get("cav") && v.get("cav")->str("why") == "Campaign only.");
+    }
+    // Anti-cheat on disk is a warning; forced anti-aliasing, another add-on, 32-bit and DirectX 9 are refusals.
+    {
+        LauncherGame g = game("t:known", "anticheat");
+        write_pe(g.root / "ac.exe", { "d3d12.dll" });
+        write_text(g.root / "EasyAntiCheat" / "x.bin", "x");
+        json::Value v;
+        Facts f = inspect(g, cat);
+        CHECK(!f.anticheat.empty() && json::parse(game_json(g, f, cat, build, ""), v) && v.get("cav") && !v.has("block"));
+
+        g = game("t:taa", "taa");
+        write_pe(g.root / "t.exe", { "d3d11.dll" });
+        f = inspect(g, cat);
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("block") && v.get("block")->str("why") == "This game's own anti-aliasing (TAA) can't be turned off.");
+
+        g = game("t:known", "reshade");
+        write_pe(g.root / "r.exe", { "d3d11.dll" });
+        write_pe(g.root / "dxgi.dll", { "kernel32.dll" }, {}, 1000, 0x8664, "ReShade");
+        f = inspect(g, cat);
+        CHECK(f.foreign == "ReShade" && !f.installed && json::parse(game_json(g, f, cat, build, ""), v) && v.get("block"));
+
+        g = game("t:known", "old32");
+        write_pe(g.root / "o.exe", { "d3d11.dll" }, {}, 200 * 1024, 0x014c);
+        f = inspect(g, cat);
+        CHECK(f.bits == 32 && json::parse(game_json(g, f, cat, build, ""), v) && v.get("block"));
+
+        g = game("t:known", "nine");
+        write_pe(g.root / "n.exe", { "d3d9.dll" });
+        f = inspect(g, cat);
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("block") && v.str("api") == "DX9");
+
+        g = game("t:known", "xbox");
+        g.xbox = true;
+        write_pe(g.root / "x.exe", { "d3d12.dll" });
+        f = inspect(g, cat);
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("block"));
+    }
+    // Our own install is found from our file in the folder, with its build, parts and record.
+    {
+        const LauncherGame g = game("t:known", "installed");
+        write_pe(g.root / "bin" / "main.exe", { "d3d11.dll" }, {}, 300 * 1024);
+        write_pe(g.root / "bin" / "other.exe", { "d3d11.dll" }, {}, 900 * 1024);
+        std::string wide;
+        for (const char c : std::string("NeuralAliasHost.ini")) { wide += c; wide += '\0'; }
+        write_pe(g.root / "bin" / "dxgi.dll", { "kernel32.dll" }, {}, 1000, 0x8664, wide);
+        const fs::path rec = tmp / "runs" / "t-known";
+        write_text(rec / "manifest.json", "{\"sourceCommit\":\"abcdef0123\",\"files\":[{\"path\":\"X\\\\bin\\\\dxgi.dll\"},{\"path\":\"X\\\\bin\\\\NeuralAlias-DLSS\\\\nvngx_dlss.dll\"},{\"path\":\"X\\\\bin\\\\fsr316\\\\a.dll\"}]}");
+        write_text(g.root / "bin" / "NeuralAliasHost.ini", "[host]\r\nbuild_commit=abcdef0123456\r\nexecutable=main.exe\r\nstartup_log=" + (rec / "startup.log").u8string() + "\r\n");
+        Facts f = inspect(g, cat);
+        CHECK(f.installed && f.exe == "main.exe" && f.build == "abcdef0" && f.record == rec / "manifest.json" && f.parts.size() == 2 && f.foreign.empty());
+        json::Value v;
+        CHECK(json::parse(game_json(g, f, cat, build, ""), v) && v.get("inst") && v.get("inst")->str("b") == "abcdef0" && v.get("inst")->get("parts")->a.size() == 2);
+        // an uninstalled record no longer counts as the record, but our file in the folder still counts as installed
+        write_text(rec / "manifest.json", "{\"restoredUtc\":\"x\",\"files\":[]}");
+        f = inspect(g, cat);
+        CHECK(f.installed && f.record.empty());
+    }
+    CHECK(label_for("steam:476600") == "steam-476600" && label_for("folder:C:\\Games\\My Game!") == "folder-C-Games-My-Game");
+
+    fs::remove_all(tmp, ec);
+    if (g_failed) { std::printf("%d check(s) failed\n", g_failed); return 1; }
+    std::printf("installer core: all checks passed\n");
+    return 0;
+}

@@ -44,3 +44,7 @@ Fetched at configure time by `cmake/rmlui.cmake`, built from source as static li
 ### Optional NVRHI backend
 
 Pinned MIT NVRHI and Microsoft DirectX-Headers are fetched at configure time by cmake/nvrhi.cmake. Pins and redistribution licences are preserved in third_party/nvrhi. Runtime off by default; no restricted NVIDIA SDK/model content is vendored.
+
+### Microsoft WebView2 SDK (desktop installer window)
+
+`installer/CMakeLists.txt` fetches the `Microsoft.Web.WebView2` package (version 1.0.2903.40, pinned by SHA-256) from nuget.org at configure time for its header and small static loader. Microsoft's BSD-style licence; nothing from it is committed. The window is drawn by the WebView2 Runtime that ships with Windows 11.

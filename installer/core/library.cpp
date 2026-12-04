@@ -1,0 +1,434 @@
+#include "library.hpp"
+
+#include "pe.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
+namespace na::installer {
+
+std::string lower(std::string_view text)
+{
+    std::string out(text);
+    for (char& c : out) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return out;
+}
+static bool contains(std::string_view hay, std::string_view needle) { return hay.find(needle) != std::string_view::npos; }
+static std::string u8(const fs::path& p)
+{
+    const auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
+static fs::path from_u8(std::string_view s) { return fs::u8path(s.begin(), s.end()); }
+
+// ---- Valve text format ----------------------------------------------------------------------------------------
+const Vdf* Vdf::get(std::string_view key) const
+{
+    const std::string want = lower(key);
+    for (const auto& kv : kids) if (lower(kv.first) == want) return &kv.second;
+    return nullptr;
+}
+std::string Vdf::str(std::string_view key) const
+{
+    const Vdf* v = get(key);
+    return v ? v->value : std::string();
+}
+namespace {
+struct VdfReader {
+    std::string_view t;
+    size_t i = 0;
+    void skip()
+    {
+        for (;;) {
+            while (i < t.size() && (unsigned char)t[i] <= ' ') ++i;
+            if (i + 1 < t.size() && t[i] == '/' && t[i + 1] == '/') { while (i < t.size() && t[i] != '\n') ++i; continue; }
+            return;
+        }
+    }
+    bool token(std::string& out)
+    {
+        skip();
+        if (i >= t.size() || t[i] != '"') return false;
+        ++i;
+        while (i < t.size() && t[i] != '"') {
+            if (t[i] == '\\' && i + 1 < t.size()) { ++i; out += t[i] == 'n' ? '\n' : t[i] == 't' ? '\t' : t[i]; }
+            else out += t[i];
+            ++i;
+        }
+        if (i >= t.size()) return false;
+        ++i;
+        return true;
+    }
+    bool block(Vdf& node, int depth)
+    {
+        for (;;) {
+            skip();
+            if (i >= t.size()) return depth == 0;
+            if (t[i] == '}') { ++i; return depth > 0; }
+            std::string key;
+            if (!token(key)) return false;
+            skip();
+            Vdf child;
+            if (i < t.size() && t[i] == '{') { ++i; if (depth > 32 || !block(child, depth + 1)) return false; }
+            else if (!token(child.value)) return false;
+            node.kids.emplace_back(std::move(key), std::move(child));
+        }
+    }
+};
+} // namespace
+bool parse_vdf(std::string_view text, Vdf& out)
+{
+    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF) text.remove_prefix(3);
+    out = Vdf{};
+    VdfReader r{ text };
+    return r.block(out, 0);
+}
+
+std::vector<fs::path> steam_library_folders(std::string_view text)
+{
+    std::vector<fs::path> out;
+    Vdf root;
+    if (!parse_vdf(text, root)) return out;
+    const Vdf* folders = root.get("libraryfolders");
+    if (!folders) folders = root.get("LibraryFolders");
+    if (!folders) return out;
+    for (const auto& kv : folders->kids) {
+        std::string path = kv.second.kids.empty() ? kv.second.value : kv.second.str("path"); // old files list the path as the value
+        if (path.empty() || (kv.second.kids.empty() && kv.first.find_first_not_of("0123456789") != std::string::npos)) continue;
+        out.push_back(from_u8(path));
+    }
+    return out;
+}
+
+bool steam_game_from_manifest(std::string_view acf, const fs::path& steamapps, LauncherGame& out)
+{
+    Vdf root;
+    if (!parse_vdf(acf, root)) return false;
+    const Vdf* app = root.get("AppState");
+    if (!app) return false;
+    const std::string id = app->str("appid"), name = app->str("name"), dir = app->str("installdir");
+    if (id.empty() || name.empty() || dir.empty()) return false;
+    out = LauncherGame{};
+    out.id = "steam:" + id;
+    out.name = name;
+    out.root = steamapps / "common" / from_u8(dir);
+    return true;
+}
+
+fs::path steam_cover(const fs::path& steam_root, std::string_view appid)
+{
+    std::error_code ec;
+    const fs::path cache = steam_root / "appcache" / "librarycache";
+    const std::string id(appid);
+    const char* names[] = { "library_600x900.jpg", "library_capsule.jpg", "library_600x900_2x.jpg" };
+    const fs::path flat = cache / (id + "_library_600x900.jpg");
+    if (fs::is_regular_file(flat, ec)) return flat;
+    const fs::path dir = cache / id;
+    if (!fs::is_directory(dir, ec)) return {};
+    for (const char* n : names) if (fs::is_regular_file(dir / n, ec)) return dir / n;
+    for (const auto& sub : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+        if (!sub.is_directory(ec)) continue;
+        for (const char* n : names) if (fs::is_regular_file(sub.path() / n, ec)) return sub.path() / n;
+    }
+    return {};
+}
+
+// ---- catalog --------------------------------------------------------------------------------------------------
+static std::vector<std::string> strings(const json::Value* v, bool lower_case)
+{
+    std::vector<std::string> out;
+    if (v && v->type == json::Value::Arr)
+        for (const auto& e : v->a) if (e.type == json::Value::Str && !e.s.empty()) out.push_back(lower_case ? lower(e.s) : e.s);
+    return out;
+}
+bool load_catalog(std::string_view text, Catalog& out)
+{
+    json::Value root;
+    out = Catalog{};
+    if (!json::parse(text, root) || root.type != json::Value::Obj) return false;
+    if (const json::Value* games = root.get("games"); games && games->type == json::Value::Obj) {
+        for (const auto& kv : games->o) {
+            CatalogEntry e;
+            e.exe = kv.second.str("exe");
+            e.also_close = strings(kv.second.get("also_close"), false);
+            e.verdict = kv.second.str("verdict");
+            e.forced_aa = kv.second.str("forced_aa");
+            e.note = kv.second.str("note");
+            out.games[kv.first] = std::move(e);
+        }
+    }
+    out.anticheat_names = strings(root.get("anticheat_names"), true);
+    out.addon_names = strings(root.get("addon_names"), false);
+    out.min_nvidia_driver = root.str("min_nvidia_driver");
+    return true;
+}
+
+// ---- one game's folder ----------------------------------------------------------------------------------------
+namespace {
+// Programs that sit in game folders and are not the game: set-up, crash reporting, launchers, redistributables.
+const char* const kHelperWords[] = { "unins", "setup", "install", "crash", "redist", "vcredist", "vc_redist", "dxsetup", "dxwebsetup",
+    "dotnet", "updater", "helper", "launcher", "anticheat", "battleye", "beservice", "touchup", "activation", "cleanup",
+    "subprocess", "bootstrapper", "prereq" };
+bool helper_name(const std::string& stem)
+{
+    for (const char* w : kHelperWords) if (contains(stem, w)) return true;
+    return false;
+}
+void note_apis(const pe::Info& info, Facts& f)
+{
+    for (const std::string& n : info.imports) {
+        if (n == "d3d11.dll") f.dx11 = true;
+        else if (n == "d3d12.dll") f.dx12 = true;
+        else if (n == "d3d9.dll" || n == "d3d8.dll" || n == "ddraw.dll") f.dx9 = true;
+        else if (n == "vulkan-1.dll" || n == "opengl32.dll") f.other_api = true;
+    }
+}
+std::string ini_value(const std::string& text, std::string_view key)
+{
+    const std::string want = std::string(key) + "=";
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string_view line(text.data() + at, end - at);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.remove_suffix(1);
+        if (line.size() >= want.size() && line.substr(0, want.size()) == want) return std::string(line.substr(want.size()));
+        at = end + 1;
+    }
+    return {};
+}
+// The record PowerShell wrote may be UTF-8 or Windows wide text; names in it are plain ASCII either way.
+std::string narrow(std::string data)
+{
+    if (data.size() >= 2 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xFE) {
+        std::string out;
+        for (size_t i = 2; i + 1 < data.size(); i += 2) out += data[i + 1] ? '?' : data[i];
+        return out;
+    }
+    return data;
+}
+const char* const kOursMarker = "NeuralAliasHost.ini";
+
+struct Candidate { fs::path path; uintmax_t size = 0; int depth = 0; };
+
+void read_install(Facts& f)
+{
+    std::error_code ec;
+    const fs::path dll = f.dir / "dxgi.dll";
+    if (!fs::is_regular_file(dll, ec) || !pe::contains_text(dll, kOursMarker)) return;
+    f.installed = true;
+    const std::string ini = pe::slurp(f.dir / "NeuralAliasHost.ini", 1u << 20);
+    const std::string commit = ini_value(ini, "build_commit");
+    f.build = commit.substr(0, std::min<size_t>(7, commit.size()));
+    const std::string startup = ini_value(ini, "startup_log");
+    json::Value record;
+    bool have_record = false;
+    if (!startup.empty()) {
+        const fs::path manifest = from_u8(startup).parent_path() / "manifest.json";
+        if (fs::is_regular_file(manifest, ec) && json::parse(narrow(pe::slurp(manifest, 8u << 20)), record) && !record.has("restoredUtc")) {
+            f.record = manifest;
+            have_record = true;
+            if (f.build.empty()) { const std::string c = record.str("sourceCommit"); f.build = c.substr(0, std::min<size_t>(7, c.size())); }
+        }
+    }
+    bool dlss = false, fsr = false;
+    const std::string listed = ini_value(ini, "installed_parts");
+    if (!listed.empty()) { dlss = contains(listed, "dlss"); fsr = contains(listed, "fsr"); }
+    else if (have_record) {
+        if (const json::Value* files = record.get("files"); files && files->type == json::Value::Arr)
+            for (const auto& file : files->a) {
+                const std::string p = lower(file.str("path"));
+                if (contains(p, "nvngx_dlss.dll")) dlss = true;
+                if (contains(p, "fsr316")) fsr = true;
+            }
+    } else {
+        dlss = fs::exists(f.dir / "NeuralAlias-DLSS" / "nvngx_dlss.dll", ec) || fs::exists(f.dir / "nvngx_dlss.dll", ec);
+        fsr = fs::is_directory(f.dir / "fsr316", ec);
+    }
+    if (dlss) f.parts.push_back("dlss");
+    if (fsr) f.parts.push_back("fsr");
+    if (f.parts.empty()) f.parts.push_back("dlss");
+}
+} // namespace
+
+Facts inspect(const LauncherGame& game, const Catalog& catalog)
+{
+    Facts f;
+    std::error_code ec;
+    if (!fs::is_directory(game.root, ec)) return f;
+    const auto entry = catalog.games.find(game.id);
+    const std::string wanted = lower(entry != catalog.games.end() && !entry->second.exe.empty() ? entry->second.exe : game.exe_hint);
+
+    std::vector<Candidate> exes;
+    fs::path ours_dir;
+    size_t seen = 0;
+    for (auto it = fs::recursive_directory_iterator(game.root, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (++seen > 20000) break;
+        const std::string name = lower(u8(it->path().filename()));
+        if (it->is_directory(ec)) {
+            if (it.depth() >= 4 || name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || (name == "engine" && it.depth() == 0)) it.disable_recursion_pending();
+            for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+        if (name == "neuralaliashost.ini" && ours_dir.empty()) ours_dir = it->path().parent_path();
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
+            Candidate c;
+            c.path = it->path();
+            c.size = it->file_size(ec);
+            c.depth = it.depth();
+            exes.push_back(std::move(c));
+        }
+    }
+
+    // Which program is the game: the catalog's or the launcher's own answer first; then a program NeuralAlias is
+    // already beside; otherwise the largest program that asks Windows for DirectX, and failing that the largest.
+    const Candidate* pick = nullptr;
+    if (!wanted.empty()) {
+        const std::string leaf = lower(u8(from_u8(wanted).filename()));
+        for (const Candidate& c : exes) if (lower(u8(c.path.filename())) == leaf) { pick = &c; break; }
+    }
+    if (!pick && !ours_dir.empty()) {
+        const std::string named = lower(ini_value(pe::slurp(ours_dir / "NeuralAliasHost.ini", 1u << 20), "executable"));
+        for (const Candidate& c : exes) if (c.path.parent_path() == ours_dir && (named.empty() || lower(u8(c.path.filename())) == named)) { pick = &c; break; }
+        if (!pick) for (const Candidate& c : exes) if (c.path.parent_path() == ours_dir) { pick = &c; break; }
+    }
+    pe::Info picked_info;
+    if (!pick) {
+        std::sort(exes.begin(), exes.end(), [](const Candidate& a, const Candidate& b) { return a.size > b.size; });
+        const Candidate* largest = nullptr;
+        int looked = 0;
+        for (const Candidate& c : exes) {
+            if (c.size < 150 * 1024 || helper_name(lower(u8(c.path.stem())))) continue;
+            if (!largest) largest = &c;
+            if (++looked > 12) break;
+            const pe::Info info = pe::read(c.path);
+            if (!info.ok) continue;
+            if (info.imports_any("d3d11.dll") || info.imports_any("d3d12.dll") || info.imports_any("dxgi.dll") || info.imports_any("d3d9.dll")) { pick = &c; picked_info = info; break; }
+        }
+        if (!pick) pick = largest;
+    }
+    if (!pick) return f;
+
+    f.found = true;
+    f.dir = pick->path.parent_path();
+    f.exe = u8(pick->path.filename());
+    if (!picked_info.ok) picked_info = pe::read(pick->path);
+    f.bits = picked_info.bits;
+    note_apis(picked_info, f);
+    // Engines often keep the renderer in a library beside the program: read those too when the program names no DirectX.
+    if (!f.dx11 && !f.dx12) {
+        int looked = 0;
+        for (const auto& e : fs::directory_iterator(f.dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string name = lower(u8(e.path().filename()));
+            if (name.size() < 5 || name.compare(name.size() - 4, 4, ".dll") != 0 || name == "dxgi.dll" || name == "d3d11.dll") continue;
+            if (e.file_size(ec) < 512 * 1024) continue;
+            if (++looked > 60) break;
+            note_apis(pe::read(e.path()), f);
+        }
+    }
+
+    read_install(f);
+    if (!f.installed) {
+        for (const char* n : { "dxgi.dll", "d3d11.dll" }) {
+            const fs::path other = f.dir / n;
+            if (!fs::is_regular_file(other, ec)) continue;
+            f.foreign = "Another add-on";
+            const std::string data = pe::slurp(other, 64u << 20);
+            for (const std::string& word : catalog.addon_names) {
+                std::string wide;
+                for (const char c : word) { wide += c; wide += '\0'; }
+                if (data.find(word) != std::string::npos || data.find(wide) != std::string::npos) { f.foreign = word; break; }
+            }
+            break;
+        }
+    }
+    return f;
+}
+
+Build read_build(std::string_view package_json)
+{
+    Build b;
+    json::Value root;
+    if (!json::parse(package_json, root)) return b;
+    const std::string commit = root.str("source_commit");
+    b.hash = commit.substr(0, std::min<size_t>(7, commit.size()));
+    if (const json::Value* files = root.get("files"); files && files->type == json::Value::Arr) {
+        for (const auto& file : files->a) {
+            std::string n = lower(file.str("name"));
+            std::replace(n.begin(), n.end(), '\\', '/');
+            if (n == "nvngx_dlss.dll") b.dlss = true;
+            else if (n == "fsr316/amd_fidelityfx_upscaler_dx12.dll") b.fsr = true;
+            else if (n == "dx11/neuralaliasdxgi.dll") b.dx11 = true;
+            else if (n == "dx12/neuralaliasdxgi.dll") b.dx12 = true;
+            else if (n == "x86/neuralaliasdxgi.dll") b.x86 = true;
+        }
+    }
+    return b;
+}
+
+std::string label_for(std::string_view id)
+{
+    std::string out;
+    for (const char c : id) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out += c;
+        else if (!out.empty() && out.back() != '-') out += '-';
+        if (out.size() >= 48) break;
+    }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    return out.empty() ? "game" : out;
+}
+
+std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& catalog, const Build& build, std::string_view cover_url)
+{
+    using json::quote;
+    const auto it = catalog.games.find(game.id);
+    const CatalogEntry none;
+    const CatalogEntry& known = it != catalog.games.end() ? it->second : none;
+    std::string api;
+    if (f.dx11 && f.dx12) api = "DX11/12";
+    else if (f.dx12) api = "DX12";
+    else if (f.dx11) api = "DX11";
+    else if (f.dx9) api = "DX9";
+
+    std::string out = "{\"id\":" + quote(game.id) + ",\"n\":" + quote(game.name) + ",\"api\":" + quote(api) + ",\"cover\":" + quote(cover_url);
+    const auto reason = [&](const char* kind, const std::string& why, const std::string& tip) {
+        out += std::string(",\"") + kind + "\":{\"why\":" + quote(why) + (tip.empty() ? "" : ",\"tip\":" + quote(tip)) + "}";
+    };
+    if (f.installed) {
+        out += ",\"inst\":{\"b\":" + quote(f.build) + ",\"parts\":[";
+        for (size_t i = 0; i < f.parts.size(); ++i) out += (i ? "," : "") + quote(f.parts[i]);
+        out += "]}";
+    }
+    // One reason, the first that applies. Red: it cannot be installed. Yellow: it can, with something to know.
+    if (game.xbox)
+        reason("block", "Xbox app games sit in a protected Windows folder.", "This Xbox app game is in a protected Windows folder, so NeuralAlias can't add its file there.");
+    else if (!f.foreign.empty())
+        reason("block", f.foreign + " is already in this game's folder. Remove it first.",
+               "Another add-on (" + f.foreign + ") already uses dxgi.dll in this game's folder. NeuralAlias never replaces it. Remove it first, then press Sync.");
+    else if (known.verdict == "no" && !known.forced_aa.empty())
+        reason("block", "This game's own anti-aliasing (" + known.forced_aa + ") can't be turned off.",
+               "This game's own anti-aliasing (" + known.forced_aa + ") cannot be turned off, and NeuralAlias cannot run on top of it.");
+    else if (known.verdict == "no")
+        reason("block", known.note.empty() ? "NeuralAlias cannot run in this game." : known.note, "");
+    else if (f.bits == 32 && !build.x86)
+        reason("block", "This is a 32-bit game. This build of NeuralAlias is for 64-bit games.", "");
+    else if (!f.dx11 && !f.dx12 && (f.dx9 || f.other_api))
+        reason("block", "This game does not use DirectX 11 or 12.", "");
+    else if ((f.dx12 && !build.dx12) || (!f.dx12 && !build.dx11))
+        reason("block", "This build of NeuralAlias has no program for this kind of game.", "");
+    else if (!f.anticheat.empty())
+        reason("cav", "This game has anti-cheat. Switch it off before you play.",
+               "This game includes anti-cheat. Where the game lets you switch it off, switch it off first. Do not use NeuralAlias in online games protected by anti-cheat.");
+    else if (!known.note.empty())
+        reason("cav", known.note, "");
+    else if (known.verdict != "ok")
+        reason("cav", "Not tried yet on this game.", "");
+    out += "}";
+    return out;
+}
+
+} // namespace na::installer
