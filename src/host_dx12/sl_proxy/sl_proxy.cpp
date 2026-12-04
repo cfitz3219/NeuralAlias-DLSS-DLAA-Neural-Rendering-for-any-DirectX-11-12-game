@@ -148,6 +148,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::overlay::StartCore("ROUTE A",nullptr);
     // In-game menu (Home). [overlay] enabled=0 disables it; scale= and
     // font_body=/font_title= tune size and typeface without a rebuild.
+    na::overlay::SetLookingGlassAvailable(GetPrivateProfileIntW(L"overlay", L"looking_glass", 1, ini) != 0);
     if (GetPrivateProfileIntW(L"overlay", L"enabled", 1, ini) == 1) {
         wchar_t wbuf[64] = {};
         GetPrivateProfileStringW(L"overlay", L"scale", L"1.25", wbuf, 64, ini);

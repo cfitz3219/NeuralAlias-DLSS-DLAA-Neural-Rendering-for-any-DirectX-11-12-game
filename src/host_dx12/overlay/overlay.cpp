@@ -32,6 +32,7 @@
 #include "host_dx12/overlay/menu_textures.hpp"
 #include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
+#include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
@@ -1944,7 +1945,81 @@ struct InputState {
 };
 InputState g_in;
 
+// All photo controls run under g_state.mutex. Each immutable pair stays owned by every
+// frame slot using it, including submissions whose completion could not be signalled.
+constexpr int kLookingGlassToggle = 8100, kLookingGlassPin = 8101, kLookingGlassReview = 8102;
+std::atomic<bool> g_lens_allowed{true}, g_lens_enabled{false};
+struct LensSession {
+    std::shared_ptr<looking_glass::Pair> pair;
+    looking_glass::View view;
+    bool pin = false, review = false, left_down = false, right_down = false;
+    unsigned draws = 0;
+    bool retire_images = false;
+    std::shared_ptr<std::atomic<int>> save;
+    std::string note;
+};
+LensSession& g_lens = *new LensSession;
+void update_menu_backdrop()
+{
+    na::on12::SetMenuBackdropWanted((g_glass_wanted.load() && g_glass_frost.load()) || g_lens_enabled.load());
+}
+void clear_lens_pair()
+{
+    g_lens.retire_images |= bool(g_lens.pair);
+    g_lens.pair.reset();
+    g_lens.pin = g_lens.review = false;
+    g_lens.view = {};
+    g_lens.note.clear();
+    g_lens.save.reset();
+}
+bool picture_effect_on()
+{
+    return na::j2::Configured() ? !na::j2::Paused() : na::settings::Get().enabled.load() != 0;
+}
+bool lens_after_available()
+{
+    if (!picture_effect_on()) return false;
+    if (!na::j2::Configured()) return na::referee::route_a::GetStats().active;
+    if (!na::on12::NativeRoute()) return na::j2::GetStats().active;
+    char status[240]{};
+    return na::native_d3d11::FormatMenuStatus(status,sizeof(status));
+}
+void looking_glass_action(int id)
+{
+    if (!g_lens_allowed.load()) return;
+    if (id == kLookingGlassToggle) {
+        g_lens_enabled.store(!g_lens_enabled.load());
+        clear_lens_pair();
+        update_menu_backdrop();
+    } else if (g_lens_enabled.load()) {
+        if (id == kLookingGlassPin) {
+            if (!picture_effect_on() || (g_lens.pair && lens_after_available())) g_lens.pin = true;
+        } else if (id == kLookingGlassReview && g_lens.pair && g_lens.pair->after) {
+            g_lens.review = true;
+            g_lens.left_down = g_lens.right_down = true;
+        }
+    }
+}
+void add_lens_controls(std::vector<na::glass::DebugItem>& rows, std::string& note)
+{
+    if (!g_lens_allowed.load()) return;
+    const bool enabled = g_lens_enabled.load();
+    rows.push_back({kLookingGlassToggle,"Looking Glass",enabled ? "On" : "Off",enabled,true});
+    if (!enabled) return;
+    const bool on = picture_effect_on();
+    const bool ready = !on || (g_lens.pair && lens_after_available());
+    rows.push_back({kLookingGlassPin,on ? "NeuralAlias ON picture" : "NeuralAlias OFF picture","Pin",false,ready});
+    if (g_lens.pair && g_lens.pair->after) rows.push_back({kLookingGlassReview,"Comparison window","Open",false,true});
+    if (g_lens.save && g_lens.save->load() == 1) note = "Saving the comparison PNG...";
+    else if (g_lens.save && g_lens.save->load() == 2) note = "PNG saved in Pictures / NeuralAlias / game executable.";
+    else if (g_lens.save && g_lens.save->load() == 3) note = "PNG could not be saved. Reopen the comparison to retry.";
+    else if (!g_lens.note.empty()) note = g_lens.note;
+    else note = g_lens.pair ? "Keep the camera still. Enable NeuralAlias, let the image settle, then pin ON."
+                            : "Pause on a detail, switch NeuralAlias off, then pin OFF.";
+}
 struct FrameCtx {
+    std::shared_ptr<looking_glass::Pair> photo_pair;
+    std::shared_ptr<looking_glass::Export> photo_export;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> back_buffer;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
@@ -2672,6 +2747,7 @@ void apply_input(bool just_opened)
 
 void release_buffers_locked()
 {
+    clear_lens_pair();
     for (FrameCtx& f : g_state.frames) f.back_buffer.Reset();
     g_state.buffers_ready = false;
 }
@@ -2932,6 +3008,21 @@ void draw_preferences()
 
 void draw_details_host_rows()
 {
+    if (g_lens_allowed.load()) {
+        std::vector<na::glass::DebugItem> rows;
+        std::string note;
+        add_lens_controls(rows,note);
+        for (const auto& row : rows) {
+            ImGui::PushID(row.id);
+            ImGui::TextUnformatted(row.label.c_str());
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!row.available);
+            if (ImGui::Button(row.button.c_str())) looking_glass_action(row.id);
+            ImGui::EndDisabled();
+            ImGui::PopID();
+        }
+        if (!note.empty()) ImGui::TextWrapped("%s",note.c_str());
+    }
     using namespace na::ui;
     char buf[160];
     na::gputime::Stats gt = na::gputime::GetStats();
@@ -3319,7 +3410,15 @@ bool glass_frame_locked(bool just_opened, bool frost)
     if (na::color::IsHdr(glass_screen_locked(g_state.format))) snapshot.nr_hdr = true;
     {
         na::eventlog::ScopedSource source("panel"); // settings changed by the menu are the user's
-        na::glass::Update(in, snapshot, na::glass::HostActions(&glass_open_full_menu, &glass_close), w, h, scale);
+        add_lens_controls(snapshot.debug_capture,snapshot.debug_note);
+        auto actions = na::glass::HostActions(&glass_open_full_menu, &glass_close);
+        static void (*other_debug)(int) = nullptr;
+        other_debug = actions.debug;
+        actions.debug = [](int id) {
+            if (id >= kLookingGlassToggle && id <= kLookingGlassReview) looking_glass_action(id);
+            else if (other_debug) other_debug(id);
+        };
+        na::glass::Update(in, snapshot, actions, w, h, scale);
         na::settings::WatchChanges();
     }
     return !g_state.glass_full; // handed over: the earlier menu draws from the next frame
@@ -3421,6 +3520,36 @@ bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawDat
     return true;
 }
 
+void save_lens_photo(const std::shared_ptr<looking_glass::Export>& photo, ComPtr<ID3D12Fence> fence, UINT64 value)
+{
+    auto result = std::make_shared<std::atomic<int>>(1);
+    g_lens.save = result;
+    if (!na::background::Submit([photo,fence,value,result] {
+        // Publish failure on every early exit, including exceptions in the file writer.
+        struct Outcome {
+            std::atomic<int>& result;
+            bool saved = false;
+            ~Outcome() { result.store(saved ? 2 : 3); }
+        } outcome{*result};
+        const auto done = [&] {
+            const auto completed = fence->GetCompletedValue();
+            return completed != UINT64_MAX && completed >= value;
+        };
+        if (!done()) {
+            HANDLE event = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if (!event) return;
+            if (SUCCEEDED(fence->SetEventOnCompletion(value,event))) WaitForSingleObject(event,15000);
+            CloseHandle(event);
+            if (!done()) return;
+        }
+        const auto path = looking_glass::SaveInPictures(*photo);
+        if (!path.empty()) {
+            outcome.saved = true;
+            na::eventlog::Emit("looking_glass","saved=\"%ls\"",path.c_str());
+        }
+    })) result->store(3);
+}
+
 void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_opened, ID3D12Resource* frame = nullptr)
 {
     if (just_opened) menu_note("menu_open: render entry\r\n");
@@ -3447,7 +3576,9 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const size_t imgui_slot = (glass ? g_state.glass_draws : g_state.imgui_draws) % g_state.imgui_slot_fences.size();
+    const bool reviewing = g_lens.review && g_lens.pair && g_lens.pair->after;
+    const auto draw_index = reviewing ? g_lens.draws : (glass ? g_state.glass_draws : g_state.imgui_draws);
+    const size_t imgui_slot = draw_index % g_state.imgui_slot_fences.size();
     FrameCtx& f = g_state.frames[imgui_slot];
     // Never wait for game-queue work from inside its Present callback. A
     // driver/engine may release that work only after the callback returns.
@@ -3456,6 +3587,8 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         g_menu_skips.busy.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    f.photo_pair.reset();
+    f.photo_export.reset();
     na::on12::Borrowed borrowed; // returned to 11on12 when this function ends (after our submit)
     ComPtr<ID3D12Resource> back_buffer; // A71: this frame only
     if (frame) {
@@ -3482,8 +3615,28 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
         }
         picture.target_rtv = f.rtv;
     }
+    const auto size = back_buffer->GetDesc();
+    const auto encoding = glass_screen_locked(g_state.format);
+    if (g_lens.pair && !looking_glass::Matches(*g_lens.pair,queue,UINT(size.Width),size.Height,g_state.format,encoding)) {
+        clear_lens_pair();
+        g_lens.note = "The display changed. Pin a new OFF picture.";
+        if (reviewing) return;
+    }
+    bool save_photo = false;
     ImDrawData* draw = nullptr;
-    if (glass) {
+    if (reviewing) {
+        const auto input = glass_input(just_opened);
+        if (input.escape || (input.pad & na::glass::kPadBack)) { g_lens.review = false; return; }
+        const auto& bounds = g_in.client;
+        if (input.have_mouse && input.buttons[0] && !g_lens.left_down && bounds.right > 0 && bounds.bottom > 0) {
+            g_lens.view.x = std::clamp(input.mouse_x / float(bounds.right),0.f,1.f);
+            g_lens.view.y = std::clamp(input.mouse_y / float(bounds.bottom),0.f,1.f);
+        }
+        g_lens.view.zoom = std::clamp(g_lens.view.zoom + input.wheel,2.f,8.f);
+        save_photo = input.buttons[1] && !g_lens.right_down && (!g_lens.save || g_lens.save->load()!=1);
+        g_lens.left_down = input.buttons[0];
+        g_lens.right_down = input.buttons[1];
+    } else if (glass) {
         if (!glass_frame_locked(just_opened, picture.source != nullptr)) return;
     } else if (!imgui_frame_locked(just_opened, back_buffer.Get(), draw)) {
         return;
@@ -3507,7 +3660,28 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     ID3D12DescriptorHeap* heaps[] = {g_state.srv_heap.Get()};
     g_state.list->SetDescriptorHeaps(1, heaps);
-    if (glass) {
+    std::shared_ptr<looking_glass::Pair> pinned;
+    if (g_lens.pin) {
+        g_lens.pin = false;
+        const bool on = picture_effect_on();
+        auto* source = borrowed.clear ? borrowed.backdrop : back_buffer.Get();
+        if (source && (!on || (g_lens.pair && lens_after_available()))) {
+            pinned = looking_glass::Pin(g_state.list.Get(),queue,source,
+                borrowed.clear ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_RENDER_TARGET,
+                g_state.format,encoding,on ? g_lens.pair : nullptr);
+        }
+        if (!pinned) g_lens.note = "The game picture was unavailable. Keep the view still and retry.";
+        f.photo_pair = pinned;
+    }
+    if (reviewing) {
+        f.photo_pair = g_lens.pair;
+        looking_glass::Draw(g_state.list.Get(),*f.photo_pair,g_lens.view);
+        if (save_photo) {
+            f.photo_export = looking_glass::RecordExport(g_state.list.Get(),*f.photo_pair,back_buffer.Get());
+            if (!f.photo_export) g_lens.note = "Screenshot memory unavailable. Retry the snapshot.";
+        }
+        ++g_lens.draws;
+    } else if (glass) {
         const na::diag::crumbs::Scope crumb(g_state.list.Get(), "NeuralAlias glass menu");
         bool earlier_complete = true; // every other slot's draw has finished (this slot's has: checked above)
         for (const FrameCtx& slot : g_state.frames) if (&slot != &f && !slot.Complete()) earlier_complete = false;
@@ -3541,7 +3715,21 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     g_state.imgui_slot_fences[imgui_slot] = f.fence_value;
     f.signal_failed = FAILED(queue->Signal(f.completion.Get(), f.fence_value));
     g_menu_draw_marker.store(f.fence_value);
-    if (!f.signal_failed) borrowed.Submitted(f.completion.Get(), f.fence_value);
+    if (!f.signal_failed) {
+        borrowed.Submitted(f.completion.Get(), f.fence_value);
+        if (pinned) {
+            g_lens.pair = std::move(pinned);
+            g_lens.view = {};
+            g_lens.save.reset();
+            g_lens.note = g_lens.pair->after
+                ? "Open the window. Click a detail, scroll to zoom, right-click to save, Esc to return."
+                : "OFF pinned. Keep the camera still, enable NeuralAlias, let it settle, then pin ON.";
+        }
+        if (f.photo_export) {
+            save_lens_photo(f.photo_export,f.completion,f.fence_value);
+            g_lens.review = false;
+        }
+    } else if (pinned || save_photo) g_lens.note = "The GPU submission could not be confirmed. Retry the snapshot.";
     g_frames.fetch_add(1, std::memory_order_relaxed);
     if (just_opened) menu_note("menu_open: GPU draw submitted\r\n");
 }
@@ -3745,6 +3933,16 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
 // Menu step (both paths): cursor show/restore messages, then the draw.
 void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12Resource* frame = nullptr)
 {
+    if (g_lens.retire_images) {
+        bool pending = false;
+        for (auto& frame_slot : g_state.frames) {
+            if (!frame_slot.photo_pair && !frame_slot.photo_export) continue;
+            if (!frame_slot.Complete()) { pending = true; continue; }
+            frame_slot.photo_pair.reset();
+            frame_slot.photo_export.reset();
+        }
+        g_lens.retire_images = pending;
+    }
     na::dlss_debug::Tick(); // releases a held debug hotkey, menu open or not
     if (!g_menu_enabled.load(std::memory_order_acquire) || !g_state.imgui_ready || !g_menu_frame_ready) {
         if (open) g_menu_skips.not_ready.fetch_add(1, std::memory_order_relaxed);
@@ -3754,7 +3952,7 @@ void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12R
     bool just_closed = !open && g_state.was_open;
     g_state.was_open = open;
     if(open || just_closed)request_cursor_sync(g_state.hwnd);
-    if (!open) return;
+    if (!open) { g_lens.review = false; return; }
     render_with_fault_receipt(sc, queue, just_opened, frame);
 }
 
@@ -5225,12 +5423,22 @@ void SetMenuDiagnostics(bool enabled) { g_menu_diagnostics = enabled; }
 void SetGlassMenu(bool wanted)
 {
     g_glass_wanted.store(wanted, std::memory_order_relaxed);
-    na::on12::SetMenuBackdropWanted(wanted && g_glass_frost.load(std::memory_order_relaxed));
+    update_menu_backdrop();
+}
+void SetLookingGlassAvailable(bool allowed)
+{
+    std::lock_guard<std::mutex> lock(g_state.mutex);
+    g_lens_allowed.store(allowed);
+    if (!allowed) {
+        g_lens_enabled.store(false);
+        clear_lens_pair();
+        update_menu_backdrop();
+    }
 }
 void SetGlassFrost(bool wanted)
 {
     g_glass_frost.store(wanted, std::memory_order_relaxed);
-    na::on12::SetMenuBackdropWanted(wanted && g_glass_wanted.load(std::memory_order_relaxed));
+    update_menu_backdrop();
 }
 uint64_t GlassMenuFrames() { return g_glass_frames.load(std::memory_order_relaxed); }
 void DrawMenuForTests(ID3D12CommandQueue* queue,ID3D12Resource* frame) {
