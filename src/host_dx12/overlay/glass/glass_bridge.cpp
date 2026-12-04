@@ -30,8 +30,6 @@
 namespace na::glass {
 namespace {
 
-// Cort's wording for the one case where the game itself must change (2026-11-22).
-constexpr char kGameAa[] = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
 // The strip always shows the four levels (Cort 2026-12-01: "Balanced should be seen in both types
 // of upscaling. It just grays out when it falls back to fold"). `stored`: the value of j2_fold_mode
 // behind the entry (Balanced was added last, so it is 3). Balanced can be picked while the game's 3D
@@ -44,7 +42,7 @@ constexpr int IndexOfStored(uint32_t v) { return v == 1 ? 1 : v == na::fold::kLe
 
 // What the route that draws the 3D picture small says now; the same reading as the earlier menu's
 // DLSS level row (route_a_panel.cpp).
-struct WorldNow { bool balanced_offered = false, small_on_screen = false; char why[420]{}; };
+struct WorldNow { bool balanced_offered = false, small_on_screen = false; };
 WorldNow ReadWorld(bool native11, uint32_t stored)
 {
     WorldNow w;
@@ -53,13 +51,10 @@ WorldNow ReadWorld(bool native11, uint32_t stored)
         const na::native11::WorldRouteStatus world = na::native11::WorldRoute();
         w.balanced_offered = world.state != State::Held;
         w.small_on_screen = world.state == State::Small || world.state == State::Checking;
-        if (world.state == State::Held)
-            std::snprintf(w.why, sizeof w.why, "The 3D picture cannot be drawn smaller here: %s.", na::native11::WorldHoldText(world.why));
     } else {
         const auto world = na::scale::GetAutomaticSceneStats();
         w.balanced_offered = world.manages_levels && !world.held;
         w.small_on_screen = world.delivered_level != 0 && world.delivered_level == stored;
-        if (world.manages_levels && world.reason[0]) std::snprintf(w.why, sizeof w.why, "%s", world.reason);
     }
     return w;
 }
@@ -264,54 +259,27 @@ void FillSnapshot(Snapshot& s, const char* game)
     const char* native_name = fsr ? "FSR Native AA" : "DLAA";
     for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, i != kBalancedIndex || world.balanced_offered});
 
-    // Is DLAA on screen? Each route says it in a sentence; the strip keeps the sentence as the reason.
-    char running_text[240]{}, fold_text[320]{};
-    bool running = false;
-    if (native11) {
-        running = na::native_d3d11::FormatMenuStatus(running_text, sizeof running_text);
-        na::native_d3d11::FoldStatus(fold_text, sizeof fold_text);
-    } else {
-        const na::j2::Stats js = na::j2::GetStats();
+    char running_text[240]{};
+    bool running;
+    if (native11) running = na::native_d3d11::FormatMenuStatus(running_text, sizeof running_text);
+    else {
+        const auto js = na::j2::GetStats();
         running = js.active;
-        std::snprintf(running_text, sizeof running_text, "%s", js.reason);
-        na::j2::FoldStatus(fold_text, sizeof fold_text);
+        if (!running) std::snprintf(running_text, sizeof running_text, "%s", js.reason);
     }
-    static bool ran_before = false; // this run of the game has shown DLAA at least once
-    if (running) ran_before = true;
-    // Balanced has no fold: until its smaller picture is on screen the word is "Preparing", never the fold's.
-    const bool fold_on_screen = !world.small_on_screen && stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() != 0;
-
+    static bool ran_before = false;
     if (!s.enabled) {
-        s.state = StateKind::Running;
-        s.word = "Off";
-        s.reason = "You are seeing the game's own picture.";
-        s.level_word.clear();
-    } else if (running) {
-        s.state = StateKind::Running;
-        const char* name = kLevelList[s.level].name;
-        if (s.level == 0) {
-            s.word = fsr ? "FSR" : "DLAA"; s.level_word = "Applied"; s.reason = fsr ? "Full-size picture, rebuilt by FSR 3.1.6." : "Full-size picture, rebuilt by DLSS.";
-        } else if (world.small_on_screen) {
-            s.word = "Upscaled"; s.level_word = "Upscaled"; s.reason = std::string(name) + ". Drawn small, then rebuilt.";
-        } else if (fold_on_screen) {
-            // The large word says which route carries the level (Cort 2026-11-29, again 2026-12-02): "Upscaled" when the
-            // world is drawn small, "Upscaled Shading" under the Fold, which is also when Balanced is greyed out.
-            s.word = "Upscaled Shading"; s.level_word = "Upscaled Shading";
-            s.reason = std::string(name) + ": shaded in blocks, rebuilt to full size.";
-        } else {
-            s.word = "Preparing"; s.level_word = "Preparing";
-            s.reason = world.why[0] ? world.why : fold_text[0] ? fold_text : "Getting the smaller picture ready.";
-        }
-    } else if (std::strstr(running_text, "in-game anti-aliasing")) {
-        s.state = StateKind::Stopped;
-        s.word = "Stopped";
-        s.reason = kGameAa;
-        s.level_word.clear();
+        ran_before = false;
+        s.status = PictureStatus::Quiet;
+    } else if (!running) {
+        const bool stopped = ran_before || std::strstr(running_text, "in-game anti-aliasing");
+        s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
     } else {
-        s.state = ran_before ? StateKind::Stopped : StateKind::Preparing;
-        s.word = ran_before ? "Stopped" : "Preparing";
-        s.reason = running_text[0] ? running_text : (ran_before ? "DLAA is not on screen." : "Waiting for the game's 3D picture.");
-        s.level_word.clear();
+        ran_before = true;
+        if (world.small_on_screen) s.status = PictureStatus::Upscaled;
+        else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() != 0)
+            s.status = PictureStatus::UpscaledShaders;
+        else s.status = stored ? PictureStatus::Preparing : PictureStatus::Quiet;
     }
 
     // LOD Bias: the total in use (it sets itself per level) and whether it is on screen yet.

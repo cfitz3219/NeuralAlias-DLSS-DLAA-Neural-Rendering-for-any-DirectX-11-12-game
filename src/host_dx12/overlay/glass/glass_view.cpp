@@ -85,12 +85,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         SetLodOpen(false);
     });
     c.Bind("enabled", &enabled_);
-    c.Bind("state", &state_);
+    c.Bind("preparing", &preparing_);
+    c.Bind("failed", &failed_);
     c.Bind("word", &word_);
-    c.Bind("reason", &reason_);
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
-    c.Bind("level_word", &level_word_);
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
     c.Bind("fg_count", &fg_count_);
@@ -354,8 +353,9 @@ void View::Update(const Snapshot& s, const Actions& actions)
         ResetHighlights(); // other choices in the bars: every highlight is placed again
     }
     if (Assign(enabled_, s.enabled)) dirty("enabled");
-    if (Assign(state_, static_cast<int>(s.state))) dirty("state");
-    if (Assign(word_, Rml::String(s.word))) {
+    if (Assign(preparing_, s.status == PictureStatus::Preparing)) dirty("preparing");
+    if (Assign(failed_, s.status == PictureStatus::FailedToStart)) dirty("failed");
+    if (Assign(word_, Rml::String(StatusLabel(s.status)))) {
         dirty("word");
         // The new word rises into place: two classes with the same short animation, swapped to restart it.
         if (Rml::Element* word = document_->GetElementById("word")) {
@@ -364,9 +364,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
             word->SetClass("in1", word_flip_ == 1);
         }
     }
-    if (Assign(reason_, Rml::String(s.reason))) dirty("reason");
     if (Assign(level_, s.level)) dirty("level");
-    if (Assign(level_word_, Rml::String(s.level_word))) dirty("level_word");
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");

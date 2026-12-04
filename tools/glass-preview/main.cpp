@@ -138,11 +138,9 @@ int main(int argc, char** argv)
 
     na::glass::Snapshot snap;
     snap.game = "Preview";
-    snap.word = "Upscaled";
-    snap.reason = "Quality. Drawn small, then rebuilt.";
+    snap.status = na::glass::PictureStatus::Upscaled;
     snap.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
     snap.level = 1;
-    snap.level_word = "Upscaled";
     snap.fg_offered = snap.fg_can = true;
     snap.fg_count = 1;
     snap.fg_model = 2;
@@ -227,19 +225,16 @@ int main(int argc, char** argv)
             context->ProcessMouseButtonUp(0, 0); frame();
         }
         else if (step == "stop") {
-            snap.state = na::glass::StateKind::Stopped;
-            snap.word = "Stopped";
-            snap.reason = "NeuralAlias cannot run DLAA (or FSR 3 AA) on top of in-game anti-aliasing. Please disable all in-game AA.";
-            snap.level_word = "";
+            snap.status = na::glass::PictureStatus::FailedToStart;
         }
         else if (step == "off") {  // DLAA switched off: the tools that need it running are dimmed
             snap.enabled = false;
+            snap.status = na::glass::PictureStatus::Quiet;
             for (auto& r : snap.debug_capture) if (r.id == 1) r.available = false;
             for (auto& r : snap.debug_diagnose) if (r.id == 4 || r.id == 5) r.available = false;
         }
         else if (step == "fold") {
-            snap.word = "Upscaled Shading";
-            snap.reason = "Quality. Drawn full size, shaded in fewer steps.";
+            snap.status = na::glass::PictureStatus::UpscaledShaders;
             snap.levels[2].offered = false;
         }
         else if (step.rfind("hover=", 0) == 0) { // hover=<x>:<y>

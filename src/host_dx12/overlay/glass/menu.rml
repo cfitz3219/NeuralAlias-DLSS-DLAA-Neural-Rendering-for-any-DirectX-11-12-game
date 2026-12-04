@@ -113,7 +113,6 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 	font-effect: glow(0.5em #9BDBB57A);
 }
 .word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
-.sub { color: #B8C2BB; font-size: 0.9em; line-height: 1.25em; }
 
 .c { flex: 0 0 auto; }
 .grow { flex: 1 1 9em; min-width: 8.8em; }
@@ -348,7 +347,6 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
 						</div>
 					</div>
-					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
 				</div>
 			</div>
 			<div class="card last">
@@ -400,6 +398,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="body">
 					<h4>DEBUG: DIAGNOSE</h4>
 					<div class="rowl" data-for="it : debug_diagnose"><span>{{it.label}}</span><div class="val" data-class-na="!it.available" data-class-lit="it.on" data-event-click="debug(it.id)">{{it.button}}</div></div>
+					<div class="note" data-if="fg_model_note != ''">{{fg_model_note}}</div>
 					<div class="rowl"><span>Debug menu</span><div class="val" data-event-click="toggle_debug">Back</div></div>
 				</div>
 			</div>
@@ -413,8 +412,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
 			</div>
 			<div class="st stg d0">
-				<div class="word" id="word" data-class-warn="state != 0" data-class-prep="state == 1">{{word}}</div>
-				<div class="sub" data-if="state != 0">{{reason}}</div>
+				<div class="word" id="word" data-class-warn="failed || preparing" data-class-prep="preparing">{{word}}</div>
 			</div>
 			<div class="c stg d1">
 				<div class="seg" id="seg">

@@ -105,8 +105,7 @@ int main(int argc, char** argv)
     CHECK(g_heap.Count() >= 1);
 
     g_snapshot.game = "Glass menu test";
-    g_snapshot.word = "DLAA";
-    g_snapshot.reason = "Full-size picture, rebuilt by DLSS.";
+    g_snapshot.status = na::glass::PictureStatus::Quiet;
     g_snapshot.lod_x100 = 158;
     g_snapshot.debug_capture = {{1, "DLAA frames, in and out", "Capture 8", false, true}, {2, "40 frames as shown", "Capture", false, true}, {3, "Debug folder for a report", "Record", false, true}};
     g_snapshot.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}};
@@ -114,7 +113,6 @@ int main(int argc, char** argv)
     g_snapshot.lod_word = "Applied";
     g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", false}, {"Performance", true}};
     g_snapshot.level = 0;
-    g_snapshot.level_word = "Applied";
     g_snapshot.fg_offered = g_snapshot.fg_can = true;
     const na::glass::Actions actions = TestActions();
 
