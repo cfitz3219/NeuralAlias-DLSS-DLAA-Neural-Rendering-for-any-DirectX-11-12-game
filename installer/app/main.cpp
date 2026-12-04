@@ -73,6 +73,28 @@ std::string narrow(std::wstring_view w)
 }
 std::string u8(const fs::path& p) { return narrow(p.wstring()); }
 std::string read_file(const fs::path& p, unsigned long long limit = 16ull << 20) { return pe::slurp(p, limit); }
+fs::path g_window_log;
+// One line per event in installer\window-log.txt, so a window that went away can say why (kept under 256 KB).
+void note(const std::string& what)
+{
+    if (g_window_log.empty()) return;
+    std::error_code ec;
+    if (fs::file_size(g_window_log, ec) > 256 * 1024 && !ec) fs::remove(g_window_log, ec);
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    char stamp[64];
+    std::snprintf(stamp, sizeof stamp, "%04d-%02d-%02d %02d:%02d:%02d.%03d pid=%lu ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, (unsigned long)GetCurrentProcessId());
+    std::ofstream(g_window_log, std::ios::binary | std::ios::app) << stamp << what << "\r\n";
+}
+LONG WINAPI on_crash(EXCEPTION_POINTERS* info)
+{
+    char line[160];
+    std::snprintf(line, sizeof line, "CRASH code=0x%08lX address=%p", info && info->ExceptionRecord ? (unsigned long)info->ExceptionRecord->ExceptionCode : 0ul,
+                  info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionAddress : nullptr);
+    note(line);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 void write_file(const fs::path& p, std::string_view text)
 {
     std::error_code ec;
@@ -667,7 +689,7 @@ void on_message(const std::string& text)
         const std::string a = m.str("a");
         if (a == "min") ShowWindow(g_hwnd, SW_MINIMIZE);
         else if (a == "max") toggle_max();
-        else if (a == "close") { if (!g_busy) PostMessageW(g_hwnd, WM_CLOSE, 0, 0); }
+        else if (a == "close") { note(g_busy ? "close button pressed while a job runs: ignored" : "close button pressed in the window"); if (!g_busy) PostMessageW(g_hwnd, WM_CLOSE, 1, 0); }
         else if (a == "drag") { ReleaseCapture(); SendMessageW(g_hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0); }
     }
 }
@@ -741,6 +763,15 @@ void start_webview()
                         });
                     g_webview->add_WebMessageReceived(on_msg, &token);
                     on_msg->Release();
+                    auto* on_failed = new Handler<ICoreWebView2ProcessFailedEventHandler, ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*>(
+                        IID_ICoreWebView2ProcessFailedEventHandler, [](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                            COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                            if (args) args->get_ProcessFailedKind(&kind);
+                            note("the WebView2 page process failed, kind=" + std::to_string((int)kind));
+                            return S_OK;
+                        });
+                    g_webview->add_ProcessFailed(on_failed, &token);
+                    on_failed->Release();
 
                     fit_webview();
                     g_controller->put_IsVisible(TRUE);
@@ -792,10 +823,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_controller) g_controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
         return 0;
     case WM_CLOSE:
+        if (wp != 1) note("asked to close from outside the window (Alt+F4, the task bar, or another program)");
         if (g_busy) return 0; // an install is never cut off half way
         DestroyWindow(hwnd);
         return 0;
+    case WM_ENDSESSION:
+        if (wp) note("Windows is signing out or shutting down");
+        return 0;
     case WM_DESTROY:
+        note("window closed");
         if (g_controller) { g_controller->Close(); }
         PostQuitMessage(0);
         return 0;
@@ -830,8 +866,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     HANDLE once = CreateMutexW(nullptr, TRUE, L"NeuralAliasInstallerOneAtATime");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND other = FindWindowW(kClass, nullptr)) { ShowWindow(other, SW_RESTORE); SetForegroundWindow(other); }
-        return 0;
+        return 0; // one window at a time: the copy already open comes to the front
     }
+    SetUnhandledExceptionFilter(on_crash);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
@@ -843,6 +880,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     g_web = g_state / "web";
     std::error_code ec;
     fs::create_directories(g_state, ec);
+    g_window_log = g_state / "window-log.txt";
+    note("started from " + narrow(g_exe_dir.wstring()));
     if (!fs::exists(g_exe_dir / "ui" / "index.html", ec)) {
         MessageBoxW(nullptr, L"The installer's own files are missing (the \"ui\" folder beside NeuralAliasInstaller.exe).\n\nUnpack the whole download into one folder and start it from there.", L"NeuralAlias", MB_OK | MB_ICONINFORMATION);
         return 1;

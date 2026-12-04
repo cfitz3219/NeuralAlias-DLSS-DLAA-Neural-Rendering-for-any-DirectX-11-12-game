@@ -106,7 +106,15 @@
   });
   window.addEventListener("pointerup",function(){if(!drag)return;drag=null;if(dragged){go(Math.round(pos));setTimeout(function(){dragged=false},0)}});
   stage.addEventListener("keydown",function(e){if(e.key==="ArrowLeft"){go(target-1);e.preventDefault()}if(e.key==="ArrowRight"){go(target+1);e.preventDefault()}});
-  stage.addEventListener("wheel",function(e){var d=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY;if(d){go(target+(d>0?1:-1));e.preventDefault()}},{passive:false});
+  /* the wheel: one game per notch. Free-spinning wheels and touchpads send many small events, so the travel is
+     added up and a step is taken at most every 110 ms; a pause clears what was left over. */
+  var wAcc=0,wLast=0,wStep=0;
+  stage.addEventListener("wheel",function(e){
+    var d=Math.abs(e.deltaX)>Math.abs(e.deltaY)?e.deltaX:e.deltaY;if(!d)return;e.preventDefault();
+    if(e.deltaMode===1)d*=40;
+    var now=performance.now();if(now-wLast>250)wAcc=0;wLast=now;wAcc+=d;
+    if(Math.abs(wAcc)>=100&&now-wStep>=110){go(target+(wAcc>0?1:-1));wStep=now;wAcc=0}
+  },{passive:false});
   $("prev").onclick=function(){go(target-1)};$("next").onclick=function(){go(target+1)};
 
   /* ---------- jump to a letter ---------- */
