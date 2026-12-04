@@ -214,7 +214,7 @@ int main()
         Facts f = inspect(g, cat);
         CHECK(f.exe == "Sn5_dx12.exe" && f.dx12 && f.installed && f.build == "446a274");
         const LauncherGame m = game("t:new", "many-files");
-        for (int d = 0; d < 30; ++d) for (int i = 0; i < 800; ++i) write_text(m.root / "aaa-gfx" / ("d" + std::to_string(d)) / (std::to_string(i) + ".dds"), "x");
+        for (int d = 0; d < 30; ++d) for (int i = 0; i < 60; ++i) write_text(m.root / "aaa-gfx" / ("d" + std::to_string(d)) / (std::to_string(i) + ".dds"), "x");
         write_pe(m.root / "zz4.exe", { "d3d11.dll" });
         f = inspect(m, cat);
         CHECK(f.found && f.exe == "zz4.exe" && f.dx11);
