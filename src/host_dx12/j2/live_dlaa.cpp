@@ -39,6 +39,7 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
@@ -9527,6 +9528,7 @@ void SetEnabled(bool on)
     na::settings::ConfigureReferee(on, referee::gpu::Supported());
     g.enabled.store(on);
     g.configured.store(on);
+    referee::route_a::SetAddedRouteOwns(on);
     if (on) {
         na::observe::SetTableBindCallback(&on_table_bind);
         if (native_discovery_enabled() && !g_screen_discovery_installed.load()) InstallScreenDiscovery();

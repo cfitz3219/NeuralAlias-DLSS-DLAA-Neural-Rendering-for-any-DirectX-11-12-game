@@ -15,6 +15,8 @@ namespace na::referee::route_a {
 
 void Configure(const wchar_t* ini);
 bool Configured();
+// Set by the added-DLAA route at start-up: while it owns the picture this witness stays out.
+void SetAddedRouteOwns(bool on);
 
 struct Picture {
     uint32_t render_w = 0, render_h = 0, output_w = 0, output_h = 0;

@@ -1,7 +1,6 @@
 #include "host_dx12/capture/referee_route_a.hpp"
 
 #include "host_dx12/diag/event_log.hpp"
-#include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 
@@ -56,6 +55,12 @@ void Configure(const wchar_t* ini)
 
 bool Configured() { return configured.load(std::memory_order_acquire); }
 
+// The added-DLAA route says whether it owns the picture (j2::SetEnabled), so this
+// witness needs no link to that route's library.
+static std::atomic<bool> added_route_owns{false};
+void SetAddedRouteOwns(bool on) { added_route_owns.store(on, std::memory_order_release); }
+static bool AddedRouteOwns() { return added_route_owns.load(std::memory_order_acquire); }
+
 Picture LastPicture()
 {
     auto& s = S();
@@ -92,7 +97,7 @@ void OnEvaluated(ID3D12GraphicsCommandList* list, const Evaluated& e)
     std::lock_guard<std::mutex> lock(s.m);
     ++s.stats.evaluations;
     s.evaluated = true;
-    if (Configured() && !na::j2::Configured() && !s.submitted_picture) {
+    if (Configured() && !AddedRouteOwns() && !s.submitted_picture) {
         s.pending = {e.render_w, e.render_h, e.output_w, e.output_h};
         s.picture_list = list;
         s.picture_frame = s.frame;
@@ -187,7 +192,7 @@ void OnPresent(gpu::Presentation& receipt)
                            "the game runs its own DLSS and no added route owns the picture: the Referee watches it and changes nothing");
         }
     }
-    if (Configured() && !na::j2::Configured() && unowned) {
+    if (Configured() && !AddedRouteOwns() && unowned) {
         if (s.submitted_picture) {
             s.last_picture = s.submitted_picture;
             s.age = 0;
