@@ -156,6 +156,61 @@ int main()
         CHECK(f.exe == "second.exe" && json::parse(game_json(g, f, cat, build, ""), v));
         CHECK(v.get("cav") && v.get("cav")->str("why") == "Campaign only.");
     }
+    // Cases met on a real library (2026-12-04). A tiny program named like the game beats a large .NET set-up in Support.
+    {
+        const LauncherGame g = game("t:new", "Far Away Dawn");
+        write_pe(g.root / "bin" / "FarAwayDawn.exe", { "kernel32.dll" }, {}, 100 * 1024);
+        write_pe(g.root / "bin" / "FA_m64.dll", { "d3d11.dll", "d3d12.dll" }, {}, 600 * 1024);
+        write_pe(g.root / "Support" / "Software" / "NDP461-KB-x86-x64-ENU.exe", { "kernel32.dll" }, {}, 900 * 1024, 0x14c);
+        write_pe(g.root / "ConnectInstaller.exe", { "kernel32.dll" }, {}, 2000 * 1024, 0x14c);
+        const Facts f = inspect(g, cat);
+        CHECK(f.found && f.exe == "FarAwayDawn.exe" && f.bits == 64 && f.dx11 && f.dx12);
+    }
+    // A program that names no DirectX library in its import table but holds the name inside (plain or wide text).
+    {
+        const LauncherGame g = game("t:new", "late-loader");
+        write_pe(g.root / "bf.exe", { "kernel32.dll" }, {}, 600 * 1024, 0x8664, "xxD3D11.DLLxx");
+        write_pe(g.root / "bf_x86.exe", { "kernel32.dll" }, {}, 500 * 1024, 0x14c, "xxd3d11.dllxx");
+        write_pe(g.root / "web-plugin.exe", { "kernel32.dll" }, {}, 300 * 1024, 0x14c);
+        Facts f = inspect(g, cat);
+        CHECK(f.exe == "bf.exe" && f.bits == 64 && f.dx11 && !f.dx12);
+        const LauncherGame w = game("t:new", "wide-loader");
+        std::string wide;
+        for (const char c : std::string("d3d12.dll")) { wide += c; wide += '\0'; }
+        write_pe(w.root / "van.exe", { "dxgi.dll" }, {}, 600 * 1024, 0x8664, wide);
+        f = inspect(w, cat);
+        CHECK(f.exe == "van.exe" && f.dx12 && !f.dx11);
+    }
+    // A 64-bit game without imports beside a 32-bit launcher that imports DirectX: the game named like its folder wins.
+    {
+        const LauncherGame g = game("t:new", "Total Fun THREE REALMS");
+        write_pe(g.root / "Three_Realms.exe", { "kernel32.dll" }, {}, 700 * 1024, 0x8664, "d3d11.dll");
+        write_pe(g.root / "launcher" / "launcher.exe", { "d3d9.dll", "d3d11.dll", "dxgi.dll" }, {}, 500 * 1024, 0x14c);
+        const Facts f = inspect(g, cat);
+        CHECK(f.exe == "Three_Realms.exe" && f.bits == 64 && f.dx11);
+    }
+    // Our settings file from an older package: wide text, and no line naming the program. The game is still the
+    // program that shows DirectX, not the first one in the folder, and the build is read.
+    {
+        const LauncherGame g = game("t:new", "old-install");
+        write_pe(g.root / "dowser.exe", { "kernel32.dll" }, {}, 300 * 1024);
+        write_pe(g.root / "hx4.exe", { "d3d11.dll", "dxgi.dll" }, {}, 600 * 1024);
+        write_pe(g.root / "dxgi.dll", { "kernel32.dll" }, {}, 1024, 0x8664, "NeuralAliasHost.ini");
+        const std::string ini = "[host]\r\nbuild_commit=b27f78ecd6d5881b9f304e41494acd1eee13a55b\r\n";
+        std::string wide = "\xFF\xFE";
+        for (const char c : ini) { wide += c; wide += '\0'; }
+        write_text(g.root / "NeuralAliasHost.ini", wide);
+        const Facts f = inspect(g, cat);
+        CHECK(f.exe == "hx4.exe" && f.installed && f.build == "b27f78e" && f.dx11);
+    }
+    // A tool the launcher lists that the catalog marks as not a game is left out.
+    {
+        Catalog hide;
+        CHECK(load_catalog("{\"games\":{\"t:tool\":{\"verdict\":\"hide\"}}}", hide));
+        const LauncherGame g = game("t:tool", "stress-tool");
+        write_pe(g.root / "tool.exe", { "d3d11.dll" });
+        CHECK(!inspect(g, hide).found);
+    }
     // Anti-cheat on disk is a warning; forced anti-aliasing, another add-on, 32-bit and DirectX 9 are refusals.
     {
         LauncherGame g = game("t:known", "anticheat");

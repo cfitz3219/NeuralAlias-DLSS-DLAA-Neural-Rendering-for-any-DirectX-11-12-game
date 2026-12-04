@@ -35,6 +35,40 @@ bool contains_text(const std::filesystem::path& file, std::string_view text, uns
     return data.find(wide) != std::string::npos;
 }
 
+std::vector<bool> find_texts(const std::filesystem::path& file, const std::vector<std::string>& texts, unsigned long long limit_bytes)
+{
+    std::vector<bool> hit(texts.size(), false);
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec || size > limit_bytes || texts.empty()) return hit;
+    std::vector<std::string> wide(texts.size());
+    size_t longest = 0;
+    for (size_t i = 0; i < texts.size(); ++i) {
+        for (const char c : texts[i]) { wide[i] += c; wide[i] += '\0'; }
+        longest = std::max(longest, wide[i].size());
+    }
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return hit;
+    const size_t piece = 4u << 20;
+    std::string buf;
+    size_t kept = 0, left = texts.size();
+    while (in && left) {
+        buf.resize(kept + piece);
+        in.read(&buf[kept], (std::streamsize)piece);
+        const size_t got = (size_t)in.gcount();
+        if (!got) break;
+        buf.resize(kept + got);
+        for (size_t i = kept; i < buf.size(); ++i) if (buf[i] >= 'A' && buf[i] <= 'Z') buf[i] = char(buf[i] + 32);
+        for (size_t i = 0; i < texts.size(); ++i) {
+            if (hit[i] || texts[i].empty()) continue;
+            if (buf.find(texts[i]) != std::string::npos || buf.find(wide[i]) != std::string::npos) { hit[i] = true; --left; }
+        }
+        kept = std::min(longest, buf.size());   // carry the tail so a text across two pieces is still found
+        buf.erase(0, buf.size() - kept);
+    }
+    return hit;
+}
+
 namespace {
 struct File {
     std::ifstream in;

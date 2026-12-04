@@ -168,7 +168,7 @@ namespace {
 // Programs that sit in game folders and are not the game: set-up, crash reporting, launchers, redistributables.
 const char* const kHelperWords[] = { "unins", "setup", "install", "crash", "redist", "vcredist", "vc_redist", "dxsetup", "dxwebsetup",
     "dotnet", "updater", "helper", "launcher", "anticheat", "battleye", "beservice", "touchup", "activation", "cleanup",
-    "subprocess", "bootstrapper", "prereq" };
+    "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report" };
 bool helper_name(const std::string& stem)
 {
     for (const char* w : kHelperWords) if (contains(stem, w)) return true;
@@ -197,19 +197,91 @@ std::string ini_value(const std::string& text, std::string_view key)
     }
     return {};
 }
-// The record PowerShell wrote may be UTF-8 or Windows wide text; names in it are plain ASCII either way.
+// Text files PowerShell wrote may be UTF-8 or Windows wide text (older packages wrote the settings file wide).
 std::string narrow(std::string data)
 {
     if (data.size() >= 2 && (unsigned char)data[0] == 0xFF && (unsigned char)data[1] == 0xFE) {
         std::string out;
-        for (size_t i = 2; i + 1 < data.size(); i += 2) out += data[i + 1] ? '?' : data[i];
+        for (size_t i = 2; i + 1 < data.size(); i += 2) {
+            uint32_t c = (unsigned char)data[i] | ((uint32_t)(unsigned char)data[i + 1] << 8);
+            if (c >= 0xD800 && c < 0xDC00 && i + 3 < data.size()) {
+                const uint32_t lo = (unsigned char)data[i + 2] | ((uint32_t)(unsigned char)data[i + 3] << 8);
+                if (lo >= 0xDC00 && lo < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); i += 2; }
+            }
+            if (c < 0x80) out += char(c);
+            else if (c < 0x800) { out += char(0xC0 | (c >> 6)); out += char(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000) { out += char(0xE0 | (c >> 12)); out += char(0x80 | ((c >> 6) & 0x3F)); out += char(0x80 | (c & 0x3F)); }
+            else { out += char(0xF0 | (c >> 18)); out += char(0x80 | ((c >> 12) & 0x3F)); out += char(0x80 | ((c >> 6) & 0x3F)); out += char(0x80 | (c & 0x3F)); }
+        }
         return out;
     }
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF && (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF) data.erase(0, 3);
     return data;
 }
+std::string read_ini(const fs::path& file) { return narrow(pe::slurp(file, 1u << 20)); }
 const char* const kOursMarker = "NeuralAliasHost.ini";
 
-struct Candidate { fs::path path; uintmax_t size = 0; int depth = 0; };
+struct Candidate {
+    fs::path path;
+    uintmax_t size = 0;
+    int depth = 0;
+    bool looked = false, searched = false, text11 = false, text12 = false;
+    pe::Info info;
+    const pe::Info& read() { if (!looked) { info = pe::read(path); looked = true; } return info; }
+    // Many games name no DirectX library in their import table and load it while running; the name is then still
+    // written inside the program.
+    void search() { if (!searched) { const auto hit = pe::find_texts(path, { "d3d11.dll", "d3d12.dll" }); text11 = hit[0]; text12 = hit[1]; searched = true; } }
+    bool imports_directx() { read(); return info.imports_any("d3d11.dll") || info.imports_any("d3d12.dll") || info.imports_any("dxgi.dll") || info.imports_any("d3d9.dll"); }
+};
+
+std::string letters(std::string_view text)
+{
+    std::string out;
+    for (const char ch : text) {
+        const char c = (ch >= 'A' && ch <= 'Z') ? char(ch + 32) : ch;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
+    }
+    return out;
+}
+
+// The game's program among several. In order: a program named like the game (its folder or its title), then the
+// largest program that shows DirectX (in its import table, or by name inside the three largest), then the largest.
+// Set-up, crash and launcher programs never count. A 64-bit program wins over a 32-bit one of the same standing.
+Candidate* choose(std::vector<Candidate*> pool, const std::vector<std::string>& titles)
+{
+    pool.erase(std::remove_if(pool.begin(), pool.end(), [](Candidate* c) { return helper_name(lower(u8(c->path.stem()))); }), pool.end());
+    std::sort(pool.begin(), pool.end(), [](const Candidate* a, const Candidate* b) { return a->size > b->size; });
+    const auto best64 = [](std::vector<Candidate*>& some) -> Candidate* {
+        for (Candidate* c : some) if (c->read().bits == 64) return c;
+        return some.empty() ? nullptr : some.front();
+    };
+    std::vector<Candidate*> named;
+    for (Candidate* c : pool) {
+        const std::string stem = letters(u8(c->path.stem()));
+        if (stem.size() < 4) continue;
+        for (const std::string& t : titles)
+            if (!t.empty() && (t.find(stem) != std::string::npos || (t.size() >= 4 && stem.find(t) != std::string::npos))) { named.push_back(c); break; }
+        if (named.size() >= 6) break;
+    }
+    if (Candidate* c = best64(named)) return c;
+
+    std::vector<Candidate*> sized;
+    for (Candidate* c : pool) if (c->size >= 150 * 1024 && sized.size() < 12) sized.push_back(c);
+    std::vector<Candidate*> shown;
+    for (size_t i = 0; i < sized.size(); ++i) {
+        Candidate* c = sized[i];
+        bool directx = c->imports_directx();
+        if (!directx && i < 3 && c->read().ok) { c->search(); directx = c->text11 || c->text12; }
+        if (directx) shown.push_back(c);
+    }
+    if (!shown.empty()) {
+        if (shown.front()->read().bits == 64) return shown.front();
+        for (Candidate* c : shown) if (c->read().bits == 64 && c->size * 4 >= shown.front()->size) return c;
+        return shown.front();
+    }
+    return best64(sized);
+}
+
 
 void read_install(Facts& f)
 {
@@ -217,7 +289,7 @@ void read_install(Facts& f)
     const fs::path dll = f.dir / "dxgi.dll";
     if (!fs::is_regular_file(dll, ec) || !pe::contains_text(dll, kOursMarker)) return;
     f.installed = true;
-    const std::string ini = pe::slurp(f.dir / "NeuralAliasHost.ini", 1u << 20);
+    const std::string ini = read_ini(f.dir / "NeuralAliasHost.ini");
     const std::string commit = ini_value(ini, "build_commit");
     f.build = commit.substr(0, std::min<size_t>(7, commit.size()));
     const std::string startup = ini_value(ini, "startup_log");
@@ -257,6 +329,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     std::error_code ec;
     if (!fs::is_directory(game.root, ec)) return f;
     const auto entry = catalog.games.find(game.id);
+    if (entry != catalog.games.end() && entry->second.verdict == "hide") return f; // a tool a launcher lists, not a game
     const std::string wanted = lower(entry != catalog.games.end() && !entry->second.exe.empty() ? entry->second.exe : game.exe_hint);
 
     std::vector<Candidate> exes;
@@ -267,7 +340,8 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
         if (++seen > 20000) break;
         const std::string name = lower(u8(it->path().filename()));
         if (it->is_directory(ec)) {
-            if (it.depth() >= 4 || name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || (name == "engine" && it.depth() == 0)) it.disable_recursion_pending();
+            if (it.depth() >= 4 || name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || name == "vcredist" || name == "dotnet" || name == "prerequisites" || name == "installers"
+                || ((name == "engine" || name == "support") && it.depth() == 0)) it.disable_recursion_pending();
             for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
             continue;
         }
@@ -283,41 +357,32 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
         }
     }
 
-    // Which program is the game: the catalog's or the launcher's own answer first; then a program NeuralAlias is
-    // already beside; otherwise the largest program that asks Windows for DirectX, and failing that the largest.
-    const Candidate* pick = nullptr;
+    // Which program is the game: the catalog's or the launcher's own answer first; then the program NeuralAlias is
+    // already beside; otherwise the choice above.
+    const std::vector<std::string> titles = { letters(u8(game.root.filename())), letters(game.name) };
+    Candidate* pick = nullptr;
     if (!wanted.empty()) {
         const std::string leaf = lower(u8(from_u8(wanted).filename()));
-        for (const Candidate& c : exes) if (lower(u8(c.path.filename())) == leaf) { pick = &c; break; }
+        for (Candidate& c : exes) if (lower(u8(c.path.filename())) == leaf) { pick = &c; break; }
     }
     if (!pick && !ours_dir.empty()) {
-        const std::string named = lower(ini_value(pe::slurp(ours_dir / "NeuralAliasHost.ini", 1u << 20), "executable"));
-        for (const Candidate& c : exes) if (c.path.parent_path() == ours_dir && (named.empty() || lower(u8(c.path.filename())) == named)) { pick = &c; break; }
-        if (!pick) for (const Candidate& c : exes) if (c.path.parent_path() == ours_dir) { pick = &c; break; }
+        const std::string named = lower(ini_value(read_ini(ours_dir / "NeuralAliasHost.ini"), "executable"));
+        std::vector<Candidate*> beside;
+        for (Candidate& c : exes) if (c.path.parent_path() == ours_dir) { beside.push_back(&c); if (!named.empty() && lower(u8(c.path.filename())) == named) pick = &c; }
+        if (!pick) pick = choose(beside, titles);
     }
-    pe::Info picked_info;
     if (!pick) {
-        std::sort(exes.begin(), exes.end(), [](const Candidate& a, const Candidate& b) { return a.size > b.size; });
-        const Candidate* largest = nullptr;
-        int looked = 0;
-        for (const Candidate& c : exes) {
-            if (c.size < 150 * 1024 || helper_name(lower(u8(c.path.stem())))) continue;
-            if (!largest) largest = &c;
-            if (++looked > 12) break;
-            const pe::Info info = pe::read(c.path);
-            if (!info.ok) continue;
-            if (info.imports_any("d3d11.dll") || info.imports_any("d3d12.dll") || info.imports_any("dxgi.dll") || info.imports_any("d3d9.dll")) { pick = &c; picked_info = info; break; }
-        }
-        if (!pick) pick = largest;
+        std::vector<Candidate*> all;
+        for (Candidate& c : exes) all.push_back(&c);
+        pick = choose(all, titles);
     }
     if (!pick) return f;
 
     f.found = true;
     f.dir = pick->path.parent_path();
     f.exe = u8(pick->path.filename());
-    if (!picked_info.ok) picked_info = pe::read(pick->path);
-    f.bits = picked_info.bits;
-    note_apis(picked_info, f);
+    f.bits = pick->read().bits;
+    note_apis(pick->read(), f);
     // Engines often keep the renderer in a library beside the program: read those too when the program names no DirectX.
     if (!f.dx11 && !f.dx12) {
         int looked = 0;
@@ -329,6 +394,12 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
             if (++looked > 60) break;
             note_apis(pe::read(e.path()), f);
         }
+    }
+    // Still nothing: the program loads DirectX while running. Its name is then written inside the program.
+    if (!f.dx11 && !f.dx12) {
+        pick->search();
+        f.dx11 = pick->text11;
+        f.dx12 = pick->text12;
     }
 
     read_install(f);
