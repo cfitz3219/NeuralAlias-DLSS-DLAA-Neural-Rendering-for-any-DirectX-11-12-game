@@ -250,6 +250,8 @@ add_library(host_dx12 STATIC
   src/host_dx12/ngx_observe/ngx_observe.cpp
   src/host_dx12/ngx_observe/gpu_timing.cpp
   src/host_dx12/overlay/overlay.cpp
+  src/host_dx12/overlay/looking_glass.cpp
+  src/host_dx12/overlay/looking_glass_png.cpp
   src/host_dx12/overlay/usage_sampler.cpp
   src/host_dx12/overlay/dlss_debug.cpp
   src/host_dx12/overlay/menu.cpp
@@ -348,7 +350,7 @@ target_link_libraries(host_dx12 PUBLIC host_native_d3d11_shared host_native11)
 target_include_directories(host_dx12 SYSTEM PRIVATE third_party/nis)
 target_link_libraries(host_dx12
   PUBLIC abundance_options d3d12ma host_glass host_hooking host_native_present host_scale host_settings host_capture host_nvof host_ffx_flow core_gpu imgui nvapi_headers host_dlss host_upscalers host_observe_producers host_scene_scale
-         d3d12 dxgi d3dcompiler user32 gdi32 shell32 ole32 bcrypt dbghelp winmm)
+         d3d12 dxgi d3dcompiler user32 gdi32 shell32 ole32 windowscodecs bcrypt dbghelp winmm)
 if(NA_HAVE_NGX_SDK)
   target_compile_definitions(host_dx12 PUBLIC NA_HAVE_NGX_SDK)
   target_include_directories(host_dx12 SYSTEM PUBLIC "${NA_NGX_SDK_INCLUDE}")
