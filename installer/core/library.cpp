@@ -267,17 +267,21 @@ Candidate* choose(std::vector<Candidate*> pool, const std::vector<std::string>& 
 
     std::vector<Candidate*> sized;
     for (Candidate* c : pool) if (c->size >= 150 * 1024 && sized.size() < 12) sized.push_back(c);
-    std::vector<Candidate*> shown;
+    // Strong: the program shows DirectX 11 or 12 itself. Weak: only DirectX 9 or the shared DXGI library, which
+    // a Vulkan or launcher program may also name.
+    std::vector<Candidate*> strong, weak;
     for (size_t i = 0; i < sized.size(); ++i) {
         Candidate* c = sized[i];
-        bool directx = c->imports_directx();
-        if (!directx && i < 3 && c->read().ok) { c->search(); directx = c->text11 || c->text12; }
-        if (directx) shown.push_back(c);
+        bool modern = c->read().imports_any("d3d11.dll") || c->info.imports_any("d3d12.dll");
+        if (!modern && i < 3 && c->info.ok) { c->search(); modern = c->text11 || c->text12; }
+        if (modern) strong.push_back(c);
+        else if (c->imports_directx()) weak.push_back(c);
     }
-    if (!shown.empty()) {
-        if (shown.front()->read().bits == 64) return shown.front();
-        for (Candidate* c : shown) if (c->read().bits == 64 && c->size * 4 >= shown.front()->size) return c;
-        return shown.front();
+    for (std::vector<Candidate*>* shown : { &strong, &weak }) {
+        if (shown->empty()) continue;
+        if (shown->front()->read().bits == 64) return shown->front();
+        for (Candidate* c : *shown) if (c->read().bits == 64 && c->size * 4 >= shown->front()->size) return c;
+        return shown->front();
     }
     return best64(sized);
 }
@@ -334,27 +338,37 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
 
     std::vector<Candidate> exes;
     fs::path ours_dir;
+    // Level by level, so the programs near the top of the game's folder are always seen, however many thousand
+    // data files a game keeps in its subfolders.
     size_t seen = 0;
-    for (auto it = fs::recursive_directory_iterator(game.root, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (++seen > 20000) break;
-        const std::string name = lower(u8(it->path().filename()));
-        if (it->is_directory(ec)) {
-            if (it.depth() >= 4 || name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || name == "vcredist" || name == "dotnet" || name == "prerequisites" || name == "installers"
-                || ((name == "engine" || name == "support") && it.depth() == 0)) it.disable_recursion_pending();
-            for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
-            continue;
+    std::vector<fs::path> level{ game.root };
+    for (int depth = 0; depth <= 4 && !level.empty() && seen <= 200000; ++depth) {
+        std::vector<fs::path> next;
+        for (const fs::path& dir : level) {
+            std::error_code walk;
+            for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, walk); !walk && it != fs::directory_iterator(); it.increment(walk)) {
+                if (++seen > 200000) break;
+                const std::string name = lower(u8(it->path().filename()));
+                if (it->is_directory(ec)) {
+                    for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+                    const bool skip = name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || name == "vcredist" || name == "dotnet"
+                        || name == "prerequisites" || name == "installers" || ((name == "engine" || name == "support") && depth == 0);
+                    if (!skip && depth < 4) next.push_back(it->path());
+                    continue;
+                }
+                if (!it->is_regular_file(ec)) continue;
+                for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+                if (name == "neuralaliashost.ini" && ours_dir.empty()) ours_dir = it->path().parent_path();
+                if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
+                    Candidate c;
+                    c.path = it->path();
+                    c.size = it->file_size(ec);
+                    c.depth = depth;
+                    exes.push_back(std::move(c));
+                }
+            }
         }
-        if (!it->is_regular_file(ec)) continue;
-        for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
-        if (name == "neuralaliashost.ini" && ours_dir.empty()) ours_dir = it->path().parent_path();
-        if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
-            Candidate c;
-            c.path = it->path();
-            c.size = it->file_size(ec);
-            c.depth = it.depth();
-            exes.push_back(std::move(c));
-        }
+        level = std::move(next);
     }
 
     // Which program is the game: the catalog's or the launcher's own answer first; then the program NeuralAlias is

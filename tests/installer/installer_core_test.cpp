@@ -203,6 +203,22 @@ int main()
         const Facts f = inspect(g, cat);
         CHECK(f.exe == "hx4.exe" && f.installed && f.build == "b27f78e" && f.dx11);
     }
+    // Two builds of one game beside our file: the DirectX 12 one wins over a slightly larger Vulkan one that only
+    // names DirectX 9. And a game whose programs come after tens of thousands of data files is still read.
+    {
+        const LauncherGame g = game("t:new", "two-renderers");
+        write_pe(g.root / "bin" / "Sn5_vulkan.exe", { "d3d9.dll" }, {}, 700 * 1024);
+        write_pe(g.root / "bin" / "Sn5_dx12.exe", { "d3d12.dll", "d3d9.dll", "dxgi.dll" }, {}, 690 * 1024);
+        write_pe(g.root / "bin" / "dxgi.dll", { "kernel32.dll" }, {}, 1024, 0x8664, "NeuralAliasHost.ini");
+        write_text(g.root / "bin" / "NeuralAliasHost.ini", "[host]\r\nbuild_commit=446a274000\r\n");
+        Facts f = inspect(g, cat);
+        CHECK(f.exe == "Sn5_dx12.exe" && f.dx12 && f.installed && f.build == "446a274");
+        const LauncherGame m = game("t:new", "many-files");
+        for (int d = 0; d < 30; ++d) for (int i = 0; i < 800; ++i) write_text(m.root / "aaa-gfx" / ("d" + std::to_string(d)) / (std::to_string(i) + ".dds"), "x");
+        write_pe(m.root / "zz4.exe", { "d3d11.dll" });
+        f = inspect(m, cat);
+        CHECK(f.found && f.exe == "zz4.exe" && f.dx11);
+    }
     // A tool the launcher lists that the catalog marks as not a game is left out.
     {
         Catalog hide;
