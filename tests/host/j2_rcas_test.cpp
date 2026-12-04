@@ -6,6 +6,10 @@
 //   - flat areas stay flat; HDR values above 1 survive (Reinhard round trip).
 #include "test_support.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/background/work.hpp"
+#include "host_dx12/nr/fg_states.hpp"
+#include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/observe/producers.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -45,11 +49,17 @@ float scene(uint32_t x, uint32_t y)
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    const bool native_dlss = argc > 1 && std::strcmp(argv[1], "--native-dlss") == 0;
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("j2_rcas_test");
     ID3D12Device* dev = d.device.Get();
+    if (native_dlss) {
+        REQUIRE(na::observe::InstallProducers(dev, d.queue.Get(), false));
+        REQUIRE(na::observe::InstallListResetTracking(dev, na::nr::OnCommandListReset, na::nr::states::Observe));
+        REQUIRE(na::background::Start());
+    }
     const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     auto in = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
     auto out = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -86,6 +96,10 @@ int main()
     }
     test::List l;
     REQUIRE(l.Create(dev));
+    if (native_dlss) {
+        REQUIRE(SUCCEEDED(l.list->Close()));
+        l.Reset();
+    }
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.pResource = up.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -93,9 +107,28 @@ int main()
     dst.pResource = in.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     l.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    D3D12_RESOURCE_BARRIER b = test::Transition(in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto b = test::Transition(in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     l.list->ResourceBarrier(1, &b);
-    REQUIRE(na::j2::RecordRcasForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 100, fmt));
+    if (native_dlss) {
+        dst.pResource = out.Get();
+        b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        l.list->ResourceBarrier(1, &b);
+        l.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        l.list->ResourceBarrier(1, &b);
+        D3D12_RESOURCE_STATES state{};
+        CHECK(na::observe::ListStateRestorable(l.list.Get()));
+        CHECK(na::nr::states::Read(l.list.Get(), out.Get(), state));
+        CHECK(state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 0));
+        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W - 1, H, 100));
+        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 100));
+        REQUIRE(na::background::WaitIdle(10000)); // fixture only
+        CHECK(na::background::GetStats().completed == 1);
+        REQUIRE(na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 100));
+    } else {
+        REQUIRE(na::j2::RecordRcasForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 100, fmt));
+    }
     b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l.list->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION s2{}, d2{};
@@ -107,7 +140,10 @@ int main()
     l.list->CopyTextureRegion(&d2, 0, 0, 0, &s2, nullptr);
     REQUIRE(SUCCEEDED(l.list->Close()));
     ID3D12CommandList* lists[] = {l.list.Get()};
-    d.queue->ExecuteCommandLists(1, lists);
+    {
+        na::nr::native::Submission submission(d.queue.Get(), 1, lists);
+        d.queue->ExecuteCommandLists(1, lists);
+    }
     d.WaitIdle();
     REQUIRE(dev->GetDeviceRemovedReason() == S_OK);
     std::vector<float> o(W * H);
@@ -205,6 +241,10 @@ int main()
         }
         if (percent > 150) CHECK(result == maximum);
         std::printf("RCAS %u%%: soft-edge contrast %.6f (100%% %.6f)\n", percent, contrast, baseContrast);
+    }
+    if (native_dlss) {
+        REQUIRE(na::background::Stop(10000));
+        na::observe::SetProcessExiting();
     }
     return test::finish("j2_rcas_test");
 }
