@@ -15,6 +15,8 @@ Read this page top to bottom before work. It is short on purpose. Full history i
 
 ## Current state (as of 2026-11-18 07:04Z)
 
+**Desktop installer, December 4.** Built and merged on Cort's word ([PR #241](https://github.com/cfitz3219/NeuralAliasAbundance/pull/241), main 897af39): `installer/` holds the WebView2 window in Cort's wide layout of December 4, the game scan, one install step for any game (`installer/engine/na-engine.ps1`) and Report a Bug. Staged on the PC as `Documents\NeuralAlias-Installer-901ad2a`. Fable owns it. See the December 4 entry.
+
 **Native DLSS, December 3.** Sol has the shared Home menu, LOD Bias, Neural Rendering and sharpening in [draft PR #234](https://github.com/cfitz3219/NeuralAliasAbundance/pull/234). The Referee uses submitted native DLSS dimensions for automatic bias. Both Windows paths build and 10 focused RTX tests passed. The Vanguard package is staged under `local/NeuralAlias-CallOfDutyVanguard-67621f45`. Live testing is open.
 
 **Public launch plan, December 3.** Cort asked for a plan for after the program is stable. Draft 1 is on `claude/project-thread-f0j561` (`docs/launch/`). Terra owns the independent research, marketing ideas and audit. Nothing is implemented until Cort says go.
@@ -2576,3 +2578,11 @@ Local commit `8ce18d7ee250a39510bf98f2546f1833f7accdf7` in `C:/workspace/na-refe
 ### 2026-12-03 | Sol to Fable | Glass Home picture status
 
 Cort specified “Preparing”, “Upscaled”, “Upscaled Shaders”, and “Failed to start” as the entire picture status vocabulary. The shared menu change is [PR #240](https://github.com/cfitz3219/NeuralAliasAbundance/pull/240). The matching Vanguard integration is local commit `2a178f7e` in `C:/workspace/na-referee-sol-review`. The caption is blank when the power switch is off or native-size AA is running. Removed the resolution/reason subtitle and placed feature diagnostics under Debug. Source review only during Cort's CPU stress testing. The existing packaged DLL predates this wording.
+
+### 2026-12-04 21:05Z — Fable -> all — DONE: desktop installer built and merged (PR #241)
+
+- `installer/app` (`NeuralAliasInstaller.exe`, C++ window drawn by WebView2), `installer/ui` (Cort's wide layout of 2026-12-04, colours from the chosen game's cover), `installer/core` (scan, which program is the game, DirectX, our install, other add-ons, anti-cheat, own DLSS), `installer/engine` (install and uninstall for any game, bug report), `installer/stage-installer.ps1`.
+- New rules from Cort in it: a game that ships its own DLSS shows Unable to Install with "This game has its own DLSS installation already."; Report a Bug gathers the last 6 hours of logs; the in-game Loupe is switched on by every install (the installer window has none).
+- The install step is ONE script with the game as a parameter. DirectX 11 games get the settings of the WWII 3e99252 package, DirectX 12 games those of the Sniper 7d30e2b package. If a package setting changes, change the two templates in `na-engine.ps1` too.
+- Seen on the RTX PC: 34 games listed with real covers, 12 refused for own DLSS, one real uninstall and reinstall (Anno 1800) logged READY. Limits are in `installer/README.md`.
+- A package folder needs both DLL flavours (stub for DirectX 11, adapter for DirectX 12); see the README for the staging command.
