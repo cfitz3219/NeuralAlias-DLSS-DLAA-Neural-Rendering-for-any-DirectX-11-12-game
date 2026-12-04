@@ -22,7 +22,7 @@ if ($Commit -notmatch '^[0-9a-f]{7,40}$') { throw 'Commit must be a build hash.'
 if (-not $Out) { $Out = Join-Path $env:USERPROFILE ("Documents\NeuralAlias-Installer-" + $Commit.Substring(0, 7)) }
 if ((Split-Path -Leaf $Out) -notmatch '^NeuralAlias-Installer-[0-9a-f]{7}(-[a-z0-9]+)?$') { throw "Refusing to write to $Out. The folder must be named NeuralAlias-Installer-<build>." }
 if (Test-Path -LiteralPath $Out) { throw "$Out already exists. Choose another -Out (for example add -b) or remove it yourself." }
-foreach ($need in 'NeuralAliasInstaller.exe', 'ui\index.html', 'ui\app.js', 'ui\style.css', 'engine\na-engine.ps1', 'engine\na-bug-report.ps1', 'catalog.json') {
+foreach ($need in 'NeuralAliasInstaller.exe', 'ui\index.html', 'ui\app.js', 'ui\style.css', 'ui\fonts\OFL.txt', 'engine\na-engine.ps1', 'engine\na-bug-report.ps1', 'catalog.json') {
     if (-not (Test-Path -LiteralPath (Join-Path $Installer $need))) { throw "The installer build is incomplete: $need is missing in $Installer." }
 }
 function Get-PEMachine([string] $path) {

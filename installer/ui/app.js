@@ -1,13 +1,13 @@
 /* NeuralAlias desktop installer window.
    The look and the behaviour come from design/installer/glass/installer-latest.html. What differs from that page:
    the library, covers, graphics card, install state and every result come from the program (installer/app),
-   and Install / Uninstall run the real install step. Opened in a plain browser (no program behind it), a small
-   stand-in library is used so the window can be looked at and tested. */
+   and Install / Uninstall run the real install step. Nothing here is made up: without the program behind it the
+   window stays on its first screen. */
 (function(){
   "use strict";
   var $=function(id){return document.getElementById(id)};
   var host=window.chrome&&window.chrome.webview?window.chrome.webview:null;
-  function send(o){if(host)host.postMessage(JSON.stringify(o));else standIn(o)}
+  function send(o){if(host)host.postMessage(JSON.stringify(o))}
 
   var G=[],target=0,pos=0,raf=0,last=0,cards=[];
   var KEYS=["dlss","fsr"],NAMES={dlss:"DLSS",fsr:"FSR 3.1"};
@@ -226,7 +226,7 @@
   function bar(p){var fill=$("pfill"),aa=$("aa");fill.style.width=p+"%";aa.style.setProperty("--p",p+"%")}
   function extrasOff(){$("inote").hidden=true;$("retry").hidden=true;$("report").hidden=true}
   function begin(g,kind,chosen){
-    var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed","demo");if(kind==="uninstall")box.classList.add("out");extrasOff();
+    var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed");if(kind==="uninstall")box.classList.add("out");extrasOff();
     $("mini").innerHTML=art(g);
     var what=(chosen||[]).map(function(k){return NAMES[k]}).join(" and ");
     $("inst-h").textContent=kind==="uninstall"?"Removing NeuralAlias from "+g.n:"Adding "+what+" to "+g.n;
@@ -373,34 +373,4 @@
   var rz=0;window.addEventListener("resize",function(){clearTimeout(rz);rz=setTimeout(function(){fit();paint()},120)});
   launchers();fit();openWin();show("scan");
   send({cmd:"ready"});
-
-  /* ---------- stand-in for looking at the window in a plain browser (no program behind it) ---------- */
-  function standIn(o){
-    var later=function(m,ms){setTimeout(function(){onMsg(m)},ms)};
-    var S=standIn.games||(standIn.games=[
-      {id:"s:0",n:"Assassin's Creed Shadows",api:"DX12",cover:"",cav:{why:"Not tried yet on this game."},tint:356,hue0:350},
-      {id:"s:1",tint:205,hue0:205,n:"Hearts of Iron IV",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."},inst:{b:"e39bbca",parts:["dlss"]}},
-      {id:"s:2",tint:28,hue0:28,n:"Call of Duty: WWII",api:"DX11",cover:""},
-      {id:"s:3",tint:42,hue0:42,n:"Anno 1800",api:"DX11/12",cover:""},
-      {id:"s:4",tint:130,hue0:130,n:"Sniper Elite 5",api:"DX12",cover:"",cav:{why:"This game has anti-cheat. Switch it off before you play."}},
-      {id:"s:5",tint:275,hue0:275,n:"Sniper Elite: Resistance",api:"DX12",cover:""},
-      {id:"s:6",tint:215,hue0:215,n:"Battlefield 4",api:"DX11",cover:"",block:{why:"ReShade is already in this game's folder. Remove it first."}},
-      {id:"s:7",tint:48,hue0:48,n:"Total War: Pharaoh Dynasties",api:"DX11",cover:"",cav:{why:"Not tried yet on this game."}},
-      {id:"s:8",tint:318,hue0:318,n:"Star Wars Battlefront II",api:"DX11",cover:"",block:{why:"This game's own anti-aliasing (TAA) can't be turned off."}}]);
-    function find(id){for(var i=0;i<S.length;i++)if(S[i].id===id)return S[i]}
-    if(o.cmd==="ready"){
-      later({ev:"hello",gpu:{dlss:[1,1,0],fsr:[1,1],name:"Stand-in GPU"},build:{hash:"0000000",have:{dlss:true,fsr:true}}},10);
-      LAUNCHERS.forEach(function(n,i){later({ev:"scan",launcher:n,state:"now"},40+i*60);later({ev:"scan",launcher:n,state:"done",count:i?0:S.length},80+i*60)});
-      later({ev:"library",games:JSON.parse(JSON.stringify(S))},460);
-    }else if(o.cmd==="sync"){later({ev:"library",games:JSON.parse(JSON.stringify(S))},300)}
-    else if(o.cmd==="install"||o.cmd==="uninstall"){
-      var g=find(o.id),fail=/Pharaoh/.test(g.n)&&o.cmd==="install"&&!g._tried;g._tried=1;
-      for(var i=0;i<4;i++)later({ev:"progress",id:o.id,step:i},200+i*500);
-      if(fail)later({ev:"done",id:o.id,ok:false,why:"A file in the game's folder is in use.",todo:"Close the game and its launcher, then try again. Everything was put back the way it was."},1300);
-      else{if(o.cmd==="install")g.inst={b:"0000000",parts:o.parts};else delete g.inst;
-        later({ev:"done",id:o.id,ok:true,game:JSON.parse(JSON.stringify(g))},2300)}
-    }else if(o.cmd==="openfolder"){
-    }else if(o.cmd==="bug"){later({ev:"bugdone",ok:true,id:"NA-"+Math.random().toString(36).slice(2,6).toUpperCase()},600)}
-    else if(o.cmd==="savereport"){later({ev:"report",path:"Documents\\NeuralAlias-install-report.txt"},100)}
-  }
 })();
