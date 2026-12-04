@@ -146,6 +146,9 @@ DWORD WINAPI InitThread(LPVOID)
     // GPU timestamps around the DLSS evaluate ([observe] gpu_timing=0 to disable).
     na::gputime::SetEnabled(GetPrivateProfileIntW(L"observe", L"gpu_timing", 1, ini) == 1);
     na::mode::Start();
+    // NOTE (Cort, 2026-12-04): the route for games that already ship DLSS must be
+    // explicitly disabled. This entry point serves only those games, so no package
+    // or installer may install NeuralAlias as the game's Streamline file.
     na::referee::route_a::Configure(ini);
     na::settings::ConfigureReferee(false, na::referee::gpu::Supported());
     na::observe::RequestInstall(GetPrivateProfileIntW(L"observe", L"producers", 1, ini) == 1);

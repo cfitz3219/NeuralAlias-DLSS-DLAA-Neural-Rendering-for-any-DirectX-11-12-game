@@ -241,6 +241,9 @@ DWORD WINAPI InitThread(LPVOID)
     startup_checkpoint("startup: read anisotropic profile begin");
     na::fg::preset::ReadAnisoOverride();
     startup_checkpoint("startup: read anisotropic profile end");
+    // NOTE (Cort, 2026-12-04): the route for games that already ship DLSS must be
+    // explicitly disabled. It stays off unless [route_a] enabled=1; keep the default 0,
+    // and no package or installer may write enabled=1.
     bool route_a = GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1;
     bool route_a_started = false;
     if (route_a) {

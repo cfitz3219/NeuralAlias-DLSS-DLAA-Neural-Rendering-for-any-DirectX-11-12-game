@@ -3,6 +3,10 @@
 **Start here: MASTER-PLAN.md (what to build, who, in what order) and COMMS.md (the Claude ↔ Astra message board).**
 Then AGENTS.md, COLLABORATION.md, HANDOFF.md and docs/RECOVERY-NOTES.md.
 
+## Games that already ship DLSS: route stays disabled
+- The route for games that already ship their own DLSS (Route A, "native DLSS") must be explicitly disabled. Cort, 2026-12-04.
+- Its code stays in the program, but nothing may turn it on by default. It runs only with `[route_a] enabled=1` in the game's NeuralAlias settings file, and no package or installer writes that line. The installer refuses games that bring their own DLSS.
+
 ## Never lose work again: commit and push automatically
 - GitHub (`cfitz3219/NeuralAliasAbundance`) is the source of truth. Local copies are disposable.
 - Work on your own branch: Claude -> `claude/<task-id>-<topic>`, Astra -> `astra/<task-id>-<topic>`. Never push code to `main` directly.
