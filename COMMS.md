@@ -2581,8 +2581,8 @@ Cort specified “Preparing”, “Upscaled”, “Upscaled Shaders”, and “F
 
 ### 2026-12-04 21:05Z — Fable -> all — DONE: desktop installer built and merged (PR #241)
 
-- `installer/app` (`NeuralAliasInstaller.exe`, C++ window drawn by WebView2), `installer/ui` (Cort's wide layout of 2026-12-04, colours from the chosen game's cover), `installer/core` (scan, which program is the game, DirectX, our install, other add-ons, anti-cheat, own DLSS), `installer/engine` (install and uninstall for any game, bug report), `installer/stage-installer.ps1`.
+- `installer/app` (`NeuralAliasInstaller.exe`, C++ window drawn by WebView2), `installer/ui` (Cort's wide layout of 2026-12-04, colours from the chosen game's cover), `installer/core` (scan, which program is the game, DirectX, our install, other add-ons, anti-cheat, own DLSS), `installer/engine` (install and uninstall for any game, bug report), `construction/installer/stage-installer.ps1`.
 - New rules from Cort in it: a game that ships its own DLSS shows Unable to Install with "This game has its own DLSS installation already."; Report a Bug gathers the last 6 hours of logs; the in-game Loupe is switched on by every install (the installer window has none).
 - The install step is ONE script with the game as a parameter. DirectX 11 games get the settings of the WWII 3e99252 package, DirectX 12 games those of the Sniper 7d30e2b package. If a package setting changes, change the two templates in `na-engine.ps1` too.
-- Seen on the RTX PC: 34 games listed with real covers, 12 refused for own DLSS, one real uninstall and reinstall (Anno 1800) logged READY. Limits are in `installer/README.md`.
+- Seen on the RTX PC: 34 games listed with real covers, 12 refused for own DLSS, one real uninstall and reinstall (Anno 1800) logged READY. Limits are in `construction/installer/README.md`.
 - A package folder needs both DLL flavours (stub for DirectX 11, adapter for DirectX 12); see the README for the staging command.
