@@ -1,10 +1,10 @@
 # Desktop Installer: build-ready plan
 
-Written by Claude (Fable), 2026-11-20, at Cort's request: "add to the documentation and descriptions. How best to code and enable smooth function. Is there a free 3rd party program which would be useful to power it? I want the carousel to work smoothly as butter. I want the program to know everything it needs to know about the games in it. Don't build it but get it ready for building."
+Written 2026-11-20, at Cort's request: "add to the documentation and descriptions. How best to code and enable smooth function. Is there a free 3rd party program which would be useful to power it? I want the carousel to work smoothly as butter. I want the program to know everything it needs to know about the games in it. Don't build it but get it ready for building."
 
 **Status: plan only. Nothing here is built, and nothing is to be built until Cort says go.**
 
-This page builds on Astra's approved design, [INSTALLER-CAROUSEL-DESIGN.md](INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and her installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). The build uses the approved Proposal 04 artwork carousel and includes Cort's GPU Detector and backend tabs. This page specifies the stack, game discovery, GPU checks, install transaction and build order.
+This page builds on the approved design, [INSTALLER-CAROUSEL-DESIGN.md](../../docs/INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and the installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](../../docs/BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). The build uses the approved Proposal 04 artwork carousel and includes Cort's GPU Detector and backend tabs. This page specifies the stack, game discovery, GPU checks, install transaction and build order.
 
 A picture version of this plan, with a moving carousel sketch, is linked from the pull request.
 
@@ -64,7 +64,7 @@ Why this one:
 
 1. **It reuses what Cort already approved.** The approved mockup is an HTML page and the Poise font already ships as web font files (`design/poise/fonts/*.woff2`). With a web-page window, the approved design becomes the real window instead of being redrawn from scratch in another toolkit.
 2. **Smoothness comes built in.** WebView2 is the Chromium engine that is already part of Windows 11. It moves and fades pictures on the graphics card, on its own track, separate from the program's other work. Tilted cards in depth, fading and blur are things it does natively. That is exactly what the carousel is.
-3. **It reuses the game-finding code Astra already pointed to.** Tauri's working half is written in Rust, the same language as the MIT-licensed [DLSS5oneclick](https://github.com/faisalkindi/DLSS5oneclick) library and game-folder inspection named in Astra's design. That code can be studied or adapted directly, with its notice kept.
+3. **It reuses the game-finding code the design already pointed to.** Tauri's working half is written in Rust, the same language as the MIT-licensed [DLSS5oneclick](https://github.com/faisalkindi/DLSS5oneclick) library and game-folder inspection named in the approved design. That code can be studied or adapted directly, with its notice kept.
 4. **Small and self-contained.** One program of roughly 10 MB. No runtime to install on Windows 11.
 5. **Nothing new on Cort's PC to build it.** GitHub's build machines (which already build our program on every change) can build the installer too. Cort downloads the finished program. No new tools installed, and no compiling on the PC that has logged processor errors.
 
@@ -94,7 +94,7 @@ Licences below are as I know them today. **Each one is confirmed against the pro
 | Reading a game's exe (32 or 64-bit, which DirectX it asks for) | `goblin` or `pelite` | MIT | The same check `deploy-native11.ps1` already does for 32/64-bit, extended |
 | Reading the Windows registry | `winreg` | MIT | For GOG and other launchers |
 | Shrinking cover pictures for the cache | `image` | MIT or Apache-2.0 | |
-| Font | **Poise** (Astra, from Jost) | SIL OFL 1.1 | Already in `design/poise/` |
+| Font | **Poise** (adapted from Jost) | SIL OFL 1.1 | Already in `design/poise/` |
 
 ### Cover art and game facts: where they come from
 
@@ -120,7 +120,7 @@ Smooth means one thing: every time the monitor refreshes, a new picture is ready
 ### The seven rules
 
 1. **Only move, turn and fade.** Cards change only their position, angle and transparency. The graphics card does those three without redrawing the picture. Nothing in the carousel ever changes size, layout or text while moving.
-2. **One number runs the show.** The carousel has a single position, like a dial: 3.0 means game three is in front, 3.5 means halfway to game four. Each card's place, tilt, fade and stacking order is worked out from how far it is from that number. One number in, nine cards out. This is what makes drag, arrows, keyboard and mouse wheel all feel identical, as Astra's design asks.
+2. **One number runs the show.** The carousel has a single position, like a dial: 3.0 means game three is in front, 3.5 means halfway to game four. Each card's place, tilt, fade and stacking order is worked out from how far it is from that number. One number in, nine cards out. This is what makes drag, arrows, keyboard and mouse wheel all feel identical, as the approved design asks.
 3. **A spring, not a timer.** Pressing an arrow moves the *target*. The position chases the target like a soft spring and settles in about a quarter of a second with no bounce. Press five times quickly and it simply glides further; nothing queues up and nothing snaps. Letting go of a drag carries on with the speed of your hand, then settles on the nearest game.
 4. **Blur is prepared, never computed live.** Live blur is the one costly effect in the approved look. So each cover is saved twice in the cache: sharp, and already soft and dark. Side cards cross-fade between the two. Same look, no cost while moving.
 5. **Pictures are ready before they are needed.** Covers are shrunk once to the exact size they are shown at, saved in the cache, and unpacked into graphics memory ahead of time for the games just out of view. A picture is never unpacked while the carousel is moving. A game with no art yet shows its name on a Poise card and swaps quietly when the art arrives.
@@ -131,8 +131,8 @@ Smooth means one thing: every time the monitor refreshes, a new picture is ready
 
 - The frame clock follows the monitor, so 60, 144 and 240 Hz all work without settings. Motion is worked out from elapsed time, never from a count of frames.
 - A click or key press starts motion on the very next frame. No waiting for a double-click or a previous move to finish.
-- The Go bar's colour for a newly selected game appears as soon as the card lands, from the cached record. "Checking compatibility..." (Astra's suggestion 6) shows only on a game's very first scan.
-- The first and last game: stop softly at the ends, with a small give. This was left open in Astra's design; it is a one-line change either way and is Cort's call when he sees it.
+- The Go bar's colour for a newly selected game appears as soon as the card lands, from the cached record. "Checking compatibility..." (design suggestion 6) shows only on a game's very first scan.
+- The first and last game: stop softly at the ends, with a small give. This was left open in the approved design; it is a one-line change either way and is Cort's call when he sees it.
 - Windows' "reduce motion" setting is honoured: cards change places with a quick fade instead.
 
 ### How we will know it is smooth (no eyeballing numbers)
@@ -141,11 +141,11 @@ The window has a built-in **smoothness log**. A test command spins the carousel 
 
 ---
 
-## 3a. The approved look, written down (Astra's Proposal 04)
+## 3a. The approved look, written down (Proposal 04)
 
-The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a picture of it ("The top part is the UI. The bottom is an explanation") and said of an earlier plain sketch: "it doesn't look how i want it. Astra had a better UI look. Light reflections of the game art." This section records that look in words and numbers so it survives. The picture is in the repo at [`design/installer/astra-proposal-04.png`](../design/installer/astra-proposal-04.png) (added at Cort's word, 2026-11-20), with copies in the project's shared files and on Cort's PC in `Documents\NeuralAlias-Installer-Design-SAVED`.
+The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a picture of it ("The top part is the UI. The bottom is an explanation") and said of an earlier plain sketch: "it doesn't look how i want it. [...] Light reflections of the game art." He preferred the look of Proposal 04. This section records that look in words and numbers so it survives. The picture is in the repo at [`design/installer/proposal-04.png`](../../design/installer/proposal-04.png) (added at Cort's word, 2026-11-20), with copies in the project's shared files and on Cort's PC in `Documents\NeuralAlias-Installer-Design-SAVED`.
 
-![Astra's Proposal 04](../design/installer/astra-proposal-04.png) A working rebuild is on the picture page linked from the pull request.
+![Proposal 04](../../design/installer/proposal-04.png) A working rebuild is on the picture page linked from the pull request.
 
 **Top to bottom**
 
@@ -156,10 +156,10 @@ The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a 
 5. The selected game's name in Poise Light, and a small line: "Saved library information · DX12".
 6. Two small square arrow buttons with a counter between them: "05 / 09".
 7. The Go bar: 300 px wide, centred.
-8. One box titled "Installation Options" holds the active tab’s three FSR 3 or four DLSS checkboxes. The selected count covers the active tab. See [the feature order and row treatments](INSTALLER-CAROUSEL-DESIGN.md#backend-tabs-and-feature-selection).
+8. One box titled "Installation Options" holds the active tab’s three FSR 3 or four DLSS checkboxes. The selected count covers the active tab. See [the feature order and row treatments](../../docs/INSTALLER-CAROUSEL-DESIGN.md#backend-tabs-and-feature-selection).
 9. Footer hairline with small notes.
 
-The first-run GPU Detector opens over this window and uses its existing palette. The [visual specification](INSTALLER-CAROUSEL-DESIGN.md#first-launch--gpu-detector) shows the exact columns, sizing, strikethroughs and GPU selector.
+The first-run GPU Detector opens over this window and uses its existing palette. The [visual specification](../../docs/INSTALLER-CAROUSEL-DESIGN.md#first-launch--gpu-detector) shows the exact columns, sizing, strikethroughs and GPU selector.
 
 **Colours** (sampled from the picture)
 
@@ -184,11 +184,11 @@ The first-run GPU Detector opens over this window and uses its existing palette.
 | Turned toward the middle | 0° | 33° | 36° | 38° | 40° |
 | Dimmed and softened | none | slight | more | more | most, fading out |
 
-So there is breathing room beside the selected cover and the side stacks tighten and fade, as Astra's handoff note said. Covers are centred on one line (no floor), each with a soft shadow, rounded corners and a fine light edge. Side covers and the arrows both move one game.
+So there is breathing room beside the selected cover and the side stacks tighten and fade, as the handoff note said. Covers are centred on one line (no floor), each with a soft shadow, rounded corners and a fine light edge. Side covers and the arrows both move one game.
 
 **The light on the art.** Covers look glossy: a soft band of light lies across each one and moves as the cover turns. To keep this free of cost while moving, the band is one ready-made strip per card that the graphics card only slides (rule 4 in section 3). The same goes for the dim, soft side covers.
 
-**The action bar explanation** (the lower part of Astra's picture) is kept word for word: Ready: "The selected features can be installed." With caveats: "Hover or select * to read the specific caveats." Unavailable: "Explain which selection cannot work, and why." Nothing selected, hover: "'Please make a selection' appears above the bar." Also: "Compatibility follows selected features. While detection runs: 'Checking compatibility…' · Uninstalled overlay options remain visible, grayed out and labelled 'Not installed'." Sync: the first scan reports what it found; later scans stop silently.
+**The action bar explanation** (the lower part of the Proposal 04 picture) is kept word for word: Ready: "The selected features can be installed." With caveats: "Hover or select * to read the specific caveats." Unavailable: "Explain which selection cannot work, and why." Nothing selected, hover: "'Please make a selection' appears above the bar." Also: "Compatibility follows selected features. While detection runs: 'Checking compatibility…' · Uninstalled overlay options remain visible, grayed out and labelled 'Not installed'." Sync: the first scan reports what it found; later scans stop silently.
 
 ---
 
@@ -232,7 +232,7 @@ The scanner covers what can be seen. What we have *learned* (route, final build,
 
 ### How the Go bar picks its colour
 
-The colour answers "for the boxes ticked right now", as Astra's suggestion 3 asks.
+The colour answers "for the boxes ticked right now", as design suggestion 3 asks.
 
 | Colour | Shown when | Hover / asterisk text comes from |
 |---|---|---|
@@ -279,7 +279,7 @@ FSR 3 is cross-vendor. Use the same temporal upscaler eligibility for AA at nati
 | GeForce GTX 10/16 series | Baseline met | Needs explicit qualification |
 | Intel Arc, Intel UHD, Radeon iGPU or other unlisted adapter | Per-adapter API and FSR upscaler probe | Separate FG probe and explicit qualification |
 
-A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
+A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
 
 ### Decisions shown to the user
 
@@ -313,7 +313,7 @@ What this keeps, for free: the script refuses to overwrite a game's own files, r
 
 What has to change in the existing scripts, and no more:
 
-1. **One script for both routes.** Today DX12 packages carry their own `deploy.ps1` and native DX11 uses `deploy-native11.ps1`. Astra's audit (F1) already asks for one parameterised transaction and one release manifest. That work is the foundation for this program and is worth doing even without the window.
+1. **One script for both routes.** Today DX12 packages carry their own `deploy.ps1` and native DX11 uses `deploy-native11.ps1`. The installer audit (F1) already asks for one parameterised transaction and one release manifest. That work is the foundation for this program and is worth doing even without the window.
 2. **A machine-readable answer.** The script adds one line of structured result (worked, or the exact reason it stopped) so the window can show the same message the log has.
 3. **Backend and feature choice as parameters.** Pass the active backend and its checked feature IDs to the script. The manifest and transaction enforce the selection and dependencies, with preflight and runtime checks from [section 4a](#4a-gpu-detector-and-backend-eligibility).
 
@@ -323,7 +323,7 @@ What has to change in the existing scripts, and no more:
 
 **One program.** The Desktop Installer is a separate, small program, like GameCheck: never loaded by a game, and the game program runs without it. It always installs the one NeuralAlias program, whichever game and API. The numbered `.cmd` files keep working beside it, so a test package never depends on the window.
 
-**In-game menu.** Per Astra's design, features that were not installed stay visible in the Home menu, grayed, labelled "Not installed". The install receipt already says what was installed; the Home menu reads that. One small change, in the stage that wires Go.
+**In-game menu.** Per the approved design, features that were not installed stay visible in the Home menu, grayed, labelled "Not installed". The install receipt already says what was installed; the Home menu reads that. One small change, in the stage that wires Go.
 
 ---
 
@@ -333,8 +333,8 @@ Each stage ends in something Cort can see or a log he can hand over. No stage st
 
 | Stage | What is built | Done when |
 |---|---|---|
-| **0. Settle the choices** | Nothing built. Cort says yes or no to Tauri plus a web-page window. The v4 mockup is put into the repo (see open items). Licences confirmed. Astra and Sol agree the record and catalog fields. | Cort's go; mockup in `design/installer/`; one licence table |
-| **1. One install script for any game** | The existing transactions folded into one script with the game as a parameter, a structured result line and backend/feature parameters (Astra's F1). No window. | For each game with a final build, the new script leaves the game folder identical to today's package, and uninstall restores it exactly. Checked by fingerprints in a log. Plus the four items of section 8a: automatic DirectX choice on every install, one set of safety checks, one home for receipts, and a game offering both DirectX 11 and 12 proven to work on each from one install. |
+| **0. Settle the choices** | Nothing built. Cort says yes or no to Tauri plus a web-page window. The v4 mockup is put into the repo (see open items). Licences confirmed. The record and catalog fields are agreed. | Cort's go; mockup in `design/installer/`; one licence table |
+| **1. One install script for any game** | The existing transactions folded into one script with the game as a parameter, a structured result line and backend/feature parameters (audit finding F1). No window. | For each game with a final build, the new script leaves the game folder identical to today's package, and uninstall restores it exactly. Checked by fingerprints in a log. Plus the four items of section 8a: automatic DirectX choice on every install, one set of safety checks, one home for receipts, and a game offering both DirectX 11 and 12 proven to work on each from one install. |
 | **2. The scanner, as a command with no window** | Finds games across the launchers and writes the records and a plain report. Enumerates Windows GPUs and probes capability on the worker. | On Cort's PC the report lists every installed game with the right folder, every game exe in it, 32/64-bit, DirectX candidates and DLSS/Frame Gen files, flags a game found twice or in a folder that no longer exists, and says why for anything it skipped. The no-game-names check passes in CI. |
 | **3. The carousel, looking only** | The window with real covers, the approved layout, arrows, drag, keys and type-to-find (section 8b), plus the first-launch GPU popup and backend tabs. Go does nothing yet. | The smoothness log from a 100-game spin on Cort's monitor shows **no late frames**, and Cort, seeing it, says it is smooth and matches the mockup. |
 | **4. The Go bar tells the truth** | GPU/driver results and the current package manifest join game records, the catalog and GameCheck to drive tab locks, bar states and per-feature reasons. Still installs nothing. | Every game on the scorecard shows the colour and reason the scorecard gives. A game we have never tried shows yellow "not tried yet", never green. |
@@ -344,34 +344,34 @@ Each stage ends in something Cort can see or a log he can hand over. No stage st
 
 Stages 1 and 2 need no window and help today's test packages by themselves, so they are safe to do first whenever Cort gives the word.
 
-**Suggested owners, for Astra and Sol to answer in COMMS:** Astra, design owner and review of the window against her design; a Claude thread builds the scanner, the window and the catalog generator; Sol, the single install script, the build store and the merge.
+**Suggested split of the work:** one owner for the design and for reviewing the window against it; one for the scanner, the window and the catalog generator; one for the single install script, the build store and the merge.
 
 ---
 
 ## 7. Open items
 
-1. **The original Proposal 04 file is still missing** from `Documents\NeuralAlias-Installer-Proposal-v4\` on Cort's PC (checked 2026-11-20) and was never in the repo. Cort supplied a picture of it the same day; section 3a records the look from that picture. **Astra, if you still have the HTML file, please commit it to `design/installer/`** so Stage 3 can start from your file instead of a rebuild.
+1. **The original Proposal 04 file is still missing** from `Documents\NeuralAlias-Installer-Proposal-v4\` on Cort's PC (checked 2026-11-20) and was never in the repo. Cort supplied a picture of it the same day; section 3a records the look from that picture. **If the HTML file turns up, commit it to `design/installer/`** so Stage 3 can start from it instead of a rebuild.
 2. **Stack choice** is Cort's: Tauri plus web page (recommended) or the C++ fallback.
-3. **Wraparound at the ends**, checkbox defaults and exact timing stay Cort's calls on seeing Stage 3, as Astra's design left them.
+3. **Wraparound at the ends**, checkbox defaults and exact timing stay Cort's calls on seeing Stage 3, as the approved design left them.
 4. **Sharing beyond Cort's PC** raises two questions that do not block building: where the NVIDIA DLSS file comes from on someone else's PC, and signing the program so Windows does not warn. Both wait until a public release is on the table.
 5. **Route B today is DLAA only**, with added upscaling held off by the master switch. The DLSS checkbox and the Go bar reflect whatever the master switch allows at the time; the window never promises more than the build delivers.
 
 ---
 
-## 8. Outside notes checked against the code (Gemini, 2026-11-20)
+## 8. Outside notes checked against the code (2026-11-20)
 
-Cort passed on eight notes from Gemini and asked: evaluate, and fix where he is right. Each note was checked against what the code and install scripts on `main` actually do. Four exposed real gaps and the plan is changed for them. Two are already covered. Two do not fit this project's rules.
+Cort passed on eight outside notes and asked: evaluate, and fix where they are right. Each note was checked against what the code and install scripts on `main` actually do. Four exposed real gaps and the plan is changed for them. Two are already covered. Two do not fit this project's rules.
 
-| # | Gemini's note | Verdict | What the code shows | Change to the plan |
+| # | The note | Verdict | What the code shows | Change to the plan |
 |---|---|---|---|---|
-| 1 | "Go" is ambiguous; show Install, then Launch / Uninstall | **Partly right** | The plan had Uninstall and Save logs but never said what the window shows once a game is installed. | "Go" stays (Cort's word, Astra's design). The installed state is now defined: 8b. |
+| 1 | "Go" is ambiguous; show Install, then Launch / Uninstall | **Partly right** | The plan had Uninstall and Save logs but never said what the window shows once a game is installed. | "Go" stays (Cort's word, the approved design). The installed state is now defined: 8b. |
 | 2 | Do not gray out "Already in game"; offer to overwrite the game's DLSS file | **Not for now** | On games that ship DLSS our install is add-only: it never replaces the game's `nvngx_dlss.dll` or Streamline files and refuses if a file is already there. What a power user wants from an "upgrade" (DLSS preset, DLAA mode, Neural Rendering) is already offered in the Home menu on those games. | None. "Already in game" stays as approved. Replacing a game's own NVIDIA file is a separate feature and Cort's call if he ever wants it. |
 | 3 | Add a gear with DLSS preset and 16x AF before launch | **Does not fit our rules** | Preset, picture mode, sharpness and Neural Rendering are chosen in the Home menu and apply live. Cort's rules: one control per setting, never a duplicate; every setting live. Anisotropic filtering is being made automatic with no control (PR 188). | None for the installer. One thing found on the way, for the menu owners: the Frame Generation preset (A/B/C) still needs a game restart, which conflicts with the no-restart rule. |
 | 4 | A carousel is tedious with 100+ games | **Right** | The plan made a big library cheap to draw, not easy to search. | Type-to-find and ordering added: 8b. |
 | 5 | Dual DirectX 11/12 games: the installer cannot know which the user will pick | **Right about the risk, wrong about the mechanism** | We install one file (`dxgi.dll`), not a `d3d11.dll` or `d3d12.dll`. That one file contains both paths and can choose by itself at the game's first frame. But only the combined installer switches that on (`graphics_api=auto`). The native DirectX 11 install script pins DirectX 11, so if the user later switches the game to DirectX 12 the program silently does nothing. Automatic choice has only been proven in tests, never in a real game that offers both. | Stage 1 requirement added: 8a. |
 | 6 | Show the install path; open folder; locate manually | **Right** | The record held the folder but the window never showed it. | Added: 8b. |
 | 7 | Scan for ReShade, Special K and others before installing | **Mostly already there, but uneven** | Every script refuses to install over a file it does not recognise, and refuses while the game is running. But the checks differ by script: the 32/64-bit check exists only in the native DirectX 11 script, and nothing names what was found. Our file cannot hand over to another add-on, so refusing is the right answer. | Stage 1 requirement added: 8a. |
-| 8 | Keep a per-game state file in `%LOCALAPPDATA%` | **Already planned, and more needed than he knew** | The plan's per-game record covers this. The check found the real problem underneath: install receipts are kept in four different places today, two of them inside the package folder in Documents. Delete that package folder and the receipt needed for a clean uninstall goes with it. | Stage 1 requirement added: 8a. |
+| 8 | Keep a per-game state file in `%LOCALAPPDATA%` | **Already planned, and more needed than the note knew** | The plan's per-game record covers this. The check found the real problem underneath: install receipts are kept in four different places today, two of them inside the package folder in Documents. Delete that package folder and the receipt needed for a clean uninstall goes with it. | Stage 1 requirement added: 8a. |
 
 ### 8a. Added to Stage 1 (the one install script)
 
@@ -382,7 +382,7 @@ Cort passed on eight notes from Gemini and asked: evaluate, and fix where he is 
 
 ### 8b. Added to the window
 
-Proposals for Astra and Cort, since the look is theirs. None changes Proposal 04's layout. Cort said "Implement what you approve of" (2026-11-20 11:50Z), so all four are now shown working in the sketch page (type a name, folder line with Locate manually, Installed / Play / Uninstall, remembered ticks). The real window is still not built.
+Proposals for Cort, since the look is his. None changes Proposal 04's layout. Cort said "Implement what you approve of" (2026-11-20 11:50Z), so all four are now shown working in the sketch page (type a name, folder line with Locate manually, Installed / Play / Uninstall, remembered ticks). The real window is still not built.
 
 - **Installed state.** A game with our program installed shows a small "Installed · build" line under its name. The bar reads **Play**, and a quiet **Uninstall** sits beside the arrows. Ticking a different set of features turns the bar back into **Go** to apply the change. Play starts the game the way the package's `00-PLAY` file does today.
 - **Where the game is.** The small line under the name ("Saved library information · DX12") also carries the folder. Clicking it opens the folder. **Locate manually** is offered there, and automatically when the folder no longer exists or the same game is found in two places.
@@ -393,7 +393,7 @@ Proposals for Astra and Cort, since the look is theirs. None changes Proposal 04
 
 ## 9. The glass installer: Cort's decisions, 2026-11-26 to 2026-12-03
 
-Still plan only; the installer is parked. Where this section and anything above differ, **this section wins**. The mockups and pictures are in [`design/installer/glass/`](../design/installer/glass/): open `installer-latest.html` in a browser (works offline). Earlier steps are kept beside it: `installer-glass-match-20261202.html` and `installer-webview2-20261126.html`.
+Still plan only; the installer is parked. Where this section and anything above differ, **this section wins**. The mockups and pictures are in [`design/installer/glass/`](../../design/installer/glass/): open `installer-latest.html` in a browser (works offline). Earlier steps are kept beside it: `installer-glass-match-20261202.html` and `installer-webview2-20261126.html`.
 
 **Look (decided)**
 - WebView2 window, frameless, Poise everywhere, the light 26 px NeuralAlias wordmark, nothing under about 14.5 px.

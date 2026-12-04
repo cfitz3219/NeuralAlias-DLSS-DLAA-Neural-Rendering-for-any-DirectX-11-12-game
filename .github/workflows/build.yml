@@ -5,7 +5,7 @@ name: build
 
 on:
   push:
-    branches: ["main", "claude/**", "astra/**"]
+    branches: ["**"]
   pull_request:
 
 permissions:
@@ -149,7 +149,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
-          powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\installer\engine\na-engine.selftest.ps1 *> installer-selftest.txt
+          powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File .\construction\installer\na-engine.selftest.ps1 *> installer-selftest.txt
           $code = $LASTEXITCODE
           Get-Content installer-selftest.txt
           Select-String -Path installer-selftest.txt -Pattern '^FAIL ' | ForEach-Object { Write-Output "::error::installer self-test: $($_.Line)" }
@@ -168,9 +168,14 @@ jobs:
         run: |
           $exe = Get-ChildItem build -Recurse -Filter NeuralAliasInstaller.exe | Select-Object -First 1
           if (-not $exe) { Write-Output '::error::NeuralAliasInstaller.exe was not built (see the configure output for the WebView2 fetch)'; exit 1 }
-          foreach ($n in 'ui/index.html', 'ui/app.js', 'ui/style.css', 'ui/fonts/Poise-Light.woff2', 'engine/na-engine.ps1', 'catalog.json') {
+          foreach ($n in 'ui/index.html', 'ui/app.js', 'ui/style.css', 'ui/fonts/Poise-Light.woff2', 'ui/fonts/Poise-Regular.woff2', 'ui/fonts/Poise-Medium.woff2', 'ui/fonts/OFL.txt', 'engine/na-engine.ps1', 'engine/na-bug-report.ps1', 'catalog.json') {
             if (-not (Test-Path (Join-Path $exe.DirectoryName $n))) { Write-Output "::error::missing beside the installer: $n"; exit 1 }
           }
+          # Preview and test files live in construction/ and must never travel with the program.
+          foreach ($n in 'ui/standin.js', 'engine/na-engine.selftest.ps1') {
+            if (Test-Path (Join-Path $exe.DirectoryName $n)) { Write-Output "::error::must not be beside the installer: $n"; exit 1 }
+          }
+          if (Select-String -Path (Join-Path $exe.DirectoryName 'ui/app.js') -Pattern 'Stand-in GPU' -SimpleMatch -Quiet) { Write-Output '::error::made-up preview data is in the shipped ui/app.js'; exit 1 }
           Write-Output "::notice::NeuralAliasInstaller.exe $($exe.Length) bytes at $($exe.FullName)"
           "INSTALLER_DIR=$($exe.DirectoryName)" | Out-File -Append $env:GITHUB_ENV
       - name: Keep the desktop installer (program and window files, no NVIDIA or AMD files)

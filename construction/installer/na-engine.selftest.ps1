@@ -1,6 +1,6 @@
 # Runs the install step against a made-up game folder: install, check, uninstall, check the folder is as it was.
 # Used by CI (Windows) and before staging on the build PC. Touches only a temporary folder.
-param([string] $Engine = (Join-Path $PSScriptRoot 'na-engine.ps1'))
+param([string] $Engine = (Join-Path $PSScriptRoot '..\..\installer\engine\na-engine.ps1'))
 $ErrorActionPreference = 'Stop'
 $failed = 0
 function Check([bool] $ok, [string] $what) { if ($ok) { Write-Host "ok   $what" } else { Write-Host "FAIL $what"; $script:failed++ } }
