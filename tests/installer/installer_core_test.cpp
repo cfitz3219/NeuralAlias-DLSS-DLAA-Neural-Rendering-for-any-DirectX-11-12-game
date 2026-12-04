@@ -219,6 +219,27 @@ int main()
         f = inspect(m, cat);
         CHECK(f.found && f.exe == "zz4.exe" && f.dx11);
     }
+    // A game that ships DLSS itself is refused with its own reason, wherever the file sits (also deep inside an
+    // engine folder). Our own DLSS folder does not count, and an existing install still shows as installed.
+    {
+        const LauncherGame g = game("t:known", "ships-dlss");
+        write_pe(g.root / "bin" / "x64" / "play.exe", { "d3d12.dll" });
+        write_text(g.root / "bin" / "x64" / "nvngx_dlss.dll", "x");
+        json::Value v;
+        Facts f = inspect(g, cat);
+        CHECK(f.own_dlss && json::parse(game_json(g, f, cat, build, ""), v));
+        CHECK(v.get("block") && v.get("block")->str("why") == "This game has its own DLSS installation already.");
+        const LauncherGame u = game("t:known", "engine-dlss");
+        write_pe(u.root / "Game" / "Binaries" / "Win64" / "Game-Win64-Shipping.exe", { "d3d12.dll" });
+        write_text(u.root / "Engine" / "Plugins" / "Runtime" / "Nvidia" / "DLSS" / "Binaries" / "ThirdParty" / "Win64" / "nvngx_dlss.dll", "x");
+        f = inspect(u, cat);
+        CHECK(f.found && f.exe == "Game-Win64-Shipping.exe" && f.own_dlss);
+        const LauncherGame o = game("t:known", "our-dlss-only");
+        write_pe(o.root / "play.exe", { "d3d11.dll" });
+        write_text(o.root / "NeuralAlias-DLSS" / "nvngx_dlss.dll", "x");
+        f = inspect(o, cat);
+        CHECK(f.found && !f.own_dlss && json::parse(game_json(o, f, cat, build, ""), v) && !v.has("block"));
+    }
     // A tool the launcher lists that the catalog marks as not a game is left out.
     {
         Catalog hide;

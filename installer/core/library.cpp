@@ -341,22 +341,36 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // Level by level, so the programs near the top of the game's folder are always seen, however many thousand
     // data files a game keeps in its subfolders.
     size_t seen = 0;
-    std::vector<fs::path> level{ game.root };
-    for (int depth = 0; depth <= 4 && !level.empty() && seen <= 200000; ++depth) {
-        std::vector<fs::path> next;
-        for (const fs::path& dir : level) {
+    // Past four levels (and inside an engine folder) only folders that usually hold libraries are followed: that is
+    // where a game keeps its own DLSS file, and it keeps the walk short.
+    const auto library_folder = [](const std::string& n) {
+        for (const char* w : { "engine", "plugins", "plugin", "binaries", "bin", "runtime", "nvidia", "dlss", "ngx", "streamline", "thirdparty", "win64", "x64", "retail", "shipping" })
+            if (n == w) return true;
+        return contains(n, "dlss") || contains(n, "streamline");
+    };
+    struct Dir { fs::path path; bool programs; };
+    std::vector<Dir> level{ { game.root, true } };
+    for (int depth = 0; depth <= 9 && !level.empty() && seen <= 200000; ++depth) {
+        std::vector<Dir> next;
+        for (const Dir& dir : level) {
             std::error_code walk;
-            for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, walk); !walk && it != fs::directory_iterator(); it.increment(walk)) {
+            for (fs::directory_iterator it(dir.path, fs::directory_options::skip_permission_denied, walk); !walk && it != fs::directory_iterator(); it.increment(walk)) {
                 if (++seen > 200000) break;
                 const std::string name = lower(u8(it->path().filename()));
                 if (it->is_directory(ec)) {
                     for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+                    if (name == "neuralalias-dlss") continue; // our own DLSS folder
                     const bool skip = name == "redist" || name == "_commonredist" || name == "__installer" || name == "directx" || name == "vcredist" || name == "dotnet"
-                        || name == "prerequisites" || name == "installers" || ((name == "engine" || name == "support") && depth == 0);
-                    if (!skip && depth < 4) next.push_back(it->path());
+                        || name == "prerequisites" || name == "installers" || (name == "support" && depth == 0);
+                    if (skip) continue;
+                    const bool engine = name == "engine" && depth == 0;
+                    if (dir.programs && !engine && depth < 4) next.push_back({ it->path(), true });
+                    else if (library_folder(name)) next.push_back({ it->path(), false });
                     continue;
                 }
                 if (!it->is_regular_file(ec)) continue;
+                if (name == "nvngx_dlss.dll" || name == "sl.dlss.dll") f.own_dlss = true;
+                if (!dir.programs) continue;
                 for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
                 if (name == "neuralaliashost.ini" && ours_dir.empty()) ours_dir = it->path().parent_path();
                 if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
@@ -491,6 +505,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     // One reason, the first that applies. Red: it cannot be installed. Yellow: it can, with something to know.
     if (game.xbox)
         reason("block", "Xbox app games sit in a protected Windows folder.", "This Xbox app game is in a protected Windows folder, so NeuralAlias can't add its file there.");
+    else if (f.own_dlss && !f.installed)
+        reason("block", "This game has its own DLSS installation already.", "");
     else if (!f.foreign.empty())
         reason("block", f.foreign + " is already in this game's folder. Remove it first.",
                "Another add-on (" + f.foreign + ") already uses dxgi.dll in this game's folder. NeuralAlias never replaces it. Remove it first, then press Sync.");

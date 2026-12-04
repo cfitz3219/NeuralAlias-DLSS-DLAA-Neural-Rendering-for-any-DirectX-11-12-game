@@ -36,22 +36,26 @@ try {
     $logs = Join-Path $work 'logs'
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
 
-    # Logs from the last 24 hours, with the Windows user name taken out.
+    # Logs from the last 6 hours, with the Windows user name taken out.
     $user = $env:USERNAME
-    $since = (Get-Date).AddHours(-24)
+    $since = (Get-Date).AddHours(-6)
     $budget = 20MB
     $installed = New-Object System.Collections.Generic.List[string]
     $sources = @()
+    # Every game's log folder: the installer's own (runs\<game>) and the ones earlier packages used (<DataRoot>\<name>).
+    $logDirs = @()
     $runs = Join-Path $DataRoot 'runs'
-    if (Test-Path -LiteralPath $runs) {
-        foreach ($d in @(Get-ChildItem -LiteralPath $runs -Directory -ErrorAction SilentlyContinue)) {
-            $mf = Join-Path $d.FullName 'manifest.json'
-            if (Test-Path -LiteralPath $mf) {
-                try { $j = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json; if (-not $j.restoredUtc) { $installed.Add("$($d.Name): build $($j.sourceCommit)") } } catch { }
-            }
-            $sources += @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.LastWriteTime -ge $since -and ($_.Name -match '^(status|startup)(-\d+)?\.log$' -or $_.Name -in 'manifest.json', 'NeuralAliasHost.ini') })
+    if (Test-Path -LiteralPath $runs) { $logDirs += @(Get-ChildItem -LiteralPath $runs -Directory -ErrorAction SilentlyContinue) }
+    if (Test-Path -LiteralPath $DataRoot) {
+        $logDirs += @(Get-ChildItem -LiteralPath $DataRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'runs', 'builds', 'installer' })
+    }
+    foreach ($d in $logDirs) {
+        $mf = Join-Path $d.FullName 'manifest.json'
+        if (Test-Path -LiteralPath $mf) {
+            try { $j = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json; if (-not $j.restoredUtc) { $installed.Add("$($d.Name): build $($j.sourceCommit)") } } catch { }
         }
+        $sources += @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $since -and ($_.Name -match '^(status|startup)(-\d+)?\.log$' -or $_.Name -in 'manifest.json', 'NeuralAliasHost.ini') })
     }
     $il = Join-Path $state 'install-log.txt'
     if (Test-Path -LiteralPath $il) { $sources += Get-Item -LiteralPath $il }

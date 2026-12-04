@@ -63,6 +63,7 @@ struct Facts {
     bool dx9 = false, dx11 = false, dx12 = false, other_api = false;
     std::string anticheat;   // the name that was found, "" when none
     std::string foreign;     // another add-on already using our file's place ("" when none)
+    bool own_dlss = false;   // the game ships DLSS itself (its own nvngx_dlss.dll somewhere in its folders)
     bool installed = false;  // NeuralAlias is beside the program
     std::string build;       // its build, 7 characters, "" when unknown
     std::vector<std::string> parts; // "dlss", "fsr"
