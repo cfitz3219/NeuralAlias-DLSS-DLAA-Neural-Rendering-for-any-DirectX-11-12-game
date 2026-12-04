@@ -35,6 +35,7 @@ if(NOT WIN32)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/CMakeLists.txt")
     add_subdirectory(tests/cpu)
   endif()
+  add_subdirectory(installer) # the desktop installer's portable half and its test
   message(STATUS "Non-Windows: portable core + CPU tests only (DX12 host needs Windows/MSVC x64)")
   return()
 endif()
@@ -497,6 +498,9 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")
   add_subdirectory(tools)       # Claude (C5): nr_replay (local-only, needs SDK lib)
 endif()
+
+# -------------------------------------------------------------------- desktop installer
+add_subdirectory(installer)     # NeuralAliasInstaller.exe (WebView2 window) + its portable core and test
 
 # Reversible per-application FG preset helper; no profile changes at build/test time.
 # DX11-on-DX12 bridge probe: a tiny DX11 "game" run beside dxgi.dll ([dx11on12] enabled=1).
