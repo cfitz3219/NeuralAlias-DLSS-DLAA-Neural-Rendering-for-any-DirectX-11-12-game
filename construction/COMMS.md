@@ -130,7 +130,7 @@ Anno 1800 e7529c3; Sniper Elite 5 446a274; Sniper Elite Resistance 446a274 (came
 
 ## History (archive)
 
-Full verbatim board, 2026-10-23 to 2026-11-18 04:01Z (10,758 lines, 2.4 MB): [`construction/docs/comms-archive/COMMS-2026-10-23-to-2026-11-18.md`](construction/docs/comms-archive/COMMS-2026-10-23-to-2026-11-18.md). Line numbers are where each day starts (entries are mostly, not strictly, in date order). Search the archive for `### 2026-11-05` etc.
+Full verbatim board, 2026-10-23 to 2026-11-18 04:01Z (10,758 lines, 2.4 MB): [`construction/docs/comms-archive/COMMS-2026-10-23-to-2026-11-18.md`](docs/comms-archive/COMMS-2026-10-23-to-2026-11-18.md). Line numbers are where each day starts (entries are mostly, not strictly, in date order). Search the archive for `### 2026-11-05` etc.
 
 | Day | Line | What happened |
 |---|---|---|
@@ -166,7 +166,7 @@ MASTER-PLAN.md and HANDOFF.md were shortened the same way on 2026-11-18; their f
 
 ---
 
-November 17–18 Referee handoffs and Shadow of War evidence are preserved in [the Referee archive](construction/docs/comms-archive/COMMS-2026-11-17-to-18-referee.md), lines 1–528. Its earliest entries overlap the previous full-board snapshot.
+November 17–18 Referee handoffs and Shadow of War evidence are preserved in [the Referee archive](docs/comms-archive/COMMS-2026-11-17-to-18-referee.md), lines 1–528. Its earliest entries overlap the previous full-board snapshot.
 
 ## Recent entries (since 2026-11-19)
 
@@ -1268,9 +1268,9 @@ The Results script passed all eight layer-order and four dropout cases and ran a
 
 | Project evidence | What to carry forward |
 | --- | --- |
-| Anno 1800 responded to changing the render size the game believed it was drawing at. Our sizing notes describe how buffer size, client size and presentation have to agree. | Keep Anno as a regression case and retain that control for engines shown to honor it. A smaller window alone says nothing about the internal 3D render or who drew the final upscale. [Sizing design](construction/docs/NATIVE-PRESENT-SIZING.md) |
-| Sniper Elite 5 has an engine-owned render-scale control. A later Quality run on build `abb6e12` recorded a 2293×960 scene and 3440×1440 output, 16,768 submissions and a best streak of 2,968. The probe reported confirmed delivery to the presented image. The same run counted 618 delivery drops. Two producer-selection refusals occurred 496 and 119 times. | Reuse its controller, upscale boundary and delivery probe. Those aggregate counts point to intermittent matching between the scene and the pass that enlarged it. They do not establish the cause of each drop individually. [Controller](construction/docs/SNIPER-NATIVE-SCALE-CONTROL-20261106.md) · [Run audit](construction/docs/SE5-QUALITY-FLICKER-AUDIT-20261107.md) |
-| Saved Sniper pixels put the sampled ammo text, rifle icon and menu labels after reconstruction. A separate draw dump followed a 1720×720 source into a 3440×1440 canvas, then through later draws to presentation. | Later writes are expected when the game draws the HUD. Reuse the sampled icons and text as a positive control. Check each new layout independently. [HUD verification](construction/docs/SE5-HUD-PIXEL-VERIFICATION-20261107.md) |
+| Anno 1800 responded to changing the render size the game believed it was drawing at. Our sizing notes describe how buffer size, client size and presentation have to agree. | Keep Anno as a regression case and retain that control for engines shown to honor it. A smaller window alone says nothing about the internal 3D render or who drew the final upscale. [Sizing design](docs/NATIVE-PRESENT-SIZING.md) |
+| Sniper Elite 5 has an engine-owned render-scale control. A later Quality run on build `abb6e12` recorded a 2293×960 scene and 3440×1440 output, 16,768 submissions and a best streak of 2,968. The probe reported confirmed delivery to the presented image. The same run counted 618 delivery drops. Two producer-selection refusals occurred 496 and 119 times. | Reuse its controller, upscale boundary and delivery probe. Those aggregate counts point to intermittent matching between the scene and the pass that enlarged it. They do not establish the cause of each drop individually. [Controller](docs/SNIPER-NATIVE-SCALE-CONTROL-20261106.md) · [Run audit](docs/SE5-QUALITY-FLICKER-AUDIT-20261107.md) |
+| Saved Sniper pixels put the sampled ammo text, rifle icon and menu labels after reconstruction. A separate draw dump followed a 1720×720 source into a 3440×1440 canvas, then through later draws to presentation. | Later writes are expected when the game draws the HUD. Reuse the sampled icons and text as a positive control. Check each new layout independently. [HUD verification](docs/SE5-HUD-PIXEL-VERIFICATION-20261107.md) |
 | On the Route B integration branch, RTX fixtures verified 29 centred DX12 displays and 37 centred DX11 displays, with bars intact and an off-screen decoy rejected. A timeout can also let native DLAA use a plausible scene without a screen match. | Extend the pixel check to a **stretched** picture. Keep the native-DLAA fallback. A timeout cannot certify that Quality reached the screen. [Integration snapshot](https://github.com/cfitz3219/NeuralAliasAbundance/tree/492bd4b1) |
 
 #### 2. Give the Referee two independent questions

@@ -437,9 +437,9 @@ test/fixture/stub sources, one optional tool, 17 implementations absent from
 CMake, and missing Route B files. Two portable core modules compile on Linux;
 the full Windows build, original tests and game behavior remain unverified.
 
-Read [the team handoff](construction/docs/HANDOFF-NOTES.md),
-[acquisition roadmap](construction/docs/INPUT-ACQUISITION-ROADMAP.md), and
-[Route B journal](WORKLOG-ROUTE-B.md). Restore a reproducible build before adding
+Read [the team handoff](../HANDOFF-NOTES.md),
+[acquisition roadmap](../INPUT-ACQUISITION-ROADMAP.md), and
+[Route B journal](../../WORKLOG-ROUTE-B.md). Restore a reproducible build before adding
 features. R-001 documents a timestamp completion issue for the host review.
 The work split is proposed pending the reply. Current user scope is recovery,
 review and coordination; old pauses and deployment permissions below are history.

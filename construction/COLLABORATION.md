@@ -134,7 +134,7 @@ The September agreement below is preserved as history; its machine paths,
 status board, build results and worktree arrangement do not describe this cloud
 checkout. The `4a4a1ed` recovery has been independently compared with the
 74-file export. Read [the review and proposed split](docs/HANDOFF-NOTES.md)
-and [the acquisition roadmap](construction/docs/INPUT-ACQUISITION-ROADMAP.md).
+and [the acquisition roadmap](docs/INPUT-ACQUISITION-ROADMAP.md).
 
 Retain the host/native-upscaler lane and the discovery/Anno lane. Proposed
 next split: the team restores CMake/SDK gates and host/GPU tests; the team reconstructs

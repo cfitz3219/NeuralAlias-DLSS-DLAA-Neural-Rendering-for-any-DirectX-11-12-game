@@ -2,7 +2,7 @@
 
 Short version (2026-11-18). For the current state of the work (owners, active branch and PRs, what is on Cort's PC, open items, rules), read the **"Current state" section at the top of COMMS.md**. This file keeps only the latest handoff notes.
 
-The full previous journal (1,177 lines, 213 KB, 2026-09 to 2026-11-17: milestone 1, gates, Anno, Sniper, PBZ, Ghost, WWII, BF4, HOI4, Rome II, materials, camera-independent DLAA) is kept word for word in [`construction/docs/comms-archive/HANDOFF-through-2026-11-18.md`](construction/docs/comms-archive/HANDOFF-through-2026-11-18.md).
+The full previous journal (1,177 lines, 213 KB, 2026-09 to 2026-11-17: milestone 1, gates, Anno, Sniper, PBZ, Ghost, WWII, BF4, HOI4, Rome II, materials, camera-independent DLAA) is kept word for word in [`construction/docs/comms-archive/HANDOFF-through-2026-11-18.md`](docs/comms-archive/HANDOFF-through-2026-11-18.md).
 
 **Keeping it short:** add a few lines per milestone (what is ready, where, what it waits on). When this file passes ~20 KB, move the older notes verbatim to the end of a file in `construction/docs/comms-archive/`.
 

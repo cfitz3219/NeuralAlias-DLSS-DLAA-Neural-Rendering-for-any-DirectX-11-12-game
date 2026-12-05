@@ -51,7 +51,7 @@ jobs:
         run: |
           $dll = Get-ChildItem -Path build32 -Recurse -Filter NeuralAliasDXGI.dll | Select-Object -First 1
           if (-not $dll) { Write-Output 'X86-SCOPE no 32-bit NeuralAliasDXGI.dll was built'; exit 0 }
-          & .\tools\deploy-native11.selftest.ps1 -Dll $dll.FullName
+          & .\construction\tools\deploy-native11.selftest.ps1 -Dll $dll.FullName
           Write-Output "X86-SCOPE install selftest exit code: $LASTEXITCODE"
           exit 0
       - name: 32-bit in-game half with the 64-bit DLAA companion, software device

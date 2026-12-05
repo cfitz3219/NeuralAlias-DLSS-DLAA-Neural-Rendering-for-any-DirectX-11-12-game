@@ -2,7 +2,7 @@
 
 Short version (2026-11-18). This page keeps what is still in force: the goal, the two routes, the method and growth checker (section 0), how we work, the environment and the final builds per game. **For who is doing what right now, read the "Current state" section at the top of COMMS.md.**
 
-The full previous text (905 lines, 139 KB: phase plans 1-4, task lists, gate history, dated milestone notes for material enhancement, camera-independent DLAA, Sniper, PBZ, Ghost, NVRHI and more) is kept word for word in [`construction/docs/comms-archive/MASTER-PLAN-through-2026-11-18.md`](construction/docs/comms-archive/MASTER-PLAN-through-2026-11-18.md). Its line numbers are unchanged, so older links like "MASTER-PLAN §3" or "section 2, task C9" can be followed there.
+The full previous text (905 lines, 139 KB: phase plans 1-4, task lists, gate history, dated milestone notes for material enhancement, camera-independent DLAA, Sniper, PBZ, Ghost, NVRHI and more) is kept word for word in [`construction/docs/comms-archive/MASTER-PLAN-through-2026-11-18.md`](docs/comms-archive/MASTER-PLAN-through-2026-11-18.md). Its line numbers are unchanged, so older links like "MASTER-PLAN §3" or "section 2, task C9" can be followed there.
 
 **Keeping it short:** add a dated milestone here only when it changes the plan (a new route, a new rule, a new final build). Day-to-day progress goes in COMMS.md and your WORKLOG.
 
