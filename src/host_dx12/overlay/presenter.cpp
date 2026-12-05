@@ -24,6 +24,7 @@
 #include "host_dx12/fg/steady_pass.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
@@ -1296,8 +1297,12 @@ bool OwnsQueue(ID3D12CommandQueue* q) {
 void SetEnabled(bool enabled) { g_enabled.store(enabled, std::memory_order_release); }
 void SetLiveFrameGeneration(bool on) { g_live.store(on, std::memory_order_release); }
 bool LiveFrameGeneration() { return g_live.load(std::memory_order_acquire); }
-void SetHudFreeProvider(HudFreeFn fn) { g_hudfree_fn.store(fn, std::memory_order_release); }
-void SetHudCoverJudge(HudCoverFn fn) { g_hudcover_fn.store(fn, std::memory_order_release); }
+void SetHudFreeProvider(HudFreeFn fn) {
+    if (g_hudfree_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
+}
+void SetHudCoverJudge(HudCoverFn fn) {
+    if (g_hudcover_fn.exchange(fn, std::memory_order_acq_rel) != fn) NoteHudRelearn();
+}
 
 // ---- Neural Rendering on the HUD-free picture (both APIs) -------------------------------------
 namespace {
@@ -1315,6 +1320,14 @@ struct NrSplit {
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_next = 1;
     uint32_t ring = 0, page = 0;
+    ComPtr<ID3D12CommandQueue> queue;
+    bool signal_failed = false;
+    UINT64 coverage_fence = 0;
+    ComPtr<ID3D12Resource> coverage_source;
+    std::atomic<bool> coverage_valid{false};
+    uint64_t coverage_epoch = 0;
+    uint32_t coverage_encoding = 0;
+    bool judges_hud = false;
     na::fg::HudPaste paste; // its own descriptor pages: never shares one with Frame Generation's paste in flight
     bool paste_tried = false;
     uint64_t frames = 0;
@@ -1377,7 +1390,7 @@ void nr_scope(NrSplit& g, int kind, const char* text, const char* detail)
 }
 
 // Null when the split can run on this frame; otherwise the plain reason it cannot.
-const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* hf, bool keep)
+const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resource* frame, ID3D12Resource* hf, bool keep)
 {
     const D3D12_RESOURCE_DESC fd = frame->GetDesc(), hd = hf->GetDesc();
     if (hd.Width != fd.Width || hd.Height != fd.Height) return "the picture without the interface has another size than the shown picture";
@@ -1386,6 +1399,11 @@ const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* 
     if (fd.SampleDesc.Count != 1 || hd.SampleDesc.Count != 1) return "the pictures are multisampled";
     ComPtr<ID3D12Device> device;
     if (FAILED(frame->GetDevice(IID_PPV_ARGS(&device)))) return "the graphics device could not be read";
+    if (g.queue && g.queue.Get() != queue && g.fence && SUCCEEDED(g.device->GetDeviceRemovedReason()) &&
+        (g.signal_failed || g.fence->GetCompletedValue() < g.fence_next - 1))
+        return "the previous picture queue is still in use";
+    if (g.queue.Get() != queue) g.coverage_valid = false;
+    g.queue = queue;
     if (g.device.Get() != device.Get()) { // a new device: nothing of the old one is used again
         g.n.Reset(); g.out.Reset(); g.list.Reset(); g.fence.Reset(); g.retired.clear();
         for (auto& a : g.alloc) a.Reset();
@@ -1393,8 +1411,12 @@ const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* 
         g.paste = na::fg::HudPaste{};
         g.paste_tried = false;
         g.fence_next = 1;
+        g.coverage_fence = 0;
+        g.coverage_source.Reset();
+        g.signal_failed = false;
         g.device = device;
     }
+    if (g.signal_failed) return "the graphics card could not confirm the working picture";
     D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
     fs.Format = plain_format(fd.Format);
     if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) || !(fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
@@ -1406,11 +1428,12 @@ const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* 
         if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc[0].Get(), nullptr, IID_PPV_ARGS(&g.list)))) { g.fence.Reset(); return "the graphics card refused a small set-up object"; }
         g.list->Close();
     }
-    if (!g.paste_tried) { g.paste_tried = true; g.paste.Init(device.Get()); }
+    if (!g.paste_tried) { g.paste_tried = true; g.paste.Init(device.Get(), true); }
     if (!g.paste.Ready()) return "the paste pass could not be built";
     const UINT w = static_cast<UINT>(fd.Width), h = fd.Height;
     const DXGI_FORMAT fmt = plain_format(fd.Format);
     if (!g.n || g.w != w || g.h != h || g.format != fmt) {
+        g.coverage_valid = false;
         if (g.n) g.retired.push_back({g.n, g.frames + 64});
         if (g.out) g.retired.push_back({g.out, g.frames + 64});
         g.n.Reset(); g.out.Reset();
@@ -1434,23 +1457,35 @@ const char* nr_split_prepare(NrSplit& g, ID3D12Resource* frame, ID3D12Resource* 
     return nullptr;
 }
 
-ID3D12GraphicsCommandList* nr_split_begin(NrSplit& g)
+ID3D12GraphicsCommandList* nr_split_begin(NrSplit& g, bool may_wait = true)
 {
     const uint32_t i = g.ring;
-    g.ring = (g.ring + 1) % NrSplit::kRing;
-    if (g.fence->GetCompletedValue() < g.alloc_fence[i]) g.fence->SetEventOnCompletion(g.alloc_fence[i], nullptr); // 8 lists behind: practically never
+    if (g.fence->GetCompletedValue() < g.alloc_fence[i] &&
+        (!may_wait || FAILED(g.fence->SetEventOnCompletion(g.alloc_fence[i], nullptr)))) return nullptr;
     if (FAILED(g.alloc[i]->Reset()) || FAILED(g.list->Reset(g.alloc[i].Get(), nullptr))) return nullptr;
-    g.alloc_fence[i] = g.fence_next;
+    g.ring = (i + 1) % NrSplit::kRing;
     return g.list.Get();
 }
 
-void nr_split_submit(NrSplit& g, ID3D12CommandQueue* queue)
+bool nr_split_submit(NrSplit& g, ID3D12CommandQueue* queue)
 {
-    g.list->Close();
+    if (FAILED(g.list->Close())) return false;
     ID3D12CommandList* lists[] = {g.list.Get()};
     if (g_orig.execute) g_orig.execute(queue, 1, lists); // our own copies: never seen as the game's work
     else queue->ExecuteCommandLists(1, lists);
-    queue->Signal(g.fence.Get(), g.fence_next++);
+    if (FAILED(queue->Signal(g.fence.Get(), g.fence_next))) { g.signal_failed = true; return false; }
+    g.alloc_fence[(g.ring + NrSplit::kRing - 1) % NrSplit::kRing] = g.fence_next++;
+    return true;
+}
+
+void nr_hold_split(NrSplit& g, const char* why)
+{
+    g.hf.Reset(); // Frame Generation must not use this trial picture either.
+    strncpy_s(g.why, why, _TRUNCATE);
+    nr_scope(g, 4, "Neural Rendering is waiting for the game's interface", why);
+    na::nr::NoteWaiting(why);
+    ++g.n_waiting;
+    nr_split_log(g, false);
 }
 } // namespace
 
@@ -1473,8 +1508,9 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
 {
     const na::settings::Settings& st = na::settings::Get();
     const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
-    if (!queue || !frame || !provider || !st.nr_enabled.load(std::memory_order_relaxed) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
+    if (!queue || !frame || !provider || !na::nr::Requested(st) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
         dlss::NvidiaProductsHeld()) { // FSR 3.1 in use or DLSS <-> FSR 3.1 being switched: Neural Rendering counts as off
+        g_nr.coverage_valid.store(false, std::memory_order_relaxed);
         na::nr::OnPresent(queue, frame, cs); // off, not ready, or a game without our HUD-free picture: as before
         return;
     }
@@ -1486,13 +1522,20 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     D3D12_RESOURCE_STATES hf_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     ID3D12Resource* hf = provider(&why, &hf_state); // one-shot: Frame Generation reads it from here afterwards
     g.taken = true;
+    g.judges_hud = false;
     g.frame = frame;
     g.hf = hf;
     g.hf_state = hf_state;
     strncpy_s(g.why, why ? why : "", _TRUNCATE);
     const bool fg_wanted = g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
-    const char* cannot = hf ? nr_split_prepare(g, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
+    const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire);
+    const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
+        g.coverage_valid = false;
+        if (hf && judge && judge(0, 0, 0) != na::fglive::kCoverShow) {
+            nr_hold_split(g, cannot);
+            return;
+        }
         if (hf && fg_wanted) {
             // Frame Generation will use this HUD-free picture; processing only the shown picture would make the
             // whole picture look like interface to it.
@@ -1508,9 +1551,52 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         nr_split_log(g, false);
         return;
     }
-    // 1: this frame's HUD-free picture into our own working picture (the game's own target is never written).
-    ID3D12GraphicsCommandList* l = nr_split_begin(g);
-    if (!l) { nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", "a command buffer could not be restarted"); na::nr::OnPresent(queue, frame, cs); return; }
+    const bool hdr = na::color::IsHdr(na::color::Classify(frame->GetDesc().Format, cs));
+    const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(g.format, hdr));
+    const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
+    const uint64_t completed = g.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) { nr_hold_split(g, "GPU completion is unavailable"); return; }
+    bool consumed = false;
+    uint32_t decision = na::fglive::kCoverShow;
+    if (g.coverage_fence && completed >= g.coverage_fence) {
+        g.coverage_fence = 0;
+        uint32_t hits = 0;
+        if (judge && g.coverage_valid && g.coverage_source.Get() == hf && epoch == g.coverage_epoch &&
+            encoding == g.coverage_encoding && g.paste.ReadCoverage(hits)) {
+            decision = judge(hits, na::fg::HudPaste::kCoverageSamples, 1);
+            consumed = true;
+        }
+        g.coverage_source.Reset();
+    }
+    if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
+    g.judges_hud = judge != nullptr;
+    const bool hold = decision != na::fglive::kCoverShow;
+    // Receiving a count may move the copy point. This frame was drawn before that answer, so measure the next one.
+    const bool measure = judge && !g.coverage_fence && !consumed && decision != na::fglive::kCoverDropped;
+    const char* finding = "Finding where the game's interface begins.";
+    if (hold && !measure) { nr_hold_split(g, finding); return; }
+    ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
+    if (!l) { nr_hold_split(g, "The working command buffer is busy."); return; }
+    auto remember_sample = [&] {
+        g.coverage_fence = g.fence_next - 1;
+        g.coverage_source = hf;
+        g.coverage_valid = true;
+        g.coverage_epoch = epoch;
+        g.coverage_encoding = encoding;
+    };
+    if (hold) {
+        D3D12_RESOURCE_BARRIER read[] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                                         transition(hf, hf_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        l->ResourceBarrier(2, read);
+        const bool recorded = g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
+        for (auto& barrier : read) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        l->ResourceBarrier(2, read);
+        const bool submitted = nr_split_submit(g, queue);
+        if (submitted && recorded) remember_sample();
+        nr_hold_split(g, submitted && recorded ? finding : "The interface comparison is unavailable.");
+        return;
+    }
+    // Only a qualified split reaches the model or the handoff to Frame Generation.
     {
         D3D12_RESOURCE_BARRIER pre[2] = {transition(hf, hf_state, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                          transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
@@ -1520,7 +1606,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
                                           transition(g.n.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)};
         l->ResourceBarrier(2, post);
     }
-    nr_split_submit(g, queue);
+    if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     const uint64_t before = na::nr::Evaluates();
     na::nr::OnPresent(queue, g.n.Get(), cs); // PRESENT and COMMON are the same state
     if (na::nr::Evaluates() == before) {
@@ -1538,8 +1624,6 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     // 2: the frame's interface, exactly, onto the processed picture; the result becomes the shown picture.
     l = nr_split_begin(g);
     if (!l) return;
-    const bool hdr = na::color::IsHdr(na::color::Classify(frame->GetDesc().Format, cs));
-    const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(g.format, hdr));
     ID3D12Resource* target = fg_wanted ? g.out.Get() : g.n.Get(); // Frame Generation needs the processed picture WITHOUT the interface too
     if (fg_wanted) {
         D3D12_RESOURCE_BARRIER b[2] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1556,6 +1640,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     D3D12_RESOURCE_BARRIER read[2] = {transition(frame, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                                       transition(hf, hf_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
     l->ResourceBarrier(2, read);
+    // Both originals are already shader-readable for the paste. Monitoring a settled split needs no extra image copy or transition.
+    const bool recorded = measure && g.paste.MeasureCoverage(l, frame, hf, g.w, g.h, g.format, encoding);
     const bool pasted = g.paste.Record(l, target, frame, hf, g.w, g.h, g.format, g.page, encoding);
     g.page = (g.page + 1) % na::fg::HudPaste::kPages;
     D3D12_RESOURCE_BARRIER write[3] = {transition(frame, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, pasted ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PRESENT),
@@ -1569,7 +1655,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     D3D12_RESOURCE_BARRIER rest = transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, fg_wanted ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON);
     l->ResourceBarrier(1, &rest);
-    nr_split_submit(g, queue);
+    if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The interface could not be submitted."); return; }
+    if (recorded) remember_sample();
     if (!pasted) { // the shown picture stays as the game drew it this frame; Frame Generation keeps the game's HUD-free picture
         nr_scope(g, 3, "Neural Rendering's picture was not shown", "the paste pass has no variant for this picture format");
         ++g.n_not_shown;
@@ -2231,6 +2318,7 @@ HRESULT Present(const PresentArgs& a)
     ID3D12Resource* gen_color = s.real_copy.Get();
     s.live_split = live;
     s.hudfree_used = false;
+    bool nr_judges_hud = false;
     if (live) {
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery);
         const char* why = nullptr;
@@ -2245,6 +2333,7 @@ HRESULT Present(const PresentArgs& a)
             std::lock_guard<std::mutex> nl(g_nr.m);
             if (g_nr.taken && g_nr.frame == src) {
                 hf_from_nr = true;
+                nr_judges_hud = g_nr.judges_hud;
                 hf_hold = g_nr.hf;
                 hf = hf_hold.Get();
                 hf_state = g_nr.hf_state;
@@ -2387,7 +2476,8 @@ HRESULT Present(const PresentArgs& a)
                         if (ms.frames < g_cover_frames || px < g_cover_px) { g_cover_frames = ms.frames; g_cover_px = px; } // counters started again
                         if (ms.frames > g_cover_frames) {
                             const uint32_t frames = uint32_t(ms.frames - g_cover_frames);
-                            g_cover_answer = judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
+                            // NR compares the original pair before enhancement. Count each real frame only once.
+                            g_cover_answer = nr_judges_hud ? na::fglive::kCoverShow : judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
                             g_cover_frames = ms.frames; g_cover_px = px;
                         }
                     }
@@ -2395,7 +2485,7 @@ HRESULT Present(const PresentArgs& a)
                     g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");
                 }
-                if (g_cover_answer == na::fglive::kCoverHold && count && g_hudcover_fn.load(std::memory_order_acquire)) {
+                if (!nr_judges_hud && g_cover_answer == na::fglive::kCoverHold && count && g_hudcover_fn.load(std::memory_order_acquire)) {
                     // The HUD-free variant is still finding its copy point: the real frame only (also on a frame that could not be classified).
                     count = 0;
                     g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);

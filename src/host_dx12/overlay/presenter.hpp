@@ -156,8 +156,8 @@ void SetHudFreeProvider(HudFreeFn fn);
 // The HUD-free variant in use is judged on the picture (core/live_frame_gen.hpp SplitSearch, CoverJudge): after each
 // frame whose interface was classified, how many of the screen's pixels were separated as interface. The answer
 // (na::fglive::kCoverShow / kCoverDropped / kCoverHold) says what happens to that frame's generated pictures: Hold
-// shows the real frame only, while the variant is still finding its copy point. Fed only while the moving-interface
-// paste classifies frames ([fg] hud_move=1).
+// shows the real frame while the variant finds its copy point. A zero-sized sample queries the current decision.
+// NR measures the original pair before enhancement. FG's movement classifier supplies the count when it owns the pair.
 using HudCoverFn = uint32_t (*)(uint64_t interface_px, uint64_t total_px, uint32_t frames);
 void SetHudCoverJudge(HudCoverFn fn);
 

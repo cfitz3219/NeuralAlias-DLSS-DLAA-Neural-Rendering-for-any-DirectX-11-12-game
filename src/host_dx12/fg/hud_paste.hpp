@@ -19,7 +19,7 @@ namespace na::fg {
 class HudPaste {
 public:
     // Compiles the pass (call while nothing is shown with it, so its first use never stalls a frame).
-    bool Init(ID3D12Device* device);
+    bool Init(ID3D12Device* device, bool measure_coverage = false);
     bool Ready() const { return pso_ != nullptr; }
     // Records the paste on `list`. `generated` is in UNORDERED_ACCESS state and stays there; `real`
     // and `hudfree` are in NON_PIXEL_SHADER_RESOURCE and stay there. All three are w x h, the same
@@ -30,12 +30,23 @@ public:
     static constexpr uint32_t kEncodings = 3, kLinear = 2;
     bool Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
                 uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding = kLinear);
+    // Compare the two original pictures using the paste shader's HUD threshold. One sample may be in
+    // flight. The caller owns the submission fence and must retire it before reading or recording again.
+    static constexpr uint32_t kCoverageSamples = 32 * 32;
+    bool MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
+                         uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding);
+    bool ReadCoverage(uint32_t& hits) const;
 
 private:
+    void Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
+              uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
+              const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav);
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_; // the linear FP16 variant (Ready() means it built)
     Microsoft::WRL::ComPtr<ID3D12PipelineState> variants_[kEncodings];
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> coverage_pso_[kEncodings];
+    Microsoft::WRL::ComPtr<ID3D12Resource> coverage_, coverage_readback_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     uint32_t inc_ = 0;
 };

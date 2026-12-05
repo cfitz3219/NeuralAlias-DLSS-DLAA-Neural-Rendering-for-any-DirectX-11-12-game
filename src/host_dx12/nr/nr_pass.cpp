@@ -1208,8 +1208,10 @@ Stats GetStats()
 
 void NoteWaiting(const char* reason)
 {
-    std::unique_lock<std::mutex> lock(g.m, std::try_to_lock);
-    if (!lock.owns_lock()) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    // The game is showing this real frame untouched. Its depth and motion cannot qualify a later picture.
+    g.last_consumed_input = g.input_value;
+    g.inputs_fresh = false;
     g.reset_pending = true;
     g.active.store(0, std::memory_order_release);
     g.skipped.fetch_add(1, std::memory_order_relaxed);

@@ -15,9 +15,7 @@ namespace {
 constexpr char kShader[] = R"(
 Texture2D<float4> real_frame : register(t0);
 Texture2D<float4> hud_free : register(t1);
-RWTexture2D<float4> generated : register(u0);
 cbuffer K : register(b0) { uint w, h; };
-groupshared uint flags[18 * 18];
 // NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
 // (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
 #if NA_PICTURE == 0
@@ -39,6 +37,27 @@ uint hud_at(int2 p)
     float3 d = abs(display(real_frame[p].rgb) - display(hud_free[p].rgb));
     return max(d.r, max(d.g, d.b)) > 4.0 / 255.0 ? 1u : 0u;
 }
+#if MEASURE_COVERAGE
+RWBuffer<uint> coverage : register(u0);
+groupshared uint hits;
+[numthreads(16, 16, 1)]
+void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) hits = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint count = 0;
+    [unroll] for (uint y = 0; y < 2; ++y)
+        [unroll] for (uint x = 0; x < 2; ++x) {
+            uint2 cell = tid.xy * 2 + uint2(x, y);
+            count += hud_at((2 * cell + 1) * uint2(w, h) / 64);
+        }
+    if (count) InterlockedAdd(hits, count);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) coverage[0] = hits;
+}
+#else
+RWTexture2D<float4> generated : register(u0);
+groupshared uint flags[18 * 18];
 [numthreads(16, 16, 1)]
 void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
@@ -52,10 +71,11 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         [unroll] for (int dx = 0; dx < 3; ++dx) any |= flags[(tid.y + dy) * 18 + tid.x + dx];
     if (any) generated[p] = real_frame[p];
 }
+#endif
 )";
 } // namespace
 
-bool HudPaste::Init(ID3D12Device* device)
+bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
 {
     if (pso_) return true;
     if (!device) return false;
@@ -76,52 +96,66 @@ bool HudPaste::Init(ID3D12Device* device)
     ComPtr<ID3D12PipelineState> made[kEncodings];
     for (uint32_t e = 0; e < kEncodings; ++e) {
         char mode[2] = {char('0' + e), 0};
-        const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {nullptr, nullptr}};
-        code.Reset();
-        err.Reset();
-        if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
-            continue;
-        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-        pd.pRootSignature = root_.Get();
-        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-        if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&made[e])))) made[e].Reset();
+        auto compile = [&](bool measure, ComPtr<ID3D12PipelineState>& result) {
+            const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {nullptr, nullptr}};
+            code.Reset();
+            err.Reset();
+            if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+                return;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = root_.Get();
+            pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+            device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&result));
+        };
+        compile(false, made[e]);
+        if (measure_coverage) compile(true, coverage_pso_[e]);
     }
     if (!made[kLinear]) return false;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * kPages, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_))))
         return false;
     inc_ = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     device_ = device;
     for (uint32_t e = 0; e < kEncodings; ++e) variants_[e] = made[e];
+    if (measure_coverage) {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = sizeof(uint32_t);
+        d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&coverage_)))) {
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            d.Flags = D3D12_RESOURCE_FLAG_NONE;
+            device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&coverage_readback_));
+        }
+    }
     pso_ = made[kLinear];
     return true;
 }
 
-bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
-                      uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding)
+void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
+                    uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
+                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav)
 {
-    if (!pso_ || !list || !generated || !real || !hudfree || !w || !h || encoding >= kEncodings) return false;
-    ID3D12PipelineState* pso = variants_[encoding].Get();
-    if (!pso) return false; // this picture encoding's variant did not build (Init kept the others)
-    const DXGI_FORMAT vf = na::color::ViewFormat(format);
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
-    cpu.ptr += SIZE_T(slot % kPages) * 3 * inc_;
+    cpu.ptr += SIZE_T(page) * 3 * inc_;
     auto gpu = heap_->GetGPUDescriptorHandleForHeapStart();
-    gpu.ptr += UINT64(slot % kPages) * 3 * inc_;
+    gpu.ptr += UINT64(page) * 3 * inc_;
     ID3D12Resource* srvs[2] = {real, hudfree};
     for (ID3D12Resource* r : srvs) {
         D3D12_SHADER_RESOURCE_VIEW_DESC v{};
-        v.Format = vf;
+        v.Format = view;
         v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         v.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(r, &v, cpu);
         cpu.ptr += inc_;
     }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-    u.Format = vf;
-    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device_->CreateUnorderedAccessView(generated, nullptr, &u, cpu);
+    device_->CreateUnorderedAccessView(output, nullptr, &uav, cpu);
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
@@ -129,6 +163,16 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     list->SetComputeRootDescriptorTable(0, gpu);
     const uint32_t k[2] = {w, h};
     list->SetComputeRoot32BitConstants(1, 2, k, 0);
+}
+
+bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
+                      uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t slot, uint32_t encoding)
+{
+    if (!list || !generated || !real || !hudfree || !w || !h || encoding >= kEncodings || !variants_[encoding]) return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = na::color::ViewFormat(format);
+    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    Bind(list, variants_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, generated, u);
     // The runtime's last writes to `generated` must land before ours.
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -137,6 +181,37 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     list->ResourceBarrier(1, &b);
     return true;
+}
+
+bool HudPaste::MeasureCoverage(ID3D12GraphicsCommandList* list, ID3D12Resource* real, ID3D12Resource* hudfree,
+                               uint32_t w, uint32_t h, DXGI_FORMAT format, uint32_t encoding)
+{
+    if (!list || !real || !hudfree || !w || !h || encoding >= kEncodings || !coverage_pso_[encoding] || !coverage_readback_) return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_UINT;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.NumElements = 1;
+    Bind(list, coverage_pso_[encoding].Get(), real, hudfree, w, h, na::color::ViewFormat(format), kPages, coverage_.Get(), u);
+    list->Dispatch(1, 1, 1);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = {coverage_.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(1, &b);
+    list->CopyBufferRegion(coverage_readback_.Get(), 0, coverage_.Get(), 0, sizeof(uint32_t));
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    list->ResourceBarrier(1, &b);
+    return true;
+}
+
+bool HudPaste::ReadCoverage(uint32_t& hits) const
+{
+    void* data = nullptr;
+    const D3D12_RANGE bytes{0, sizeof(uint32_t)}, none{0, 0};
+    if (!coverage_readback_ || FAILED(coverage_readback_->Map(0, &bytes, &data))) return false;
+    hits = *static_cast<const uint32_t*>(data);
+    coverage_readback_->Unmap(0, &none);
+    return hits <= kCoverageSamples;
 }
 
 } // namespace na::fg

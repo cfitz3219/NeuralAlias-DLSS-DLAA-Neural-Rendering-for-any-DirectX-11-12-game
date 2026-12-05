@@ -19,6 +19,16 @@ namespace {
 constexpr uint32_t W = 67, H = 41; // not multiples of the 16x16 groups
 float hf(pv::HALF v) { return pv::XMConvertHalfToFloat(v); }
 pv::HALF fh(float v) { return pv::XMConvertFloatToHalf(v); }
+void check_coverage(const na::fg::HudPaste& paste, const std::vector<float>& real,
+                    const std::vector<float>& hudfree, uint32_t encoding)
+{
+    uint32_t expected = 0, actual = 0;
+    for (uint32_t y = 0; y < 32; ++y) for (uint32_t x = 0; x < 32; ++x) {
+        const size_t pixel = ((2 * y + 1) * H / 64) * W + (2 * x + 1) * W / 64;
+        expected += na::fglive::HudPixel(&real[pixel * 3], &hudfree[pixel * 3], encoding);
+    }
+    CHECK(expected > 0 && paste.ReadCoverage(actual) && actual == expected);
+}
 // Upload rgba rows (half) into `tex` (COPY_DEST) and leave it in `after`.
 void upload_rows(test::Device& d, test::List& l, ID3D12Resource* tex, const void* rows, uint32_t row_bytes, D3D12_RESOURCE_STATES after,
                  std::vector<ComPtr<ID3D12Resource>>& keep)
@@ -82,7 +92,8 @@ int sdr_case(test::Device& d)
     upload_rows(d, l, t_free.Get(), hudfree.data(), W * 4, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, keep);
     upload_rows(d, l, t_gen.Get(), gen.data(), W * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
     na::fg::HudPaste paste;
-    REQUIRE(paste.Init(d.device.Get()));
+    REQUIRE(paste.Init(d.device.Get(), true));
+    REQUIRE(paste.MeasureCoverage(l.list.Get(), t_real.Get(), t_free.Get(), W, H, fmt, na::fglive::kPictureSdr));
     REQUIRE(paste.Record(l.list.Get(), t_gen.Get(), t_real.Get(), t_free.Get(), W, H, fmt, 4, na::fglive::kPictureSdr));
     const auto b = test::Transition(t_gen.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l.list->ResourceBarrier(1, &b);
@@ -99,6 +110,7 @@ int sdr_case(test::Device& d)
     ID3D12CommandList* lists[] = {l.list.Get()};
     d.queue->ExecuteCommandLists(1, lists);
     d.WaitIdle();
+    check_coverage(paste, rf, ff, na::fglive::kPictureSdr);
     std::vector<uint8_t> got(n * 4);
     uint8_t* m = nullptr;
     REQUIRE(SUCCEEDED(rb->Map(0, nullptr, reinterpret_cast<void**>(&m))));
@@ -183,7 +195,8 @@ int main()
     upload(d, l, t_free.Get(), free_h, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, keep);
     upload(d, l, t_gen.Get(), gen_h, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
     na::fg::HudPaste paste;
-    REQUIRE(paste.Init(d.device.Get()));
+    REQUIRE(paste.Init(d.device.Get(), true));
+    REQUIRE(paste.MeasureCoverage(l.list.Get(), t_real.Get(), t_free.Get(), W, H, fmt, na::fglive::kPictureLinear));
     REQUIRE(paste.Record(l.list.Get(), t_gen.Get(), t_real.Get(), t_free.Get(), W, H, fmt, 3));
     // Read the result back.
     const auto b = test::Transition(t_gen.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -201,6 +214,7 @@ int main()
     ID3D12CommandList* lists[] = {l.list.Get()};
     d.queue->ExecuteCommandLists(1, lists);
     d.WaitIdle();
+    check_coverage(paste, from_half(real_h), from_half(free_h), na::fglive::kPictureLinear);
     std::vector<pv::HALF> got(n * 4);
     uint8_t* m = nullptr;
     REQUIRE(SUCCEEDED(rb->Map(0, nullptr, reinterpret_cast<void**>(&m))));
