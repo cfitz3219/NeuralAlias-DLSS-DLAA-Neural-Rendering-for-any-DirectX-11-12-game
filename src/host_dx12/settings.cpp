@@ -21,7 +21,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(xegtao_enabled) F(xegtao_amount) F(xegtao_quality) F(xegtao_radius_x1000) F(xegtao_denoise) F(xegtao_radius_multiplier) F(xegtao_falloff) F(xegtao_sample_distribution) F(xegtao_thin_occluder) F(xegtao_final_power) F(xegtao_depth_mip_offset) F(xegtao_temporal) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -114,18 +114,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     target.donut_bloom_amount.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_amount",100,ini),0u,1000u));
     target.donut_bloom_sigma.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_sigma",16000,ini),4000u,64000u));
     target.donut_bloom_threshold.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_threshold",1000,ini),0u,20000u));
-    target.xegtao_enabled.store(GetPrivateProfileIntW(L"xegtao",L"enabled",0,ini)?1u:0u);
-    target.xegtao_amount.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"amount",100,ini),100u));
-    target.xegtao_quality.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"quality",2,ini),3u));
-    target.xegtao_radius_x1000.store((std::clamp)(GetPrivateProfileIntW(L"xegtao",L"radius_x1000",500,ini),1u,100000u));
-    target.xegtao_denoise.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"denoise",1,ini),3u));
-    target.xegtao_radius_multiplier.store((std::clamp)(GetPrivateProfileIntW(L"xegtao",L"radius_multiplier",1457,ini),300u,3000u));
-    target.xegtao_falloff.store((std::clamp)(GetPrivateProfileIntW(L"xegtao",L"falloff",615,ini),1u,1000u));
-    target.xegtao_sample_distribution.store((std::clamp)(GetPrivateProfileIntW(L"xegtao",L"sample_distribution",2000,ini),100u,3000u));
-    target.xegtao_thin_occluder.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"thin_occluder",0,ini),1000u));
-    target.xegtao_final_power.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"final_power",2200,ini),5000u));
-    target.xegtao_depth_mip_offset.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"depth_mip_offset",3300,ini),30000u));
-    target.xegtao_temporal.store((std::min)(GetPrivateProfileIntW(L"xegtao",L"temporal",850,ini),950u));
     target.nr_intensity.store(pct(L"intensity", 100));
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
@@ -464,17 +452,6 @@ bool SaveFromWorker()
         {L"bloom_sigma",g_settings.donut_bloom_sigma.load()},
         {L"bloom_threshold",g_settings.donut_bloom_threshold.load()}};
     for (const auto& kv : donut) { swprintf_s(v,L"%u",kv.value);ok &= WritePrivateProfileStringW(L"donut",kv.key,v,ini)!=0; }
-    const struct { const wchar_t* key; uint32_t value; } ao[] = {
-        {L"enabled",g_settings.xegtao_enabled.load()}, {L"amount",g_settings.xegtao_amount.load()},
-        {L"quality",g_settings.xegtao_quality.load()}, {L"radius_x1000",g_settings.xegtao_radius_x1000.load()},
-        {L"denoise",g_settings.xegtao_denoise.load()}, {L"radius_multiplier",g_settings.xegtao_radius_multiplier.load()},
-        {L"falloff",g_settings.xegtao_falloff.load()}, {L"sample_distribution",g_settings.xegtao_sample_distribution.load()},
-        {L"thin_occluder",g_settings.xegtao_thin_occluder.load()}, {L"final_power",g_settings.xegtao_final_power.load()},
-        {L"depth_mip_offset",g_settings.xegtao_depth_mip_offset.load()}, {L"temporal",g_settings.xegtao_temporal.load()}};
-    for (const auto& kv : ao) {
-        swprintf_s(v,L"%u",kv.value);
-        ok &= WritePrivateProfileStringW(L"xegtao",kv.key,v,ini)!=0;
-    }
     struct { const wchar_t* key; uint32_t value; } motion[] = {
         {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"perf", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};

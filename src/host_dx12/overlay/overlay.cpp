@@ -1,7 +1,6 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/effects/donut.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
@@ -1011,15 +1010,6 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
-        const auto ambient = na::xegtao::ScenePass().GetStats();
-        const unsigned enabled = na::settings::Get().xegtao_enabled.load();
-        if (enabled || ambient.recorded) {
-            char fx[256];
-            const int count = std::snprintf(fx, sizeof fx,
-                "effects xegtao{enabled=%u recorded=%llu compiling=%u reason=\"%s\"}\r\n",
-                enabled, static_cast<unsigned long long>(ambient.recorded), ambient.compiling ? 1u : 0u, ambient.reason);
-            if (count > 0) append_status_text(fx, (std::min)(count, int(sizeof fx) - 1));
-        }
         write_fglive_line();
         write_vram_line();
         return;
@@ -1070,17 +1060,12 @@ void write_status_line()
     write_vram_line();
     { // Effects and shared GPU services: enabled state, work done, errors and the last reason.
         const auto& st = na::settings::Get();
-        const auto xs = na::xegtao::ScenePass().GetStats();
         const auto bs = na::donut::ScenePass().GetStats();
         const auto gs = na::gpu::GetStats();
         char fx[1024];
         const int fn = snprintf(fx, sizeof fx,
-            "effects xegtao{enabled=%u amount=%u quality=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
-            "bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
+            "effects bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
             "gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
-            st.xegtao_enabled.load(), st.xegtao_amount.load(), st.xegtao_quality.load(),
-            (unsigned long long)xs.recorded, (unsigned long long)xs.allocations, (unsigned long long)xs.busy, (unsigned long long)xs.bindings,
-            xs.compiling ? 1u : 0u, xs.reason,
             unsigned(st.donut_bloom.load()), unsigned(st.donut_bloom_amount.load()),
             (unsigned long long)bs.recorded, (unsigned long long)bs.allocations, (unsigned long long)bs.busy, (unsigned long long)bs.bindings,
             bs.compiling ? 1u : 0u, bs.reason,
@@ -1088,9 +1073,8 @@ void write_status_line()
             (unsigned long long)gs.collections, (unsigned long long)gs.errors, (unsigned long long)gs.dispatches,
             (unsigned long long)gs.bindings, (unsigned long long)gs.retained);
         if (fn > 0) WriteFile(f, fx, DWORD((std::min)(fn, int(sizeof fx) - 1)), &written, nullptr);
-        static std::string last_x, last_b;
+        static std::string last_b;
         static uint64_t last_errors = 0;
-        if (last_x != xs.reason) { last_x = xs.reason; na::eventlog::Emit("xegtao", "reason=\"%s\"", xs.reason); }
         if (last_b != bs.reason) { last_b = bs.reason; na::eventlog::Emit("bloom", "reason=\"%s\"", bs.reason); }
         static ULONGLONG last_table_tick = 0;
         static uint64_t last_table_total = ~0ull;

@@ -103,11 +103,6 @@ struct Settings {
     std::atomic<uint32_t> donut_tone{0},donut_bloom{0},donut_amount{100},donut_bias{800},donut_white{3000};
     std::atomic<uint32_t> donut_speed_up{1000},donut_speed_down{500},donut_curve{0};
     std::atomic<uint32_t> donut_bloom_amount{100},donut_bloom_sigma{16000},donut_bloom_threshold{1000};
-    // Optional Intel XeGTAO contact shading; [xegtao], remembered per game.
-    std::atomic<uint32_t> xegtao_enabled{0}, xegtao_amount{100}, xegtao_quality{2}, xegtao_radius_x1000{500};
-    std::atomic<uint32_t> xegtao_denoise{1}, xegtao_radius_multiplier{1457}, xegtao_falloff{615}, xegtao_sample_distribution{2000};
-    std::atomic<uint32_t> xegtao_thin_occluder{0}, xegtao_final_power{2200}, xegtao_depth_mip_offset{3300};
-    std::atomic<uint32_t> xegtao_temporal{850}; // x1000: share of earlier frames kept (0 = off); stops edge shimmer while panning
     std::atomic<uint32_t> nr_intensity{100};
     std::atomic<uint32_t> j2_sharpness{RcasSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch

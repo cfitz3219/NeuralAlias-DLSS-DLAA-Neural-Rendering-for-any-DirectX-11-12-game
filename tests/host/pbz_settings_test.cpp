@@ -35,10 +35,6 @@ int main() {
     CHECK(na::settings::Save());s.donut_tone=0;s.donut_bloom=0;s.donut_bias=0;s.donut_curve=0;s.donut_bloom_sigma=4000;
     na::settings::Load();CHECK(GetPrivateProfileIntW(L"experimental",L"nvrhi",99,na::settings::UserIniPath())==99);CHECK(s.donut_tone==0&&s.donut_bloom==1&&s.donut_bias==625&&s.donut_curve==1&&s.donut_bloom_sigma==24000);
     s.donut_tone=0;s.donut_bloom=0;CHECK(na::settings::Save());
-    CHECK(s.xegtao_enabled==0&&s.xegtao_quality==2&&s.xegtao_denoise==1);
-    CHECK(s.xegtao_radius_x1000==500&&s.xegtao_radius_multiplier==1457&&s.xegtao_falloff==615);
-    CHECK(s.xegtao_sample_distribution==2000&&s.xegtao_thin_occluder==0&&s.xegtao_final_power==2200&&s.xegtao_depth_mip_offset==3300);
-    s.xegtao_enabled=1;s.xegtao_radius_x1000=1250;s.xegtao_denoise=3;s.xegtao_falloff=450;
     CHECK(s.dlss_mode==4 && s.fg_preset==3 && s.fg_profile_override==1);
     CHECK(s.follow_game_resolution==1);
     CHECK(wcsstr(na::settings::UserIniPath(),scope)!=nullptr);
@@ -48,7 +44,6 @@ int main() {
     CHECK(strstr(na::settings::EffectiveSummary(), "j2.flow_loosen=50(builtin)") != nullptr);
     CHECK(s.follow_game_resolution==1);
     CHECK(s.fg_preset==3 && s.dlss_mode==4);
-    CHECK(s.xegtao_enabled==1&&s.xegtao_radius_x1000==1250&&s.xegtao_denoise==3&&s.xegtao_falloff==450);
     // LOD bias: automatic by default and at every launch. A number picked in the menu lasts until the
     // level changes or the game closes, so a saved one is not taken up again; the old mip_bias key
     // chooses nothing. Automatic follows the level on screen.

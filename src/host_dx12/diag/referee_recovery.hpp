@@ -28,10 +28,9 @@ inline uint64_t EvaluationConfiguration(uint32_t preset, uint32_t cf, uint32_t d
         uint32_t(set.j2_viewport_jitter.load()), uint32_t(set.j2_jitter_shift.load()), set.j2_jitter_r2.load(), set.j2_sharpness.load(),
         uint32_t(settings::DlaaMipBiasX100(set)), uint32_t(set.af_mode.load()), af::Global().Current(),
         set.motion_enabled.load(), settings::kObjectFlowLoosen, uint32_t(flow),
-        set.xegtao_enabled.load(), set.xegtao_amount.load(), set.xegtao_quality.load(),
-        set.xegtao_radius_x1000.load(), set.xegtao_denoise.load(), set.xegtao_radius_multiplier.load(),
-        set.xegtao_falloff.load(), set.xegtao_sample_distribution.load(), set.xegtao_thin_occluder.load(),
-        set.xegtao_final_power.load(), set.xegtao_depth_mip_offset.load(), set.xegtao_temporal.load(),
+        // Twelve fixed numbers where a removed effect's settings were (its defaults), so a
+        // configuration remembered by an earlier build still matches.
+        0u, 100u, 2u, 500u, 1u, 1457u, 615u, 2000u, 0u, 2200u, 3300u, 850u,
         set.donut_tone.load(), set.donut_bloom.load(), set.donut_curve.load(), set.donut_amount.load(),
         set.donut_bias.load(), set.donut_white.load(), set.donut_speed_up.load(), set.donut_speed_down.load(),
         set.donut_bloom_amount.load(), set.donut_bloom_sigma.load(), set.donut_bloom_threshold.load()

@@ -23,7 +23,6 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
@@ -74,7 +73,6 @@ struct Slot {
     ComPtr<ID3D11UnorderedAccessView> float_view;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
     uint64_t native_done = 0, effects_done = 0;
-    std::shared_ptr<xegtao::Frame> ambient;
     std::shared_ptr<donut::Frame> grade;
     // Draw replay: this frame's replayed positions, packed by the game's context (native11/draw_replay.hpp Pack).
     SharedTexture positions;
@@ -173,7 +171,7 @@ std::atomic<uint32_t> last_no_pair{0};
 constexpr uint64_t kJitterGraceFrames = 8;
 std::atomic<uint64_t> delivered_size{0}, delivered_at{0};
 std::atomic<uint32_t> applied_preset{0}, applied_sharpness{0}, jitter_positions{0};
-// Frames whose ambient shading or bloom picture was copied into the shared colour for the companion.
+// Frames whose bloom picture was copied into the shared colour for the companion.
 std::atomic<uint64_t> companion_shaded{0};
 std::atomic<int> raster_slot{-1};
 std::atomic<bool> evaluation_capture_pending{false};
@@ -505,11 +503,8 @@ void SyncCameraUse()
                                      options.j2_replay_budget.load(std::memory_order_relaxed),
                                      options.j2_replay_movers.load(std::memory_order_relaxed) != 0);
     const int setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
-    // XeGTAO reads projection geometry independently of DLAA's motion supplier.
-    const bool ambient = options.xegtao_enabled.load(std::memory_order_relaxed) &&
-                         options.xegtao_amount.load(std::memory_order_relaxed) != 0;
     native11::SetCameraUse(setting == 2 ? native11::CameraUse::Required :
-        (setting == 1 || ambient) ? native11::CameraUse::Optional : native11::CameraUse::Off);
+        setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off);
 }
 
 namespace {
@@ -638,10 +633,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // looked for. A camera can improve the motion; it never decides whether DLAA starts, keeps
     // delivering or keeps its history.
     const int camera_setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
-    const auto ambient_options = xegtao::CurrentOptions();
-    const bool ambient_requested = ambient_options.enabled && ambient_options.amount != 0;
     camera::CameraFrame cam{};
-    if (frame.camera_known && (camera_setting != 0 || ambient_requested)) cam = Pose(s, frame, ci.width, ci.height);
+    if (frame.camera_known && camera_setting != 0) cam = Pose(s, frame, ci.width, ci.height);
     if (camera_setting == 2 && !cam.valid) return Skip("Waiting for the current scene camera.");
     // VARIANT: motion/measured-total
     // Whose motion this frame gets. The camera's, when there is a valid one. Measured from the two
@@ -800,7 +793,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // reusing its private descriptors, flow history and effect ownership.
     nr::native::Reset(list);
     if (slot.after) nr::native::Reset(slot.after.Get());
-    slot.ambient.reset();
     slot.grade.reset();
     if (FAILED(slot.allocator->Reset()) || FAILED(list->Reset(slot.allocator.Get(), nullptr)))
         return FailSession(s, "Could not reset the native effects list.");
@@ -936,7 +928,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     {
         const na::fold::Mode shown = s.fold.hand.shown;
         if (shown != na::fold::Mode::Off && fold_setting == shown && s.fold.hand.preparing == na::fold::Mode::Off && s.fold.Ok() &&
-            !ambient_requested && !s.companion && !capture::j2::Armed()) {
+            !s.companion && !capture::j2::Armed()) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = s.fold.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(ci.width, blk.x) && planes.h == na::fold::Folded(ci.height, blk.y)) {
@@ -1290,32 +1282,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     gpu_mark(kGpuMotion);
     dlss::EvalDesc eval{};
     eval.color = slot.color.Effects();
-    // The two optional passes (ambient shading, bloom) each hand DLSS a picture of their own. On the
+    // The optional bloom pass hands DLSS a picture of its own. On the
     // companion route that picture is copied into the shared scene colour below, because the shared
     // colour is the one the companion reads.
-    if (ambient_requested) {
-        xegtao::Inputs ai;
-        ai.color = eval.color; ai.depth = shared_depth; ai.motion = slot.motion.Get();
-        ai.color_format = cf; ai.width = ci.width; ai.height = ci.height;
-        ai.srgb = !hdr; ai.clear_depth = frame.reversed_depth ? 0.f : 1.f;
-        ai.jitter_x = in.jitter_current_px[0]; ai.jitter_y = in.jitter_current_px[1];
-        ai.frame = frame.frame; ai.motion_reference_frame = s.last_frame;
-        ai.scene_epoch = frame.scene_stream; ai.reset = reset_history || cam.camera_cut;
-        const auto column = camera::TransposeMatrix(cam.view_proj_current_row);
-        // The projection is independent of whether DLAA uses measured motion during camera acquisition.
-        if (!cam.valid) xegtao::ScenePass().Unavailable("Waiting for scene projection for XeGTAO.");
-        else if (xegtao::FromViewProjection(column.data(), ai.projection)) {
-            auto options = ambient_options;
-            const bool history_requested = options.temporal > 0;
-            if (tool == Tool::AmbientHistory) options.temporal = 0;
-            slot.ambient = xegtao::ScenePass().Prepare(s.device.Get(), s.queue.Get(), ai, options);
-            if (slot.ambient && slot.ambient->Record(list)) {
-                eval.color = slot.ambient->Color();
-                if (history_requested && (tool == Tool::AmbientHistory ||
-                    slot.ambient->CompositedVisibility() != slot.ambient->Occlusion())) recorded(Tool::AmbientHistory);
-            }
-        } else xegtao::ScenePass().Unavailable("Waiting for supported native camera geometry.");
-    }
     eval.depth = shared_depth;
     eval.motion = slot.motion.Get();
     eval.output = slot.output.Effects();
@@ -2117,7 +2086,7 @@ int FormatStatus(char* out, size_t capacity)
         out[n++] = ' ';
         const int more = dlaa_remote::FormatStatus(out + n, capacity - static_cast<size_t>(n));
         if (more > 0) n += more;
-        // Proof that ambient shading or bloom reached the picture the companion reads.
+        // Proof that bloom reached the picture the companion reads.
         if (static_cast<size_t>(n) + 40 < capacity) {
             const int tail = std::snprintf(out + n, capacity - static_cast<size_t>(n), " companion_shaded=%llu",
                                            static_cast<unsigned long long>(companion_shaded.load(std::memory_order_relaxed)));

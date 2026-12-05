@@ -216,7 +216,6 @@ target_link_libraries(host_nvof PUBLIC abundance_options d3d12 d3dcompiler)
 # P4-0c: AMD FidelityFX optical flow (compute; inline route and NVOFA fallback). Shaders are
 # compiled by DXC at build time (cmake/ffx_flow_shaders.cmake); without DXC it is a stub.
 include(cmake/ffx_flow_shaders.cmake)
-include(cmake/xegtao_shaders.cmake)
 include(cmake/donut_shaders.cmake)
 include(cmake/nvrhi.cmake)
 add_library(host_ffx_flow STATIC src/host_dx12/ffx_flow/ffx_flow_shaders.cpp src/host_dx12/ffx_flow/ffx_flow.cpp)
@@ -277,8 +276,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/fold/fold_pass.cpp
   src/host_dx12/effects/donut.cpp
   src/host_dx12/effects/donut_native.cpp
-  src/host_dx12/effects/xegtao.cpp
-  src/host_dx12/effects/xegtao_native.cpp
   src/host_dx12/j2/projection_window.cpp
   src/host_dx12/j2/j2_flow.cpp
   src/host_dx12/j2/compute_flow.cpp
@@ -319,11 +316,6 @@ else()
   message(STATUS "Game adapter: none (host stub)")
 endif()
 # NVIDIA Image Scaling (MIT, vendored): spatial scaler for native picture/HUD paths.
-if(NA_HAVE_XEGTAO)
-  target_compile_definitions(host_dx12 PUBLIC NA_HAVE_XEGTAO)
-  target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/xegtao")
-  add_dependencies(host_dx12 xegtao_shaders)
-endif()
 if(NA_HAVE_DONUT)
   target_compile_definitions(host_dx12 PUBLIC NA_HAVE_DONUT)
   target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/donut")

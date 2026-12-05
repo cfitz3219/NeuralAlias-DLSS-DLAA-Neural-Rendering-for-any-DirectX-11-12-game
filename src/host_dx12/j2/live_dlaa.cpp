@@ -60,7 +60,6 @@
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -126,7 +125,6 @@ struct Slot {
     na::nr::native::RecordingLease native_scale_use;
     std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
     std::shared_ptr<na::donut::Frame> grade;
-    std::shared_ptr<na::xegtao::Frame> ambient; // existing slot fence owns AO descriptors/resources
     std::shared_ptr<const PhysicalInput> physical; // Layer2 payload used by this slot's list: kept
                                                    // until the slot is reused (its fence completed)
 };
@@ -5461,7 +5459,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // (`measure` with no camera, then the arbiter) decide only the pixel that level keeps of each block,
     // written straight into its folded motion plane. Each kept vector is the one the whole-picture pass
     // gives that pixel (flow_motion_dump --sample --compare). Not while a level warms up beside DLAA, a
-    // capture or debug view runs, or ambient shading reads the motion.
+    // capture or debug view runs.
     na::fold::Mode sampled_mode = na::fold::Mode::Off;
     ID3D12Resource* sampled_motion = nullptr;
     {
@@ -5469,7 +5467,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const na::fold::Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         if (shown != na::fold::Mode::Off && asked == shown && g_fold.pass.hand.preparing == na::fold::Mode::Off && g.arbiter_ok && !deferred &&
             rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0 &&
-            !na::capture::j2::Armed() && !(na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed) && !no_camera)) {
+            !na::capture::j2::Armed()) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = g_fold.pass.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(rw, blk.x) && planes.h == na::fold::Folded(rh, blk.y)) {
@@ -5519,7 +5517,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                static_cast<unsigned long long>(g.frame),
                                folded_flow ? "a settled folded level with no camera in use"
                                : folded_prime ? "the folded picture before this one was not delivered: this frame records it beside the whole-picture pair"
-                               : sampled_mode == na::fold::Mode::Off ? "no settled folded level, or something needs the whole motion field (warm-up, capture, debug view, MSAA, ambient shading)"
+                               : sampled_mode == na::fold::Mode::Off ? "no settled folded level, or something needs the whole motion field (warm-up, capture, debug view, MSAA)"
                                : !measured ? "a camera is in use (the search serves the camera fit at full size)"
                                : !g_fold.pass.Ok() ? "the fold pass is not available" : "the folded size's working set is still being built");
         }
@@ -5826,47 +5824,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     b.push_back(uav_barrier(g.motion.Get()));
     add(b, g.motion.Get(), UAV, NPSR);
     flush(l, b);
-    std::shared_ptr<na::xegtao::Frame> ambient;
-    if (no_camera && na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed))
-        na::xegtao::ScenePass().Unavailable("Ambient shading needs the scene camera; this frame has none.");
-    if (na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed) && !skip_color && !no_camera) {
-        na::xegtao::Inputs ai;ai.color=g.color_in.Get();ai.depth=g.depth32.Get();ai.width=rw;ai.height=rh;
-        ai.color_format=typed(cf);ai.clear_depth=reversed?0.f:1.f;
-        ai.jitter_x=static_cast<float>(cam.jitter_px_x);ai.jitter_y=static_cast<float>(cam.jitter_px_y);
-        // Temporal AO (edge shimmer while panning): the same motion DLSS gets.
-        ai.motion=g.motion.Get();
-        ai.frame=g.frame;
-        ai.motion_reference_frame=g.submitted_frame;
-        ai.scene_epoch=pending.selection_version;
-        ai.reset=tracker_restart||cam.camera_cut||resize||!same_epoch;
-        const auto column=na::camera::TransposeMatrix(cam.view_proj_current_row);
-        auto options = na::xegtao::CurrentOptions();
-        const bool history_requested = options.temporal > 0;
-        if (tool == Tool::AmbientHistory) options.temporal = 0;
-        if(na::xegtao::FromViewProjection(column.data(),ai.projection))
-            ambient=na::xegtao::ScenePass().Prepare(g.device.Get(),g.queue.Get(),ai,options);
-        if(ambient){
-            // Register ownership BEFORE recording work, using existing machinery.
-            if(inl){if(!na::nr::native::RetainRecording(l,ambient))ambient.reset();}
-            else s.ambient=ambient;
-            if(ambient&&!ambient->Record(l))ambient.reset();
-            if (ambient && history_requested && (tool == Tool::AmbientHistory ||
-                ambient->CompositedVisibility() != ambient->Occlusion())) recorded(Tool::AmbientHistory);
-        }
-    }
-    if (deferred) { // render-small: depth/motion retained for Present, optional AO goes into the pre-HUD scene
-        if(ambient){
-            const UINT from=color_msaa?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:SRC;
-            const UINT into=color_msaa?D3D12_RESOURCE_STATE_RENDER_TARGET:DST;
-            add(b,ambient->Color(),NPSR,from);addsub(b,color.Get(),csub,color_source,into);flush(l,b);
-            if(color_msaa)g.msaa.WriteColor(l,ambient->Color(),color.Get(),csub/g.stats.color_mips,w,h,g.slot);
-            else{
-                D3D12_TEXTURE_COPY_LOCATION ao_source{},ao_target{};ao_source.Type=ao_target.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                ao_source.pResource=ambient->Color();ao_target.pResource=color.Get();ao_target.SubresourceIndex=csub;
-                const D3D12_BOX box{0,0,0,rw,rh,1};l->CopyTextureRegion(&ao_target,0,0,0,&ao_source,&box);
-            }
-            add(b,ambient->Color(),from,NPSR);addsub(b,color.Get(),csub,into,color_source);flush(l,b);
-        }
+    if (deferred) { // render-small: depth/motion retained for Present
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         flush(l, b);
@@ -5911,7 +5869,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if(t_ic) t_ic->mark(kIcSetup);
     // 4. DLSS at native resolution
     na::dlss::EvalDesc e{};
-    e.color = ambient?ambient->Color():g.color_in.Get();
+    e.color = g.color_in.Get();
     // Jitter shift: the declared offset moved into the colour, so the picture does not shake.
     bool shifted = false;
     flush(l, b); // colour is readable (NON_PIXEL_SHADER_RESOURCE) before the shift reads it
@@ -6287,13 +6245,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             std::lock_guard<std::mutex> sheet_lock(g_hud_sheet.m);
             if (g_hud_sheet.has && g_hud_sheet.copy && g_hud_sheet_id.load(std::memory_order_relaxed))
                 cp.extra[cp.extra_count++] = {"hud_sheet_before_prev", g_hud_sheet.copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST};
-        }
-        if (ambient) {
-            auto* spatial = ambient->Occlusion();
-            cp.extra[cp.extra_count++] = {"ao_spatial", spatial};
-            auto* resolved = ambient->CompositedVisibility();
-            if (resolved && resolved != spatial)
-                cp.extra[cp.extra_count++] = {"ao_temporal", resolved};
         }
         na::capture::j2::Identity ci;
         ci.present_ordinal = g.frame;
