@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 project(NeuralAliasAbundance VERSION 0.2.0 LANGUAGES CXX)
-# Reconciled 2026-10-23 (task C1, MASTER-PLAN.md). Owner: the team (single editor).
+# Reconciled 2026-10-23 (task C1). Owner: the team (single editor).
 #  - Every recovered source file is built (the Sept 23 file left 17 of them out).
 #  - Every NVIDIA SDK is OPTIONAL: missing SDK = that feature compiled out, build
 #    stays green. SDK locations: -DNA_SDK_ROOT=<folder> (default: Cort's

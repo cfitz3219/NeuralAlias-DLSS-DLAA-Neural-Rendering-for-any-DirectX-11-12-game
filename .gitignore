@@ -8,7 +8,7 @@
 *.dll
 *.exp
 
-# Machine-specific / private (COLLABORATION.md rules 4-5)
+# Machine-specific / private (team rules)
 /local/
 captures/
 *.raw

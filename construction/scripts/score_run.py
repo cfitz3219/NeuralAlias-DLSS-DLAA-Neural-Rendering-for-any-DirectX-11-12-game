@@ -9,7 +9,7 @@ frames were missed. No game is needed; nothing here is game specific.
   python3 construction/scripts/score_run.py <results-folder-or-log> [--expect file.json] [--json]
   python3 construction/scripts/score_run.py --self-test
 
-Saved runs are not committed (COLLABORATION.md rule 5). Expected results for
+Saved runs are not committed (team rule). Expected results for
 real runs live in construction/tests/replay/expected/ and name the folder they belong to.
 """
 import glob, json, os, re, sys
