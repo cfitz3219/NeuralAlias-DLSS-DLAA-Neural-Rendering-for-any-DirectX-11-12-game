@@ -4517,12 +4517,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const HRESULT rz = g.swap->ResizeBuffers(0, g.w, g.h, DXGI_FORMAT_UNKNOWN, 0);
     expect(SUCCEEDED(rz), "ResizeBuffers succeeds under the hooks (no back buffer held)");
     expect(SUCCEEDED(rz) && MakeTargets(g), "the game makes its new-size targets");
+    // With the presenter serving the chain (NA_TEST_PROXY_ON: DX11 proxy + live Frame Generation, Off), the
+    // resized buffers must be the presenter's again: every later Present succeeds and no device is lost.
+    HRESULT after_resize = S_OK;
     for (int i = 0; SUCCEEDED(rz) && i < 200 && g_seen.calls - calls2 < 20; ++i, ++frame) {
         Pump();
         Scene(g.ctx.Get(), g, frame);
         Post(g.ctx.Get(), g, true);
-        g.swap->Present(0, 0);
+        const HRESULT shown = g.swap->Present(0, 0);
+        if (FAILED(shown) && SUCCEEDED(after_resize)) after_resize = shown;
     }
+    if (FAILED(after_resize)) std::printf("first failed Present after the resize: 0x%08lX\n", static_cast<unsigned long>(after_resize));
+    expect(SUCCEEDED(after_resize), "every Present after the resize succeeds");
+    expect(g.device->GetDeviceRemovedReason() == S_OK, "the graphics device is still there after the resize");
     na::native11::FormatStatus(status, sizeof status);
     std::printf("resize: calls=+%llu | %s\n", static_cast<unsigned long long>(g_seen.calls - calls2), status);
     expect(g_seen.calls - calls2 >= 20 && g_seen.color_w == 256 && g_seen.color_h == 144, "after the resize the new scene colour is handed over");

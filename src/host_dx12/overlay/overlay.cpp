@@ -4772,10 +4772,20 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
             std::lock_guard<std::mutex> lock(g_state.mutex);
             if (g_state.swapchain == sc) release_buffers_locked();
         }
+        // The presenter serves a proxied DX11 chain as it serves a DX12 one: it has bound the real buffers
+        // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
+        // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
+        // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
+        if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // DX11 proxy chain: D3D12 chain parameters; the shared back buffer is rebuilt on success.
-        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
+            na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            return DXGI_ERROR_INVALID_CALL;
+        }
         const auto result = g_orig_resize(sc, count, w, h, fmt, flags);
         na::on12::AfterResize(sc, result);
+        na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
         return result;
     }
@@ -4810,11 +4820,18 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
             std::lock_guard<std::mutex> lock(g_state.mutex);
             if (g_state.swapchain == sc) release_buffers_locked();
         }
-        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
+        if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
+            na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            return DXGI_ERROR_INVALID_CALL;
+        }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
         const auto result = g_orig_resize1(sc, count, w, h, fmt, flags, proxy ? nullptr : node_masks, proxy ? nullptr : queues);
         na::on12::AfterResize(sc, result);
+        na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
         return result;
     }
