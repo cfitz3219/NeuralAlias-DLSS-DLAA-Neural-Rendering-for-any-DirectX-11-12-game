@@ -4980,6 +4980,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         const auto prior_preset = na::settings::Get().j2_preset.load();
         na::settings::Get().j2_jitter_r2.store(1);
         na::settings::Get().j2_preset.store(13); // Cort keeps M throughout the new R2 cycle.
+        // jitter/full-after-restart for the checks that follow the sample frame by frame: the restart ramp
+        // (jitter/ramp-after-restart, the default) holds the first picture after a restart at no offset and
+        // brings the sample back in steps, so those pictures do not carry the full sequence. The ramp has
+        // its own check at the end of this block.
+        const auto prior_ramp = na::settings::Get().j2_restart_ramp.exchange(0);
         const auto jitter_before_viewport = g_seen.jitter_reported;
         const auto delivered_before_viewport = evaluations;
         bool exact_r2 = true;
@@ -5033,6 +5038,25 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         for (int i = 0; i < 3; ++i) present_campaign();
         expect(jitter_resets() == before_switch + 4 && g_seen.last.raster.applied,
                "normal jitter restores delivered history once and keeps raster jitter on");
+        {
+            // jitter/ramp-after-restart: switching jitter off and on restarts the history once each way; the
+            // pictures held at no offset by the ramp keep that history, and the full sample is back afterwards.
+            na::settings::Get().j2_restart_ramp.store(8);
+            const auto before_ramp = jitter_resets();
+            na::j2::SetJitter(false);
+            for (int i = 0; i < 4; ++i) present_campaign();
+            na::j2::SetJitter(true);
+            for (int i = 0; i < 20; ++i) present_campaign();
+            const auto& f = g_seen.last;
+            const auto want = na::native11::DlaaJitterSample(uint32_t(f.frame - 1), true);
+            std::printf("restart ramp: resets +%llu, last offset %.4f,%.4f (full sample %.4f,%.4f)\n",
+                        (unsigned long long)(jitter_resets() - before_ramp), f.camera.jitter_px[0], f.camera.jitter_px[1],
+                        float(want.x_pixels), float(want.y_pixels));
+            expect(jitter_resets() == before_ramp + 2 && f.camera.jitter_applied &&
+                   f.camera.jitter_px[0] == float(want.x_pixels) && f.camera.jitter_px[1] == float(want.y_pixels),
+                   "with the restart ramp on, a jitter switch restarts the history once each way and the full R2 sample returns");
+        }
+        na::settings::Get().j2_restart_ramp.store(prior_ramp);
         na::j2::SetJitter(false);
         na::settings::Get().j2_jitter_r2.store(prior_r2);
         na::settings::Get().j2_preset.store(prior_preset);
