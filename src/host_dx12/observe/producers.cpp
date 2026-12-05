@@ -64,7 +64,11 @@ constexpr GUID kSentinelGuid = {0x6e2b39a4, 0x1c0d, 0x4c55, {0x9a, 0x3f, 0x2f, 0
 constexpr uint32_t NA_OBJ_PIPELINE_HOST = 10;
 
 // ---------------------------------------------------------------- registry
+// Zero outside a capture. A fresh generation excludes lists recorded before the bypass.
+std::atomic<uint64_t> g_comparison_recording{0}, g_comparison_next{0};
 struct QueueState {
+    std::atomic<uint32_t> comparison_work{0};
+    std::atomic<uint64_t> comparison_epoch{0};
     QueueOccurrences occurrences;
     // C9B-R3: while a sample is armed, each observed submission on this queue
     // holds this from ExecuteBegin to the end of the host copy that may follow.
@@ -120,7 +124,10 @@ struct DepthWrites {
 // folded-shading modes move the scene by up to a whole pixel (core/fold_shading.hpp).
 constexpr float kVpjUnits = kSceneViewportJitterUnits;
 float vpj_axis(uint64_t v, unsigned shift) { return static_cast<float>(static_cast<int16_t>(static_cast<uint16_t>(v >> shift))) / kVpjUnits; }
+enum ComparisonWork : uint32_t { SceneDraw = 1, Unqualified = 2 };
 struct ListState {
+    std::atomic<uint64_t> comparison_epoch{0};
+    bool comparison_scene = false; // under bind_m
     uint32_t list_type=NA_UNKNOWN_U32; // immutable creation metadata
     std::atomic<uint64_t> generation{0};
     std::atomic<bool> generation_known{false};
@@ -326,6 +333,9 @@ struct DescHeap {
     uint64_t cpu_start = 0, gpu_start = 0;
     uint32_t increment = 0, count = 0, type = 0;
     std::vector<uint64_t> versions;
+    // Sampler slots whose physical descriptor differs from the game's request. Allocated on first edit.
+    std::vector<uint8_t> changed_samplers;
+    uint32_t changed_sampler_count = 0;
     struct SlotInfo {
         uint32_t kind = NA_UNKNOWN_U32;
         na_object_id resource = NA_UNKNOWN_U64;
@@ -1888,6 +1898,7 @@ void list_created(ID3D12Device* dev, IUnknown* obj, D3D12_COMMAND_LIST_TYPE type
             it->second.list->generation.store(open ? 1 : 0);
             it->second.list->generation_known.store(true);
             it->second.list->recording_observed.store(open);
+            it->second.list->comparison_epoch.store(open ? g_comparison_recording.load() : 0);
         }
     }
     remember_creation(obj, e);
@@ -2211,6 +2222,51 @@ int nearest_mip_level(float b)
         if (std::fabs(b - kMipLevels[i]) < std::fabs(b - kMipLevels[best])) best = i;
     return best;
 }
+std::atomic<bool> g_edited_heap_sampler{false}, g_untracked_sampler_edit{false};
+std::mutex g_sampler_changes; // after the shared registry lock; never held across driver calls
+void mark_sampler(DescHeap* heap, uint32_t slot, bool changed)
+{
+    if (!heap || slot >= heap->count || heap->type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        if (changed) g_untracked_sampler_edit.store(true);
+        return;
+    }
+    if (heap->changed_samplers.empty()) {
+        if (!changed) return;
+        heap->changed_samplers.resize(heap->count);
+    }
+    if (bool(heap->changed_samplers[slot]) == changed) return;
+    heap->changed_samplers[slot] = changed;
+    if (changed) ++heap->changed_sampler_count;
+    else --heap->changed_sampler_count;
+}
+
+void note_sampler_change(uint64_t handle, bool changed)
+{
+    if (changed) g_edited_heap_sampler.store(true, std::memory_order_relaxed);
+    else if (!g_edited_heap_sampler.load(std::memory_order_relaxed)) return;
+    std::shared_lock<RegistryLock> registry(g_m);
+    uint32_t slot = 0;
+    auto* heap = heap_for_cpu_locked(handle, &slot);
+    std::lock_guard<std::mutex> changes(g_sampler_changes);
+    mark_sampler(heap, slot, changed);
+}
+
+void copy_sampler_changes(uint64_t dst, uint64_t src, uint32_t count)
+{
+    if (!g_edited_heap_sampler.load(std::memory_order_relaxed)) return;
+    std::shared_lock<RegistryLock> registry(g_m);
+    uint32_t ds = 0, ss = 0;
+    auto* dest = heap_for_cpu_locked(dst, &ds);
+    const auto* source = heap_for_cpu_locked(src, &ss);
+    std::lock_guard<std::mutex> changes(g_sampler_changes);
+    if ((!source || source->changed_samplers.empty()) && (!dest || dest->changed_samplers.empty())) return;
+    if ((dest && count > dest->count - ds) || (source && count > source->count - ss)) {
+        g_untracked_sampler_edit.store(true);
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        mark_sampler(dest, ds + i, source && !source->changed_samplers.empty() && source->changed_samplers[ss + i]);
+}
 std::atomic<uint64_t> g_biased_samplers{0}, g_biased_static{0};
 template <typename SD>
 bool sampler_wants_bias(const SD& d)
@@ -2271,7 +2327,7 @@ std::atomic<uint64_t> g_sampler_calls{0}, g_sampler2_calls{0}; // the game's Cre
 template <typename SD>
 bool apply_aniso(SD& d)
 {
-    const uint32_t action = g_aniso_level.load(std::memory_order_relaxed);
+    const uint32_t action = g_comparison_recording.load(std::memory_order_relaxed) ? 0 : g_aniso_level.load(std::memory_order_relaxed);
     if (action == na::af::kKeep || !sampler_wants_aniso(d)) return false;
     if (!aniso_to(d, action)) {
         g_aniso_already.fetch_add(1, std::memory_order_relaxed); // the game's own filtering already meets it
@@ -2361,7 +2417,7 @@ void STDMETHODCALLTYPE D_CreateSampler(ID3D12Device* dev, const D3D12_SAMPLER_DE
 {
     if (!t_host_work) g_sampler_calls.fetch_add(1, std::memory_order_relaxed);
     if (d && !t_host_work) { note_sampler_desc(0, *d); na::af::Global().Observe(af_facts(*d)); }
-    const float bias = g_mip_bias.load(std::memory_order_relaxed);
+    const float bias = g_comparison_recording.load(std::memory_order_relaxed) ? 0.f : g_mip_bias.load(std::memory_order_relaxed);
     const bool surface = d && !t_host_work && sampler_wants_bias(*d);
     const bool aniso_surface = d && !t_host_work && sampler_wants_aniso(*d);
     if (aniso_surface) note_native(d->MipLODBias,D3D12_DECODE_IS_ANISOTROPIC_FILTER(d->Filter)?d->MaxAnisotropy:0,surface);
@@ -2376,6 +2432,7 @@ void STDMETHODCALLTYPE D_CreateSampler(ID3D12Device* dev, const D3D12_SAMPLER_DE
     } else {
         o_CreateSampler(dev, d, h);
     }
+    if (!t_host_work) note_sampler_change(h.ptr, bias_it || aniso_it);
     SamplerRecipe recipe;
     const bool retain = surface && g_mip_live_enabled.load(std::memory_order_relaxed);
     if (retain) {
@@ -2398,7 +2455,7 @@ void STDMETHODCALLTYPE D_CreateSampler2(ID3D12Device11* dev, const D3D12_SAMPLER
 {
     if (!t_host_work) g_sampler2_calls.fetch_add(1, std::memory_order_relaxed);
     if (d && !t_host_work) { note_sampler_desc(1, *d); na::af::Global().Observe(af_facts(*d)); }
-    const float bias = g_mip_bias.load(std::memory_order_relaxed);
+    const float bias = g_comparison_recording.load(std::memory_order_relaxed) ? 0.f : g_mip_bias.load(std::memory_order_relaxed);
     const bool surface = d && !t_host_work && sampler_wants_bias(*d);
     const bool aniso_surface = d && !t_host_work && sampler_wants_aniso(*d);
     if (aniso_surface) note_native(d->MipLODBias,D3D12_DECODE_IS_ANISOTROPIC_FILTER(d->Filter)?d->MaxAnisotropy:0,surface);
@@ -2413,6 +2470,7 @@ void STDMETHODCALLTYPE D_CreateSampler2(ID3D12Device11* dev, const D3D12_SAMPLER
     } else {
         o_CreateSampler2(dev, d, h);
     }
+    if (!t_host_work) note_sampler_change(h.ptr, bias_it || aniso_it);
     SamplerRecipe recipe;
     const bool retain = surface && g_mip_live_enabled.load(std::memory_order_relaxed);
     if (retain) {
@@ -2434,9 +2492,12 @@ void STDMETHODCALLTYPE D_CreateSampler2(ID3D12Device11* dev, const D3D12_SAMPLER
 // original write. CPU recipes stay intact, including through CPU-to-CPU copies.
 void apply_sampler_upload(ID3D12Device* dev, uint64_t dst, uint64_t src, uint32_t n, uint32_t inc)
 {
-    if (!n || t_host_work || !g_mip_live_enabled.load(std::memory_order_relaxed)) return;
-    const float target = g_mip_bias.load(std::memory_order_relaxed);
-    const uint32_t af_action = g_aniso_level.load(std::memory_order_relaxed);
+    if (!n || t_host_work) return;
+    copy_sampler_changes(dst, src, n);
+    if (!g_mip_live_enabled.load(std::memory_order_relaxed)) return;
+    const bool native = g_comparison_recording.load(std::memory_order_relaxed) != 0;
+    const float target = native ? 0.f : g_mip_bias.load(std::memory_order_relaxed);
+    const uint32_t af_action = native ? 0 : g_aniso_level.load(std::memory_order_relaxed);
 #if defined(__ID3D12Device11_INTERFACE_DEFINED__)
     Microsoft::WRL::ComPtr<ID3D12Device11> device11;
 #endif
@@ -2481,7 +2542,11 @@ void apply_sampler_upload(ID3D12Device* dev, uint64_t dst, uint64_t src, uint32_
                         desc.Filter = D3D12_FILTER(filter);
                         desc.MaxAnisotropy = aniso;
                         o_CreateSampler2(device11.Get(), &desc, handle);
-                    } else total = recipe->stored_bias;
+                    } else {
+                        total = recipe->stored_bias;
+                        filter = recipe->stored_filter;
+                        aniso = recipe->stored_aniso;
+                    }
                 } else
 #endif
                 {
@@ -2491,6 +2556,8 @@ void apply_sampler_upload(ID3D12Device* dev, uint64_t dst, uint64_t src, uint32_
                     desc.MaxAnisotropy = aniso;
                     o_CreateSampler(dev, &desc, handle);
                 }
+                note_sampler_change(handle.ptr, total != recipe->native_bias || filter != recipe->native_filter ||
+                                                aniso != recipe->native_aniso);
             }
             visible_sampler_bias(total);
         }
@@ -3326,7 +3393,7 @@ HRESULT STDMETHODCALLTYPE D_CreateRootSignature(ID3D12Device* dev, UINT mask, co
                 has_surface=true;note_native(src[i].MipLODBias,D3D12_DECODE_IS_ANISOTROPIC_FILTER(src[i].Filter)?src[i].MaxAnisotropy:0,sampler_wants_bias(src[i]));
             }
             const uint32_t want = g_var_want.load(std::memory_order_relaxed);
-            if (!live && has_surface && want) {
+            if (!live && has_surface && want && !g_comparison_recording.load(std::memory_order_relaxed)) {
                 std::vector<D3D12_STATIC_SAMPLER_DESC> ss(src, src + ns);
                 uint32_t biased_n = 0, aniso_n = 0;
                 for (auto& x : ss) {
@@ -4029,6 +4096,7 @@ struct On<sl::list::Reset> {
                 ls->op_index.store(0);
                 ls->work_tail.store(0);
                 ls->recording_observed.store(true);
+                ls->comparison_epoch.store(g_comparison_recording.load());
                 {
                     std::lock_guard<std::mutex> bl(ls->bind_m);
                     ls->bindings.clear();
@@ -4043,6 +4111,7 @@ struct On<sl::list::Reset> {
                     ls->targets.clear();
                     ls->insertion.Reset();
                     ls->last_draw_rt = 0;
+                    ls->comparison_scene = false;
                     ls->pending_entry = 0;
                     ls->entry_barrier=0;
                     ls->sampled_textures.clear();
@@ -4125,6 +4194,8 @@ void note_draw_locked(ListState* ls){
         }
     const na_ev_pipeline_created* p = ls->cur_ds && ls->cur_ds_sub != NA_UNKNOWN_U32 ? pso_created_locked(*ls) : nullptr;
     if (p) {
+        if (ls->comparison_epoch.load(std::memory_order_relaxed) && p->depth_enable == 1 && ls->cur_nrt &&
+            (!sel_depth || ls->cur_ds == sel_depth)) ls->comparison_scene = true;
         if(p->depth_enable==1&&p->depth_write==1&&ls->states.size()<4096){
             const bool same=!ls->states.empty()&&ls->states.back().resource==ls->cur_ds&&ls->states.back().subresource==ls->cur_ds_sub&&ls->states.back().state_after==D3D12_RESOURCE_STATE_DEPTH_WRITE;
             if(!same)ls->states.push_back({ls->cur_ds,ls->cur_ds_sub,D3D12_RESOURCE_STATE_DEPTH_WRITE});
@@ -4465,7 +4536,7 @@ struct On<sl::list::ExecuteBundle> {
         Rec r;
         if (!begin_op(l, &r)) return;
         emit_op(r, NA_OP_EXECUTE_BUNDLE, {id_or_unknown(bundle)}, nullptr, 0, 0, NA_EVF_METHOD_UNOBSERVED);
-        with_list_state(l, [&](ListState& ls) { std::lock_guard<std::mutex> bl(ls.bind_m); ls.restorable = false; }); // a bundle's state changes are not observed
+        with_list_state(l, [&](ListState& ls) { std::lock_guard<std::mutex> bl(ls.bind_m); ls.restorable = false; ls.comparison_epoch.store(0); }); // a bundle's state changes are not observed
     }
 };
 template <>
@@ -5669,7 +5740,10 @@ void vpj_viewports_replaced(GL* l, bool reset)
 // driver happens after the locks are released (coarse_apply). *set stays -1 when nothing changes.
 void coarse_decide(ListState& ls, uint32_t rate, int* set)
 {
-    if (rate) g_coarse_draws.fetch_add(1, std::memory_order_relaxed);
+    if (rate) {
+        g_coarse_draws.fetch_add(1, std::memory_order_relaxed);
+        ls.comparison_epoch.store(0, std::memory_order_relaxed);
+    }
     if (ls.coarse_rate == rate) return;
     ls.coarse_rate = rate;
     *set = static_cast<int>(rate);
@@ -8019,6 +8093,21 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     if (!t_host_work && lists && count) {
         cap = std::make_shared<SubmissionCapture>();
         type = queue->GetDesc().Type;
+        const uint64_t comparison = g_comparison_recording.load(std::memory_order_acquire);
+        if (comparison && type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            uint32_t work = ComparisonSamplerBaselineAvailable() ? 0u : Unqualified;
+            std::shared_lock<RegistryLock> lock(g_m);
+            for (UINT i = 0; i < count; ++i) {
+                auto it = lists[i] ? g_objs.find(canon(lists[i])) : g_objs.end();
+                auto* ls = it == g_objs.end() ? nullptr : it->second.list.get();
+                if (!ls || ls->comparison_epoch.load() != comparison) { work |= Unqualified; continue; }
+                std::lock_guard<std::mutex> bindings(ls->bind_m);
+                if (ls->vpj_scene || ls->mip_pso_twin || ls->mip_rs_twin) work |= Unqualified;
+                if (ls->comparison_scene) work |= SceneDraw;
+            }
+            t.comparison_epoch = comparison;
+            t.comparison_work = work;
+        }
         capture_submission(count, lists, *cap);
         known_mark(*cap, type == D3D12_COMMAND_LIST_TYPE_COPY);
     }
@@ -8057,6 +8146,11 @@ void ExecuteEnd(const ExecuteToken& t, ID3D12CommandQueue* queue, uint32_t count
                 note_list4(lists[i]);
             }
     const bool ambiguous = end_occurrence(t);
+    if (t.comparison_epoch && t.comparison_epoch == g_comparison_recording.load()) {
+        const auto q = std::static_pointer_cast<QueueState>(t.queue_state);
+        if (q->comparison_epoch.exchange(t.comparison_epoch) != t.comparison_epoch) q->comparison_work.store(0);
+        q->comparison_work.fetch_or(ambiguous ? Unqualified : t.comparison_work, std::memory_order_release);
+    }
     g_c.executes.fetch_add(1);
     if (ambiguous) g_c.ambiguous.fetch_add(1);
 
@@ -9451,6 +9545,33 @@ bool WaitSamplerVariant(uint32_t timeout_ms)
     return g_var_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] {
         return g_var_want.load(std::memory_order_relaxed) == g_var_live.load(std::memory_order_relaxed);
     });
+}
+void SetComparisonRecording(bool enabled)
+{
+    g_comparison_recording.store(enabled ? g_comparison_next.fetch_add(1) + 1 : 0, std::memory_order_release);
+}
+bool TakeComparisonScene(ID3D12CommandQueue* queue)
+{
+    if (!queue) return false;
+    na_object_id id = 0;
+    const auto q = queue_state(queue, &id);
+    const auto epoch = g_comparison_recording.load(std::memory_order_acquire);
+    if (!epoch || !q || q->comparison_epoch.load() != epoch) return false;
+    std::unique_lock<std::mutex> submit(q->submit_m, std::try_to_lock);
+    const auto work = q->comparison_work.exchange(0, std::memory_order_acq_rel);
+    return submit.owns_lock() && work == SceneDraw;
+}
+bool ComparisonSamplerBaselineAvailable()
+{
+    // Descriptors copied into game-owned heaps and baked static samplers can outlive the setting.
+    // Never rewrite a heap that may be in flight or certify it by waiting an arbitrary number of frames.
+    if (g_untracked_sampler_edit.load() || g_biased_static.load() || g_aniso_static.load()) return false;
+    if (!g_edited_heap_sampler.load(std::memory_order_relaxed)) return true;
+    std::shared_lock<RegistryLock> registry(g_m);
+    std::lock_guard<std::mutex> changes(g_sampler_changes);
+    for (const auto& heap : g_heaps)
+        if (heap->gpu_start && heap->changed_sampler_count) return false;
+    return true;
 }
 MipLiveStats GetMipLiveStats()
 {

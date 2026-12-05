@@ -5423,6 +5423,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(deferred_tex[0] > .9f && deferred_tex[1] > .9f && deferred_tex[2] > .9f && seen_deferred.Get() == mip_view.Get() &&
                na::native11::GetTextureStats().swapped_deferred > 0,
                "a deferred recording samples the replacement and reads back the game's view");
+        na::native11::SetComparisonRecording(true);
+        na::native11::SetTexturesEnabled(false);
+        if (recorded) g.ctx->ExecuteCommandList(recorded.Get(), TRUE);
+        na::native11::PresentReceipt receipt{};
+        expect(na::native11::ObservePresent(g.swap.Get(), &receipt) && receipt.stale_recording,
+               "a retained recording that draws the old replacement disqualifies Before");
+        // The immediate context now draws the game's own view, with no replayed work.
+        g.ctx->Draw(4, 0);
+        expect(na::native11::ObservePresent(g.swap.Get(), &receipt) && !receipt.stale_recording,
+               "replaying an old list does not disqualify later immediate frames");
+        na::native11::SetComparisonRecording(false);
+        na::native11::SetTexturesEnabled(true);
     } else expect(false, "create deferred texture context");
     na::native11::RemoveTexture(mip_view.Get());
     na::native11::TexturesOnPresent();

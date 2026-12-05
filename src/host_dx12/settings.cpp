@@ -532,7 +532,12 @@ bool Save(){
     return SaveFromWorker();
 }
 void SetSavePending(){g_last_save.store(3);}
-bool EffectsReady(){return !g_renderer_managed.load(std::memory_order_acquire) || g_renderer_ready.load(std::memory_order_acquire);}
+static std::atomic<bool> g_comparison_baseline{false};
+bool ComparisonBaseline() { return g_comparison_baseline.load(std::memory_order_acquire); }
+void SetComparisonBaseline(bool active) { g_comparison_baseline.store(active, std::memory_order_release); }
+bool EffectsReady() {
+    return !ComparisonBaseline() && (!g_renderer_managed.load(std::memory_order_acquire) || g_renderer_ready.load(std::memory_order_acquire));
+}
 bool CanPersist(){return !g_renderer_managed.load() || g_primary.load();}
 void DeferForRenderer(SaveDispatcher dispatcher){
     g_renderer_ready.store(false);g_primary.store(false);g_renderer_managed.store(true,std::memory_order_release);

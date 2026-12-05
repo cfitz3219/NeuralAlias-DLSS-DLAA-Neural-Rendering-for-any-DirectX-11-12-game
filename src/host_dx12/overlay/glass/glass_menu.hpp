@@ -84,6 +84,7 @@ bool Draw(ID3D12GraphicsCommandList* list, uint32_t slot, uint32_t target_w, uin
           const MenuBackdrop* backdrop = nullptr);
 // Nothing in the menu is moving and no pointer is held (tests).
 bool Settled();
+bool PointerOverDock();
 MenuStats Stats();
 // Tests: from the first call on, the menu's animations follow this clock instead of real time.
 void AdvanceClockForTests(double seconds);

@@ -1020,7 +1020,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
 bool native_discovery_enabled() {
     const auto& s = na::settings::Get();
     return na::settings::EffectsReady() && g.enabled.load(std::memory_order_relaxed) &&
-        !g.paused.load(std::memory_order_relaxed) && s.referee_enabled.load(std::memory_order_relaxed) &&
+        !Paused() && s.referee_enabled.load(std::memory_order_relaxed) &&
         !s.j2_scale_mode.load(std::memory_order_relaxed) && !s.j2_route.load(std::memory_order_relaxed) &&
         !s.j2_inline.load(std::memory_order_relaxed);
 }
@@ -2983,7 +2983,7 @@ void fold_advance(bool running)
     // Going back to DLAA is immediate at the evaluate (Handover::Begin), so the frame that carries it is
     // already drawn as a DLAA frame: build fb0d69cd drew it with the folded jitter and told DLAA 0.875.
     const bool back_to_dlaa = na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed) == 0;
-    const na::fold::Mode m = running && !g.paused.load() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
+    const na::fold::Mode m = running && !Paused() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::Mode::Off); // nothing runs unseen beside the shown mode
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
@@ -3010,7 +3010,7 @@ void fold_advance(bool running)
     if (extra != g_fold.mip_extra) {
         g_fold.mip_extra = extra;
         na::settings::Get().j2_level_shown.store(static_cast<uint32_t>(extra), std::memory_order_relaxed);
-        if (!g.paused.load() && na::observe::GetMipLiveStats().enabled)
+        if (!Paused() && na::observe::GetMipLiveStats().enabled)
             na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
 }
@@ -3371,7 +3371,7 @@ void update_draw_replay()
 // producing frames, so a stopped DLAA never leaves the game's picture moving.
 void vpj_advance()
 {
-    const bool running = g.submitted_frame && g.frame <= g.submitted_frame + 2;
+    const bool running = !settings::ComparisonBaseline() && g.submitted_frame && g.frame <= g.submitted_frame + 2;
     fold_advance(running && g.w);
     if (!vpj_mode() || !g.jitter_on || !running || !g.w) {
         na::observe::SetStillMeshJitter(false);
@@ -3870,7 +3870,7 @@ void jitter_batch_impl(ID3D12CommandList* const* lists, UINT count)
     // An engaged projection window draws every frame into the corner: it keeps jittering
     // (and windowing) through a frame without DLAA rather than show a full-size frame
     // on the windowed recordings' clipped targets.
-    if (vpj_mode() || !g.jitter_on || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
+    if (settings::ComparisonBaseline() || vpj_mode() || !g.jitter_on || g.jitter_unseen || (g.inline_mode && g.inline_sample_locked && !g.jit.valid) ||
         g.camera_param < 0 || g.camera_offset < 0 || (!running && !window_now()) || !g.w ||
         (g_render_small.load(std::memory_order_relaxed) && g_small_stretch_streak.load(std::memory_order_relaxed) >= 3)) return;
     struct JB { uint64_t res, off; uint32_t size; bool slot, known; };
@@ -6483,7 +6483,7 @@ void on_table_bind_impl(ID3D12GraphicsCommandList* l, const na_object_id* srvs, 
 {
     InlineCost ic;
     const InlineCostBind bind_ic(&ic);
-    if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || g.paused.load(std::memory_order_relaxed)) return;
+    if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused()) return;
     uint64_t depth_id = 0, color_id = 0;
     bool requires_screen = false;
     na::observe::GetLiveSelection(&depth_id, &color_id, &requires_screen);
@@ -6997,7 +6997,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
         if (snapshot.tables.empty()) { native_reject(g_nb.st_no_input,"The learned upscale step binds no descriptor table."); return {}; }
         std::lock_guard<std::mutex> lock(g.m);
         const auto refuse=[&](const char* why){ native_reject(g_nb.after_skipped,why); return na::observe::ShaderScope{}; };
-        if (g.latched || g.paused.load() || !g.device || !g.dlss_ready) return refuse("DLSS is not ready (paused, stopped or still starting).");
+        if (g.latched || Paused() || !g.device || !g.dlss_ready) return refuse("DLSS is not ready (paused, stopped or still starting).");
         if (g.inl.valid || g.submitted_frame==g.frame) return refuse("This frame already has its DLSS.");
         if (g.native_deferred.list) return refuse("Another upscale step of this frame is already staged.");
         // The scene producer is taken from g.native_scene at submission: when the scene is
@@ -7476,7 +7476,7 @@ public:
             std::lock_guard<std::mutex> lock(g.m);
             const auto skip=[&](const char* why){native_reject(g_nb.after_skipped,why);if(out_why)*out_why=why;};
             if(c->input&&!op)g_nb.q_entered.fetch_add(1,std::memory_order_relaxed);
-            if(g.latched||g.paused.load()||!g.device||!g.dlss_ready){skip("DLSS is not ready (paused, stopped or still starting).");return false;}
+            if(g.latched||Paused()||!g.device||!g.dlss_ready){skip("DLSS is not ready (paused, stopped or still starting).");return false;}
             if(g.inl.valid||g.submitted_frame==g.frame){if(out_why)*out_why="This frame already has its DLSS.";return false;}
             if(na::observe::ListRecording(l)!=c->recording||!na::observe::ListStateRestorable(l)){skip("The game's state at the upscale pass cannot be restored.");return false;}
             uint64_t depth=0,color=0;na::observe::GetLiveSelection(&depth,&color);
@@ -7620,7 +7620,7 @@ public:
         if ((!g_native_reduced.load(std::memory_order_relaxed) &&
              !(g_native_discovery.load(std::memory_order_relaxed) &&
                (g_trace.learned_pso.load(std::memory_order_relaxed) || g_trace.active_lighting.load(std::memory_order_relaxed)))) ||
-            g.paused.load()) return;
+            Paused()) return;
         try{
             uint64_t depth=0,color=0;na::observe::GetLiveSelection(&depth,&color);
             if(!color||!depth)return;
@@ -8664,7 +8664,7 @@ void present_refuse(const char* why)
 bool present_source(ID3D12CommandQueue* queue, ExecuteFn forward)
 {
     if (!g_render_small.load(std::memory_order_relaxed) || !na::present::Scaling() || g.latched || !g.dlss_ready ||
-        g.paused.load() || g.queue.Get() != queue || !forward || g.frame == 0)
+        Paused() || g.queue.Get() != queue || !forward || g.frame == 0)
         return false;
     const uint64_t closed = g.frame - 1;
     if (g.def.valid && g.def.frame == closed) return false; // the in-frame source already ran
@@ -8998,7 +8998,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const auto& d = g.def;
     const bool fresh = d.valid && d.frame + (replay?0u:1u) == g.frame && d.w == rw && d.h == rh;
     const bool can_dlss = !probe_replay && fresh && forward && g.dlss_ready && g.device && g.device.Get() == g_small.device.Get() &&
-                          g.queue.Get() == queue && g.depth32 && g.motion && g.paused.load() == false;
+                          g.queue.Get() == queue && g.depth32 && g.motion && Paused() == false;
     if(!supplied)native_hud::AutomaticFrame(frame,queue,rw,rh,ow,oh,can_dlss);
     if (can_dlss) {
         const na::jitter::Source source{d.selection_version,rw,rh,static_cast<uint32_t>(frame->GetDesc().Format)};
@@ -9902,12 +9902,31 @@ float UpscaleMipBias(uint32_t render_w, uint32_t out_w)
 bool Configured() { return g.configured.load(); }
 void SetPaused(bool paused)
 {
-    if (!paused && g.paused.load()) { std::lock_guard<std::mutex> lock(g.m); g.resume_reset = true; }
+    if (!paused && Paused()) { std::lock_guard<std::mutex> lock(g.m); g.resume_reset = true; }
     g.paused.store(paused);
     // The next DX11 draws can precede Present. Resume watching uploads now.
-    na::native11::SetEvaluationPaused(paused || !g.enabled.load());
+    na::native11::SetEvaluationPaused(Paused() || !g.enabled.load());
 }
-bool Paused() { return g.paused.load(); }
+static std::atomic<ComparisonPhase> comparison_phase{ComparisonPhase::Idle};
+bool Paused()
+{
+    const auto phase = comparison_phase.load(std::memory_order_acquire);
+    return phase == ComparisonPhase::Before || (phase == ComparisonPhase::Idle && g.paused.load());
+}
+void SetComparisonPhase(ComparisonPhase phase)
+{
+    const bool was_paused = Paused();
+    settings::SetComparisonBaseline(phase == ComparisonPhase::Before);
+    comparison_phase.store(phase, std::memory_order_release);
+    const bool paused = Paused();
+    if (!paused && was_paused) {
+        std::lock_guard<std::mutex> lock(g.m);
+        g.resume_reset = true;
+    }
+    native11::SetEvaluationPaused(paused || !g.enabled.load());
+    if (phase == ComparisonPhase::Before)
+        observe::SetSceneViewportJitter(0, 0.f, 0.f);
+}
 bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
@@ -10171,7 +10190,7 @@ void update_window(bool executed)
     w.streak = executed ? w.streak + 1 : 0;
     const int mode = static_cast<int>(na::settings::Get().j2_scale_mode.load());
     const double f = mode > 0 && mode <= 4 ? na::scale::FractionForMode(mode) : 1.0;
-    const bool wanted = g_window_enabled.load() && f < 1.0 && !g.paused.load() && !g.latched && g.w && g.h && g.jitter_on;
+    const bool wanted = g_window_enabled.load() && f < 1.0 && !Paused() && !g.latched && g.w && g.h && g.jitter_on;
     if (w.engaged && w.last_frame == g.frame) { // a windowed frame is presenting now
         ++w.recent_frames;
         if (!executed) { ++w.recent_missed; ++g.stats.window_missed; }
@@ -10240,6 +10259,9 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
             if (receipt) {
                 receipt->ordinal = g.frame;
                 receipt->eligible = o.scene;
+                // Upload buffers may be reused with an earlier matrix patch, even after jitter stops.
+                receipt->jittered = (g.jit.applied && g.jit.valid && g.jit.frame == g.frame) ||
+                                    (settings::ComparisonBaseline() && g.jitter_writes.Size());
                 receipt->submitted = o.scene && o.executed && g.placement_unproved != g.frame;
             }
             const uint64_t late = g.stats.inline_late_writes + g.stats.post_scene_batches;
@@ -10598,7 +10620,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     if (forward) g_forward.store(forward, std::memory_order_relaxed);
     if (lists && count) { try { trace_submit(queue, count, lists); } catch (...) {} }
     if (lists && count) { try { live_hud_submitted(count, lists); } catch (...) {} } // live Frame Generation: queue order is certain here
-    if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || g.paused.load(std::memory_order_relaxed) || !queue || !lists || !count) {
+    if (!na::settings::EffectsReady() || !g.enabled.load(std::memory_order_relaxed) || Paused() || !queue || !lists || !count) {
         forward(queue, count, lists);
         return;
     }

@@ -251,7 +251,11 @@ struct DepthReads {
 
 // The view the scene used on a selected texture (typed format, subresource).
 struct ViewUse { uint32_t format = 0, mip = 0, slice = 0; bool texture2d = false; };
+// A deferred list keeps the state it was recorded with, even if the game replays it much later.
+std::atomic<uint64_t> g_comparison_epoch{0}, g_next_comparison_epoch{0};
+bool g_comparison_stale_work = false; // guarded by g_mu
 struct Ctx {
+    uint64_t comparison_epoch = 0;
     struct WorldJob {
         WorldRaster raster;
         UINT uav_slots = 0; // zero when this world's colour cannot be a UAV
@@ -442,6 +446,7 @@ struct Ctx {
     }
 };
 struct ListRecord {
+    uint64_t comparison_epoch = 0;
     std::vector<Event> events;
     std::vector<Id> writes;      // colour targets the recording wrote (draws, clears, copies)
     bool writes_unknown = false; // too many to list
@@ -4422,6 +4427,8 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
         if (SUCCEEDED(hr) && out && *out) {
             std::lock_guard<std::mutex> l(g_mu);
             ListRecord& rec = g_lists[*out];
+            rec.comparison_epoch = x->comparison_epoch;
+            x->comparison_epoch = g_comparison_epoch.load(std::memory_order_acquire);
             rec.events = std::move(x->events);
             rec.cb_bytes = std::move(x->cb_bytes);
             rec.draw_bytes = std::move(x->draw_bytes);
@@ -4503,6 +4510,9 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
         std::unique_lock<std::mutex> l(g_mu);
         auto it = g_lists.find(list);
         if (it != g_lists.end() && it->second.incarnation != IncarnationOf(list)) it = g_lists.end();
+        const auto epoch = g_comparison_epoch.load(std::memory_order_acquire);
+        if (epoch && (it == g_lists.end() || it->second.comparison_epoch != epoch || !it->second.complete))
+            g_comparison_stale_work = true;
         if (g_screen_enabled.load(std::memory_order_relaxed) && (it == g_lists.end() || !it->second.complete))
             g_lit.LostObservation();
         if (it != g_lists.end() && g_model.ShouldFireBeforeList(g_model.Summarize(it->second.events))) {
@@ -4688,7 +4698,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (g_post_screen.Active()) g_post_screen.ResetPlacement();
     }
     if (receipt) *receipt = {g_frame, g_frame_delivered || g_model.SceneDrawsThisFrame() != 0, g_frame_delivered,
-                             g_eval_paused.load(std::memory_order_relaxed)};
+                             g_eval_paused.load(std::memory_order_relaxed), g_jitter_active || g_vpj_frame_draws != 0 || (g_comparison_epoch.load() && g_stats.jitter_written),
+                             g_comparison_stale_work};
+    g_comparison_stale_work = false;
     ++g_frame;
     g_exact_frame.fetch_add(1, std::memory_order_relaxed);
     ++g_stats.frames;
@@ -5472,6 +5484,13 @@ static void ResetCameraAcquisition()
     const bool tracking = CameraTracking();
     g_collect_camera.store(tracking, std::memory_order_relaxed);
     g_model.SetCameraTracking(tracking);
+}
+
+void SetComparisonRecording(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_comparison_stale_work = false;
+    g_comparison_epoch.store(enabled ? ++g_next_comparison_epoch : 0, std::memory_order_release);
 }
 
 void SetEvaluationPaused(bool paused)
