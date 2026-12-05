@@ -4563,6 +4563,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     }
     expect(native_status, "status worker records native FPS and DLAA delivery without a DX12 swap chain");
     expect(na::overlay::GetStats().initialized == 1, "Home renderer initialized on the native swap chain");
+    // Two ways Home reaches the screen on a DX11 game. Without the proxy the menu is drawn on a canvas
+    // and composited by the game's device (counted in menu{draws=}). With the proxy the chain is a
+    // D3D12 one and the menu is drawn straight into it, as on a DX12 game: menu{draws=} stays 0 and
+    // the overlay's own rendered-frame count is the evidence.
+    const bool proxied_chain = na::on12::NativeProxy(g.swap.Get());
+    const uint64_t home_frames_before = na::overlay::GetStats().frames_rendered;
     SendMessageW(g.wnd, WM_KEYDOWN, VK_HOME, 1);
     for (unsigned i = 0; i < 12; ++i) {
         Scene(g.ctx.Get(), g, frame++);
@@ -4574,12 +4580,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     na::on12::FormatStatus(menu_status, sizeof menu_status);
     std::printf("%s\n", menu_status);
     const char* draws = std::strstr(menu_status, "menu{draws=");
+    std::printf("Home frames drawn by the overlay with Home open: %llu (chain %s)\n",
+                static_cast<unsigned long long>(na::overlay::GetStats().frames_rendered - home_frames_before), proxied_chain ? "proxied" : "not proxied");
+    if (proxied_chain)
+        expect(na::overlay::GetStats().open && na::overlay::GetStats().frames_rendered >= home_frames_before + 8 &&
+               g.device->GetDeviceRemovedReason() == S_OK, "Home is drawn repeatedly on the proxied DX11 chain and the device stays");
+    else
     expect(na::overlay::GetStats().open && draws && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= 8 &&
            std::strstr(draws, " failures=0}") != nullptr, "Home is composited repeatedly on native DX11 without failures");
     {
         // The glass menu's frosted glass needs the game's picture on this route: the game's context
         // copies the back buffer into a second shared image before each menu draw.
-        const unsigned long long draws_before = std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10);
+        const unsigned long long draws_before = draws ? std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) : 0;
+        const uint64_t glass_before = na::overlay::GlassMenuFrames();
         na::overlay::SetGlassMenu(true);
         for (unsigned i = 0; i < 30; ++i) { // the change of menu waits for the earlier menu's draws to finish
             Scene(g.ctx.Get(), g, frame++);
@@ -4591,6 +4604,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         std::printf("%s\nglass menu frames drawn: %llu\n", menu_status, static_cast<unsigned long long>(na::overlay::GlassMenuFrames()));
         draws = std::strstr(menu_status, "menu{draws=");
         const char* pictures = draws ? std::strstr(draws, "game_pictures=") : nullptr;
+        if (proxied_chain)
+            expect(na::overlay::GlassMenuFrames() >= glass_before + 8 && g.device->GetDeviceRemovedReason() == S_OK,
+                   "the glass menu is drawn frame after frame on the proxied DX11 chain and the device stays");
+        else
         expect(draws && pictures && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= draws_before + 8 &&
                std::strtoull(pictures + std::strlen("game_pictures="), nullptr, 10) >= 8 && std::strstr(draws, " failures=0}") != nullptr,
                "the game's picture is handed to the menu on native DX11, frame after frame, without failures");
