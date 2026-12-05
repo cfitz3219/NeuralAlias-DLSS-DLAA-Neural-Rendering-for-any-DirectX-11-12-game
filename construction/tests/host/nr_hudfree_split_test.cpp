@@ -7,6 +7,7 @@
 //   (d) Frame Generation on (fg_enabled=1, live): (a) still holds
 #include "test_support.hpp"
 #include "fake_ngx_params.hpp"
+#include "core/live_frame_gen.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/settings.hpp"
@@ -198,6 +199,83 @@ void PrintScope(const char* label) {
     char scope[256] = ""; na::present::NrScope(scope, sizeof scope);
     std::printf("%s: nr_scope = \"%s\"\n", label, scope);
 }
+
+na::fglive::SplitSearch layer_search;
+uint32_t layer_samples = 0;
+uint32_t JudgeLayers(uint64_t hits, uint64_t total, uint32_t frames) {
+    using namespace na::fglive;
+    layer_samples += frames;
+    if (layer_search.state == SplitSearch::State::Settled) return kCoverShow;
+    const auto step = layer_search.Feed(hits, total, frames);
+    return step == SplitSearch::Step::Fail ? kCoverDropped : kCoverHold;
+}
+
+// Two layers darken opposite edges before the HUD is drawn. Their feathered boundaries
+// cross the HUD threshold on alternating pixels and frames. The legal copy is after both.
+uint32_t LayeredPixel(UINT x, UINT y, uint32_t draws, unsigned phase) {
+    const bool top = draws >= 1 && y < H / 4;
+    const bool bottom = draws >= 2 && y >= 3 * H / 4;
+    if (!top && !bottom) return kScene;
+    if (y == H / 4 - 1 || y == 3 * H / 4)
+        return (x + phase) % 2 ? rgba(37, 77, 117) : rgba(31, 71, 111);
+    return rgba(12, 24, 36);
+}
+
+void CheckLayeredSplit(ID3D12Resource* frame, ID3D12Resource* depth, ID3D12Resource* motion, bool fg) {
+    using na::fglive::SplitSearch;
+    layer_search.Start(8);
+    layer_search.settle = 1;
+    layer_search.sample = 2;
+    layer_samples = 0;
+    provide_hudfree = true;
+    na::present::SetHudCoverJudge(JudgeLayers);
+    na::settings::Get().fg_enabled = fg;
+    na::present::SetLiveFrameGeneration(fg);
+    unsigned held = 0, shown = 0, mismatches = 0;
+    bool tried_gap = false;
+    for (unsigned phase = 0; phase < 80 && shown < 3; ++phase) {
+        const uint32_t skip = layer_search.skip;
+        test::List l; MUST(l.Create(d.device.Get()));
+        const auto original = [=](UINT x, UINT y) { return InHud(x, y) ? kHud : LayeredPixel(x, y, 2, phase); };
+        const auto processed = [=](UINT x, UINT y) {
+            return LayeredPixel(x, y, 2, phase) == kScene ? kNr : rgba(82, 20, 51);
+        };
+        Fill(l.list.Get(), frame, D3D12_RESOURCE_STATE_PRESENT, original);
+        Fill(l.list.Get(), hudfree.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+             [=](UINT x, UINT y) { return LayeredPixel(x, y, skip, phase); });
+        Fill(l.list.Get(), nr_colour.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, processed);
+        Submit(l);
+        const bool searching = layer_search.state == SplitSearch::State::Trying;
+        const bool gap = !searching && !tried_gap;
+        if (!gap) Input(depth, motion);
+        tried_gap |= gap;
+        const auto before = na::nr::Evaluates();
+        na::present::NeuralRendering(d.queue.Get(), frame, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        Drain(d.queue.Get());
+        const bool evaluated = na::nr::Evaluates() != before;
+        CHECK(!evaluated || (!searching && !gap && skip == 2));
+        if (searching) {
+            ++held;
+            CHECK(na::present::NrHandoffForTests(nullptr) == nullptr);
+        }
+        if (evaluated) {
+            ++shown;
+            CHECK(CountInWitness(color_witness.back(), rgba(12, 24, 36)) == 2 * (H / 4 - 1) * W);
+            CHECK(CountInWitness(color_witness.back(), kHud) == 0);
+        }
+        const auto pixels = ReadBack(frame);
+        for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+            const bool hud_apron = x + 1 >= RX0 && x <= RX1 && y + 1 >= RY0 && y <= RY1;
+            const uint32_t expect = evaluated && !hud_apron ? processed(x, y) : original(x, y);
+            mismatches += pixels[y * W + x] != expect;
+        }
+    }
+    std::printf("layered scene FG=%u: samples=%u trials=%u copy after %u layers, native frames=%u processed=%u pixel mismatches=%u\n",
+                unsigned(fg), layer_samples, layer_search.trials, layer_search.skip, held, shown, mismatches);
+    CHECK(layer_samples && layer_search.state == SplitSearch::State::Settled && layer_search.skip == 2);
+    CHECK(held && tried_gap && shown == 3 && mismatches == 0);
+    na::present::SetHudCoverJudge(nullptr);
+}
 } // namespace
 
 int main() {
@@ -283,6 +361,8 @@ int main() {
                 W * H - not_nr, W * H, says_whole ? "yes" : "no", not_nr == 0 && says_whole ? "PASS" : "FAIL");
     CHECK(not_nr == 0); CHECK(says_whole);
 
+    CheckLayeredSplit(frame.Get(), depth.Get(), motion.Get(), false);
+    CheckLayeredSplit(frame.Get(), depth.Get(), motion.Get(), true);
     na::present::SetHudFreeProvider(nullptr);
     Drain(d.queue.Get());
     na::nr::Shutdown();
