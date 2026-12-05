@@ -16,6 +16,7 @@
 #include "host_dx12/adapters/unreal/screen_percentage.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -148,6 +149,10 @@ DWORD WINAPI InitThread(LPVOID)
         boot_log(na::diag::EnableDred(page_faults, breadcrumbs, dir).c_str());
         na::diag::crumbs::SetEnabled(GetPrivateProfileIntW(L"diagnostics", L"gpu_breadcrumbs", 0, g_ini) == 1);
     }
+    const bool trace_startup = GetPrivateProfileIntW(L"diagnostics", L"startup_trace", 0, g_ini) == 1;
+    const auto startup_checkpoint = [trace_startup](const char* step) {
+        if (trace_startup) boot_log(step);
+    };
     // P4-4 slider route (step 1): our menu's mode sets the game's render scale. The read hook
     // must be in before the game reads its settings file, so it goes in first. Opt-in per game
     // ([j2] read_hook=1, with J2 on); never in safe start. Its log beside the status log.
@@ -220,7 +225,7 @@ DWORD WINAPI InitThread(LPVOID)
         na::ui::SetFontPaths(body, title);
         // Hidden while it is being built: menu=glass makes Home open the glass menu (overlay/glass).
         wchar_t menu[16] = {};
-        GetPrivateProfileStringW(L"overlay", L"menu", L"", menu, 16, g_ini);
+        GetPrivateProfileStringW(L"overlay", L"menu", GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1 ? L"glass" : L"", menu, 16, g_ini);
         na::overlay::SetGlassMenu(_wcsicmp(menu, L"glass") == 0);
         // frost=0: the glass menu with plain glass and its designed colours (to compare the cost).
         na::overlay::SetLookingGlassAvailable(GetPrivateProfileIntW(L"overlay", L"looking_glass", 1, g_ini) != 0);
@@ -233,12 +238,22 @@ DWORD WINAPI InitThread(LPVOID)
     // the runtimes for Neural Rendering and Frame Generation, register the
     // Route A pages, enable the presenter. Off unless [route_a] enabled=1.
     // Read-only: does the NVIDIA driver force texture filtering over the game (and our 16x)?
+    startup_checkpoint("startup: read anisotropic profile begin");
     na::fg::preset::ReadAnisoOverride();
+    startup_checkpoint("startup: read anisotropic profile end");
+    // NOTE (Cort, 2026-12-04): the route for games that already ship DLSS must be
+    // explicitly disabled. It stays off unless [route_a] enabled=1; keep the default 0,
+    // and no package or installer may write enabled=1.
     bool route_a = GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1;
     bool route_a_started = false;
     if (route_a) {
+        startup_checkpoint("startup: configure native DLSS sampler tracking begin");
+        na::referee::route_a::Configure(g_ini);
+        startup_checkpoint("startup: configure native DLSS sampler tracking end");
         // Driver profile writes are deferred until renderer persistence authority.
+        startup_checkpoint("startup: read upscaler profile begin");
         na::fg::preset::ReadUpscalerOverrides(); // read-only: does the NVIDIA app force a DLSS preset?
+        startup_checkpoint("startup: read upscaler profile end");
         // Game-facing Streamline boundary: observes the game's tags and its Present
         // into SL's swap-chain proxy (pass-through; consumers decide effects).
         // [sl_boundary] enabled=0 turns it off.
@@ -255,11 +270,23 @@ DWORD WINAPI InitThread(LPVOID)
             // Saved native-FG request is published by the qualified worker.
         }
         // One Apply across all resolution-control methods (learned per game).
+        startup_checkpoint("startup: start native resolution control begin");
         na::mode::Start();
-        na::ngx::PreloadAndHookNgxCore();
+        startup_checkpoint("startup: start native resolution control end");
+        // A native renderer may need to initialize the driver runtime itself.
+        // The same module watcher handles attachment without an eager load.
+        if (GetPrivateProfileIntW(L"observe", L"preload_ngx", 1, g_ini) != 0) {
+            startup_checkpoint("startup: NGX core setup begin");
+            const bool ngx_preloaded = na::ngx::PreloadAndHookNgxCore();
+            startup_checkpoint(ngx_preloaded ? "startup: NGX core setup succeeded" : "startup: NGX core setup unavailable");
+        } else {
+            startup_checkpoint("startup: waiting for the game to load NGX");
+        }
 
         bool sync_hook = GetPrivateProfileIntW(L"observe", L"sync_loader_hook", 0, g_ini) == 1;
+        startup_checkpoint("startup: start NGX module watch begin");
         route_a_started = na::ngx::StartModuleWatch(sync_hook);
+        startup_checkpoint(route_a_started ? "startup: NGX module watch started" : "startup: NGX module watch unavailable");
         na::nr::Runtime rt;
         if (na::ngx::GetRuntimeEntryPoints(&rt.create_feature, &rt.evaluate_feature, &rt.release_feature,
                                            &rt.allocate_parameters, &rt.destroy_parameters, &rt.get_capability_parameters)) {
@@ -275,7 +302,9 @@ DWORD WINAPI InitThread(LPVOID)
         }
         na::ngx::SetDetailLogging(GetPrivateProfileIntW(L"observe", L"detail", 0, g_ini) == 1);
         na::gputime::SetEnabled(GetPrivateProfileIntW(L"observe", L"gpu_timing", 1, g_ini) == 1);
+        startup_checkpoint("startup: register native DLSS controls begin");
         na::overlay::RegisterRouteAMenu();
+        startup_checkpoint("startup: register native DLSS controls end");
         na::present::SetEnabled(GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1);
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -327,7 +356,7 @@ DWORD WINAPI InitThread(LPVOID)
     // C8: discovery observation producers (H1/H2). Off by default until a
     // consumer (A5 classifier) runs; [observe] producers=1 turns them on.
     const bool native11 = na::on12::NativeRoute();
-    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1;
+    const bool dx12_producers = !native11 && GetPrivateProfileIntW(L"observe", L"producers", route_a ? 1 : 0, g_ini) == 1;
     na::observe::RequestInstall(dx12_producers);
     // Each route supplies scene inputs through its own observer.
     na::j2::SetEnabled(GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&

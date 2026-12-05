@@ -5150,7 +5150,10 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 // Resource/recording retirement is mandatory even if optional
                 // enhanced-barrier registration failed. Do not keep an old
                 // submission receipt when the game reuses a command list.
-                na::observe::InstallListResetTracking(dev.Get(),na::nr::OnCommandListReset,
+                na::observe::InstallListResetTracking(dev.Get(), [](ID3D12GraphicsCommandList* list) {
+                    na::nr::OnCommandListReset(list);
+                    na::referee::route_a::OnReset(list);
+                },
                     enhanced?na::nr::states::Observe:nullptr);
             }
             if (ok) {

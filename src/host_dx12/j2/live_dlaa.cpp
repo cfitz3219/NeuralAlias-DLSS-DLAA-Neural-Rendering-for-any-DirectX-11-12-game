@@ -1,4 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
@@ -38,6 +39,7 @@
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/capture/referee_route_a.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/capture/screen_marker.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
@@ -9526,6 +9528,7 @@ void SetEnabled(bool on)
     na::settings::ConfigureReferee(on, referee::gpu::Supported());
     g.enabled.store(on);
     g.configured.store(on);
+    referee::route_a::SetAddedRouteOwns(on);
     if (on) {
         na::observe::SetTableBindCallback(&on_table_bind);
         if (native_discovery_enabled() && !g_screen_discovery_installed.load()) InstallScreenDiscovery();
@@ -9968,6 +9971,109 @@ bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
     static auto* pass = new RcasPass;
     return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
 }
+namespace {
+struct GameSharpening {
+    ComPtr<ID3D12Device> device;
+    D3D12_RESOURCE_DESC desc{};
+    RcasPass pass;
+    struct Slot {
+        ComPtr<ID3D12Resource> scratch;
+        na::nr::native::RecordingLease use;
+    };
+    std::array<Slot, 3> slots;
+    enum class Status { Preparing, Ready, Unavailable };
+    std::atomic<Status> status{Status::Preparing};
+};
+}
+
+bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* output,
+                              uint32_t width, uint32_t height, uint32_t strength)
+{
+    if (!strength || !list || !output || !width || !height ||
+        !na::nr::states::CanTransitionOn(list->GetType(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
+        !na::observe::ListStateRestorable(list)) return false;
+    const auto desc = output->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != width || desc.Height != height ||
+        desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return false;
+    switch (desc.Format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R11G11B10_FLOAT: break;
+    default: return false;
+    }
+    D3D12_RESOURCE_STATES state{};
+    if (na::nr::states::Inspect(list, output, state) != na::nr::states::Evidence::Known ||
+        state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) return false;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return false;
+
+    static auto& mutex = *new std::mutex;
+    static auto& current = *new std::shared_ptr<GameSharpening>;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!current || current->device != device || current->desc.Width != width ||
+        current->desc.Height != height || current->desc.Format != desc.Format) {
+        if (current && current->status.load(std::memory_order_acquire) == GameSharpening::Status::Preparing) return false;
+        auto next = std::make_shared<GameSharpening>();
+        next->device = device;
+        next->desc = desc;
+        next->desc.Alignment = 0;
+        next->desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        next->desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (na::background::Submit([next] {
+            auto prepare = [&] {
+                D3D12_FEATURE_DATA_FORMAT_SUPPORT support{next->desc.Format};
+                if (FAILED(next->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
+                    !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) return false;
+                if (!rcas_init(next->device.Get(), next->pass)) return false;
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+                for (auto& slot : next->slots)
+                    if (FAILED(next->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &next->desc,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&slot.scratch))))
+                        return false;
+                return true;
+            };
+            next->status.store(prepare() ? GameSharpening::Status::Ready : GameSharpening::Status::Unavailable,
+                               std::memory_order_release);
+        })) current = std::move(next);
+        return false;
+    }
+    if (current->status.load(std::memory_order_acquire) != GameSharpening::Status::Ready) return false;
+    for (UINT i = 0; i < current->slots.size(); ++i) {
+        auto& slot = current->slots[i];
+        if (slot.use && !slot.use.Retired()) continue;
+        auto use = na::nr::native::RetainRecording(list, current);
+        if (!use) return false;
+        slot.use = std::move(use);
+        na::observe::HostWorkScope own;
+        auto read = transition(output, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &read);
+        const bool recorded = rcas_dispatch(list, output, slot.scratch.Get(), width, height, strength,
+                                            desc.Format, i, nullptr, 0, 0, false, device.Get(), current->pass);
+        if (recorded) {
+            const D3D12_RESOURCE_BARRIER copy[] = {
+                transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(slot.scratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)
+            };
+            list->ResourceBarrier(2, copy);
+            list->CopyResource(output, slot.scratch.Get());
+            const D3D12_RESOURCE_BARRIER restore[] = {
+                transition(output, D3D12_RESOURCE_STATE_COPY_DEST, state),
+                transition(slot.scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            list->ResourceBarrier(2, restore);
+        } else {
+            auto restore = transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state);
+            list->ResourceBarrier(1, &restore);
+        }
+        na::observe::RestoreListState(list);
+        return recorded;
+    }
+    return false;
+}
+
 bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt)
 {

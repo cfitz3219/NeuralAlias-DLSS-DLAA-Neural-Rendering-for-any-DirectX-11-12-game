@@ -49,6 +49,9 @@ bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
 // Debug view (replaces the DLAA result): 0 off, 1 motion vectors, 2 fine motion
 // (sub-pixel), 3 depth.
 void SetDebugView(int mode);
+// Run the shared sharpening pass after the game's successful DLSS evaluation.
+bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* output,
+                              uint32_t width, uint32_t height, uint32_t strength);
 // Test hook: records the RCAS sharpening pass from `in` (NON_PIXEL_SHADER_RESOURCE)
 // into `out` (UNORDERED_ACCESS). percent 0 records nothing and returns false.
 bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,

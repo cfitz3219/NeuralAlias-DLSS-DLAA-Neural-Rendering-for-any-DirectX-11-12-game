@@ -1,5 +1,7 @@
 #include "host_dx12/dlss/call_origin.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 
 #include "host_dx12/nr/nr_pass.hpp"
@@ -681,7 +683,8 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
     bool watch = g_confirm_active.load(std::memory_order_acquire); // A66: render-size confirmation armed
     // Gap audit 2026-11-21 item 12: the Referee watches the game's own DLSS (witness only).
     const bool referee = r == 1 && list && s.has_device.load(std::memory_order_acquire) &&
-                         na::settings::Get().referee_enabled.load(std::memory_order_relaxed) != 0;
+                         (na::settings::Get().referee_enabled.load(std::memory_order_relaxed) != 0 ||
+                          na::referee::route_a::Configured());
     if (detail || capture || nr || motion || fg || watch || referee) {
         EvalParams ep{};
         ReadEvalParams(params, &ep);
@@ -713,6 +716,17 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
                 seen.mv_jittered = (flags & 0x4u) != 0;
                 seen.mv_low_res = (flags & 0x2u) != 0;
                 na::referee::route_a::OnEvaluated(list, seen);
+                const auto& settings = na::settings::Get();
+                if (na::referee::route_a::Configured() && !na::j2::Configured() &&
+                    settings.enabled.load(std::memory_order_relaxed) && na::settings::EffectsReady()) {
+                    const bool sharpened = na::j2::RecordGameDlssSharpening(
+                        list, seen.output, seen.output_w, seen.output_h,
+                        na::settings::RcasStrength(settings.j2_sharpness.load(std::memory_order_relaxed)));
+                    static na::eventlog::Edge sharpening_edge;
+                    if (sharpening_edge.Changed(sharpened))
+                        na::eventlog::Emit("native_dlss_sharpening", "recorded=%u output=%ux%u",
+                                           unsigned(sharpened), seen.output_w, seen.output_h);
+                }
             }
         }
         if (watch) {

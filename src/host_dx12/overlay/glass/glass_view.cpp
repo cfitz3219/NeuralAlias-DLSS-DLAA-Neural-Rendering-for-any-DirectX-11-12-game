@@ -58,7 +58,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     }
     c.RegisterArray<Rml::Vector<LodOption>>();
     c.RegisterArray<std::vector<int>>();
-    lod_options_ = {{0, "0"}, {100, "-1"}, {158, "-1.58"}, {200, "-2"}, {225, "-2.25"}};
+    lod_options_ = {{-1, "Automatic"}, {0, "0"}, {100, "-1"}, {158, "-1.58"}, {200, "-2"}, {225, "-2.25"}};
     c.Bind("lod_options", &lod_options_);
     c.Bind("lod", &lod_);
     c.Bind("lod_open", &lod_open_);
@@ -67,12 +67,12 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.BindEventCallback("pick_lod", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty() || !lod_open_ || !lod_can_) return;
-        const int v = args[0].Get<int>(-1);
+        const int v = args[0].Get<int>(-2);
         SetLodOpen(false);
         for (const LodOption& o : lod_options_) {
             if (o.x100 != v) continue;
-            if (Assign(lod_, v) && model_) model_.DirtyVariable("lod");
-            SetLodText();
+            if (v >= 0 && Assign(lod_, v)) SetLodText();
+            if (model_) model_.DirtyVariable("lod");
             if (actions_.set_lod) actions_.set_lod(v);
             return;
         }
@@ -90,6 +90,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("word", &word_);
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
+    c.Bind("native_dlss", &native_dlss_);
+    c.Bind("sharpness_offered", &sharpness_offered_);
+    c.Bind("dlss_model_offered", &dlss_model_offered_);
+    c.Bind("fg_model_offered", &fg_model_offered_);
+    c.Bind("nr_note", &nr_note_);
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
     c.Bind("fg_count", &fg_count_);
@@ -365,6 +370,11 @@ void View::Update(const Snapshot& s, const Actions& actions)
         }
     }
     if (Assign(level_, s.level)) dirty("level");
+    if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
+    if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
+    if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");
+    if (Assign(fg_model_offered_, s.fg_model_offered)) dirty("fg_model_offered");
+    if (Assign(nr_note_, Rml::String(s.nr_note))) dirty("nr_note");
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
