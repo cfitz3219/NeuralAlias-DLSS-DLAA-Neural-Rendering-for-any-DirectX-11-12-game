@@ -90,7 +90,7 @@ void SetLookingGlassAvailable(bool allowed); // [overlay] looking_glass=0 hides 
 void SetGlassFrost(bool wanted); // [overlay] frost=0: plain glass (to compare the cost). Default on.
 uint64_t GlassMenuFrames(); // menu frames the glass menu has drawn (tests, results)
 
-// A63 experiment (Astra's request): ask the game to rebuild its picture
+// A63 experiment (the request): ask the game to rebuild its picture
 // pipeline by nudging its window size by one pixel and back a few frames
 // later. Engines re-create their render targets on a size change and most
 // re-query DLSS's optimal settings then, at which point NeuralAlias's chosen
@@ -108,7 +108,7 @@ uint64_t GlassMenuFrames(); // menu frames the glass menu has drawn (tests, resu
 // rejected, not merged); once the window is back a new request supersedes
 // the previous confirmation.
 bool RequestPictureRebuild(uint32_t render_w, uint32_t render_h);
-// A64 (Astra's A63 review): every step is checked and the restoration runs
+// A64 (the A63 review): every step is checked and the restoration runs
 // on a window timer (a message, not a frame), so a game that stops
 // presenting while resized is still put back; a failed step ends in `Failed`
 // with a plain reason, never in a pending state.

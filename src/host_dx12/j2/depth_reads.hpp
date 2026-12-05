@@ -9,7 +9,7 @@
 // the world along the centre ray, and far away a ground mark or a lamp's pool of light then
 // switches with the jitter sample). Depth tests, DLSS and every host reader keep the game's depth.
 //
-// Variant name in the log: depth-reads/twin (docs/VARIANTS.md).
+// Variant name in the log: depth-reads/twin (construction/docs/VARIANTS.md).
 namespace na::j2::depth_reads {
 // Once per presented frame, on the presenting thread, as host work. `want` = viewport jitter is
 // supplying samples and the setting is on; `scene_depth` = the selected scene depth (registry id,

@@ -13,7 +13,7 @@
 //    (one frame where a shadow or reflection pass wins is not a contradiction);
 //  - a window with no scene evidence at all clears the pick only after it
 //    persists for kAbsentPublications.
-// Pure logic, no host types: tests/cpu/scene_pick_test.cpp.
+// Pure logic, no host types: construction/tests/cpu/scene_pick_test.cpp.
 #pragma once
 #include <cstdint>
 #include <cstddef>

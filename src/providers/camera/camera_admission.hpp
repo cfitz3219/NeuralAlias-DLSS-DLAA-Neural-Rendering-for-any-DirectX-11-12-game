@@ -29,7 +29,7 @@
 namespace na::camera {
 
 // Where a matrix sits, as the shaders see it. Never the physical buffer: upload
-// rings rotate the resource and its offset every frame (Astra, p12724).
+// rings rotate the resource and its offset every frame (p12724).
 // DX12: binding = root parameter (and table or not), size = block size.
 // DX11: binding = shader stage and slot, range = first constant and count.
 struct StartSlot {

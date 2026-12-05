@@ -57,7 +57,7 @@ constexpr float kSnapPx = 0.5f;
 // their true motion, so a tight magnitude match rejected them. Now: one previous agreeing pair
 // (accepted from the second pair on), direction within 60 degrees, magnitude loosely bounded.
 constexpr uint32_t kAgreeMin = 1; // NVOFA needs a previous agreeing pair at every strength.
-// Jitter-stabilised input (Sol, COMMS 6cb1720, idea B). J1 renders frame t with its raster
+// Jitter-stabilised input (COMMS 6cb1720, idea B). J1 renders frame t with its raster
 // sample at pixel centre - j_t in the unjittered projection, so the scene point that belongs
 // at unjittered position q is found at texel q + j_t. The encode samples there: both images
 // of a pair are then in the SAME (unjittered) frame, the engine never sees the shake, and

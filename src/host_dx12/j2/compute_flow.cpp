@@ -189,7 +189,7 @@ void drop_unused_locked(ULONGLONG now){
     }).detach();
 }
 void reason(const char* r){strncpy_s(stats.reason,r,_TRUNCATE);}
-#include "flow_programs_built.inc" // kBuiltPrograms, made by tools/flow_shader_gen.cpp in the build folder
+#include "flow_programs_built.inc" // kBuiltPrograms, made by construction/tools/flow_shader_gen.cpp in the build folder
 bool compile_flow_shader(const char* source,size_t bytes,const char* name,const char* entry,ComPtr<ID3DBlob>& result){
     // Fixed source strings and entry point names. Bytecode has no dependency on
     // the device, queue, or extent. Each context still owns its own pipelines.

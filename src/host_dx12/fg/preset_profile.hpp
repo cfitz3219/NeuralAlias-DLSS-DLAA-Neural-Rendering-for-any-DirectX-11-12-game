@@ -39,7 +39,7 @@ void ReadUpscalerOverrides(); // init thread only (DRS session); never writes
 void RequestUpscalerOverridesRefresh();
 UpscalerOverrides GetUpscalerOverrides();
 
-// NVIDIA driver anisotropic-filtering override (Control Panel "Anisotropic filtering"). Astra,
+// NVIDIA driver anisotropic-filtering override (Control Panel "Anisotropic filtering"). The team,
 // COMMS 2026-11-05 14:38Z: Cort's global AND sniper5_dx12.exe profile resolve to selector USER
 // with level NONE_LINEAR (Control Panel "Off"), which forces linear filtering over whatever
 // the game or we ask for, so 16x had no visible effect. Selector APP = application-controlled.

@@ -1,6 +1,6 @@
 // P4-0b: moving-object motion for J2 (live DLAA) from NVIDIA hardware optical
-// flow, on the between-lists route only (plan: docs/P4-0B-OPTICAL-FLOW-PLAN-20261031.md,
-// rev 2 with Astra/Sol's corrections, COMMS 6a15578).
+// flow, on the between-lists route only (plan: construction/docs/P4-0B-OPTICAL-FLOW-PLAN-20261031.md,
+// rev 2 with the team's corrections, COMMS 6a15578).
 //
 // One frame, in GPU order on J2's queue:
 //   game lists ... last scene list
@@ -9,7 +9,7 @@
 //                    UNORM: as stored), into an input ring slot. The encode is
 //                    JITTER-STABILISED: texel q is sampled at q + jitter of its
 //                    frame, so both images of a pair sit in the unjittered frame
-//                    and DLAA's sub-pixel shake never reaches the engine (Sol's
+//                    and DLAA's sub-pixel shake never reaches the engine (the team's
 //                    idea B, COMMS 6cb1720; the Anno post shimmer was the engine
 //                    reading that shake on thin edges as 1-4 px motion).
 //   Signal(ready)  -> NVOFA (its own engine) computes current -> previous flow

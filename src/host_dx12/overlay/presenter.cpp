@@ -81,7 +81,7 @@ std::atomic<float> g_render_scale{1.f};
 std::atomic<UpscaleFn> g_upscale{nullptr};
 // [present] present_dlaa=1: at full size (DLAA) the presenter still takes the game's frame and
 // J2 runs DLAA at Present, exactly like the render-small path but with render == output. For
-// comparing Present-time DLAA with in-frame DLAA on the same game (Astra, COMMS cc47232).
+// comparing Present-time DLAA with in-frame DLAA on the same game (COMMS cc47232).
 std::atomic<bool> g_present_dlaa{false};
 std::atomic<void*> g_upscale_user{nullptr};
 std::atomic<uint64_t> g_upscaled{0}, g_upscale_failed{0};
@@ -99,7 +99,7 @@ std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_s
 struct Timing { std::atomic<float> last{0.f}, avg{0.f};
     void add(float ms) { last.store(ms); const float a = avg.load(); avg.store(a > 0.f ? a * 0.95f + ms * 0.05f : ms); } };
 Timing g_t_off, g_t_copy, g_t_hudcopy, g_t_eval, g_t_paste, g_t_steady;
-// Still-area steadying (Astra): compiled by the preparation thread with the paste; refused with a reason.
+// Still-area steadying: compiled by the preparation thread with the paste; refused with a reason.
 na::fg::SteadyPass g_steady;
 std::atomic<bool> g_steady_ready{false};
 na::fg::HudMove g_move; // hudpaste/moves-with-scene; used on the game's thread after the preparation thread made it
@@ -528,7 +528,7 @@ bool ensure_ready_locked(Chain& c)
             c.desc.BufferDesc.Format,c.desc.Flags,masks.data(),queues.data());
         c.queues_bound=SUCCEEDED(hr);
     }
-    // A71 (Astra B-007): the real back buffers are NOT retained. DXGI keeps a
+    // A71 (the team B-007): the real back buffers are NOT retained. DXGI keeps a
     // swap chain alive while any of its buffers is referenced, so a cached
     // buffer made the game's last Release leave the chain in place and the
     // next CreateSwapChainForHwnd on the same window fail (E_ACCESSDENIED).
@@ -1877,7 +1877,7 @@ bool BeforeResize(IDXGISwapChain* sc)
     std::lock_guard<std::mutex> lock(c->m);
     // The feature is bound to the old size and is re-created on the next frame,
     // but only once draining succeeded: on a timeout its GPU work may still be
-    // running, so FG keeps its feature and copies (ASTRA-P4-3).
+    // running, so FG keeps its feature and copies (P4-3).
     // Preserve only our own textures while DXGI decides. Native buffers and
     // pending GPU work still use the existing drain/retirement path.
     auto saved=c->proxies;const auto index=c->virtual_index.load();
@@ -2320,7 +2320,7 @@ HRESULT Present(const PresentArgs& a)
                               static_cast<unsigned long long>(record_ms), count);
         if (live) {
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 2);
-            // Still-area steadying (Astra): on the generated picture, before the HUD paste, from the two
+            // Still-area steadying: on the generated picture, before the HUD paste, from the two
             // consecutive real HUD-free frames. Only a valid pair: anything else shows the unmodified picture.
             s.steady_ran = false;
             const uint32_t picture = na::color::ShaderMode(na::color::ForStoredPicture(fi.format, fi.hdr)); // SDR / PQ / linear FP16
@@ -2630,7 +2630,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
 }
 } // namespace
 
-// A71 (Astra B-007): how many references THIS module holds on the chain
+// A71 (the team B-007): how many references THIS module holds on the chain
 // object itself: one (`sc3`) once the presenter is set up on it, else none.
 // No back buffer is retained (see ensure_ready_locked), so when the game's
 // Release leaves exactly this many, only NeuralAlias keeps the chain alive.

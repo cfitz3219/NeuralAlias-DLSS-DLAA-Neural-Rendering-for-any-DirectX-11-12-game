@@ -75,7 +75,7 @@ inline uint32_t ModelToAskWhenTurnedOn(uint32_t generated, uint32_t stored_model
 // keeps running and the menu says why) or while the store is still being written.
 enum class ModelStep { Wait, Remake, Drop };
 inline ModelStep NextModelStep(bool store_pending, bool store_ok) { return store_pending ? ModelStep::Wait : store_ok ? ModelStep::Remake : ModelStep::Drop; }
-// What the menu and the log may say about a model change (Sol's audit 2026-12-03: "applied" was said the moment the
+// What the menu and the log may say about a model change (the audit 2026-12-03: "applied" was said the moment the
 // request was stored and the old feature released, before the replacement had made one picture). A stored request
 // is its own state; "applied" is said only once the replacement has generated a picture, or when Frame Generation
 // is off and nothing is waiting to be made (the next start uses the request).
@@ -289,7 +289,7 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
     return r;
 }
 
-// Which HUD-free variant a traced frame supports (docs/VARIANTS.md names): the separate sheet re-drawn first, else the
+// Which HUD-free variant a traced frame supports (construction/docs/VARIANTS.md names): the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
 enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
 inline const char* HudVariantName(HudVariant v)

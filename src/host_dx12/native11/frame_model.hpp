@@ -329,7 +329,7 @@ public:
         if (color_reads_ >= learned_read_ || color_reads_ + l.color_reads < learned_read_) return false;
         if (color_reads_ + 1 != learned_read_ || l.scene_draws_before_first_read || l.color_writes_before_first_read) {
             // The target read is inside this list, after scene work or other writes to the scene
-            // colour in the same list: inputs copied before the list would be stale (Astra's rule).
+            // colour in the same list: inputs copied before the list would be stale (the rule).
             ++stats_.unplaceable;
             unplaceable_this_frame_ = true;
             stats_.last_miss = "The scene colour is read inside a command list that also draws the scene; no place to insert.";

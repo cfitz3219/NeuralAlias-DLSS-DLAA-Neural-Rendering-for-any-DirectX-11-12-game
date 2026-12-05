@@ -92,7 +92,7 @@ struct State {
     DXGI_FORMAT feat_format = DXGI_FORMAT_UNKNOWN;
     uint32_t feat_hudless = 0; // the feature was created told that HUD-less colour comes with each frame
     uint32_t feat_ui = 0;      // bit 0: UI colour given, bit 1: UI alpha given (UI recomposition on when either, with HUD-less)
-    // NVIDIA's feature is made BESIDE the game (2026-12-03, Sol's RTX run of the x3 model change: the creation
+    // NVIDIA's feature is made BESIDE the game (2026-12-03, the RTX run of the x3 model change: the creation
     // took 1,390 to 1,453 ms inside Generate, on the game's thread, one frozen frame). Generate now only asks for
     // it: make_feature() creates it on a thread and a queue of its own, real frames are shown meanwhile, and the
     // finished feature is taken over here once the graphics card ran its creation list. That holds for every
@@ -690,7 +690,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         return;
     }
     g.mv_size_mismatch.store(0, std::memory_order_relaxed);
-    if (!na::depth::PlaneZeroCopiesToR32F(dd.Format)) { // Argon audit #2: never issue an invalid depth copy
+    if (!na::depth::PlaneZeroCopiesToR32F(dd.Format)) { // the team audit #2: never issue an invalid depth copy
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation is not available in this game yet: it uses %s depth.", na::depth::DepthKind(dd.Format));
         latch(buf);
@@ -914,7 +914,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         set_reason("Frame Generation is paused: camera and displayed frame do not match.");
         return 0;
     }
-    // Argon audit #3: DLSS-G needs the real camera. Never feed zero (singular)
+    // the team audit #3: DLSS-G needs the real camera. Never feed zero (singular)
     // matrices / zero near-far-FOV; without a validated camera, do not generate.
     if (!g.last_in.camera_valid && !g.last_in.camera_free) {
         g.need_reset = 1; g.active.store(0); g.skipped.fetch_add(1);

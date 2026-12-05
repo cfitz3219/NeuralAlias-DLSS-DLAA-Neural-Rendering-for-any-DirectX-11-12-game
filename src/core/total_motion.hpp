@@ -6,7 +6,7 @@
 // frame), with no camera: where was this pixel's content one frame ago? v = p_previous - p_current
 // in pixels, +x right, +y down (the motion arbiter's convention for a tier-1 supplier).
 //
-// Rules (Astra's corrections of 2026-11-16 to the first handoff):
+// Rules (the corrections of 2026-11-16 to the first handoff):
 //  - The block search gives whole pixels. A whole-pixel answer, zero included, is a HYPOTHESIS, not
 //    a measurement. Each hypothesis is refined below a pixel on the image itself, and "nothing
 //    moved" is always one of the hypotheses, so a slow pan the search rounds to zero is still found.

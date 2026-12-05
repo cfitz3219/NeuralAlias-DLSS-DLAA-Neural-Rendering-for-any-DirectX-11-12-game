@@ -48,7 +48,6 @@
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/fg/preset_profile.hpp"
@@ -673,7 +672,7 @@ void DrawFgDriverPresetRows()
         time_t tt = static_cast<time_t>(frozen);
         struct tm lt{};
         localtime_s(&lt, &tt);
-        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for Claude (status log and a dump file). Switch it on again only if asked to.",
+        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for the team (status log and a dump file). Switch it on again only if asked to.",
                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
         StatusLine(2, buf);
     }
@@ -1283,7 +1282,7 @@ void DrawLiveDlaaEnhancements()
         static const int kCameraValue[] = {1, 0, 2};
         const int now = cs.j2_camera.load();
         int pick = now == 0 ? 1 : now == 2 ? 2 : 0;
-        BeginRow("Scene camera", "DLAA no longer needs to find the game's camera. Use it when found: the camera's exact motion is used on frames where it is found, and motion measured from the picture on frames where it is not. Measure motion from picture: DLAA always measures motion. On native DX11, XeGTAO can still read the camera projection for shading. Require it: frames without a camera are left as the game drew them, as before. Takes effect on the next frame.", S(220));
+        BeginRow("Scene camera", "DLAA no longer needs to find the game's camera. Use it when found: the camera's exact motion is used on frames where it is found, and motion measured from the picture on frames where it is not. Measure motion from picture: DLAA always measures motion. Require it: frames without a camera are left as the game drew them, as before. Takes effect on the next frame.", S(220));
         ImGui::SetNextItemWidth(S(220));
         if (ImGui::Combo("##j2camera", &pick, kCameraUse, 3)) {
             cs.j2_camera.store(kCameraValue[pick]);
@@ -1470,7 +1469,6 @@ void DrawDlssDebug()
 
 static void DrawExperimentalGpu();
 static void DrawDonutLighting();
-static void DrawAmbientOcclusion();
 
 // Route B live Frame Generation: one control, Off / On, live with no restart and
 // remembered for this game. When it cannot run, the row says why in plain words.
@@ -1538,7 +1536,7 @@ static void DrawLiveFrameGeneration()
         if (na::on12::NativeRoute() && refused) StatusLine(2, reason);
     }
     if (on) {
-        // Still-area steadying (Astra): live A/B, x2 stays on either way.
+        // Still-area steadying: live A/B, x2 stays on either way.
         int steady = st.fg_steady.load() ? 0 : 1;
         static const char* kSteady[] = {"On", "Off"};
         BeginRow("Still-area steadying",
@@ -1568,16 +1566,14 @@ void RegisterLiveDlaaMenu()
     na::menu::Register({"Live DLAA", na::menu::Availability::Available, nullptr, &DrawLiveDlaa, na::menu::Page::Picture});
     na::menu::Register({"DLSS debug", na::menu::Availability::Available, nullptr, &DrawDlssDebug, na::menu::Page::Details});
     na::menu::Register({"DLAA enhancements", na::menu::Availability::Available, nullptr, &DrawLiveDlaaEnhancements, na::menu::Page::Enhancements});
-    // XeGTAO and Lighting run inside live DLAA too, but their rows were only registered with
+    // Lighting runs inside live DLAA too, but its row was only registered with
     // the Route A menu, so a live-DLAA-only game (Sniper Elite 5, Cort 2026-11-05) never showed
-    // them. Register them here unless the Route A menu already did.
+    // it. Register them here unless the Route A menu already did.
     const auto registered = [](void (*draw)()) {
         for (int i = 0; i < na::menu::Count(); ++i)
             if (const na::menu::Section* s = na::menu::At(i); s && s->draw == draw) return true;
         return false;
     };
-    if (!registered(&DrawAmbientOcclusion))
-        na::menu::Register({"XeGTAO (Ambient Occlusion)", na::menu::Availability::Available, nullptr, &DrawAmbientOcclusion, na::menu::Page::Enhancements});
     if (!registered(&DrawDonutLighting))
         na::menu::Register({"Lighting", na::menu::Availability::Available, nullptr, &DrawDonutLighting, na::menu::Page::Experimental});
     if (!registered(&DrawExperimentalGpu))
@@ -1626,58 +1622,6 @@ static void DrawDonutLighting()
     ImGui::EndPopup();
 }
 
-static void DrawAmbientOcclusion()
-{
-    using namespace na::ui;
-    constexpr char ao_tip[] = "Disable in-game Ambient Occlusion before enabling XeGTAO";
-    auto& s=na::settings::Get();bool enabled=s.xegtao_enabled.load()!=0;
-    const ImGuiID xegtao_popup=ImGui::GetID("XeGTAO settings"); // outside the row: see DrawDonutLighting
-    BeginRow("XeGTAO (Ambient Occlusion)", "Adds soft shading around corners and where objects meet.", S(220), ao_tip);
-    if(ImGui::Checkbox("##xegtao",&enabled)){s.xegtao_enabled.store(enabled?1u:0u);na::settings::Save();}
-    ImGui::SetItemTooltip("%s", ao_tip);
-    ImGui::SameLine();if(Button("Settings..."))ImGui::OpenPopup(xegtao_popup);EndRow();
-    ImGui::SetNextWindowSize(ImVec2(S(580),0),ImGuiCond_Appearing);
-    // The modal stays open on outside clicks; its own X dismisses it.
-    bool open=true;
-    if(!ImGui::BeginPopupModal("XeGTAO settings",&open,ImGuiWindowFlags_AlwaysAutoResize))return;
-    bool changed=false;
-    if(ImGui::Checkbox("Enable XeGTAO",&enabled)){s.xegtao_enabled.store(enabled?1u:0u);changed=true;}
-    ImGui::SetItemTooltip("%s", ao_tip);
-    const auto title=[&](const char* label,const char* tip){
-        ImGui::TextUnformatted(label);if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",tip);
-        ImGui::SameLine(S(220));ImGui::SetNextItemWidth(S(310));
-    };
-    const auto scalar=[&](const char* name,const char* tip,const char* id,std::atomic<uint32_t>& field,float lo,float hi,bool logarithmic=false){
-        title(name,tip);float value=field.load()*.001f;
-        if(ImGui::SliderFloat(id,&value,lo,hi,"%.3f",logarithmic?ImGuiSliderFlags_Logarithmic:0)){
-            field.store(uint32_t(value*1000+.5f));changed=true;
-        }
-    };
-    title("Quality","More samples improve contact detail at a higher GPU cost.");
-    int quality=int(s.xegtao_quality.load());const char* quality_names[]={"Low","Medium","High","Ultra"};
-    if(ImGui::SliderInt("##aoquality",&quality,0,3,quality_names[quality])){s.xegtao_quality.store(quality);changed=true;}
-    title("Denoising","Smooths sampling noise; higher settings soften more detail.");
-    int denoise=int(s.xegtao_denoise.load());const char* denoise_names[]={"Off","Sharp","Medium","Soft"};
-    if(ImGui::SliderInt("##aodenoise",&denoise,0,3,denoise_names[denoise])){s.xegtao_denoise.store(denoise);changed=true;}
-    scalar("Radius","How far nearby surfaces cast contact shading.","##aoradius",s.xegtao_radius_x1000,.01f,100.f,true);
-    scalar("Radius multiplier","Fine-tunes the reach of the contact shading.","##aomult",s.xegtao_radius_multiplier,.3f,3.f);
-    scalar("Falloff","How gradually shading fades with distance.","##aofalloff",s.xegtao_falloff,.001f,1.f);
-    scalar("Sample distribution","Concentrates samples near small details or spreads them farther out.","##aodist",s.xegtao_sample_distribution,.1f,3.f);
-    scalar("Thin-object compensation","Reduces excessive shading from thin foreground objects.","##aothin",s.xegtao_thin_occluder,0.f,1.f);
-    scalar("Shadow strength","Adjusts the contrast of the computed contact shading.","##aopower",s.xegtao_final_power,0.f,5.f);
-    scalar("Depth mip offset","Trades distant depth detail against speed and stability.","##aomip",s.xegtao_depth_mip_offset,0.f,30.f);
-    scalar("Temporal stability","Carries the shading over from earlier frames along the motion, so it does not shimmer along edges while the camera moves. 0 turns it off; higher is steadier but follows moving shadows more slowly.","##aotemporal",s.xegtao_temporal,0.f,.95f);
-    if(Button("Reset to Intel defaults")){
-        s.xegtao_amount.store(100);s.xegtao_quality.store(2);s.xegtao_denoise.store(1);s.xegtao_radius_x1000.store(500);
-        s.xegtao_radius_multiplier.store(1457);s.xegtao_falloff.store(615);s.xegtao_sample_distribution.store(2000);
-        s.xegtao_thin_occluder.store(0);s.xegtao_final_power.store(2200);s.xegtao_depth_mip_offset.store(3300);s.xegtao_temporal.store(850);changed=true;
-    }
-    if(changed)na::settings::Save();
-    if(enabled){const auto status=na::xegtao::ScenePass().GetStats();StatusLine(0,status.reason);}
-    else Hint("Off. Settings are remembered; enable XeGTAO to see changes while playing.");
-    ImGui::EndPopup();
-}
-
 void RegisterRouteAMenu()
 {
     using na::menu::Availability;
@@ -1693,7 +1637,6 @@ void RegisterRouteAMenu()
     na::menu::Register({"Latency and display", Availability::Available, nullptr, &DrawLatencyDetails, Page::Details});
     na::menu::Register({"DLSS in use", Availability::Available, nullptr, &DrawDlssInUseRow, Page::Enhancements});
     na::menu::Register({"Motion analysis", Availability::Available, nullptr, &DrawMotionRow, Page::Enhancements});
-    na::menu::Register({"XeGTAO (Ambient Occlusion)", Availability::Available, nullptr, &DrawAmbientOcclusion, Page::Enhancements});
     na::menu::Register({"GPU infrastructure", Availability::Available, nullptr, &DrawExperimentalGpu, Page::Experimental});
     na::menu::Register({"Lighting", Availability::Available, nullptr, &DrawDonutLighting, Page::Experimental});
     na::menu::Register({"Connection", Availability::Available, nullptr, &DrawConnectionRow, Page::Details});

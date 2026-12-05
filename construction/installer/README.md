@@ -1,6 +1,6 @@
 # NeuralAlias desktop installer
 
-The real installer window from the approved glass design (`design/installer/glass/installer-latest.html`, plan in `construction/docs/INSTALLER-BUILD-PLAN.md` sections 9 and 10).
+The real installer window from the approved glass design (`construction/design/installer/glass/installer-latest.html`, plan in `construction/docs/INSTALLER-BUILD-PLAN.md` sections 9 and 10).
 
 ## What ships (`installer/`)
 

@@ -1,7 +1,6 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/effects/donut.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
@@ -279,7 +278,7 @@ CreateForHwndFn g_orig_create_for_hwnd = nullptr;
 CreateForCoreWindowFn g_orig_create_for_core_window = nullptr;
 CreateForCompositionFn g_orig_create_for_composition = nullptr;
 
-// Render-small (S1 integration, docs/NATIVE-PRESENT-SIZING.md): the REAL chain is always created at
+// Render-small (S1 integration, construction/docs/NATIVE-PRESENT-SIZING.md): the REAL chain is always created at
 // the window's physical size. A game that already learned the advertised render size and passes it
 // back gets the physical size instead (else the presenter would scale an already small chain again).
 // The presenter's rounding (presenter.cpp ensure_proxies_locked): round(real * scale), full size
@@ -1011,15 +1010,6 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
-        const auto ambient = na::xegtao::ScenePass().GetStats();
-        const unsigned enabled = na::settings::Get().xegtao_enabled.load();
-        if (enabled || ambient.recorded) {
-            char fx[256];
-            const int count = std::snprintf(fx, sizeof fx,
-                "effects xegtao{enabled=%u recorded=%llu compiling=%u reason=\"%s\"}\r\n",
-                enabled, static_cast<unsigned long long>(ambient.recorded), ambient.compiling ? 1u : 0u, ambient.reason);
-            if (count > 0) append_status_text(fx, (std::min)(count, int(sizeof fx) - 1));
-        }
         write_fglive_line();
         write_vram_line();
         return;
@@ -1070,17 +1060,12 @@ void write_status_line()
     write_vram_line();
     { // Effects and shared GPU services: enabled state, work done, errors and the last reason.
         const auto& st = na::settings::Get();
-        const auto xs = na::xegtao::ScenePass().GetStats();
         const auto bs = na::donut::ScenePass().GetStats();
         const auto gs = na::gpu::GetStats();
         char fx[1024];
         const int fn = snprintf(fx, sizeof fx,
-            "effects xegtao{enabled=%u amount=%u quality=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
-            "bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
+            "effects bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
             "gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
-            st.xegtao_enabled.load(), st.xegtao_amount.load(), st.xegtao_quality.load(),
-            (unsigned long long)xs.recorded, (unsigned long long)xs.allocations, (unsigned long long)xs.busy, (unsigned long long)xs.bindings,
-            xs.compiling ? 1u : 0u, xs.reason,
             unsigned(st.donut_bloom.load()), unsigned(st.donut_bloom_amount.load()),
             (unsigned long long)bs.recorded, (unsigned long long)bs.allocations, (unsigned long long)bs.busy, (unsigned long long)bs.bindings,
             bs.compiling ? 1u : 0u, bs.reason,
@@ -1088,9 +1073,8 @@ void write_status_line()
             (unsigned long long)gs.collections, (unsigned long long)gs.errors, (unsigned long long)gs.dispatches,
             (unsigned long long)gs.bindings, (unsigned long long)gs.retained);
         if (fn > 0) WriteFile(f, fx, DWORD((std::min)(fn, int(sizeof fx) - 1)), &written, nullptr);
-        static std::string last_x, last_b;
+        static std::string last_b;
         static uint64_t last_errors = 0;
-        if (last_x != xs.reason) { last_x = xs.reason; na::eventlog::Emit("xegtao", "reason=\"%s\"", xs.reason); }
         if (last_b != bs.reason) { last_b = bs.reason; na::eventlog::Emit("bloom", "reason=\"%s\"", bs.reason); }
         static ULONGLONG last_table_tick = 0;
         static uint64_t last_table_total = ~0ull;
@@ -1236,7 +1220,7 @@ void write_status_line()
                 j2.window_unpacked_note, j2.window_note);
             if (wn > 0) WriteFile(f, wl, DWORD((std::min)(wn, int(sizeof wl - 1))), &written, nullptr);
         }
-        if (na::j2::RenderSmall()) { // render-small S1/S2 counters (Astra's formatters)
+        if (na::j2::RenderSmall()) { // render-small S1/S2 counters (the formatters)
             char size_text[512] = {}, input_text[512] = {}, screen_text[512] = {}, size_line[1600];
             na::native_present::FormatSizeStatus(size_text, sizeof size_text);
             na::native_present::FormatInputStatus(input_text, sizeof input_text);
@@ -1494,7 +1478,7 @@ void write_status_line()
             }
         }
         {
-            // P4-0b moving-object motion (Opus; one status line, read-only snapshot).
+            // P4-0b moving-object motion.
             const auto fs = na::j2::flow::GetStats();
             char fl[640];
             const int fn = snprintf(fl, sizeof(fl),
@@ -1624,7 +1608,7 @@ void write_status_line()
             }
             const auto cs = na::capture::j2::GetStats();
             {
-                // Four separate outcomes (Astra): frames without DLAA, DLAA placed before more
+                // Four separate outcomes: frames without DLAA, DLAA placed before more
                 // scene work, route changes / history resets, captures the recorder skipped.
                 const auto& rt = j2.route;
                 char sl[320];
@@ -2403,7 +2387,7 @@ void nudge_restore(HWND hwnd)
 
 // Every message the GAME's window procedure receives, after our own input handling.
 // Render-small: a posted live-size request becomes the game's virtual WM_SIZE, and mouse
-// coordinates are mapped once into the game's render-size client (docs/NATIVE-PRESENT-SIZING.md).
+// coordinates are mapped once into the game's render-size client (construction/docs/NATIVE-PRESENT-SIZING.md).
 LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (na::j2::RenderSmall()) {
@@ -2789,7 +2773,7 @@ bool ensure_buffers_locked(IDXGISwapChain* sc)
         g_state.rtv_heap=std::move(rtv_heap);
     }
     g_state.format = desc.BufferDesc.Format;
-    // A71 (Astra B-007): back buffers are NOT retained here. A cached buffer
+    // A71 (the team B-007): back buffers are NOT retained here. A cached buffer
     // reference keeps the swap chain alive past the game's last Release and
     // makes its replacement chain for the same window fail (E_ACCESSDENIED).
     // acquire_back_buffer_locked fetches the current buffer for one frame.
@@ -2842,7 +2826,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
         // A78: a replacement chain for the same window (on_chain_gone cleared
         // the slot) must be adopted here; the early return never did, so
         // resizes and later chain deaths went unnoticed and the buffer
-        // bookkeeping (format, heap, frame count) stayed stale (Astra's
+        // bookkeeping (format, heap, frame count) stayed stale (the team's
         // lifecycle matrix: menu open across replacement removed the device).
         const DXGI_FORMAT before = g_state.format;
         const size_t frames_before = g_state.frames.size();
@@ -4139,7 +4123,7 @@ void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Reso
     menu_step(sc, queue, static_cast<const PresenterFrameContext*>(user)->menu_open, frame);
 }
 
-// Render-small mode changes (COMMS 4bd474c I1.2, Astra a066d76): one change at a time through the
+// Render-small mode changes (COMMS 4bd474c I1.2, the team a066d76): one change at a time through the
 // size controller. A choice only ASKS the game (virtual WM_SIZE); the mode, mip bias and status
 // apply when the game's scene is seen at the new size (3 fresh samples after its buffers were
 // rebuilt). A game that ignores the request keeps native DLAA and the whole picture; one that
@@ -4568,7 +4552,7 @@ HRESULT STDMETHODCALLTYPE DetourSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_S
     }
     return hr;
 }
-// A71 (Astra B-007): a chain the game let go of. Forget it at once so the
+// A71 (the team B-007): a chain the game let go of. Forget it at once so the
 // next Present (from a replacement chain on the same window) initialises
 // immediately instead of after the 2 s silence rule.
 void on_chain_gone(IDXGISwapChain* sc)

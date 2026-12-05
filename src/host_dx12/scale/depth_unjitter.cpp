@@ -24,7 +24,7 @@ Formats formats(DXGI_FORMAT f) {
 }
 bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DBlob>& code) {
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
-    // The widening of a full-size scene viewport is part of where the picture landed (Astra, PR 162);
+    // The widening of a full-size scene viewport is part of where the picture landed (PR 162);
     // the term is compiled in and its factor is zero for a scene that was not widened.
     const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {nullptr, nullptr}};
     return SUCCEEDED(D3DCompile(kSource, std::strlen(kSource), "depth with the jitter taken out", definitions, nullptr,

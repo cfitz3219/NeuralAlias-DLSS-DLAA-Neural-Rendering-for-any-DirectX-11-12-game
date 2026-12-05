@@ -20,7 +20,7 @@ namespace na::referee {
 // frame gives 6 such cells of 12,384 and its neighbours none; a weaker black frame gives 2.
 struct DropoutPair {
     unsigned gone = 0, back = 0, cells = 0;
-    unsigned black = 0; // cells black on BOTH frames: persistent black, which no onset or return shows (Astra, 2026-11-26)
+    unsigned black = 0; // cells black on BOTH frames: persistent black, which no onset or return shows (2026-11-26)
     bool Any() const { return gone || back; }
 };
 constexpr float dropout_share = .05f; // three of the 49 places of a footprint
@@ -260,7 +260,7 @@ public:
                 back_ += pair.back ? 1 : 0;
             }
             // Persistent black while overlays are moved: an exact reader displaced off its layer can stay black on
-            // every sample, so no onset or return ever shows (Astra, 2026-11-26). Tried once a scene, briefly.
+            // every sample, so no onset or return ever shows (2026-11-26). Tried once a scene, briefly.
             if (same_picture && overlays_moved) { black_sum_ += pair.black; ++black_n_; }
             if (gone_ >= 3 && back_ >= 2) {
                 trial_pairs_ = trial_events_ = 0;

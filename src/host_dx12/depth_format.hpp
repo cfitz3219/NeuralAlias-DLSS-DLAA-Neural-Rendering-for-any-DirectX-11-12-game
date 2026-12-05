@@ -1,4 +1,4 @@
-// Shared depth-format rule (Argon audit #2, 2026-10). Frame Generation, Neural
+// Shared depth-format rule (the team audit #2, 2026-10). Frame Generation, Neural
 // Rendering and live motion copy the game's depth PLANE 0 into an R32_FLOAT
 // texture with CopyTextureRegion. That copy is only valid when plane 0 is a
 // 32-bit float layout. 24-bit (D24_UNORM_S8_UINT family) and 16-bit (D16_UNORM

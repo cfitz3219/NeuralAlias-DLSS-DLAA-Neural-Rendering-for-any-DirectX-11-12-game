@@ -47,7 +47,7 @@ Remaining A5 work:
    wrong selections; current metadata tests do not claim this acceptance result.
 5. Integrate diagnostics, then qualify Anno and a second DLSS-less game at Gate 3.
 
-Validation: standalone `tests/cpu` CMake build supports these regressions without
+Validation: standalone `construction/tests/cpu` CMake build supports these regressions without
 running device-removal/GPU tests. `na.cpu.signal_candidates` covers stale scope,
 loss, ambiguity, overwrites, extent/format mismatches, unknown values, duplicate
 identity, capacity failure, color HUD uncertainty and ranking without promotion.

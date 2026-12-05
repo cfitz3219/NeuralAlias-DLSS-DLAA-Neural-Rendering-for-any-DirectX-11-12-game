@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(NeuralAliasAbundance VERSION 0.2.0 LANGUAGES CXX)
-# Reconciled 2026-10-23 (task C1, MASTER-PLAN.md). Owner: Claude (single editor).
+# Reconciled 2026-10-23 (task C1, MASTER-PLAN.md). Owner: the team (single editor).
 #  - Every recovered source file is built (the Sept 23 file left 17 of them out).
 #  - Every NVIDIA SDK is OPTIONAL: missing SDK = that feature compiled out, build
 #    stays green. SDK locations: -DNA_SDK_ROOT=<folder> (default: Cort's
 #    Documents\NeuralAliasAbundance-SDKs, or $ENV{NA_SDK_ROOT}).
-#  - Tests live in tests/cpu (Astra, add_subdirectory) and tests/host (Claude).
+#  - Tests live in construction/tests/cpu (add_subdirectory) and construction/tests/host.
 #  - Non-Windows builds get the portable core + CPU tests only (CI Linux job).
 
 set(CMAKE_CXX_STANDARD 17)
@@ -28,12 +28,12 @@ add_library(abundance_core STATIC
   src/core/motion_arbiter.cpp)
 target_link_libraries(abundance_core PUBLIC abundance_options)
 
-# Astra's CPU regression suite (tests/cpu/CMakeLists.txt is Astra's; it links
+# The CPU regression suite (construction/tests/cpu/CMakeLists.txt is the team's; it links
 # `host_observe` when that target exists, so it is added after the host libs
 # on Windows and here on other platforms).
 if(NOT WIN32)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/CMakeLists.txt")
-    add_subdirectory(tests/cpu)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/cpu/CMakeLists.txt")
+    add_subdirectory(construction/tests/cpu tests/cpu)
   endif()
   add_subdirectory(installer) # the desktop installer's portable half and its test
   message(STATUS "Non-Windows: portable core + CPU tests only (DX12 host needs Windows/MSVC x64)")
@@ -161,9 +161,9 @@ if(MSVC)
   target_link_libraries(host_hooking PRIVATE detours)
   target_compile_definitions(host_hooking PRIVATE NA_HAVE_DETOURS)
 endif()
-# P4-4 render-small S1/S2 (Astra): game-facing window size and input mapping.
+# P4-4 render-small S1/S2: game-facing window size and input mapping.
 add_subdirectory(src/host_dx12/native_present)
-# P4-4 slider route: read-time render-scale substitution (Fable; installed by host_boot on request).
+# P4-4 slider route: read-time render-scale substitution (installed by host_boot on request).
 add_library(host_scale STATIC src/host_dx12/scale/settings_read_hook.cpp src/host_dx12/scale/live_driver.cpp
   src/host_dx12/scale/native_control.cpp)
 target_link_libraries(host_scale PUBLIC abundance_options host_hooking)
@@ -185,7 +185,7 @@ target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimen
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
-# nothing installs it until Astra's B2 handoff lands; built so CI compiles it.
+# nothing installs it until the B2 handoff lands; built so CI compiles it.
 add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp src/host_dx12/native11/samplers.cpp
             src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
             src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
@@ -216,7 +216,6 @@ target_link_libraries(host_nvof PUBLIC abundance_options d3d12 d3dcompiler)
 # P4-0c: AMD FidelityFX optical flow (compute; inline route and NVOFA fallback). Shaders are
 # compiled by DXC at build time (cmake/ffx_flow_shaders.cmake); without DXC it is a stub.
 include(cmake/ffx_flow_shaders.cmake)
-include(cmake/xegtao_shaders.cmake)
 include(cmake/donut_shaders.cmake)
 include(cmake/nvrhi.cmake)
 add_library(host_ffx_flow STATIC src/host_dx12/ffx_flow/ffx_flow_shaders.cpp src/host_dx12/ffx_flow/ffx_flow.cpp)
@@ -230,7 +229,7 @@ endif()
 # The motion programs (src/host_dx12/j2/flow_shaders.hpp) are compiled here, when the program is
 # built, by a small tool, and used as bytes (flow_shader_entries.hpp says why: 2 to 6 s of every
 # first-time set-up went into compiling them while a game ran). The result stays in the build folder.
-add_executable(na_flow_shader_gen tools/flow_shader_gen.cpp)
+add_executable(na_flow_shader_gen construction/tools/flow_shader_gen.cpp)
 target_link_libraries(na_flow_shader_gen PRIVATE abundance_options d3dcompiler)
 set(NA_FLOW_BUILT "${CMAKE_BINARY_DIR}/generated/j2_flow/flow_programs_built.inc")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/j2_flow")
@@ -277,8 +276,6 @@ add_library(host_dx12 STATIC
   src/host_dx12/fold/fold_pass.cpp
   src/host_dx12/effects/donut.cpp
   src/host_dx12/effects/donut_native.cpp
-  src/host_dx12/effects/xegtao.cpp
-  src/host_dx12/effects/xegtao_native.cpp
   src/host_dx12/j2/projection_window.cpp
   src/host_dx12/j2/j2_flow.cpp
   src/host_dx12/j2/compute_flow.cpp
@@ -319,11 +316,6 @@ else()
   message(STATUS "Game adapter: none (host stub)")
 endif()
 # NVIDIA Image Scaling (MIT, vendored): spatial scaler for native picture/HUD paths.
-if(NA_HAVE_XEGTAO)
-  target_compile_definitions(host_dx12 PUBLIC NA_HAVE_XEGTAO)
-  target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/xegtao")
-  add_dependencies(host_dx12 xegtao_shaders)
-endif()
 if(NA_HAVE_DONUT)
   target_compile_definitions(host_dx12 PUBLIC NA_HAVE_DONUT)
   target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/donut")
@@ -489,14 +481,14 @@ target_link_libraries(NeuralAliasSLProxy PRIVATE host_dx12)
 add_test(NAME capability_report COMMAND NeuralAliasAbundance --status)
 add_test(NAME standalone_settings COMMAND NeuralAliasAbundance --ui-smoke)
 set_tests_properties(capability_report standalone_settings PROPERTIES LABELS "gpu")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu/CMakeLists.txt")
-  add_subdirectory(tests/cpu)   # Astra (A1)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/cpu/CMakeLists.txt")
+  add_subdirectory(construction/tests/cpu tests/cpu)   # (A1)
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/host/CMakeLists.txt")
-  add_subdirectory(tests/host)  # Claude (C3): GPU/host/proxy tests, stubs, fixture
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/host/CMakeLists.txt")
+  add_subdirectory(construction/tests/host tests/host)  # (C3): GPU/host/proxy tests, stubs, fixture
 endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")
-  add_subdirectory(tools)       # Claude (C5): nr_replay (local-only, needs SDK lib)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tools/CMakeLists.txt")
+  add_subdirectory(construction/tools tools)       # (C5): nr_replay (local-only, needs SDK lib)
 endif()
 
 # -------------------------------------------------------------------- desktop installer
@@ -504,7 +496,7 @@ add_subdirectory(installer)     # NeuralAliasInstaller.exe (WebView2 window) + i
 
 # Reversible per-application FG preset helper; no profile changes at build/test time.
 # DX11-on-DX12 bridge probe: a tiny DX11 "game" run beside dxgi.dll ([dx11on12] enabled=1).
-add_executable(na_dx11on12_probe tools/dx11on12_probe.cpp)
+add_executable(na_dx11on12_probe construction/tools/dx11on12_probe.cpp)
 target_link_libraries(na_dx11on12_probe PRIVATE d3d11 dxgi d3dcompiler)
 add_executable(NAProfile src/host_dx12/fg/preset_profile.cpp)
 target_compile_definitions(NAProfile PRIVATE NA_PROFILE_CLI)

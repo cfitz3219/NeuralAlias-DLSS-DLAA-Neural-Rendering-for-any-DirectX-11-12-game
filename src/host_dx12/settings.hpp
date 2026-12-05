@@ -20,11 +20,11 @@
 
 namespace na::settings {
 
-inline constexpr uint32_t kMaxRcasStrength = 150;
-inline constexpr uint32_t RcasSliderFromLegacy(uint32_t old_percent) {
+inline constexpr uint32_t kMaxSharpenStrength = 150;
+inline constexpr uint32_t SharpenSliderFromLegacy(uint32_t old_percent) {
     return old_percent >= 75 ? 100 : (old_percent * 4 + 1) / 3;
 }
-inline constexpr uint32_t RcasStrength(uint32_t percent, bool reduced = false) {
+inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false) {
     if (percent > 100) percent = 100;
     // Round half steps to even. Every surviving old slider setting maps
     // back to its exact (even) shader strength after profile migration.
@@ -37,7 +37,7 @@ inline constexpr uint32_t RcasStrength(uint32_t percent, bool reduced = false) {
 // reduced setting. Recover its nearest slider position, then map 100% to 125%
 // of the former detail drive, rounding to even when exactly halfway.
 inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
-    if (strength > kMaxRcasStrength) strength = kMaxRcasStrength;
+    if (strength > kMaxSharpenStrength) strength = kMaxSharpenStrength;
     const uint32_t slider = (2 * strength + 1) / 3;
     const uint32_t steps = slider * 15;
     const uint32_t rounded_down = steps / 8;
@@ -45,8 +45,8 @@ inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
     return rounded_down + (remainder > 4 || (remainder == 4 && rounded_down % 2));
 }
 static_assert(ClarityDetailStrength(0) == 0);
-static_assert(ClarityDetailStrength(RcasStrength(75)) == 141);
-static_assert(ClarityDetailStrength(RcasStrength(100)) == 188);
+static_assert(ClarityDetailStrength(SharpenStrength(75)) == 141);
+static_assert(ClarityDetailStrength(SharpenStrength(100)) == 188);
 
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
 inline constexpr uint32_t kObjectFlowLoosen = 50;
@@ -103,13 +103,8 @@ struct Settings {
     std::atomic<uint32_t> donut_tone{0},donut_bloom{0},donut_amount{100},donut_bias{800},donut_white{3000};
     std::atomic<uint32_t> donut_speed_up{1000},donut_speed_down{500},donut_curve{0};
     std::atomic<uint32_t> donut_bloom_amount{100},donut_bloom_sigma{16000},donut_bloom_threshold{1000};
-    // Optional Intel XeGTAO contact shading; [xegtao], remembered per game.
-    std::atomic<uint32_t> xegtao_enabled{0}, xegtao_amount{100}, xegtao_quality{2}, xegtao_radius_x1000{500};
-    std::atomic<uint32_t> xegtao_denoise{1}, xegtao_radius_multiplier{1457}, xegtao_falloff{615}, xegtao_sample_distribution{2000};
-    std::atomic<uint32_t> xegtao_thin_occluder{0}, xegtao_final_power{2200}, xegtao_depth_mip_offset{3300};
-    std::atomic<uint32_t> xegtao_temporal{850}; // x1000: share of earlier frames kept (0 = off); stops edge shimmer while panning
     std::atomic<uint32_t> nr_intensity{100};
-    std::atomic<uint32_t> j2_sharpness{RcasSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
+    std::atomic<uint32_t> j2_sharpness{SharpenSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
@@ -210,7 +205,7 @@ struct Settings {
     // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
     std::atomic<uint32_t> fg_model{0};
     std::atomic<uint32_t> fg_target_fps{0};
-    // Route B live x2: Astra's still-area steadying on the generated picture (fg/steady_pass.hpp).
+    // Route B live x2: The still-area steadying on the generated picture (fg/steady_pass.hpp).
     // 1 On (default), 0 Off. Remembered per game under [fg_steady_games] <game key>; applies live.
     std::atomic<uint32_t> fg_steady{1};
     // VARIANT: hudpaste/moves-with-scene (1, default) | hudpaste/screen-fixed (0): x2 places interface that

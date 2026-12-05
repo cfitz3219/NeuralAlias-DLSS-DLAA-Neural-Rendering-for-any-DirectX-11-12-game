@@ -4,7 +4,7 @@
 // For the slider pilot (Sniper with its render scale below 100 %) it answers: which passes draw
 // at the reduced size, which pass stretches the reduced picture to full size (the game's own
 // upscale, which DLSS will replace in Stage P), what that pass reads and writes, and what runs
-// after it (tonemap, HUD). The same map gives Astra the native Anno operation/dependency map.
+// after it (tonemap, HUD). The same map gives the team the native Anno operation/dependency map.
 //
 // A "pass" is a run of draws (or dispatches) with the same targets and viewport in one
 // recording, or one copy / resolve / clear. Reads and writes come from the resources bound at

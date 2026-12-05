@@ -13,7 +13,7 @@
 // A failed world is looked at again after a rest that grows each time: the scene that could not be drawn
 // small (a menu background, one stretch of water) may be followed by one that can.
 //
-// Pure logic, no graphics calls: tests/cpu/referee_world_check_test.cpp.
+// Pure logic, no graphics calls: construction/tests/cpu/referee_world_check_test.cpp.
 #include <array>
 #include <cstdint>
 #include <cstdlib>

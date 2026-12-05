@@ -4,7 +4,7 @@
 // host_dx12/j2/flow_shaders.hpp (kCandidateShader); the two are kept in step by hand: same
 // candidates, same samples, same order of decisions, same constants.
 //
-// Why (Astra's audit R3 and its limit 2, 2026-11-17): the search works down a pyramid and looks only
+// Why (the audit R3 and its limit 2, 2026-11-17): the search works down a pyramid and looks only
 // 8 pixels around what the coarser level said. On a picture that nearly repeats (a fence, tiles, a
 // formation, a wave pattern) a coarse level can lock onto the repeat, and the fine level then never
 // compares the true vector at all. On the RTX card, 1920x1080, a 6 pixel pan of the four-sine test
@@ -16,7 +16,7 @@
 // two pictures clearly better than the block's own vector. So the fine comparison the search never
 // made is made, for a handful of vectors, at full resolution.
 //
-// What it keeps (Astra's conditions):
+// What it keeps (the conditions):
 //  - A block the search called still stays still. Stillness is the per-pixel measure's business.
 //  - A block's own vector stays unless a candidate is clearly better ON THE PICTURES. Votes only
 //    nominate; they never decide. A moving object keeps its vector: the background's candidate does
@@ -153,7 +153,7 @@ inline Vector Decide(const Result& top, Vector own, const Picture& current, cons
     }
     if (!found) return own;
     if (offered) *offered = true;
-    // Exact shortcut (Astra, COMMS dc69b00a): the own vector's best of nine is never above its
+    // Exact shortcut (COMMS dc69b00a): the own vector's best of nine is never above its
     // whole-pixel error, and no error is below zero, so under kGain no candidate can be better by kGain.
     if (BlockError(current, previous, bx, by, float(own.x), float(own.y)) < kGain) return own;
     const float e_own = BestOfNine(current, previous, bx, by, own), e_best = BestOfNine(current, previous, bx, by, best);

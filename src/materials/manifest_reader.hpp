@@ -1,6 +1,6 @@
-// Reads one material cache entry for the runtime: manifest.json (docs/MATERIAL-CACHE-V1.md) into
+// Reads one material cache entry for the runtime: manifest.json (construction/docs/MATERIAL-CACHE-V1.md) into
 // a Record (record.hpp), and checks a map's DDS file against it before any GPU object is made.
-// Owner: Fable (runtime loading). The format and its writer are Astra's (tools/material_lab/cache.py).
+// Owner: the team (runtime loading). The format and its writer are the team's (construction/tools/material_lab/cache.py).
 //
 // What is checked: schema version, the entry key's form, every field the runtime acts on, each
 // map's role/format pairing, a full floor-halving mip chain laid out contiguously after the 148-byte

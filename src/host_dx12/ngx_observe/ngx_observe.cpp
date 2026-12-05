@@ -16,7 +16,6 @@
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/ngx_observe/size_confirm.hpp"
 #include "host_dx12/settings.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/host_boot/session.hpp"
 
@@ -667,7 +666,6 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
     NgxResult r;
     {
         const na::diag::crumbs::Scope crumb(list, "game DLSS evaluate (with NeuralAlias effects)");
-        na::xegtao::NativeScope ambient(list,params);
         na::donut::NativeScope grade(list,params);
         r = s.evaluate(cmd_list, handle, params, callback);
     }
@@ -721,7 +719,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
                     settings.enabled.load(std::memory_order_relaxed) && na::settings::EffectsReady()) {
                     const bool sharpened = na::j2::RecordGameDlssSharpening(
                         list, seen.output, seen.output_w, seen.output_h,
-                        na::settings::RcasStrength(settings.j2_sharpness.load(std::memory_order_relaxed)));
+                        na::settings::SharpenStrength(settings.j2_sharpness.load(std::memory_order_relaxed)));
                     static na::eventlog::Edge sharpening_edge;
                     if (sharpening_edge.Changed(sharpened))
                         na::eventlog::Emit("native_dlss_sharpening", "recorded=%u output=%ux%u",
@@ -730,7 +728,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
             }
         }
         if (watch) {
-            // A66/A67 (Astra R2/R4): every evaluation reaches the monitor. A
+            // A66/A67 (R2/R4): every evaluation reaches the monitor. A
             // failed call or unreadable parameters is an observation of the
             // feature that breaks the streak; it is never skipped.
             confirm::EvalObs obs{};
@@ -825,7 +823,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
             in.mv_scale_x = ep.mv_scale_x;
             in.mv_scale_y = ep.mv_scale_y;
             in.reset = ep.reset == 0xFFFFFFFFu ? 0 : ep.reset;
-            // Argon audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
+            // the team audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
             uint32_t nflags = ep.create_flags;
             if (nflags == 0xFFFFFFFFu) {
                 std::lock_guard<std::mutex> lock(g_confirm_m);

@@ -46,7 +46,7 @@ struct InsertionEvent {
     bool write = false;
     Op op = Op::Unknown;
     uint64_t root = 0;      // structural hash of the consumer's root-signature layout (0 = unknown / copy)
-    // Role-class inputs of a consumer (placement design, docs/PLACEMENT-DESIGN-RESPONSE.md):
+    // Role-class inputs of a consumer (placement design, construction/docs/PLACEMENT-DESIGN-RESPONSE.md):
     uint32_t dst_w = 0, dst_h = 0, dst_fmt = 0; // destination texture (0 = unknown / buffer)
     uint8_t color_srvs = 0;  // descriptors of the scene colour in the bound tables
     uint8_t view_srvs = 0;   // other view-sized textures read alongside (history etc.)
@@ -76,7 +76,7 @@ inline Op ClassifyOp(const InsertionEvent& e)
 inline bool IsConsumer(Op op) { return op == Op::GraphicsRead || op == Op::ComputeRead || op == Op::CopyRead; }
 inline bool IsEntry(Op op) { return op == Op::GraphicsEntry || op == Op::ComputeEntry || op == Op::IndirectGraphicsEntry || op == Op::IndirectComputeEntry; }
 
-// P4-0D (Argon's PostEntryPSO, with Astra's corrections): the first ACTUAL consumer of
+// P4-0D (the PostEntryPSO, with the corrections): the first ACTUAL consumer of
 // the selected colour after its final write in a recording, learned from completed,
 // submitted recordings and matched in a later one. A predictor, not an invariant.
 struct ConsumerSignature {

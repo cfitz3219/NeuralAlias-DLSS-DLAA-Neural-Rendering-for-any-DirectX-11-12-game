@@ -1,11 +1,11 @@
-// J2 evidence capture (COMMS-Continuation, Opus; requested by Astra).
+// J2 evidence capture (COMMS-Continuation, the team; requested by the team).
 //
 // Bounded, asynchronous, per-submission capture of what live DLAA actually ran on:
 // J2's colour input, depth32, motion and DLSS output (copied in the SAME command list
 // right after the evaluate, so GPU order makes them exactly this evaluation's data,
 // whichever route recorded it), plus the image handed to Present.
 //
-// Ownership rules (Astra's request):
+// Ownership rules (the request):
 //   * one immutable ring slot per evaluation, with its own readback buffers and its own
 //     allocator/list for the back-buffer copy: no shared allocator reset, no reuse of a
 //     slot whose GPU work may still be pending;
@@ -47,7 +47,7 @@ struct Identity {
     uint32_t preset = 0, sharpness = 0, debug_view = 0;
     uint64_t entry_pipeline=0,entry_root=0,entry_destination=0,entry_operation=0;
     uint32_t entry_barrier=0,entry_kind=0;
-    // 2026-11-04 capture work (Cort: as much data as possible; Astra 20cddb8 point 6).
+    // 2026-11-04 capture work (Cort: as much data as possible; the team 20cddb8 point 6).
     // The evaluation records its own final output (render-small: the DLSS output + HUD), so the
     // overlay's Present copy must not be attached to it (the old pairing put frame N+1's
     // presented picture into frame N's slot).

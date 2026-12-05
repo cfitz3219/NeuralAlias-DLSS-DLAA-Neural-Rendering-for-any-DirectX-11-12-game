@@ -1,6 +1,6 @@
 // The glass Home menu's view of the program: plain values in, plain requests out.
 // Nothing here knows about Direct3D, Windows or RmlUi, so the same menu document runs in the
-// game (glass_menu.cpp) and in the off-screen design harness (tools/glass-preview).
+// game (glass_menu.cpp) and in the off-screen design harness (construction/tools/glass-preview).
 #pragma once
 
 #include <string>

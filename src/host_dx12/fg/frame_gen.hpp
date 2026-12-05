@@ -87,7 +87,7 @@ bool WantsInputs(); // enabled, runtime present, not latched
 void HoldInputs(bool hold);
 bool InputsQuiet(uint32_t* unsubmitted = nullptr);
 bool Holding();     // something made on a device is still held (released by Shutdown), or NVIDIA's feature is being made
-// NVIDIA's feature is made beside the game, on a thread of its own (never inside Generate: Sol's RTX run
+// NVIDIA's feature is made beside the game, on a thread of its own (never inside Generate: The RTX run
 // 2026-12-03 measured 1.4 s there). Before NVIDIA's runtime itself is let go, wait for a running creation.
 bool WaitIdle(uint32_t timeout_ms);
 uint64_t GeneratedCount(); // pictures generated in total, both families (never reset)

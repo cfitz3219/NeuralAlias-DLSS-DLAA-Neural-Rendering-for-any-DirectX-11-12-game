@@ -23,7 +23,7 @@
 // A trait is raised after kRaise windows in a row above its mark and dropped after kDrop windows in a row
 // below a lower mark, so a part that reads it is not flipped on and off by one odd scene.
 //
-// Pure logic: tests/cpu/referee_kind_test.cpp.
+// Pure logic: construction/tests/cpu/referee_kind_test.cpp.
 #pragma once
 #include "core/referee.hpp"
 

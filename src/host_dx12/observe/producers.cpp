@@ -91,7 +91,7 @@ ResolvedRaster g_vpj_submitted; // protected by the observation registry lock
 // Depth direction evidence (SetDepthWriteEvidence). The facts belong to the RECORDING they were
 // recorded in (ListState::de, cleared when the list is Reset) and say nothing until that recording
 // is submitted: a list recorded ahead, discarded or reset proves nothing about the picture on
-// screen (Astra's R5, 2026-11-16). The host adds up the recordings it actually submits, in
+// screen (the R5, 2026-11-16). The host adds up the recordings it actually submits, in
 // execution order (ListDepthWriteEvidence). This switch only says whether recordings keep them.
 std::atomic<bool> g_de_on{false};
 struct DepthWrites {
@@ -704,12 +704,12 @@ thread_local bool t_host_work = false;
 struct SubmissionCapture;
 thread_local const SubmissionCapture* t_cur_cap = nullptr;
 thread_local na_object_id t_cur_qid = 0;
-// ASTRA-P3-R8: number of submission locks this thread holds, i.e. whether it is
+// P3-R8: number of submission locks this thread holds, i.e. whether it is
 // inside a forwarded game submission. Any observed queue operation nested in
 // one (driver/runtime re-entry, on ANY queue) takes no lock, so two threads
 // re-entering each other's queues can never deadlock.
 thread_local int t_submit_depth = 0;
-// Copy ordering window (ASTRA-P3-R8 follow-up, per queue): from the start of
+// Copy ordering window (P3-R8 follow-up, per queue): from the start of
 // the evidence submission until the host copy is submitted, no other operation
 // may start on that queue. Unlocked operations (nested re-entry from another
 // thread's forwarded submission, or a submitter that began before any sample
@@ -1519,7 +1519,7 @@ void note_descriptor_write(D3D12_CPU_DESCRIPTOR_HANDLE dst, uint32_t kind, IUnkn
         na_object_id rid = 0;
         if ((!resource || idc_get(resource, &rid)) && defer_descriptor_write(dst.ptr, rid, kind, format, first_sub)) return;
     }
-    // Sol 7fec1c4: a resource first met through a view (DXGI swap-chain buffers are
+    // the team 7fec1c4: a resource first met through a view (DXGI swap-chain buffers are
     // created by DXGI, never through our creation hooks) is registered BEFORE the
     // descriptor metadata is published, outside the registry lock. Otherwise the view
     // keeps NA_UNKNOWN_U64 forever and the presenting draw's target is invisible.
@@ -4968,7 +4968,7 @@ bool resource_dims_locked(na_object_id id, uint32_t* w, uint32_t* h, uint32_t* f
     *fmt = e->format;
     return true;
 }
-// Minimal lineage (Astra #3): textures copied/resolved from the scene colour this frame
+// Minimal lineage (the team #3): textures copied/resolved from the scene colour this frame
 // (and from those), so a read of the copy counts as continuation of the scene chain.
 // Bounded; reset by J2 at each Present.
 std::mutex g_derived_m;
@@ -5483,7 +5483,7 @@ struct VpjDepthLayer { na_object_id resource = 0, depth = 0; uint32_t frame = 0;
 std::mutex g_vpj_layer_m;
 VpjDepthLayer g_vpj_layers[4];
 std::atomic<uint32_t> g_vpj_layer_frame{0}; // newest frame a layer was written in; 0 = never (the hot-path gate)
-// VARIANT: jitter/stationary-source-readers (Astra, 2026-11-26): depth-like layers written while a sample is live
+// VARIANT: jitter/stationary-source-readers (2026-11-26): depth-like layers written while a sample is live
 // by draws that kept the game's grid, and whole copies of them. A mesh whose shader reads one stays on that grid.
 VpjDepthLayer g_vpj_still_layers[4]; // under g_vpj_layer_m
 std::atomic<uint32_t> g_vpj_still_frame{0}; // newest frame a stationary layer was noted in; 0 = never (the gate)
@@ -5909,7 +5909,7 @@ uint64_t rp_mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h <<
 // (skinned characters too), the data a game with DLSS built in hands NVIDIA. Generic: no game data.
 // Slot layout: kRpCounters filled-size counters (16 bytes each), then float4 positions.
 constexpr uint32_t kRpSlots = 3, kRpCounters = 8192, kRpBlock = 256; // counters zeroed per list, a block at a time
-// Sol (COMMS 0860a3b): a writer list that is closed but not reset can execute
+// the team (COMMS 0860a3b): a writer list that is closed but not reset can execute
 // again and rewrite a reused slot's positions (any range, not only its own
 // stamp). A slot is reused only once every writer list is reset (Retired) AND
 // done on the GPU. SE5 keeps lists for several frames, so slots are added on
@@ -7993,7 +7993,7 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     // A runtime may re-enter Wait/Signal (on this or another queue) while
     // forwarding a submission on this thread. Observe the nested occurrence
     // without taking any submission lock or replacing the outer pre-submit
-    // references (ASTRA-P3-R8; same-queue nesting is also ambiguous through
+    // references (P3-R8; same-queue nesting is also ambiguous through
     // QueueOccurrences). Nested occurrences never service samples.
     if (t_submit_depth > 0 && !t_host_work) {
         g_c.nested_unlocked.fetch_add(1);
@@ -8003,7 +8003,7 @@ ExecuteToken ExecuteBegin(ID3D12CommandQueue* queue, uint32_t count, ID3D12Comma
     // known-state store): two threads submitting to one queue at once leave the GPU order
     // unknown, which resets every carried state they touch. The store's marks must be taken
     // under the same lock, or a second thread marks inside the first one's submission
-    // (Astra reproduced that race on db60492: kResetOverlap). The runtime serializes a queue's
+    // (the team reproduced that race on db60492: kResetOverlap). The runtime serializes a queue's
     // submissions anyway, so the lock only fixes the observed order to the queue's.
     const bool armed = g_armed.load(std::memory_order_acquire);
     if (!t_host_work && t_submit_depth == 0) { // Signal/Wait too: they share the queue's order
@@ -8406,7 +8406,7 @@ void RefreshReadFilter()
     GetLiveSelection(&d2, &c2);
     if (c2 != g_hot_color) return; // the colour moved during the scan: the next Present starts over
     {
-        // Astra (2026-11-09): the pending check and the ready publication must be one step under
+        // the team (2026-11-09): the pending check and the ready publication must be one step under
         // g_hot_pending_m. mark_hot_candidate adds its id and stores ready=false under that mutex, so
         // a copy seen between an unlocked check and the store would have its false overwritten by our
         // true while its id and bits are absent (a false "no read" skip).
@@ -9845,7 +9845,7 @@ bool ListNativeOperation(ID3D12GraphicsCommandList* list, bool compute, NativeOp
     out = std::move(next); return true;
 }
 // Read-only: 2D textures whose recorded creation has one of `formats` and exactly w x h
-// (Claude 2026-11-06, Cort's OK: J2 captures a game velocity candidate). One bucket of the
+// (the team 2026-11-06, Cort's OK: J2 captures a game velocity candidate). One bucket of the
 // (w, h) index under the shared lock, so it is cheap enough for every DLAA evaluation.
 uint32_t FindTextures(const uint32_t* formats, uint32_t format_count, uint32_t w, uint32_t h, na_object_id* out, uint32_t max)
 {
@@ -9876,7 +9876,7 @@ ID3D12Resource* AcquireResource(na_object_id id)
 }
 namespace {
 // Depth and colour are one role: published and read together (two separate atomics let a
-// reader see a new depth with the old colour, Astra 20cddb8).
+// reader see a new depth with the old colour, the team 20cddb8).
 // Readers are per draw on every recording thread, so they never take a lock: a sequence
 // counter (odd while a writer is mid-update) lets them retry instead (seqlock). Writers stay
 // serialised by g_live_m.

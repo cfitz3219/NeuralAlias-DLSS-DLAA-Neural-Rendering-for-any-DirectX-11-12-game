@@ -24,7 +24,7 @@
 //   * image check (FitImages given): the fit uses the even cells of the 8x8 grid; on the odd
 //     cells the pair's images must prefer the fitted vector over the best camera hypothesis
 //     (5x5 luma error), in most samples and in at least 2/3 of the 3x3 screen regions with
-//     evidence, so a large moving foreground cannot become the camera (Astra's correction);
+//     evidence, so a large moving foreground cannot become the camera (the correction);
 //   * everything stays on the GPU in the recording list: no CPU read of this frame's result,
 //     no last-frame transform. The result is read back only for diagnostics (Collect).
 // Output buffer (256 bytes, raw): words 0..15 G, 16 valid, 17..22 theta, 23 E0, 24 n0, 25 E,

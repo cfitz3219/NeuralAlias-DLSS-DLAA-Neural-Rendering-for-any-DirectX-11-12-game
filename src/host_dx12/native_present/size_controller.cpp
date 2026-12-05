@@ -55,7 +55,7 @@ void Asked(uint64_t token, uint64_t now_ms)
 void Allocated(Extent buffers, uint64_t now_ms)
 {
     std::lock_guard<std::mutex> lock(g_m);
-    g_s.buffers = buffers; // the real allocation, immediately (Astra a066d76 point 1)
+    g_s.buffers = buffers; // the real allocation, immediately (the team a066d76 point 1)
     ++g_s.alloc_generation;
     g_s.matches = 0; g_s.contradictions = 0;
     if ((g_s.phase == Phase::Asked || g_s.phase == Phase::Restoring) && Same(buffers, g_s.target)) { g_s.phase = Phase::Allocated; g_since = now_ms; }

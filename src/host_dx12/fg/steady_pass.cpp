@@ -13,13 +13,13 @@ using Microsoft::WRL::ComPtr;
 
 namespace na::fg {
 namespace {
-// Astra's fg_static_midpoint.hlsl (research/fg-wire-shimmer, 93d279ca). Unchanged in what it writes.
+// the fg_static_midpoint.hlsl (construction/research/fg-wire-shimmer, 93d279ca). Unchanged in what it writes.
 // Added: the cbuffer carries mvScale (each motion sample is decoded to render pixels with it before the
 // existing render-to-display scale), and a count of the pixels it changed (one atomic per 16x16 group
 // into `touched` at `countAt`; the early return became an `inside` test so every lane reaches the
 // group's last barrier). Added 2026-11-26 (SDR and PQ pictures): every colour read goes through
 // DECODE and the write through ENCODE, chosen by NA_PICTURE (na::color::ShaderMode). For linear FP16
-// (NA_PICTURE 2) both are the identity, so that variant is Astra's shader exactly; SDR (sRGB-encoded)
+// (NA_PICTURE 2) both are the identity, so that variant is the shader exactly; SDR (sRGB-encoded)
 // and PQ pictures are decoded to the same linear scale (1.0 = SDR white = 80 nits) before her
 // agreement test and midpoint, as her README requires, and the result is encoded back.
 constexpr char kShader[] = R"(
@@ -133,7 +133,7 @@ bool SteadyPass::Init(ID3D12Device* device, DXGI_FORMAT format, char* reason, si
     const DXGI_FORMAT view = na::color::ViewFormat(format);
     if (pso_ && view == format_) return true;
     if (!device) return why("no device");
-    // Her agreement test assumes linear light (Astra's README): linear FP16 is read as it is; SDR
+    // Her agreement test assumes linear light (the README): linear FP16 is read as it is; SDR
     // (8-bit or 10-bit) and PQ (10-bit HDR) pictures are decoded to linear and encoded back.
     bool need[kEncodings] = {};
     switch (view) {

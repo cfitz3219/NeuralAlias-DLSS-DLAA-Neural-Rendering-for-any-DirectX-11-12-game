@@ -91,7 +91,7 @@ struct Tier1Input {
 // pixel where tier 1 gives no vector (no tier 1, not written there, malformed, not finite) the
 // measured vector is taken as it is, with provenance NA_MOTION_ESTIMATED. A game's or a replay's
 // vectors cover only what they cover; before this slot a partial tier-1 field replaced the measured
-// one whole, and everything outside it was left with no motion (Astra, 2026-11-17, on Cort's
+// one whole, and everything outside it was left with no motion (2026-11-17, on Cort's
 // Sniper Elite Resistance run of 3621e3a8). Never a residual, never combined with a camera.
 struct EstimatedInput {
     bool valid = false;

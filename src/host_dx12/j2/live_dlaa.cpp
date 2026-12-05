@@ -60,7 +60,6 @@
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
-#include "host_dx12/effects/xegtao.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
@@ -99,7 +98,7 @@ constexpr int64_t kDerivedInverse = INT64_MIN;
 namespace {
 
 constexpr uint32_t kRing = 6;            // frames in flight before a slot is reused (never waited on)
-// Astra audit item 3: the game's original depth (SE5: format 19 read through view 21) and
+// the team audit item 3: the game's original depth (SE5: format 19 read through view 21) and
 // its R32_FLOAT snapshot are the same single-sample 32-bit plane-0 representation after the
 // existing conversion. Switching between them must not rebuild the temporal working textures
 // (and reset history); only genuinely different depth formats key the working set.
@@ -126,7 +125,6 @@ struct Slot {
     na::nr::native::RecordingLease native_scale_use;
     std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
     std::shared_ptr<na::donut::Frame> grade;
-    std::shared_ptr<na::xegtao::Frame> ambient; // existing slot fence owns AO descriptors/resources
     std::shared_ptr<const PhysicalInput> physical; // Layer2 payload used by this slot's list: kept
                                                    // until the slot is reused (its fence completed)
 };
@@ -243,7 +241,7 @@ struct State {
     // Our textures (render size == output size: DLAA).
     ComPtr<ID3D12Resource> depth32, motion, provenance, output;
     ComPtr<ID3D12Resource> color_in; // plain copy of the scene colour's first slice / mip (DLSS input)
-    ComPtr<ID3D12Resource> sharp;    // RCAS output (when sharpening is on)
+    ComPtr<ID3D12Resource> sharp;    // NeuralAlias Sharpening output (when sharpening is on)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
@@ -283,7 +281,7 @@ struct State {
     bool depth_evidence = false;    // observe is counting how the game writes the scene depth
     uint32_t camera_streak = 0;     // frames in a row with a camera while that counting is on
     // The rule the DX11 provider uses. What it is fed here is only what the queue was really given
-    // (Astra's R5, 2026-11-16): every recording keeps its own depth facts (observe), Execute reads
+    // (the R5, 2026-11-16): every recording keeps its own depth facts (observe), Execute reads
     // them for the lists it is about to forward, and they are added in submission order up to the
     // hand-over of the scene. A list recorded ahead, discarded or Reset adds nothing until, and
     // unless, it is submitted. The rule itself is advanced once a frame, at Present; record()
@@ -321,7 +319,7 @@ struct State {
     uint64_t route_prev_late = 0, route_prev_post_scene = 0, route_prev_no_camera = 0, route_prev_no_state = 0;
     uint32_t route_gen_applied = 0;
     bool dlss_ready = false;
-    // Placement profile (docs/PLACEMENT-DESIGN-RESPONSE.md): role classes of the scene
+    // Placement profile (construction/docs/PLACEMENT-DESIGN-RESPONSE.md): role classes of the scene
     // colour's consumers, learned from SUBMITTED frames; the inline trigger fires at an
     // accepted class, else the boundary matcher decides as before.
     na::j2::ConsumerProfile profile;
@@ -330,7 +328,7 @@ struct State {
     SceneInput waiting_scene;
     SceneInput native_scene;
     DeferredNativeScale native_deferred;
-    // Astra audit (docs/SE5-FABLE-STABILITY-REVIEW-20261107.md, item 1): the recent scene
+    // the team audit (construction/docs/SE5-STABILITY-REVIEW-20261107.md, item 1): the recent scene
     // producers, retained until consumed or retired, so a consumer picks the compatible one by
     // actual GPU order instead of the single newest Close (SE5 closes three scene lists per
     // frame; a later unrelated Close must not discard the right producer). Bounded.
@@ -405,7 +403,7 @@ struct State {
         PendingHistory history;
         LearnedInsertion boundary; // actual insertion prefix, retained through submission
         bool valid = false;
-        // Separate-list producer of a native delivery (Sol bafa40a): recorded before
+        // Separate-list producer of a native delivery (the team bafa40a): recorded before
         // the producer was submitted; its order is confirmed when the game submits.
         uint64_t producer_list = 0; // observer id of the producer list
         uint64_t producer_rec = 0;
@@ -459,7 +457,7 @@ struct State {
     // Render-small jitter witness: the picture DLSS gets did not show J1's sample shifts (still
     // detailed pixels matched unshifted, not at the declared jitter difference). No jitter is then
     // applied or declared until the next re-test (frame), so DLSS is never told about a shift that
-    // never reached the image (Astra 4cbbf44: 96.9% of a still patch identical while jitter changed).
+    // never reached the image (the team 4cbbf44: 96.9% of a still patch identical while jitter changed).
     bool jitter_unseen = false;
     uint64_t jitter_retest = 0;
     // Render-small: this frame's DLSS inputs other than colour, kept for PresentUpscale. depth32
@@ -1050,11 +1048,11 @@ struct NativeBridgeCounters {
         // unsupported depth format, no free slot, taken.
         snap_closes{0},snap_depth_unknown{0},snap_format{0},snap_no_slot{0},snap_taken{0};
     std::mutex m;char reason[200]{};
-    // Sol bafa40a (5c/5d), under m: every refusal reason with its count, and first
+    // the team bafa40a (5c/5d), under m: every refusal reason with its count, and first
     // vs sustained delivery (by submitted frame).
     struct Refusal{char why[100];uint64_t n;};Refusal refusals[24]{};uint32_t refusal_kinds=0;
     uint64_t delivered=0,first_delivery_frame=0,last_delivery_frame=0,streak=0,best_streak=0,order_refused=0,later_written=0;
-    // Quality route only (Sol 480af25): reconstructions entered at the learned step,
+    // Quality route only (the team 480af25): reconstructions entered at the learned step,
     // and DLSS recordings there that failed (NGX or J2 refusal inside record()).
     std::atomic<uint64_t> q_entered{0},q_failed{0};uint32_t src_w=0,src_h=0,src_fmt=0,seen_w=0,seen_h=0,seen_fmt=0;
     std::atomic<uint64_t> q_warmup{0},q_drops{0}; // stability gate: frames held back while warming up; runs dropped by a miss
@@ -1070,7 +1068,7 @@ struct NativeBridgeCounters {
     }
 };
 NativeBridgeCounters& g_nb=*new NativeBridgeCounters;
-// Presented-frame trace (Sol 697b223 (e)): while the scene is reduced, about every
+// Presented-frame trace (the team 697b223 (e)): while the scene is reduced, about every
 // 15 s one whole submitted frame is recorded (every draw/dispatch: pipeline, viewport or
 // groups, blend/depth, used inputs and outputs with sizes and view formats). At Present
 // the chain is walked BACKWARD from the presented image to the first pass whose input is
@@ -1246,7 +1244,7 @@ bool trace_is_presented(uint64_t id)
 // (a runtime-indexed unbounded array, a missing typed view ...). Only a draw on a
 // direct list is described: its bound render target, and as LEADS (binding 'l')
 // the whole output-size images already seen written that this recording sampled
-// somewhere. A lead is not proof the draw read it (Sol, 6a48746): trace_analyze
+// somewhere. A lead is not proof the draw read it (6a48746): trace_analyze
 // stops at such a writer and names it instead of walking through it.
 bool trace_inferred(ID3D12GraphicsCommandList* l, TraceOp& t)
 {
@@ -1484,7 +1482,7 @@ int trace_describe(char* out,size_t n,const TraceOp& t){
     if(used+2<n){out[used++]=']';out[used]=0;}
     return int(used);
 }
-// One rule for discovery (trace_analyze) and delivery (stretch), Sol 6a48746:
+// One rule for discovery (trace_analyze) and delivery (stretch), the team 6a48746:
 // the unique whole render-size colour input, bound through one view format;
 // every other 2D input is auxiliary unless it has the output size (p51016: SE5's upscale
 // step pso 315 also reads 2048x1024 and 256x1536 lookup textures).
@@ -1605,7 +1603,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
     uint32_t presented_other_queue=0;
     for (size_t i=0;i<ops.size();++i) {
         if (ops[i].queue!=queue) {
-            // Sol: check queue identity. Ordering against another queue is not
+            // the team: check queue identity. Ordering against another queue is not
             // known here, so such a writer is reported, never followed.
             for (const auto& out:ops[i].out) if (out.id==presented) ++presented_other_queue;
             continue;
@@ -1755,7 +1753,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
                 trace_describe(detail,sizeof detail,op);
                 add(" crossing=%s",detail);
                 if (aux_inputs) { ++g_trace.crossing_aux; add(" crossing_aux=%zu",aux_inputs); }
-                // Handoff typing (Sol 6a48746: equal UNORM views alone only give the
+                // Handoff typing (the team 6a48746: equal UNORM views alone only give the
                 // storage format). Accepted for an 8-bit UNORM resample only when the
                 // traced shader op that consumes this output reads it as 8-bit UNORM
                 // (or _SRGB) and itself writes a non-8-bit image (the conversion to
@@ -1786,7 +1784,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
                 continue;
             }
         }
-        // A writer whose inputs could not be resolved (Sol, 6a48746): never walk
+        // A writer whose inputs could not be resolved (6a48746): never walk
         // through it, nor past it to an earlier writer (it overwrote that one).
         // Name it with its unresolved binding and its leads, and stop this branch.
         if (op.inferred) {
@@ -1880,7 +1878,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
                     w=writer(o.id,w);
                 }
                 if (w!=i || !traces_scene(in.id,i)) continue;
-                const NativeCrossing c{op.pso,in.id,o.id,scene,e.rw,e.rh,e.ow,e.oh,in.vfmt,o.vfmt,op.gx,op.gy,op.gz,true}; // reader unreadable: treated as a separate list (Sol's splice checks the tail)
+                const NativeCrossing c{op.pso,in.id,o.id,scene,e.rw,e.rh,e.ow,e.oh,in.vfmt,o.vfmt,op.gx,op.gy,op.gz,true}; // reader unreadable: treated as a separate list (the splice checks the tail)
                 if (g_trace.CoolingDown(c, GetTickCount64())) continue;
                 if (std::find(cands.begin(),cands.end(),c)!=cands.end()) continue;
                 cands.push_back(c);
@@ -1896,7 +1894,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
             g_trace.provisional_pso.store(g_trace.provisional.pso,std::memory_order_release);
         }
     } else if (candidate.pso) {
-        // Sol 480af25: learning needs two successive traces with the exact same
+        // the team 480af25: learning needs two successive traces with the exact same
         // crossing; report when they differ (and in what), so a route with
         // alternating variants is visible instead of silently never learned.
         if (g_trace.previous.pso && !(candidate==g_trace.previous)) {
@@ -1934,7 +1932,7 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
         (unsigned long long)g_trace.provisionals,(unsigned long long)g_trace.verified,(unsigned long long)g_trace.refutations,g_trace.inferred_reason);
     if (!candidate.pso) {
         add(" waiting_for_presented_scene_chain");
-        // Preserve Opus's downstream diagnostic, with compute candidates first
+        // Preserve the downstream diagnostic, with compute candidates first
         // so a long run of HUD draws cannot crowd out the relevant evidence.
         unsigned listed=0;
         for (size_t i=0;i<ops.size()&&listed<4;++i) {
@@ -1980,7 +1978,7 @@ void native_reject(std::atomic<uint64_t>& counter,const char* why){
     std::lock_guard<std::mutex> lock(g_nb.m);std::snprintf(g_nb.reason,sizeof g_nb.reason,"%s",why);
     native_refusal_locked(why);
 }
-// A native delivery reached the game's submission (Sol bafa40a 5c/5d).
+// A native delivery reached the game's submission (the team bafa40a 5c/5d).
 void native_delivery_submitted(bool producer_order,const char* refusal,uint32_t later_writes,uint64_t frame){
     std::lock_guard<std::mutex> lock(g_nb.m);
     if(!producer_order){++g_nb.order_refused;native_refusal_locked(refusal);g_nb.streak=0;return;}
@@ -1992,7 +1990,7 @@ void native_delivery_submitted(bool producer_order,const char* refusal,uint32_t 
     g_nb.last_delivery_frame=frame;
 }
 
-// Screen probe (Sol 6a48746 item 4, abe775d point 3). Diagnostic sessions of 8
+// Screen probe (the team 6a48746 item 4, abe775d point 3). Diagnostic sessions of 8
 // frames: one texel at each of three points of an image in the game's own target
 // alternates dark/bright per frame; at Present the same texels of the presented
 // image are read back (unhooked copy, own fence) and paired by submitted frame. A
@@ -2411,7 +2409,7 @@ namespace {
 void probe_stats(char* out,size_t n){
     std::lock_guard<std::mutex> lock(g_probe.m);auto& p=g_probe;
     const auto& vote = p.votes[p.proved_layout];
-    // Said explicitly when there is nothing to judge (Sol 6a48746: no verdict from absence).
+    // Said explicitly when there is nothing to judge (the team 6a48746: no verdict from absence).
     if(!p.paired)std::snprintf(p.verdict,sizeof p.verdict,"%s",p.marked?"unresolved_no_paired_present":"unresolved_no_marked_delivery");
     std::snprintf(out,n,"sessions=%llu marked=%llu paired=%llu unpaired=%llu size_mismatch=%llu verified=%llu refuted=%llu steps=%u/%u/%u follow=%u/%u/%u invert=%u/%u/%u flat=%u/%u/%u verdict=%s",
         (unsigned long long)p.sessions,(unsigned long long)p.marked,(unsigned long long)p.paired,(unsigned long long)p.unpaired,(unsigned long long)p.size_mismatch,
@@ -2553,7 +2551,7 @@ bool is_float_color(DXGI_FORMAT f)
            f == DXGI_FORMAT_R32G32B32_FLOAT;
 }
 
-// ---- Debug view (Argon's motion-vector audit) ---------------------------------
+// ---- Debug view (the motion-vector audit) ---------------------------------
 // Replaces the DLAA result with a picture of what DLAA was given, so it can be
 // judged in the game: 1 motion (hue = direction, brightness = speed, 4 px = full;
 // black = no motion), 2 fine motion (0.2 px = full: reveals sub-pixel false
@@ -2663,26 +2661,22 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
     return true;
 }
 
-// ---- Sharpening: RCAS (Robust Contrast-Adaptive Sharpening) ------------------
-// AMD FidelityFX Super Resolution 1 "RCAS" (ffx_fsr1.h, MIT licence, (c) Advanced
-// Micro Devices): a 5-tap cross with contrast-dependent clipping limiters
-// (not a guarantee against edge halos), with its noise detection
-// (FSR_RCAS_DENOISE) so flat noisy areas are not amplified. Runs on the DLAA
-// result before the game's tonemap and HUD, in a Reinhard-compressed copy of the
-// HDR values (RCAS expects 0..1), expanded back afterwards. 100 is RCAS at full strength
-// (0 stops); 0 skips the pass. The displayed slider tops out at 150 shader units (2.6x base detail gain).
-struct RcasPass {
+// ---- NeuralAlias Sharpening -----------------------------------------------------
+// Runs on the DLAA result before the game's tonemap and HUD, in a Reinhard-compressed copy
+// of the HDR values (the shader works in 0..1), expanded back afterwards. 0 skips the pass.
+// The displayed slider tops out at 150 shader units (2.6x base detail gain).
+struct SharpenPass {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT inc = 0;
     bool tried = false, ok = false;
-} g_rcas;
-// The RCAS pass names remain as internal host entry points for both render paths.
-constexpr char kRcasHlsl[] =
-#include "rcas_edge_shader.inc"
+} g_sharpen;
+// The sharpening pass entry points serve both render paths.
+constexpr char kSharpenHlsl[] =
+#include "sharpen_edge_shader.inc"
 ;
-bool rcas_init(ID3D12Device* device, RcasPass& pass)
+bool sharpen_init(ID3D12Device* device, SharpenPass& pass)
 {
     if (pass.tried) return pass.ok;
     pass.tried = true;
@@ -2710,7 +2704,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
         return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
+    if (FAILED(D3DCompile(kSharpenHlsl, sizeof(kSharpenHlsl) - 1, "j2_sharpen.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass.root.Get();
@@ -2726,11 +2720,11 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
 }
 // NeuralAlias sharpening from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
 // depth: optional R32_FLOAT dw x dh, NON_PIXEL_SHADER_RESOURCE (same picture, any size).
-bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
-                   DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, RcasPass& pass = g_rcas)
+bool sharpen_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
+                   DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, SharpenPass& pass = g_sharpen)
 {
     if (!device) device = g.device.Get();
-    if (!device || !percent || !in || !out || slot >= 2 * kRing || !rcas_init(device, pass)) return false;
+    if (!device || !percent || !in || !out || slot >= 2 * kRing || !sharpen_init(device, pass)) return false;
     if (!depth || !dw || !dh) depth = nullptr;
     const UINT base = slot * 3;
     auto cpu = [&](UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE c = pass.heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += SIZE_T(base + i) * pass.inc; return c; };
@@ -2753,14 +2747,14 @@ bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resou
     l->SetComputeRootSignature(pass.root.Get());
     l->SetPipelineState(pass.pso.Get());
     l->SetComputeRootDescriptorTable(0, gh);
-    const uint32_t pc = (std::min)(percent, na::settings::kMaxRcasStrength);
+    const uint32_t pc = (std::min)(percent, na::settings::kMaxSharpenStrength);
     const float halo_opening = pc > 100 ? static_cast<float>(pc - 100) / 100.0f : 0.0f;
-    const float color_strength = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const float color_strength = static_cast<float>(pc) / na::settings::kMaxSharpenStrength;
     const auto detail_strength = na::settings::ClarityDetailStrength(pc);
     const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
     const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f)
                             * (1.0f + 0.30f * upper * upper);
-    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxRcasStrength;
+    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxSharpenStrength;
     const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
                        fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
     float max_output = D3D12_FLOAT32_MAX;
@@ -3020,10 +3014,10 @@ void fold_advance(bool running)
             na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
 }
-// Retained for the standalone NIS test helper; the live slider uses RCAS only.
-bool rcas_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
+// Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
+bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
 {
-    return g.sharp && rcas_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, g.depth32.Get(), g.rw, g.rh, g.stats.depth_reversed);
+    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, g.depth32.Get(), g.rw, g.rh, g.stats.depth_reversed);
 }
 
 bool ensure_device(ID3D12CommandQueue* q)
@@ -3944,7 +3938,7 @@ void jitter_batch_impl(ID3D12CommandList* const* lists, UINT count)
             // A depth/VP-only submission can start the sample before a separately
             // uploaded P is consumed. Reuse the existing projection/rigid-view
             // predicates to establish P for this exact camera, not a guessed offset.
-            // Cost (Astra 20cddb8 point 4): only 64-byte windows with the shape of a perspective
+            // Cost (the team 20cddb8 point 4): only 64-byte windows with the shape of a perspective
             // matrix (w row/column = 0,0,+-1,0 in either layout) reach the solver, and a block
             // whose exact bytes held no such window is not scanned again (any new upload changes
             // the bytes, so it is always scanned; a block holding a perspective-shaped window
@@ -4799,7 +4793,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto current=na::observe::ListStateSub(inl,id,sub,st);
             if(current==na::observe::StateLookup::Known)return true;
             if(current==na::observe::StateLookup::Unavailable)return false;
-            // Sol 697b223 (c): the producer's Close-time state can be stale if another
+            // the team 697b223 (c): the producer's Close-time state can be stale if another
             // list transitioned it since. A producer already submitted on this queue
             // makes the queue's established state current, so that comes first.
             if(saved->native_origin.Ready(g.queue.Get())&&na::observe::KnownSubStateOnQueueNow(g.queue.Get(),id,sub,st)){
@@ -4807,7 +4801,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 return true;
             }
             // Producer not submitted yet (scene and upscale in one ExecuteCommandLists):
-            // its end state is still imported, as before, and counted. OPEN (Sol c):
+            // its end state is still imported, as before, and counted. OPEN (the team c):
             // replace with a private colour/depth snapshot recorded at the producer's
             // Close before the redirect is enabled; refusing here stopped every
             // separate-list DLSS (host_j2_native_scale_test, 8d5c5e9).
@@ -4963,7 +4957,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (!world_camera.writes && saved && saved->judged && !repeat_only) judged = saved->interlopers;
     if (t_ic) t_ic->mark(kIcRecord);
     if (!found && !camera_off && g.jit.valid && g.jit.applied && g.cam_f1) {
-        // Astra (COMMS 2026-11-02): the scene list's own blocks may not hold the camera, but
+        // the team (COMMS 2026-11-02): the scene list's own blocks may not hold the camera, but
         // J1 found this frame's camera in an earlier batch and rewrote it with this sample:
         // that is the camera the frame was rendered with, and its jitter is known.
         const auto L = g.jit.layout ? na::camera::Layout::ColumnMajor : na::camera::Layout::RowMajor;
@@ -5084,7 +5078,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if(s.native_scale_use&&!s.native_scale_use.Completed()) {++g.stats.busy;reason("Waiting for the recorded native-scale output to finish.");return false;}
     if (done == UINT64_MAX) { reason("Device removed."); return false; }
     if (s.fence_value && done < s.fence_value) { ++g.stats.busy; reason("Skipped: the previous use of this frame slot is still running."); return false; }
-    // Astra (COMMS 2026-11-02): J1 jitters the camera with the extent known at that moment
+    // the team (COMMS 2026-11-02): J1 jitters the camera with the extent known at that moment
     // (g.rw/g.rh), which a render-scale change only updates below. The frame was rasterised with
     // a clip offset of 2*px/old_extent, i.e. px*new/old pixels at the new extent: rescale it.
     const uint32_t jit_rw = g.jit.frame == g.frame && g.jit.ew ? g.jit.ew : g.rw, jit_rh = g.jit.frame == g.frame && g.jit.eh ? g.jit.eh : g.rh;
@@ -5181,7 +5175,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera is that same frame, so motion stays correct across a few skipped game
     // frames (a frame whose scene submissions differed): no reset, no visible
     // restart. A long gap (or resume/resize) starts over.
-    // 2026-11-04 (Astra 20cddb8 point 2): a gap caused by OUR acquisition (the same live scene
+    // 2026-11-04 (the team 20cddb8 point 2): a gap caused by OUR acquisition (the same live scene
     // selection, so the same scene epoch) keeps the pose history: the previous camera is still
     // exactly the last frame DLSS evaluated, so the motion stays correct over the longer step.
     // Only a different selection, resume or resize starts over. Real cuts are still detected.
@@ -5376,7 +5370,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // Our own list starts a new recording here. The game's lists tell the recording tracker so
     // through the Reset hook; ours do not pass through it, so the slot's list kept the token of its
     // previous use, and from the second time round the ring (frame 7) the measuring pass refused
-    // it as "already belongs to this executable recording" (Astra's R4, 2026-11-16, shown by
+    // it as "already belongs to this executable recording" (the R4, 2026-11-16, shown by
     // applying and removing exactly this line). Never for a game-owned inline recording.
     if (!inl) na::nr::native::Reset(s.list.Get());
     ID3D12GraphicsCommandList* l = inl ? inl : s.list.Get();
@@ -5456,12 +5450,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     bool in_tier1_fed = false;
     bool measured_failed = false, measured_no_pair = false, measured_cut = false;
     na::j2::compute_flow::Tier3 flow_tier{}; // evidence capture
-    // Sampled motion (Astra's plan, COMMS 2026-11-25): while a folded level is on screen and nothing else
+    // Sampled motion (the plan, COMMS 2026-11-25): while a folded level is on screen and nothing else
     // needs the whole field, the search still runs on the whole picture, but the per-pixel passes
     // (`measure` with no camera, then the arbiter) decide only the pixel that level keeps of each block,
     // written straight into its folded motion plane. Each kept vector is the one the whole-picture pass
     // gives that pixel (flow_motion_dump --sample --compare). Not while a level warms up beside DLAA, a
-    // capture or debug view runs, or ambient shading reads the motion.
+    // capture or debug view runs.
     na::fold::Mode sampled_mode = na::fold::Mode::Off;
     ID3D12Resource* sampled_motion = nullptr;
     {
@@ -5469,7 +5463,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const na::fold::Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         if (shown != na::fold::Mode::Off && asked == shown && g_fold.pass.hand.preparing == na::fold::Mode::Off && g.arbiter_ok && !deferred &&
             rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0 &&
-            !na::capture::j2::Armed() && !(na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed) && !no_camera)) {
+            !na::capture::j2::Armed()) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = g_fold.pass.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(rw, blk.x) && planes.h == na::fold::Folded(rh, blk.y)) {
@@ -5484,7 +5478,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                static_cast<unsigned long long>(g.frame), na::fold::Name(was_sampled ? sampled_mode : shown));
         }
     }
-    // Folded flow (Astra's candidate, accepted by Cort 2026-11-25 from the offline pictures, COMMS 10:05Z):
+    // Folded flow (the candidate, accepted by Cort 2026-11-25 from the offline pictures, COMMS 10:05Z):
     // with no camera in use the whole measuring stage (search, fit, measure) runs on the level's own folded
     // picture, a half or a quarter of the pixels, and the sampled arbiter scales its vectors to full-size
     // pixels beside the full-size tiers (the game's own vectors, draw replay). Same conditions as sampled
@@ -5519,7 +5513,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                static_cast<unsigned long long>(g.frame),
                                folded_flow ? "a settled folded level with no camera in use"
                                : folded_prime ? "the folded picture before this one was not delivered: this frame records it beside the whole-picture pair"
-                               : sampled_mode == na::fold::Mode::Off ? "no settled folded level, or something needs the whole motion field (warm-up, capture, debug view, MSAA, ambient shading)"
+                               : sampled_mode == na::fold::Mode::Off ? "no settled folded level, or something needs the whole motion field (warm-up, capture, debug view, MSAA)"
                                : !measured ? "a camera is in use (the search serves the camera fit at full size)"
                                : !g_fold.pass.Ok() ? "the fold pass is not available" : "the folded size's working set is still being built");
         }
@@ -5546,7 +5540,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             in.view_proj_previous = to_mat4(id);
         }
         // J1: this frame's raster sample sits at pixel centre - jitter in the unjittered
-        // projection; the arbiter removes it before reprojecting (Astra, 378663e finding).
+        // projection; the arbiter removes it before reprojecting (378663e finding).
         in.jitter_current_px[0] = static_cast<float>(cam.jitter_px_x);
         in.jitter_current_px[1] = static_cast<float>(cam.jitter_px_y);
         // AMD is an in-list dispatch, after this frame's resolved pre-DLAA
@@ -5669,7 +5663,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     // the game's own vectors or the draw replay's, when there are any below, take the pixels
                     // they cover, and every other pixel keeps its measured vector. Before, either of them
                     // replaced the measured field whole, and with no camera tier on this path everything
-                    // outside their mask was handed no motion at all (Astra, 2026-11-17; Cort's Sniper Elite
+                    // outside their mask was handed no motion at all (2026-11-17; Cort's Sniper Elite
                     // Resistance run of 3621e3a8: draw replay on stilled the shimmer while standing and
                     // lost the picture's motion while walking).
                     if (compare_fit && (tier.screen_model || (!frame.use_screen_fit && tier.total_valid))) recorded(Tool::ScreenFit);
@@ -5826,47 +5820,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     b.push_back(uav_barrier(g.motion.Get()));
     add(b, g.motion.Get(), UAV, NPSR);
     flush(l, b);
-    std::shared_ptr<na::xegtao::Frame> ambient;
-    if (no_camera && na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed))
-        na::xegtao::ScenePass().Unavailable("Ambient shading needs the scene camera; this frame has none.");
-    if (na::settings::Get().xegtao_enabled.load(std::memory_order_relaxed) && !skip_color && !no_camera) {
-        na::xegtao::Inputs ai;ai.color=g.color_in.Get();ai.depth=g.depth32.Get();ai.width=rw;ai.height=rh;
-        ai.color_format=typed(cf);ai.clear_depth=reversed?0.f:1.f;
-        ai.jitter_x=static_cast<float>(cam.jitter_px_x);ai.jitter_y=static_cast<float>(cam.jitter_px_y);
-        // Temporal AO (edge shimmer while panning): the same motion DLSS gets.
-        ai.motion=g.motion.Get();
-        ai.frame=g.frame;
-        ai.motion_reference_frame=g.submitted_frame;
-        ai.scene_epoch=pending.selection_version;
-        ai.reset=tracker_restart||cam.camera_cut||resize||!same_epoch;
-        const auto column=na::camera::TransposeMatrix(cam.view_proj_current_row);
-        auto options = na::xegtao::CurrentOptions();
-        const bool history_requested = options.temporal > 0;
-        if (tool == Tool::AmbientHistory) options.temporal = 0;
-        if(na::xegtao::FromViewProjection(column.data(),ai.projection))
-            ambient=na::xegtao::ScenePass().Prepare(g.device.Get(),g.queue.Get(),ai,options);
-        if(ambient){
-            // Register ownership BEFORE recording work, using existing machinery.
-            if(inl){if(!na::nr::native::RetainRecording(l,ambient))ambient.reset();}
-            else s.ambient=ambient;
-            if(ambient&&!ambient->Record(l))ambient.reset();
-            if (ambient && history_requested && (tool == Tool::AmbientHistory ||
-                ambient->CompositedVisibility() != ambient->Occlusion())) recorded(Tool::AmbientHistory);
-        }
-    }
-    if (deferred) { // render-small: depth/motion retained for Present, optional AO goes into the pre-HUD scene
-        if(ambient){
-            const UINT from=color_msaa?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:SRC;
-            const UINT into=color_msaa?D3D12_RESOURCE_STATE_RENDER_TARGET:DST;
-            add(b,ambient->Color(),NPSR,from);addsub(b,color.Get(),csub,color_source,into);flush(l,b);
-            if(color_msaa)g.msaa.WriteColor(l,ambient->Color(),color.Get(),csub/g.stats.color_mips,w,h,g.slot);
-            else{
-                D3D12_TEXTURE_COPY_LOCATION ao_source{},ao_target{};ao_source.Type=ao_target.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                ao_source.pResource=ambient->Color();ao_target.pResource=color.Get();ao_target.SubresourceIndex=csub;
-                const D3D12_BOX box{0,0,0,rw,rh,1};l->CopyTextureRegion(&ao_target,0,0,0,&ao_source,&box);
-            }
-            add(b,ambient->Color(),from,NPSR);addsub(b,color.Get(),csub,into,color_source);flush(l,b);
-        }
+    if (deferred) { // render-small: depth/motion retained for Present
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
         flush(l, b);
@@ -5911,7 +5865,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if(t_ic) t_ic->mark(kIcSetup);
     // 4. DLSS at native resolution
     na::dlss::EvalDesc e{};
-    e.color = ambient?ambient->Color():g.color_in.Get();
+    e.color = g.color_in.Get();
     // Jitter shift: the declared offset moved into the colour, so the picture does not shake.
     bool shifted = false;
     flush(l, b); // colour is readable (NON_PIXEL_SHADER_RESOURCE) before the shift reads it
@@ -6288,13 +6242,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if (g_hud_sheet.has && g_hud_sheet.copy && g_hud_sheet_id.load(std::memory_order_relaxed))
                 cp.extra[cp.extra_count++] = {"hud_sheet_before_prev", g_hud_sheet.copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST};
         }
-        if (ambient) {
-            auto* spatial = ambient->Occlusion();
-            cp.extra[cp.extra_count++] = {"ao_spatial", spatial};
-            auto* resolved = ambient->CompositedVisibility();
-            if (resolved && resolved != spatial)
-                cp.extra[cp.extra_count++] = {"ao_temporal", resolved};
-        }
         na::capture::j2::Identity ci;
         ci.present_ordinal = g.frame;
         ci.submission = g.stats.submissions;
@@ -6423,12 +6370,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
             debug_record(l, dv, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
-        } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::RcasStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
-            // RCAS: output -> sharp, then back into output so the write-back path is unchanged.
+        } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
+            // Sharpening: output -> sharp, then back into output so the write-back path is unchanged.
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             flush(l, b);
-            if (rcas_record(l, pct, cf)) {
+            if (sharpen_record(l, pct, cf)) {
                 recorded(Tool::Sharpen);
                 b.push_back(uav_barrier(g.sharp.Get()));
                 add(b, g.sharp.Get(), UAV, SRC);
@@ -6831,7 +6778,7 @@ void on_entry(ID3D12GraphicsCommandList* l,const na::j2::InsertionEvent& entry) 
     on_table_bind_impl(l,&entry.resource,1,compute,&entry);
 }
 
-// Astra audit (SE5-FABLE-STABILITY-REVIEW-20261107, item 1): the producer for a consumer is
+// the team audit (SE5-STABILITY-REVIEW-20261107, item 1): the producer for a consumer is
 // the newest retained scene recording of the same colour/depth that is unused and ALREADY
 // ordered before the consumer on the GPU: submitted (Ready), or earlier in the batch being
 // submitted, or the consumer's own list. CPU Close order alone qualifies nothing. g.m held.
@@ -6968,7 +6915,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
             if(FAILED(g.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&r.heap))))return false;
             r.size=hd.NumDescriptors;r.inc=g.device->GetDescriptorHandleIncrementSize(hd.Type);
         }
-        // Sol 697b223: a range is reusable only once its recording can never execute
+        // the team 697b223: a range is reusable only once its recording can never execute
         // again (Reset or released), not merely when its last submission completed.
         while(!r.uses.empty()&&r.uses.front().lease.Retired())r.uses.pop_front();
         if(n==0||n>r.size/2)return false;
@@ -6990,7 +6937,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
     }
     // Copy the draw's resource tables into the ring with the scene colour's SRV
     // pointing at the DLSS image, and bind them (sampler heap/tables kept).
-    // Prepared before DLSS is recorded (Sol 697b223: no DLSS without a valid redirect).
+    // Prepared before DLSS is recorded (the team 697b223: no DLSS without a valid redirect).
     struct Prepared{bool ok=false,compute=false;D3D12_GPU_DESCRIPTOR_HANDLE gpu{};na::observe::ShaderState st;};
     bool prepare(ID3D12GraphicsCommandList* l,const na::observe::NativeOperation& op,uint64_t scene_color,ID3D12Resource* replacement,DXGI_FORMAT format,
                 const std::shared_ptr<std::vector<ComPtr<ID3D12Resource>>>& owned,Prepared& out,const char** why){
@@ -7161,7 +7108,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
             }
             // With binding, chosen is only a size/format template; never sampled.
             // Inline only when its dependencies are established BEFORE the dispatch is appended
-            // (Astra audit items 1, 4, 5): the scene producer is this list or an already
+            // (the team audit items 1, 4, 5): the scene producer is this list or an already
             // submitted recording, and the input's state is known here or on the queue. Else
             // the list-boundary route, decided before the operation so After() arms the watch.
             bool inline_ok=false;
@@ -7260,7 +7207,7 @@ class NativeScaleHook final:public na::observe::ShaderOperationHook {
         }
         // Inline needs an established producer (this list, or a submitted recording) before the
         // dispatch is appended; otherwise the list-boundary route, decided here before the
-        // operation (Astra audit items 1, 5).
+        // operation (the team audit items 1, 5).
         SceneInput producer;
         if (!na::observe::ListRendersTo(l,scene,depth)) {
             bool producer_ok=false;
@@ -7609,7 +7556,7 @@ public:
                 owned->push_back(full_.tex);
                 target={0,0,0,0,full_.tex.Get(),uint32_t(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),true};
             }
-            // Sol 697b223: the redirect is prepared (and can fail) BEFORE DLSS is
+            // the team 697b223: the redirect is prepared (and can fail) BEFORE DLSS is
             // recorded, so a failure leaves the game's pass and history untouched.
             Prepared prepared;
             if(op){
@@ -7632,7 +7579,7 @@ public:
                 // Appended, never replaced: the prepared tables' resources stay owned too.
                 for(const auto& r:{c->source,c->guide,c->target,g.color_in,g.depth32,g.motion,g.output,g.sharp,g.provenance,g.jshift})if(r)owned->push_back(r);
                 g_fold.pass.ForEachResource([&](const ComPtr<ID3D12Resource>& r){owned->push_back(r);});
-                if(op)owned->push_back(full_.tex); // Sol 697b223: the private image lives as long as the recording
+                if(op)owned->push_back(full_.tex); // the team 697b223: the private image lives as long as the recording
                 if(c->late_input && g.slots[slot].late_input_buffer.resource)owned->push_back(g.slots[slot].late_input_buffer.resource);
                 g.slots[slot].native_scale_use=lease;
             }
@@ -8135,7 +8082,7 @@ struct SmallRing {
     ComPtr<ID3D12DescriptorHeap> heap; // kRing x (SRV, UAV)
     UINT inc = 0;
     bool tried = false, ok = false;
-    ComPtr<ID3D12Resource> sharp; // RCAS target at output size (UNORDERED_ACCESS between uses)
+    ComPtr<ID3D12Resource> sharp; // sharpening target at output size (UNORDERED_ACCESS between uses)
     uint32_t sharp_w = 0, sharp_h = 0;
     DXGI_FORMAT sharp_f = DXGI_FORMAT_UNKNOWN;
     // HUD separation (render-small): which pixels are the game's HUD, kept out of DLSS and
@@ -8197,7 +8144,7 @@ cbuffer C : register(b0) { uint w; uint h; uint ow; uint oh; uint flags; uint cu
 groupshared uint gs_detail, gs_still;
 float luma(float3 c) { return dot(min(c, 1.0), float3(0.299, 0.587, 0.114)); }
 int2 at(int2 p, int2 d) { return clamp(p + d, int2(0, 0), int2(int(w) - 1, int(h) - 1)); }
-// HUD protection fallback (2026-11-04, Cort: two independent HUD methods; Astra 20cddb8/3dd71ab:
+// HUD protection fallback (2026-11-04, Cort: two independent HUD methods; the team 20cddb8/3dd71ab:
 // motion contradiction, not plain stillness; learned over seconds; protection, not separation).
 // A HUD pixel is anchored to the screen; the world under it moves with our motion vectors. Only
 // pixels where the camera vector says the world moves (>= 1.5 render px) and the picture has
@@ -8224,7 +8171,7 @@ void classify(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float e = (flags & 4u) != 0u ? 0.0 : u1[p];
         const float3 c = t0[p].rgb;
         const float still = maxdiff(c, t1[p].rgb);
-        // A large change at a fixed place, moving camera or not: not a still overlay now (Sol HUD-R2:
+        // A large change at a fixed place, moving camera or not: not a still overlay now (the team HUD-R2:
         // a HUD element that disappears over a flat background must not stay HUD).
         if (still > 0.15) e -= 0.5;
         else if (all(abs(m) < 512.0) && dot(m, m) >= 2.25) {
@@ -8300,7 +8247,7 @@ void dilate(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0) stats.InterlockedAdd(48u + cur * 8u, gs_still);
 }
-// Output size: t0 the DLSS (+RCAS) picture, t1 the NIS-upscaled frame, t2 the mask; u0 result.
+// Output size: t0 the DLSS (+sharpening) picture, t1 the NIS-upscaled frame, t2 the mask; u0 result.
 [numthreads(8, 8, 1)]
 void composite(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ow || id.y >= oh) return;
@@ -8311,7 +8258,7 @@ void composite(uint3 id : SV_DispatchThreadID) {
     if (flags & 1u) o = lerp(o, float3(1, 0, 1), 0.5 * m);
     u0[id.xy] = float4(o, s.a);
 }
-// Native HUD (native_hud.hpp): t0 the DLSS (+RCAS) picture, t1 the HUD drawn over black, t2 the
+// Native HUD (native_hud.hpp): t0 the DLSS (+sharpening) picture, t1 the HUD drawn over black, t2 the
 // HUD drawn over grey (asfloat(p1), as read through t1/t2), all output size; u0 result.
 // Per channel the game's blending is out = a + dst * b: a = t1, b = (t2 - t1) / grey.
 // flags: 1 = tint where there is HUD, 4 = the HUD was drawn through an sRGB view (blend in
@@ -8510,7 +8457,7 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
     l->SetComputeRoot32BitConstants(1, 8, k, 0);
     l->Dispatch(gx, gy, 1);
 }
-// The RCAS target for the upscaled picture, (re)made when the output size or format changes.
+// The sharpening target for the upscaled picture, (re)made when the output size or format changes.
 bool small_sharp_target(uint32_t w, uint32_t h, DXGI_FORMAT f)
 {
     if (g_small.sharp && g_small.sharp_w == w && g_small.sharp_h == h && g_small.sharp_f == f) return true;
@@ -8528,7 +8475,7 @@ bool small_sharp_target(uint32_t w, uint32_t h, DXGI_FORMAT f)
     if (FAILED(g_small.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                                        IID_PPV_ARGS(&g_small.sharp))))
         return false;
-    g_small.sharp->SetName(L"NeuralAlias render-small RCAS");
+    g_small.sharp->SetName(L"NeuralAlias render-small sharpening");
     g_small.sharp_w = w; g_small.sharp_h = h; g_small.sharp_f = f;
     return true;
 }
@@ -8907,7 +8854,7 @@ void witness_read(uint32_t si)
     if (g_small.w_tested >= 20000) {
         if (g_small.w_unshifted > 3 * g_small.w_shifted) ++g_small.w_unseen_windows;
         else if (g_small.w_shifted > g_small.w_unshifted) g_small.w_unseen_windows = 0;
-        // Measurement only (Astra 20cddb8 point 4): the verdict is reported, it never switches
+        // Measurement only (the team 20cddb8 point 4): the verdict is reported, it never switches
         // jitter off or resets DLSS history (those switches changed the sampled camera and
         // cut history without repairing anything).
         if (g_small.w_unseen_windows >= 2) {
@@ -9260,10 +9207,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         } else if (dlss) {
             g.small_last = d.frame;
             g.small_ow = ow; g.small_oh = oh; g.small_rw = rw; g.small_rh = rh;
-            // After DLSS: RCAS on the picture, then the HUD from
+            // After DLSS: sharpening on the picture, then the HUD from
             // NIS over it where the mask says HUD. The picture moves between `out` and `sharp`
             // (`cur`); it ends in `out`, UNORDERED_ACCESS, as DLSS left it.
-            const uint32_t pct = na::settings::RcasStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+            const uint32_t pct = na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
             const bool have_sharp = (pct || hud_mask || hud_layer) && small_sharp_target(ow, oh, of);
             ID3D12Resource* sharp = g_small.sharp.Get();
             ID3D12Resource* cur = out;
@@ -9273,7 +9220,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 add(b, out, UAV, NPSR);
                 out_state = NPSR;
                 flush(l, b);
-                if (rcas_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, g.depth32.Get(), rw, rh, d.reversed)) {
+                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, g.depth32.Get(), rw, rh, d.reversed)) {
                     b.push_back(uav_barrier(sharp));
                     cur = sharp;
                     ++g.stats.small_sharpened;
@@ -9589,7 +9536,7 @@ NativeBridgeStats GetNativeBridgeStats() {
     r.order_refused=n.order_refused;r.later_written=n.later_written;
     probe_stats(r.probe,sizeof r.probe);
     {
-        // Furthest stage the Quality route reached (Sol 480af25), in pipeline order;
+        // Furthest stage the Quality route reached (the team 480af25), in pipeline order;
         // submission and screen confirmation are separate stages.
         uint64_t learned=0;{std::lock_guard<std::mutex> t(g_trace.m);learned=g_trace.learned.pso?1:0;}
         const bool screen=std::strstr(r.probe,"verdict=confirmed_in_presented")!=nullptr;
@@ -9961,21 +9908,21 @@ void SetPaused(bool paused)
     na::native11::SetEvaluationPaused(paused || !g.enabled.load());
 }
 bool Paused() { return g.paused.load(); }
-bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
                       uint32_t slot, bool reversed, uint32_t depth_w, uint32_t depth_h)
 {
     // This route is exclusive with translated J2. Its caller serializes
     // recording and retires a slot before replacing its descriptors.
-    static auto* pass = new RcasPass;
-    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
+    static auto* pass = new SharpenPass;
+    return sharpen_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
 }
 namespace {
 struct GameSharpening {
     ComPtr<ID3D12Device> device;
     D3D12_RESOURCE_DESC desc{};
-    RcasPass pass;
+    SharpenPass pass;
     struct Slot {
         ComPtr<ID3D12Resource> scratch;
         na::nr::native::RecordingLease use;
@@ -10025,7 +9972,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT support{next->desc.Format};
                 if (FAILED(next->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
                     !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) return false;
-                if (!rcas_init(next->device.Get(), next->pass)) return false;
+                if (!sharpen_init(next->device.Get(), next->pass)) return false;
                 D3D12_HEAP_PROPERTIES heap{};
                 heap.Type = D3D12_HEAP_TYPE_DEFAULT;
                 heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -10050,7 +9997,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
         na::observe::HostWorkScope own;
         auto read = transition(output, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &read);
-        const bool recorded = rcas_dispatch(list, output, slot.scratch.Get(), width, height, strength,
+        const bool recorded = sharpen_dispatch(list, output, slot.scratch.Get(), width, height, strength,
                                             desc.Format, i, nullptr, 0, 0, false, device.Get(), current->pass);
         if (recorded) {
             const D3D12_RESOURCE_BARRIER copy[] = {
@@ -10074,13 +10021,13 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
     return false;
 }
 
-bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
+bool RecordSharpeningForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt)
 {
     std::lock_guard<std::mutex> lock(g.m);
     if (!g.device) g.device = device;
     if (g.device.Get() != device) return false;
-    return rcas_dispatch(list, in, out, w, h, percent, fmt, 0);
+    return sharpen_dispatch(list, in, out, w, h, percent, fmt, 0);
 }
 bool CompileHudShadersForTests(char* why, size_t why_size)
 {
@@ -10774,7 +10721,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (decision.writes) {
             if (g.insertion_frame.decision.final_candidate != decision.final_candidate)
                 ++g.stats.insertion_changes;
-            // Learned in SUBMISSION order from recordings actually submitted (Astra #4);
+            // Learned in SUBMISSION order from recordings actually submitted (the team #4);
             // a recording that is never submitted cannot replace the learned anchor.
             g.insertion_frame = {selected_color, selected_depth, decision};
         }
@@ -10814,7 +10761,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         if (g.inl.valid)
             for (UINT i = 0; i < count && !has; ++i)
                 if ((has = lists[i] == g.inl.list && na::observe::ListRecording(lists[i]) == g.inl.rec)) consumer_at = i;
-        // Sol bafa40a: a native delivery recorded before its separate scene producer
+        // the team bafa40a: a native delivery recorded before its separate scene producer
         // was submitted is valid only if that producer recording executes first on
         // this queue: submitted here earlier, or earlier in this same batch.
         bool producer_order = true;
@@ -11294,7 +11241,7 @@ void Shutdown()
     g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2;
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
-    g_rcas = RcasPass{};
+    g_sharpen = SharpenPass{};
     g_jshift = JitterShift{}; // released here, not in static destruction after D3D12 has gone
     na::observe::SetSceneCoarseShading(0);
     g_fold.pass.Reset(); g_fold.frame_mode = na::fold::Mode::Off; g_fold.rate_set = 0;

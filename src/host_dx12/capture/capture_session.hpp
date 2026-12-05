@@ -1,5 +1,5 @@
 #pragma once
-// Which game and process produced a capture folder (Astra/Cort 2026-11-03: Anno captures kept
+// Which game and process produced a capture folder (the team/Cort 2026-11-03: Anno captures kept
 // landing in Sniper results because every game shares LocalAppData\NeuralAlias\captures).
 // Each folder gets <kind>-YYYYMMDD-HHMMSS-<exe>-p<pid> as its name and a session.json with the
 // exe, its full path, the pid and the process start time; results scripts select by those.

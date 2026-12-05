@@ -4,7 +4,7 @@
 #include "host_dx12/observe/producers.hpp"
 
 namespace na::overlay {
-// Reused from Astra's 9853a49, independently qualified on the 6f baseline.
+// Reused from the 9853a49, independently qualified on the 6f baseline.
 // Only our private completion bookkeeping is host work. The actual game
 // submission and subscriber callbacks stay outside these scopes.
 inline void BeforeGameSubmission(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) {

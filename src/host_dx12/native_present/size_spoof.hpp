@@ -1,4 +1,4 @@
-// Render-small/native-present, S1 (Astra). Game-facing geometry only.
+// Render-small/native-present, S1. Game-facing geometry only.
 // Desktop modes and the real HWND are never resized by these helpers.
 #pragma once
 #include <windows.h>

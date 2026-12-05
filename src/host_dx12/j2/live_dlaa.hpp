@@ -42,7 +42,7 @@ void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
 bool Paused();
 // The native DX11 route uses the same sharpening kernel with its own slots.
-bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
                       uint32_t slot, bool reversed, uint32_t depth_w = 0, uint32_t depth_h = 0); // depth size when it is not w x h (an upscaled frame)
@@ -52,9 +52,9 @@ void SetDebugView(int mode);
 // Run the shared sharpening pass after the game's successful DLSS evaluation.
 bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* output,
                               uint32_t width, uint32_t height, uint32_t strength);
-// Test hook: records the RCAS sharpening pass from `in` (NON_PIXEL_SHADER_RESOURCE)
+// Test hook: records the NeuralAlias Sharpening pass from `in` (NON_PIXEL_SHADER_RESOURCE)
 // into `out` (UNORDERED_ACCESS). percent 0 records nothing and returns false.
-bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
+bool RecordSharpeningForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt);
 // Test hook: compiles the render-small HUD passes (classify, dilate, composite); false + why.
 bool CompileHudShadersForTests(char* why, size_t why_size);
@@ -191,7 +191,7 @@ struct NativeBridgeStats {
     // Depth snapshots at scene-list Close (the late-bound and deferred routes need one).
     uint64_t snap_closes=0,snap_depth_unknown=0,snap_format=0,snap_no_slot=0,snap_taken=0;
     char steps[720]{};
-    // Sol bafa40a: deliveries confirmed at submission (first frame, current and
+    // the team bafa40a: deliveries confirmed at submission (first frame, current and
     // best consecutive run), producer-order refusals, deliveries whose target was
     // written again later in the same list, and every refusal reason with its count.
     uint64_t delivered=0,first_delivery_frame=0,streak=0,best_streak=0,order_refused=0,later_written=0;
@@ -219,7 +219,7 @@ void SetNativeTraceIntervalForTests(uint32_t presents, bool inspect_lighting = f
 bool StartVerifiedLightingArmForTests();
 // Quality stability gate: consecutive deliverable frames before DLSS is written (default 30).
 void SetQualityWarmupForTests(uint32_t frames);
-// P4-4 no-slider route (Astra's Layer2, contract agreed on COMMS 2026-11-01): an optional
+// P4-4 no-slider route (the Layer2, contract agreed on COMMS 2026-11-01): an optional
 // immutable logical -> physical snapshot. Discovery, the camera and every identity stay on the
 // LOGICAL scene colour/depth ids; J2 evaluates the provider's PHYSICAL (reduced) companions and
 // writes the full-size output. The provider's resources are private host-owned textures, not
@@ -308,8 +308,8 @@ struct Stats {
     uint64_t cuts = 0;            // camera cuts (history reset)
     uint64_t camera_offset = 0;   // byte offset of the camera matrix inside its constant block
     uint32_t later_passes = 0;
-    uint64_t sharpened_frames = 0; // RCAS applied to the DLAA result
-    uint64_t nis_frames = 0;       // Legacy log field; live sharpening is RCAS-only.
+    uint64_t sharpened_frames = 0; // sharpening applied to the DLAA result
+    uint64_t nis_frames = 0;       // Legacy log field; live sharpening is NeuralAlias Sharpening only.
     uint64_t jitter_writes = 0;   // J1: camera matrices replaced by jittered copies
     uint64_t velocity_candidates = 0, velocity_captured = 0, velocity_capture_unknown_state = 0; // game motion-buffer candidates at scene extent (captures)
     uint64_t camera_interlopers = 0, camera_interloper_picks = 0; // frames kept on the main camera / candidates skipped (a second camera in the slot)
@@ -392,13 +392,13 @@ struct Stats {
     uint32_t insertion_reads = 0, insertion_final = 0, insertion_writes = 0;
     uint64_t insertion_traces = 0, insertion_changes = 0;
     uint64_t inline_candidates = 0, inline_waited = 0, inline_recorded = 0, inline_frames = 0, inline_refused = 0;
-    // Why the inline trigger rejected a candidate (Astra: narrow matcher predicates).
+    // Why the inline trigger rejected a candidate (narrow matcher predicates).
     // Index = InlineReject; the frame's first rejection is also in insertion_last_miss.
     enum InlineReject : uint32_t { kRejNoLearned = 0, kRejResource, kRejWriter, kRejOccurrence, kRejTransition,
                                    kRejCandidate, kRejDestination, kRejPipeline, kRejPending, kRejCount };
     uint64_t inline_rejects[kRejCount] = {};
     uint32_t inline_frame_rejects = 0; // rejections in the last closed frame
-    // Placement profile (role classes; docs/PLACEMENT-DESIGN-RESPONSE.md, Opus's revision).
+    // Placement profile (role classes; construction/docs/PLACEMENT-DESIGN-RESPONSE.md, the revision).
     uint32_t profile_accepted = 0, profile_rejected = 0, profile_ambiguous = 0, profile_entries = 0;
     uint64_t profile_forgotten = 0; // learned patterns dropped because the table was full (0 in a healthy run)
     uint64_t class_matched = 0, class_pair_matched = 0, legacy_matched = 0; // inline recordings by trigger

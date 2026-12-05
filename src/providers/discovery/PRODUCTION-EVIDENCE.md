@@ -40,8 +40,8 @@ submission. H2 pass ordering alone cannot certify that end-of-submission bytes
 contain no HUD. Acquire an independently retained source version or add an
 explicitly reviewed pass-boundary mechanism; do not relabel final color.
 
-Claude owns the off-by-default read-only host activation/worker integration.
-Astra owns these consumers, fixture accuracy evidence and the Anno report.
+The team owns the off-by-default read-only host activation/worker integration.
+The team owns these consumers, fixture accuracy evidence and the Anno report.
 No game deployment or live activation is part of this checkpoint.
 
 ## Completion path for diagnostic confirmation
@@ -61,7 +61,7 @@ observed model, never a trusted DLSS input. The three APIs return explicit
 reasons/coverage and accept observable data rather than fixture-only truth.
 Unknown camera association and overwritten scene sources remain legitimate
 per-game unknowns to report. A5's fixed fixture-v2 acceptance measurement is in
-docs/A5-ACCEPTANCE.md; generic host acquisition accuracy is a separate metric.
+construction/docs/A5-ACCEPTANCE.md; generic host acquisition accuracy is a separate metric.
 
 ## REVIEW-2 corrections
 

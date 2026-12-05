@@ -3,7 +3,7 @@
 ## 2026-10-24 — reprojection evidence checkpoint
 
 Continued independent work while C8/C9 acquisition is pending. Own branch
-astra/a7-motion-discovery from main343a8f8. Added portable bilinear motion corroboration
+team/a7-motion-discovery from main343a8f8. Added portable bilinear motion corroboration
 with explicit jitter/scale, independent visibility, scoped adjacent-frame identity,
 strict per-pixel contradiction checks and no promotion on flat/static imagery.
 No host/core/ABI or game changes.

@@ -864,7 +864,7 @@ void own_stop(ID3D12Device* device)
 // family in use keeps rebuilding the picture. The switch itself then only attaches what is ready.
 //  - FSR 3.1 -> DLSS: NVIDIA's runtime is started there (RTX 5070 Ti, 2026-12-02: its start held the game's
 //    thread 1.5 s when done at the switch).
-//  - Both ways: the first feature of every view in use is made there too (same card, 2026-12-03, Astra's run of
+//  - Both ways: the first feature of every view in use is made there too (same card, 2026-12-03, the run of
 //    the switch fixture: DLSS's first feature held the switching frame 1.28 s, FSR 3.1's first one 485 ms).
 //  - DLSS -> FSR 3.1 KEEPS our NVIDIA runtime started (it holds no feature then), so the way back does not wait
 //    for NVIDIA's start again (same run: 7.2 to 7.4 s off the thread, longer than the fixture's 6 s).
@@ -1804,7 +1804,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     const uint32_t preset = key.preset;
     // Dynamic resolution: a smaller render size fits the view's existing feature.
     const Feature* cur = view.feature >= 0 ? &g.features[view.feature] : nullptr;
-    // ARGON-G2-001: create at the source's maximum render size, so dynamic
+    // REVIEW-G2-001: create at the source's maximum render size, so dynamic
     // resolution anywhere up to it keeps the same feature and history.
     const uint32_t create_w = key.w;
     const uint32_t create_h = key.h;

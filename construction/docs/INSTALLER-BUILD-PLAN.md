@@ -4,7 +4,7 @@ Written 2026-11-20, at Cort's request: "add to the documentation and description
 
 **Status: plan only. Nothing here is built, and nothing is to be built until Cort says go.**
 
-This page builds on the approved design, [INSTALLER-CAROUSEL-DESIGN.md](../../docs/INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and the installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](../../docs/BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). The build uses the approved Proposal 04 artwork carousel and includes Cort's GPU Detector and backend tabs. This page specifies the stack, game discovery, GPU checks, install transaction and build order.
+This page builds on the approved design, [INSTALLER-CAROUSEL-DESIGN.md](INSTALLER-CAROUSEL-DESIGN.md) (2026-10-29), and the installer audit, [BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md](BROAD-NATIVE-DLSS-INSTALLER-AUDIT-20261031.md) (finding F1). The build uses the approved Proposal 04 artwork carousel and includes Cort's GPU Detector and backend tabs. This page specifies the stack, game discovery, GPU checks, install transaction and build order.
 
 A picture version of this plan, with a moving carousel sketch, is linked from the pull request.
 
@@ -62,7 +62,7 @@ This is the same rule GameCheck already follows: unknown is not a pass.
 
 Why this one:
 
-1. **It reuses what Cort already approved.** The approved mockup is an HTML page and the Poise font already ships as web font files (`design/poise/fonts/*.woff2`). With a web-page window, the approved design becomes the real window instead of being redrawn from scratch in another toolkit.
+1. **It reuses what Cort already approved.** The approved mockup is an HTML page and the Poise font already ships as web font files (`construction/design/poise/fonts/*.woff2`). With a web-page window, the approved design becomes the real window instead of being redrawn from scratch in another toolkit.
 2. **Smoothness comes built in.** WebView2 is the Chromium engine that is already part of Windows 11. It moves and fades pictures on the graphics card, on its own track, separate from the program's other work. Tilted cards in depth, fading and blur are things it does natively. That is exactly what the carousel is.
 3. **It reuses the game-finding code the design already pointed to.** Tauri's working half is written in Rust, the same language as the MIT-licensed [DLSS5oneclick](https://github.com/faisalkindi/DLSS5oneclick) library and game-folder inspection named in the approved design. That code can be studied or adapted directly, with its notice kept.
 4. **Small and self-contained.** One program of roughly 10 MB. No runtime to install on Windows 11.
@@ -94,7 +94,7 @@ Licences below are as I know them today. **Each one is confirmed against the pro
 | Reading a game's exe (32 or 64-bit, which DirectX it asks for) | `goblin` or `pelite` | MIT | The same check `deploy-native11.ps1` already does for 32/64-bit, extended |
 | Reading the Windows registry | `winreg` | MIT | For GOG and other launchers |
 | Shrinking cover pictures for the cache | `image` | MIT or Apache-2.0 | |
-| Font | **Poise** (adapted from Jost) | SIL OFL 1.1 | Already in `design/poise/` |
+| Font | **Poise** (adapted from Jost) | SIL OFL 1.1 | Already in `construction/design/poise/` |
 
 ### Cover art and game facts: where they come from
 
@@ -143,9 +143,9 @@ The window has a built-in **smoothness log**. A test command spins the carousel 
 
 ## 3a. The approved look, written down (Proposal 04)
 
-The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a picture of it ("The top part is the UI. The bottom is an explanation") and said of an earlier plain sketch: "it doesn't look how i want it. [...] Light reflections of the game art." He preferred the look of Proposal 04. This section records that look in words and numbers so it survives. The picture is in the repo at [`design/installer/proposal-04.png`](../../design/installer/proposal-04.png) (added at Cort's word, 2026-11-20), with copies in the project's shared files and on Cort's PC in `Documents\NeuralAlias-Installer-Design-SAVED`.
+The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a picture of it ("The top part is the UI. The bottom is an explanation") and said of an earlier plain sketch: "it doesn't look how i want it. [...] Light reflections of the game art." He preferred the look of Proposal 04. This section records that look in words and numbers so it survives. The picture is in the repo at [`construction/design/installer/proposal-04.png`](../design/installer/proposal-04.png) (added at Cort's word, 2026-11-20), with copies in the project's shared files and on Cort's PC in `Documents\NeuralAlias-Installer-Design-SAVED`.
 
-![Proposal 04](../../design/installer/proposal-04.png) A working rebuild is on the picture page linked from the pull request.
+![Proposal 04](../design/installer/proposal-04.png) A working rebuild is on the picture page linked from the pull request.
 
 **Top to bottom**
 
@@ -156,10 +156,10 @@ The original mockup file was lost from Cort's PC. On 2026-11-20 Cort supplied a 
 5. The selected game's name in Poise Light, and a small line: "Saved library information · DX12".
 6. Two small square arrow buttons with a counter between them: "05 / 09".
 7. The Go bar: 300 px wide, centred.
-8. One box titled "Installation Options" holds the active tab’s three FSR 3 or four DLSS checkboxes. The selected count covers the active tab. See [the feature order and row treatments](../../docs/INSTALLER-CAROUSEL-DESIGN.md#backend-tabs-and-feature-selection).
+8. One box titled "Installation Options" holds the active tab’s three FSR 3 or four DLSS checkboxes. The selected count covers the active tab. See [the feature order and row treatments](INSTALLER-CAROUSEL-DESIGN.md#backend-tabs-and-feature-selection).
 9. Footer hairline with small notes.
 
-The first-run GPU Detector opens over this window and uses its existing palette. The [visual specification](../../docs/INSTALLER-CAROUSEL-DESIGN.md#first-launch--gpu-detector) shows the exact columns, sizing, strikethroughs and GPU selector.
+The first-run GPU Detector opens over this window and uses its existing palette. The [visual specification](INSTALLER-CAROUSEL-DESIGN.md#first-launch--gpu-detector) shows the exact columns, sizing, strikethroughs and GPU selector.
 
 **Colours** (sampled from the picture)
 
@@ -227,7 +227,7 @@ A change check keeps this fast: the scanner looks at a file's size and date firs
 The scanner covers what can be seen. What we have *learned* (route, final build, caveats) lives in one place in the repo, as data files, and travels with the installer:
 
 - **It is built from what already exists**, not typed again: `growth/cases/*.json` (game, route, API, provider), `growth/floors/`, GameCheck's results, and the "Final builds per game" table in MASTER-PLAN.md made machine-readable. The table stays the page people read; the data file is generated beside it.
-- **A game is matched to its catalog entry by launcher id and exe fingerprint, which are data.** Program code never contains a game's name. A check in CI, in the spirit of `scripts/check_variants.py`, fails the build if a game name or exe name appears in the installer's code.
+- **A game is matched to its catalog entry by launcher id and exe fingerprint, which are data.** Program code never contains a game's name. A check in CI, in the spirit of `construction/scripts/check_variants.py`, fails the build if a game name or exe name appears in the installer's code.
 - **A game with no catalog entry still works.** It shows what the scanner saw, a yellow "not tried yet", and installs as a first-contact run. That is Cort's generality test, built into the front door: a new game needs no new code and no new catalog entry to be tried.
 
 ### How the Go bar picks its colour
@@ -279,7 +279,7 @@ FSR 3 is cross-vendor. Use the same temporal upscaler eligibility for AA at nati
 | GeForce GTX 10/16 series | Baseline met | Needs explicit qualification |
 | Intel Arc, Intel UHD, Radeon iGPU or other unlisted adapter | Per-adapter API and FSR upscaler probe | Separate FG probe and explicit qualification |
 
-A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
+A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
 
 ### Decisions shown to the user
 
@@ -304,7 +304,7 @@ A baseline establishes eligibility for a probe. Require a feature-specific D3D/d
 
 | Button | What actually runs | Already exists? |
 |---|---|---|
-| **Go** | The install script's Deploy, with the game's folder, exe and label passed in | Yes: `tools/deploy-native11.ps1` already takes the game as a parameter ("the game is a parameter, never code"); `scripts/consolidated-install.ps1` does Install / Rollback / Status / Results / Validate |
+| **Go** | The install script's Deploy, with the game's folder, exe and label passed in | Yes: `construction/tools/deploy-native11.ps1` already takes the game as a parameter ("the game is a parameter, never code"); `construction/scripts/consolidated-install.ps1` does Install / Rollback / Status / Results / Validate |
 | **Uninstall** | Rollback | Yes |
 | **Save logs** | Results | Yes, the same folder GameCheck imports |
 | **Status on the card** | Reads the receipt the script wrote | Yes |
@@ -333,7 +333,7 @@ Each stage ends in something Cort can see or a log he can hand over. No stage st
 
 | Stage | What is built | Done when |
 |---|---|---|
-| **0. Settle the choices** | Nothing built. Cort says yes or no to Tauri plus a web-page window. The v4 mockup is put into the repo (see open items). Licences confirmed. The record and catalog fields are agreed. | Cort's go; mockup in `design/installer/`; one licence table |
+| **0. Settle the choices** | Nothing built. Cort says yes or no to Tauri plus a web-page window. The v4 mockup is put into the repo (see open items). Licences confirmed. The record and catalog fields are agreed. | Cort's go; mockup in `construction/design/installer/`; one licence table |
 | **1. One install script for any game** | The existing transactions folded into one script with the game as a parameter, a structured result line and backend/feature parameters (audit finding F1). No window. | For each game with a final build, the new script leaves the game folder identical to today's package, and uninstall restores it exactly. Checked by fingerprints in a log. Plus the four items of section 8a: automatic DirectX choice on every install, one set of safety checks, one home for receipts, and a game offering both DirectX 11 and 12 proven to work on each from one install. |
 | **2. The scanner, as a command with no window** | Finds games across the launchers and writes the records and a plain report. Enumerates Windows GPUs and probes capability on the worker. | On Cort's PC the report lists every installed game with the right folder, every game exe in it, 32/64-bit, DirectX candidates and DLSS/Frame Gen files, flags a game found twice or in a folder that no longer exists, and says why for anything it skipped. The no-game-names check passes in CI. |
 | **3. The carousel, looking only** | The window with real covers, the approved layout, arrows, drag, keys and type-to-find (section 8b), plus the first-launch GPU popup and backend tabs. Go does nothing yet. | The smoothness log from a 100-game spin on Cort's monitor shows **no late frames**, and Cort, seeing it, says it is smooth and matches the mockup. |
@@ -350,7 +350,7 @@ Stages 1 and 2 need no window and help today's test packages by themselves, so t
 
 ## 7. Open items
 
-1. **The original Proposal 04 file is still missing** from `Documents\NeuralAlias-Installer-Proposal-v4\` on Cort's PC (checked 2026-11-20) and was never in the repo. Cort supplied a picture of it the same day; section 3a records the look from that picture. **If the HTML file turns up, commit it to `design/installer/`** so Stage 3 can start from it instead of a rebuild.
+1. **The original Proposal 04 file is still missing** from `Documents\NeuralAlias-Installer-Proposal-v4\` on Cort's PC (checked 2026-11-20) and was never in the repo. Cort supplied a picture of it the same day; section 3a records the look from that picture. **If the HTML file turns up, commit it to `construction/design/installer/`** so Stage 3 can start from it instead of a rebuild.
 2. **Stack choice** is Cort's: Tauri plus web page (recommended) or the C++ fallback.
 3. **Wraparound at the ends**, checkbox defaults and exact timing stay Cort's calls on seeing Stage 3, as the approved design left them.
 4. **Sharing beyond Cort's PC** raises two questions that do not block building: where the NVIDIA DLSS file comes from on someone else's PC, and signing the program so Windows does not warn. Both wait until a public release is on the table.
@@ -393,7 +393,7 @@ Proposals for Cort, since the look is his. None changes Proposal 04's layout. Co
 
 ## 9. The glass installer: Cort's decisions, 2026-11-26 to 2026-12-03
 
-Still plan only; the installer is parked. Where this section and anything above differ, **this section wins**. The mockups and pictures are in [`design/installer/glass/`](../../design/installer/glass/): open `installer-latest.html` in a browser (works offline). Earlier steps are kept beside it: `installer-glass-match-20261202.html` and `installer-webview2-20261126.html`.
+Still plan only; the installer is parked. Where this section and anything above differ, **this section wins**. The mockups and pictures are in [`construction/design/installer/glass/`](../design/installer/glass/): open `installer-latest.html` in a browser (works offline). Earlier steps are kept beside it: `installer-glass-match-20261202.html` and `installer-webview2-20261126.html`.
 
 **Look (decided)**
 - WebView2 window, frameless, Poise everywhere, the light 26 px NeuralAlias wordmark, nothing under about 14.5 px.

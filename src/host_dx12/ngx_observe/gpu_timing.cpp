@@ -1,5 +1,5 @@
 // C4 (2026-10) rewrite of the A23 GPU timer. Fixes R-001 and, after Gate 1,
-// Astra's R-202 (a GPU-written ticket orders GPU writes but cannot order the
+// the R-202 (a GPU-written ticket orders GPU writes but cannot order the
 // CPU's earlier reads of the same mapped memory, so old stamps could be
 // accepted with a new ticket). The protocol is now fence-based:
 //

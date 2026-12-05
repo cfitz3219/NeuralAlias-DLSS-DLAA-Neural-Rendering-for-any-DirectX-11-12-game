@@ -1,6 +1,6 @@
 #pragma once
 // J2 placement: role classes and the learned per-game consumer profile.
-// Design: docs/PLACEMENT-DESIGN-RESPONSE.md (Opus's revision after Astra's response).
+// Design: construction/docs/PLACEMENT-DESIGN-RESPONSE.md (the revision after the response).
 //
 //  * A consumer of the selected scene colour is recognised by its ROLE CLASS: operation
 //    kind, structural root-signature hash, destination size class relative to the scene,
@@ -10,7 +10,7 @@
 //    RT->read barriers of the colour (LabelFrame). Scene construction CONTINUES after a
 //    point when a draw into the colour follows (with or without a depth attachment) before
 //    the image has been copied onward; clears/copies into the colour, and anything after a
-//    copy onward, are reuse of the texture (Astra's copy-then-clear case).
+//    copy onward, are reuse of the texture (the copy-then-clear case).
 //  * The profile accepts a class after kAcceptHits post-entry observations with no
 //    temporary one. A class seen in both roles is ambiguous and is accepted only together
 //    with the producer (pipeline of the preceding scene write) that distinguishes it.

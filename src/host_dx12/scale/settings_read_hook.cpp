@@ -204,7 +204,7 @@ std::wstring final_path(HANDLE h, const std::wstring& fallback)
     return fin;
 }
 // The tracked entry still names the same file: handle values are reused after CloseHandle, and
-// a same-named file in another folder is a different file (Astra 2026-11-01).
+// a same-named file in another folder is a different file (the team 2026-11-01).
 bool still_same(HANDLE h, const Tracked& t)
 {
     DWORD v = 0;
@@ -581,7 +581,7 @@ LONG NTAPI nt_section(PHANDLE sec, ACCESS_MASK access, PVOID oa, PLARGE_INTEGER 
                   static_cast<unsigned long>(st));
     log_line(line);
     // Only sections we changed are followed: a writable (save) mapping keeps its shared pages, so
-    // the game's own save still reaches the file (Astra 2026-11-02, reproduced).
+    // the game's own save still reaches the file (the team 2026-11-02, reproduced).
     if (st == 0 && sec && *sec && (substituted || writecopy)) {
         if (g_sections.size() >= 16) g_sections.erase(g_sections.begin());
         g_sections.push_back({*sec, path, v, i, writecopy, substituted});
@@ -670,7 +670,7 @@ LONG NTAPI nt_write(HANDLE h, HANDLE ev, PVOID apc, PVOID ctx, IoSb* io, PVOID b
             const auto p = g_patched.find(it->second.path);
             if (p != g_patched.end() && it->second.overlapped) {
                 // Asynchronous save: the bytes must stay valid until completion, which a temporary
-                // here would not. Forwarded untouched (Astra 2026-11-01); logged once.
+                // here would not. Forwarded untouched (the team 2026-11-01); logged once.
                 if (!p->second.async_logged) {
                     p->second.async_logged = true;
                     char line[400];

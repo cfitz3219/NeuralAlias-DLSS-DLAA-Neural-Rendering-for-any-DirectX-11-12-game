@@ -75,7 +75,7 @@ bool ReprojectPixel(const Tier2Input& t2, uint32_t width, uint32_t height, uint3
     if (!std::isfinite(depth) || depth < 0.0f || depth > 1.0f) return false;
     // Sky / no geometry (the clear value): reproject a point just inside the far
     // plane instead of giving up, so camera ROTATION moves the sky correctly
-    // (translation barely moves something that far). Argon P4-4.
+    // (translation barely moves something that far). The team P4-4.
     if (depth == t2.depth_clear) depth = t2.depth_clear == 0.0f ? kSkyDepthReversed : kSkyDepth;
     if (!finite2(t2.jitter_current_px[0], t2.jitter_current_px[1])) return false;
     // The raster sample at this pixel center was taken under the current

@@ -217,7 +217,7 @@ void solve(uint gi : SV_GroupIndex) {
     u_fix.Store(16 * 4, accept && photo == 0 ? 1u : 0u);
 }
 
-// Image check on the held-out cells (Astra 2026-11-04: image-domain, held-out, same pair; a big
+// Image check on the held-out cells (the team 2026-11-04: image-domain, held-out, same pair; a big
 // moving foreground must not become the camera). Per cell: mean |luma| difference over 5x5
 // between the current image at q and the previous image at q + v for v = the fitted vector and
 // v = each camera hypothesis (camera, camera + dj). Counted per 3x3 screen region.
