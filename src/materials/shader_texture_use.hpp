@@ -8,7 +8,7 @@
 // larger map differently. Those slots keep the game's own texture, and the mnemonic is the reason.
 //
 // Not seen from here: a texture's size handed to the shader in a constant buffer. That is a known
-// limit of this check, stated in docs/VARIANTS.md with the variant that uses it.
+// limit of this check, stated in construction/docs/VARIANTS.md with the variant that uses it.
 #pragma once
 
 #include <bitset>

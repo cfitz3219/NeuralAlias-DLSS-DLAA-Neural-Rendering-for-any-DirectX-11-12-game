@@ -1,5 +1,5 @@
 /* NeuralAlias desktop installer window.
-   The look and the behaviour come from design/installer/glass/installer-latest.html. What differs from that page:
+   The look and the behaviour come from construction/design/installer/glass/installer-latest.html. What differs from that page:
    the library, covers, graphics card, install state and every result come from the program (installer/app),
    and Install / Uninstall run the real install step. Nothing here is made up: without the program behind it the
    window stays on its first screen. */

@@ -1,5 +1,5 @@
 // The programs of flow_shaders.hpp, by name: one list for the build step that compiles them
-// (tools/flow_shader_gen.cpp), for compute_flow, which uses the result, and for the compile test.
+// (construction/tools/flow_shader_gen.cpp), for compute_flow, which uses the result, and for the compile test.
 //
 // Why they are compiled when the program is BUILT: compiling them from their text took 2 to 6 s the
 // first time a run needed them (Cort's PC, 2026-12-03: the first motion working set of all 77 test

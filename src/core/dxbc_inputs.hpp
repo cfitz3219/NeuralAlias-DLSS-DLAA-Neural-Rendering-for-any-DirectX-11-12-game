@@ -4,7 +4,7 @@
 // The shader's description data is not needed, so this also works on shaders whose description was
 // stripped before the game shipped.
 //
-// Pure logic, no graphics calls: tests/cpu/dxbc_inputs_test.cpp.
+// Pure logic, no graphics calls: construction/tests/cpu/dxbc_inputs_test.cpp.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>

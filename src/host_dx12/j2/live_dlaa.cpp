@@ -319,7 +319,7 @@ struct State {
     uint64_t route_prev_late = 0, route_prev_post_scene = 0, route_prev_no_camera = 0, route_prev_no_state = 0;
     uint32_t route_gen_applied = 0;
     bool dlss_ready = false;
-    // Placement profile (docs/PLACEMENT-DESIGN-RESPONSE.md): role classes of the scene
+    // Placement profile (construction/docs/PLACEMENT-DESIGN-RESPONSE.md): role classes of the scene
     // colour's consumers, learned from SUBMITTED frames; the inline trigger fires at an
     // accepted class, else the boundary matcher decides as before.
     na::j2::ConsumerProfile profile;
@@ -328,7 +328,7 @@ struct State {
     SceneInput waiting_scene;
     SceneInput native_scene;
     DeferredNativeScale native_deferred;
-    // Astra audit (docs/SE5-FABLE-STABILITY-REVIEW-20261107.md, item 1): the recent scene
+    // Astra audit (construction/docs/SE5-STABILITY-REVIEW-20261107.md, item 1): the recent scene
     // producers, retained until consumed or retired, so a consumer picks the compatible one by
     // actual GPU order instead of the single newest Close (SE5 closes three scene lists per
     // frame; a later unrelated Close must not discard the right producer). Bounded.

@@ -81,7 +81,7 @@ inline Matrix TransposeMatrix(const Matrix& m) {
 // p_prev = p_cur * InvVPcur * VPprev). Uploading InvVPcur and VPprev separately
 // as floats and chaining them per pixel through large world coordinates loses
 // precision: Anno's still camera produced ~0.09 px of false motion, which DLAA
-// accumulated into a persistent blur (Astra, docs/ANNO-BLUR-DIAGNOSIS.md).
+// accumulated into a persistent blur (Astra, construction/docs/ANNO-BLUR-DIAGNOSIS.md).
 // Composed first, a still camera gives exactly identity.
 inline Matrix ComposeReprojectionRow(const Matrix& inv_view_proj_current_row, const Matrix& view_proj_previous_row) {
     Matrix m{};

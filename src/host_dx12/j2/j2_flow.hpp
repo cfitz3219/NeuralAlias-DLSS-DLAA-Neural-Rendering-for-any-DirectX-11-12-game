@@ -1,5 +1,5 @@
 // P4-0b: moving-object motion for J2 (live DLAA) from NVIDIA hardware optical
-// flow, on the between-lists route only (plan: docs/P4-0B-OPTICAL-FLOW-PLAN-20261031.md,
+// flow, on the between-lists route only (plan: construction/docs/P4-0B-OPTICAL-FLOW-PLAN-20261031.md,
 // rev 2 with Astra/Sol's corrections, COMMS 6a15578).
 //
 // One frame, in GPU order on J2's queue:

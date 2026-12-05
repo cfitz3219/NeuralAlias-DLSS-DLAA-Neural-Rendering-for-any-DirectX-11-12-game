@@ -133,7 +133,7 @@ jobs:
           $stub = Get-ChildItem build -Recurse -Filter sl_interposer_real.dll | Select-Object -First 1
           Write-Output "::notice::deploy test inputs: proxy=$($proxy.FullName) stub=$($stub.FullName)"
           # Separate process: an exception inside the test can't kill this step before it is reported.
-          pwsh -NoProfile -File ./scripts/tests/deploy-sl-proxy.tests.ps1 -Proxy "$($proxy.FullName)" -Stub "$($stub.FullName)" *> deploy-log.txt
+          pwsh -NoProfile -File ./construction/scripts/tests/deploy-sl-proxy.tests.ps1 -Proxy "$($proxy.FullName)" -Stub "$($stub.FullName)" *> deploy-log.txt
           $code = $LASTEXITCODE
           Get-Content deploy-log.txt
           $fails = Select-String -Path deploy-log.txt -Pattern '^FAIL '
@@ -331,6 +331,6 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
       - name: Variants register
-        run: python3 scripts/check_variants.py
+        run: python3 construction/scripts/check_variants.py
       - name: Replay check self-test
-        run: python3 scripts/score_run.py --self-test
+        run: python3 construction/scripts/score_run.py --self-test

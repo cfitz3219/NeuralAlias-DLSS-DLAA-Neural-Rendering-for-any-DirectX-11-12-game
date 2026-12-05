@@ -22,7 +22,7 @@
 // Until one is proven nothing is assumed: the caller reports why and does not guess. The depth
 // values themselves are never touched (raw z/w goes on as the game wrote it).
 //
-// Portable C++17 (Linux-tested, tests/cpu/depth_direction_test.cpp). One rule for both hosts: the
+// Portable C++17 (Linux-tested, construction/tests/cpu/depth_direction_test.cpp). One rule for both hosts: the
 // DX11 provider fills it from its draw events (immediate order is execution order there). The DX12
 // host (j2/live_dlaa.cpp) fills it from the facts each recording keeps (observe/producers.hpp
 // DepthWriteEvidence), and only for the recordings the queue is really given, in that order

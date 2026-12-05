@@ -156,7 +156,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 )" R"(
 // ---- Measured total motion, no camera. core/total_motion.hpp is this program on the CPU (the
-// fixtures in tests/cpu/total_motion_test.cpp run on it); the two are kept in step by hand: same
+// fixtures in construction/tests/cpu/total_motion_test.cpp run on it); the two are kept in step by hand: same
 // samples, same order of decisions, same constants. None of the residual gates above are used and
 // the looseness slider does not reach it.
 //  - The block search's whole-pixel vector, zero included, is a hypothesis. Each hypothesis is

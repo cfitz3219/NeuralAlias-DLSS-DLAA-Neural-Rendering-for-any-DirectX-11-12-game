@@ -61,7 +61,7 @@ observed model, never a trusted DLSS input. The three APIs return explicit
 reasons/coverage and accept observable data rather than fixture-only truth.
 Unknown camera association and overwritten scene sources remain legitimate
 per-game unknowns to report. A5's fixed fixture-v2 acceptance measurement is in
-docs/A5-ACCEPTANCE.md; generic host acquisition accuracy is a separate metric.
+construction/docs/A5-ACCEPTANCE.md; generic host acquisition accuracy is a separate metric.
 
 ## REVIEW-2 corrections
 

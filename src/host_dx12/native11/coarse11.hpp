@@ -1,7 +1,7 @@
 #pragma once
 // Coarse shading on D3D11 (the fold's shading saving, core/fold_shading.hpp, on the native DX11 route).
 // D3D11 has no shading rate of its own; NVIDIA's driver interface (NVAPI) offers the same hardware
-// feature for D3D11 on its cards. Measured on an RTX 5070 Ti (tests/host/vrs11_test.cpp):
+// feature for D3D11 on its cards. Measured on an RTX 5070 Ti (construction/tests/host/vrs11_test.cpp):
 //  - set on a context, it applies to every following draw until switched off: the game's
 //    RSSetViewports, ClearState and render-target changes do not clear it, so it is switched off
 //    explicitly before every draw that is not a scene draw;

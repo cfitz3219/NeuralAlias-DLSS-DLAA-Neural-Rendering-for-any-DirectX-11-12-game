@@ -9,7 +9,7 @@
 //
 // Drawn: coloured and textured triangles, 2D/3D transforms, scissor, the linear, radial and
 // conic gradient decorators, and `decorator: shader(frost)`: the game's picture, blurred, behind
-// the element (frosted glass). Not drawn (the menu document does not use them; tools/glass-preview
+// the element (frosted glass). Not drawn (the menu document does not use them; construction/tools/glass-preview
 // counts what it uses): clip masks, layers, filters.
 //
 // Frosted glass: Begin is given the game's picture (the render target itself, or a copy of it when

@@ -289,7 +289,7 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
     return r;
 }
 
-// Which HUD-free variant a traced frame supports (docs/VARIANTS.md names): the separate sheet re-drawn first, else the
+// Which HUD-free variant a traced frame supports (construction/docs/VARIANTS.md names): the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
 enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
 inline const char* HudVariantName(HudVariant v)

@@ -31,7 +31,7 @@
 // scale s starts wide and halves down to robust_px. Its pull on the fit falls as 1 / r^3: something
 // moving by itself across a corner of the screen, where a sample has the most leverage, lets go of
 // the fit. The plain 1 / (1 + r^2 / s^2) keeps a pull of 1 / r and was still bent by it after forty
-// steps (tests/cpu/screen_motion_test.cpp, the vehicle case).
+// steps (construction/tests/cpu/screen_motion_test.cpp, the vehicle case).
 // Things that move by themselves are down-weighted and keep their own measured vectors later.
 // The model is used only when enough samples agree with it. It is never asked about a depth nearer
 // than the nearest sample that agrees: beyond that it has no evidence, and the parallax terms would
@@ -123,7 +123,7 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // artist chose is not one. Any two layers are a camera's movement as far as two pictures can tell
 // (a walk sideways and a turn), so the fit settles on two of them, and a place nobody could measure
 // (the sky above them) is handed that camera's turn: 9 px under layers scrolling at 2, 5 and 14
-// (tests/cpu/screen_motion_test.cpp). The fit is valid by every count of its own.
+// (construction/tests/cpu/screen_motion_test.cpp). The fit is valid by every count of its own.
 //
 // What shows it is the third layer: a whole region of the picture, measured, moving together, and
 // not where the fit says. The picture's regions are the tiles of "Things that move by themselves"

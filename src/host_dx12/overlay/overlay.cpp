@@ -278,7 +278,7 @@ CreateForHwndFn g_orig_create_for_hwnd = nullptr;
 CreateForCoreWindowFn g_orig_create_for_core_window = nullptr;
 CreateForCompositionFn g_orig_create_for_composition = nullptr;
 
-// Render-small (S1 integration, docs/NATIVE-PRESENT-SIZING.md): the REAL chain is always created at
+// Render-small (S1 integration, construction/docs/NATIVE-PRESENT-SIZING.md): the REAL chain is always created at
 // the window's physical size. A game that already learned the advertised render size and passes it
 // back gets the physical size instead (else the presenter would scale an already small chain again).
 // The presenter's rounding (presenter.cpp ensure_proxies_locked): round(real * scale), full size
@@ -2387,7 +2387,7 @@ void nudge_restore(HWND hwnd)
 
 // Every message the GAME's window procedure receives, after our own input handling.
 // Render-small: a posted live-size request becomes the game's virtual WM_SIZE, and mouse
-// coordinates are mapped once into the game's render-size client (docs/NATIVE-PRESENT-SIZING.md).
+// coordinates are mapped once into the game's render-size client (construction/docs/NATIVE-PRESENT-SIZING.md).
 LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (na::j2::RenderSmall()) {
