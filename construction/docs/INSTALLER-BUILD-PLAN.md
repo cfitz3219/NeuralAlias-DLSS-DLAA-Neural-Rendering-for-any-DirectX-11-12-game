@@ -279,7 +279,7 @@ FSR 3 is cross-vendor. Use the same temporal upscaler eligibility for AA at nati
 | GeForce GTX 10/16 series | Baseline met | Needs explicit qualification |
 | Intel Arc, Intel UHD, Radeon iGPU or other unlisted adapter | Per-adapter API and FSR upscaler probe | Separate FG probe and explicit qualification |
 
-A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See [WORKLOG](../WORKLOG.md#november-29-pacific---plan-the-desktop-installer-gpu-detector).
+A baseline establishes eligibility for a probe. Require a feature-specific D3D/device/SDK result from the shipped backend for enablement, including FSR API and shader support on that adapter. The 2026-11-27 hardware fixture ran FSR 3.1.4 Native AA and upscaling on Cort's UHD 770. That evidence allows a test target. Frame Generation, the shipping installer build, live title support and playable performance on that iGPU each require their own evidence. See the team WORKLOG (private team records).
 
 ### Decisions shown to the user
 

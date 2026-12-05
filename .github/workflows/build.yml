@@ -240,7 +240,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch public NVIDIA headers (never committed; COLLABORATION.md rule 5)
+      - name: Fetch public NVIDIA headers (never committed; team rule)
         shell: pwsh
         run: |
           # DLSS/NGX SDK headers from github.com/NVIDIA/DLSS (pinned tag) and
