@@ -42,7 +42,7 @@ void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
 bool Paused();
 // The native DX11 route uses the same sharpening kernel with its own slots.
-bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
                       uint32_t slot, bool reversed, uint32_t depth_w = 0, uint32_t depth_h = 0); // depth size when it is not w x h (an upscaled frame)
@@ -52,9 +52,9 @@ void SetDebugView(int mode);
 // Run the shared sharpening pass after the game's successful DLSS evaluation.
 bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* output,
                               uint32_t width, uint32_t height, uint32_t strength);
-// Test hook: records the RCAS sharpening pass from `in` (NON_PIXEL_SHADER_RESOURCE)
+// Test hook: records the NeuralAlias Sharpening pass from `in` (NON_PIXEL_SHADER_RESOURCE)
 // into `out` (UNORDERED_ACCESS). percent 0 records nothing and returns false.
-bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
+bool RecordSharpeningForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt);
 // Test hook: compiles the render-small HUD passes (classify, dilate, composite); false + why.
 bool CompileHudShadersForTests(char* why, size_t why_size);
@@ -308,8 +308,8 @@ struct Stats {
     uint64_t cuts = 0;            // camera cuts (history reset)
     uint64_t camera_offset = 0;   // byte offset of the camera matrix inside its constant block
     uint32_t later_passes = 0;
-    uint64_t sharpened_frames = 0; // RCAS applied to the DLAA result
-    uint64_t nis_frames = 0;       // Legacy log field; live sharpening is RCAS-only.
+    uint64_t sharpened_frames = 0; // sharpening applied to the DLAA result
+    uint64_t nis_frames = 0;       // Legacy log field; live sharpening is NeuralAlias Sharpening only.
     uint64_t jitter_writes = 0;   // J1: camera matrices replaced by jittered copies
     uint64_t velocity_candidates = 0, velocity_captured = 0, velocity_capture_unknown_state = 0; // game motion-buffer candidates at scene extent (captures)
     uint64_t camera_interlopers = 0, camera_interloper_picks = 0; // frames kept on the main camera / candidates skipped (a second camera in the slot)

@@ -241,7 +241,7 @@ struct State {
     // Our textures (render size == output size: DLAA).
     ComPtr<ID3D12Resource> depth32, motion, provenance, output;
     ComPtr<ID3D12Resource> color_in; // plain copy of the scene colour's first slice / mip (DLSS input)
-    ComPtr<ID3D12Resource> sharp;    // RCAS output (when sharpening is on)
+    ComPtr<ID3D12Resource> sharp;    // NeuralAlias Sharpening output (when sharpening is on)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
@@ -2661,26 +2661,22 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
     return true;
 }
 
-// ---- Sharpening: RCAS (Robust Contrast-Adaptive Sharpening) ------------------
-// AMD FidelityFX Super Resolution 1 "RCAS" (ffx_fsr1.h, MIT licence, (c) Advanced
-// Micro Devices): a 5-tap cross with contrast-dependent clipping limiters
-// (not a guarantee against edge halos), with its noise detection
-// (FSR_RCAS_DENOISE) so flat noisy areas are not amplified. Runs on the DLAA
-// result before the game's tonemap and HUD, in a Reinhard-compressed copy of the
-// HDR values (RCAS expects 0..1), expanded back afterwards. 100 is RCAS at full strength
-// (0 stops); 0 skips the pass. The displayed slider tops out at 150 shader units (2.6x base detail gain).
-struct RcasPass {
+// ---- NeuralAlias Sharpening -----------------------------------------------------
+// Runs on the DLAA result before the game's tonemap and HUD, in a Reinhard-compressed copy
+// of the HDR values (the shader works in 0..1), expanded back afterwards. 0 skips the pass.
+// The displayed slider tops out at 150 shader units (2.6x base detail gain).
+struct SharpenPass {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
     ComPtr<ID3D12DescriptorHeap> heap;
     UINT inc = 0;
     bool tried = false, ok = false;
-} g_rcas;
-// The RCAS pass names remain as internal host entry points for both render paths.
-constexpr char kRcasHlsl[] =
-#include "rcas_edge_shader.inc"
+} g_sharpen;
+// The sharpening pass entry points serve both render paths.
+constexpr char kSharpenHlsl[] =
+#include "sharpen_edge_shader.inc"
 ;
-bool rcas_init(ID3D12Device* device, RcasPass& pass)
+bool sharpen_init(ID3D12Device* device, SharpenPass& pass)
 {
     if (pass.tried) return pass.ok;
     pass.tried = true;
@@ -2708,7 +2704,7 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
         return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    if (FAILED(D3DCompile(kRcasHlsl, sizeof(kRcasHlsl) - 1, "j2_rcas.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
+    if (FAILED(D3DCompile(kSharpenHlsl, sizeof(kSharpenHlsl) - 1, "j2_sharpen.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass.root.Get();
@@ -2724,11 +2720,11 @@ bool rcas_init(ID3D12Device* device, RcasPass& pass)
 }
 // NeuralAlias sharpening from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
 // depth: optional R32_FLOAT dw x dh, NON_PIXEL_SHADER_RESOURCE (same picture, any size).
-bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
-                   DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, RcasPass& pass = g_rcas)
+bool sharpen_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
+                   DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, SharpenPass& pass = g_sharpen)
 {
     if (!device) device = g.device.Get();
-    if (!device || !percent || !in || !out || slot >= 2 * kRing || !rcas_init(device, pass)) return false;
+    if (!device || !percent || !in || !out || slot >= 2 * kRing || !sharpen_init(device, pass)) return false;
     if (!depth || !dw || !dh) depth = nullptr;
     const UINT base = slot * 3;
     auto cpu = [&](UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE c = pass.heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += SIZE_T(base + i) * pass.inc; return c; };
@@ -2751,14 +2747,14 @@ bool rcas_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resou
     l->SetComputeRootSignature(pass.root.Get());
     l->SetPipelineState(pass.pso.Get());
     l->SetComputeRootDescriptorTable(0, gh);
-    const uint32_t pc = (std::min)(percent, na::settings::kMaxRcasStrength);
+    const uint32_t pc = (std::min)(percent, na::settings::kMaxSharpenStrength);
     const float halo_opening = pc > 100 ? static_cast<float>(pc - 100) / 100.0f : 0.0f;
-    const float color_strength = static_cast<float>(pc) / na::settings::kMaxRcasStrength;
+    const float color_strength = static_cast<float>(pc) / na::settings::kMaxSharpenStrength;
     const auto detail_strength = na::settings::ClarityDetailStrength(pc);
     const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
     const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f)
                             * (1.0f + 0.30f * upper * upper);
-    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxRcasStrength;
+    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxSharpenStrength;
     const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
                        fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
     float max_output = D3D12_FLOAT32_MAX;
@@ -3018,10 +3014,10 @@ void fold_advance(bool running)
             na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
 }
-// Retained for the standalone NIS test helper; the live slider uses RCAS only.
-bool rcas_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
+// Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
+bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
 {
-    return g.sharp && rcas_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, g.depth32.Get(), g.rw, g.rh, g.stats.depth_reversed);
+    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, g.depth32.Get(), g.rw, g.rh, g.stats.depth_reversed);
 }
 
 bool ensure_device(ID3D12CommandQueue* q)
@@ -6374,12 +6370,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
             debug_record(l, dv, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
-        } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::RcasStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
-            // RCAS: output -> sharp, then back into output so the write-back path is unchanged.
+        } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
+            // Sharpening: output -> sharp, then back into output so the write-back path is unchanged.
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             flush(l, b);
-            if (rcas_record(l, pct, cf)) {
+            if (sharpen_record(l, pct, cf)) {
                 recorded(Tool::Sharpen);
                 b.push_back(uav_barrier(g.sharp.Get()));
                 add(b, g.sharp.Get(), UAV, SRC);
@@ -8086,7 +8082,7 @@ struct SmallRing {
     ComPtr<ID3D12DescriptorHeap> heap; // kRing x (SRV, UAV)
     UINT inc = 0;
     bool tried = false, ok = false;
-    ComPtr<ID3D12Resource> sharp; // RCAS target at output size (UNORDERED_ACCESS between uses)
+    ComPtr<ID3D12Resource> sharp; // sharpening target at output size (UNORDERED_ACCESS between uses)
     uint32_t sharp_w = 0, sharp_h = 0;
     DXGI_FORMAT sharp_f = DXGI_FORMAT_UNKNOWN;
     // HUD separation (render-small): which pixels are the game's HUD, kept out of DLSS and
@@ -8251,7 +8247,7 @@ void dilate(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0) stats.InterlockedAdd(48u + cur * 8u, gs_still);
 }
-// Output size: t0 the DLSS (+RCAS) picture, t1 the NIS-upscaled frame, t2 the mask; u0 result.
+// Output size: t0 the DLSS (+sharpening) picture, t1 the NIS-upscaled frame, t2 the mask; u0 result.
 [numthreads(8, 8, 1)]
 void composite(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ow || id.y >= oh) return;
@@ -8262,7 +8258,7 @@ void composite(uint3 id : SV_DispatchThreadID) {
     if (flags & 1u) o = lerp(o, float3(1, 0, 1), 0.5 * m);
     u0[id.xy] = float4(o, s.a);
 }
-// Native HUD (native_hud.hpp): t0 the DLSS (+RCAS) picture, t1 the HUD drawn over black, t2 the
+// Native HUD (native_hud.hpp): t0 the DLSS (+sharpening) picture, t1 the HUD drawn over black, t2 the
 // HUD drawn over grey (asfloat(p1), as read through t1/t2), all output size; u0 result.
 // Per channel the game's blending is out = a + dst * b: a = t1, b = (t2 - t1) / grey.
 // flags: 1 = tint where there is HUD, 4 = the HUD was drawn through an sRGB view (blend in
@@ -8461,7 +8457,7 @@ void hud_pass(ID3D12GraphicsCommandList* l, int pass, uint32_t slot, ID3D12Resou
     l->SetComputeRoot32BitConstants(1, 8, k, 0);
     l->Dispatch(gx, gy, 1);
 }
-// The RCAS target for the upscaled picture, (re)made when the output size or format changes.
+// The sharpening target for the upscaled picture, (re)made when the output size or format changes.
 bool small_sharp_target(uint32_t w, uint32_t h, DXGI_FORMAT f)
 {
     if (g_small.sharp && g_small.sharp_w == w && g_small.sharp_h == h && g_small.sharp_f == f) return true;
@@ -8479,7 +8475,7 @@ bool small_sharp_target(uint32_t w, uint32_t h, DXGI_FORMAT f)
     if (FAILED(g_small.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                                        IID_PPV_ARGS(&g_small.sharp))))
         return false;
-    g_small.sharp->SetName(L"NeuralAlias render-small RCAS");
+    g_small.sharp->SetName(L"NeuralAlias render-small sharpening");
     g_small.sharp_w = w; g_small.sharp_h = h; g_small.sharp_f = f;
     return true;
 }
@@ -9211,10 +9207,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         } else if (dlss) {
             g.small_last = d.frame;
             g.small_ow = ow; g.small_oh = oh; g.small_rw = rw; g.small_rh = rh;
-            // After DLSS: RCAS on the picture, then the HUD from
+            // After DLSS: sharpening on the picture, then the HUD from
             // NIS over it where the mask says HUD. The picture moves between `out` and `sharp`
             // (`cur`); it ends in `out`, UNORDERED_ACCESS, as DLSS left it.
-            const uint32_t pct = na::settings::RcasStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+            const uint32_t pct = na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed));
             const bool have_sharp = (pct || hud_mask || hud_layer) && small_sharp_target(ow, oh, of);
             ID3D12Resource* sharp = g_small.sharp.Get();
             ID3D12Resource* cur = out;
@@ -9224,7 +9220,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 add(b, out, UAV, NPSR);
                 out_state = NPSR;
                 flush(l, b);
-                if (rcas_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, g.depth32.Get(), rw, rh, d.reversed)) {
+                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, g.depth32.Get(), rw, rh, d.reversed)) {
                     b.push_back(uav_barrier(sharp));
                     cur = sharp;
                     ++g.stats.small_sharpened;
@@ -9912,21 +9908,21 @@ void SetPaused(bool paused)
     na::native11::SetEvaluationPaused(paused || !g.enabled.load());
 }
 bool Paused() { return g.paused.load(); }
-bool RecordNativeRcas(ID3D12Device* device, ID3D12GraphicsCommandList* list,
+bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
                       uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
                       uint32_t slot, bool reversed, uint32_t depth_w, uint32_t depth_h)
 {
     // This route is exclusive with translated J2. Its caller serializes
     // recording and retires a slot before replacing its descriptors.
-    static auto* pass = new RcasPass;
-    return rcas_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
+    static auto* pass = new SharpenPass;
+    return sharpen_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
 }
 namespace {
 struct GameSharpening {
     ComPtr<ID3D12Device> device;
     D3D12_RESOURCE_DESC desc{};
-    RcasPass pass;
+    SharpenPass pass;
     struct Slot {
         ComPtr<ID3D12Resource> scratch;
         na::nr::native::RecordingLease use;
@@ -9976,7 +9972,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT support{next->desc.Format};
                 if (FAILED(next->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
                     !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) return false;
-                if (!rcas_init(next->device.Get(), next->pass)) return false;
+                if (!sharpen_init(next->device.Get(), next->pass)) return false;
                 D3D12_HEAP_PROPERTIES heap{};
                 heap.Type = D3D12_HEAP_TYPE_DEFAULT;
                 heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -10001,7 +9997,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
         na::observe::HostWorkScope own;
         auto read = transition(output, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &read);
-        const bool recorded = rcas_dispatch(list, output, slot.scratch.Get(), width, height, strength,
+        const bool recorded = sharpen_dispatch(list, output, slot.scratch.Get(), width, height, strength,
                                             desc.Format, i, nullptr, 0, 0, false, device.Get(), current->pass);
         if (recorded) {
             const D3D12_RESOURCE_BARRIER copy[] = {
@@ -10025,13 +10021,13 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
     return false;
 }
 
-bool RecordRcasForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
+bool RecordSharpeningForTests(ID3D12Device* device, ID3D12GraphicsCommandList* list, ID3D12Resource* in, ID3D12Resource* out,
                         uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT fmt)
 {
     std::lock_guard<std::mutex> lock(g.m);
     if (!g.device) g.device = device;
     if (g.device.Get() != device) return false;
-    return rcas_dispatch(list, in, out, w, h, percent, fmt, 0);
+    return sharpen_dispatch(list, in, out, w, h, percent, fmt, 0);
 }
 bool CompileHudShadersForTests(char* why, size_t why_size)
 {
@@ -11245,7 +11241,7 @@ void Shutdown()
     g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2;
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
-    g_rcas = RcasPass{};
+    g_sharpen = SharpenPass{};
     g_jshift = JitterShift{}; // released here, not in static destruction after D3D12 has gone
     na::observe::SetSceneCoarseShading(0);
     g_fold.pass.Reset(); g_fold.frame_mode = na::fold::Mode::Off; g_fold.rate_set = 0;

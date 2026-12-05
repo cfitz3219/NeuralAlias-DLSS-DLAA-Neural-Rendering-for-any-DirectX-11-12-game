@@ -2380,7 +2380,7 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
         na::native11::SetScreenCheck(true);
         if (composition_fault) {
             // The final game shader flashes independently of the amount of
-            // sharpening. The real provider must try the real RCAS control,
+            // sharpening. The real provider must try the real sharpening control,
             // then restore it while continuing to deliver NGX.
             auto& options = na::settings::Get();
             options.referee_every_ms.store(100);
@@ -4833,12 +4833,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     present_campaign();
     na::native_d3d11::FormatStatus(status, sizeof status);
     expect(std::strstr(status, "preset=11 sharpness=60 raster_slot=-1") != nullptr,
-           "native DLAA submits the selected preset and applies the selected RCAS sharpness");
+           "native DLAA submits the selected preset and applies the selected sharpness");
     na::settings::Get().j2_sharpness.store(0);
     present_campaign();
     na::native_d3d11::FormatStatus(status, sizeof status);
     expect(std::strstr(status, "preset=11 sharpness=0 raster_slot=-1") != nullptr,
-           "sharpness at zero bypasses RCAS on the native route");
+           "sharpness at zero bypasses sharpening on the native route");
     const auto effects_before = evaluations;
     const auto flow_before = na::j2::compute_flow::GetStats();
     na::j2::flow::SetEnabled(true);

@@ -719,7 +719,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
                     settings.enabled.load(std::memory_order_relaxed) && na::settings::EffectsReady()) {
                     const bool sharpened = na::j2::RecordGameDlssSharpening(
                         list, seen.output, seen.output_w, seen.output_h,
-                        na::settings::RcasStrength(settings.j2_sharpness.load(std::memory_order_relaxed)));
+                        na::settings::SharpenStrength(settings.j2_sharpness.load(std::memory_order_relaxed)));
                     static na::eventlog::Edge sharpening_edge;
                     if (sharpening_edge.Changed(sharpened))
                         na::eventlog::Emit("native_dlss_sharpening", "recorded=%u output=%ux%u",

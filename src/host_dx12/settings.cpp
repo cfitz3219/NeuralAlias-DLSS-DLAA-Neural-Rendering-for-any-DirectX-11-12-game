@@ -121,14 +121,14 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     {
         const int current = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen_v2", -1, ini));
         const int legacy = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpen", -1, ini));
-        if (current >= 0 && (legacy < 0 || legacy == static_cast<int>((RcasStrength(current) + 1) / 2)))
+        if (current >= 0 && (legacy < 0 || legacy == static_cast<int>((SharpenStrength(current) + 1) / 2)))
             target.j2_sharpness.store((std::min)(static_cast<uint32_t>(current), 100u));
         else if (legacy >= 0)
-            target.j2_sharpness.store(RcasSliderFromLegacy(legacy));
+            target.j2_sharpness.store(SharpenSliderFromLegacy(legacy));
         else {
             const int old = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpness", -1, ini));
-            if (old >= 0) target.j2_sharpness.store(RcasSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
-            else if (!only_if_present) target.j2_sharpness.store(RcasSliderFromLegacy(50));
+            if (old >= 0) target.j2_sharpness.store(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
+            else if (!only_if_present) target.j2_sharpness.store(SharpenSliderFromLegacy(50));
         }
         const int hud = static_cast<int>(GetPrivateProfileIntW(L"j2", L"hud_nis", 50, ini));
         target.j2_hud_nis.store(static_cast<uint32_t>(hud < 0 ? 0 : (hud > 100 ? 100 : hud)));
@@ -463,9 +463,9 @@ bool SaveFromWorker()
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
     ok &= WritePrivateProfileStringW(L"j2", L"sharpen_v2", v, ini) != 0;
     // Older binaries retain the same approximate strength if the user rolls back.
-    swprintf_s(v, L"%u", (RcasStrength(sharpness) + 1) / 2);
+    swprintf_s(v, L"%u", (SharpenStrength(sharpness) + 1) / 2);
     ok &= WritePrivateProfileStringW(L"j2", L"sharpen", v, ini) != 0;
-    WritePrivateProfileStringW(L"j2", L"sharpness", nullptr, ini); // the old RCAS-scale key
+    WritePrivateProfileStringW(L"j2", L"sharpness", nullptr, ini); // the old sharpening-scale key
     swprintf_s(v, L"%u", (std::min)(g_settings.j2_hud_nis.load(), 100u));
     ok &= WritePrivateProfileStringW(L"j2", L"hud_nis", v, ini) != 0;
     // The removed menu control's key; [j2] anisotropic_filter is hidden and never written here.

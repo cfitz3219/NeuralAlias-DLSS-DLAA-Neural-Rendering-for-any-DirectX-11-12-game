@@ -1693,14 +1693,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     uint32_t sharpened = 0;
     const uint32_t slider = (std::min)(settings::Get().j2_sharpness.load(), 100u);
     const bool reduced = tool == Tool::Sharpen;
-    const uint32_t sharpness = settings::RcasStrength(slider, reduced);
+    const uint32_t sharpness = settings::SharpenStrength(slider, reduced);
     // Sharpening runs on every level, as on the DX12 route (Cort 2026-11-29: the slider did nothing on Quality,
     // Balanced and Performance when the world was drawn small; such frames were left out here).
     auto& sharp_target = physical ? slot.sharp : slot.color;
     if (evaluated && sharpness && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
         Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
-        if (j2::RecordNativeRcas(s.device.Get(), list, slot.output.Effects(), sharp_target.Effects(), shared_depth,
+        if (j2::RecordNativeSharpening(s.device.Get(), list, slot.output.Effects(), sharp_target.Effects(), shared_depth,
                                  out_w, out_h, sharpness, cf, index, frame.reversed_depth, ci.width, ci.height)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);

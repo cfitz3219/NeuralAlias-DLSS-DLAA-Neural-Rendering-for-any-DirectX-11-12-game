@@ -1,4 +1,4 @@
-// J2 sharpening (RCAS, AMD FidelityFX FSR1 algorithm) on a real D3D12 device:
+// J2 sharpening (NeuralAlias Sharpening) on a real D3D12 device:
 //   - 0 % records nothing (the DLAA result is left exactly as it is);
 //   - 100 % raises contrast across a soft edge and in fine detail;
 //   - no halos: across a soft edge every output pixel stays inside the min/max of
@@ -53,7 +53,7 @@ int main(int argc, char** argv)
 {
     const bool native_dlss = argc > 1 && std::strcmp(argv[1], "--native-dlss") == 0;
     test::Device d;
-    if (!test::CreateDevice(d)) return test::SkipNoDevice("j2_rcas_test");
+    if (!test::CreateDevice(d)) return test::SkipNoDevice("j2_sharpen_test");
     ID3D12Device* dev = d.device.Get();
     if (native_dlss) {
         REQUIRE(na::observe::InstallProducers(dev, d.queue.Get(), false));
@@ -91,7 +91,7 @@ int main(int argc, char** argv)
     {
         test::List l;
         REQUIRE(l.Create(dev));
-        CHECK(!na::j2::RecordRcasForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 0, fmt));
+        CHECK(!na::j2::RecordSharpeningForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 0, fmt));
         l.list->Close();
     }
     test::List l;
@@ -127,7 +127,7 @@ int main(int argc, char** argv)
         CHECK(na::background::GetStats().completed == 1);
         REQUIRE(na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 100));
     } else {
-        REQUIRE(na::j2::RecordRcasForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 100, fmt));
+        REQUIRE(na::j2::RecordSharpeningForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 100, fmt));
     }
     b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l.list->ResourceBarrier(1, &b);
@@ -163,7 +163,7 @@ int main(int argc, char** argv)
     float worst = 0.0f; // largest overshoot beyond the cross min/max, as a share of that local range
     // Halos = ringing at edges: on the soft edge (and the flats either side) no pixel
     // may leave its cross's min/max. (Single-pixel detail does gain contrast beyond
-    // its neighbours -- that is what sharpening is; RCAS limits it to stay in 0..1.)
+    // its neighbours -- that is what sharpening is; the pass limits it to stay in 0..1.)
     for (uint32_t y = 1; y + 1 < H; ++y)
         for (uint32_t x = 1; x < 34; ++x) { // flat + soft edge (x >= 34 meets the hard detail edge)
             const float v[5] = {at(x, y), at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1)};
@@ -178,10 +178,10 @@ int main(int argc, char** argv)
     const int y = 8;
     const float flat = o[y * W + 5], e18 = o[y * W + 18], e25 = o[y * W + 25];
     const float detail_a = o[y * W + 44], detail_b = o[y * W + 45], hdr = o[y * W + 60];
-    // Reported, not limited: RCAS at full strength does overshoot a HARD edge (it only
+    // Reported, not limited: sharpening at full strength does overshoot a HARD edge (it only
     // prevents clipping); that is why the slider exists.
     std::printf("soft-edge worst overshoot %.1f %% of local contrast; hard edge x39: 0.75 -> %.4f at 100%%\n", worst * 100.0f, o[y * W + 39]);
-    std::printf("RCAS 100%%: flat %.4f (0.25), soft edge x18 %.4f (in %.4f) x25 %.4f (in %.4f), detail %.4f/%.4f, hdr %.3f, halos %u\n", flat, e18,
+    std::printf("Sharpening 100%%: flat %.4f (0.25), soft edge x18 %.4f (in %.4f) x25 %.4f (in %.4f), detail %.4f/%.4f, hdr %.3f, halos %u\n", flat, e18,
                 scene(18, y), e25, scene(25, y), detail_a, detail_b, hdr, halos);
     CHECK(halos == 0);                                      // stays within each pixel's neighbourhood: no halos
     CHECK(std::fabs(flat - 0.25f) < 2e-3f);                 // flat stays flat
@@ -200,7 +200,7 @@ int main(int argc, char** argv)
         REQUIRE(SUCCEEDED(l.list->Reset(l.alloc.Get(), nullptr)));
         b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         l.list->ResourceBarrier(1, &b);
-        REQUIRE(na::j2::RecordRcasForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, percent, fmt));
+        REQUIRE(na::j2::RecordSharpeningForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, percent, fmt));
         b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         l.list->ResourceBarrier(1, &b);
         l.list->CopyTextureRegion(&d2, 0, 0, 0, &s2, nullptr);
@@ -240,11 +240,11 @@ int main(int argc, char** argv)
             maximum = result;
         }
         if (percent > 150) CHECK(result == maximum);
-        std::printf("RCAS %u%%: soft-edge contrast %.6f (100%% %.6f)\n", percent, contrast, baseContrast);
+        std::printf("Sharpening %u%%: soft-edge contrast %.6f (100%% %.6f)\n", percent, contrast, baseContrast);
     }
     if (native_dlss) {
         REQUIRE(na::background::Stop(10000));
         na::observe::SetProcessExiting();
     }
-    return test::finish("j2_rcas_test");
+    return test::finish("j2_sharpen_test");
 }
