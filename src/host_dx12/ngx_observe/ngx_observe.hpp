@@ -48,7 +48,7 @@ struct EvalParams {
     uint32_t create_flags;   // DLSS.Feature.Create.Flags; 0xFFFFFFFF unknown
     uint32_t overridden;     // 1 = host overrides were applied to this call
     uint32_t preset_hint;    // create only: preset hint the runtime receives for this call's quality slot (0 = default)
-    // A67 (Astra R4): subrect origins per input; 0xFFFFFFFF unknown. Coverage
+    // A67 (R4): subrect origins per input; 0xFFFFFFFF unknown. Coverage
     // of a resource is base + size, not size alone.
     uint32_t color_base_x, color_base_y, depth_base_x, depth_base_y;
     uint32_t mv_base_x, mv_base_y, out_base_x, out_base_y;
@@ -160,7 +160,7 @@ struct Stats {
     uint64_t create_records;
 };
 
-// A66/A67 (Astra's A65/A66 reviews): request-scoped render-size confirmation.
+// A66/A67 (the A65/A66 reviews): request-scoped render-size confirmation.
 // Arm pins the requested size BEFORE the window is touched, so a creation the
 // game performs from inside the resize is observed; MarkSizeConfirmationRestored
 // sets the boundary after which evaluations count. The evaluate detour then
@@ -224,7 +224,7 @@ struct CreateRecord {
 // returns the count. Keeps the last 16.
 uint32_t GetCreateRecords(uint64_t after_seq, CreateRecord* out, uint32_t capacity);
 
-// A71 (Astra A70 response: "follow the job producer path"): the game's calls
+// A71 (A70 response: "follow the job producer path"): the game's calls
 // at the Streamline boundary that carry its DLSS settings â€” the proxy's typed
 // wrappers for slSetFeatureConstants (kind 1) and slGetFeatureSettings
 // (kind 2) record them here. These run on the thread that applies the

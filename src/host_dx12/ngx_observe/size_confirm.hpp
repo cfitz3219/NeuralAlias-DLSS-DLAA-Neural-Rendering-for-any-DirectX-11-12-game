@@ -1,4 +1,4 @@
-// A66/A67 (Astra's A65 and A66 reviews): request-scoped render-size confirmation.
+// A66/A67 (the A65 and A66 reviews): request-scoped render-size confirmation.
 //
 // One "Apply changes" request pins the requested render size immutably at
 // admission, BEFORE the window is touched, so a DLSS creation the game
@@ -23,7 +23,7 @@
 
 namespace na::ngx::confirm {
 
-// A66 (Astra's A65 review, R2): scalar input checks for one evaluation.
+// A66 (the A65 review, R2): scalar input checks for one evaluation.
 // `missing` is the "never provided" sentinel ReadEvalParams leaves in place
 // (1e38f). Jitter must be present, finite and within one pixel; the motion
 // scale must be present, finite and non-zero on both axes. std::isfinite
@@ -38,7 +38,7 @@ inline bool ScalarInputsCoherent(float jitter_x, float jitter_y, float mv_scale_
            mv_scale_x != 0.f && mv_scale_y != 0.f;
 }
 
-// A68 (Astra's A67 review, 2): subrect coverage in 64-bit on both axes, so a
+// A68 (the A67 review, 2): subrect coverage in 64-bit on both axes, so a
 // malformed base near 2^32 cannot wrap into a passing value. Unknown base
 // (0xFFFFFFFF) or a missing resource is NOT coverage.
 inline bool CoversSubrect(uint64_t res_w, uint64_t res_h, uint32_t bx, uint32_t by, uint32_t w, uint32_t h)
@@ -47,7 +47,7 @@ inline bool CoversSubrect(uint64_t res_w, uint64_t res_h, uint32_t bx, uint32_t 
     return res_w >= static_cast<uint64_t>(bx) + w && res_h >= static_cast<uint64_t>(by) + h;
 }
 
-// A68 (Astra's A67 review, 1): creation flags bound to the feature they were
+// A68 (the A67 review, 1): creation flags bound to the feature they were
 // created with, keyed by the handle the game uses, so a feature created
 // between two evaluations cannot change the MVLowRes reading of another.
 // Bounded (8 live features); a re-created handle value overwrites its entry.

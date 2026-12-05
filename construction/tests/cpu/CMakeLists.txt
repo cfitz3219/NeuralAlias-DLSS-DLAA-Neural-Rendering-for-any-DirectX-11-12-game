@@ -1,4 +1,4 @@
-# reconstructed 2026-10 — A1; usable standalone and from Claude's root build.
+# reconstructed 2026-10 — A1; usable standalone and from the root build.
 cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   project(NeuralAliasCpuRegressions LANGUAGES CXX)
@@ -145,7 +145,7 @@ else()
   message(STATUS "A1: host transport framing/loss runtime test requires Windows/MSVC; NOT executed by portable ABI checks")
 endif()
 
-# A3 is Astra-owned; works in root and standalone CPU builds.
+# A3 is team-owned; works in root and standalone CPU builds.
 if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/../fixture/CMakeLists.txt")
   add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../fixture" "${CMAKE_CURRENT_BINARY_DIR}/fixture")
 endif()
@@ -247,8 +247,8 @@ if(WIN32 AND MSVC AND TARGET host_observe_producers AND EXISTS "${NA_CPU_ROOT}/c
   set_tests_properties(na.host.snapshot_bindings PROPERTIES LABELS "host;capture" TIMEOUT 30 SKIP_RETURN_CODE 77)
 endif()
 
-# Producer wakeup regression (Astra, C9B-REVIEW-3): a request must wake an idle
-# sample worker. Fixed in claude/c9b-review-3 and registered by default.
+# Producer wakeup regression (C9B-REVIEW-3): a request must wake an idle
+# sample worker. Fixed in team/c9b-review-3 and registered by default.
 if(WIN32 AND MSVC AND TARGET host_observe_producers AND EXISTS "${NA_CPU_ROOT}/src/host_dx12/host_observe_samples.h")
   add_executable(na_sample_worker_wakeup sample_worker_wakeup_test.cpp)
   add_executable(na_sample_acquisition_host sample_acquisition_host_test.cpp)
@@ -256,7 +256,7 @@ if(WIN32 AND MSVC AND TARGET host_observe_producers AND EXISTS "${NA_CPU_ROOT}/s
   add_test(NAME na.host.sample_acquisition COMMAND na_sample_acquisition_host)
   set_tests_properties(na.host.sample_acquisition PROPERTIES LABELS "host;capture" TIMEOUT 30 SKIP_RETURN_CODE 77)
   target_link_libraries(na_sample_worker_wakeup PRIVATE na_cpu_test_options host_observe_producers dxgi)
-  # Astra's C9B-REVIEW-3 regression, promoted with the fix (request wakes an idle worker).
+  # the C9B-REVIEW-3 regression, promoted with the fix (request wakes an idle worker).
   add_test(NAME na.host.sample_worker_wakeup COMMAND na_sample_worker_wakeup)
   set_tests_properties(na.host.sample_worker_wakeup PROPERTIES LABELS "host;capture" TIMEOUT 15 SKIP_RETURN_CODE 77)
 endif()

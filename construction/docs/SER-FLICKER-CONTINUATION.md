@@ -1,6 +1,6 @@
 # SER remaining flicker: investigation checkpoint
 
-2026-10-27, Astra. Evidence is from the existing run8 log, not a new game run.
+2026-10-27, the team. Evidence is from the existing run8 log, not a new game run.
 
 ## Finding
 
@@ -23,20 +23,20 @@ Run `construction/tools/analyze-j2-status.ps1 -LogPath <status.log> -CsvPath <in
 
 Local input: `C:/Users/Cort/NeuralAliasAbundance/local/ser-insertion-20261027/status.log`. Output: sibling `intervals.csv`. No game files/captures are committed. `construction/tests/offline/j2_status_analysis_test.ps1` passes deltas, restart, disabled interval, menu/settings, missing optional fields, prose contamination, incomplete block and skew cases.
 
-## Concrete source/capture limitations handed to Opus
+## Concrete source/capture limitations handed to the team
 
 At 90144fc, inline `record()` obtains state from the recording's observed states or the submitted-state store. Later depth read-only/no-local-write cases can still miss; the live last-miss message proves unknown depth state, not why that state is unavailable. Do not infer writable state from a DSV binding to suppress the failure. Correlate the actual depth use, preceding barriers and submission dependencies.
 
-Current `frame_capture` is native-NGX-only, has one mutable current frame and resets its shared command allocator at each captured Present without checking GPU completion. It does not yet provide safe consecutive J2 input/output/final-image association. Opus owns the minimal production capture extension; Astra requested submission-bound identity, jitter/scales/reset and paired final image, with retained per-submission ownership. No unsafe capture deployment or duplicate recorder was made.
+Current `frame_capture` is native-NGX-only, has one mutable current frame and resets its shared command allocator at each captured Present without checking GPU completion. It does not yet provide safe consecutive J2 input/output/final-image association. The team owns the minimal production capture extension; the team requested submission-bound identity, jitter/scales/reset and paired final image, with retained per-submission ownership. No unsafe capture deployment or duplicate recorder was made.
 
-Opus accepted production ownership on 5828ba1, branch claude/p4-autoroute. His inventory confirms P4-0R and the complete P4-0D were planned, not already implemented. Two implementation corrections requested: native jitter is evidence of temporal sampling, not proof of TAA; no-later-write evidence is not equivalent to displayed contribution without downstream lineage. Those are implementation clarifications, not new acceptance gates.
+The team accepted production ownership on 5828ba1, branch team/p4-autoroute. His inventory confirms P4-0R and the complete P4-0D were planned, not already implemented. Two implementation corrections requested: native jitter is evidence of temporal sampling, not proof of TAA; no-later-write evidence is not equivalent to displayed contribution without downstream lineage. Those are implementation clarifications, not new acceptance gates.
 
 ## Next discriminator
 
-Use Opus's per-Present evidence to partition missed output by selection loss, unmatched boundary, depth state, camera acquisition and recorded-but-unsubmitted work. Then inspect paired images for any flicker during continuously covered frames. Fix the demonstrated production cause under a narrow file handoff. The game is currently closed; no launch/deployment occurred for this checkpoint. Fullscreen restoration remains deferred. Remaining mild flicker is unresolved.
+Use the per-Present evidence to partition missed output by selection loss, unmatched boundary, depth state, camera acquisition and recorded-but-unsubmitted work. Then inspect paired images for any flicker during continuously covered frames. Fix the demonstrated production cause under a narrow file handoff. The game is currently closed; no launch/deployment occurred for this checkpoint. Fullscreen restoration remains deferred. Remaining mild flicker is unresolved.
 
 ## Follow-up: boundary matching is a separate candidate cause
 
-04:15:00–04:15:05:366 Presents,146 covered,220gap;1,724 inline_waited with zero camera/state/selection/busy/NGX/refusal increments and no later writes. Last missed frame68640 reports learned transition3, actual1, but a stale running reason. Since production matching can use producer+occurrence rather than transition ordinal, this does not prove the exact predicate that failed. It does show why successful input acquisition alone will not fix every missing frame. The automatic router currently reuses this matcher, so within-route matching/adaptation needs its own evidence. Requested per-rejection predicate and recording/frame identity from Opus.
+04:15:00–04:15:05:366 Presents,146 covered,220gap;1,724 inline_waited with zero camera/state/selection/busy/NGX/refusal increments and no later writes. Last missed frame68640 reports learned transition3, actual1, but a stale running reason. Since production matching can use producer+occurrence rather than transition ordinal, this does not prove the exact predicate that failed. It does show why successful input acquisition alone will not fix every missing frame. The automatic router currently reuses this matcher, so within-route matching/adaptation needs its own evidence. Requested per-rejection predicate and recording/frame identity from the team.
 
-New router f6587cc builds and passes3/3 existing route/automatic-host tests on RTX (4.42s). The four additional standalone review cases fail and have been handed to Opus: contradiction still executable, stale boundary after non-scene clear, absent consumer promoted to Between, interceptor ownership ignored without heuristic scene. These were introduced after run8 and do not explain the historical visual flicker. Capture not landed; no deployment or live-flicker fix claimed.
+New router f6587cc builds and passes3/3 existing route/automatic-host tests on RTX (4.42s). The four additional standalone review cases fail and have been handed to the team: contradiction still executable, stale boundary after non-scene clear, absent consumer promoted to Between, interceptor ownership ignored without heuristic scene. These were introduced after run8 and do not explain the historical visual flicker. Capture not landed; no deployment or live-flicker fix claimed.

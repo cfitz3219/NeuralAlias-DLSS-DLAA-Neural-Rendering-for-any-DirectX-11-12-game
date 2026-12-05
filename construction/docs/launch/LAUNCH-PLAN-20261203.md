@@ -1,7 +1,7 @@
 # NeuralAlias public launch plan (draft 1, 2026-12-03)
 
 Cort's order 2026-12-03 07:52Z. A plan for AFTER Cort says the program is stable. Nothing here runs before that, and nothing touches Cort's PC.
-Visual version: https://claude.ai/artifact/BYJseF89LxShBjtY8d9cQB (also `construction/docs/launch/launch-plan-20261203.html`).
+Visual version: https://team.ai/artifact/BYJseF89LxShBjtY8d9cQB (also `construction/docs/launch/launch-plan-20261203.html`).
 
 ## Goals
 TRY (find, trust, install in 2 minutes) · TELL (one-click bug report with logs) · GIVE (one-click support, never nags) · COUNT (see downloads, reports, money).
@@ -16,7 +16,7 @@ TRY (find, trust, install in 2 minutes) · TELL (one-click bug report with logs)
 
 ## Stages (in order)
 0. **Gate:** Cort says stable.
-1. **Clean house.** `Construction History.7z` (AES-256, passcode held only by Cort) with all notes + a `git bundle` of every branch. Old repo goes private and stays. New public repo "NeuralAlias" with only what builds/runs + new docs. Remove Fable/Opus/Astra/Sol/Claude names (now: Astra 193 files, Opus 79, Fable 65, Claude 64, Sol 33; 103 are src/tests, mostly comments) everywhere; credit all in CONTRIBUTORS.md (Terra included; no AMD). Rename the old sharpener's leftover internal names (silent read of the old setting key). Remove the retired contact-shadow effect, its files and credits. Rewrite the stale README (still says "Milestone 1"). Trim repeated text. New files: LICENSE, CONTRIBUTORS, THIRD-PARTY-NOTICES, PRIVACY, .github/FUNDING.yml, issue templates.
+1. **Clean house.** `Construction History.7z` (AES-256, passcode held only by Cort) with all notes + a `git bundle` of every branch. Old repo goes private and stays. New public repo "NeuralAlias" with only what builds/runs + new docs. Remove the team/workspace/workspace/workspace/the team names (now: the team files, the team; 103 are src/tests, mostly comments) everywhere; credit all in CONTRIBUTORS.md (the team included; no AMD). Rename the old sharpener's leftover internal names (silent read of the old setting key). Remove the retired contact-shadow effect, its files and credits. Rewrite the stale README (still says "Milestone 1"). Trim repeated text. New files: LICENSE, CONTRIBUTORS, THIRD-PARTY-NOTICES, PRIVACY, .github/FUNDING.yml, issue templates.
 2. **Legal & safety.** **MIT license (decided by Cort 2026-12-03).** NVIDIA notice email. Third-party copyright lines (FSR 3.1, optical flow, allocator, Detours) in THIRD-PARTY-NOTICES only, as their licenses require. Cort's approved three install notes word for word everywhere. Name/trademark check and handle grab on one day.
 3. **Docs, with a brag rule.** Every writer leads with what NeuralAlias does that nothing else does; one short limits section near the end; every boast has a picture; "first"/"only" where true; no hedging in headlines; never criticise other tools' makers. Pages: README, How it works (illustrated, **with a paragraph on how we built our own NeuralAlias Sharpening**, Cort 2026-12-03 07:58Z; draft in the visual plan, needs a three-way picture: none / typical sharpener / ours), Games & status (community-editable), FAQ, Limits, Changelog. Comparison table vs OptiScaler, DLSS Enabler, Lossless Scaling (each cell verified before publishing).
 4. **Two buttons** (glass menu, both APIs, no restart, one package, Cort tests):

@@ -1,8 +1,8 @@
 # P4-0c: AMD FidelityFX compute optical flow for J2 (inline route, and fallback)
 
-Status: rev 1, 2026-11-01, Opus. Cort: "Begin the engineering work for AMD's optical flow so it's ready
+Status: rev 1, 2026-11-01, the team. Cort: "Begin the engineering work for AMD's optical flow so it's ready
 for Sniper (and any other game setups you can anticipate)." Follows P4-0b (NVIDIA flow, between-lists,
-PR #73), and Astra's review point 6 (COMMS 6a15578): inline needs same-frame flow, and the cleaner
+PR #73), and the review point 6 (COMMS 6a15578): inline needs same-frame flow, and the cleaner
 candidate is AMD's compute flow, which Cort has already authorized reusing.
 
 ## Why compute flow
@@ -61,5 +61,5 @@ log line gain `engine=nvidia|compute|none`.
 4. Inline route: Prepare/RecordFusion inside the game's list before DLSS; state restoration as J2 inline
    already does (we only touch J2's own copies).
 5. Status/log fields, menu, package for Cort's Sniper check.
-Cort owns all game testing. Astra reviews at the gate; the inline hunks in live_dlaa.cpp are posted to
+Cort owns all game testing. The team reviews at the gate; the inline hunks in live_dlaa.cpp are posted to
 COMMS before they are edited.

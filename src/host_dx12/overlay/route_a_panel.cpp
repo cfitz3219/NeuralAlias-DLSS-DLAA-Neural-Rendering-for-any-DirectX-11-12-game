@@ -672,7 +672,7 @@ void DrawFgDriverPresetRows()
         time_t tt = static_cast<time_t>(frozen);
         struct tm lt{};
         localtime_s(&lt, &tt);
-        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for Claude (status log and a dump file). Switch it on again only if asked to.",
+        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for the team (status log and a dump file). Switch it on again only if asked to.",
                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
         StatusLine(2, buf);
     }
@@ -1536,7 +1536,7 @@ static void DrawLiveFrameGeneration()
         if (na::on12::NativeRoute() && refused) StatusLine(2, reason);
     }
     if (on) {
-        // Still-area steadying (Astra): live A/B, x2 stays on either way.
+        // Still-area steadying: live A/B, x2 stays on either way.
         int steady = st.fg_steady.load() ? 0 : 1;
         static const char* kSteady[] = {"On", "Off"};
         BeginRow("Still-area steadying",

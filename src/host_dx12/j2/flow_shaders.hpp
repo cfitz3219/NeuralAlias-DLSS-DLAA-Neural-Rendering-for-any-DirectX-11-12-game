@@ -969,7 +969,7 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
 }
 )" R"(
-// ---- A scene cut with no camera (Astra's correction 2). DLSS is given vectors only, so a pair with
+// ---- A scene cut with no camera (the correction 2). DLSS is given vectors only, so a pair with
 // no usable vector does not drop its history: only a reset does, and the cut is known here on the
 // GPU first. Until the CPU has read it back and submitted that reset, the temporal output would
 // still blend the old scene in, so those frames show their own current picture instead.
@@ -1068,13 +1068,13 @@ void cand_pick(uint3 id : SV_DispatchThreadID) {
 }
 // One thread group is one 8x8 block and one thread is one of its pixels, so a block's 64 pixels are
 // compared side by side (the first version walked them one after another in a single thread and
-// cost about 1.2 ms on a busy 1920x1080 pair on the RTX card; Astra's timing, COMMS dc69b00a).
+// cost about 1.2 ms on a busy 1920x1080 pair on the RTX card; the timing, COMMS dc69b00a).
 // The decisions are flow_candidates.hpp Decide exactly: each pixel writes its own differences, and
 // thread 0 adds them up in the same order (rows, then columns) the CPU reference does.
 //   step 1  per pixel: the block's own vector at whole pixels, and every candidate that may be offered
 //   thread 0: the candidate with the least block error; nothing more to do when there is none, or
 //           when the own vector's whole-pixel error is already under kGain (no candidate can then
-//           be better by kGain: the exact shortcut Astra pointed out)
+//           be better by kGain: the exact shortcut the team pointed out)
 //   step 2  per pixel: the own vector and that candidate at their nine half-pixel places
 //   thread 0: the decision, the grid and the two counters
 // Dispatched as gw x gh groups. No thread leaves before the last barrier.

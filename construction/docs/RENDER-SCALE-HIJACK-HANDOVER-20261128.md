@@ -1,14 +1,14 @@
-# Render-scale hijack: handover to Astra (2026-11-28)
+# Render-scale hijack: handover to the team (2026-11-28)
 
-**Later the same day:** Astra answered with the renderer-side route (PR 210), and Cort ordered the memory-search code removed. The scale witness, the Search, the writing trial, the writer watch and their tests were deleted; the last commit that has them is `a337fe3b`. This note is kept as the record of what was tried.
+**Later the same day:** The team answered with the renderer-side route (PR 210), and Cort ordered the memory-search code removed. The scale witness, the Search, the writing trial, the writer watch and their tests were deleted; the last commit that has them is `a337fe3b`. This note is kept as the record of what was tried.
 
-From Fable (Claude). Cort's order, 2026-11-28 10:13Z, verbatim:
+From the team. Cort's order, 2026-11-28 10:13Z, verbatim:
 
-> Give it to Astra. Tell her the goal, everything you built, everythng you tried, what failed, why it failed, and your estimation of the problem. Then ask it to solve it. Ask it to solve it. Whether directly, or clevery. This hasn't been done so we need an idea that is totally unique to get this solved in a way that doesn't require per game patches.
+> Give it to the team. Tell her the goal, everything you built, everythng you tried, what failed, why it failed, and your estimation of the problem. Then ask it to solve it. Ask it to solve it. Whether directly, or clevery. This hasn't been done so we need an idea that is totally unique to get this solved in a way that doesn't require per game patches.
 
 **The ask: solve it.** Directly or cleverly. Everything below is what I know; none of it binds your approach.
 
-Code: branch `claude/project-thread-onxwhw`, draft PR 208, head `a337fe3b` (all CI green). Main file `src/host_dx12/scale/scale_witness.cpp`, pure logic in `src/core/scale_hunt.hpp`.
+Code: branch `team/project-thread-onxwhw`, draft PR 208, head `a337fe3b` (all CI green). Main file `src/host_dx12/scale/scale_witness.cpp`, pure logic in `src/core/scale_hunt.hpp`.
 
 ## 1. The goal
 
@@ -27,7 +27,7 @@ Hard rules that shaped everything (all Cort's):
 - Works in Windowed, Borderless and Fullscreen; DX11 and DX12 alike.
 - Never drops to DLAA silently; every log says WHY.
 - No anti-cheat games (Cort: not a target).
-- He rejected "shrinking the game from outside" on 2026-11-25 ("We walk away from the Astra idea for a reason. It broke things constantly"). That was your render-small work; you know its failure modes better than I do. He has not withdrawn that, but he has now asked for a totally new idea, so say plainly if your answer revisits it and why it would not break this time.
+- He rejected "shrinking the game from outside" on 2026-11-25 ("We walk away from the team idea for a reason. It broke things constantly"). That was your render-small work; you know its failure modes better than I do. He has not withdrawn that, but he has now asked for a totally new idea, so say plainly if your answer revisits it and why it would not break this time.
 
 ## 2. Test game and its facts
 
@@ -96,4 +96,4 @@ The dead end is specific: **hands-free discovery of a per-game apply step.** Rou
 - Known small bug: a package's RESULTS fails if run while the game is still open (witness log is locked); a second run works.
 - I told Cort at 10:10Z that under our two-round stopping rule the hijack was shelved and The Fold stays. He then ordered this handover, so the idea is open again, with you.
 - Cort was patient through four runs tonight and is tired of rounds that end in "not found". Prove the next idea offline (pretend game, or a capture) before any package, and tell him the coverage and limits before the first package.
-- Raw run notes for you on Cort's PC: `C:\Users\Cort\Documents\NA-scale-search-handover-for-Astra.md` (every CK3 run with numbers and log paths). It includes the call chains the slider test recorded when CK3 rebuilt its 3D pictures: the shared creation trunk `ck3.exe+0x4486220 <- +0x443b750 <- +0x43f6010 <- +0x3b01210 <- +0x3b00ab0`, reached from the menu's apply through `+0x3f1fd40 <- +0xa34580 <- +0x3ca1a90` and at start-up through `+0x45156e0 <- +0x4516f90`. Those offsets are one game's and one version's; they are evidence of the shape (one rebuild routine, two callers), not something to put in code.
+- Raw run notes for you on Cort's PC: `C:\Users\Cort\Documents\NA-scale-search-handover.md` (every CK3 run with numbers and log paths). It includes the call chains the slider test recorded when CK3 rebuilt its 3D pictures: the shared creation trunk `ck3.exe+0x4486220 <- +0x443b750 <- +0x43f6010 <- +0x3b01210 <- +0x3b00ab0`, reached from the menu's apply through `+0x3f1fd40 <- +0xa34580 <- +0x3ca1a90` and at start-up through `+0x45156e0 <- +0x4516f90`. Those offsets are one game's and one version's; they are evidence of the shape (one rebuild routine, two callers), not something to put in code.

@@ -1,6 +1,6 @@
-# FSR 3.1.6 handoff for Fable
+# FSR 3.1.6 handoff for the team
 
-Cort requested Native AA, Quality, Balanced, Performance and x2 frame generation for non-NVIDIA hardware on the x64 DX11 and DX12 game paths. Local source branch `astra/fsr316-fable` starts at Fable's glass-menu revision `eccacaf1`. Cort reserved the project build and installation for a later step. The source patch and signed AMD files accompany this handoff.
+Cort requested Native AA, Quality, Balanced, Performance and x2 frame generation for non-NVIDIA hardware on the x64 DX11 and DX12 game paths. Local source branch `team/fsr316-team` starts at the glass-menu revision `eccacaf1`. Cort reserved the project build and installation for a later step. The source patch and signed AMD files accompany this handoff.
 
 The player-facing control is **Frame Generation** with **On** and **Off** on both APIs. Use this wording in the menu, tooltips and player instructions. The frame counts below describe engineering checks.
 
@@ -64,7 +64,7 @@ On Cort's UHD 770 each mode received 12 synthetic frames of a 64-pixel-wide obje
 
 An existing Intel DX12 zone-plate fixture separately completed 48 real frames per mode for 720p Native AA, 720p-to-1080p Quality and 360p-to-720p Performance. Its historical fixture omits exposure and reports that SDK diagnostic. The new host enables AMD automatic exposure when it has no exposure texture. The UHD 770 and RTX 5070 Ti both returned `f5a5ca1e00c01006` for the created AA/upscale context and `f600000000c01006` for FG. The RTX check created and verified contexts, while the pixel results above are from Intel.
 
-For Fable's first project qualification, capture one x64 DX11 and one x64 DX12 live scene. Check the log's actual provider IDs, the delivered render/output sizes, motion and jitter during a pan, real/generated presentation order, and one HUD element through a cut, pause and resize. Record real-frame time and displayed cadence separately. Live game image quality, pacing, additional adapters including Radeon, and 32-bit games remain unmeasured.
+For the first project qualification, capture one x64 DX11 and one x64 DX12 live scene. Check the log's actual provider IDs, the delivered render/output sizes, motion and jitter during a pan, real/generated presentation order, and one HUD element through a cut, pause and resize. Record real-frame time and displayed cadence separately. Live game image quality, pacing, additional adapters including Radeon, and 32-bit games remain unmeasured.
 
 For motion-provider qualification, check an FSR pan and a DLSS pan on both APIs with `camera=0`. Use a scene with a moving object to confirm that eligible Draw Replay contributes vectors and that the arbiter fills uncovered pixels from measured motion. On DX12, check the `game_motion` log if a game texture is selected. Test an inline DX12 recording or a folded scene for AMD fallback. The vendor fixture does not exercise the host's motion selection.
 

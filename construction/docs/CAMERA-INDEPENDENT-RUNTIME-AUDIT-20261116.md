@@ -1,9 +1,9 @@
 # Camera-independent runtime: independent hardware audit
 
-2026-11-16 — Astra. Audited Fable's `3141125d` runtime at `77afc711`, PR145.
-Audit branch: `astra/camera-independent-runtime-audit`. No retained production edits, packaging, deployment or game testing. The isolated temporary runtime experiment below was restored after measurement.
+2026-11-16 — the team. Audited the `3141125d` runtime at `77afc711`, PR145.
+Audit branch: `team/camera-independent-runtime-audit`. No retained production edits, packaging, deployment or game testing. The isolated temporary runtime experiment below was restored after measurement.
 
-**Later increment audited during this task:** Fable's DX12 `9bc4bcd` arrived after the first handoff. Its two blocking findings and a verified correction are in the addendum below. The first DX11 success does not approve the newer DX12 increment for packaging.
+**Later increment audited during this task:** the DX12 `9bc4bcd` arrived after the first handoff. Its two blocking findings and a verified correction are in the addendum below. The first DX11 success does not approve the newer DX12 increment for packaging.
 
 ## Verdict
 
@@ -25,7 +25,7 @@ Executed reproduction with the real header:
 
 The added temporary regression failed exactly at step 5 (10 existing cases pass, this case fails). Receipt: `local/audit-build/depth-repro.log`. This proves a contract mismatch; it does not prove this was the cause of any user's flicker.
 
-**Correction for Fable:** keep `proven_` across unknown frames, but clear the pending opposite streak across an unknown or skipped frame. Cover both an unknown `Decide()` and a frame that reaches `EndFrame()` without a decision. Add the interrupted-proof sequence above and retain the existing uninterrupted-three-proof test. Do not clear the proven direction and thereby introduce unnecessary DLAA misses.
+**Correction for the team:** keep `proven_` across unknown frames, but clear the pending opposite streak across an unknown or skipped frame. Cover both an unknown `Decide()` and a frame that reaches `EndFrame()` without a decision. Add the interrupted-proof sequence above and retain the existing uninterrupted-three-proof test. Do not clear the proven direction and thereby introduce unnecessary DLAA misses.
 
 ## R2 — measured quality limitation: slow pans are attenuated
 
@@ -51,7 +51,7 @@ The extended `j2_compute_flow_test.exe 1920` run fails its **existing** confirme
 
 To distinguish an audit-test regression, I restored the entire original test source from `77afc711`, rebuilt it against that runtime and reran the same command. It fails identically, at the original line 150 (`moving/mn < .35`). Restored the audit source afterwards. Logs: `flow-audit-1080p.log`, `flow-baseline-1080p.log`, `flow-baseline-build.log`.
 
-This establishes a failure in the delivered baseline's larger camera-fit fixture, not its introduction date, nor failure in an actual game. The 512x256 version and separate `camera_fit_gpu_test` pass. **Fable follow-up:** examine the fit admission/sample coverage at 1080p using this existing fixture; report whether it is a fixture assumption or the fit path returning no correction. Do not change the new total-flow vector sign or suppress this assertion to obtain green results. The default Optional mode still uses a found camera, so retain this case while the adaptive supplier selection is built.
+This establishes a failure in the delivered baseline's larger camera-fit fixture, not its introduction date, nor failure in an actual game. The 512x256 version and separate `camera_fit_gpu_test` pass. **The team follow-up:** examine the fit admission/sample coverage at 1080p using this existing fixture; report whether it is a fixture assumption or the fit path returning no correction. Do not change the new total-flow vector sign or suppress this assertion to obtain green results. The default Optional mode still uses a found camera, so retain this case while the adaptive supplier selection is built.
 
 ## What was verified
 
@@ -96,7 +96,7 @@ Built the new increment with the same SDKs and hardware. `na.cpu.depth_direction
 
 **Cause:** `j2/live_dlaa.cpp` resets its private six-slot command-list ring at the original new line 4205, but does not reset the native recording identity. These private lists do not get that notification through the game's observed Reset hook. `compute_flow::Record` therefore sees an earlier still-executable lease with the same recording token and correctly refuses another use. The missing bookkeeping belongs at private-list reuse, not in the flow validator.
 
-**Verified correction for Fable:** immediately AFTER a successful private allocator/list reset, BEFORE any `RetainRecording`/flow recording on it:
+**Verified correction for the team:** immediately AFTER a successful private allocator/list reset, BEFORE any `RetainRecording`/flow recording on it:
 
 ```cpp
 if (!inl) na::nr::native::Reset(s.list.Get());
@@ -104,7 +104,7 @@ if (!inl) na::nr::native::Reset(s.list.Get());
 
 The slot's existing completed-fence check remains in place. Do not reset a game-owned inline recording here; do not weaken `SameRecording` or grow the six-slot ring.
 
-I applied only that line temporarily, rebuilt, and ran the unchanged expectation set. **Both `host_j2_live_test` and `host_j2_no_camera_test` pass, zero failures, 8.22 seconds.** Thus the runtime intervention resolves the observed stall and the transition cases, rather than merely changing a message. The production source was restored afterwards: Fable owns the production commit. Receipts `dx12-flow-repro.log`, `dx12-reset-experiment-build.log`, `dx12-reset-experiment-tests.log`, `dx12-reset-experiment-detail.log`. The experiment does not fix R5.
+I applied only that line temporarily, rebuilt, and ran the unchanged expectation set. **Both `host_j2_live_test` and `host_j2_no_camera_test` pass, zero failures, 8.22 seconds.** Thus the runtime intervention resolves the observed stall and the transition cases, rather than merely changing a message. The production source was restored afterwards: the team owns the production commit. Receipts `dx12-flow-repro.log`, `dx12-reset-experiment-build.log`, `dx12-reset-experiment-tests.log`, `dx12-reset-experiment-detail.log`. The experiment does not fix R5.
 
 ### R5 — P1: depth evidence includes command lists which never execute
 
@@ -112,6 +112,6 @@ I applied only that line temporarily, rebuilt, and ran the unchanged expectation
 
 **Executed reproduction:** the new optional mode `j2_no_camera_test.exe --recording-proof` selects the depth, enables evidence, records one GREATER_EQUAL draw and clear0 into a command list, closes it, and **never submits it**. `TakeDepthWriteEvidence` returns **greater=1, clears=1**. The zero-evidence assertion fails. The unused recording alone can therefore provide a convention that the GPU image never used. No race or simulated counters are needed to demonstrate it. Receipt `dx12-recording-proof.log`.
 
-**Correction for Fable:** reuse the existing per-list recording generation/lifetime metadata. Accumulate the small depth summary on that exact recording; associate it with depth incarnation/view; select/combine only the recordings or prefix belonging to the actual scene submission, in execution order. Ignore abandoned recordings, clear their facts on Reset, and preserve a replayed executable recording's facts when it is submitted again. For inline recording, retain the exact scene prefix facts with the pending submission and commit the convention with it, rather than consume arbitrary global writers. This requires no GPU readback and no new graph framework. Keep the last proven convention across a genuinely unknown frame. Add discard/reset, record-ahead and reversed-submission-order cases to this existing fixture.
+**Correction for the team:** reuse the existing per-list recording generation/lifetime metadata. Accumulate the small depth summary on that exact recording; associate it with depth incarnation/view; select/combine only the recordings or prefix belonging to the actual scene submission, in execution order. Ignore abandoned recordings, clear their facts on Reset, and preserve a replayed executable recording's facts when it is submitted again. For inline recording, retain the exact scene prefix facts with the pending submission and commit the convention with it, rather than consume arbitrary global writers. This requires no GPU readback and no new graph framework. Keep the last proven convention across a genuinely unknown frame. Add discard/reset, record-ahead and reversed-submission-order cases to this existing fixture.
 
 **DX12 verdict:** request these corrections before packaging. R4 has an already-tested fix; R5 has an exact failing reproduction and an implementation seam. R1's interrupted-proof behavior also remains in the shared depth rule. No additional user run is needed to work on any of these findings.

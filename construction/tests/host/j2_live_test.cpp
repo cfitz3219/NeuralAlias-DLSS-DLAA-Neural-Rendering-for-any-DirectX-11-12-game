@@ -163,7 +163,7 @@ std::array<float, 4> ReadTexel(test::Device& d, ID3D12Resource* tex, uint32_t x,
     rb->Unmap(0, nullptr);
     return out;
 }
-// Sol 6a48746: the fake evaluation writes a recognisable, frame-varying colour
+// the team 6a48746: the fake evaluation writes a recognisable, frame-varying colour
 // into its actual NGX output (in UNORDERED_ACCESS during evaluation), so J2's
 // normal write-back has to carry it to the game's image.
 ID3D12Device* g_pattern_dev = nullptr;
@@ -227,7 +227,7 @@ int main(int argc,char** argv)
     // array (unreadable): the crossing is learned only through the screen probe, and the
     // decoy upscale earlier in the frame must be refuted first.
     const bool native_bindless=native_se5&&argc>1&&std::strstr(argv[1],"bindless")!=nullptr;
-    // Sol 7fec1c4: the presented image is a real DXGI swap-chain buffer, created by DXGI
+    // the team 7fec1c4: the presented image is a real DXGI swap-chain buffer, created by DXGI
     // (never through our creation hooks) and first met through CreateRenderTargetView.
     const bool native_dxgi=native_se5&&argc>1&&std::strstr(argv[1],"dxgi")!=nullptr;
     // 0cfeff9 run: the presenting draw reads its picture where no root table shows it
@@ -692,13 +692,13 @@ int main(int argc,char** argv)
             REQUIRE(SUCCEEDED(dev->CreateComputePipelineState(&c,IID_PPV_ARGS(&bindless_present))));
         }
         const bool native_overwrite=native_se5&&argc>1&&std::strstr(argv[1],"overwrite")!=nullptr;
-        // Negative: the upscale list is submitted BEFORE its scene producer (Sol's ordering fixture).
+        // Negative: the upscale list is submitted BEFORE its scene producer (the ordering fixture).
         const bool native_reverse=native_se5&&argc>1&&std::strstr(argv[1],"reverse")!=nullptr;
         const bool native_tail=native_se5&&argc>1&&std::strstr(argv[1],"tail")!=nullptr;
         // Negative: delivery works, then the game overwrites its image (in a list of its own,
         // between the upscale list and the presenting list).
         const bool native_replace=native_se5&&argc>1&&std::strstr(argv[1],"replace")!=nullptr;
-        // Sol 480af25: the same overwrite only after 5 successful deliveries; a later
+        // the team 480af25: the same overwrite only after 5 successful deliveries; a later
         // complete trace must invalidate the learned route (re-checks every 20 presents).
         const bool native_stale=native_se5&&argc>1&&std::strstr(argv[1],"stale")!=nullptr;
         unsigned stale_from=0;
@@ -1608,7 +1608,7 @@ static uint64_t seen=0;char tr[2048];uint64_t n=0;na::j2::NativeTraceResult(tr,s
         CHECK(fake::U(fake::last_create, NVSDK_NGX_Parameter_OutWidth) == W);
         na::j2::SetUpscaleTarget({});
 
-        // P4-4 Layer2 physical-input override (Astra's no-slider route). J2 evaluates private
+        // P4-4 Layer2 physical-input override (the no-slider route). J2 evaluates private
         // companions (not observed, states supplied) into the snapshot's full-size output; the
         // logical ids stay the identity. Provided / Unavailable / Failed each get one outcome.
         {

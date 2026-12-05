@@ -1,17 +1,17 @@
 # Complete shared GPU allocator and background preparation integration
 
-Cort authorized the decided D3D12MA + NVRHI + Taskflow combination on 5 November 2026, requiring one Opus submission after the whole increment is complete. This extends the previously delivered NVRHI/effects work; earlier receipts saying D3D12MA/Taskflow were proposals are historical. No game launch, control, installation or native game DLL replacement. Opus owns the combined additive package/CMD; Cort owns game tests.
+Cort authorized the decided D3D12MA + NVRHI + Taskflow combination on 5 November 2026, requiring one the team submission after the whole increment is complete. This extends the previously delivered NVRHI/effects work; earlier receipts saying D3D12MA/Taskflow were proposals are historical. No game launch, control, installation or native game DLL replacement. The team owns the combined additive package/CMD; Cort owns game tests.
 
 ## What changed
 
 The programme now shares one backing allocator for our native and NVRHI scratch resources and one small preparation executor instead of detached per-module preparation threads. Input discovery, jitter/motion mathematics, HUD algorithms, DLSS/NR/FG frame identity, queue selection and our visible controls remain intact.
 
-Reused Opus4225e39's D3D12MA foundation rather than introducing another allocator. Existing NVRHI code/leases/fences remain the submission architecture. D3D12MA handles backing memory, NVRHI handles its eligible GPU recording/bindings, and Taskflow handles independent background CPU work.
+Reused commit 4225e39's D3D12MA foundation rather than introducing another allocator. Existing NVRHI code/leases/fences remain the submission architecture. D3D12MA handles backing memory, NVRHI handles its eligible GPU recording/bindings, and Taskflow handles independent background CPU work.
 
 | Service | Connected production consumers |
 |---|---|
-| Shared D3D12MA factory | Existing HUD layers; J2 scene/output/RCAS/jitter texture factory; standalone NR colour/depth/motion/output factory; Donut colour/blur/histogram/exposure/sRGB targets; XeGTAO scratch/sRGB targets; same backing for NVRHI imports |
-| Taskflow preparation | Donut shader/PSO preparation, XeGTAO shader/PSO preparation, NIS sharpening shader compilation, NIS scaling shader compilation, DLSS-file identification hashing |
+| Shared D3D12MA factory | Existing HUD layers; J2 scene/output/sharpening/jitter texture factory; standalone NR colour/depth/motion/output factory; Donut colour/blur/histogram/exposure/sRGB targets; ambient occlusion scratch/sRGB targets; same backing for NVRHI imports |
+| Taskflow preparation | Donut shader/PSO preparation, ambient occlusion shader/PSO preparation, NIS sharpening shader compilation, NIS scaling shader compilation, DLSS-file identification hashing |
 | Existing NVRHI | Donut owned compute packets; J2 render-small/pre-HUD owned lists; standalone NR owned list; imported shared effect resources. Inline game-list recording stays native. |
 
 This is actual production connection, not merely linking unused libraries. Existing special allocations not routed through these factories remain unchanged; no claim that every allocation in the programme was rewritten. Permanent observation/capture loops keep their established owner threads because placing blocking loops on the preparation pool would consume its workers indefinitely.
@@ -30,7 +30,7 @@ Corrected the failed-private-data path to release the placed resource before fre
 
 One shared Taskflow4.1 executor has exactly two below-normal Windows workers, without fixed CPU affinity or hardware_concurrency sizing. At most32 jobs are admitted (running plus waiting); full/stopping admission defers optional preparation rather than waiting in a render hook. Graphics creation and captured resource destruction run inside HostWorkScope on the actual worker. This replaces the five detached preparation/hash job sites listed above, not an added pool alongside those old threads.
 
-Jobs retain their own immutable inputs/program owners. A model-DLL hash result is discarded if its path became stale while queued. NIS/Donut/XeGTAO retain their existing ready/error publication and live-frame readiness behaviour. The rendering thread reads readiness and proceeds with its existing fallback; it does not await compilation or task completion.
+Jobs retain their own immutable inputs/program owners. A model-DLL hash result is discarded if its path became stale while queued. NIS/Donut/ambient occlusion retain their existing ready/error publication and live-frame readiness behaviour. The rendering thread reads readiness and proceeds with its existing fallback; it does not await compilation or task completion.
 
 Start happens on the existing host initialization worker; isolated component tests can start the service lazily. Explicit overlay Stop drains bounded jobs and joins the executor before teardown; timeout retains the pool for retry. Concurrent Stop is serialized, and a worker cannot join/wait for itself. Process-detach notification only sets an atomic stop flag: no loader-lock joins, waits or static executor destructor. Restart after an ordinary Stop is supported; process-exit stop forbids new work.
 
@@ -38,7 +38,7 @@ Taskflow's70 unmodified header files and MIT licence are pinned to45366fe5bc4f2f
 
 ## Controls and packaging
 
-XeGTAO remains Enhancements. Lighting and the NVRHI option remain Experimental, retaining live sliders, tooltips, modal X-close and existing saved choices. All image-effect defaults and the NVRHI runtime option remain off. The allocator and preparation executor are infrastructure, not extra image effects or user tuning sliders. Experimental now reports scratch memory used/reserved and preparation activity; status logs include allocator and worker counts.
+ambient occlusion remains Enhancements. Lighting and the NVRHI option remain Experimental, retaining live sliders, tooltips, modal X-close and existing saved choices. All image-effect defaults and the NVRHI runtime option remain off. The allocator and preparation executor are infrastructure, not extra image effects or user tuning sliders. Experimental now reports scratch memory used/reserved and preparation activity; status logs include allocator and worker counts.
 
 Both libraries are static/header dependencies; no new runtime DLL needs installation. Keep the established additive installer and native game files. Include third_party/taskflow/LICENSE, third_party/d3d12ma/LICENSE.txt, existing NVRHI/DirectX-Headers licences and the existing effect notices. Preserve settings on upgrade. Source-pick/merge instructions and final qualification results are appended only after the complete automated run.
 
@@ -62,4 +62,4 @@ GitHub runtime CI42037757934 succeeds on all three jobs: Windows without NVIDIA 
 
 Ignored evidence lives in main local/experimental-20261105: stack-full-build.log, stack-full-tests.log, stack-warp-tests.log, stack-off-{configure,build,tests}.log, allocation-measurement.log. The controlled allocation benchmark establishes lower creation cost, not a game FPS result. Renderer/NGX/NR fixture evidence does not establish game picture quality. No game test performed, as Cort requested.
 
-Opus receives the COMPLETE stack source only now, with this receipt and exact source commits. Build using the package branch's existing production adapter configuration; the isolated regression build uses the host stub for tests. Keep your latest HUD/AF/Breadcrumbs changes, include all notices and retain the established additive package/CMD. No extra algorithm work or review stage is required for this increment. Do not reset the production branch to this test checkout or deploy into a running game.
+The team receives the COMPLETE stack source only now, with this receipt and exact source commits. Build using the package branch's existing production adapter configuration; the isolated regression build uses the host stub for tests. Keep your latest HUD/AF/Breadcrumbs changes, include all notices and retain the established additive package/CMD. No extra algorithm work or review stage is required for this increment. Do not reset the production branch to this test checkout or deploy into a running game.

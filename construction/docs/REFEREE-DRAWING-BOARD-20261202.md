@@ -1,47 +1,47 @@
 # Referee drawing board (Phase 1 map), 2026-12-02
 
-Cort's order 2026-12-02 23:44Z: Fable and Astra take the Referee apart, scan each part and the whole, and strengthen it so it responds properly to a game it has not seen. Split no more lopsided than 60/40. Watch for on/off/on issues. Sol 6.2 audits afterwards. **No work starts before Cort's go-ahead.**
+Cort's order 2026-12-02 23:44Z: the team take the Referee apart, scan each part and the whole, and strengthen it so it responds properly to a game it has not seen. Split no more lopsided than 60/40. Watch for on/off/on issues. The team audits afterwards. **No work starts before Cort's go-ahead.**
 
-Scanned on `claude/project-thread-x9mn07` at `0047cf5` (the newest program; main lacks PR 220). Visual copy for Cort: https://claude.ai/artifact/HuQZLPCFtJepHs3GQDyq9k
+Scanned on `team/project-thread-x9mn07` at `0047cf5` (the newest program; main lacks PR 220). Visual copy for Cort: https://team.ai/artifact/HuQZLPCFtJepHs3GQDyq9k
 
-Split: Claude 11 parts, Astra 10 parts (52/48).
+Split: the team parts, the team parts (52/48).
 
 | # | Stage | Part | Owner | To check | Flags | Files |
 |---|---|---|---|---|---|---|
-| 1 | See | The four measurements | **Claude** | Pass marks came from a handful of games. Try them on very dark, very bright and mostly-interface pictures. Sample spots avoid the usual crosshair and HUD places. Check unusual layouts. |  | `core/referee.hpp, capture/referee_gpu.cpp, referee_shader.hlsl` |
-| 2 | See | Screen proof and trust in a sample | **Astra** | Flat, foggy or low-texture pictures where probes find nothing to hold. A proof that never arrives must end in DLAA delivered, never in a stop. | unseen kinds | `core/referee_selection.hpp, referee_trace.hpp, capture/screen_marker.hpp` |
-| 3 | See | Timing and receipts | **Claude** | Frame caps at 30, variable refresh, and Frame Generation adding frames in between. Windowed, Borderless and Fullscreen give the same answers. | on/off/on | `core/referee_present_times.hpp, referee_companion.hpp` |
-| 4 | Place | Placement and route trials | **Astra** | Does the retry count survive a setting change, or can a trial start over forever? Can two trials run at once and spoil each other? Same rules on DX11 and DX12. | on/off/on, DX11 = DX12 | `core/referee_trial.hpp, referee_placement.hpp, j2/route_selector.hpp` |
-| 5 | Place | Finding the real reader on DX11 | **Astra** | Game to menu to game: is the proof earned again or wrongly reused? Works the same under both ways of presenting (the proxy gap found December 2). Scenes inside scenes: mirrors, scopes, split screen. | on/off/on, unseen kinds | `native11/screen_check.hpp, frame_model.hpp, lit_scene.hpp, provider.cpp` |
-| 6 | Place | Games that swap pictures every frame | **Claude** | Seen in one game only. Check three or more pictures, and swaps that are not every frame. Roll-back when following the role loses detail. | unseen kinds | `core/referee_parity.hpp, proved-roles-kept in referee_trial.hpp` |
-| 7 | Place | Odd screen shapes and picture kinds | **Claude** | Multisampled pictures still stop DLAA today. A picture whose size changes by itself (dynamic resolution). Bars that appear mid-game for cutscenes. | unseen kinds, on/off/on | `native11/frame_model.hpp (PushScreenRegion), DX12 adapter` |
-| 8 | Steady | Flicker recovery tools | **Astra** | Five tools is a short list. What would a new kind of game need? A tool kept, lost at a scene change, then kept again: does it settle? How it gets along with the new sharpener and Neural Rendering. | on/off/on, unseen kinds | `core/referee_recovery.hpp, diag/referee_recovery.hpp` |
-| 9 | Steady | Jitter: where and when | **Astra** | Cort's table (16 DLAA, 20 Quality, 24 Balanced, 32 Performance) on both APIs, both upscaling methods, Halton and R2. The Referee must own the placement, not fixed rules beside it. Jitter after switching level and back. | on/off/on, DX11 = DX12 | `core/referee_jitter.hpp, temporal_jitter.hpp, native11/viewport_jitter.hpp, observe/producers.cpp` |
-| 10 | Steady | Noise, black patches and overlays | **Claude** | It counts exactly-black areas. Space and night games are black on purpose. Turning the Referee off forgets what this session learned (seen in the scan). A class put back is tried again every five minutes: can that be seen? | on/off/on, unseen kinds | `core/referee_coverage.hpp, referee_dropout.hpp, referee_mixed_raster.hpp` |
-| 11 | Steady | Restarts and scene cuts | **Claude** | Fast flicks were closed as partly solved. Menus opened and closed many times in a row. Loading screens and video cutscenes. | on/off/on, unseen kinds | `core/temporal_jitter.hpp, total_motion.hpp, j2/live_dlaa.cpp` |
-| 12 | Upscale | Is the small world right? | **Claude** | A level change wipes the rest timer and the rehearsal (seen in the scan), so cycling levels can repeat failed tries. The WWII log changed between preparing and held about 9,000 times in 4 minutes. A fast camera spoils the look and the picture is let through unjudged. | on/off/on | `core/referee_world_check.hpp, scale/auto_scene.cpp, native11/provider.cpp` |
-| 13 | Upscale | Small twins for every kind of world picture | **Astra** | The remaining hold: full-size draws sitting between the 3D draws. Multisampled worlds. Every DX11 ability also on DX12, each one tried and judged by the Referee. | DX11 = DX12, unseen kinds | `native11/world_raster.cpp, scale/scene_group.cpp, scale/world_probe.cpp` |
-| 14 | Upscale | Switching levels and upscalers | **Claude** | Every order of switching: no hitch, no freeze, never down to DLAA by itself. The freeze after a model change in WWII is still open. The large word on the menu always matches what is running. | on/off/on, DX11 = DX12 | `core/upscaler_choice.hpp, fold/, j2/live_dlaa.cpp, native_d3d11/live_dlaa.cpp` |
-| 15 | Motion | Motion sources and their judge | **Claude** | Who decides when the sources disagree, and can the choice flip back and forth? Flat cameras (side view, top down) where depth gives no parallax. Racing speed: motion larger than the search can reach. | on/off/on, unseen kinds | `j2/compute_flow.cpp, core/screen_motion.hpp, motion_arbiter.hpp, j2/game_motion_decide.hpp, nvof/` |
-| 16 | Motion | Object Replay on and off | **Astra** | On, off, on near the frame-rate floor. It runs on its own clock beside the Referee. Cort's rule: the Referee engages and disengages it. DX11 and DX12 replay give the same result. | on/off/on, DX11 = DX12 | `core/replay_governor.hpp, native11/draw_replay.cpp, j2/replay_motion.cpp` |
-| 17 | After DLAA | HUD-free picture and Frame Generation | **Claude** | Today the first way that fits is taken, then judged. It should be tried and judged like placement. Flipping between ways when a menu opens. Interface that lives inside the 3D world. | on/off/on, unseen kinds, DX11 = DX12 | `core/live_frame_gen.hpp, j2/hud_routes.hpp, native11/hud_free.cpp, fg/` |
-| 18 | After DLAA | Enhancers governed by numbers | **Astra** | Neural Rendering 0 against 100 must look clearly different. Dark scenes and HDR against SDR. Off must return the exact picture from before. | on/off/on, unseen kinds | `nr/, effects/, the sharpening pass, research/contact-shadows/referee_tuning.py` |
-| 19 | Remember and rehearse | Memory between launches | **Claude** | It does not remember the HUD-free way, the small-world way or the placement, so those are learned again each launch. Stale memory after a game update or a change of resolution or window mode. Memory stays a hint: everything is still proved on screen. | on/off/on | `core/referee_memory.hpp, diag/referee_recovery.hpp` |
-| 20 | Remember and rehearse | Stand-in games for kinds not seen yet | **Astra** | One stand-in per kind, each with a pass mark the Referee must reach by itself. No game names anywhere: each kind is described by what the frame looks like. | unseen kinds, DX11 = DX12 | `construction/tests/host/ (new scenes beside referee_gpu_test.cpp and native11/provider_test.cpp)` |
-| 21 | Remember and rehearse | The on/off/on switch test | **Astra** | Covers the switch list below. Fails when any part changes its mind more than a set number of times a minute. | on/off/on, DX11 = DX12 | `construction/tests/host/ (new), construction/tools/referee-summary.ps1` |
+| 1 | See | The four measurements | **The team** | Pass marks came from a handful of games. Try them on very dark, very bright and mostly-interface pictures. Sample spots avoid the usual crosshair and HUD places. Check unusual layouts. |  | `core/referee.hpp, capture/referee_gpu.cpp, referee_shader.hlsl` |
+| 2 | See | Screen proof and trust in a sample | **The team** | Flat, foggy or low-texture pictures where probes find nothing to hold. A proof that never arrives must end in DLAA delivered, never in a stop. | unseen kinds | `core/referee_selection.hpp, referee_trace.hpp, capture/screen_marker.hpp` |
+| 3 | See | Timing and receipts | **The team** | Frame caps at 30, variable refresh, and Frame Generation adding frames in between. Windowed, Borderless and Fullscreen give the same answers. | on/off/on | `core/referee_present_times.hpp, referee_companion.hpp` |
+| 4 | Place | Placement and route trials | **The team** | Does the retry count survive a setting change, or can a trial start over forever? Can two trials run at once and spoil each other? Same rules on DX11 and DX12. | on/off/on, DX11 = DX12 | `core/referee_trial.hpp, referee_placement.hpp, j2/route_selector.hpp` |
+| 5 | Place | Finding the real reader on DX11 | **The team** | Game to menu to game: is the proof earned again or wrongly reused? Works the same under both ways of presenting (the proxy gap found December 2). Scenes inside scenes: mirrors, scopes, split screen. | on/off/on, unseen kinds | `native11/screen_check.hpp, frame_model.hpp, lit_scene.hpp, provider.cpp` |
+| 6 | Place | Games that swap pictures every frame | **The team** | Seen in one game only. Check three or more pictures, and swaps that are not every frame. Roll-back when following the role loses detail. | unseen kinds | `core/referee_parity.hpp, proved-roles-kept in referee_trial.hpp` |
+| 7 | Place | Odd screen shapes and picture kinds | **The team** | Multisampled pictures still stop DLAA today. A picture whose size changes by itself (dynamic resolution). Bars that appear mid-game for cutscenes. | unseen kinds, on/off/on | `native11/frame_model.hpp (PushScreenRegion), DX12 adapter` |
+| 8 | Steady | Flicker recovery tools | **The team** | Five tools is a short list. What would a new kind of game need? A tool kept, lost at a scene change, then kept again: does it settle? How it gets along with the new sharpener and Neural Rendering. | on/off/on, unseen kinds | `core/referee_recovery.hpp, diag/referee_recovery.hpp` |
+| 9 | Steady | Jitter: where and when | **The team** | Cort's table (16 DLAA, 20 Quality, 24 Balanced, 32 Performance) on both APIs, both upscaling methods, Halton and R2. The Referee must own the placement, not fixed rules beside it. Jitter after switching level and back. | on/off/on, DX11 = DX12 | `core/referee_jitter.hpp, temporal_jitter.hpp, native11/viewport_jitter.hpp, observe/producers.cpp` |
+| 10 | Steady | Noise, black patches and overlays | **The team** | It counts exactly-black areas. Space and night games are black on purpose. Turning the Referee off forgets what this session learned (seen in the scan). A class put back is tried again every five minutes: can that be seen? | on/off/on, unseen kinds | `core/referee_coverage.hpp, referee_dropout.hpp, referee_mixed_raster.hpp` |
+| 11 | Steady | Restarts and scene cuts | **The team** | Fast flicks were closed as partly solved. Menus opened and closed many times in a row. Loading screens and video cutscenes. | on/off/on, unseen kinds | `core/temporal_jitter.hpp, total_motion.hpp, j2/live_dlaa.cpp` |
+| 12 | Upscale | Is the small world right? | **The team** | A level change wipes the rest timer and the rehearsal (seen in the scan), so cycling levels can repeat failed tries. The WWII log changed between preparing and held about 9,000 times in 4 minutes. A fast camera spoils the look and the picture is let through unjudged. | on/off/on | `core/referee_world_check.hpp, scale/auto_scene.cpp, native11/provider.cpp` |
+| 13 | Upscale | Small twins for every kind of world picture | **The team** | The remaining hold: full-size draws sitting between the 3D draws. Multisampled worlds. Every DX11 ability also on DX12, each one tried and judged by the Referee. | DX11 = DX12, unseen kinds | `native11/world_raster.cpp, scale/scene_group.cpp, scale/world_probe.cpp` |
+| 14 | Upscale | Switching levels and upscalers | **The team** | Every order of switching: no hitch, no freeze, never down to DLAA by itself. The freeze after a model change in WWII is still open. The large word on the menu always matches what is running. | on/off/on, DX11 = DX12 | `core/upscaler_choice.hpp, fold/, j2/live_dlaa.cpp, native_d3d11/live_dlaa.cpp` |
+| 15 | Motion | Motion sources and their judge | **The team** | Who decides when the sources disagree, and can the choice flip back and forth? Flat cameras (side view, top down) where depth gives no parallax. Racing speed: motion larger than the search can reach. | on/off/on, unseen kinds | `j2/compute_flow.cpp, core/screen_motion.hpp, motion_arbiter.hpp, j2/game_motion_decide.hpp, nvof/` |
+| 16 | Motion | Object Replay on and off | **The team** | On, off, on near the frame-rate floor. It runs on its own clock beside the Referee. Cort's rule: the Referee engages and disengages it. DX11 and DX12 replay give the same result. | on/off/on, DX11 = DX12 | `core/replay_governor.hpp, native11/draw_replay.cpp, j2/replay_motion.cpp` |
+| 17 | After DLAA | HUD-free picture and Frame Generation | **The team** | Today the first way that fits is taken, then judged. It should be tried and judged like placement. Flipping between ways when a menu opens. Interface that lives inside the 3D world. | on/off/on, unseen kinds, DX11 = DX12 | `core/live_frame_gen.hpp, j2/hud_routes.hpp, native11/hud_free.cpp, fg/` |
+| 18 | After DLAA | Enhancers governed by numbers | **The team** | Neural Rendering 0 against 100 must look clearly different. Dark scenes and HDR against SDR. Off must return the exact picture from before. | on/off/on, unseen kinds | `nr/, effects/, the sharpening pass, research/contact-shadows/referee_tuning.py` |
+| 19 | Remember and rehearse | Memory between launches | **The team** | It does not remember the HUD-free way, the small-world way or the placement, so those are learned again each launch. Stale memory after a game update or a change of resolution or window mode. Memory stays a hint: everything is still proved on screen. | on/off/on | `core/referee_memory.hpp, diag/referee_recovery.hpp` |
+| 20 | Remember and rehearse | Stand-in games for kinds not seen yet | **The team** | One stand-in per kind, each with a pass mark the Referee must reach by itself. No game names anywhere: each kind is described by what the frame looks like. | unseen kinds, DX11 = DX12 | `construction/tests/host/ (new scenes beside referee_gpu_test.cpp and native11/provider_test.cpp)` |
+| 21 | Remember and rehearse | The on/off/on switch test | **The team** | Covers the switch list below. Fails when any part changes its mind more than a set number of times a minute. | on/off/on, DX11 = DX12 | `construction/tests/host/ (new), construction/tools/referee-summary.ps1` |
 
 ## On/off/on switch list
 
 | Switch | What to watch for | Parts | Who |
 |---|---|---|---|
-| DLAA off, on, off | Trials start over cleanly, nothing left half applied | 4, 9 | Astra |
-| Referee off, on | What the session learned is wiped today (seen in the scan) | 10 | Claude |
-| DLAA, Quality, Balanced, Performance in any order | Rest timer and rehearsal wiped at each change (seen in the scan); no hitch | 12, 14 | Claude |
+| DLAA off, on, off | Trials start over cleanly, nothing left half applied | 4, 9 | The team |
+| Referee off, on | What the session learned is wiped today (seen in the scan) | 10 | The team |
+| DLAA, Quality, Balanced, Performance in any order | Rest timer and rehearsal wiped at each change (seen in the scan); no hitch | 12, 14 | The team |
 | World small: preparing, held, preparing | About 9,000 changes in 4 minutes in the WWII log | 12, 13 | Both |
-| DLSS to FSR 3.1 and back | Switch only when the card has finished the old work | 14 | Claude |
-| Frame Generation off, x2, x3, model change | Freeze after a model change in WWII, cause still open | 17 | Claude |
-| Neural Rendering and sharpening off, on | Off returns the exact earlier picture | 18 | Astra |
-| Object Replay starting and stopping | Flapping near the frame-rate floor | 16 | Astra |
+| DLSS to FSR 3.1 and back | Switch only when the card has finished the old work | 14 | The team |
+| Frame Generation off, x2, x3, model change | Freeze after a model change in WWII, cause still open | 17 | The team |
+| Neural Rendering and sharpening off, on | Off returns the exact earlier picture | 18 | The team |
+| Object Replay starting and stopping | Flapping near the frame-rate floor | 16 | The team |
 | Game menu to gameplay and back, Home menu open and close | Proof reused wrongly; history restarts piling up | 5, 11 | Both |
 | Alt-tab, window mode, resolution change | Stale proof, stale memory, lost device | 5, 19, 21 | Both |
 | A flicker tool or draw class kept, dropped, kept | Visible pumping every few minutes | 8, 10 | Both |
@@ -50,17 +50,17 @@ Split: Claude 11 parts, Astra 10 parts (52/48).
 
 | Kind | What is different | Parts | Who |
 |---|---|---|---|
-| Racing and flying | Very fast forward motion, everything streams outward | 11, 15 | Claude |
-| Side view and 2D drawn in 3D | Flat or missing depth, no parallax | 9, 13, 15 | Astra |
-| Fixed-angle top-down view | A camera with no perspective | 7, 15 | Claude |
-| Split screen, mirrors, scopes | Two scenes inside one frame | 4, 5 | Astra |
+| Racing and flying | Very fast forward motion, everything streams outward | 11, 15 | The team |
+| Side view and 2D drawn in 3D | Flat or missing depth, no parallax | 9, 13, 15 | The team |
+| Fixed-angle top-down view | A camera with no perspective | 7, 15 | The team |
+| Split screen, mirrors, scopes | Two scenes inside one frame | 4, 5 | The team |
 | Space and night games | Most of the picture is black on purpose | 1, 10, 18 | Both |
-| Dynamic resolution | The game changes its own picture size frame by frame | 7, 12, 14 | Claude |
-| Multisampling-only games | The scene picture is multisampled | 7, 13 | Astra |
+| Dynamic resolution | The game changes its own picture size frame by frame | 7, 12, 14 | The team |
+| Multisampling-only games | The scene picture is multisampled | 7, 13 | The team |
 | Mostly-interface games (cards, management) | Little 3D, little texture to prove on | 2, 17 | Both |
 | Video cutscenes and long loading screens | No depth, no draws, sudden cuts | 2, 11 | Both |
-| Interface inside the 3D world | Nothing to separate for Frame Generation | 17 | Claude |
-| HDR output | Brightness numbers on another scale | 1, 18 | Astra |
+| Interface inside the 3D world | Nothing to separate for Frame Generation | 17 | The team |
+| HDR output | Brightness numbers on another scale | 1, 18 | The team |
 | Frame rate capped at 30 | Few samples a second, long gaps | 3, 16 | Both |
 
 ## Seen in the scan (read in code, not yet confirmed by a run)
@@ -85,9 +85,9 @@ Split: Claude 11 parts, Astra 10 parts (52/48).
 1. Each scans their own parts and posts findings with evidence in COMMS.
 2. Corrections on one shared branch, universal only, both APIs.
 3. Swap and read each other's seams; run the stand-in games and the switch test on the RTX with no game open.
-4. Sol 6.2 audits.
+4. The team audits.
 
-## Done and found on Claude's parts (for Sol's audit; CPU-tested, not run in a game)
+## Done and found on the parts (for the audit; CPU-tested, not run in a game)
 
 | Part | Commit | What changed | Left as a named finding |
 |---|---|---|---|
@@ -110,7 +110,7 @@ Part 15, measured on stand-ins (`construction/tests/cpu/screen_motion_test.cpp`,
 
 ## New ability 1: measured motion by region for layers that scroll by themselves (2026-12-03, head 16b65f3)
 
-Asked for by Sol (05:33Z) after Cort's reminder that the work is new abilities, not only detection. Design text: `src/core/screen_motion.hpp`, "A guess only where the picture does not contradict it". The card's mirror: `fit_sample`, `fit_accum`, `fit_solve`, `measure` in `src/host_dx12/j2/flow_shaders.hpp`. No game name, camera data or profile takes part.
+Asked for by the team (05:33Z) after Cort's reminder that the work is new abilities, not only detection. Design text: `src/core/screen_motion.hpp`, "A guess only where the picture does not contradict it". The card's mirror: `fit_sample`, `fit_accum`, `fit_solve`, `measure` in `src/host_dx12/j2/flow_shaders.hpp`. No game name, camera data or profile takes part.
 
 What it does. The screen fit is one camera movement. Layers an artist set to their own speeds are not, but any two of them are, so the fit settled on two and handed that movement to every place it could not measure (a sky pulled 7.6 px under layers at 2, 5 and 14 px). Now each region (a tile of 8 x 8 samples) reports what its own samples measured:
 
@@ -136,7 +136,7 @@ Three causes found on the way, each first seen as a failing run and then reprodu
 
 Dropped on the way, with the reason in the header: leave-out solves, leverage of a place, a shear test, the region's mean against the fit at its centre.
 
-Stated limits, for Sol:
+Stated limits, for the team:
 
 - Two layers alone, or layer speeds in line with their depths (within about 0.5 px), ARE a camera walking sideways while it turns as far as two pictures can tell. The fit stands and the sky gets the turn's share: with the chain test's edges moved 52 px (two layers left) the sky is given 3.9 px under layers at 2 and 5 px, and 13.9 px under 6 and 2 px. A possible next step, not built because it changes ordinary 3D scenes too: withhold the fit where a place's depth lies outside the depths the samples cover by more than the fit's depth term can vouch for. It would cost a real strafe-and-turn beside a wall its sky.
 - Pure ground and sky with no wall: in a strafe the sky can get up to 5 px of wrong motion today (depth and height on screen are confounded). Seen in the CPU probes, not built.

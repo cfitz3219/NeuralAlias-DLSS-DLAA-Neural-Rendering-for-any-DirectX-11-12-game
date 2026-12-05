@@ -182,6 +182,6 @@ Exact inspected image SHA256, recorded for provenance rather than recognition:
 Ignored local evidence: `local/se5-render-scale-trace-20261106`. This contains
 the original disassembly/relationship receipts, both final JSON results and
 watchpoint files, and `locator-tests.log`. Proprietary bytes/disassembly and
-local interpreter/packages are not committed. Opus owns independent recovery
+local interpreter/packages are not committed. The team owns independent recovery
 of the final older mapped-marker pilot evidence; no response has been received
 at this documentation milestone. COMMS records the split and discoveries.

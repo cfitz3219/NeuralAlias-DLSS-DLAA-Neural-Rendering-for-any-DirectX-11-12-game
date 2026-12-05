@@ -7,7 +7,7 @@ today's work be preserved. No game was launched, controlled, installed into or
 modified during this audit. No subagents were used.
 
 Baseline: `8edb0bc`, the existing SE5 native-scale package. Cleanup increment:
-`f377eba`. The combined candidate also preserves Opus's production work through
+`f377eba`. The combined candidate also preserves the production work through
 `0f0640e`, merged as `4e5ae8f`, including his draw-replay/motion changes, used-SRV
 check, native retry/thread fixes and diagnostics. The original package remains
 identifiable. Coordination is append-only on main COMMS.
@@ -69,13 +69,13 @@ of a pre-existing game/runtime crash and is not counted as a product fix.
 
 Removed `nis_sharpen.cpp/.hpp`, the `RecordNisForTests` wrapper/global/shutdown
 code, and its test/target. The header already described this as reference/test
-code. No live slider called it: RCAS replaced the old stacked sharpening stage.
+code. No live slider called it: sharpening replaced the old stacked sharpening stage.
 This removes 501 lines in those three deleted files plus their wiring, shader
 source text and obsolete test surface. This is a source/maintenance cleanup, not
 a claimed live GPU performance gain from a pass that was already unused.
 
 The separate NIS spatial scaler and its upstream notices remain: native-picture
-and HUD paths still use them. RCAS, XeGTAO, Donut, optical flow, native scale,
+and HUD paths still use them. sharpening, ambient occlusion, Donut, optical flow, native scale,
 camera/jitter, motion, NR/FG and today's installer machinery are retained.
 
 ### Native producer identity across Present
@@ -91,7 +91,7 @@ its source resources. A discarded, unsubmitted recording cannot qualify;
 submission commits consumption of that serial, so another Present alone
 cannot make an old producer fresh again. Merged recordings that already own
 reconstruction do not publish a second unused producer. The bridge retains
-Opus's actual-used-SRV requirement and imports state only from its matching
+The actual-used-SRV requirement and imports state only from its matching
 producer payload; contrary current state still wins.
 
 The GPU fixture now closes the scene before the preceding Present and records
@@ -107,7 +107,7 @@ live-game picture quality.
 Pausing during an inhibited native size update used to restore only the staged
 cache, clear ownership, and never retry the still-reduced renderer. Restoration
 now remains pending, reconciles the staged cache with the committed scale, and
-retries on the game's native update thread, using Opus's bounded retry policy.
+retries on the game's native update thread, using the bounded retry policy.
 Both committed dimensions and the game's scale/upscaler cache must agree before
 the status reports restoration. The original effective native scale is retained
 when a native upscaler overrides the scalar. If the user changes that native
@@ -187,7 +187,7 @@ The full/HUD-free real-frame requirements come from its
 | D3D12MA | Active common allocator for owned native/NVRHI resources. Allocation ownership follows the resource, existing GPU leases keep it alive, and committed allocation remains a fallback. Its bounded process-lifetime device registry is deliberate; destroying it on live resize/toggle would reintroduce unsafe lifetime/idle waits. Not every legacy/third-party workspace has been converted to it. |
 | Taskflow | Active bounded two-worker preparation/hash/compile service. Keep below-normal priority, queue bounds, worker-safe shutdown and the existing no-join-under-loader-lock rule. Not a job scheduler for every draw or a substitute for GPU ordering. |
 | Optical flow, jitter, camera fit and native-motion selection | Retained current algorithms and today's changes. Flow descriptor preparation optimized; GPU search/pyramid/fit passes and asynchronous telemetry still cost time. Halton/R2 arithmetic is negligible beside intercepting and recording work; no speculative sequence rewrite. |
-| XeGTAO, Donut tone mapping/Bloom, RCAS/NIS scaler | Retain optional defaults, cached immutable binding packets, scratch reuse and per-recording owners. These are real GPU passes when enabled. Bloom does not make the program cheaper than turning Bloom off. No additional enhancement/framework added. |
+| ambient occlusion, Donut tone mapping/Bloom, sharpening/NIS scaler | Retain optional defaults, cached immutable binding packets, scratch reuse and per-recording owners. These are real GPU passes when enabled. Bloom does not make the program cheaper than turning Bloom off. No additional enhancement/framework added. |
 | Capture, status/event log, profiling, usage sampler, DRED/watchdog | Disk writes and capture readbacks are on workers; no new synchronous diagnostic GPU readback in game callbacks. Active captures can still consume major GPU bandwidth/storage and skip busy slots. Profiling is opt-in. Failure evidence and device-removal diagnostics are useful, not obsolete rendering code. |
 | Build, SDK options, tests and additive installer | Full shipping source built with current SDKs/NVRHI and production discovery adapter. SDK absence must remain a visible unavailable feature, never a fake pass. Test stubs are not install payload. Existing prepare/hash/rollback machinery is reused. |
 
@@ -200,7 +200,7 @@ the final combined logs preserve successes and failures separately.
 
 The cleanup snapshot's complete Release suite: **227 passed, 5 skipped, zero
 failed, 232 cases, 372.19 seconds**. The three native correctness fixes combined
-with Opus's work: **7 affected tests passed, zero skipped/failed, 12.33 seconds**.
+with the work: **7 affected tests passed, zero skipped/failed, 12.33 seconds**.
 Reintroducing the old Present equality guard: **both separate native graphics
 and compute tests fail**, as expected; the guard was restored to the corrected
 source immediately afterward. The five full-suite skips were the unavailable NR
@@ -218,7 +218,7 @@ coverage, not a reason to discard the core or build another framework.
 
 Runtime source: **`12eb534cd1e070d5e0f596e76dbf140256eb040e`**.
 Integration: [PR116](https://github.com/cfitz3219/NeuralAliasAbundance/pull/116)
-into `claude/se5-overhead-argon`; no extra broad review cycle requested.
+into `team/se5-overhead-team`; no extra broad review cycle requested.
 
 - Complete production discovery-adapter Release build passed with SDKs/NVRHI.
 - Fresh final full suite: **227 passed, 5 skipped, 0 failed, 232 cases,
@@ -262,18 +262,18 @@ reduction is claimed. Staged locally as
 `local/universal-dx12-audit-20261106/NA-SE5-audit-12eb534`, with **17 verified
 payloads** and the existing additive rollback. User CMD aliases were not changed.
 
-Opus concurrently published `d4ed2b7`, including new XeGTAO temporal work from
+The team concurrently published `d4ed2b7`, including new ambient occlusion temporal work from
 `bdd0fbd`. That later feature is outside this frozen runtime qualification. I
 read it and posted three concrete findings to main COMMS (`62be385`): Prepare
 advances history/parity before recording/submission, disabled/unavailable history
 still allocates four textures and runs the temporal pass, and the public motion
-input must not blindly create an R32G32 SRV for a different actual format. Opus
+input must not blindly create an R32G32 SRV for a different actual format. The team
 owns those active AO edits; this audit does not count them as repaired or tested.
 The findings specify discard, never-recorded and multiple-in-flight regressions
 and reuse of existing Frame/lease/commit machinery. The temporal method itself
 is useful; these are implementation corrections, not a request to remove it.
 
-Merge PR116 normally into Opus's current line to preserve that newer work.
+Merge PR116 normally into the current line to preserve that newer work.
 Read-only merge-tree against `d4ed2b7` succeeds cleanly (tree
 `6434fdab6b525f2eae2a64107fdf0460864c546d`). Do not replace his current branch or
 CMD with this earlier feature snapshot. Cort still owns all actual game testing.

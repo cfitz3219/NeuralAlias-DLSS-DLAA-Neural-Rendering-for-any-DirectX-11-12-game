@@ -1,7 +1,7 @@
 function Write-LightingTrialReport {
     param([string]$Exe, [string]$Destination, [bool]$FlatMap)
     $package = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'package.json') | ConvertFrom-Json
-    $python = Join-Path $env:USERPROFILE '.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe'
+    $python = Join-Path $env:USERPROFILE '.cache\agent-runtimes\agent-primary-runtime\dependencies\python\python.exe'
     if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
         $command = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         if (!$command) { throw 'Python with NumPy is required for offline scoring. The original captures are saved.' }

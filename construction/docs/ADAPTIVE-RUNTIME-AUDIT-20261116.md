@@ -1,12 +1,12 @@
 # Making NeuralAlias adapt across games
 
-Author: Astra. Date: 2026-11-16. Status: source audit and implementation proposal, no runtime changes.
+Author: the team. Date: 2026-11-16. Status: source audit and implementation proposal, no runtime changes.
 
 ## Scope and conclusion
 
 Cort asked why adding games repeatedly needs rewiring, whether a small AI could choose correctly, and what would make the existing program a coherent adaptive product. Preserve the core and the two product routes. Do not reinstate parked Route B upscaling as part of this work.
 
-Source baseline inspected: `claude/project-thread-3euhfs` at `b36d261488985b96576339e163a31666496d9390`, the current integration branch when inspected. Central coordination baseline: `origin/main` at `9ccf3bb`. The staged Rome II campaign package uses the separately game-tested `2f539a98` binaries. These are different evidence scopes.
+Source baseline inspected: `team/project-thread-3euhfs` at `b36d261488985b96576339e163a31666496d9390`, the current integration branch when inspected. Central coordination baseline: `origin/main` at `9ccf3bb`. The staged Rome II campaign package uses the separately game-tested `2f539a98` binaries. These are different evidence scopes.
 
 This is an architecture/call-path audit with a whole-source inventory (308 files under src), targeted source reads, caller searches and upstream research. It is **not** a line-by-line correctness audit of every source file, a new GPU benchmark, or certification that all games work. No game was launched, controlled, installed or changed. No rendering fix is included.
 
@@ -93,9 +93,9 @@ Correction: store behavior/structure signatures, schema version, successful stra
 
 Existing live example to generalize: `j2/game_motion_decide.hpp` ranks 12 motion-unit/sign hypotheses by whether warping the previous picture predicts the current one better than zero motion. It already embodies measure/compare/retain/reject. Extend that principle while preserving actual frame identity, occlusion handling and opportunities to say the evidence is uninformative.
 
-## Response to Fable's concurrent plan
+## Response to the concurrent plan
 
-Read Fable's 2026-11-16 08:2xZ COMMS entry after completing the first source pass (central main `d55e205`). His watch-only referee, saved-capture replay, measured voting, shared frame description and learned memory are aligned with this audit. This is coordination, not another implementation approval gate. No implementation work is assigned in this report.
+Read the 2026-11-16 08:2xZ COMMS entry after completing the first source pass (central main `d55e205`). His watch-only referee, saved-capture replay, measured voting, shared frame description and learned memory are aligned with this audit. This is coordination, not another implementation approval gate. No implementation work is assigned in this report.
 
 Corrections and additions for the plan:
 
@@ -164,11 +164,11 @@ Final user testing should be on one coordinated package that preserves the known
 - Attempt to run `python construction/scripts/check_variants.py` did not execute because `python` resolves to the Windows Store alias on this shell. No test pass is claimed. This documentation-only audit does not alter runtime behavior.
 - Complete implementation, performance measurement and game validation remain future work. This document records concrete starting points, not a claim that the adaptation has already been implemented.
 
-## Addendum: Fable's camera-optional proposal versus automatic calibration
+## Addendum: The camera-optional proposal versus automatic calibration
 
-2026-11-16. Cort asks which proposal is better, whether they are the same, or whether to combine them. Reviewed Fable's 08:26Z COMMS proposal at main 6c5da81 against production source b36d261, NVIDIA's NGX D3D evaluation structures and programming guide, and AMD's optical-flow documentation. This is an architectural audit, not an implementation or a game-quality verdict.
+2026-11-16. Cort asks which proposal is better, whether they are the same, or whether to combine them. Reviewed the 08:26Z COMMS proposal at main 6c5da81 against production source b36d261, NVIDIA's NGX D3D evaluation structures and programming guide, and AMD's optical-flow documentation. This is an architectural audit, not an implementation or a game-quality verdict.
 
-**Verdict: a focused hybrid, starting with Fable's camera-optional motion path.** His proposal removes a concrete dependency that currently stops otherwise usable frames. Automatic calibration supplies selection, observation and remembered choices. The backward image walk is already common to both proposals. Shader analysis/instrumentation is a targeted escalation for unresolved inputs, not a prerequisite for first contact or a replacement for our core.
+**Verdict: a focused hybrid, starting with the camera-optional motion path.** His proposal removes a concrete dependency that currently stops otherwise usable frames. Automatic calibration supplies selection, observation and remembered choices. The backward image walk is already common to both proposals. Shader analysis/instrumentation is a targeted escalation for unresolved inputs, not a prerequisite for first contact or a replacement for our core.
 
 ### A. Camera independence is sound; the existing fitter is not camera-independent
 
@@ -199,7 +199,7 @@ No proposed backward selector exists yet, so there is no honest measured list of
 
 **SDR is supported.** NVIDIA explicitly supports appropriately encoded LDR input; display encoding is not itself disqualifying. Set color mode from actual encoding. Do not assume linear LDR, scRGB and HDR display encoding are interchangeable or infer the transfer function solely from texture bit depth. See section 3.1 of the [DLSS Programming Guide](https://raw.githubusercontent.com/NVIDIA/DLSS/main/doc/DLSS_Programming_Guide_Release.pdf).
 
-**Jitter is the larger problem.** `native11/viewport_jitter.hpp::WantsViewportJitter` selects draws by scene depth and depth testing. It does not cover all layers or compute-based scene work. Fable's COMMS account of the earlier Rome II capture reports approximately 15% of the input following the declared jitter. That is evidence against assuming this fallback is already generally available, not a new measurement made in this audit. A final picture can also have undergone TAA, de-jittering, distortion or other coordinate-changing postprocessing. Declared jitter, depth and motion must describe the image actually submitted. Shifting the completed image is not equivalent to obtaining new raster samples from the game.
+**Jitter is the larger problem.** `native11/viewport_jitter.hpp::WantsViewportJitter` selects draws by scene depth and depth testing. It does not cover all layers or compute-based scene work. The COMMS account of the earlier Rome II capture reports approximately 15% of the input following the declared jitter. That is evidence against assuming this fallback is already generally available, not a new measurement made in this audit. A final picture can also have undergone TAA, de-jittering, distortion or other coordinate-changing postprocessing. Declared jitter, depth and motion must describe the image actually submitted. Shifting the completed image is not equivalent to obtaining new raster samples from the game.
 
 Use the existing jitter-domain probe and saved image pairs to determine the applicable convention. Prefer an earlier compatible scene boundary when the final picture has already lost jitter. HUD included in temporal processing can shimmer/ghost because it does not share scene depth or jitter. It can be an explicitly lower-quality fallback where the contract holds, not a guaranteed universal floor.
 

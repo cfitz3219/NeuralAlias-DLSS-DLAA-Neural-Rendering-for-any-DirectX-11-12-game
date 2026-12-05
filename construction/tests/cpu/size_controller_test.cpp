@@ -1,4 +1,4 @@
-// Render-small changeover controller (COMMS 4bd474c I1.2, Astra a066d76): pure state, no Windows.
+// Render-small changeover controller (COMMS 4bd474c I1.2, the team a066d76): pure state, no Windows.
 // Fake renderers: (a) follows the request, (b) ignores it, (c) rebuilds buffers but keeps a native
 // scene, plus supersede / late events / UNKNOWN samples / contradiction resets / native DLAA.
 #include "test_support.hpp"

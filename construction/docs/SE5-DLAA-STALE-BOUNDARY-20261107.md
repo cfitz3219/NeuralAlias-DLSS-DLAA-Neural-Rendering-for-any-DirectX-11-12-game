@@ -4,9 +4,9 @@
 
 Cort reports unbearable DLAA flicker, with NVIDIA's registry-enabled diagnostic
 overlay disappearing and returning. Switching camera jitter, TOX2 2, optical flow
-and XeGTAO off/on does not eliminate it. The game was closed and Results saved
+and ambient occlusion off/on does not eliminate it. The game was closed and Results saved
 before this investigation. This is separate from the right/bottom viewport fringe
-repair f1868f6 / PR123 handed to Opus for installation.
+repair f1868f6 / PR123 handed to the team for installation.
 
 Evidence is from runtime **693d960**, process **8092**, not the viewport-edge candidate:
 
@@ -85,20 +85,20 @@ Further affected-suite and package results are appended below after completion.
 The fixture uses a fake model to test scheduling and actual image delivery.
 It is not a claim that the repaired runtime has already passed Cort's gameplay.
 No game launch, installation, or replacement of public CMDs occurred in this
-investigation. Opus retains installation coordination.
+investigation. The team retains installation coordination.
 
 ## Completed automated receipt and handoff
 
 Runtime commit **abf70fdc9432d30dd46907e1e9c8844deb407fdd**, PR124 targets
-`claude/se5-tox2-gates` at **304f1c9**, which already contains the separate edge
-fix. Read-only merge-tree check is clean. Opus can merge PR124 or cherry-pick
+`team/se5-tox2-gates` at **304f1c9**, which already contains the separate edge
+fix. Read-only merge-tree check is clean. The team can merge PR124 or cherry-pick
 abf70fd while retaining his TOX2 gate counters; do not replace that newer lane
 with this branch's baseline.
 
 The rebuilt affected suite completed **86 cases: 83 passed, 3 unsupported
 16x-MSAA skips, 0 failed**, 229.94 seconds. This includes automatic/forced
 placement, alternating/retired boundaries, late-bound native Quality producers,
-HUD, viewport jitter, draw replay, XeGTAO and five tests using real NVIDIA DLSS.
+HUD, viewport jitter, draw replay, ambient occlusion and five tests using real NVIDIA DLSS.
 Log: `C:\Users\Cort\NeuralAliasAbundance\local\se5-stale-boundary-regressions.log`.
 GitHub CI was still running at the handoff; no CI-success claim is made here.
 
@@ -110,7 +110,7 @@ Prepared standalone repair candidate `C:\Users\Cort\Documents\NA-se5-motion-abf7
   preservation checks passed.
 - Dedicated `NA-se5-dlaa-flicker-test.cmd` exists for this precise candidate;
   public update/results/rollback launchers were not repointed.
-- Opus should build his combined lane after integrating the source fix, retaining
+- The team should build his combined lane after integrating the source fix, retaining
   288d54b's TOX2 counter additions. The standalone candidate does not contain
   those independent newer counter changes.
 
@@ -118,7 +118,7 @@ No game install or game testing was performed for abf70fd. The actual saved-run
 diagnosis and the automated repair verification are distinct from post-repair
 gameplay acceptance.
 
-Claude independently confirmed the same three-on/two-off timeline and warned
+The team independently confirmed the same three-on/two-off timeline and warned
 that withdrawing the obsolete ending must not merely replace flicker with
 permanent misses. The final test-only refinement makes the NEW final writer
 also occur earlier in each recording, keeping its entry context ambiguous.

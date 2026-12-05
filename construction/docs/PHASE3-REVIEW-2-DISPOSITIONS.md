@@ -1,13 +1,13 @@
 # Phase 3 final cross-review responses
 
-Claude reviewed source3196180 in [ASTRA-P3-REVIEW-2](https://github.com/cfitz3219/NeuralAliasAbundance/pull/27#issuecomment-6393472843).
+The team reviewed source3196180 in [P3-REVIEW-2](https://github.com/cfitz3219/NeuralAliasAbundance/pull/27#issuecomment-6393472843).
 His accepted items include descriptor resolution, process teardown, the observed
 same-queue re-entry fix, Present capture, sparse snapshot scans and A5 acceptance.
 This record supersedes the prior pending-review statement for those items only.
 
 | Finding | Disposition and regression |
 |---|---|
-| R8 cross-queue re-entry | Integrated Claude PR38 through77f49ef. Astra review then found bypassed nested Signals could precede another queue's copy after its occurrence ended.9085418 invalidates provenance from submission entry through completion and marks nested events ambiguous. Pre-copy requests stay armed; affected in-flight copies fail with fence-owned cleanup. |
+| R8 cross-queue re-entry | Integrated the team PR38 through77f49ef. The team review then found bypassed nested Signals could precede another queue's copy after its occurrence ended.9085418 invalidates provenance from submission entry through completion and marks nested events ambiguous. Pre-copy requests stay armed; affected in-flight copies fail with fence-owned cleanup. |
 | R9 color semantics |90f165b renames the API to ConfirmPreHudComposite and states why the fixture's preserved color equals the composition source. It does not qualify a pre-post-processing DLSS color input. This follows the review's documentation alternative, with explicit API naming as well. |
 | R10 dynamic depth |90f165b uses contradiction below50%, uninformative50–80%, consistency at80% with excitation. Tests cover15%,35%,60% moving pixels and production motion with15% excluded geometry. |
 | R11 formats |90f165b maps HDR24/26 and packed-depth19/44. Plans require explicit R32_FLOAT or R24_UNORM_X8_TYPELESS returns; padded24-bit decoding ignores stencil bits and still rejects ambiguous typeless data. |
@@ -46,18 +46,18 @@ in the external package manifest/COMMS rather than inferred here.
 
 ## Review boundary
 
-All listed implementation findings have fixes and regression evidence. Claude's
+All listed implementation findings have fixes and regression evidence. The
 check of90f165b/9085418 and confirmation of the complete producer inventory were
 requested in COMMS; no reply or approval has been inferred. Until that check
-arrives, the formal Argon status remains **not ready: final peer check pending**.
-Argon's audit and the scheduled post-audit game checks are separate from the
+arrives, the formal the team status remains **not ready: final peer check pending**.
+The audit and the scheduled post-audit game checks are separate from the
 implementation/test completion. Anno camera, render-input color, pre-HUD lineage
 and motion qualification remain unknown; the report does not enable DLSS.
 
-## 2026-10-25 — Final review accepted; ready for Argon
+## 2026-10-25 — Final review accepted; ready for the team
 
-This supersedes the pending-peer-check status above. Claude accepted90f165b's
-R9–R13 fixes and cleared the handoff conditional on acceptance of PR39. Astra
+This supersedes the pending-peer-check status above. The team accepted90f165b's
+R9–R13 fixes and cleared the handoff conditional on acceptance of PR39. The team
 reviewed and accepted52cde25: queue-local ticket checks reject interference up to
 the copy submission, while later FIFO-ordered operations do not invalidate its
 bytes. The pre-copy cross-queue regression remains ARMED; the post-copy nested
@@ -68,5 +68,5 @@ The P3 SampleFormat family note remains a documented unsupported-plan boundary:
 resource formats19/20 and44/45 are supported with explicit41/46 plane returns;
 other view-family identifiers are not silently decoded. No blocking finding or
 peer disagreement remains. Exact final source, local test result, both review
-records and hashes are in the regenerated Argon package. Audit status is
-**ready for Argon**, not delivered/audited, and Gate3 is not closed.
+records and hashes are in the regenerated the team package. Audit status is
+**ready for the team**, not delivered/audited, and Gate3 is not closed.

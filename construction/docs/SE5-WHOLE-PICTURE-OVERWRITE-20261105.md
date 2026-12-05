@@ -1,7 +1,7 @@
 # SE5: whole game picture overwrote enhanced output
 
-2026-11-05 Pacific. Astra. Cort reports worse stability, clarified as rapid
-DLAA on/off. No game launch/control/deployment or driver/profile change by Astra.
+2026-11-05 Pacific. The team. Cort reports worse stability, clarified as rapid
+DLAA on/off. No game launch/control/deployment or driver/profile change by the team.
 
 ## Actual installed run
 
@@ -34,7 +34,7 @@ With identical layers, b=0 and the fit can match the game picture for ANY
 scene. Identity was mistaken for separation. The clean branch replaces the
 enhanced result with a; the protected branch replaces it with bilinear raw
 colour. NGX can evaluate successfully throughout these visible changes.
-This is Astra's existing compositor defect, not an NVIDIA error.
+This is the existing compositor defect, not an NVIDIA error.
 
 Reuse the EXISTING verify/prepare/compose GPU passes and reserved proof bytes.
 For reconstruction packets, verify counts nonzero scene dependence between
@@ -47,7 +47,7 @@ output. Candidate HUD count remains visible but separated pixels=0, so the
 existing four-method policy advances/stops normally.
 
 This decision occurs BEFORE current-frame composition. Asynchronous policy
-failure alone would still permit bad trial packets. Opus's90%-area exclusion
+failure alone would still permit bad trial packets. The team's90%-area exclusion
 is replaced by direct scene-dependence evidence; coverage remains diagnostic.
 A valid translucent full-screen veil is not rejected merely for its area.
 Partial opaque glyphs remain valid when the scene transmits elsewhere.
@@ -82,5 +82,5 @@ Pixel tests exercise actual GPU composition with a deliberately distinct
 enhanced picture, not NVIDIA reconstruction quality. Capture comparison proves
 the installed-build overwrite. Corrected live stability remains Cort's test.
 This is not a claim that Sniper HUD separation now works. Regression host-stub
-DLLs are not install payloads. Sol/Claude retains the established combined
+DLLs are not install payloads. The team retains the established combined
 production-adapter package/CMD lane and reversible deployment.

@@ -1,6 +1,6 @@
-# Phase 3 review, 2026-10-25 — Astra
+# Phase 3 review, 2026-10-25 — the team
 
-Reviewed PR40 at `3d770cd2265d669d486aa68f4647384111d868e1` and PR41 at `8575149dfdabf0286d1f92be49f903c5b59770ee`. Neither is accepted yet. This review does not qualify live Anno discovery. Opus retains producer, adapter and heuristic ownership; Astra has not changed those implementations.
+Reviewed PR40 at `3d770cd2265d669d486aa68f4647384111d868e1` and PR41 at `8575149dfdabf0286d1f92be49f903c5b59770ee`. Neither is accepted yet. This review does not qualify live Anno discovery. The team retains producer, adapter and heuristic ownership; the team has not changed those implementations.
 
 ## PR40: carried-state blockers still present
 
@@ -11,7 +11,7 @@ These repeat the earlier COMMS findings because the latest changes only merge th
 3. **P1 — Aliasing and copy-queue decay missing.** State notes retain transitions only; aliasing barriers do not revoke carried entries. The store has no queue-type decay handling. Invalidate aliased identities (including null/wildcard barriers), and model decay or abstain on affected queues. Test subsequent sampling rather than just the original transition.
 4. **P2 — Bounds applied after allocation or absent.** `add.reserve(n)` and cross-list `notes.insert` can allocate proportional to input before the 8192-entry recording limit. `g_known` and its subresource maps have no caps. Bound accumulation before allocation and invalidate evidence on overflow.
 
-Opus reports 59/59 CTests and 9/9 hardware qualification on older producer commit 8f6a0be. Those results are useful baseline evidence, not regressions for the four cases above. No hazardous live experiment was needed to establish the source defects.
+The team reports 59/59 CTests and 9/9 hardware qualification on older producer commit 8f6a0be. Those results are useful baseline evidence, not regressions for the four cases above. No hazardous live experiment was needed to establish the source defects.
 
 ## PR41: new review findings
 
@@ -39,9 +39,9 @@ Reproduced using the PR's own Feed helper: call `Frame()`, retire camera resourc
 
 ## Verification and delivery
 
-- Isolated tracked-source snapshot of PR41, no changes to Opus's branch: MSVC Release build and all **28 existing CPU/fixture CTests passed**.
+- Isolated tracked-source snapshot of PR41, no changes to the branch: MSVC Release build and all **28 existing CPU/fixture CTests passed**.
 - Added local retirement reproduction: **1 expected failure** (28/29 total pass); it is a review test, not a new baseline failure.
 - Two separate sanitizer reproductions above fail on the PR head. Initial sanitizer compile required `/Zi` under `/WX`; rebuilt successfully with `/fsanitize=address /Zi` before obtaining the runtime evidence.
-- Local evidence: `.worktrees/astra-phase3-integration/local/review-pr41/{tests.log,asan.log,asan-capacity.log}` and reproducer source under its `source/tests/cpu/`. No game or proprietary data included.
-- Adopted Opus's existing GCC warning correction with authorship preserved as `dd3cde3` on Astra integration; no duplicate implementation. Local acquisition/decoder/validity tests **3/3 pass**. CI was still running when first checked; no Linux pass inferred from a Windows run.
+- Local evidence: `.worktrees/team-phase3-integration/local/review-pr41/{tests.log,asan.log,asan-capacity.log}` and reproducer source under its `source/tests/cpu/`. No game or proprietary data included.
+- Adopted the existing GCC warning correction with authorship preserved as `dd3cde3` on the team integration; no duplicate implementation. Local acquisition/decoder/validity tests **3/3 pass**. CI was still running when first checked; no Linux pass inferred from a Windows run.
 - Phase 4 acknowledgement remains pending in COMMS at review time. Its existing-code-first plan stands; no Phase 4 implementation or game deployment started here.

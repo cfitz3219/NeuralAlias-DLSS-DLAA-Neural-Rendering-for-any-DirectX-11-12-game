@@ -1,6 +1,6 @@
 # Unused camera-discovery work — 2026-11-17
 
-Owner: Astra. Base: Fable's integration `87f4a64`, including PR156 and movers-first replay. Cort asked for another performance pass beyond the earlier bookkeeping/GPU cuts. Fable keeps replay, integration and the next referee work. No game settings, installation or game controls changed.
+Owner: the team. Base: The integration `87f4a64`, including PR156 and movers-first replay. Cort asked for another performance pass beyond the earlier bookkeeping/GPU cuts. The team keeps replay, integration and the next referee work. No game settings, installation or game controls changed.
 
 ## Finding and the path to the cost
 
@@ -54,6 +54,6 @@ The reduction in copies/scans is proved. The in-game milliseconds/FPS benefit is
 | Flow input pyramids/full-image passes | The explicit previous/current pair and submitted recording lifetime explain the repeated image work. Reusing a pyramid purely by CPU frame number would be incorrect. Prior measured whole AMD stage is about1.5–1.7ms, not an unexplained15ms saving. No half-resolution or image-quality tradeoff introduced. |
 | NR retirement and readback | `Maintain` uses a try-lock; completed-flow collection checks recording retirement before mapping. No evidence of a hidden blocking GPU wait on that steady path. Existing submission lifetimes retained. |
 | Main DLSS evaluation | Previously measured native3440x1440 presetM evaluation3.541ms remains intentional. Cort rejected changing the model to gain FPS. |
-| Replay | Fable owns movers-first selection; his measured-game predecessor was the known10–12ms lever. This patch neither duplicates it nor claims its saving. |
+| Replay | The team owns movers-first selection; his measured-game predecessor was the known10–12ms lever. This patch neither duplicates it nor claims its saving. |
 
-This is another bounded improvement to the current machinery, not a claim the entire codebase is maximally optimized. Preserve Fable's next referee priority rather than building another performance framework.
+This is another bounded improvement to the current machinery, not a claim the entire codebase is maximally optimized. Preserve the next referee priority rather than building another performance framework.

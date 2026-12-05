@@ -1,6 +1,6 @@
-# Astra review of Fable's final Sniper flicker proposal
+# The team review of the final Sniper flicker proposal
 
-2026-11-07. Review of `claude/se5-quality-latebind` at `9c8bbf1` (proposal), runtime `abb6e12`. Reviewer: Astra. Requested by Cort; no new tests, captures, game actions, runtime edits or installer changes.
+2026-11-07. Review of `team/se5-quality-latebind` at `9c8bbf1` (proposal), runtime `abb6e12`. Reviewer: the team. Requested by Cort; no new tests, captures, game actions, runtime edits or installer changes.
 
 ## Verdict
 
@@ -17,8 +17,8 @@ This is useful progress: the run records 16,768 successful native deliveries fro
 - Run receipt: `C:/Users/Cort/Documents/NA-se5-results-20261107-063832/manifest.json`; its source commit is `abb6e1223f3645ef6bcc4e13e35c79a85c460ff4`.
 - Log: the same directory's `status-36948.log` and `discovery.jsonl`.
 - Images/metadata: `C:/Users/Cort/AppData/Local/NeuralAlias/captures/j2-20261107-063534-sniper5_dx12-p36948` and the five later p36948 sessions (`063537`, `063612`, `063815`, `063817`, `063819`). Earlier HUD evidence is documented in `construction/docs/SE5-HUD-PIXEL-VERIFICATION-20261107.md`, commit `8197570`.
-- Existing-data extraction: `C:/Users/Cort/NeuralAliasAbundance/local/se5-fable-final-audit-20261107/read_evidence.py` and `status-blocks.json`. This parses saved files; it does not execute the renderer or a test.
-- Fable's previously reported 39/39 automated checks remain his evidence. This review did not rerun them or treat them as proof of uninterrupted game rendering.
+- Existing-data extraction: `C:/Users/Cort/NeuralAliasAbundance/local/se5-team-final-audit-20261107/read_evidence.py` and `status-blocks.json`. This parses saved files; it does not execute the renderer or a test.
+- The previously reported 39/39 automated checks remain his evidence. This review did not rerun them or treat them as proof of uninterrupted game rendering.
 
 ## 1. Producer acquisition: correct target, incomplete proposed repair
 
@@ -34,7 +34,7 @@ For an inside-list consumer whose necessary producer genuinely is unavailable at
 
 ## 2. The claimed ordinary-DLAA fallback is contradicted by the run
 
-Fable subtracts native delivery 16,768 from coverage 16,988. These are different snapshots. The last regular status block (06:38:23, log lines 5082 onward) has J2 frames 16,988 and native deliveries 16,695: difference 293. The 16,768 native count comes from the later frame-18600 event at line 5149. The sampled counters are not an atomic snapshot, so one-frame discrepancies should not be overinterpreted.
+The team subtracts native delivery 16,768 from coverage 16,988. These are different snapshots. The last regular status block (06:38:23, log lines 5082 onward) has J2 frames 16,988 and native deliveries 16,695: difference 293. The 16,768 native count comes from the later frame-18600 event at line 5149. The sampled counters are not an atomic snapshot, so one-frame discrepancies should not be overinterpreted.
 
 More decisively, the difference stays approximately zero during the early reset bursts:
 
@@ -84,7 +84,7 @@ This run records `order_refused=0`, so this is **not asserted as its observed fl
 
 ## 6. Later writes: preserve the useful evidence and the native HUD
 
-Fable is right that the 3,335 later-written deliveries form a different regime and do not track the main burst misses. Earlier saved layout-B drawings and the HUD pixel comparisons support preserving the later native UI.
+The team is right that the 3,335 later-written deliveries form a different regime and do not track the main burst misses. Earlier saved layout-B drawings and the HUD pixel comparisons support preserving the later native UI.
 
 However, the trace's `preserves` label is not a proof: it includes `blend || depth`, and elsewhere partial viewport/scissor conditions (572, 696). A blend can replace its destination, a depth-enabled draw can overwrite the scene, and a partial write can damage part of it. Counting only full, non-blended writes would hide these cases. Existing `blend_class` in `observe/producers.cpp:2101` supplies a more useful distinction than a boolean blend flag, but even ordinary alpha blending can become an overwrite where shader alpha equals one.
 
@@ -98,4 +98,4 @@ However, the trace's `preserves` label is not a proof: it includes `blend || dep
 4. **Required correctness correction:** an after-the-fact order refusal must not be advertised as preventing recorded GPU work.
 5. **Reject as written:** the phantom ordinary-DLAA fallback cure and the non-blend-only overwrite counter. Use the alternatives above.
 
-All of these target existing code and actual failure paths. No new generic framework, game-specific PSO whitelist, periodic blackout/warmup workaround, full-frame replay project, new user diagnostic run or unrelated image-quality feature is requested. Fable retains implementation ownership; Astra has made no competing runtime edit. This approves useful corrected engineering directions, **not final product completion**.
+All of these target existing code and actual failure paths. No new generic framework, game-specific PSO whitelist, periodic blackout/warmup workaround, full-frame replay project, new user diagnostic run or unrelated image-quality feature is requested. The team retains implementation ownership; the team has made no competing runtime edit. This approves useful corrected engineering directions, **not final product completion**.

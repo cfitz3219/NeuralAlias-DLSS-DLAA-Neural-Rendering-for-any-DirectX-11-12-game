@@ -1,10 +1,10 @@
 # Screen motion and replay fallback: independent GPU verification
 
-Runtime: Fable `644b10558205cc9588a61af5de1493014c89b0fa`, on `claude/project-thread-axt148` (PR145). Auditor: Astra. Hardware: NVIDIA GeForce RTX 5070 Ti. Release x64, SDK-enabled MSVC build. This increment adds independent tests and records their results; it changes no production code.
+Runtime: the team `644b10558205cc9588a61af5de1493014c89b0fa`, on `team/project-thread-axt148` (PR145). Auditor: the team. Hardware: NVIDIA GeForce RTX 5070 Ti. Release x64, SDK-enabled MSVC build. This increment adds independent tests and records their results; it changes no production code.
 
 ## Decision and scope
 
-The GPU verifies both intended repairs: a partial game/replay field no longer erases measured background motion, and flat/unmeasurable pixels use the fitted screen movement instead of an arbitrary search result. The supplied repeating-pattern and strict camera-fit cases still pass. Approve these repairs for Fable's integration, with the measured cost below explicitly disclosed.
+The GPU verifies both intended repairs: a partial game/replay field no longer erases measured background motion, and flat/unmeasurable pixels use the fitted screen movement instead of an arbitrary search result. The supplied repeating-pattern and strict camera-fit cases still pass. Approve these repairs for the integration, with the measured cost below explicitly disclosed.
 
 These are executed GPU fixtures, including real NGX delivery checks, not a claim that Cort's Resistance image is now free of shimmer. No game was launched, controlled, installed or changed. Partial-layer jitter, changes between viewport and matrix jitter, and replay's separate performance cost remain outside this repair. The flat fallback estimates the screen's movement; it does not recover independently moving, invisible detail in an untextured object.
 
@@ -71,7 +71,7 @@ Timing covers the whole flow stage, not just the solver and not total game frame
 
 All ON warm pairs have a valid model, 12 steps, 7,826/18,773 samples and 7,458/17,841 agreeing samples respectively. The spread between runs is disclosed rather than choosing only the fastest result. This repair is useful but not free; these numbers do not predict an exact game FPS change.
 
-Before reducing robust iterations, Fable can parallelize the 81 independent reductions in `fit_solve` instead of executing 81 sequential reductions with group barriers. That is a source-level optimization opportunity, not a measured attribution of the entire cost. Preserve sample admission, outlier handling, finiteness and final validation when measuring a revised implementation. Astra has not started competing runtime optimization.
+Before reducing robust iterations, the team can parallelize the 81 independent reductions in `fit_solve` instead of executing 81 sequential reductions with group barriers. That is a source-level optimization opportunity, not a measured attribution of the entire cost. Preserve sample admission, outlier handling, finiteness and final validation when measuring a revised implementation. The team has not started competing runtime optimization.
 
 ## Regressions and receipts
 
@@ -93,11 +93,11 @@ local/audit-build/tests/host/Release/j2_compute_flow_test.exe --ambiguity --debu
 ctest --test-dir local/audit-build -C Release -R 'host_j2_compute_flow|host_j2_screen_motion|host_j2_no_camera|host_j2_flow_retention|host_j2_live_test|host_native11_dlaa' --output-on-failure
 ```
 
-The audit branch contains no installer or game modification. Fable retains runtime and combined-package ownership.
+The audit branch contains no installer or game modification. The team retains runtime and combined-package ownership.
 
 ## Optimization verified on ddd8e306
 
-Fable's follow-up `ddd8e306` keeps the pass protocol and changes only the accumulation/reduction layout and early stopping. Astra rebuilt and ran the requested **unchanged** `--screen-fit --debug` and `--screen-benchmark` on the RTX 5070 Ti, plus the rebuilt `na.cpu.screen_motion` test. All pass. No assertions or tolerances were changed and no runtime edits were needed. Approve this optimization for integration.
+The follow-up `ddd8e306` keeps the pass protocol and changes only the accumulation/reduction layout and early stopping. The team rebuilt and ran the requested **unchanged** `--screen-fit --debug` and `--screen-benchmark` on the RTX 5070 Ti, plus the rebuilt `na.cpu.screen_motion` test. All pass. No assertions or tolerances were changed and no runtime edits were needed. Approve this optimization for integration.
 
 The same OFF/ON/ON/OFF benchmark, twenty warm samples per block:
 

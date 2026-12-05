@@ -1,6 +1,6 @@
 # Ghost of Tsushima Gate 2 validation — 2026-10-24
 
-User authorized reversible deployment and separate FSR/XeSS sessions, with native DLSS unselected. Argon remains deferred. Initial estimate: 45–90 minutes, user attendance potentially needed for game controls.
+User authorized reversible deployment and separate FSR/XeSS sessions, with native DLSS unselected. The team remains deferred. Initial estimate: 45–90 minutes, user attendance potentially needed for game controls.
 
 ## Installed build and interface inspection
 
@@ -16,7 +16,7 @@ References: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1
 
 ## Preparation and discovered startup gap
 
-The Streamline proxy lacked the FSR/XeSS watcher startup implemented in the generic host. Added startup with observe defaults and explicit replacement opt-ins, plus five-second worker status counters for hooks, contexts, calls, replacements, fallbacks, backend success and errors. No GPU waits/readbacks added. Candidate 1d82b1b on astra/g2-ghost-validation; draft PR #19. Fresh Release build, all 30 CTests (including real NGX), and deployment/rollback script tests pass. These do not yet test successful game startup.
+The Streamline proxy lacked the FSR/XeSS watcher startup implemented in the generic host. Added startup with observe defaults and explicit replacement opt-ins, plus five-second worker status counters for hooks, contexts, calls, replacements, fallbacks, backend success and errors. No GPU waits/readbacks added. Candidate 1d82b1b on team/g2-ghost-validation; draft PR #19. Fresh Release build, all 30 CTests (including real NGX), and deployment/rollback script tests pass. These do not yet test successful game startup.
 
 Deployment uses construction/scripts/deploy-sl-proxy.ps1 and its hash-checked manifest in local/gate2-ghost. Original Streamline is renamed sl_interposer_real.dll and separately copied to backups/sl.interposer.dll. Original SHA256 AA20B751432B1BA19A06379117A4ADA8A8BA37C882E06A6203DD52FC8246BB1F. User NeuralAlias settings and discovered game registry settings exported to backups; no saves modified. Local rollback.ps1 invokes the hash-checking rollback. Native NVIDIA/AMD/Intel runtime DLLs are unchanged. Manifest verified deployed proxy, original and INI hashes.
 
@@ -35,4 +35,4 @@ Fresh PID 45240: at 03:39:00, 734/734 XeSS calls replaced; at 03:40:05, 7,936/7,
 
 Sampled XeSS gameplay rendered characters, terrain, reflections, particles and smoke without obvious full-frame corruption. Stationary gameplay samples were approximately 81–84 FPS; overlay 83 FPS/12.1 ms, status 83.8 FPS/11.93 ms. Cinematic samples 81–95 FPS. These differing scenes/settings are not an FSR-vs-XeSS benchmark. DLSS GPU timing was explicitly unavailable in the overlay; logged 0.00 is not zero cost. NVIDIA diagnostic text identified DLSS 3.7.0, generic app, preset F, 3440x1440 -> 3440x1440 in sampled views; this does not establish all DRS extents or quality modes. No physical device-loss, extended stability, fast camera-motion/HUD or quantitative image-quality qualification claimed.
 
-Evidence retained locally in fsr-session/status-{initial,overlay,gameplay,final}.log and xess-session/status-gameplay.log under local/gate2-ghost. Game remains running with XeSS selected and replacement enabled, original DLL backup and rollback script intact. Gate 2 remains open for review, deferred Argon audit and remaining quality/lifecycle coverage. Both installed-build interceptor routes have now demonstrated successful real DLSS replacement; FSR's mixed-history overlay limitation is retained explicitly.
+Evidence retained locally in fsr-session/status-{initial,overlay,gameplay,final}.log and xess-session/status-gameplay.log under local/gate2-ghost. Game remains running with XeSS selected and replacement enabled, original DLL backup and rollback script intact. Gate 2 remains open for review, deferred the team audit and remaining quality/lifecycle coverage. Both installed-build interceptor routes have now demonstrated successful real DLSS replacement; FSR's mixed-history overlay limitation is retained explicitly.

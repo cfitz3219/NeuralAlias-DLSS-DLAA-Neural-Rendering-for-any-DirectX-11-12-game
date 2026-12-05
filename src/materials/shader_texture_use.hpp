@@ -1,5 +1,5 @@
 // How a compiled Direct3D pixel shader reads each of its textures, from the shader's disassembly
-// text (the listing D3DDisassemble prints). Owner: Fable. Portable C++17; no hooks, no files.
+// text (the listing D3DDisassemble prints). Owner: the team. Portable C++17; no hooks, no files.
 //
 // Why: a prepared map larger than the game's texture is the same picture only to a shader that
 // reads it by plain filtered sampling, where the sampler turns 0..1 coordinates and screen

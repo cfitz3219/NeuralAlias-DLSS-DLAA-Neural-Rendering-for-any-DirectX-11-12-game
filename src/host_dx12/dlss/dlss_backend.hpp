@@ -117,7 +117,7 @@ struct EvalDesc {
     // mask (NON_PIXEL_SHADER_RESOURCE), 1 = trust this frame's colour (HUD protection), 0 = normal.
     ID3D12Resource* bias_current_color = nullptr;
     uint32_t render_w = 0, render_h = 0; // valid region of colour/depth (top-left)
-    // ARGON-G2-001: largest render size this source will use (dynamic resolution).
+    // REVIEW-G2-001: largest render size this source will use (dynamic resolution).
     // The feature is created at this size once; per-frame render sizes up to it
     // reuse the feature and its history. 0 = use render_w/render_h.
     uint32_t max_render_w = 0, max_render_h = 0;
@@ -227,7 +227,7 @@ bool Attach(ID3D12Device* device, const Api& api);
 void Shutdown();
 
 Capabilities GetCapabilities();
-// ARGON-G2-004: which device the backend runs on, and whether that device has
+// REVIEW-G2-004: which device the backend runs on, and whether that device has
 // been removed (the game will recreate it). After removal no GPU work can be
 // pending, so Shutdown() is safe and the backend can start again on the new one.
 bool IsBoundTo(ID3D12Device* device);
@@ -291,7 +291,7 @@ void BeforeExecute(ID3D12CommandQueue* queue, uint32_t count, ID3D12CommandList*
 // Present is where games learn of the removal) and from OnExecuted.
 bool ReleaseIfDeviceRemoved();
 
-// ARGON-G2-004: the one DLSS start-up/recovery path for every producer (FSR,
+// REVIEW-G2-004: the one DLSS start-up/recovery path for every producer (FSR,
 // XeSS, ...), serialised as a single transaction. Already running on `device`
 // -> true. Running on another device -> false, unless that device was removed
 // (the game recreated it after a device loss), in which case the backend is

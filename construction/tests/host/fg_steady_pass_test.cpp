@@ -1,4 +1,4 @@
-// Live x2, still-area steadying (fg/steady_pass.cpp): the production pass writes exactly what Astra's
+// Live x2, still-area steadying (fg/steady_pass.cpp): the production pass writes exactly what the team's
 // reference shader (construction/research/fg-wire-shimmer/fg_static_midpoint.hlsl, 93d279ca, embedded verbatim
 // below) writes, on a fixture with still and changing areas, moving and still motion, a thin moving
 // strip and picture edges that are not multiples of the 16x16 groups. Twice: with mv_scale 1 (her
@@ -27,7 +27,7 @@ namespace {
 constexpr uint32_t W = 83, H = 45;   // display size, not multiples of 16
 constexpr uint32_t MW = 42, MH = 23; // motion (render) size
 
-constexpr char kAstra[] = R"(// Offline 2x FG trial for linear FP16 scene colour. Dispatch before HUD composition.
+constexpr char kReference[] = R"(// Offline 2x FG trial for linear FP16 scene colour. Dispatch before HUD composition.
 Texture2D<float4> older : register(t0);
 Texture2D<float4> newer : register(t1);
 Texture2D<float2> motion : register(t2);
@@ -141,7 +141,7 @@ template <class T> std::vector<T> rows_of(ID3D12Resource* rb, const D3D12_PLACED
     return out;
 }
 
-// Astra's shader as she wrote it: SRV t0-t2, UAV u0, constants {width, height}.
+// the shader as she wrote it: SRV t0-t2, UAV u0, constants {width, height}.
 struct Reference {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
@@ -159,7 +159,7 @@ struct Reference {
         if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
             FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root))))
             return false;
-        if (FAILED(D3DCompile(kAstra, sizeof(kAstra) - 1, "astra_reference", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err))) {
+        if (FAILED(D3DCompile(kReference, sizeof(kReference) - 1, "reference", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err))) {
             if (err) std::printf("%s\n", static_cast<const char*>(err->GetBufferPointer()));
             return false;
         }
@@ -288,7 +288,7 @@ int main()
         }
         uint32_t counted = 0;
         const bool have_count = pass.ReadChanged(5, &counted);
-        std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against Astra's shader %u\n", label, n, changed, counted, mismatches);
+        std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against the shader %u\n", label, n, changed, counted, mismatches);
         CHECK(mismatches == 0);
         CHECK(changed > 200 && changed < n - 200); // both kinds of area are present
         if (have_count) CHECK(counted >= changed && counted <= changed + n / 10); // weight > 0 can round back to the same half value

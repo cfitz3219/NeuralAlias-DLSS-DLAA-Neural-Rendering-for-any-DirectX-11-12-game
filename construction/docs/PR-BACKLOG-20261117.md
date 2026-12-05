@@ -10,6 +10,6 @@ Cort asked to merge the open GitHub backlog where possible. The initial inventor
 | Rejected in live use | #79 | The user directed a return to 6f6b806. The abandoned stack and later alternatives are documented in construction/docs/VARIANTS.md. |
 | Preserve reports independently | #103, #139, #143 | The Intel/NVIDIA survey, original material proposal, and adaptive runtime audit are copied verbatim into this merge. The material proposal remains a proposal. The adaptive audit describes its stated baseline. |
 | Retained separately | #83, #88, #89, #90, #91, #92, #93, #94 | Unmerged Anno experiments, render-small/display-mode work, independent jitter/HUD experiments or legacy API work. These PRs have unique changes outside the current consolidation. |
-| Active or partially integrated | #142, #145 | #142 still has distinct material preparation and runtime changes beyond the earlier partial merges. #145 is Fable's active iteration for Resistance. |
+| Active or partially integrated | #142, #145 | #142 still has distinct material preparation and runtime changes beyond the earlier partial merges. #145 is the active iteration for Resistance. |
 
 The branches and commit history remain available. A PR merge records source integration. Game behavior continues to be attributed to the exact build that was run.

@@ -1,7 +1,7 @@
 # Material baseline: plain colour upscale
 
-Owner: Fable. The comparison arm the coordinated candidate in `construction/tools/material_lab`
-(owner: Astra) has to beat: each source's base colour is enlarged by an existing,
+Owner: the team. The comparison arm the coordinated candidate in `construction/tools/material_lab`
+(owner: the team) has to beat: each source's base colour is enlarged by an existing,
 unmodified image upscaler; normals and roughness are left as the originals. It
 writes ordinary `construction/docs/MATERIAL-CACHE-V1.md` entries with one map (`base_color`),
 its own algorithm id, and the source identity copied exactly from the source

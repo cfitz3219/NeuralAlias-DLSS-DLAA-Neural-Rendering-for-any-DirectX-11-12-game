@@ -56,7 +56,7 @@ ReadHookStats GetReadHookStats();
 // at read time is tagged (last decimal nudged by one) when its width allows, so after the game
 // parsed it the float/double holding it can be found in the game's writable memory.
 //
-// A rare value identifies DATA RELATED to the setting, not its live owner (Astra 2026-11-01):
+// A rare value identifies DATA RELATED to the setting, not its live owner (the team 2026-11-01):
 // the parsed, menu, last-applied, save and scratch copies can all hold it. So copies are never
 // written all at once. Each candidate is tried ALONE; the caller watches J2 and reports whether
 // the scene extent actually changed (and DLSS upscaled). A candidate that did not move the

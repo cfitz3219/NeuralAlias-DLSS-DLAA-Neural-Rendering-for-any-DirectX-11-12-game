@@ -89,10 +89,10 @@ struct SceneOverlay {
     bool mesh = false;              // more vertices than a full-screen pass
     bool scene_viewport = false;    // one viewport covering the whole scene target
     bool after_handover = false;    // the scene was already handed to DLSS (or proven resolved)
-    // VARIANT: jitter/stationary-source-readers (Astra, 2026-11-26): the mesh's pixel shader reads a depth-like
+    // VARIANT: jitter/stationary-source-readers (2026-11-26): the mesh's pixel shader reads a depth-like
     // layer written THIS frame on the game's own grid (by draws that did not take the sample), or a proven exact
     // copy of one. Its exact texel lookups only agree with that grid: it stays on it, or it reads the wrong texel
-    // (black on every sample in Astra's fixture). A mesh reading a layer written on the sample's grid is the
+    // (black on every sample in the fixture). A mesh reading a layer written on the sample's grid is the
     // shader-depth rule's; a mesh reading no such layer (the rails) takes the sample.
     bool reads_stationary_layer = false;
 };

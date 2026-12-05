@@ -120,7 +120,7 @@ int main()
         f = GoodFrame(); f.motion_space = abundance::MotionSpace::pixels_current_to_previous; f.motion.extent = f.output;
         CHECK(na::dlss::FromFrame(f, r, Quality::MaxQuality, &e, &why));
         CHECK(e.mv_display_res && e.mv_scale_x == 1.f);
-        // ARGON-G2-009: normalised motion at OUTPUT resolution scales by the output extent.
+        // REVIEW-G2-009: normalised motion at OUTPUT resolution scales by the output extent.
         f = GoodFrame(); f.motion.extent = f.output; // normalized_current_to_previous
         CHECK(na::dlss::FromFrame(f, r, Quality::MaxQuality, &e, &why));
         CHECK(e.mv_display_res && e.mv_scale_x == 1920.f && e.mv_scale_y == 1080.f);
@@ -327,7 +327,7 @@ int main()
     CHECK(fake::allocs == fake::destroys);
     d.WaitIdle();
 
-    // ---- Gate 2 regressions (Astra R-301, R-303, R-305) ----
+    // ---- Gate 2 regressions (the team R-301, R-303, R-305) ----
     fake::available = true;
     REQUIRE(na::dlss::Attach(d.device.Get(), fake::MakeApi()));
     D3D12_COMMAND_QUEUE_DESC q2d{}; q2d.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -533,7 +533,7 @@ int main()
     d.WaitIdle();
     na::dlss::Shutdown();
     REQUIRE(na::dlss::Attach(d.device.Get(), fake::MakeApi()));
-    // ARGON-G2-001: dynamic resolution up AND down within the stated maximum
+    // REVIEW-G2-001: dynamic resolution up AND down within the stated maximum
     // keeps one feature and one history (reset only on the first frame).
     {
         const uint64_t created = na::dlss::GetStats().features_created;
@@ -595,7 +595,7 @@ int main()
     for (int i = 0; i < 600; ++i) kick(d.queue.Get());
     d.WaitIdle();
     na::dlss::Shutdown();
-    // ARGON-G2-004: one start-up transaction for every producer.
+    // REVIEW-G2-004: one start-up transaction for every producer.
     {
         static std::atomic<int> inits{0};
         static ID3D12Device* attach_to = nullptr;

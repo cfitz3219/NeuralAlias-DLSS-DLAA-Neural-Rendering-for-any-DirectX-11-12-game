@@ -2,7 +2,7 @@
 // by a "lighting" draw the way a game reads its scene depth. Before the hand-over the read sees the
 // jitter (and the widened viewport); after it (a view that existed before, and one made after) it
 // sees the depth the game's own pixel-centre rays expect, whichever sample the frame used; turned
-// off, the game's own depth is back. Also (Astra's audit of 2db2250e): a recording that is never
+// off, the game's own depth is back. Also (the audit of 2db2250e): a recording that is never
 // submitted hands nothing over; a view with its own component mapping keeps it; a barrier inside a
 // game query adds nothing to the query; a barrier before the game has bound its state still gets
 // the corrected depth before the read. And (her note on 2886fbfb): with the game's predication

@@ -1,4 +1,4 @@
-# C3 (MASTER-PLAN Phase 1): reconstructed host / GPU / proxy tests (Claude-owned).
+# C3 (MASTER-PLAN Phase 1): reconstructed host / GPU / proxy tests (team-owned).
 # Device tests try hardware first, then WARP (software D3D12), so most of them
 # also run on the hosted CI runner. A test that truly needs NVIDIA hardware or
 # the NGX runtime is labelled "nvidia" and only runs in Cort's test sessions.
@@ -58,7 +58,7 @@ if(NA_HAVE_NGX_SDK)
   target_compile_features(observe_hotpath_bench PRIVATE cxx_std_20)
   target_link_libraries(observe_hotpath_bench PRIVATE abundance_options host_dx12 d3dcompiler)
   target_include_directories(observe_hotpath_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  # Opus's automatic-scene benchmark uses a fake model and real DX12.
+  # the automatic-scene benchmark uses a fake model and real DX12.
   add_executable(auto_scene_bench EXCLUDE_FROM_ALL auto_scene_bench.cpp)
   target_link_libraries(auto_scene_bench PRIVATE abundance_options host_dx12)
   target_include_directories(auto_scene_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -278,7 +278,7 @@ if(NA_HAVE_NGX_SDK)
   set_tests_properties(host_nr_present_dependency_test PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 LABELS host)
 endif()
 
-# Argon audit #2: depth formats safe to copy as R32F (no device).
+# The team audit #2: depth formats safe to copy as R32F (no device).
 na_host_test(depth_format_test SOURCES depth_format_test.cpp)
 # Neural Rendering input preparation: shaders build; 24/16-bit depth -> R32F for a subrect.
 na_host_test(nr_depth_test SOURCES nr_depth_test.cpp LIBS host_dx12)
@@ -525,7 +525,7 @@ if(NA_HAVE_NGX_LIB)
 endif()
 
 if(NA_HAVE_NGX_LIB)
-  # Gate 2 hardware session: ARGON-G2-004 device loss with the real NGX runtime.
+  # Gate 2 hardware session: REVIEW-G2-004 device loss with the real NGX runtime.
   na_host_test(dlss_device_loss_test SOURCES dlss_device_loss_test.cpp LIBS host_dlss d3d12 dxgi
                ARGS "${CMAKE_CURRENT_BINARY_DIR}/dlss-device-loss-test" LABELS "gpu;nvidia")
   if(NA_DLSS_DLL)
@@ -791,7 +791,7 @@ na_host_test(presenter_ownership_test SOURCES presenter_ownership_test.cpp LIBS 
 na_host_test(fg_hud_paste_test SOURCES fg_hud_paste_test.cpp LIBS host_dx12 d3d12 dxgi LABELS gpu)
 # VARIANT hudpaste/moves-with-scene: interface anchored to a panning map placed at the generated picture's time.
 na_host_test(fg_hud_move_test SOURCES fg_hud_move_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
-# Live x2 still-area steadying equals Astra's reference shader; motion fill and dead zone (WARP when no GPU).
+# Live x2 still-area steadying equals the reference shader; motion fill and dead zone (WARP when no GPU).
 na_host_test(fg_steady_pass_test SOURCES fg_steady_pass_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
 # Live Frame Generation: the HUD sheet state at the final draw from same-recording barriers only (WARP).
 na_host_test(fg_sheet_state_test SOURCES fg_sheet_state_test.cpp LIBS host_dx12 d3d12 dxgi)

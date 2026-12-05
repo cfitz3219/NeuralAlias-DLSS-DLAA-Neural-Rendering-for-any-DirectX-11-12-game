@@ -1,5 +1,5 @@
-// Native-resolution HUD for render-small (P4-4). Sol's plan, built after her review of the
-// pixel-mask build (construction/docs/reviews/ANNO-HUD-a6f3f18-through-01653ff.md on astra/native-hud-review).
+// Native-resolution HUD for render-small (P4-4). The plan, built after her review of the
+// pixel-mask build (construction/docs/reviews/ANNO-HUD-a6f3f18-through-01653ff.md on team/native-hud-review).
 //
 // In render-small the game draws its whole frame, HUD included, into a render-size proxy back
 // buffer, and DLSS upscales that at Present. Upscaled HUD text looks soft, and the HUD was
@@ -110,7 +110,7 @@ struct Stats {
     uint32_t upstream_now = 0, last_source = 0;
     uint64_t upstream_learned = 0, upstream_dropped = 0, upstream_frames = 0;
     char upstream_why[64] = {};
-    // Current-lineage checks (Astra 20cddb8 H1b point 3): presents whose hand-off did not come
+    // Current-lineage checks (the team 20cddb8 H1b point 3): presents whose hand-off did not come
     // from the upstream, and of those, frames whose already-redirected HUD was laid on anyway.
     uint64_t lineage_miss = 0, lineage_recovered = 0;
     uint64_t world_depth = 0; // draws left in the picture because they are depth-tested on the scene depth

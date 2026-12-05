@@ -1,4 +1,4 @@
-# Select capture folders by the game that produced them (Astra/Cort 2026-11-03: every game shares
+# Select capture folders by the game that produced them (the team/Cort 2026-11-03: every game shares
 # LocalAppData\NeuralAlias\captures, so results scripts picked up other games' captures).
 # Since the capture_session change each folder has session.json {kind, exe, path, pid, process_started_utc}.
 #

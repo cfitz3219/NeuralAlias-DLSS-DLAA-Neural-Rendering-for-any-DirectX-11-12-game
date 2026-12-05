@@ -53,7 +53,7 @@ class RuntimeIdentity(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
 
-    def test_fables_shared_vectors(self):
+    def test_shared_vectors(self):
         levels = [(0, 0, bytes(range(16))), (0, 1, bytes(range(16,20)))]
         vectors = [((28,28,2,2,0,2,0,1), levels, "881dba1cbcd2dae281ca92e0a9c73a8991d0659c5ce5eada825a461706aa4ec1"),
                    ((28,29,2,2,0,2,0,1), levels, "f2daa7e114d47150a6d52aaf820d1af4a2aa4bf939bc5acb773c60fe435b82bc"),
@@ -98,7 +98,7 @@ class RuntimeIdentity(unittest.TestCase):
             actual = runtime_source.decode(source, bytes([10,20,30,40]))[0,0]
             np.testing.assert_allclose(actual, np.array([30,20,10,255 if fmt in (88,93) else 40])/255)
 
-    def test_fable_dds_dump_is_identical_to_raw_capture(self):
+    def test_dds_dump_is_identical_to_raw_capture(self):
         for header, levels in (((28,29,2,2,0,2,0,1),[(0,0,bytes(range(16))),(0,1,bytes(range(16,20)))]),
                                ((70,72,8,4,0,1,0,1),[(0,0,bytes(range(16)))])):
             index, digest = write_dump(self.root/"dump", header, levels)

@@ -1,6 +1,6 @@
 # Native DX11 / existing DX12 effects handoff
 
-Owner: Astra, coordinated with Opus's `native11/input_provider.hpp`. This is the
+Owner: the team, coordinated with the `native11/input_provider.hpp`. This is the
 first B2 implementation increment from `construction/docs/WWII-40-50-FPS-PLAN-20261109.md`.
 It is compiled separately and **not activated in the game or installer**.
 

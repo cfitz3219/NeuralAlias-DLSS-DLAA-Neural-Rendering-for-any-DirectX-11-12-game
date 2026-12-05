@@ -1,4 +1,4 @@
-"""Offline PyTorch model adapter; reuses Fable's baseline cache/mip/compressor.
+"""Offline PyTorch model adapter; reuses the baseline cache/mip/compressor.
 
 Run: python -m tools.material_lab.model_runner --help
 Model weights and GPU dependencies stay outside the runtime and source tree.

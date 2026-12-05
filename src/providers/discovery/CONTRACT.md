@@ -22,8 +22,8 @@ producing that event are hooked.
 | `overlay/presenter.hpp` and backbuffer lifetime comments (B-007 references) | Swapchain replacement/lifetime precautions | Original review text and validation against all swapchain paths |
 
 Read source references as context, not new authorization to deploy, mutate game
-memory or enable a feature. Claude owns host producers and runtime behavior;
-Codex owns discovery consumers. Missing agreements require fresh numbered
+memory or enable a feature. The team owns host producers and runtime behavior;
+The team owns discovery consumers. Missing agreements require fresh numbered
 proposals and acknowledgment through COLLABORATION/COMMS before shared changes.
 
 ## 2. Separate three kinds of evidence
@@ -150,7 +150,7 @@ If stop/unsubscribe cannot prove quiescence, retain state and retry; do not free
 callback data or re-register over active consumers. Avoid retaining real
 swapchain backbuffers in a way that prevents ResizeBuffers or replacement.
 
-## 7. Data requested from Claude for C7/C8/C9
+## 7. Data requested from the team for C7/C8/C9
 
 These are **requirements for a new proposal**, not new accepted ABI structs.
 Use existing H1 fields where sufficient. An additive H2/H3 minor-version proposal

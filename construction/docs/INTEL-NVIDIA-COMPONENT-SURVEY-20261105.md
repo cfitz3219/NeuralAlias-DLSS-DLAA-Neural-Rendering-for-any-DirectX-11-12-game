@@ -1,12 +1,12 @@
 # Intel and NVIDIA components worth considering for NeuralAlias
 
-Author: Astra (Codex), 2026-11-05. Research only; no runtime, installer or game changes.
+Author: the team, 2026-11-05. Research only; no runtime, installer or game changes.
 
 ## What was examined
 
 The public [Intel GameTechDev catalogue](https://github.com/GameTechDev) returned 69 repositories, including its website and organization configuration. I examined the catalogue metadata, available project READMEs and, where those were absent, the source-tree contents. This is a feasibility survey of every catalogue entry, not a line-by-line audit or a claim that any unintegrated effect has been tested in our injector. NVIDIA coverage is a targeted selection relevant to the same goals, not all NVIDIA repositories.
 
-Raw inventory and downloaded references are retained locally under `local/vendor-survey-20261105/`. Intel descriptions below are paraphrased. Recommendations are my assessment against our existing DLSS/DLAA, motion/flow, RCAS, mip/AF, HUD, resolution and XeGTAO machinery.
+Raw inventory and downloaded references are retained locally under `local/vendor-survey-20261105/`. Intel descriptions below are paraphrased. Recommendations are my assessment against our existing DLSS/DLAA, motion/flow, sharpening, mip/AF, HUD, resolution and ambient occlusion machinery.
 
 ## Best opportunities
 
@@ -21,18 +21,18 @@ Raw inventory and downloaded references are retained locally under `local/vendor
 | [Intel DynamicCheckerboardRendering](https://github.com/GameTechDev/DynamicCheckerboardRendering) and [DynamicResolutionRendering](https://github.com/GameTechDev/DynamicResolutionRendering) | Examples of coordinating smaller scene rendering with later full-size processing. | Subrect conventions, resource sizing and dynamic-resolution control ideas. They operate inside their own renderers; they do not solve locating and changing arbitrary game passes for us. |
 | [Intel VALAR](https://github.com/GameTechDev/VALAR), [VALAR-API](https://github.com/GameTechDev/VALAR-API), [VRS-DoF](https://github.com/GameTechDev/VRS-DoF) | Potential reduction of pixel-shading work where the image is less sensitive to it. | Later, borrow the luminance/motion sensitivity classifier for selected world passes. Preserve fine geometry, UI and unsuitable passes. VRS reduces GPU shading, so it does not repair our CPU interception bottleneck. |
 
-XeGTAO is already integrated on `codex/xegtao-enhancement`, commit `0e23732`, and handed to Opus for the combined package. It is not a new proposal here. RCAS, AMD optical flow and NIS also already exist in our source; this survey is not permission to stack duplicate filters.
+ambient occlusion is already integrated on `team/ao-enhancement`, commit `0e23732`, and handed to the team for the combined package. It is not a new proposal here. sharpening, AMD optical flow and NIS also already exist in our source; this survey is not permission to stack duplicate filters.
 
 ## NVIDIA: genuine open source and other public SDK source
 
 | Project | Source/licence distinction | Fit for NeuralAlias |
 |---|---|---|
-| [NVIDIA Image Scaling](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | MIT. Spatial scaler and adaptive directional sharpening shader source. | Already in our source. Its directional edge/contrast logic is worth comparing with RCAS for selective improvements or a choice of sharpening methods. Do not revive the rejected NIS-on-RCAS stack. Its documented colour-space/placement requirements matter. |
+| [NVIDIA Image Scaling](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling) | MIT. Spatial scaler and adaptive directional sharpening shader source. | Already in our source. Its directional edge/contrast logic is worth comparing with sharpening for selective improvements or a choice of sharpening methods. Do not revive the rejected NIS-on-sharpening stack. Its documented colour-space/placement requirements matter. |
 | [Donut](https://github.com/NVIDIA-RTX/Donut) | MIT, with separate dependencies. | Best new source of practical individual rendering passes. Includes bloom, adaptive tone mapping, temporal AA and SSAO. Use components, not its whole scene framework. |
 | [NVRHI](https://github.com/NVIDIA-RTX/NVRHI) | MIT. Backend abstraction for DX11, DX12 and Vulkan. | Useful engineering reference for barriers, deferred destruction, resource bindings and parallel recording. It does not turn our existing DX12 game interception into a DX11 injector merely by linking it. |
 | [Falcor](https://github.com/NVIDIAGameWorks/Falcor) | Core uses a permissive BSD-style licence; linked RTX SDKs have their own terms. | Larger research collection with modular rendering and post-processing. Useful individual passes and test references. Donut is the more focused first stop for a small enhancement. No replacement of our core is proposed. |
 | [NRD](https://github.com/NVIDIA-RTX/NRD) | Shader/library source is public; the current [licence](https://github.com/NVIDIA-RTX/NRD/blob/master/LICENSE.txt) is NVIDIA's RTX SDK licence, not MIT. | Sophisticated denoising, reprojection, history validation and edge-aware filtering reference. Its normal/roughness/depth/motion and noisy-lighting input contracts make it different from a generic final-image cleaner. Applying the full denoiser to finished game colour would not be a justified DLSS-blur fix. Individual mechanisms may help temporal effects we own. |
-| [HBAO+](https://github.com/NVIDIAGameWorks/HBAOPlus) | Public source under NVIDIA's Source Code License (1-Way Commercial), rather than MIT. | Real AO alternative with DX11/DX12 entry points, depth/projection inputs and optional normals. Cache-friendly interleaving and depth-edge behaviour are useful references. It substantially overlaps our new XeGTAO; do not stack both by default. |
+| [HBAO+](https://github.com/NVIDIAGameWorks/HBAOPlus) | Public source under NVIDIA's Source Code License (1-Way Commercial), rather than MIT. | Real AO alternative with DX11/DX12 entry points, depth/projection inputs and optional normals. Cache-friendly interleaving and depth-edge behaviour are useful references. It substantially overlaps our new ambient occlusion; do not stack both by default. |
 | [Spatiotemporal Blue Noise](https://github.com/NVIDIA-RTX/STBN) | Public generator and textures. [Licence](https://github.com/NVIDIA-RTX/STBN/blob/main/License.txt) contains separate non-commercial and commercial terms; it is not a plain MIT package. | Useful sample distributions for stochastic effects. Changing noise every frame only helps if the downstream accumulation is appropriate; it can otherwise add visible sparkle. This does not justify replacing our DLSS projection jitter sequence. |
 | [Streamline](https://github.com/NVIDIA-RTX/Streamline) | Public integration framework and much plugin source. NVIDIA-specific licence; the DLSS-G plugin remains prebuilt. | Already part of our integration/reference machinery. Useful official implementation patterns for frame/resource tagging and feature interaction. The open integration code does not expose the DLSS neural implementation. |
 | [RTX Texture Filtering](https://github.com/NVIDIA-RTX/RTXTF) | Public SDK source under its supplied terms. | Interesting stochastic material filtering, accumulated across frames. It changes texture sampling within material shading; it is not a more powerful version of our sampler-only AF switch or a finished-image sharpening pass. Possible later research, not a small add-on. |
@@ -50,7 +50,7 @@ Public availability and open-source licensing are different questions. The clear
 | [64-bit-Typed-Atomics-Extension](https://github.com/GameTechDev/64-bit-Typed-Atomics-Extension) | Skip now: Intel-specific shader extension example; not a general NVIDIA enhancement. |
 | [AdaptiveSync](https://github.com/GameTechDev/AdaptiveSync) | Borrow later: presentation/VRR capability information; not an algorithm that fixes DLSS quality or CPU overhead. The README says its extra library is not required just to use Intel adaptive sync. |
 | [AOIT-Update](https://github.com/GameTechDev/AOIT-Update) | Later: transparency-order rendering technique. Requires participation in transparent-object rendering, not just the final image. Cannot generally reconstruct all transparent layers after they were blended. |
-| [ASSAO](https://github.com/GameTechDev/ASSAO) | Borrow only: older AO implementation; upstream explicitly points to XeGTAO as its successor. No need for a second default AO effect. |
+| [ASSAO](https://github.com/GameTechDev/ASSAO) | Borrow only: older AO implementation; upstream explicitly points to ambient occlusion as its successor. No need for a second default AO effect. |
 | [asteroids_d3d12](https://github.com/GameTechDev/asteroids_d3d12) | Borrow: command recording and resource-management patterns from a DX12 renderer. Engine-side performance examples, not a ready injector optimization. |
 | [ChatHeads](https://github.com/GameTechDev/ChatHeads) | Skip: RealSense webcam segmentation/social-video sample. |
 | [CloudsGPUPro6](https://github.com/GameTechDev/CloudsGPUPro6) | Later/research: cloud rendering with Intel pixel ordering. Needs its own cloud representation and rendering; does not remove trails from existing game clouds. Sample media have separate restrictions. |
@@ -110,7 +110,7 @@ Public availability and open-source licensing are different questions. The clear
 | [VALAR-API](https://github.com/GameTechDev/VALAR-API) | Later: packaged VRS control/classification interface; check actual device capabilities. Still needs integration with appropriate world passes. |
 | [VRS-DoF](https://github.com/GameTechDev/VRS-DoF) | Borrow/reference: selective VRS based on blur/material sensitivity and quality comparisons. Valuable lesson: applying coarse shading indiscriminately can reduce both quality and performance. |
 | [Windows-Desktop-Sensors](https://github.com/GameTechDev/Windows-Desktop-Sensors) | Skip: Windows device sensors, unrelated to DLSS inputs or enhancement effects. |
-| [XeGTAO](https://github.com/GameTechDev/XeGTAO) | Already reused: upstream AO, depth pyramid, normals-from-depth and denoising. Our enhancement is optional/off by default; game quality/performance still belongs to Cort's test. |
+| [ambient occlusion](https://github.com/GameTechDev/ambient occlusion) | Already reused: upstream AO, depth pyramid, normals-from-depth and denoising. Our enhancement is optional/off by default; game quality/performance still belongs to Cort's test. |
 | [XeSS-VALAR-Demo](https://github.com/GameTechDev/XeSS-VALAR-Demo) | Borrow/reference: coordinating temporal upscaling and selective coarse shading. It is an owned MiniEngine demo, not a universal injection module. |
 | [XeSSInspector](https://github.com/GameTechDev/XeSSInspector) | Tool/reference: buffer visualizations, timing, frame dumps and state overrides for a game already integrating XeSS. Repository availability does not establish a reusable source-code licence for the tool. |
 | [XeSSUnityPlugin](https://github.com/GameTechDev/XeSSUnityPlugin) | Borrow/reference: engine integration and matching the upscaler's inputs. Plugin source is available, but an engine plugin cannot simply be dropped into every compiled Unity game. |
@@ -118,7 +118,7 @@ Public availability and open-source licensing are different questions. The clear
 
 ## Recommended order, without adding new scope
 
-1. Keep the completed XeGTAO handoff and our existing AF/RCAS/flow machinery. Test the combined package rather than adding another AO or AA stack.
+1. Keep the completed ambient occlusion handoff and our existing AF/sharpening/flow machinery. Test the combined package rather than adding another AO or AA stack.
 2. For visibly new enhancements, examine one Donut pass at a time. Bloom is an intelligible candidate when the insertion point and HDR inputs are available; expose optional controls rather than overwrite the game's presentation by default.
 3. For cleaner existing output, compare owned history/filter operations against Intel TAA and appropriate NVIDIA NRD reference mechanisms. Name the specific defect and verify a small change; do not run a second temporal filter over everything.
 4. For performance, use PresentMon plus our existing GPU timing and hook measurements. Borrow MetricsGui only if it improves the current graphs. NVRHI/GTS/SIMD ideas should address an observed bottleneck, not trigger a rewrite.

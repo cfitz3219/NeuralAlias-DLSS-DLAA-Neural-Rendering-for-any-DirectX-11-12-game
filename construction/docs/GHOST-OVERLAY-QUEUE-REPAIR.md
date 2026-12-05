@@ -4,7 +4,7 @@
 
 User's Ghost sessions03:09/03:20 opened Home, then froze/crashed. Preserved logs and dumps under local/ghost-overlay-device-error-20261031. The retry dump shows Ghost deliberately writing the fatal HRESULT0x887A002B to address zero in its error handler, not an overlay CPU access violation. Status has menu submitted48/completed40, two direct queues, native overlay path, hits0/device_queue0/misses1108. NRoff/evals0; qualityrequest0/triggers0.
 
-Opus80dfbcb adds the useful proxy Present fallback for runs where native Present is bypassed. It was NOT engaged in these crashes (overlay_source=native). Opus19dd3ee asks GetDevice for a queue but receives none and still uses the last direct queue; the retry proves that did not correct the failure. Retained boundary visibility work; removed unsupported GetDevice queue recovery and unsafe last-submit fallback.
+commit 80dfbcb adds the useful proxy Present fallback for runs where native Present is bypassed. It was NOT engaged in these crashes (overlay_source=native). commit 19dd3ee asks GetDevice for a queue but receives none and still uses the last direct queue; the retry proves that did not correct the failure. Retained boundary visibility work; removed unsupported GetDevice queue recovery and unsafe last-submit fallback.
 
 ## Reproduction and repair
 
@@ -30,7 +30,7 @@ FullReleasePASS;65automatedCPU/host/DX12PASS1optionalmodelSKIP66selected21.48s, 
 
 ## 2026-10-31 - Integrated review repair (supersedes the fallback-only route)
 
-The user requested the entire Ghost overlay path, not another isolated patch. Reviewed Opus's review-2026-10-31.md against source, preserved dump analysis and NVIDIA's Streamline DLSS-G guide. Coordinated sole implementation/package ownership in root COMMS; no competing Opus changes were present at the final check.
+The user requested the entire Ghost overlay path, not another isolated patch. Reviewed the review-2026-10-31.md against source, preserved dump analysis and NVIDIA's Streamline DLSS-G guide. Coordinated sole implementation/package ownership in root COMMS; no competing the team changes were present at the final check.
 
 - Installation: shared bounded worker acquisition now covers NGX, FSR, XeSS, Streamline, engine adapters, variant discovery and overlay/input workers. Same-thread nesting fails immediately; timeout records caller/owner and remains visible in status even after another installation succeeds. Ghost apply no longer returns an empty reason on acquisition/preparation failure. This is worker coordination, not a new render-thread wait.
 - Startup: the existing bounded early-factory gate now covers Route A with overlay enabled even when discovery producers are off. Already-loaded Streamline is installed on the host init worker before that gate opens. Engine image scans run after capture hooks are ready. Recovery startup retains the observation needed by Home while leaving NR and saved FG requests disabled.

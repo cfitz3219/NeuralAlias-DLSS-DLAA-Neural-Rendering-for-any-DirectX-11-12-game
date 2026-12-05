@@ -1,4 +1,4 @@
-// Neural Rendering input preparation (Argon audit #2 / C12, #4.1/#4.2):
+// Neural Rendering input preparation (the team audit #2 / C12, #4.1/#4.2):
 //   - the pass's device objects build, which compiles every NR shader
 //     (including the new depth conversion and the subrect-sized upsamplers);
 //   - 24-bit (R24G8_TYPELESS) and 16-bit (R16_TYPELESS) depth convert to R32F

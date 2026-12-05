@@ -2,9 +2,9 @@
 
 ## Finding
 
-Opus identified a real major problem: our global descriptor bookkeeping lock serializes work that Direct3D permits on independent recording threads. His copy-stripe implementation is useful and its current reader coverage is complete. It is not sufficient alone: descriptor creation still takes the same global lock exclusively, twice per view when replay snapshots are enabled. In a controlled mixed workload that remaining writer contention erases the copy improvement. This repair finishes that part without removing tracking or changing rendering.
+The team identified a real major problem: our global descriptor bookkeeping lock serializes work that Direct3D permits on independent recording threads. His copy-stripe implementation is useful and its current reader coverage is complete. It is not sufficient alone: descriptor creation still takes the same global lock exclusively, twice per view when replay snapshots are enabled. In a controlled mixed workload that remaining writer contention erases the copy improvement. This repair finishes that part without removing tracking or changing rendering.
 
-The evidence supports lock contention as the leading measured CPU problem. It does not establish a precise share of whole-game frame time: the old ETW trace has instruction samples without matched call stacks, and the later hook log sums elapsed time across threads. We have not run either game for this work. Cort owns game testing; Opus owns combining the source and updating the established additive CMD.
+The evidence supports lock contention as the leading measured CPU problem. It does not establish a precise share of whole-game frame time: the old ETW trace has instruction samples without matched call stacks, and the later hook log sums elapsed time across threads. We have not run either game for this work. Cort owns game testing; the team owns combining the source and updating the established additive CMD.
 
 ## Actual game evidence checked independently
 
@@ -17,7 +17,7 @@ The older summary's `dxgi loaded:False` is a module-name resolution limitation; 
 
 ## Code audit and repair
 
-Base7184611 includes Opus's fc3562d copy stripes,327c37c sampler variants and bba65a6 boundary rescue. This branch adds63905ca (opt-in benchmark) and c2b1a82 (runtime plus concurrency regression).
+Base7184611 includes the fc3562d copy stripes,327c37c sampler variants and bba65a6 boundary rescue. This branch adds63905ca (opt-in benchmark) and c2b1a82 (runtime plus concurrency regression).
 
 All `info` and `versions` accesses were checked, not just the sites named in COMMS: view_ref_locked; root-table versions/SRV/CBV reads; before_shader_use; native colour/depth capture; graphics SRV enumeration; RestoreListState; NativeDescriptor; both operation-key reads; NativeOperation snapshot. Shared-registry readers hold the covering slot stripe, and copied shared_ptrs are retained before releasing it. Copy locks remain globally sorted, duplicate source/destination stripes merge with exclusive winning, and a reader holds at most one stripe. Large-copy fallback still takes the registry exclusively and excludes every striped writer/reader. Registry ownership retains heap metadata; no borrowed heap pointer survives it. Cache revision is captured before scanning, so a concurrent publication invalidates the next cache lookup.
 
@@ -34,10 +34,10 @@ Before-runtime bba65a6 needed the unrelated7184611 local variable rename to comp
 | Runtime | Copy-only wall ms | Copy-only process CPU ms | Mixed wall ms | Mixed process CPU ms |
 |---|---:|---:|---:|---:|
 | Before copy stripes |2.9363|11.0677|9.1244|35.5114|
-| Opus copy stripes |2.0077|8.0381|10.2587|38.2612|
+| The team copy stripes |2.0077|8.0381|10.2587|38.2612|
 | Copy + write stripes |2.1795|7.9070|5.4896|21.4489|
 
-Copy-only improves~32% with Opus's change. Adding the write repair reduces mixed wall time~46.5% relative to copy-only stripes (~39.8% relative to the old global-lock runtime). Mixed process CPU drops~43.9% relative to copy-only stripes. Trials vary; copy-only results after the unrelated write repair should not be sold as a further improvement. These are CPU recording measurements, NOT game FPS or GPU/image-quality results.
+Copy-only improves~32% with the change. Adding the write repair reduces mixed wall time~46.5% relative to copy-only stripes (~39.8% relative to the old global-lock runtime). Mixed process CPU drops~43.9% relative to copy-only stripes. Trials vary; copy-only results after the unrelated write repair should not be sold as a further improvement. These are CPU recording measurements, NOT game FPS or GPU/image-quality results.
 
 Separate true bare-D3D control for mixed workload:0.2485ms wall/0.8545ms process CPU. The HostWorkScope bypass phase is NOT that control: device descriptor hooks intentionally continue shadowing descriptors there. Substantial tracking cost remains even after this repair. A separate same-source profiling comparison was5.7028ms OFF vs5.7895ms ON for observer_full (single comparison, not a robust percentage); profiling is not enough to explain the measured mixed global-lock penalty, but production FPS comparisons should use profile_hooks=0.
 
@@ -45,14 +45,14 @@ Evidence: ignored `local/se5-cpu-critical-20261105/` has all trial logs, benchma
 
 ## Integration and next measurement
 
-Opus should pick63905ca (tool), then c2b1a82 (runtime/test), onto the newest HUD/CPU branch; the later receipt doc commit is optional. There is no overlap with HUD source, and the copy-stripe prerequisites are already on his branch. Keep the completed HUD picks, jitter repair, AF/mip work and saved settings. He builds/tests the combination and updates the existing reversible additive CMD; Cort performs the live test. No extra review cycle is requested.
+The team should pick63905ca (tool), then c2b1a82 (runtime/test), onto the newest HUD/CPU branch; the later receipt doc commit is optional. There is no overlap with HUD source, and the copy-stripe prerequisites are already on his branch. Keep the completed HUD picks, jitter repair, AF/mip work and saved settings. He builds/tests the combination and updates the existing reversible additive CMD; Cort performs the live test. No extra review cycle is requested.
 
 The useful next live comparison is the same scene, quality mode and effects with profiling disabled, logging frames and copy/write timings only in a separate diagnostic run. If a limit remains, inspect remaining per-draw registry/list locks, global invalidation and event transport/consumer work against actual submission delay. Do not remove HUD, motion correctness or lifetime ownership merely to lower aggregate CPU. This increment fixes a reproduced missing serialization path; it does not claim all of the user's reported130FPS loss has been recovered.
 
-## Final receipt: ready for Opus's combined package
+## Final receipt: ready for the combined package
 
 Frozen runtime c2b1a82: complete Release build PASS; full200case CTest **195 passed, five skipped, zero failed**,301.31seconds. Skips are optional NR runtime, three unsupported MSAA16 cases and optional upscaler jitter. No runtime edits followed this full run. The new concurrent descriptor regression passes alongside all existing observer, scoped binding, actual jitter/AMD, HUD, NGX, presenter and fullscreen/resize regressions. No extra repetition or review cycle was added. Final logs `local/se5-cpu-critical-20261105/{final-build,final-tests}.log`.
 
-HUD is separately engineering-ready and already acknowledged/picked by Opus as73435ad/36b82c2/f30d97e. This CPU suite is on the7184611-based CPU branch, not a claim that his latest combined package was tested by this run. He owns that combined build/test and CMD update. No game installation, launch, control or native DLL replacement occurred. User retains visual/FPS testing.
+HUD is separately engineering-ready and already acknowledged/picked by the team as73435ad/36b82c2/f30d97e. This CPU suite is on the7184611-based CPU branch, not a claim that his latest combined package was tested by this run. He owns that combined build/test and CMD update. No game installation, launch, control or native DLL replacement occurred. User retains visual/FPS testing.
 
-Combined-source confirmation: aa33cbd cleanly merges Opus's a664dfd (including his picked HUD and optional usage diagnostics) with the descriptor repair. Built the production DLL and all eight affected test targets; eight regressions PASS16.10s. Initial build command also named nonexistent j2_flow_real_test target; corrected to its actual j2_flow_test target before running tests. This was a command selection error, not a runtime or test failure. Full200receipt above remains at c2b1a82; no second200run claimed after the merge. PR99 now carries the combined source for Opus to package; no extra source integration task should be necessary.
+Combined-source confirmation: aa33cbd cleanly merges the a664dfd (including his picked HUD and optional usage diagnostics) with the descriptor repair. Built the production DLL and all eight affected test targets; eight regressions PASS16.10s. Initial build command also named nonexistent j2_flow_real_test target; corrected to its actual j2_flow_test target before running tests. This was a command selection error, not a runtime or test failure. Full200receipt above remains at c2b1a82; no second200run claimed after the merge. PR99 now carries the combined source for the team to package; no extra source integration task should be necessary.

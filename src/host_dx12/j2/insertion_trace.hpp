@@ -76,7 +76,7 @@ inline Op ClassifyOp(const InsertionEvent& e)
 inline bool IsConsumer(Op op) { return op == Op::GraphicsRead || op == Op::ComputeRead || op == Op::CopyRead; }
 inline bool IsEntry(Op op) { return op == Op::GraphicsEntry || op == Op::ComputeEntry || op == Op::IndirectGraphicsEntry || op == Op::IndirectComputeEntry; }
 
-// P4-0D (Argon's PostEntryPSO, with Astra's corrections): the first ACTUAL consumer of
+// P4-0D (the PostEntryPSO, with the corrections): the first ACTUAL consumer of
 // the selected colour after its final write in a recording, learned from completed,
 // submitted recordings and matched in a later one. A predictor, not an invariant.
 struct ConsumerSignature {

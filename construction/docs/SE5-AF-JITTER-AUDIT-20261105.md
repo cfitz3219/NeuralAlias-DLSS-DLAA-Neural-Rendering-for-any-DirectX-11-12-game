@@ -1,8 +1,8 @@
 # SE5 anisotropic filtering and jitter audit — 5 November 2026
 
-Cort assigned AF and jitter/sharpness to Astra, HUD to Opus, and intermittent
+Cort assigned AF and jitter/sharpness to the team, HUD to the team, and intermittent
 effect disengagement the lowest priority. No game launch, input control,
-installation or game DLL change was performed. Opus retains package ownership;
+installation or game DLL change was performed. The team retains package ownership;
 Cort retains visual testing. This work reuses the existing sampler variants.
 
 ## Installed evidence
@@ -145,4 +145,4 @@ AF hardware modes also passed after the final runtime edits. Logs are
 `af-suite-build.log`, `af-suite-test.log`, `af-wrap-final.log` and
 `af-clamp-final.log` in the ignored evidence directory above. No runtime edits
 followed these checks. These are automated results, not live SE5 visual or
-performance confirmation; Opus still owns integration and the updated CMD.
+performance confirmation; the team still owns integration and the updated CMD.

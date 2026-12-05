@@ -26,13 +26,13 @@ The source image did not exhibit the jitter it was declared to contain. Shifting
 - Final rebuilt targeted set after that refinement: five passed, zero failed, 8.46 seconds: CPU jitter-domain contract, GPU source probe, actual AMD compute-flow pipeline, GPU camera fit and native-HUD/witness integration.
 - The GPU probe distinguishes six combinations of source jitter and an independent encode offset. An additional moving-world/fixed-overlay case refuses to let the overlay qualify the whole source.
 - The actual AMD pipeline runs 156 stationary frames with alternating nominal jitter, learns the unjittered source, uses zero artificial shift thereafter, and records exactly two history-only frames: initial seed and the single convention changeover. Two subsequent genuinely moving frames retain valid accepted object motion.
-- Corrected Opus's phantom-fit test fixture: the bad input flow must stay identical when the extra fitter hypothesis is disabled. Previously clearing the hypothesis also cleared the test's manufactured input, so the before/after comparison was testing different data. No runtime threshold was weakened.
+- Corrected the phantom-fit test fixture: the bad input flow must stay identical when the extra fitter hypothesis is disabled. Previously clearing the hypothesis also cleared the test's manufactured input, so the before/after comparison was testing different data. No runtime threshold was weakened.
 
 Local evidence: `local/se5-flow-jitter-20261104/flow-final-{build,tests}.log` and `flow-eligibility-{build,tests}.log`. SDKs, game files and captures remain untracked.
 
 ## Integration and limits
 
-Opus's motion repair 69e88aa is included locally as cherry-pick 06f5ab9. Do not pick it twice. Take d98ffa4, 5b9b4bb and the following early-flow commit onto a branch that already has 69e88aa; this does not require importing this branch's unrelated paused sizing ancestry. Preserve Opus's later debug and model-choice work when resolving shared-file context.
+The motion repair 69e88aa is included locally as cherry-pick 06f5ab9. Do not pick it twice. Take d98ffa4, 5b9b4bb and the following early-flow commit onto a branch that already has 69e88aa; this does not require importing this branch's unrelated paused sizing ancestry. Preserve the later debug and model-choice work when resolving shared-file context.
 
 Calibration honestly describes the selected colour source; it cannot create genuine fresh raster samples where they were never written. The next normal capture now includes the early colour needed to locate where those samples were lost. No pre-tonemap HDR image is substituted directly into final SDR/HUD composition. Depth-grid/encoded-grid correspondence remains part of the coordinated motion work, particularly at silhouettes. This increment does not claim HUD separation, native per-object vector discovery, zero startup acquisition time, or a measured game-quality improvement.
 

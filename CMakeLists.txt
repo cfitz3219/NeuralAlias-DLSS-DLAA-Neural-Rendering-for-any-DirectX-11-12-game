@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.25)
 project(NeuralAliasAbundance VERSION 0.2.0 LANGUAGES CXX)
-# Reconciled 2026-10-23 (task C1, MASTER-PLAN.md). Owner: Claude (single editor).
+# Reconciled 2026-10-23 (task C1, MASTER-PLAN.md). Owner: the team (single editor).
 #  - Every recovered source file is built (the Sept 23 file left 17 of them out).
 #  - Every NVIDIA SDK is OPTIONAL: missing SDK = that feature compiled out, build
 #    stays green. SDK locations: -DNA_SDK_ROOT=<folder> (default: Cort's
 #    Documents\NeuralAliasAbundance-SDKs, or $ENV{NA_SDK_ROOT}).
-#  - Tests live in construction/tests/cpu (Astra, add_subdirectory) and construction/tests/host (Claude).
+#  - Tests live in construction/tests/cpu (add_subdirectory) and construction/tests/host.
 #  - Non-Windows builds get the portable core + CPU tests only (CI Linux job).
 
 set(CMAKE_CXX_STANDARD 17)
@@ -28,7 +28,7 @@ add_library(abundance_core STATIC
   src/core/motion_arbiter.cpp)
 target_link_libraries(abundance_core PUBLIC abundance_options)
 
-# Astra's CPU regression suite (construction/tests/cpu/CMakeLists.txt is Astra's; it links
+# The CPU regression suite (construction/tests/cpu/CMakeLists.txt is the team's; it links
 # `host_observe` when that target exists, so it is added after the host libs
 # on Windows and here on other platforms).
 if(NOT WIN32)
@@ -161,9 +161,9 @@ if(MSVC)
   target_link_libraries(host_hooking PRIVATE detours)
   target_compile_definitions(host_hooking PRIVATE NA_HAVE_DETOURS)
 endif()
-# P4-4 render-small S1/S2 (Astra): game-facing window size and input mapping.
+# P4-4 render-small S1/S2: game-facing window size and input mapping.
 add_subdirectory(src/host_dx12/native_present)
-# P4-4 slider route: read-time render-scale substitution (Fable; installed by host_boot on request).
+# P4-4 slider route: read-time render-scale substitution (installed by host_boot on request).
 add_library(host_scale STATIC src/host_dx12/scale/settings_read_hook.cpp src/host_dx12/scale/live_driver.cpp
   src/host_dx12/scale/native_control.cpp)
 target_link_libraries(host_scale PUBLIC abundance_options host_hooking)
@@ -185,7 +185,7 @@ target_sources(host_observe_producers PRIVATE src/host_dx12/observe/shader_dimen
 target_link_libraries(host_observe_producers PUBLIC abundance_options host_observe host_hooking d3d12 d3dcompiler)
 
 # Plan B1 (native DX11 route): D3D11 input provider. Isolated and inactive:
-# nothing installs it until Astra's B2 handoff lands; built so CI compiles it.
+# nothing installs it until the B2 handoff lands; built so CI compiles it.
 add_library(host_native11 STATIC src/host_dx12/native11/provider.cpp src/host_dx12/native11/samplers.cpp
             src/host_dx12/native11/textures.cpp src/host_dx12/native11/proxy_views.cpp src/host_dx12/native11/hud_free.cpp src/host_dx12/native11/coarse11.cpp src/host_dx12/native11/texture_loader.cpp src/host_dx12/native11/depth_reads.cpp
             src/host_dx12/native11/draw_replay.cpp src/host_dx12/native11/world_raster.cpp)
@@ -482,13 +482,13 @@ add_test(NAME capability_report COMMAND NeuralAliasAbundance --status)
 add_test(NAME standalone_settings COMMAND NeuralAliasAbundance --ui-smoke)
 set_tests_properties(capability_report standalone_settings PROPERTIES LABELS "gpu")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/cpu/CMakeLists.txt")
-  add_subdirectory(construction/tests/cpu tests/cpu)   # Astra (A1)
+  add_subdirectory(construction/tests/cpu tests/cpu)   # (A1)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/host/CMakeLists.txt")
-  add_subdirectory(construction/tests/host tests/host)  # Claude (C3): GPU/host/proxy tests, stubs, fixture
+  add_subdirectory(construction/tests/host tests/host)  # (C3): GPU/host/proxy tests, stubs, fixture
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tools/CMakeLists.txt")
-  add_subdirectory(construction/tools tools)       # Claude (C5): nr_replay (local-only, needs SDK lib)
+  add_subdirectory(construction/tools tools)       # (C5): nr_replay (local-only, needs SDK lib)
 endif()
 
 # -------------------------------------------------------------------- desktop installer

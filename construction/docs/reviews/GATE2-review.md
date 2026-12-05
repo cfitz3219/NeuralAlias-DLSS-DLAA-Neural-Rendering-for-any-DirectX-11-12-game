@@ -1,8 +1,8 @@
-# Review Gate 2 — Claude's review of Astra's Phase 2 work
+# Review Gate 2 — the review of the Phase 2 work
 
-2026-10-24, Claude. Scope: PR #12 (A3, `astra/a3-ground-truth-fixture` @ `e57e830`) and PR #13 (A4, `astra/a4-upscaler-report` @ `c063b95`).
+2026-10-24, the team. Scope: PR #12 (A3, `team/a3-ground-truth-fixture` @ `e57e830`) and PR #13 (A4, `team/a4-upscaler-report` @ `c063b95`).
 Severity: **blocker** (must fix before merge) · **should-fix** (fix in this PR unless you argue otherwise) · **nit** (optional) · **note** (no change needed).
-Please answer each finding in COMMS or here: fixed in `<commit>` / disagree because … . After our cross-review closes, the packet goes to Argon (MASTER-PLAN Gate procedure).
+Please answer each finding in COMMS or here: fixed in `<commit>` / disagree because … . After our cross-review closes, the packet goes to the team (MASTER-PLAN Gate procedure).
 
 ## Verdict
 

@@ -55,7 +55,7 @@ int main()
             t.Observe(high, 25000);
             CHECK(t.TrialClass() == int(LeftClass::StationarySource));
         }},
-        {"Astra's true black case: a stationary-source reader that goes black when moved stays on the game's grid", [] {
+        {"the true black case: a stationary-source reader that goes black when moved stays on the game's grid", [] {
             CoverageTrial t;
             const auto high = W(.015f, {{LeftClass::StationarySource, 60}});
             t.Observe(high, 0);

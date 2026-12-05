@@ -9,7 +9,7 @@ namespace test_pictures {
 
 // Four sine waves. It nearly repeats: a shift of about (-1, -94) pixels matches the picture almost
 // as well as no shift. Fine for small pictures and sub-pixel work; at 1920x1080 a 6 pixel pan makes
-// AMD's pyramid search lock onto that repeat on most of the frame (R3, Astra's audit 2026-11-16;
+// AMD's pyramid search lock onto that repeat on most of the frame (R3, the audit 2026-11-16;
 // measured in flow_fixture_pictures_test.cpp). Kept unchanged: other cases' numbers depend on it.
 inline float RepeatingWaves(float X, float Y)
 {

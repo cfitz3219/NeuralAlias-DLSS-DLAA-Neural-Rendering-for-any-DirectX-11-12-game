@@ -1,9 +1,9 @@
 # Sniper stability takeover — 2026-11-07
 
-Cort authorized Astra to install reversibly, control the game and repair/test the
-remaining work after Fable's handoff. Fable handed off `6e0630d`; the requested
+Cort authorized the team to install reversibly, control the game and repair/test the
+remaining work after the handoff. The team handed off `6e0630d`; the requested
 four-minute watch ended at that handoff. Runtime and package ownership transferred
-to Astra in COMMS. No new user diagnostic run is required.
+to the team in COMMS. No new user diagnostic run is required.
 
 ## Changes and distinguishing evidence
 
@@ -11,7 +11,7 @@ to Astra in COMMS. No new user diagnostic run is required.
 |---|---|
 | Accept the current unique, correctly sized late-bound input at the established shader/output boundary | Own `6e0630d` run had 380 unlearned-input misses. The first repair removed the repeated input-variant rejection; the DX12 fixture replaces the input after route learning and checks the delivered pixels. |
 | Acquire original depth from the actual ordered submission prefix when a private snapshot is absent | Baseline had 149 missing-snapshot refusals. Subsequent runs have no repeated snapshot rejection; the fixture uses inherited depth state and checks restoration. Explicitly unavailable state is never replaced with an assumed state. |
-| Canonicalize original/snapshot depth storage only for supported single-sample 32-bit depth | Retains Fable's history-allocation fix while avoiding equivalence with MSAA/other depth formats. No repeated history reset in the settled live sections. |
+| Canonicalize original/snapshot depth storage only for supported single-sample 32-bit depth | Retains the history-allocation fix while avoiding equivalence with MSAA/other depth formats. No repeated history reset in the settled live sections. |
 | Invalidate obsolete learned dimensions immediately when the requested size changes | Baseline live Performance-to-Quality change rejected 734 operations against old dimensions. Later runs apply Quality/Performance/DLAA without that maintenance delay. |
 | Scale Home drawing to the actual framebuffer while keeping input in client coordinates | Baseline rendered a small menu viewport inside a much larger backbuffer; scaled coordinate interaction proved the mismatch. Offscreen pixel regression and subsequent game interaction confirm aligned drawing/clicks. |
 | Retain the exact producer qualified before forwarding the upscale dispatch | Another thread can Close a future scene between Before and After. The old repick loses all 20 forced-race deliveries; retained producer passes. Snapshot storage stays reserved while the candidate/scene still owns its reader-fence reference. |
@@ -57,7 +57,7 @@ brief movement in these sessions is not a full pan/shimmer acceptance.
 
 ## Receipts and preservation
 
-Local evidence: main checkout `local/se5-astra-live-20261107`. The original installed
+Local evidence: main checkout `local/se5-team-live-20261107`. The original installed
 DLL, manifest, game INI, global preferences and full game profile were backed up
 under `before-6e0630d` before testing. Existing additive deployment/rollback is used.
 The first gameplay interaction fired one shot; later movement was brief. Original
@@ -67,7 +67,7 @@ this has not been attributed to these repairs or silently "repaired".
 
 Saved results are under Documents, respectively `NA-se5-results-20261107-072737`,
 `075050`, `075949`, and `081302`. Game capture directories carry their process ids.
-The worktree `build/astra-*` logs preserve initial failures and negative controls.
+The worktree `build/team-*` logs preserve initial failures and negative controls.
 
 First ordering-test run: two fixture failures, an illegal duplicate submission in
 one array and a Close counter omitted from the before-Before variant. Corrected
@@ -82,7 +82,7 @@ the monitor was 819. Production correctly clamped four pixels, contradicting the
 fixture's exact unchanged-window assertion. The fixture now starts inside the
 monitor and retains the exact assertion; it passes. A diagnostic hypothesis about
 the test's caller scope did not fix this and was completely reverted. No production
-window-sizing behavior was changed for that failure. Logs: `astra-size-*`.
+window-sizing behavior was changed for that failure. Logs: `team-size-*`.
 
 ## Qualification boundary
 
@@ -104,9 +104,9 @@ failed as explained above. Its corrected exact round-trip test passed separately
 in 0.81 seconds. Thus all executed cases are resolved; this is not represented as
 one all-green broad run. The four skips are the optional NR runtime probe and
 three unsupported MSAA16 cases. Actual NVIDIA DLSS evaluation, NR lifetime and
-composition, native Quality ordering/pixel/HUD fixtures, XeGTAO, overlay and NVRHI
-tests passed. Logs: `build/astra-order-full-{build,tests}.log` and
-`build/astra-size-fixture-{build,test}.log`.
+composition, native Quality ordering/pixel/HUD fixtures, ambient occlusion, overlay and NVRHI
+tests passed. Logs: `build/team-order-full-{build,tests}.log` and
+`build/team-size-fixture-{build,test}.log`.
 
 The negative control changed only producer selection back to the older function
 (adapting its consumed-record field to the new receipt). All 20 forced future-Close

@@ -144,11 +144,11 @@ handoff is required for this scene substitution; changed processing retains the
 complete game picture. This is a finite reusable implementation for the observed
 shape, not a promise that four method names prove universal HUD discovery.
 
-## Exact integration for Opus
+## Exact integration for the team
 
 Jitter runtime6bc5731 is independently READY and has been merged into this HUD
 branch for combined validation. Do not cherry-pick that merge or import paused
-Layer2 sizing ancestry. On your jitter-integrated claude/se5-motion-pkg, pick:
+Layer2 sizing ancestry. On your jitter-integrated team/se5-motion-pkg, pick:
 e4868ee (independent GPU canvas entrance), ca28b7a (pre-HUD replay checkpoint),
 then the final completion commit announced READY in COMMS. ca28b7a is only a
 checkpoint until paired with that final commit. Preserve your current jitter,
@@ -177,4 +177,4 @@ composite and actual selected native output. No extra review cycle requested.
 - Microsoft shader reflection can be removed independently of executable code:
   https://learn.microsoft.com/en-us/windows/win32/api/d3dcompiler/ne-d3dcompiler-d3dcompiler_strip_flags
 
-Final receipt: source6ba04ef complete200case suite195PASS5SKIP0FAIL263.68s. Subsequent inactive discovery-profile cache repair passed the expanded GPU canvas replacement test and final seven affected regressions14.69s after a complete Release rebuild. Final commit is named in COMMS. Profile eviction releases learning slots; GPU data still follows recording/Present owners. No game test/deployment by Astra.
+Final receipt: source6ba04ef complete200case suite195PASS5SKIP0FAIL263.68s. Subsequent inactive discovery-profile cache repair passed the expanded GPU canvas replacement test and final seven affected regressions14.69s after a complete Release rebuild. Final commit is named in COMMS. Profile eviction releases learning slots; GPU data still follows recording/Present owners. No game test/deployment by the team.

@@ -41,7 +41,7 @@ model weights are committed or placed in a game.
 Preparation uses Spandrel 0.4.2, PyTorch 2.11.0+cu128, torchvision 0.26.0+cu128,
 Python 3.12.14. Models are restricted weights-only loaded, float32, RGB, 4x,
 whole-image inference. Spandrel identifies architectures PLKSR and HAT.
-Existing Fable preparation is reused: 16-source-texel periodic padding/crop,
+Existing the team preparation is reused: 16-source-texel periodic padding/crop,
 original alpha, linear-light mips, BC7 sRGB, immutable validated cache.
 Cache recipes include weights SHA and inference versions/settings.
 

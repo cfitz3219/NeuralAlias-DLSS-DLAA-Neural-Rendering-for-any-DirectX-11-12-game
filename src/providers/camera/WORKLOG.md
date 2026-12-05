@@ -3,7 +3,7 @@
 ## 2026-10-24 — independent snapshot analysis checkpoint
 
 Continued autonomously per Cort. A5 live acquisition depends on C8/C9 and asynchronous
-texture evidence, so proceeded with independent A6 work on astra/a6-camera-discovery
+texture evidence, so proceeded with independent A6 work on team/a6-camera-discovery
 from main343a8f8. No frozen interface or other owner's source changed.
 
 Implemented bounded float32 matrix scanning, row/column layouts, conventional D3D

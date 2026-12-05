@@ -1161,7 +1161,7 @@ void TestStageRecovery()
 // Audit item 9: what stage recovery learned in an earlier launch reorders the
 // live attempts and never replaces the proof on the screen. The record and the
 // chooser are shared, so the DX11 and DX12 tables are exercised side by side.
-// Astra's finding on PR 190: a duplicate, unknown or refused present result
+// the finding on PR 190: a duplicate, unknown or refused present result
 // must not time a frame, and must not replace the time of another frame that
 // shares its slot.
 void TestPresentTimes()
@@ -1466,7 +1466,7 @@ void TestRotatingRoles()
             check(!game_flicker.RingOfThree() && !game_flicker.Recognized(), "a three-frame flicker in the game's own picture is not a ring of roles");
         }
 
-        // referee/proved-roles-kept, after Astra's review of c5197c8d.
+        // referee/proved-roles-kept, after the review of c5197c8d.
         const PlacementTrial::Scope scope{31, 41, 3, 12};
         const auto picture = [&](uint64_t ordinal, uint64_t now) {
             TrialSample t;

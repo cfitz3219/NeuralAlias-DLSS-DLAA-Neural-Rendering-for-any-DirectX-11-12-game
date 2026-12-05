@@ -629,7 +629,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         return;
     }
     D3D12_RESOURCE_DESC dd = in.depth->GetDesc(), md = in.motion->GetDesc();
-    // Argon audit #2 / C12: 32-bit depth is copied; 24/16-bit depth is converted
+    // the team audit #2 / C12: 32-bit depth is copied; 24/16-bit depth is converted
     // to R32F by a compute pass through a typed view (never an invalid copy).
     const bool copy_depth = na::depth::PlaneZeroCopiesToR32F(dd.Format);
     DXGI_FORMAT depth_view = DXGI_FORMAT_UNKNOWN;
@@ -647,7 +647,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         latch(buf);
         return;
     }
-    // Argon audit #4.1/#4.2: only the rendered region (subrect) is used, so
+    // the team audit #4.1/#4.2: only the rendered region (subrect) is used, so
     // padded allocations and dynamic resolution work. Motion vectors must be
     // render-sized (MVLowRes) for the region to match the depth region.
     const uint32_t rw = in.render_w, rh = in.render_h;

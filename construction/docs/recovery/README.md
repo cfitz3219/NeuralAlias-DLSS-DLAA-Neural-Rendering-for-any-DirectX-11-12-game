@@ -11,7 +11,7 @@ used to separate export records are excluded before each next marker. The final
 body extends to EOF. These are export-body hashes, not a claim to know original
 pre-export source hashes.
 
-Each entry also records its file hash in Claude's recovered baseline and the
+Each entry also records its file hash in the recovered baseline and the
 comparison result. All 74 agree after CRLF/LF normalization and boundary whitespace
 removal. `initial-README.md` preserves the original two-line GitHub README.
 

@@ -1,6 +1,6 @@
 # PostEntryPSO specification: assessment and implementation handoff
 
-2026-10-27, Astra. Reference: Cort's supplied `p4_0d_universal_auto_router_postentrypso_specification.md` in Downloads. The document is design input, not independent proof of a solved live defect. Cort directs us to pause the prior capture-first correction approach, assess this design, and prepare its valid parts.
+2026-10-27, the team. Reference: Cort's supplied `p4_0d_universal_auto_router_postentrypso_specification.md` in Downloads. The document is design input, not independent proof of a solved live defect. Cort directs us to pause the prior capture-first correction approach, assess this design, and prepare its valid parts.
 
 ## Decision
 
@@ -20,7 +20,7 @@ The document's claimed SER root cause remains plausible, not established. Run8 u
 8. **Render passes:** observe Begin/End, beginning clears, ending resolves/discards and suspend/resume semantics needed by the selected image. Block this DLAA implementation's copy/dispatch insertion inside an open render pass. EndRenderPass does not restore old RTV/DSV bindings: Microsoft's contract leaves them undefined; clear current shadow bindings while retaining historical evidence. Don't merely toggle `in_render_pass=false` and keep stale attachments. Restoration must cover the supported trigger's graphics/compute state.
 9. **Scope of taxonomy:** native interface / between-list / inline / unconfirmed are useful implementation routes, not an exhaustive theorem about DX12 engines. Cross-queue dependencies, multiple views, reused lists, UAV-produced scene color and unobserved bindless/indirect reads still affect what can be inferred. Preserve current explicit unknowns; don't implement every missing engine pattern before delivering this bounded change.
 
-## Concrete production work for Opus
+## Concrete production work for the team
 
 Keep ownership of `producers.*`, `insertion_trace.hpp`, `live_dlaa.*`, route selector, upscaler handlers and build wiring. Current fc4381b already includes PR50's record-first jitter and capture: no duplicate merge of old90144fc is needed.
 
@@ -30,9 +30,9 @@ Keep ownership of `producers.*`, `insertion_trace.hpp`, `live_dlaa.*`, route sel
 4. Promote evidence in submission order. Keep bounded matching and next-recording adaptation; do not add a16-frame histogram wait to a known new consumer signature. Count cold learning, signature changes, ambiguous matches and actual matched mode separately.
 5. Add correct List4 render-pass hooks and the scoped external-upscaler ownership event. Verify interface support and state semantics using SDK assertions/tests. No per-game hashes/config route requirement in the final automatic path.
 
-## Astra's focused regression preparation
+## The focused regression preparation
 
-I own new `construction/tests/offline/renderpass_abi_test.cpp` and the forthcoming consumer-anchor regressions; I will not edit Opus's existing `j2_anno_shape_test.cpp` concurrently. Agree the small observation/signature API before adding tests that call it; no dummy passing implementation.
+I own new `construction/tests/offline/renderpass_abi_test.cpp` and the forthcoming consumer-anchor regressions; I will not edit the existing `j2_anno_shape_test.cpp` concurrently. Agree the small observation/signature API before adding tests that call it; no dummy passing implementation.
 
 | Case | Sequence and required result |
 |---|---|

@@ -10,7 +10,7 @@
 //    exactly as they went in;
 //  - an object moving its own way keeps its vector, and a repeating object is repaired by its own
 //    candidate while the background around it is left alone;
-//  - the vector with the most votes is not believed for having them (Astra's GPU counterexample,
+//  - the vector with the most votes is not believed for having them (the GPU counterexample,
 //    COMMS ff92ac32: strongest peak wrong on 20,003 blocks, the true vector on 2,740).
 #include "test_support.hpp"
 #include "ffx_search_model.hpp"
@@ -131,7 +131,7 @@ int main()
             CHECK(o.before < .4);
             CHECK(o.after > .97);
         }},
-        {"the same pan backwards (the direction of Astra's counterexample)", [] {
+        {"the same pan backwards (the direction of the counterexample)", [] {
             Scene s; s.pan = -6;
             const Outcome o = Run(s, "four-sine, reverse 6 px pan");
             CHECK(o.before < .4);

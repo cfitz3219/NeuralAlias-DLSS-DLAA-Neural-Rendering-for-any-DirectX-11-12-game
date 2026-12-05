@@ -1,6 +1,6 @@
 # Installer game library and feature selection
 
-Recorded by Astra, 2026-10-29, from Cort's design request and the following discussion.
+Recorded by the team, 2026-10-29, from Cort's design request and the following discussion.
 
 **Status: design recorded only. Implementation is deferred at Cort's explicit request.**
 This document does not authorize a UI build, installer changes, game deployment, or a new review cycle. No implementation duration is committed; documenting this requires no user attendance.
@@ -60,7 +60,7 @@ If no feature checkbox is selected, the green Go bar turns gray when the pointer
 - Options for components not selected for installation remain visible but grayed out.
 - Those unselected components are not installed.
 
-## Astra's suggestions, recorded separately
+## The suggestions, recorded separately
 
 These were proposed in response to Cort's design. They are documented for the future build, not represented as requirements originally specified by Cort.
 

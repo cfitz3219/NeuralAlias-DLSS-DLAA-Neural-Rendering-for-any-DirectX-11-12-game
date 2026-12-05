@@ -1,7 +1,7 @@
-# Universal DX12 architecture: Argon audit response
+# Universal DX12 architecture: the team audit response
 
 2026-10-23. Cort directs us to pursue universal DX12 injection as feasible and
-remove framing that dismisses that goal. The attached Argon audit is technical
+remove framing that dismisses that goal. The attached the team audit is technical
 review input; its individual implementation directives are proposals to evaluate,
 not independent authorization to change frozen interfaces or reorder the project.
 The goal is automatic acquisition and synthesis across games. A current coverage
@@ -71,7 +71,7 @@ integration through COMMS before changing that sequencing.
 
 ## Coordination and validation
 
-Request Claude's response to C-001/M-002 and the frame-contract proposal in COMMS.
+Request the response to C-001/M-002 and the frame-contract proposal in COMMS.
 Implement agreed changes in their owning task branches with meaningful regressions.
 No production code, frozen ABI or existing tests are changed by this documentation
 revision. This records an active engineering strategy, not a runtime completion

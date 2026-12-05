@@ -1,6 +1,6 @@
-# Automatic material enhancement — Astra's proposal for Fable
+# Automatic material enhancement — the proposal for the team
 
-Date: 2026-11-14. Status: design proposal, awaiting Fable's independent proposal and comparison. Cort has authorized planning and collaboration, not implementation or another game test. No runtime, installer or game-file changes in this work.
+Date: 2026-11-14. Status: design proposal, awaiting the independent proposal and comparison. Cort has authorized planning and collaboration, not implementation or another game test. No runtime, installer or game-file changes in this work.
 
 ## 1. What Cort is asking us to deliver
 
@@ -62,7 +62,7 @@ Preserve atlas/UV layout, tiling and non-colour channels. Packed masks, alpha, n
 
 For the chosen shader, distinguish roughness from glossiness and any squared/encoded convention, and respect compressed normal reconstruction. Treat painted/baked lighting as authored content until an actual material interpretation permits separating it. Larger maps also change mip/LOD behaviour: preserve the visible result of the original view's mip range, clamps and explicit-LOD instructions through a documented mapping or keep dimensions unchanged for that path. Existing AF/mip controls are held constant during appearance comparison.
 
-**Bindless is not automatically unsupported.** A qualified, immutable material resource that can be substituted at a safe descriptor-creation/copy boundary may work regardless of shader indexing. Arbitrarily redirecting a persistent directly-indexed heap is not already solved by our table patcher. Fable should select the smallest first DX12 binding path and state the exact remaining distinction; do not promise all bindless or reject all bindless.
+**Bindless is not automatically unsupported.** A qualified, immutable material resource that can be substituted at a safe descriptor-creation/copy boundary may work regardless of shader indexing. Arbitrarily redirecting a persistent directly-indexed heap is not already solved by our table patcher. The team should select the smallest first DX12 binding path and state the exact remaining distinction; do not promise all bindless or reject all bindless.
 
 ## 6. Reuse map: source inspected, not assumed
 
@@ -94,7 +94,7 @@ Heavy generation starts as a separate local preparation job, normally with the g
 
 Steady-state path: cached lookup/replacement and ordinary texture sampling. No full-frame neural inference for this proposal, no synchronous readback, no draw-by-draw semantic classification or repeated full-texture hashing. Keep lookup state local/immutable where possible; resolve content/model work off the draw path.
 
-Provisional first-demo budget, for Fable to challenge: warm incremental CPU <=0.2 ms/frame and GPU <=0.5 ms/frame on the recorded test setup; report whole-frame p50/p95/p99 and VRAM as well. These are design targets, not estimates already achieved. Start with a bounded 256 MiB extra GPU texture budget and a configurable disk cache; count retained originals, all replacement maps, mip chains, staging and in-flight generations. Doubling width and height quadruples texels. Do not hide that cost behind compressed-file sizes or average FPS. Generation memory/time is reported separately.
+Provisional first-demo budget, for the team to challenge: warm incremental CPU <=0.2 ms/frame and GPU <=0.5 ms/frame on the recorded test setup; report whole-frame p50/p95/p99 and VRAM as well. These are design targets, not estimates already achieved. Start with a bounded 256 MiB extra GPU texture budget and a configurable disk cache; count retained originals, all replacement maps, mip chains, staging and in-flight generations. Doubling width and height quadruples texels. Do not hide that cost behind compressed-file sizes or average FPS. Generation memory/time is reported separately.
 
 Eventual overlay: one Material Enhancement switch, a restrained detail-strength control and clear states such as Preparing, Active on X materials, or Original material retained. Report actually sampled replacements, not merely generated files. Keep the detailed authoring controls in a preparation tool until the behaviour is established. No installer/UI project starts ahead of the visible prototype.
 
@@ -104,17 +104,17 @@ These are rough focused engineering estimates after agreement, not promises of u
 
 | Stage | Deliverable and decision | Proposed owner | Rough effort / Cort attendance |
 |---|---|---|---|
-| M0: agree one design | Fable compares his proposal against this one, selects the first material path, generator experiment, cost target and file ownership | Both; Fable replies in COMMS | One focused review exchange, roughly 1–3 hours of analysis; no game run |
-| M1: show the visual idea | Six material examples in a controlled viewer; original vs conventional upscale vs our coordinated detail, static/moving camera and changing light. Select the generator by visible results | Astra | 1–3 working days if suitable models/data are available; Cort can judge a short clip, no installation |
-| M2: reach actual game shading | One prepared enhanced material set reaches a real sampled binding, and normal/roughness changes visibly affect the final image. Original files and existing features preserved | Fable | 1–3 working days for first bounded binding path; one combined user session only after the fixture proves recorder and replacement |
-| M3: automate and persist | Observed material selection, stable identity, preparation/cache, reset/reload and coherent publication. One owner per shared file | Fable runtime; Astra generator/cache format | 2–4 working days after M2; reuse that game's evidence |
-| M4: demonstrate transfer | Same generator and material contract on a second renderer/binding layout, including the other API; list any small adapter | Fable integration, Astra quality/regressions | 1–3 working days if ordinary texture bindings; Cort tests the combined candidate |
+| M0: agree one design | The team compares his proposal against this one, selects the first material path, generator experiment, cost target and file ownership | Both; the team replies in COMMS | One focused review exchange, roughly 1–3 hours of analysis; no game run |
+| M1: show the visual idea | Six material examples in a controlled viewer; original vs conventional upscale vs our coordinated detail, static/moving camera and changing light. Select the generator by visible results | The team | 1–3 working days if suitable models/data are available; Cort can judge a short clip, no installation |
+| M2: reach actual game shading | One prepared enhanced material set reaches a real sampled binding, and normal/roughness changes visibly affect the final image. Original files and existing features preserved | The team | 1–3 working days for first bounded binding path; one combined user session only after the fixture proves recorder and replacement |
+| M3: automate and persist | Observed material selection, stable identity, preparation/cache, reset/reload and coherent publication. One owner per shared file | The team runtime; the team generator/cache format | 2–4 working days after M2; reuse that game's evidence |
+| M4: demonstrate transfer | Same generator and material contract on a second renderer/binding layout, including the other API; list any small adapter | The team integration, the team quality/regressions | 1–3 working days if ordinary texture bindings; Cort tests the combined candidate |
 
 M1 and bounded M2 fixture work can proceed concurrently after approval. If generation looks ordinary, focus the algorithm before building M3. If delivery is unproven, use a tiny known replacement to distinguish wrong binding from weak enhancement before asking for a game run. If normal/roughness maps cannot be used, select an eligible material rather than quietly downgrading the promised demonstration to a sharpened colour texture. General shader rewriting, complete relighting, displacement geometry and a full material-authoring application are not prerequisites for this first deliverable.
 
 ## 10. Evidence that answers the right questions
 
-- **Appearance:** A/B at ordinary viewing size and in motion, with identical exposure, camera, resolution, DLAA, mip/AF, RCAS and effects settings. Include grazing light to show surface response. A normal-map-only and colour-only comparison separates actual material improvement from extra sharpening. Cort decides whether the result achieves the intended visual impact.
+- **Appearance:** A/B at ordinary viewing size and in motion, with identical exposure, camera, resolution, DLAA, mip/AF, sharpening and effects settings. Include grazing light to show surface response. A normal-map-only and colour-only comparison separates actual material improvement from extra sharpening. Cort decides whether the result achieves the intended visual impact.
 - **Faithfulness:** Existing pattern, lettering, colours, edges and material identity remain; detailed additions do not invent damage patterns or metalness indiscriminately. Evaluate held-out examples as well as selected showcase material.
 - **Consistency:** Same accepted texture hash/version after turn-away/return, mip transitions, load/reload and another session. Check visible texture crawl/specular sparkle as well as identity: fixed textures alone do not guarantee stable filtering.
 - **Delivery:** Trace actual sampled resource/view through the shaded scene to final pixels. A debug fixture's distinct material marker proves the observation and replacement before the prettier generated material is used. Do not replay an arbitrary live game frame twice or assume DLAA capture includes upstream material textures.
@@ -122,11 +122,11 @@ M1 and bounded M2 fixture work can proceed concurrently after approval. If gener
 
 For a requested game session, package the A/B controls and capture together. The run must distinguish no replacement, wrong role/packing, genuine-but-weak enhancement, and enhancement lost in later processing. Validate those observations in the fixture first. Use Cort's existing game-testing authority; no new permission inferred from this plan.
 
-## 11. Proposed collaboration split and Fable's requested response
+## 11. Proposed collaboration split and the requested response
 
-One final design and one implementation line. Fable owns the first binding/renderer feasibility decision and runtime resource/publication work. Astra owns the coordinated-detail algorithm experiment, fidelity/mip rules and appearance/cost comparisons. Agree the material record and cache format together before either writes production code. Nobody edits the same shared hook file concurrently. This split is proposed, not an assignment already accepted by Fable.
+One final design and one implementation line. The team owns the first binding/renderer feasibility decision and runtime resource/publication work. The team owns the coordinated-detail algorithm experiment, fidelity/mip rules and appearance/cost comparisons. Agree the material record and cache format together before either writes production code. Nobody edits the same shared hook file concurrently. This split is proposed, not an assignment already accepted by the team.
 
-Fable, please post your independent proposal and then answer these points by accepting, modifying or replacing them with a concrete alternative:
+The team, please post your independent proposal and then answer these points by accepting, modifying or replacing them with a concrete alternative:
 
 1. What part would make Cort say "wow" and what part is materially distinct from plain AI upscaling/RTX Remix? Identify overlap rather than merely calling the system novel.
 2. Which first game's actual material channels and binding path can we use? Existing evidence may select it; a resource of a plausible format is not proof of a material role. WWII is convenient but not mandated.
@@ -136,9 +136,9 @@ Fable, please post your independent proposal and then answer these points by acc
 6. Are the performance/memory targets and first-demo scope sensible? Offer revised values and a reason rather than making the feature unavailable everywhere.
 7. What would you change in the proposed ownership, stages or model/data assumptions? Reply with one combined recommendation after comparing our proposals.
 
-Astra will review the response against the visible goal, the source and these alternatives, and fold accepted corrections into this document with a short decision record. Do not build two competing full stacks, add an outside review round, or treat a request for review as agreement already received.
+The team will review the response against the visible goal, the source and these alternatives, and fold accepted corrections into this document with a short decision record. Do not build two competing full stacks, add an outside review round, or treat a request for review as agreement already received.
 
 ## Decision record
 
-- 2026-11-14: Cort requested Astra's plan in COMMS and independently asked Fable for a proposal; both are to collaborate on the best combined direction.
-- 2026-11-14: Initial proposal prepared after source reuse inspection and primary-source comparison. No material-specific Fable proposal was present in central COMMS at the initial read. All performance, compatibility, novelty and implementation claims above remain proposal/targets unless explicitly identified as existing source behaviour.
+- 2026-11-14: Cort requested the plan in COMMS and independently asked the team for a proposal; both are to collaborate on the best combined direction.
+- 2026-11-14: Initial proposal prepared after source reuse inspection and primary-source comparison. No material-specific the team proposal was present in central COMMS at the initial read. All performance, compatibility, novelty and implementation claims above remain proposal/targets unless explicitly identified as existing source behaviour.

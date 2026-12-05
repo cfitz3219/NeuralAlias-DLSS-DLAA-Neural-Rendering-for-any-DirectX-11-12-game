@@ -134,7 +134,7 @@ uint32_t ListCurrentGraphicsCbvs(ID3D12CommandList* list, LiveBinding* out, uint
 // The textures the current graphics descriptor tables expose as SRVs, at record time (for a draw
 // hook): distinct resource ids, at most `max`. Root SRVs and bindless heaps are not included.
 // incomplete (optional): set when the answer may miss textures: a range wider than the 1024
-// descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (Astra
+// descriptors walked (incl. unbounded), `max` reached, or a table on an unknown heap (the team
 // 20cddb8 H1b point 2: never infer a unique source from an incomplete prefix).
 uint32_t ListCurrentGraphicsSrvs(ID3D12CommandList* list, na_object_id* out, uint32_t max, bool* incomplete = nullptr);
 // True when the recording bound `color` as a render target together with `depth` as its depth target.
@@ -571,7 +571,7 @@ struct ProducerStats {
     uint64_t samples_live;           // C9b entries incl. released ones awaiting GPU completion
     uint32_t sample_workers_started; // C9B-REVIEW-2 #1: at most 1 per process
     uint64_t sample_missing_recording, sample_partial_coverage, sample_partial_states, sample_no_transition;
-    uint64_t nested_unlocked;        // ASTRA-P3-R8: queue ops nested in a forwarded submission (no lock taken)
+    uint64_t nested_unlocked;        // P3-R8: queue ops nested in a forwarded submission (no lock taken)
     uint64_t serialized_submissions; // game submissions forwarded under their queue's lock for the known-state store
     uint64_t snapshots_reread;       // G3-02: app-unmapped upload buffers captured by a host read-only Map
     uint64_t preexisting_resources;  // G3-03: resources registered lazily on first sight

@@ -1,6 +1,6 @@
-# Sniper temporal alignment repair and Opus review, 2026-11-03 Pacific
+# Sniper temporal alignment repair and the team review, 2026-11-03 Pacific
 
-Astra's source repair starts at installed `07e38251d161a22bedc41838c7f1f308242ef7a3`. It reuses the camera-component fixes from Astra `2ffc23d` (preserved in PR83) and extends the existing projection matching. No game-specific addresses, shader hashes, new camera solver or motion-scale multiplier are introduced.
+The source repair starts at installed `07e38251d161a22bedc41838c7f1f308242ef7a3`. It reuses the camera-component fixes from the team `2ffc23d` (preserved in PR83) and extends the existing projection matching. No game-specific addresses, shader hashes, new camera solver or motion-scale multiplier are introduced.
 
 ## Reproduced errors and corrections
 
@@ -37,7 +37,7 @@ Witness reports15unseen decisions/14periodic retests. Its code sets resume_reset
 
 Decoded pictures/metadata/estimates: `local/se5-latest-47592-20261103`. Saved present planes are reduced proxies, not independent native-output/scanout witnesses.
 
-## Opus proposal review
+## The team proposal review
 
 H1b's upstream-location idea usefully extends existing HUD machinery.44b81fc is a first one-hop increment, not completion of the approved arbitrary-chain/version-aware service. Corrections before its automatic redirection is ready:
 
@@ -53,4 +53,4 @@ Primary references: [NVIDIA DLSS integration checklist](https://developer.nvidia
 
 ## Handoff
 
-Opus retains I1 continuity, H1b/display integration and motion-source investigation. Integrate Astra's camera-component patch, rather than reimplementing it. Cort requested review of this combined evidence/patch: check projection admission, both layouts, early-consumption regression, write ledger and submit cost. These fixes do not substitute for remaining motion/source/delivery repairs. No installer publication or visual-pass claim; Cort retains game testing. No game launch/control/deployment or native-file changes by Astra.
+The team retains I1 continuity, H1b/display integration and motion-source investigation. Integrate the camera-component patch, rather than reimplementing it. Cort requested review of this combined evidence/patch: check projection admission, both layouts, early-consumption regression, write ledger and submit cost. These fixes do not substitute for remaining motion/source/delivery repairs. No installer publication or visual-pass claim; Cort retains game testing. No game launch/control/deployment or native-file changes by the team.

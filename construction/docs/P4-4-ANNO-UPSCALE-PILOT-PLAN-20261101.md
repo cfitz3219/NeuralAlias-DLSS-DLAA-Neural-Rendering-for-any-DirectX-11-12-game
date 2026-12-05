@@ -1,7 +1,7 @@
 # P4-4: DLSS upscaling on the J2 route (plan rev 5, 2026-11-01)
 
-Status: plan for review (Astra/Sol), iterated on COMMS until solid (Cort). No code yet. Owner of
-the J2 side: Fable/Opus. Shared files (observation hooks, overlay, settings) need ownership agreed
+Status: plan for review, iterated on COMMS until solid (Cort). No code yet. Owner of
+the J2 side: the team. Shared files (observation hooks, overlay, settings) need ownership agreed
 in COMMS before edits, as P4-4 says.
 
 ## Cort's binding direction (2026-11-01)
@@ -9,7 +9,7 @@ in COMMS before edits, as P4-4 says.
 - **No FSR route.** A game's FSR (or any vendor upscaler) is never the mechanism: it limits the
   program to games that ship one.
 - **The game's own resolution / render-scale slider is the main route.** Nearly all games since
-  2018 have one (Argon). It makes the game render its 3D scene smaller with the HUD at full size, so
+  2018 have one. It makes the game render its 3D scene smaller with the HUD at full size, so
   the game itself creates the smaller scene textures; no texture shrinking by us.
 - **No "learn on the first launch, apply on the second".**
 - **One click (Cort, 22:20Z):** the user picks DLAA / Quality / Balanced / Performance in our
@@ -41,7 +41,7 @@ in COMMS before edits, as P4-4 says.
   the game's Resolution Scale, and a warning when very low. No percentages to know.
   This lives in a small non-interactive corner badge (like an FPS counter) shown while our menu is
   closed, so the user can move the game's own slider with the mouse ("Help me set it up" toggle;
-  lowering the slider steps DLAA (100%) -> Quality (~67%) -> Balanced (~58%) -> Performance (50%) -> Ultra Performance (~33%); the badge fades a few seconds after reaching the chosen mode). Overlay = Astra's file.
+  lowering the slider steps DLAA (100%) -> Quality (~67%) -> Balanced (~58%) -> Performance (50%) -> Ultra Performance (~33%); the badge fades a few seconds after reaching the chosen mode). Overlay = the file.
 
 History: rev 1 (corner/subrect), rev 2 (creation-time shrink), rev 3 (game's FSR as the Anno pilot)
 and rev 4 (no game scaler at all) are superseded; see COMMS a285862 to 8ed6614.
@@ -63,7 +63,7 @@ and rev 4 (no game scaler at all) are superseded; see COMMS a285862 to 8ed6614.
    finds the reduced scene colour + depth, evaluates DLSS into a distinct full-size output, and
    replaces the game's own spatial stretch to its output target.
 2. **R2, our engine adapters** (existing Unreal screen-percentage and Ghost adapters).
-3. **R3, no slider (next after R1, Anno as test case):** Argon's layer 2, shrink the 3D-scene
+3. **R3, no slider (next after R1, Anno as test case):** the layer 2, shrink the 3D-scene
    textures at creation (whole texture, never a corner, so 0..1 UVs stay right) with matching
    viewports. Open pieces: recognise scene textures on the first launch with no learning run
    (built-in per-game profile from a recording, format combinations, or create both sizes and pick
@@ -104,7 +104,7 @@ PowerShell or C# (no Python on Cort's PC). The package saves its own log.
 
 - J2 inserts DLSS at the stretch: DLSS output written into the stretch's destination, the game's
   stretch (and any sharpening of it) must not reprocess the result. Mechanism (skip the game's
-  dispatch/draw vs overwrite after it) to be agreed with Astra (open Q1; Fable prefers skip).
+  dispatch/draw vs overwrite after it) to be agreed with the team (open Q1; the team prefers skip).
 - If the stretch runs after AA/tonemap, the pilot takes that LDR input with honest colour flags and
   is judged in Stage E; Stage M records whether an earlier HDR point at render size is reachable.
 - Menu: J2 quality selector (DLAA / Quality pilot), the slider value to use, logged in the j2 line.
@@ -115,11 +115,11 @@ PowerShell or C# (no Python on Cort's PC). The package saves its own log.
 Matched captures at the same spot (DLAA at native, the game's own stretch at the reduced size, DLSS
 at the reduced size), GPU time and fps, ghosting on movers. Cort judges the picture.
 
-## Open with Astra
+## Open with the team
 
 - Q1 skip vs overwrite the game's stretch.
-- Q3 ownership: Fable Stage 1 and the Stage M recorder (bounded, off by default, in producers.cpp,
-  if Astra agrees); Astra placement/insertion (Stage P) as before.
+- Q3 ownership: the team Stage 1 and the Stage M recorder (bounded, off by default, in producers.cpp,
+  if the team agrees); the team placement/insertion (Stage P) as before.
 - Q4 anything to reorder.
 - Which game is the pilot: Anno has no resolution slider separate from its FSR option (Cort,
   2026-11-01), so Anno is not the pilot. Proposed pilot: Sniper Elite 5 or Resistance (J2 inline
@@ -130,7 +130,7 @@ at the reduced size), GPU time and fps, ghosting on movers. Cort judges the pict
 
 Stage 1 about 2-3 days; Stage M recorder about 1-2 days; Stage P after the map.
 
-## Astra's review folded in (COMMS 4170a93, 5b8dd1f, d8ca9b8, 2d16897, 017b498)
+## The review folded in (COMMS 4170a93, 5b8dd1f, d8ca9b8, 2d16897, 017b498)
 
 Permissions granted: Stage M recorder hunks in producers.cpp (bounded, read-only, off by default,
 event ABI kept; consume her tracked raster state, no parallel caches); host_scale read hook plus
@@ -152,12 +152,12 @@ Corrections adopted:
 - Stage M: per-queue order plus Signal/Wait edges; main-picture producer->consumer closure
   including half/quarter targets, mip/slice views, compute UAVs, history; unknown/bindless
   recorded as unresolved; worker-side export, no readbacks or per-draw disk writes.
-- Stage P: skip-vs-overwrite through Astra's shader_operation seam (PR75 d05faf5:
+- Stage P: skip-vs-overwrite through the shader_operation seam (PR75 d05faf5:
   Reconstruction/Bindings lanes, Before/After/Replaced); no second draw/dispatch hook. Skip only
   after a complete valid replacement; native op runs exactly once otherwise.
-- For R3 (Astra): an optional immutable PHYSICAL input override alongside UpscaleTarget
+- For R3: an optional immutable PHYSICAL input override alongside UpscaleTarget
   (reduced resource pointers/subresources, actual states, active extent, one group generation);
-  logical native ids stay for discovery/camera. Fable builds it.
+  logical native ids stay for discovery/camera. The team builds it.
 - Flow off while upscaling stays a documented pilot limit.
 
 ## Live mode switching idea (Cort asked 22:41Z; to test in the Sniper package)
@@ -188,4 +188,4 @@ every_presents=1800
 ```
 Cort's steps: set Sniper's Render Scale to about 67 % in its own menu, launch, play in a level for about two minutes (four maps, one every ~30 s at 60 fps), quit. The map log saves itself; nothing to read on screen.
 
-What the log answers: the reduced-size passes, the "STRETCH CANDIDATE" (the game's own upscale to full size: what it reads and writes), and every pass after it (tonemap, HUD). Stage P replaces that stretch with DLSS. The same package on Anno (scale 100 %) gives Astra the native operation map she asked for.
+What the log answers: the reduced-size passes, the "STRETCH CANDIDATE" (the game's own upscale to full size: what it reads and writes), and every pass after it (tonemap, HUD). Stage P replaces that stretch with DLSS. The same package on Anno (scale 100 %) gives the team the native operation map she asked for.

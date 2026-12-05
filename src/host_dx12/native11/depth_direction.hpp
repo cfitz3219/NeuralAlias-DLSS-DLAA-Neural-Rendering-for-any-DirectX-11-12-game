@@ -3,7 +3,7 @@
 // VARIANT: depth/direction-from-depth-writes
 // Without a camera there is no projection to read the depth convention from, and DLSS, the flow
 // expansion and the sharpening pass all need to know which value means "nothing drawn here". The
-// evidence is the selected depth's own scene writes (Astra's correction 6 of 2026-11-16):
+// evidence is the selected depth's own scene writes (the correction 6 of 2026-11-16):
 //  - a draw that tests the depth with LESS / LESS_EQUAL and WRITES it keeps the smaller value, so
 //    smaller is nearer; GREATER / GREATER_EQUAL and a write says larger is nearer;
 //  - the value the depth is cleared to before those draws is the far end (1 for smaller-is-nearer,
@@ -18,7 +18,7 @@
 // A direction, once proven for a depth buffer, is kept across frames that prove nothing (a menu,
 // a frame of EQUAL-only draws). It changes only when the opposite is proven on kFlipFrames frames
 // in a row: a frame in between that proves nothing, or that was never decided at all, starts that
-// count again (Astra's R1, 2026-11-16). It is forgotten when another depth buffer is selected.
+// count again (the R1, 2026-11-16). It is forgotten when another depth buffer is selected.
 // Until one is proven nothing is assumed: the caller reports why and does not guess. The depth
 // values themselves are never touched (raw z/w goes on as the game wrote it).
 //
@@ -26,7 +26,7 @@
 // DX11 provider fills it from its draw events (immediate order is execution order there). The DX12
 // host (j2/live_dlaa.cpp) fills it from the facts each recording keeps (observe/producers.hpp
 // DepthWriteEvidence), and only for the recordings the queue is really given, in that order
-// (Astra's R5): the rule advances once a frame, at Present, and a hand-over asks a copy of it.
+// (the R5): the rule advances once a frame, at Present, and a hand-over asks a copy of it.
 #pragma once
 
 #include <cstdint>

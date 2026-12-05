@@ -1,6 +1,6 @@
 // Which end of the scene depth is near, with no camera (native11/depth_direction.hpp): proven from
 // the selected depth's own scene writes, never from an EQUAL-only pass, a clear value alone or
-// writes that disagree; kept across frames that prove nothing (Astra's correction 6, 2026-11-16).
+// writes that disagree; kept across frames that prove nothing (the correction 6, 2026-11-16).
 #include "test_support.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 
@@ -133,7 +133,7 @@ int main()
             CHECK(d.Flips() == 1);
         }},
         {"opposite proofs must be in a row: a frame that proves nothing, or is skipped, starts the count again", [] {
-            // Astra's R1 (2026-11-16): LESS proven; GREATER; empty; GREATER; empty; GREATER must not flip.
+            // the R1 (2026-11-16): LESS proven; GREATER; empty; GREATER; empty; GREATER must not flip.
             DepthDirection d;
             DepthVerdict why{};
             FrameSpec menu;

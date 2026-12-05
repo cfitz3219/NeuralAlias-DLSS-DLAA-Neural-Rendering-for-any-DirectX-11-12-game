@@ -1,6 +1,6 @@
 # Ownership repair stage 2: renderer preferences and recovery
 
-Cort directed completion of the remaining approved work. This is O3 after the separately committed first-stage review corrections24daf95. It follows Fable's light per-process journal design; it does not replace NeuralAlias's core or implement the conditional O2 NR router.
+Cort directed completion of the remaining approved work. This is O3 after the separately committed first-stage review corrections24daf95. It follows the light per-process journal design; it does not replace NeuralAlias's core or implement the conditional O2 NR router.
 
 ## Result
 
@@ -24,7 +24,7 @@ The activation does not promise completion in one frame: the worker performs bou
 
 The reviewed input-hook correction24daf95 is retained. A further inspection found that failed hook cleanup could leave a valid trampoline, then overwrite it with the patched export. The input path now preserves the published original; a real failed-commit/removal injection verifies retained trampoline identity while Home still draws. Optional factory-batch failure also no longer marks the independent proxy-Present group terminal. Present-group dead-hook policy is preserved.
 
-Fable's stage1 review was closed in COMMS c422a03; no additional review cycle was requested. Both the first-stage source/runtime snapshot and b71ba0b remain preserved independently.
+The stage1 review was closed in COMMS c422a03; no additional review cycle was requested. Both the first-stage source/runtime snapshot and b71ba0b remain preserved independently.
 
 ## Evidence
 
@@ -52,7 +52,7 @@ This remains the reviewed ownership milestone. Native FG's existing request path
 
 ## 2026-10-31 - Review follow-up: first-query ordering and Apply-only quality changes
 
-This supersedes the startup activation description above for the next candidate. Opus found that Present/evaluate evidence comes after initial DLSS size queries/feature creation, and Cort chose "Only when I press Apply" for engine quality setters.
+This supersedes the startup activation description above for the next candidate. The team found that Present/evaluate evidence comes after initial DLSS size queries/feature creation, and Cort chose "Only when I press Apply" for engine quality setters.
 
 Successful external NGX Init_Ext or Init_ProjectID with a non-null D3D12 device is now an additional startup boundary. It completes the existing settings refresh/election/recovery before Init returns, serialized with worker qualification. Merely signalling the worker would still race an immediate optimal-settings query. Initialization may perform the existing bounded settings/journal I/O; Present/evaluate remain notification-only with no disk work, CPU GPU waits or diagnostic readbacks. Failed/null-device and marked injector Init do not qualify. This criterion is initialization with a real graphics device, not a promise that all possible helper processes can never initialize a device.
 
@@ -64,8 +64,8 @@ New session_init_test exercises both hooked Init exports against a stand-in NGX 
 
 ### Startup review correction delivery receipt - 2026-10-31
 
-Runtime8b0ea8f76d3916c4944c25408e95c4ec775dd72d closes Opus stage2 F1/F2 and documents F3. Full Release PASS;143 tests selected,138 PASS,5 SKIP,0 FAIL in182.65s. Same optional NR probe/16xMSAA/upscaler-jitter skips as prior receipt. WinPS5.1 additive/rollback and Ghost upgrade fixtures PASS. Both8b0ea8f packages passed actual-payload WinPS5.1 Validate, hashes and NVIDIA signature checks. Evidence local/ownership-stage2-20261031/followup-*.
+Runtime8b0ea8f76d3916c4944c25408e95c4ec775dd72d closes the team stage2 F1/F2 and documents F3. Full Release PASS;143 tests selected,138 PASS,5 SKIP,0 FAIL in182.65s. Same optional NR probe/16xMSAA/upscaler-jitter skips as prior receipt. WinPS5.1 additive/rollback and Ghost upgrade fixtures PASS. Both8b0ea8f packages passed actual-payload WinPS5.1 Validate, hashes and NVIDIA signature checks. Evidence local/ownership-stage2-20261031/followup-*.
 
-Current Ghost/PBZ ordinary update and ownership aliases now select8b0ea8f. Prior commands backed up in Documents/NA-startup-launchers-before-8b0ea8f-20261031-155842 with before/after hashes. New Ghost package repair-from points to the ACTUALLY installed971a7b3 (Cort installed it since the earlier receipt); PBZ still63395c7. Installed immutable payload hashes and baseline receipt hashes verified unchanged by preparation. Prior packages/backups preserved. No game, native DLL or driver-profile action by Astra. Installer preference migration remains outside this correction. Runtime DLL SHA256:33F14F6C24704343B094191D02A7423FE05A808F699D3E9E6CD231D5954D2132.
+Current Ghost/PBZ ordinary update and ownership aliases now select8b0ea8f. Prior commands backed up in Documents/NA-startup-launchers-before-8b0ea8f-20261031-155842 with before/after hashes. New Ghost package repair-from points to the ACTUALLY installed971a7b3 (Cort installed it since the earlier receipt); PBZ still63395c7. Installed immutable payload hashes and baseline receipt hashes verified unchanged by preparation. Prior packages/backups preserved. No game, native DLL or driver-profile action by the team. Installer preference migration remains outside this correction. Runtime DLL SHA256:33F14F6C24704343B094191D02A7423FE05A808F699D3E9E6CD231D5954D2132.
 
 GitHub source8b0ea8f checks at packaging: Linux success; Windows publicSDK/noSDK still running, not claimed passed yet. Local tests above use the pinned public SDK and real WARP/RTX where applicable. They do not establish new live visual quality, optical flow or broad compatibility.

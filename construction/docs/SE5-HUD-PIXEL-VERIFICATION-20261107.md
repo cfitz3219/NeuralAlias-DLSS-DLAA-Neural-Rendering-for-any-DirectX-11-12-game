@@ -1,12 +1,12 @@
 # Sniper HUD: verification from saved pixels
 
-Astra, 2026-11-07. Read-only analysis; no game launch, deployment, runtime edits or new capture request.
+The team, 2026-11-07. Read-only analysis; no game launch, deployment, runtime edits or new capture request.
 
 ## Finding
 
-The inspected ammunition numbers, rifle/grenade icons, minimap, aiming marker and menu labels are absent from the captured DLSS input and output and present in the final screen image. Their native-resolution rendering is supported by actual pixel comparisons, not only full-size viewport metadata. The game's HUD follows DLSS and RCAS in this route. This verifies those elements in the saved runs; it is not an inventory of all HUD elements, scope views, subtitles, menus and world markers in every game state.
+The inspected ammunition numbers, rifle/grenade icons, minimap, aiming marker and menu labels are absent from the captured DLSS input and output and present in the final screen image. Their native-resolution rendering is supported by actual pixel comparisons, not only full-size viewport metadata. The game's HUD follows DLSS and sharpening in this route. This verifies those elements in the saved runs; it is not an inventory of all HUD elements, scope views, subtitles, menus and world markers in every game state.
 
-The NVIDIA development-runtime diagnostic text is an exception: it appears inside `dlssout` before the game HUD. RCAS can sharpen that diagnostic readout. It must not be used as evidence that game text goes through RCAS.
+The NVIDIA development-runtime diagnostic text is an exception: it appears inside `dlssout` before the game HUD. sharpening can sharpen that diagnostic readout. It must not be used as evidence that game text goes through sharpening.
 
 ## Exact saved evidence
 
@@ -37,11 +37,11 @@ Foreground geometry uses min(R,G,B)>0.9 in displayed RGB; compare binary mask in
 
 The accompanying crops show the actual detail: game HUD is missing from the scene input and DLSS output; it is visible, with fine native edges, in the final image. Minimap content rotates with the camera, so it was checked for stage membership and visual detail, not incorrectly compared for identical pixels across different views. The aiming marker is also added after DLSS.
 
-## RCAS ordering checked against code and captures
+## sharpening ordering checked against code and captures
 
-In both captured revisions11e3365 andb66b1ea, `record()` captures `g.output` before RCAS, then sharpens that private scene output, then writes it back to the scene/upscale destination. NativeScaleHook inserts this work after the native scaler, before the following game draws. The deferred route requires the scaler recording to have no subsequent work and submits before the next game list. The old render-small sharpening path is separate; the p22652 run reports it absent. There is no later J2 RCAS call on the final presented image in the native-scale route.
+In both captured revisions11e3365 andb66b1ea, `record()` captures `g.output` before sharpening, then sharpens that private scene output, then writes it back to the scene/upscale destination. NativeScaleHook inserts this work after the native scaler, before the following game draws. The deferred route requires the scaler recording to have no subsequent work and submits before the next game list. The old render-small sharpening path is separate; the p22652 run reports it absent. There is no later J2 sharpening call on the final presented image in the native-scale route.
 
-Current e96502a retains this ordering. Thus the post-DLSS snapshot alone is not proof about RCAS; the source ordering and observed menu50/76 comparison supply the additional evidence. Translucent HUD backgrounds can still show changes in the sharpened world behind them. That does not mean glyphs were sharpened.
+Current e96502a retains this ordering. Thus the post-DLSS snapshot alone is not proof about sharpening; the source ordering and observed menu50/76 comparison supply the additional evidence. Translucent HUD backgrounds can still show changes in the sharpened world behind them. That does not mean glyphs were sharpened.
 
 The saved p22652 frame35252 draw dump independently shows scaler operation828 reading1720x720 #13988 and writing3440x1440 #13990, followed by full-size blends and final operation992 reading that canvas through sRGB into the FP16 backbuffer. It is a separate sampled frame, not falsely identified as the exact captured pixel frame. Earlier p27252 frame6422 contains the equivalent native canvas/HUD/final path.
 
@@ -49,4 +49,4 @@ The saved p22652 frame35252 draw dump independently shows scaler operation828 re
 
 Analysis scripts, raw-metadata inventory, quantitative rows and PNG comparison crops are local under `C:/Users/Cort/NeuralAliasAbundance/local/se5-hud-pixels-20261107/`: `inspect.py`, `detail.py`, `measure.py`, `inventory.json`, `measurements.json`, `ammo-comparison.png`, `minimap-comparison.png`, `menu-text-comparison.png`. Game images remain local and are not committed.
 
-This is positive evidence for preserving the inspected game HUD through the native-upscale route. It does not establish uninterrupted Quality delivery, qualify the legacy render-small HUD extraction, prove texture atlases contain unlimited detail, or certify every possible HUD element. No controlled same-frame RCAS-off/on pair exists in these selected captures, so do not claim byte-identical output under every sharpening setting. No new user test is required to support the findings above.
+This is positive evidence for preserving the inspected game HUD through the native-upscale route. It does not establish uninterrupted Quality delivery, qualify the legacy render-small HUD extraction, prove texture atlases contain unlimited detail, or certify every possible HUD element. No controlled same-frame sharpening-off/on pair exists in these selected captures, so do not claim byte-identical output under every sharpening setting. No new user test is required to support the findings above.

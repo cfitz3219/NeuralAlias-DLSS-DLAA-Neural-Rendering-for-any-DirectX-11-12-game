@@ -1,14 +1,14 @@
 # Camera-independent DLAA: corrected runtime and precision verification
 
-2026-11-16, Astra. Fable source: `c18ab226` on `claude/project-thread-axt148` (fixes in `1d107a0f`). Follow-up to `CAMERA-INDEPENDENT-RUNTIME-AUDIT-20261116.md`. User authorizes automated GPU work; game testing remains with Cort. No game was launched, installed or modified.
+2026-11-16, the team. The team source: `c18ab226` on `team/project-thread-axt148` (fixes in `1d107a0f`). Follow-up to `CAMERA-INDEPENDENT-RUNTIME-AUDIT-20261116.md`. User authorizes automated GPU work; game testing remains with Cort. No game was launched, installed or modified.
 
 ## Decision
 
-Fable's R1/R4/R5 corrections pass their supplied CPU/GPU reproductions. His precision diagnosis is confirmed: quantizing the jitter-stabilized pictures to eight bits discards useful evidence for small movements. Use **R10G10B10A2_UNORM when supported**, rather than doubling storage with RGBA16. On this GPU it retains about 94% of RGBA16's measured slow-motion improvement for the original 32-bit-per-pixel storage and approximately the original processing cost. This is an improvement to motion estimation, not a claim of a measured visual improvement in a game.
+The R1/R4/R5 corrections pass their supplied CPU/GPU reproductions. His precision diagnosis is confirmed: quantizing the jitter-stabilized pictures to eight bits discards useful evidence for small movements. Use **R10G10B10A2_UNORM when supported**, rather than doubling storage with RGBA16. On this GPU it retains about 94% of RGBA16's measured slow-motion improvement for the original 32-bit-per-pixel storage and approximately the original processing cost. This is an improvement to motion estimation, not a claim of a measured visual improvement in a game.
 
 The separate existing 1080p camera-fit case still fails. The new counters identify its rejection before image validation, at the flow-energy fit. Do not weaken the image validation threshold to address it.
 
-## Fable corrections verified
+## The team corrections verified
 
 Release x64, MSVC 19.51, RTX 5070 Ti, actual GPU. Baseline c18ab226: **14/14 selected CTests passed in 116.13 seconds**.
 
@@ -20,7 +20,7 @@ Release x64, MSVC 19.51, RTX 5070 Ti, actual GPU. Baseline c18ab226: **14/14 sel
 
 The recording-proof fixture does not cover inline insertion or multiple queues. It is not evidence that every possible submission graph is qualified.
 
-Final capability-selected packed10 runtime: **the same 14/14 CTests passed in 110.38 seconds**, including both real-NGX cold starts with the same 46/46 delivery. The separate debug run passes with **zero D3D12 errors**. Its first execution found eight descriptor-clear errors in Astra's shader-audit fixture (a shader-visible descriptor was supplied as the CPU-readable clear descriptor), not in the runtime. Fixed the fixture to use a matching non-shader-visible descriptor, then reran it successfully; numerical results are unchanged. The final 1080p execution passes all new precision/cut assertions and fails only the already recorded R3 camera-fit assertion.
+Final capability-selected packed10 runtime: **the same 14/14 CTests passed in 110.38 seconds**, including both real-NGX cold starts with the same 46/46 delivery. The separate debug run passes with **zero D3D12 errors**. Its first execution found eight descriptor-clear errors in the shader-audit fixture (a shader-visible descriptor was supplied as the CPU-readable clear descriptor), not in the runtime. Fixed the fixture to use a matching non-shader-visible descriptor, then reran it successfully; numerical results are unchanged. The final 1080p execution passes all new precision/cut assertions and fails only the already recorded R3 camera-fit assertion.
 
 Hardware selects DXGI format 24 (packed10), verified in the completed frame stats. The unsupported-device fallback is source-checked, not claimed as a hardware run on an unsupported adapter.
 
@@ -62,11 +62,11 @@ Device checks follow Microsoft's [format support structure](https://learn.micros
 
 Baseline confirmed-raster fit at 1080p: 11 collected, zero accepted/flow-passed; final samples 12995 -> 12995, energy 7.9533 -> 7.2417, alternate hypothesis 7.9026. The required energy reduction is not reached (7.2417/7.9533 is about 0.91, versus a required ratio below 0.7). Image-validation cells and regions are zero because execution has not reached that gate. At 512x256, 1017 samples give 3.1823 -> 0.0130 and all 963 held-out cells improve.
 
-Packed10 gives 12936 samples, energy 7.9561 -> 7.2460, alternate 7.9055: materially the same rejection. This rules out the proposed storage precision as its remedy. The raw search field versus fitted camera model remains Fable's next discriminating inspection; a periodic-fixture search ambiguity is a hypothesis, not an established cause. Assertion retained, failure not relabelled as a pass. It does not gate the new camera-independent total-motion path.
+Packed10 gives 12936 samples, energy 7.9561 -> 7.2460, alternate 7.9055: materially the same rejection. This rules out the proposed storage precision as its remedy. The raw search field versus fitted camera model remains the next discriminating inspection; a periodic-fixture search ambiguity is a hypothesis, not an established cause. Assertion retained, failure not relabelled as a pass. It does not gate the new camera-independent total-motion path.
 
 ## Reproduction and receipts
 
-Worktree: `C:\Users\Cort\NA-camera-runtime-audit`, branch `astra/camera-precision-audit`; build `local/audit-build`, SDKs under `C:\Users\Cort\Documents\NeuralAliasAbundance-SDKs`. No SDKs, runtime DLLs or captures committed.
+Worktree: `C:\Users\Cort\NA-camera-runtime-audit`, branch `team/camera-precision-audit`; build `local/audit-build`, SDKs under `C:\Users\Cort\Documents\NeuralAliasAbundance-SDKs`. No SDKs, runtime DLLs or captures committed.
 
 - `local/precision-audit/baseline-build.log`, `baseline-tests.log`, `baseline-tests-detail.log`
 - `r8-1080p-1.log`, `r8-1080p-2.log`, `r8-small.log`, `r8-binary-hash.txt`

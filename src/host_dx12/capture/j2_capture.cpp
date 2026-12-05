@@ -505,7 +505,7 @@ uint32_t RecordEvaluation(ID3D12GraphicsCommandList* list, const Planes& p, cons
     }
     for (int i = 0; i < 4; ++i)if(res[i])record_copy(list, res[i], st[i], s->planes[i]);
     s->planes[kPresent].valid = false;
-    // Extra planes within a per-slot byte budget (Astra 20cddb8: bounded, never GB of GPU copies).
+    // Extra planes within a per-slot byte budget (the team 20cddb8: bounded, never GB of GPU copies).
     constexpr UINT64 kSlotBudget = 256ull << 20;
     UINT64 used = 0;
     for (int i = 0; i < 4; ++i) if(s->planes[i].valid) used += s->planes[i].bytes;

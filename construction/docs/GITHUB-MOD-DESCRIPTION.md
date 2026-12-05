@@ -12,7 +12,7 @@ At the center is **the Referee**, our proprietary decision-making system. It wat
 
 One particularly important piece is **jitter**. Despite the name, this is not a screen shake. It means shifting the game’s sampling position by a tiny fraction of a pixel from frame to frame and telling DLAA exactly what changed. That gives DLAA more information to work with as it combines frames, helping it produce smoother edges and more stable fine detail.
 
-After DLAA, NeuralAlias can apply our own modified version of AMD’s **RCAS sharpening** as a finishing pass. We added our own adjustments, including depth-aware handling around edges, and give players control over the strength. The goal is to bring back clarity without turning the whole picture into an oversharpened mess.
+After DLAA, NeuralAlias can apply our own modified version of AMD’s **sharpening sharpening** as a finishing pass. We added our own adjustments, including depth-aware handling around edges, and give players control over the strength. The goal is to bring back clarity without turning the whole picture into an oversharpened mess.
 
 Another advantage is simplicity. Many graphics enhancement mods rely on ReShade or other external tools, and DLSS5OneClick’s standard setup uses ReShade. NeuralAlias doesn’t require ReShade or any separate third-party downloads. Everything you need comes in one package, so you can install it and get to playing without hunting down extra software.
 
@@ -40,4 +40,4 @@ NeuralAlias brings DLAA and upscaling to games that did not originally have them
 2. [DLSS5OneClick project](https://github.com/faisalkindi/DLSS5oneclick)
 3. [DLSS5-Feeder project](https://github.com/jlrouzies-fr/DLSS5-Feeder)
 4. [NVIDIA: DLSS 5 with 3D-Guided Neural Rendering](https://developer.nvidia.com/blog/whats-new-for-game-developers-dlss-5-with-3d-guided-neural-rendering-nvidia-ace-updates-and-new-rtx-kit-capabilities/)
-5. [AMD FidelityFX Super Resolution 1.2: RCAS](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-spatial/)
+5. [AMD FidelityFX Super Resolution 1.2: sharpening](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-spatial/)

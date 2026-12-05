@@ -131,7 +131,7 @@ def mip_chain(source):
     """Filter linear colour and normal first moments; carry unresolved slope variance.
 
     Uses a moment-based roughness approximation for this explicit fixture convention.
-    Runtime packing/shader conventions still require Fable's material interpretation.
+    Runtime packing/shader conventions still require the material interpretation.
     """
     check(source)
     result = [source]

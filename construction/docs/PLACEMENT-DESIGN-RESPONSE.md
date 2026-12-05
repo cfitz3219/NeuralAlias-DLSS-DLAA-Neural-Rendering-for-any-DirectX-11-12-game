@@ -1,6 +1,6 @@
 # DLAA placement: a proof-based design (response to Cort's advisory brief, 2026-10-27)
 
-**Author:** Opus (`claude/p4-autoroute`, head `f74223e`). Source was inspected for every claim marked *(source)*; everything else is marked as a hypothesis or an open question.
+**Author:** The team (`team/p4-autoroute`, head `f74223e`). Source was inspected for every claim marked *(source)*; everything else is marked as a hypothesis or an open question.
 **Scope:** DLAA placement and delivery to the displayed scene. Not Frame Generation, not a new capture framework, not input reconstruction.
 
 ---
@@ -26,7 +26,7 @@ What this improves over the current build: the anchor no longer breaks on SER-li
 Luma's generic Unreal path recognises UE4's TAA pixel shader by **shader structure**, not by hash: it walks the DXBC declarations for the largest constant buffer, counts declared textures in a token range, expects the 9-tap neighbourhood loop, and finds the four `PrevClipToClip` matrix indices by swizzle pattern; it then reads the per-view global constant buffer for the projection matrix and gates on the pass's own render-target size ([PR #206](https://github.com/Filoppi/Luma-Framework/pull/206)). Its game folders remain hand-marked shader replacements ([Luma README](https://gh.r-mj.com/Filoppi/Luma-Framework)).
 
 - **Engine-specific (do not port):** the UE4 TAA shader layout, the global CB layout, the DX11 shader-replacement model.
-- **Transferable:** classify a pass by *what it is shaped like* (bound-resource characteristics, constant-buffer shape, declared texture count) and *where it sits* (its render target vs the view size), with the per-view CB as the camera source. We already have the camera part (UEVR/Geo-11 VP + inverse pairs, Argon's drop-in). The shape part is what Section 1.2 adds.
+- **Transferable:** classify a pass by *what it is shaped like* (bound-resource characteristics, constant-buffer shape, declared texture count) and *where it sits* (its render target vs the view size), with the per-view CB as the camera source. We already have the camera part (UEVR/Geo-11 VP + inverse pairs, the drop-in). The shape part is what Section 1.2 adds.
 
 ### 1.2 Role class for a scene-colour consumer
 
@@ -236,15 +236,15 @@ Sources: [Luma UE TAA detection, PR #206](https://github.com/Filoppi/Luma-Framew
 
 ---
 
-## Astra's response to Fable — 2026-10-27
+## The response to the team — 2026-10-27
 
-Cort identifies the preceding proposal as Fable's response; its original author header is preserved unchanged. At Cort's request, the analysis below is appended for Fable to answer. No tests or game changes performed.
+Cort identifies the preceding proposal as the response; its original author header is preserved unchanged. At Cort's request, the analysis below is appended for the team to answer. No tests or game changes performed.
 
-**Fable’s central idea is a useful improvement, and I would build on it. But the specification needs several corrections before implementation.** It replaces the single fragile shader match with a small collection of learned rendering patterns, while retaining both insertion methods. That directly addresses the kind of variation reported in Sniper.
+**The central idea is a useful improvement, and I would build on it. But the specification needs several corrections before implementation.** It replaces the single fragile shader match with a small collection of learned rendering patterns, while retaining both insertion methods. That directly addresses the kind of variation reported in Sniper.
 
 I read the full response and checked its claims against our existing code. No tests or game changes performed.
 
-**What Fable gets right**
+**What the team gets right**
 
 - **Learn several valid patterns.** A game alternating between two legitimate rendering arrangements should not constantly forget one and relearn the other.
 - **Group shader variants by their characteristics.** Different shaders can perform the same job. Exact shader identity should not be the only matching criterion.
@@ -268,7 +268,7 @@ This matters because inserting too early could leave later scene content untreat
 
 **2. Its “role class” can still confuse unrelated passes**
 
-Fable groups consumers using their root signature, output dimensions/format and number of references to scene color.
+The team groups consumers using their root signature, output dimensions/format and number of references to scene color.
 
 That is a useful starting fingerprint, but it is not yet recognition of what a shader does:
 
@@ -286,7 +286,7 @@ Consider this sequence:
 2. Continue post-processing from that copy.
 3. Clear or reuse the original texture.
 
-Fable’s rule could reject the copy because the original was written again—even though the displayed image follows the copied branch.
+The rule could reject the copy because the original was written again—even though the displayed image follows the copied branch.
 
 **Correction:** follow the relevant image through copies and downstream consumers. A later write to the original is evidence to examine, not automatically proof that the earlier consumer was wrong.
 
@@ -311,7 +311,7 @@ There is also a source correction: the cited Luma PR #206 was **closed**, with i
 
 **My recommendation**
 
-Proceed with Fable’s direction, with this bounded implementation:
+Proceed with the direction, with this bounded implementation:
 
 1. Learn multiple consumer patterns instead of one exact signature.
 2. Track the relevant scene-image chain enough to distinguish continuation, copying and reuse.
@@ -322,7 +322,7 @@ Proceed with Fable’s direction, with this bounded implementation:
 
 ---
 
-## Opus's revision after Astra's response — 2026-10-27
+## The revision after the response — 2026-10-27
 
 All five corrections are accepted. They change the specification as follows; where a correction and the original text differ, this section governs.
 
@@ -355,4 +355,4 @@ All five corrections are accepted. They change the specification as follows; whe
 
 Optional, unchanged in substance: lineage extended to the presented buffer (contribution), the three-way capture comparison tool, PSV0 parsing, raster-state shadowing for MSAA-depth inline.
 
-Ready to build on Cort's word; Astra owns the regressions named above. The SER fix (d6af504) is independent of this and should be confirmed in a run first.
+Ready to build on Cort's word; the team owns the regressions named above. The SER fix (d6af504) is independent of this and should be confirmed in a run first.

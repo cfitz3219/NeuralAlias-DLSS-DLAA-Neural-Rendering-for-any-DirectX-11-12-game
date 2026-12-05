@@ -1,5 +1,5 @@
 // J2 placement design (construction/docs/PLACEMENT-DESIGN-RESPONSE.md): role classes, frame
-// labelling and the learned consumer profile. Cases from the design and Astra's review:
+// labelling and the learned consumer profile. Cases from the design and the review:
 //   SER-like alpha (water reads + post in the scene list), beta (no water), gamma (post in
 //   a later list); shader variants of one pass; copy-then-clear exit; a class shared by a
 //   mid-scene reader and the post entry (producer qualification); contradiction demotion.
@@ -72,7 +72,7 @@ int main()
         check(p.Judge(cls_of(tonemap(999)), kGeo) == ConsumerProfile::Verdict::Accepted, "alternation never un-learns the class");
         check(p.AcceptedCount() == 1 && p.RejectedCount() == 1, "one accepted, one rejected class");
     }
-    // Copy-then-clear (Astra #3): the copy is the exit even though the original is written again.
+    // Copy-then-clear (the team #3): the copy is the exit even though the original is written again.
     {
         std::vector<ColorEvent> seq{write(), write(), consumer(0, 0, W, H, 10, kGeo, Op::CopyRead), write(false, 0, Op::ClearWrite)};
         std::vector<Labelled> l;
@@ -138,7 +138,7 @@ int main()
         LabelFrame(seq, W, H, l);
         check(l[0].role == Role::PostEntry, "a later barrier does not make the copy temporary");
     }
-    // Astra's refinement cases (placement review).
+    // the refinement cases (placement review).
     {
         ColorEvent bar; bar.op = Op::Barrier;
         const auto B = [&](uint64_t producer, bool list_start = false) { ColorEvent b = bar; b.producer = producer; b.list_start = list_start; return b; };

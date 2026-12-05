@@ -728,7 +728,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
             }
         }
         if (watch) {
-            // A66/A67 (Astra R2/R4): every evaluation reaches the monitor. A
+            // A66/A67 (R2/R4): every evaluation reaches the monitor. A
             // failed call or unreadable parameters is an observation of the
             // feature that breaks the streak; it is never skipped.
             confirm::EvalObs obs{};
@@ -823,7 +823,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
             in.mv_scale_x = ep.mv_scale_x;
             in.mv_scale_y = ep.mv_scale_y;
             in.reset = ep.reset == 0xFFFFFFFFu ? 0 : ep.reset;
-            // Argon audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
+            // the team audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
             uint32_t nflags = ep.create_flags;
             if (nflags == 0xFFFFFFFFu) {
                 std::lock_guard<std::mutex> lock(g_confirm_m);

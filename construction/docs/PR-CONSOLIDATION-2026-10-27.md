@@ -14,7 +14,7 @@ All 51 existing PRs were inventoried. 32 were already merged, 11 already closed 
 | 46 | Superseded by 51 | Exact head `31de80eb` is an ancestor of 51. |
 | 47 | Superseded by 51 | Exact head `bf237c6f` is an ancestor of 51. |
 | 48 | Superseded by 51 | Exact head `8ca1c087` is an ancestor of 51. |
-| 50 | Superseded by 51 | Exact head `8754c238` is an ancestor of 51, including Astra's response to Fable. |
+| 50 | Superseded by 51 | Exact head `8754c238` is an ancestor of 51, including the response to the team. |
 | 49 | Close diagnostic-only PR; retain evidence | Copy `construction/docs/ANNO-BLUR-DIAGNOSIS.md` unchanged from `3b62c780`. Do not merge temporary instrumentation or its build wiring: exit failures are documented. Keep the diagnostic branch/history for replay tools and provenance. |
 
 Already closed unmerged PRs 5, 21–26 and 28–30 are ancestors of 51. PR8 is explicitly a CI-only integration experiment; its remaining commits are integration merges and `git cherry` reports no unique non-merge patch against 51. It stays closed. Already merged PRs remain unchanged.

@@ -1108,7 +1108,7 @@ void ShaderDepthLayerFixture(Game& g, int& frame, ID3D11RasterizerState* raster)
         const auto c = render(-.470734f, .419042f, true, 9, true, true);
         std::printf("selected scene mesh, overlay=%d: sampled-source pixel=%.1f moved=%d; stationary-source pixels=%.1f/%.1f moved=%d/%d\n",
                     int(enabled), a.first, int(a.second), b.first, c.first, int(b.second), int(c.second));
-        // Astra's reproducer (2026-11-26). VARIANT: jitter/stationary-source-readers: a reader of a layer drawn on
+        // the reproducer (2026-11-26). VARIANT: jitter/stationary-source-readers: a reader of a layer drawn on
         // the game's grid (and of its exact copy) stays on that grid whatever the overlay rule says; a reader of a
         // layer drawn on the sample's grid moves with the overlay rule.
         expect(a.first == float(enabled) && b.first == 1.f && c.first == 1.f,
@@ -5332,7 +5332,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     expect(tex_removed[1] > .9f && tex_removed[0] < .1f && textures_after.replaced == 0 && textures_after.replaced_bytes == 0,
            "a withdrawn replacement leaves the game's texture and no accounted memory");
     // A second version published over a visible one, then removal, all without a bind by the game
-    // (Astra's sequence, COMMS f55ee3e3): pixels and the game-facing view at each step.
+    // (the sequence, COMMS f55ee3e3): pixels and the game-facing view at each step.
     std::vector<uint32_t> blue(size_t(64) * 64, 0xffff0000u);
     D3D11_SUBRESOURCE_DATA blue_data{blue.data(), 64 * 4, 0};
     ComPtr<ID3D11Texture2D> marker_b;

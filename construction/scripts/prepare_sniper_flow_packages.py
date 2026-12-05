@@ -63,7 +63,7 @@ def prepare(docs, dll, runtime, source, commit):
         package.mkdir()
         script = old[old.index("param("):]
         import re
-        script = re.sub(r"(?m)^\$Branch\s*=.*$", "$Branch = 'astra/sniper-amd-flow'", script)
+        script = re.sub(r"(?m)^\$Branch\s*=.*$", "$Branch = 'team/sniper-amd-flow'", script)
         script = re.sub(r"(?m)^\$TestCommit\s*=.*$", f"$TestCommit = '{commit}'", script)
         start = script.index('    Log "Fetching $Branch"')
         end = script.index("    $ini = Join-Path $Evid", start)

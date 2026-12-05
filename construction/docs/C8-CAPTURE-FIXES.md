@@ -2,7 +2,7 @@
 
 ## 2026-10-24 — user-authorized fix takeover
 
-Cort authorized Astra to fix both reported capture defects and coordinate with Claude. Posted ownership in main COMMS before editing, based on Claude1154c0c (latest trace instrumentation). No duplicated fixes were present on that head.
+Cort authorized the team to fix both reported capture defects and coordinate with the team. Posted ownership in main COMMS before editing, based on commit 1154c0c (latest trace instrumentation). No duplicated fixes were present on that head.
 
 The unobserved4096-byte buffer now uses explicit R32_UINT/BUFFER SRV with1024 elements and default component mapping. The resource remains unobserved, preserving the original unknown-resource assertion. Test checks device health immediately after the view call. A local RAII session guard stops/drains observation on REQUIRE returns, avoiding the joinable-worker termination that masked the original failure.
 

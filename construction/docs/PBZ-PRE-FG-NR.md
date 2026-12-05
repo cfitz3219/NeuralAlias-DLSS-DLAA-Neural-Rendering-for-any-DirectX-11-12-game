@@ -99,7 +99,7 @@ in fetched repository history; they are not evidence for this implementation.
 
 ## Final peer-review corrections (2026-10-29)
 
-Opus reviewed 2ec66f0/c38f7a1 and accepted the connected placement, PQ ordering,
+The team reviewed 2ec66f0/c38f7a1 and accepted the connected placement, PQ ordering,
 real-frame deduplication, Present suppression, timing, shutdown ownership and
 additive installer. His remaining items have these dispositions:
 
@@ -174,10 +174,10 @@ Release and22focused tests pass9.30s. New RTX/debug-layer coverage: missing ID
 with3inner frames on direct and compute queues, legacy missing count/index on
 compute, route ownership before first evaluate, native ID0, malformed sequences.
 NVIDIA model/actual PBZ display continuity still require Cort's test. No game
-launch/control/deployment. Opus owns resolution/model selection; Astra changed
+launch/control/deployment. The team owns resolution/model selection; the team changed
 only the native route registration line in ngx_observe's FG creation branch.
 
-## Opus PR60 integration review (2026-10-29)
+## The team PR60 integration review (2026-10-29)
 Integrated012beda/aa88e76. Accepted actual-display target computation, preset-only
 Apply for PBZ's engine-owned size, preset logging and read-only driver override
 inspection. Corrected findings: only relabel quality when actual creation input
@@ -188,7 +188,7 @@ claim a configured override proves the active model or identical appearance;
 preserve existing engine-adapter controls. Added missing preset logging for the
 in-place Apply path, which bypasses CreateFeatureImpl.
 
-Accepted Opus's compute-state recommendation: validate observed states against
+Accepted the compute-state recommendation: validate observed states against
 compute-legal bits before recording any input transition. COMMON/PRESENT is legal;
 RT/depth/pixel-only states cannot be transitioned by this compute list.
 
@@ -201,9 +201,9 @@ provenance is needed to distinguish it. No guessed cache reuse was introduced.
 Full Release build +24focused tests pass9.61s; after final logging/adapter changes,
 6affected tests pass1.57s. No live game test, deployment or driver-profile writes.
 
-## 2026-10-29 - Argon Route A implementation disposition
+## 2026-10-29 - the team Route A implementation disposition
 
-Integrated Opus PR62 f88bce6, corrected before release. Public D3D12 GetCapabilityParameters, GetParameters and AllocateParameters now wrap existing SR/RR optimal callbacks. Empty allocations stay empty. Failed acquisition leaves returned parameters untouched. Permanent per-original thunks preserve forwarding across multiple runtime callbacks and repeated acquisition (32 distinct targets; exhaustion preserves the runtime callback). Path counters appear in dlss_control.
+Integrated the team PR62 f88bce6, corrected before release. Public D3D12 GetCapabilityParameters, GetParameters and AllocateParameters now wrap existing SR/RR optimal callbacks. Empty allocations stay empty. Failed acquisition leaves returned parameters untouched. Permanent per-original thunks preserve forwarding across multiple runtime callbacks and repeated acquisition (32 distinct targets; exhaustion preserves the runtime callback). Path counters appear in dlss_control.
 
 Removed the proposed private PopulateParameters_Impl hook: its declaration is absent from the pinned public SDK, and our core-module filter excludes feature snippets where this export is found. Allocation followed by later population is therefore NOT claimed covered. No guessed vtable[11] hook or incorrect Streamline struct prefix. PBZ's additive package does not replace sl.interposer; a proxy-only optimal-settings wrapper would not cover it. Actual display-size queries and consumed creation sizes still determine mode availability. No query is not evidence that PBZ calculates sizes independently.
 
@@ -211,11 +211,11 @@ Retained already-implemented overlay draw-slot fencing, completion admission wit
 
 Validation: full Windows Release build; 13 focused CPU/DX12 tests PASS (5.95s), final 3 NGX tests PASS (0.88s) after adding cross-original SR forwarding witness; additive installer/rollback fixture PASS. Actual hooked-export test covers SR/RR, all three public acquisition paths, empty parameters, failure, idempotence and retained callbacks after parameter destruction. Existing NR direct/compute GPU and overlay tests use controlled fixtures; no PBZ quality proof.
 
-Source authority: pinned NVIDIA nvsdk_ngx.h public parameter acquisition declarations, nvsdk_ngx_params.h typed virtual Get/Set, nvsdk_ngx_defs_dlssd.h RR preset domain. Argon's supplied universal_dlss_route_a_architecture_fixes.md is reviewed design input, not an authoritative ABI definition.
+Source authority: pinned NVIDIA nvsdk_ngx.h public parameter acquisition declarations, nvsdk_ngx_params.h typed virtual Get/Set, nvsdk_ngx_defs_dlssd.h RR preset domain. The supplied universal_dlss_route_a_architecture_fixes.md is reviewed design input, not an authoritative ABI definition.
 
 ## 2026-10-29 - Correct NR input-state fallback using NGX read contract
 
-Cort assigned Astra the PR65 correction. Did not merge the same-state inference. NVIDIA's actual DLSS-FG Programming Guide310.7.0 section6 (PDF page18; individual input contracts pages97-99) requires all FG inputs to be compute-readable at EvaluateFeature. Source: https://raw.githubusercontent.com/NVIDIA/DLSS/main/doc/DLSS-FG%20Programming%20Guide.pdf . This establishes permission to read; it does not establish identical exact state bits across textures.
+Cort assigned the team the PR65 correction. Did not merge the same-state inference. NVIDIA's actual DLSS-FG Programming Guide310.7.0 section6 (PDF page18; individual input contracts pages97-99) requires all FG inputs to be compute-readable at EvaluateFeature. Source: https://raw.githubusercontent.com/NVIDIA/DLSS/main/doc/DLSS-FG%20Programming%20Guide.pdf . This establishes permission to read; it does not establish identical exact state bits across textures.
 
 Implementation: keep observing/restoring exact known states. NoTransition on nonswapchain HUDLess/depth/motion can use that native NGX read contract, without transitions on those unknown-state resources. Full-color input still needs observed state because we copy enhanced real-picture pixels back. Split, aliasing, enhanced-layout invalidation and uncovered-list evidence still refuse. Unknown exact state remains0xffffffff in logs; states_ready and read_contract_mask distinguish usable inputs from known exactstates.
 
@@ -223,7 +223,7 @@ When HUDLess is unobserved, compose enhanced HUD-free pixels into an owned textu
 
 Evidence: new RTX5070Ti test reproduces differing real states (color/HUD0xc0, guides0x40) while only color is observed. NR evaluates, FG reads enhanced owned HUD image, original HUD remains byte-correct, parameters restored, no debug-layer errors. Compute/no-ID MFG and HDR PQ/scRGB round-trip with subrect/extent changes also pass. FullRelease+21focused tests PASS8.38s. First build hit test-variable shadow warning and was corrected. Initial HDR extension incorrectly expected a linear SDR additive delta through HDR conversion (four pixel assertions failed, no barrier errors); use zero-delta HDR round-trip oracle as existing HDR tests do, retain nonzero output witnesses in SDR cases. Tests use fake model, not actual PBZ quality. Existing legacy duplicate-FG retry ambiguity remains separate.
 
-### 2026-10-29 — Astra: diagnostic 6a37d67 capture received; freeze still unresolved
+### 2026-10-29 — the team: diagnostic 6a37d67 capture received; freeze still unresolved
 
 Cort reported force-quitting about five seconds after the visible freeze. The new watchdog dump actually completed at 19:19:59, with a 10,015 ms no-present interval; the 4,096-event trace contains all 3,336 events and zero drops. No repeat capture is needed merely because of the reported five seconds. Evidence is preserved at root local/pbz-nr-queue-freeze-20261029, including freeze-20261029-191959.dmp and debugger-unwound stacks.txt.
 
@@ -233,7 +233,7 @@ Actual NVIDIA runtime isolation extended: HDR R10G10B10A2, 3440x1440, 32 real fr
 
 Considered owned full-color replacement plus downstream-copy routing, saved experiment locally, then reverted it without packaging: capture does not establish that input copy-back causes this stall, nor that PBZ uses the proposed exact copy route. No speculative rendering change shipped. Added four raw caller addresses to the existing bounded queue Wait/Signal records, with module resolution only on the background watchdog. Needed to attribute the unsatisfied wait to our code, DXGI/driver or native FG scheduling; a longer old-format capture cannot recover this missing information. Production rendering behavior remains unchanged. Full Release build passed; 18 selected automated tests passed and opt-in runtime probe skipped in CTest (separately executed successfully with real NVIDIA libraries). No game control, deployment or native DLL replacement. Freeze is NOT fixed; next live evidence requires the attributed trace, not an unsupported claim of repair.
 
-### 2026-10-29 - Astra: native FG release explains route selection; two confirmed defects corrected
+### 2026-10-29 - the team: native FG release explains route selection; two confirmed defects corrected
 After Cort closed PBZ, observe.log became readable. Native FG handle0x159F4A4920 was evaluated successfully on thread49196, then successfully released on game/render thread31276 atQPC1081277669640; another native FG incarnation had been created atQPC1076283388519. Earlier19:46 route switch likewise follows a native FG release, not a user NR toggle or an expiry timer. The logged release API lacks the upstream call stack/options: it does not establish WHY the engine requested that release. Cort explicitly did not change game settings. Do not blame him or assert focus as fact.
 
 Confirmed status defect: native GetStatus returned zeroed inactive/evaluation counters when Before held its mutex. Captured19:52:28 and19:53:13 rows show active0/evals0 Updating Neural Rendering between active rows. Fixed by retaining the last complete snapshot during contention, without waiting on the processing mutex. Deterministic RTX test polls status from another thread while the fake model is inside Evaluate; it must retain active/nonzero counters. This corrects a false UI indication, not proof of an image correction.
@@ -245,7 +245,7 @@ Full Release buildPASS;18 focused testsPASS/1opt-in runtime probeSKIP,11.36s. No
 
 ### 2026-10-30 — Game-facing Streamline NR consumer implemented
 
-Astra replaced the missing common-source integration with `nr/sl_consumer.cpp`.
+The team replaced the missing common-source integration with `nr/sl_consumer.cpp`.
 It preserves volatile tagged HUD-free/depth/motion/UI inputs at their tag command-list point and defers immutable tags until Present, as required by NVIDIA's tag-state contract. Accepted results are joined by exact frame token and viewport. The game-facing proxy's real image is enhanced once before original Present. The enhanced HUD-free image is re-tagged through original `slSetTagForFrame` with eOnlyValidNow on the same owned command list; SL records its preservation copy before that list is submitted. Native FG then receives this copy while real presentation receives the enhanced game image. There is no NR evaluation of interpolated images, no stale previous-frame output replay, and no injected GPU Wait.
 
 The submission queue is the GAME's creation/ResizeBuffers1 queue, captured above SL, not SL's private physical-presentation queue. Factory RTTI and export discovery now run even when swap-chain RTTI was found. Queues are canonicalized through SL's base-interface query and retained per buffer. The public NVIDIA guide section18 explicitly describes the separate asynchronous presenting queue and offscreen game buffers. Unknown bindings remain explicitly unavailable rather than submitting NR on a guessed queue.

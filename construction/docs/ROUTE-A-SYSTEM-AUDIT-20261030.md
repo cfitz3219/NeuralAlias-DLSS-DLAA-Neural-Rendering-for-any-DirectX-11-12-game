@@ -1,6 +1,6 @@
 # Route A system audit — 2026-10-30
 
-Author: Astra. Code reviewed: `5d6deaf`, `astra/pbz-rebuild-queues` (PR59).
+Author: the team. Code reviewed: `5d6deaf`, `team/pbz-rebuild-queues` (PR59).
 Scope: the native-DLSS/TLOU route, including PBZ's use of that route. No Route B changes, game launch, deployment, or runtime repairs in this audit. Remote branches refreshed: no newer integrated Unreal control implementation was found. This is a control/data-flow and contract audit, not a claim that every line or execution interleaving has been verified.
 
 ## Conclusion
@@ -177,7 +177,7 @@ NR resets its own history on settings/frame discontinuity (`native_fg.cpp:447-46
 
 NVIDIA's guide makes runtime FG suspension during menus/reconfiguration normal. That supports treating it as a lifecycle event, not as evidence that Cort changed a setting. The exact upstream reason for any individual captured release remains unknown.
 
-### Opus's new proposal, checked against primary code
+### The new proposal, checked against primary code
 
 Read main COMMS `f0eb51e`. Agree with moving to the game-facing Streamline boundary and keeping native scheduling. Source `DXGISwapChain::Present/Present1` confirms before-hook ordering; `GetBuffer` and `GetCurrentBackBufferIndex` also have plugin hooks. This is useful existing infrastructure to work with, not a reason to build another renderer. Corrections:
 
@@ -187,7 +187,7 @@ Read main COMMS `f0eb51e`. Agree with moving to the game-facing Streamline bound
 - One proxy Present call is not an unconditional new rendered frame: handle test/retry calls and associate with the application's frame token. It is much better than counting native generated Presents, but identity still needs explicit association.
 - The overlay fence and resize-reference defects above are separate from hook placement. They must be repaired as ownership issues even with the improved boundary.
 
-For eventual user testing, Opus's small marker/readback proposal could distinguish real/generated delivery. It must be explicitly diagnostic, applied once to the matched frame pair, read asynchronously, and associated with presentation identity; dropped capture frames must not be counted as missing NR. No marker, capture hook, or game modification was installed during this audit.
+For eventual user testing, the small marker/readback proposal could distinguish real/generated delivery. It must be explicitly diagnostic, applied once to the matched frame pair, read asynchronously, and associated with presentation identity; dropped capture frames must not be counted as missing NR. No marker, capture hook, or game modification was installed during this audit.
 
 ### Checks that did not support another claimed cause
 
@@ -215,8 +215,8 @@ The public proxy is not the closed FG scheduler; its source establishes interfac
 
 Production now includes repairs 1eecaaf, 5d10b31, e9be5ac, c5bcd5e and 54f02b1: independent Home draw receipts; completed backbuffer reference retirement at resize; NR enable decision latched per real/MFG group; failed FG release retains classification; SR replacement ownership follows submitted recordings rather than CPU call counts; core/device-scoped SR metadata and shutdown cleanup; failed native FG evaluation resets the next new NR history without discarding the current cached image. Permanent tests cover these defects. Original audit evidence and its qualifications above remain historical.
 
-Opus's transport/control/panel branches through c1fa5ea are merged for combined build validation (merge e9c6782). Added requested Streamline status line. Bounded the status writer's snprintf-derived WriteFile lengths: snprintf returns the desired length on truncation, so the former path could read beyond a stack buffer. This is a confirmed logging defect, not evidence explaining visible NR/overlay flicker.
+The transport/control/panel branches through c1fa5ea are merged for combined build validation (merge e9c6782). Added requested Streamline status line. Bounded the status writer's snprintf-derived WriteFile lengths: snprintf returns the desired length on truncation, so the former path could read beyond a stack buffer. This is a confirmed logging defect, not evidence explaining visible NR/overlay flicker.
 
 Combined full Release PASS. 52 CPU/host/DX12 tests PASS; one opt-in actual-model probe SKIP; total11.54s. Tests include the new SL hook test plus all portable CPU tests and affected NR/overlay/NGX tests. No game launch, deployment, native DLL replacement or updated installer. No end-to-end PBZ quality claim.
 
-Still open: connecting game-facing tags/presentation to one enhanced real/generated source, stable HUD/HDR composition and exact frame/stream history handoff. Opus's currently merged transport still has process-global newest-tag/retry/epoch state and incomplete callback ownership/accepted-tag/constants metadata; COMMS assigns those specific corrections to him. No NR consumer is connected to those incomplete identities. The actual captured native fence owner is still unproven. Engineering completion and a new installer must not be inferred from this combined build.
+Still open: connecting game-facing tags/presentation to one enhanced real/generated source, stable HUD/HDR composition and exact frame/stream history handoff. The currently merged transport still has process-global newest-tag/retry/epoch state and incomplete callback ownership/accepted-tag/constants metadata; COMMS assigns those specific corrections to him. No NR consumer is connected to those incomplete identities. The actual captured native fence owner is still unproven. Engineering completion and a new installer must not be inferred from this combined build.

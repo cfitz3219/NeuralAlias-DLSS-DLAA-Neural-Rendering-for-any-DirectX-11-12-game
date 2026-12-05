@@ -70,9 +70,9 @@
 //   value, the mean, the share of pixels with a channel above 64 and of values not finite. Clean output
 //   here is under 64 everywhere; the noise reached thousands.
 //   --ordered-features                    the main and second features share one ordered group (dlss_backend.hpp
-//                                         EvalDesc::ordered_feature_group, Astra's 9b669223): a larger feature a later
+//                                         EvalDesc::ordered_feature_group, the 9b669223): a larger feature a later
 //                                         smaller creation spoiled is created again, with a reset, before its next use.
-//                                         Astra's own runs of that commit used her copy of this tool; her flags map to
+//                                         the own runs of that commit used her copy of this tool; her flags map to
 //                                         these: --fold-quality = --fold-block 2x1, --full-create = --fold-create full,
 //                                         --gpu-time = --time, --peer-order after = --second-at 1 --second-every.
 //   --fold-block 2x2 | 2x1                which block the fold keeps one pixel of: 2x2 (Performance, the default)

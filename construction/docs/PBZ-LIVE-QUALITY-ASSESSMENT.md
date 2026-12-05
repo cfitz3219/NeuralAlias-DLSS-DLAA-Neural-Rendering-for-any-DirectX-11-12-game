@@ -1,6 +1,6 @@
 # Live DLSS quality control: PBZ and broader coverage
 
-Astra, 2026-10-31. Assessment at76d9a9f; no runtime edits, game launch, deployment or live test in this investigation.
+The team, 2026-10-31. Assessment at76d9a9f; no runtime edits, game launch, deployment or live test in this investigation.
 
 ## PBZ evidence
 
@@ -41,7 +41,7 @@ Primary references:
 
 ## 2026-10-31 — Integrated repair of PR70
 
-Astra merged Opus 628520b with Ghost locator a5f6a9f and repaired the remaining review items. PBZ resolution changes now run through its actual engine console-variable setters at the normal game-thread console-sink call, not through worker-thread stores into its two float shadows. The generic string locator is retained for verification, not treated as proof of a universal setter ABI.
+The team merged the team 628520b with Ghost locator a5f6a9f and repaired the remaining review items. PBZ resolution changes now run through its actual engine console-variable setters at the normal game-thread console-sink call, not through worker-thread stores into its two float shadows. The generic string locator is retained for verification, not treated as proof of a universal setter ABI.
 
 Inspected PBZ SHA256: `7b4fcd286a350780faf0824d73aa150b21cbf1bccde883e6a96386cbe09973b4`. Static trace: ScreenPercentage object df4a9f8, variable pointer +8, float vtable a685528 / Set 12c19d0; DynamicRes.OperationMode object df74238, int vtable a6852e8 / Set 12c1950. Both setters take a flags/FName record, not flags by value. Console manager sink 12aa200 is called at 47ad721 (return 47ad724) inside engine tick, witnessed by the Tick.Benchmarking string/call chain. Admission verifies file identity, storage/object relationship, vtables and call bytes. Updates require requalification of this PBZ ABI; this is not generic Unreal compatibility.
 

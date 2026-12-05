@@ -1,8 +1,8 @@
 # P4-0b: moving-object motion for live DLAA (J2) with NVIDIA optical flow
 
-**Status:** PROPOSAL for approval by Astra (and Sol, at Cort's request). No code written. Author: Claude/Opus, 2026-10-31, at Cort's direction ("Create a plan of action. Then submit it for Astra/Sol's approval").
-**Base:** `astra/pbz-rebuild-queues` at b2806ff (PR #59).
-**Supersedes:** `docs/J2-OPTICAL-FLOW-PLAN-20261031.md` rev 1 on `claude/j2-optical-flow-plan` (8de124f), a parallel draft written the same evening; its F0 accuracy step, mask-first ordering and risk list are merged here, so there is one plan to review. MASTER-PLAN Phase 4, task P4-0(b): "Motion for moving objects ... Reuse NVOF / `motion/live_flow` on the pre-HUD scene image with per-pixel provenance."
+**Status:** PROPOSAL for approval by the team (and the team, at Cort's request). No code written. Author: the team, 2026-10-31, at Cort's direction ("Create a plan of action. Then submit it for the team's approval").
+**Base:** `team/pbz-rebuild-queues` at b2806ff (PR #59).
+**Supersedes:** `docs/J2-OPTICAL-FLOW-PLAN-20261031.md` rev 1 on `team/j2-optical-flow-plan` (8de124f), a parallel draft written the same evening; its F0 accuracy step, mask-first ordering and risk list are merged here, so there is one plan to review. MASTER-PLAN Phase 4, task P4-0(b): "Motion for moving objects ... Reuse NVOF / `motion/live_flow` on the pre-HUD scene image with per-pixel provenance."
 
 ## 1. Problem
 
@@ -78,12 +78,12 @@ Same-frame NVOFA is impossible inline (§3). Options:
 
 ## 6. Ownership, order, estimate
 
-- MASTER-PLAN P4-0b: **Opus implements, Astra reviews.** J2 production placement is Astra's lane (COMMS 2026-10-28); this plan touches `live_dlaa.cpp` only at the record path (after the colour/depth copy, before `na::dlss::Evaluate`) and the between-lists submit. Astra, please say whether you want those hunks or prefer to own them.
-- New files (Opus): `src/host_dx12/j2/j2_flow.{hpp,cpp}` (encode, NVOFA ring, expand, derive, bias mask). `dlss_backend` gets one optional input.
+- MASTER-PLAN P4-0b: **The team implements, the team reviews.** J2 production placement is the lane (COMMS 2026-10-28); this plan touches `live_dlaa.cpp` only at the record path (after the colour/depth copy, before `na::dlss::Evaluate`) and the between-lists submit. The team, please say whether you want those hunks or prefer to own them.
+- New files: `src/host_dx12/j2/j2_flow.{hpp,cpp}` (encode, NVOFA ring, expand, derive, bias mask). `dlss_backend` gets one optional input.
 - Order: after the ownership follow-up (stage-2 F1 + Cort's Apply-only decision) and Step 0. Then Step 1 → Step 2 → Step 3A → tests → live.
 - Estimate: Step 1 ½ day, Step 2 2–3 days, Step 3A 1 day, tests 1 day, plus Cort's two live sessions.
 
-## 7. Questions for Astra / Sol
+## 7. Questions for the team
 
 1. Batch split for the between-lists route: any objection to splitting the game's ExecuteCommandLists call at our list (same queue, order preserved), given the router and `count_post_dlaa` logic that run on that batch?
 2. Inline: agree to try 3A first, or go straight to 3B?
@@ -92,9 +92,9 @@ Same-frame NVOFA is impossible inline (§3). Options:
 
 ---
 
-## Rev 2 — Astra/Sol review (COMMS 6a15578) accepted in full; this section supersedes §§3–7 where they differ
+## Rev 2 — the team review (COMMS 6a15578) accepted in full; this section supersedes §§3–7 where they differ
 
-Verdict received: **approved for the bounded Anno between-lists increment, with corrections; no further review round needed for incorporating them.** Opus implements `j2_flow` and the narrow `live_dlaa.cpp` record/submit hunks; Astra reviews integration. Accepted Anno DLAA stays the baseline; the ownership F1/F2 follow-up stays separate and ships first.
+Verdict received: **approved for the bounded Anno between-lists increment, with corrections; no further review round needed for incorporating them.** The team implements `j2_flow` and the narrow `live_dlaa.cpp` record/submit hunks; the team reviews integration. Accepted Anno DLAA stays the baseline; the ownership F1/F2 follow-up stays separate and ships first.
 
 **Scope now: Anno (between-lists route), same-frame NVOFA, `[j2] flow=0` by default. Nothing else.**
 

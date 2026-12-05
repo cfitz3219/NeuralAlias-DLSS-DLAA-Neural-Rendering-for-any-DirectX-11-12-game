@@ -14,7 +14,7 @@ ctest --test-dir build/cpu -C Release --output-on-failure
 ```
 
 Windows uses the MSVC x64 toolchain (`-A x64` with the Visual Studio generator).
-The same directory supports `add_subdirectory(construction/tests/cpu)` from Claude's root
+The same directory supports `add_subdirectory(construction/tests/cpu)` from the root
 build; that build must call `enable_testing()`. All targets start `na_cpu_` and
 CTest names start `na.cpu.` to avoid collisions with historical targets.
 

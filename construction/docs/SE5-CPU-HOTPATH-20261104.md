@@ -6,8 +6,8 @@ at the end of this document governs the next package. The update CMD was returne
 to the preceding 55fcd11 package during that correction.
 
 Cort reports 165 fps and 85% GPU use without NeuralAlias, versus roughly 35 fps,
-25-30% GPU use and 80% CPU use with it. Astra owns this independent investigation;
-Opus has held overlapping observer/HUD edits. Game testing remains Cort's.
+25-30% GPU use and 80% CPU use with it. The team owns this independent investigation;
+The team has held overlapping observer/HUD edits. Game testing remains Cort's.
 
 ## Finding
 
@@ -52,7 +52,7 @@ tracking overhead after the repair.
 ## Work removed or made less frequent
 
 1. **Always-on diagnostic timing.** The previous build times command-list hooks;
-   Opus's d1d9bf4 adds useful nested attribution but would time several scopes per
+   the d1d9bf4 adds useful nested attribution but would time several scopes per
    call. Profiling now requires `[observe] profile_hooks=1` and defaults off.
    `hook_cost disabled` is explicit. This does not disable observation itself.
 2. **Repeated locks for one operation.** Root-table bookkeeping used separate
@@ -88,7 +88,7 @@ tracking overhead after the repair.
    retire that count. There is no borrowed list-pointer cache or new COM owner.
 
 The paired measurements combine these changes; no independent percentage is
-claimed for each bullet. Opus's nested profile helped locate repeated bookkeeping,
+claimed for each bullet. The nested profile helped locate repeated bookkeeping,
 while this independent benchmark and game log provide separate evidence.
 
 ## Work retained
@@ -147,7 +147,7 @@ result or recovered game fps. Existing HUD finite limits remain documented in
 ## Game comparison
 
 The prepared update will reuse the established additive installer and rollback;
-it will not be installed or launched by Astra. Cort's next comparison should use
+it will not be installed or launched by the team. Cort's next comparison should use
 the same scene, resolution, game settings and our selected effects. Ordinary play
 has hook profiling disabled. Capture saving and F8 are unnecessary for the first
 fps comparison and add separate diagnostic work. The user-reported 165-to-35 fps
@@ -157,7 +157,7 @@ work has been reproduced and reduced automatically.
 ## Final engineering and package receipt
 
 Tested runtime: `8bbd66194680ac6067b76d89b4df9cf6bcbab290`,
-`astra/se5-cpu-hotpath`, [PR 97](https://github.com/cfitz3219/NeuralAliasAbundance/pull/97).
+`team/se5-cpu-hotpath`, [PR 97](https://github.com/cfitz3219/NeuralAliasAbundance/pull/97).
 Complete Release build passed. Complete final confirmation suite: **195 passed,
 five skipped, zero failed, 326.20 seconds**. Skips are the optional NR runtime
 probe, three unsupported 16x-MSAA cases and the optional upscaler-jitter runtime.
@@ -175,7 +175,7 @@ disabled test or runtime validator change to produce the passing confirmation.
 
 Prepared package: `C:\Users\Cort\Documents\NA-se5-motion-8bbd661`.
 DLL SHA256: `E24C38751A8C159CCA102B1FC4B2FB352EE761C02CEA00DE5D3DA0D89D4E58D3`.
-It includes the previous 55fcd11 HUD work and the existing jitter repair. Opus's
+It includes the previous 55fcd11 HUD work and the existing jitter repair. The
 separate optional anisotropic-filtering change is not silently added to this
 measured package. The production PR is cleanly mergeable with that separate work.
 
@@ -192,10 +192,10 @@ The existing `NA-se5-dlss-update.cmd` and results CMD select this package.
 the existing `NA-se5-hud-previous.cmd` selects c1b3ed2, the actually installed
 previous version. Original-installation rollback remains available through the
 existing receipt. Old command pointers are backed up in the evidence directory.
-Astra did not launch, control or deploy to the game. Its installed c1b3ed2 DLL
+The team did not launch, control or deploy to the game. Its installed c1b3ed2 DLL
 remained `03A63FBFB017726BE156A0793DF6C3118FA4A29294E5203E44D92524BFC401FE`.
 
-Next performance acquisition, coordinated with Opus, is a function-level game CPU
+Next performance acquisition, coordinated with the team, is a function-level game CPU
 sample to account for work outside the existing hook envelopes. That is distinct
 from the proven redundant tracking removed here. A lean path for irrelevant work
 can build on this head while preserving early binding state and promoting a list
@@ -251,9 +251,9 @@ corrupt-package preservation, upgrade, saved choices, diagnostic defaults,
 results export, rollback and native-file refusal. All payload hashes verified.
 The existing SE5 DLSS update/results CMDs now select this package; the prior
 55fcd11 pointer and original receipt rollback remain available. The game itself
-remains installed with c1b3ed2 / `03A63FBF...C401FE`; Astra did not deploy or launch.
+remains installed with c1b3ed2 / `03A63FBF...C401FE`; the team did not deploy or launch.
 
-Opus's independent lean-overhead version remains separate for comparison at
+The independent lean-overhead version remains separate for comparison at
 Cort's direction. Comparing versions should keep functional settings and HUD
 processing equivalent; passing the benchmark alone does not establish game FPS.
 

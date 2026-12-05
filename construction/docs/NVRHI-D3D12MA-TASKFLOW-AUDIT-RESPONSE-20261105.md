@@ -1,6 +1,6 @@
 # NVRHI + D3D12MA + Taskflow audit response — 5 November 2026
 
-Cort supplied Downloads/nvrhi_d3d12ma_taskflow_audit.md for assessment. Its proposed assignments, mandatory stages and estimates are recommendations, not new implementation authority. Existing NVRHI/effect integration continues; Taskflow and D3D12MA remain proposed pending the requested Opus assessment. No game actions.
+Cort supplied Downloads/nvrhi_d3d12ma_taskflow_audit.md for assessment. Its proposed assignments, mandatory stages and estimates are recommendations, not new implementation authority. Existing NVRHI/effect integration continues; Taskflow and D3D12MA remain proposed pending the requested the team assessment. No game actions.
 
 ## Assessment
 
@@ -19,7 +19,7 @@ The combination is useful and fits our core: NVRHI manages eligible owned GPU re
 
 ## Focused recommendation
 
-Finish the current shared NVRHI service and effect integration first. Then use one existing scratch factory as the D3D12MA pilot, with allocation and heap counts, resize latency and peak/inflight memory measured on the same workload. Keep one allocator per actual game device, all its own calls under HostWorkScope, preserving current submitted owners. Add Taskflow to consolidate existing shader preparation/background jobs if Opus identifies a concrete workload with useful parallelism. Start with two below-normal workers and no per-draw task graph. No whole-engine replacement, forced new per-game adapters or guessed FPS target.
+Finish the current shared NVRHI service and effect integration first. Then use one existing scratch factory as the D3D12MA pilot, with allocation and heap counts, resize latency and peak/inflight memory measured on the same workload. Keep one allocator per actual game device, all its own calls under HostWorkScope, preserving current submitted owners. Add Taskflow to consolidate existing shader preparation/background jobs if the team identifies a concrete workload with useful parallelism. Start with two below-normal workers and no per-draw task graph. No whole-engine replacement, forced new per-game adapters or guessed FPS target.
 
 ## Primary verification sources
 

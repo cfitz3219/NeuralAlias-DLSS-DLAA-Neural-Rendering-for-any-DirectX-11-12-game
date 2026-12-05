@@ -93,7 +93,7 @@ struct Session {
     uint64_t requested_jitter_frame = 0;
     float requested_jitter_x = 0.f, requested_jitter_y = 0.f;
     uint8_t requested_jitter_amount = 0;
-    // What was ACQUIRED, kept apart from what was delivered (Astra's correction 4, 2026-11-16): a
+    // What was ACQUIRED, kept apart from what was delivered (the correction 4, 2026-11-16): a
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
     // the next pair, and a frame that was never submitted has given nothing.
     uint64_t camera_frame = 0;     // the last frame the camera tracker was fed

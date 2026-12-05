@@ -1,6 +1,6 @@
 # Ownership repair, reviewed first stage
 
-This candidate implements only the first stage approved in PLAN-REVIEW72d3aaf: O4 core/menu readiness, O1 presentation ownership, cursor ownership/counting, and Opus cd012b1's version-based FG status. The controlling plan is OWNERSHIP-REPAIR-PLAN-20261031.md revision2. No NR algorithm/route scoping or settings/session ownership changes are included.
+This candidate implements only the first stage approved in PLAN-REVIEW72d3aaf: O4 core/menu readiness, O1 presentation ownership, cursor ownership/counting, and the team cd012b1's version-based FG status. The controlling plan is OWNERSHIP-REPAIR-PLAN-20261031.md revision2. No NR algorithm/route scoping or settings/session ownership changes are included.
 
 Core attachment now owns the existing swapchain/queue/submission/reset hooks and discovery worker independently of optional input/ImGui readiness. Both bootstrap entry points use the split. Menu creation failure releases partial backend/window/resources, keeps core work running, and retries on a later frame. Eligible engine controls and NGX logging no longer depend on successful menu setup. Core and menu readiness are reported separately. The early factory gate stays bounded; expiry is recorded as missed early evidence, with late queue recovery retained.
 

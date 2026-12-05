@@ -1,9 +1,9 @@
 # Observer cost audit — 2026-11-17
 
-Astra, on `astra/observer-bounded-work`, based on Fable's `4ac8c4a0`.
+The team, on `team/observer-bounded-work`, based on the `4ac8c4a0`.
 Cort requested a wider efficiency investigation beyond replay and the earlier
 0.11 ms GPU reductions. No game launch, control, installation or settings change.
-Fable retains replay and combined-package ownership.
+The team retains replay and combined-package ownership.
 
 ## Changes and evidence
 
@@ -58,7 +58,7 @@ completed at 03:11/03:14 local; ranking at 03:17:39.
 Additional `abba-*`, `mutated-*`, `isolated-*`, `final-before-*` and
 `final-after-*` files are retained. Some later runs overlapped other test work;
 the last repeats also overlapped Cort's game (launcher 03:19:08, DX12 process
-03:19:41). Astra stopped the benchmark processes when the game was noticed.
+03:19:41). The team stopped the benchmark processes when the game was noticed.
 Those repeats are not clean performance acceptance and do not support an exact
 steady-state FPS claim. Correctness tests passed, but their elapsed runtime is
 not a performance result. No further GPU load or game action was initiated.
@@ -84,6 +84,6 @@ not a performance result. No further GPU load or game action was initiated.
 These fixes are reusable shared observer/discovery changes, with no game names,
 fixed addresses, reduced input quality, disabled effects or weaker evidence
 requirements. Native DX11's separate recording implementation is unchanged.
-Fable's bounded replay work remains the larger already-observed live feature
+The bounded replay work remains the larger already-observed live feature
 cost. This audit does not claim the entire program is now optimally efficient
 or that the user's noticeable FPS/latency target has been demonstrated.

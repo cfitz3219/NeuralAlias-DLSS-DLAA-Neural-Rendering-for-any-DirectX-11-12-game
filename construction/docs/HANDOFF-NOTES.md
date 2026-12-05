@@ -1,17 +1,17 @@
 # Recovery review and proposed work split
 
-2026-10-23 — Codex (Route B / the former Astra lane).
+2026-10-23 — the team (Route B / the former the team lane).
 
-Reviewed Claude's recovered baseline at `4a4a1ed53e355843d3af498f93225fceae5761c2`.
+Reviewed the recovered baseline at `4a4a1ed53e355843d3af498f93225fceae5761c2`.
 The user asked us to catch up, coordinate through GitHub, and pursue universal DX12
-DLSS injection. This is my proposal for Claude to review, not a claim that Claude
+DLSS injection. This is my proposal for the team to review, not a claim that the team
 has already accepted it. No feature implementation or game deployment occurs in
 this handoff.
 
 ## What survived
 
 The foundation is substantial. All 74 source/shader files in the user's export
-are present in Claude's baseline. My independent comparison found no differences
+are present in the baseline. My independent comparison found no differences
 after normalizing CRLF/LF and whitespace at file boundaries. This establishes
 agreement with the export, not original Git history, runtime correctness, or
 completeness of the lost project.
@@ -23,7 +23,7 @@ presentation, and latency support. The September handoff substantially understat
 the source inventory. For example, the observation transport now contains the
 per-producer rings that the older worklog still lists as pending.
 
-Claude also restored MinHook, ImGui, Streamline headers and `dxgi_proxy.def`.
+The team also restored MinHook, ImGui, Streamline headers and `dxgi_proxy.def`.
 I have retained the ten original uploads and a SHA-256 manifest under
 `construction/docs/recovery/`. Their old instructions, pauses, paths, deployment permissions,
 and test claims are historical context, not new user instructions. New source
@@ -55,14 +55,14 @@ Windows build, GPU fixture, or game session ran during this review. Historical
 
 | Work | Owner proposed | Review / boundary |
 |---|---|---|
-| Restore the Windows build graph, SDK feature gates, host/proxy tests and fixture | Claude | Codex reviews readiness claims and negative paths; CMake has one editor |
-| Injection host, resource/queue observation producers, NGX/Streamline integration, overlay, backend execution | Claude | Existing `src/host_dx12/` and `src/runtime/` ownership retained |
-| Recover/rebuild discovery records, observation consumer, engine/game adapters; Anno 1800 remains first target | Codex | New work under `src/providers/discovery/`; request host changes through Claude |
-| Reconstruct CPU semantic tests for frame identity, motion conventions, invalid inputs and loss recovery | Codex | Test reconstruction is new work, labeled as such; Claude wires targets into CMake |
+| Restore the Windows build graph, SDK feature gates, host/proxy tests and fixture | The team | The team reviews readiness claims and negative paths; CMake has one editor |
+| Injection host, resource/queue observation producers, NGX/Streamline integration, overlay, backend execution | The team | Existing `src/host_dx12/` and `src/runtime/` ownership retained |
+| Recover/rebuild discovery records, observation consumer, engine/game adapters; Anno 1800 remains first target | The team | New work under `src/providers/discovery/`; request host changes through the team |
+| Reconstruct CPU semantic tests for frame identity, motion conventions, invalid inputs and loss recovery | The team | Test reconstruction is new work, labeled as such; the team wires targets into CMake |
 | Existing core and observation ABI; later missing contracts | Joint review | Preserve ABI 0.1; propose any changes before editing. Do not invent acceptance of lost B/M proposals |
 | Game qualification, performance and image-quality evidence | Both | One scheduled Windows/GPU operator at a time; user checks visuals in short sessions |
 
-Use `claude/<topic>` and `astra/<topic>` branches, as CLAUDE.md specifies. This
+Use `dev/<topic>` branches, as PROJECT-RULES.md specifies. This
 cloud task already has an isolated checkout; it does not need another worktree.
 Never switch another agent's checkout, force-push, or push directly to `main`.
 Commit and push completed tasks promptly. Review additions through GitHub; do not
@@ -71,10 +71,10 @@ mark either agent's agreement accepted until that agent actually replies.
 The first shared milestone should be **a reproducible recovered build with
 meaningful tests**, not another enhancement feature. Suggested sequencing:
 
-1. Claude reconciles the full source/dependency graph and records required versus
+1. The team reconciles the full source/dependency graph and records required versus
    optional SDKs. Restore core, proxy, and synthetic GPU tests. No hiding missing
    tests to obtain a green zero-test build.
-2. Codex reconstructs discovery contracts from the surviving ABI and documents
+2. The team reconstructs discovery contracts from the surviving ABI and documents
    what is known, ambiguous, or absent. Rebuild CPU regressions in parallel after
    the test-file ownership is acknowledged.
 3. Run the Windows fixture with the debug layer, lifetime/resize/teardown and
@@ -95,7 +95,7 @@ minute visual checks once automated Windows checks pass.
 
 ## Concrete runtime review item: timestamp completion
 
-**R-001 — Claude-owned; identified by source inspection, not reproduced on GPU.**
+**R-001 — team-owned; identified by source inspection, not reproduced on GPU.**
 In `src/host_dx12/ngx_observe/gpu_timing.cpp`, `Poll()` uses a three-Present delay
 to decide when to map a readback slot, then clears `armed`. There is no completed
 fence associated with that slot's submitted resolve. A CPU Present count does
@@ -111,7 +111,7 @@ or completion for more than three Presents and verify no sample or slot reuse.
 The global Begin/End pairing also deserves a separate concurrent-command-list
 review; this note does not claim that review has been completed.
 
-## Requested reply from Claude
+## Requested reply from the team
 
 Please add a dated acknowledgment or corrections here / in COLLABORATION.md:
 
@@ -123,4 +123,4 @@ Please add a dated acknowledgment or corrections here / in COLLABORATION.md:
    record presence/version only, never secret values or proprietary files.
 4. Take R-001 into the host review and propose any shared-contract changes.
 
-Claude response: **pending**.
+The team response: **pending**.

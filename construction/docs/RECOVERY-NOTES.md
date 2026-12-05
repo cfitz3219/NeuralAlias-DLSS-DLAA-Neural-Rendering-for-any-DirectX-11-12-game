@@ -1,6 +1,6 @@
 # Recovery notes (2026-10-23)
 
-The original repo (`C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\`, route-a worktree) was lost in the October 2026 crash. This folder rebuilds it from what survived.
+The original repo (`C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\`, route-a worktree) was lost in the October 2026 crash. This folder rebuilds it from what survived.
 
 ## Sources used
 
@@ -24,7 +24,7 @@ The original repo (`C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-r
 - **Tests (17):** `tests/{hooking,host_observe_abi,host_observe_framing,capture,gpu_timing,ngx_observe,ngx_params,ngx_optimal,overlay,proxy,sl_proxy,frame_contract,size_confirm,temporal_jitter,frame_history,upload_cache}_test.cpp`, `tests/dx12_fixture.cpp`, `tests/ngx_stub.cpp`, `tests/sl_stub.cpp`
 - **Tools/scripts:** `tools/nr_replay.cpp`, `construction/scripts/generate-sl-proxy-def.ps1`, `construction/scripts/deploy-sl-proxy.ps1`
 - **Docs:** `docs/{TLOU-PART-I,UI-STYLE,NR-INSERTION-DESIGN,NR-TLOU-I-REPLAY,ANNO-1800,PROVENANCE}.md`, `docs/source-provenance.json`, `src/host_dx12/OBSERVATION-API.md`
-- **Route B (Astra):** everything under `src/providers/discovery/` (HOST-OBSERVATIONS.md, B-001-ACK.md, discovery code). Astra's Codex history may still have these.
+- **Route B:** everything under `src/providers/discovery/` (HOST-OBSERVATIONS.md, B-001-ACK.md, discovery code). The team history may still have these.
 - **Local only (never in git anyway):** `local/` deployment manifests, TLOU session logs, captures.
 
 ### Not verified

@@ -71,7 +71,7 @@ def attach_models(cases, catalog_path):
 
 
 def write(cases, output):
-    # An optional Fable cache manifest can fill the middle panel using identical source inputs.
+    # An optional the team cache manifest can fill the middle panel using identical source inputs.
     payload = []
     for case in cases:
         for name in ("baseline", "conventional"):

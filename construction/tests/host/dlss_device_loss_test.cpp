@@ -1,5 +1,5 @@
 // Gate 2 hardware session (label gpu;nvidia — Cort's RTX sessions only):
-// ARGON-G2-004 device-loss recovery with the REAL NGX runtime, using
+// REVIEW-G2-004 device-loss recovery with the REAL NGX runtime, using
 // ID3D12Device5::RemoveDevice (a real, driver-visible device removal without
 // a TDR). D3D12 devices are singletons per adapter: while anything still holds
 // the removed device, D3D12CreateDevice hands the SAME removed device back, so

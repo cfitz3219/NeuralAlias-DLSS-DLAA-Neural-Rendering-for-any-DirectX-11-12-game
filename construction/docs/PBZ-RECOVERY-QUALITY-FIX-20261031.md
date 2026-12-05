@@ -10,7 +10,7 @@ Runtime30406704cfb180737afd195f78e64c8a15c75b6b configures this adapter as defer
 
 Discovery, interface/argument validation, game-thread native setters, DRS ownership, cancellation, handback and actual rendered-size confirmation remain in place. Cancelling during discovery cannot queue a late engine change. A failed locator still reports a failure instead of making an unverified engine call. The picture_mode log now includes Unreal availability, state, percentages, expected/seen dimensions and reason.
 
-The extended real mode-worker/native-setter fixture failed three assertions without the resume wiring and passes with it. It covers deferred startup, explicit Apply initialization and setter dispatch, one scan only, cancellation while discovery is pending, disabled installation settings and normal startup. This fixture uses synthetic engine objects; it does not run PBZ. Final build/suite and installer receipts are appended below. No game launch/control/deployment or native game DLL replacement by Astra; Cort retains live testing.
+The extended real mode-worker/native-setter fixture failed three assertions without the resume wiring and passes with it. It covers deferred startup, explicit Apply initialization and setter dispatch, one scan only, cancellation while discovery is pending, disabled installation settings and normal startup. This fixture uses synthetic engine objects; it does not run PBZ. Final build/suite and installer receipts are appended below. No game launch/control/deployment or native game DLL replacement by the team; Cort retains live testing.
 
 ## Final automated and delivery receipt
 

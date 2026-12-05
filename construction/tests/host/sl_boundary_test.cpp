@@ -1,4 +1,4 @@
-// SL boundary (claude/sl-boundary): the game-facing Streamline seam.
+// SL boundary (team/sl-boundary): the game-facing Streamline seam.
 //
 // No game and no Streamline: this executable plays sl.interposer.dll. It
 // exports slSetTag/slSetTagForFrame/slSetConstants/slGetFeatureFunction and

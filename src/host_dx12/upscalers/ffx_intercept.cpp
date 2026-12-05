@@ -57,7 +57,7 @@ bool ToDlss(const Observation& o, na::dlss::EvalDesc* out, const char** reason)
     const uint32_t ow = o.upscale_w ? o.upscale_w : o.max_upscale_w;
     const uint32_t oh = o.upscale_h ? o.upscale_h : o.max_upscale_h;
     if (!o.render_w || !o.render_h || !ow || !oh) return fail("FSR's render or output size is missing.");
-    // ARGON-G2-003: any FSR state that has a D3D12 equivalent is accepted; the
+    // REVIEW-G2-003: any FSR state that has a D3D12 equivalent is accepted; the
     // replace path transitions to DLSS's states around the evaluation and back.
     D3D12_RESOURCE_STATES s{};
     if (!D3D12State(o.color_state, &s) || !D3D12State(o.depth_state, &s) || !D3D12State(o.motion_state, &s) ||
@@ -87,7 +87,7 @@ bool ToDlss(const Observation& o, na::dlss::EvalDesc* out, const char** reason)
     d.mv_jittered = (o.context_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0;
     d.mv_display_res = (o.context_flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
     d.auto_exposure = (o.context_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0;
-    // ARGON-G2-001: the context's maximum render size fixes the feature size and
+    // REVIEW-G2-001: the context's maximum render size fixes the feature size and
     // quality mode, so dynamic resolution never recreates or resets DLSS.
     d.max_render_w = (o.max_render_w >= o.render_w && o.max_render_w <= ow) ? o.max_render_w : o.render_w;
     d.max_render_h = (o.max_render_h >= o.render_h && o.max_render_h <= oh) ? o.max_render_h : o.render_h;
@@ -209,7 +209,7 @@ bool ensure_dlss(ID3D12Device* device)
 }
 
 // True when DLSS produced this frame (FSR must then be skipped).
-// Runs WITHOUT g_m (ARGON-G2-005). On failure *why is the reason.
+// Runs WITHOUT g_m (REVIEW-G2-005). On failure *why is the reason.
 bool try_replace(const Observation& o, uint64_t view_id, Backend last, const char** why_out, uint32_t* barriers)
 {
     na::dlss::EvalDesc d;
@@ -225,7 +225,7 @@ bool try_replace(const Observation& o, uint64_t view_id, Backend last, const cha
         *why_out = "DLSS could not start on this device.";
         return false;
     }
-    // ARGON-G2-003: move resources into DLSS's states and back afterwards.
+    // REVIEW-G2-003: move resources into DLSS's states and back afterwards.
     struct Want { ID3D12Resource* r; uint32_t ffx; D3D12_RESOURCE_STATES dlss; };
     const Want wants[] = {
         {o.color, o.color_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
@@ -364,11 +364,11 @@ ffxReturnCode_t DetourDispatch(ffxContext* context, const ffxDispatchDescHeader*
             if (const ContextInfo* ci = find_context(o.context)) { view_id = ci->view_id; last = ci->last; }
             replace = na::settings::EffectsReady() && static_cast<Mode>(g_mode.load(std::memory_order_relaxed)) == Mode::ReplaceWithDlss;
         }
-        // ARGON-G2-005: NGX start-up and evaluation run without g_m.
+        // REVIEW-G2-005: NGX start-up and evaluation run without g_m.
         const char* why = nullptr;
         uint32_t barriers = 0;
         const bool replaced = replace && try_replace(o, view_id, last, &why, &barriers);
-        // ARGON-G2-005: the backend's lock is never taken under g_m.
+        // REVIEW-G2-005: the backend's lock is never taken under g_m.
         const na::dlss::Stats backend = (replace && !replaced && !why) ? na::dlss::GetStats() : na::dlss::Stats{};
         {
             std::lock_guard<std::mutex> lock(g_m);

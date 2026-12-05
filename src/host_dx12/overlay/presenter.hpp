@@ -192,7 +192,7 @@ struct LiveStats {
     uint64_t vram_budget_mb = 0, vram_usage_mb = 0, extra_mb = 0;
     char prepare[112] = "";
     char hudfree_why[112] = "";
-    // Still-area steadying (fg/steady_pass.hpp, Astra): the setting, frames corrected, the share of the
+    // Still-area steadying (fg/steady_pass.hpp, the team): the setting, frames corrected, the share of the
     // picture it changed on those frames (percent, counted on the GPU), its GPU time, frames with x2 and
     // the setting Off, and why a frame pair was not used (the unmodified picture was shown then).
     uint32_t steady_on = 1, steady_ready = 0;
@@ -274,7 +274,7 @@ bool OwnsQueue(ID3D12CommandQueue* queue);
 // exit within the timeout (state retained; call again).
 bool Shutdown(uint32_t timeout_ms = 5000);
 
-// A71 (Astra B-007, same-window swap-chain replacement): the presenter never
+// A71 (the team B-007, same-window swap-chain replacement): the presenter never
 // retains the real back buffers and holds exactly one reference on a chain
 // it is set up on (`HeldReferences` = 1; 0 otherwise). The overlay's Release
 // detour compares the count the game's Release left with this value and, when

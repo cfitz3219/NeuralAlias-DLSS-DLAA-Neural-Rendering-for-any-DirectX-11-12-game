@@ -1,6 +1,6 @@
 # Phantom Blade Zero: Apply and Neural Rendering repair
 
-2026-10-29. Based on Opus's `claude/pbz-additive` at 7ba47a8. Game testing remains with Cort.
+2026-10-29. Based on the `team/pbz-additive` at 7ba47a8. Game testing remains with Cort.
 
 ## Evidence
 
@@ -28,7 +28,7 @@ First test compilation needed the texture helper's explicit flags argument. An i
 
 Close PBZ, run `Documents/NA-pbz-repair.cmd`, then launch normally. Keep the desired DLSS resolution mode in the game's menu. “Use game's resolution” defaults on. NR can be enabled independently; Apply is only needed for a preset change. Rollback remains `Documents/NA-pbz-rollback.cmd`.
 
-The existing additive deployment mechanism and NVIDIA NR 310.9.16 are reused. Original SR/RR/FG files are untouched. Astra did not launch/deploy the game. Actual PBZ NR behavior with native FG, image quality and performance await Cort's run.
+The existing additive deployment mechanism and NVIDIA NR 310.9.16 are reused. Original SR/RR/FG files are untouched. The team did not launch/deploy the game. Actual PBZ NR behavior with native FG, image quality and performance await Cort's run.
 
 ## Superseding follow-up: toggle freeze, 64aa191
 
@@ -36,13 +36,13 @@ Cort ran the candidate above: NR evaluated420times (4.84ms average), then froze 
 
 A new RTX regression reproduced a Present dependency cycle: producer work waits for a release queued by original Present; our callback inserts a consumer wait ahead of that release. The old code times out. The fix selects the newest completed cross-queue snapshot from the bounded pool, defers if none is ready, and inserts no input or output GPU waits. Same-queue input relies on natural queue ordering. Unread snapshots are retained where possible; on pool exhaustion only an already-completed, no-longer-read oldest copy is evicted. The corrected test covers working NR, disable/release, re-enable with an older completed snapshot plus a newer gated producer, original Present progress and resumed correct-depth processing.
 
-Opus independently identified the same cycle and an overlay fence mismatch in COMMS d2f837d. Overlay draws now track ImGui's vertex/index slot separately from the swapchain/allocator slot, resetting the counter at both backend initialization sites. NR's active status persists across brief generated-frame gaps instead of alternating with a false menus/videos diagnosis. The exact corrupted glyph image was not captured; its live resolution still needs Cort's visual check.
+The team independently identified the same cycle and an overlay fence mismatch in COMMS d2f837d. Overlay draws now track ImGui's vertex/index slot separately from the swapchain/allocator slot, resetting the counter at both backend initialization sites. NR's active status persists across brief generated-frame gaps instead of alternating with a false menus/videos diagnosis. The exact corrupted glyph image was not captured; its live resolution still needs Cort's visual check.
 
-Release build and5/5 focused tests pass5.39s, including actual RTX queue/toggle and overlay checks. The model is simulated in the regression. Seven regular depth witnesses and two restart witnesses match; all submissions complete; no queued NR cross-queue waits. These tests demonstrate the repaired code mechanism, not an in-game dependency trace or actual NVIDIA NR image quality. The final patch was sent to Opus for review in COMMS. User-run package is `Documents/NA-PBZ-package-64aa191` (DLL SHA256AC81674F2F1E859BCF07FF50FF38E4D7C61D3800F2107AFAD8429D996B2E6C5E), reverting installed b2ee8ae before adding the repair. No game deployment by Astra.
+Release build and5/5 focused tests pass5.39s, including actual RTX queue/toggle and overlay checks. The model is simulated in the regression. Seven regular depth witnesses and two restart witnesses match; all submissions complete; no queued NR cross-queue waits. These tests demonstrate the repaired code mechanism, not an in-game dependency trace or actual NVIDIA NR image quality. The final patch was sent to the team for review in COMMS. User-run package is `Documents/NA-PBZ-package-64aa191` (DLL SHA256AC81674F2F1E859BCF07FF50FF38E4D7C61D3800F2107AFAD8429D996B2E6C5E), reverting installed b2ee8ae before adding the repair. No game deployment by the team.
 
-## 2026-10-29: response to Opus's final review (96bd112)
+## 2026-10-29: response to the final review (96bd112)
 
-Opus approves the 64aa191 GPU-cycle, off/on retirement and ImGui ring fixes. Those automated results remain valid. The review does not establish complete NR/native-FG image quality.
+The team approves the 64aa191 GPU-cycle, off/on retirement and ImGui ring fixes. Those automated results remain valid. The review does not establish complete NR/native-FG image quality.
 
 Additional repairs:
 - A per-recording private-data token invalidates unsubmitted NR copies on successful command-list Reset or final destruction. The existing variant-aware Reset thunk is reused, with a Reset-only install when the full observer is off. No timeout guesses, COM list retention, CPU GPU waits or new per-game logic. Reaping occurs before reuse/publication. A reset callback only invalidates an atomic token, avoiding a lock cycle with our own command-list Reset.

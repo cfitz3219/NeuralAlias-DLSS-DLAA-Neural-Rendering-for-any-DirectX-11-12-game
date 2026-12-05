@@ -1,6 +1,6 @@
 // Render-small native-resolution HUD (j2/native_hud) and the HUD-mask fallback fix:
 //  1. Pure helpers: formats, grey values, scene shape, viewport/scissor scaling.
-//  2. HUD-mask classify kernel (Sol HUD-R2): a HUD element that disappears over a FLAT
+//  2. HUD-mask classify kernel (the team HUD-R2): a HUD element that disappears over a FLAT
 //     background loses its HUD evidence; flag 4 forgets old evidence.
 //  3. End to end on a real D3D12 device with the observer installed (WARP on CI): the game
 //     draws a scene and three HUD draws (alpha "over", additive, opaque) into a render-size

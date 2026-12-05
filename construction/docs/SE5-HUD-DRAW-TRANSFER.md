@@ -31,7 +31,7 @@ The verification, input selection and composition run on the existing Present co
 
 F8 records the actual NGX input, not an earlier unselected image. Extra planes include `hud_n0`, `hud_n1`, `hud_scene`, `hud_full` and `hud_draw_mask`. Extra-plane capacity is twelve so these can coexist with scene colour, provenance, camera and flow planes. The flow-stage jitter repair remains a separate completed increment.
 
-Selected input uses RGBA16F while preserving the source's encoding; the existing explicit NGX HDR declaration still controls HDR interpretation. The layer view controls sRGB decoding/composition. HDR highlights above one and output alpha are retained. The wider sharpening/Clarity work remains Opus's lane; it should precede native HUD composition and use this coverage where UI remains in the input.
+Selected input uses RGBA16F while preserving the source's encoding; the existing explicit NGX HDR declaration still controls HDR interpretation. The layer view controls sRGB decoding/composition. HDR highlights above one and output alpha are retained. The wider sharpening/Clarity work remains the lane; it should precede native HUD composition and use this coverage where UI remains in the input.
 
 ## Automated evidence
 

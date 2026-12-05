@@ -1,6 +1,6 @@
 # Universal DX12 input acquisition
 
-2026-10-23 — revised following Cort's direction and Argon's architectural audit.
+2026-10-23 — revised following Cort's direction and the architectural audit.
 Universal DX12 DLSS injection is the engineering goal and working design premise.
 This roadmap describes the architecture to build; coverage reports describe what
 has been implemented and measured so far.

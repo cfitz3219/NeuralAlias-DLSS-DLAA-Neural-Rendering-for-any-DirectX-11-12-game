@@ -10,7 +10,7 @@
 // Not modelled: the scene-change histogram (a detected cut zeroes the whole field).
 //
 // Why it exists: CI's software device cannot run the real search (no 32/64-lane wave operations),
-// so nothing in CI could say whether a fixture picture is one the search can follow. On Astra's
+// so nothing in CI could say whether a fixture picture is one the search can follow. On the team's
 // RTX 5070 Ti run of 2026-11-16 this model gave the camera fit's own counters for the 512x256
 // fixture exactly (1017 samples, energy 3.1823) and within 1 % at 1920x1080.
 #pragma once

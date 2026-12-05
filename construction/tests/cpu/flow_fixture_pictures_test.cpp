@@ -1,4 +1,4 @@
-// Can AMD's pyramid search follow the flow fixtures' pictures? (R3 of Astra's audit, 2026-11-16:
+// Can AMD's pyramid search follow the flow fixtures' pictures? (R3 of the audit, 2026-11-16:
 // `j2_compute_flow_test.exe 1920` failed its camera-fit case while the 512x256 run passed.)
 // CI cannot run the real search, so this runs a CPU model of it (ffx_search_model.hpp) on the same
 // pictures the GPU fixture draws (construction/tests/host/flow_fixture_pictures.hpp), panned 6 pixels.

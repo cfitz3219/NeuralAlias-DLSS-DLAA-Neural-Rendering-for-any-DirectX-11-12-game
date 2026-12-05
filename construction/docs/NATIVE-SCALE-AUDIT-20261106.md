@@ -1,6 +1,6 @@
 # Native render-scale route: skeptic audit (2026-11-06)
 
-Audit of Sol's 8edb0bc (`codex/sniper-native-scale-control`), merged into the SE5
+Audit of the 8edb0bc (`team/sniper-native-scale-control`), merged into the SE5
 build as d7dd453 with fixes in 0f0640e. Cort asked for every way it can fail.
 
 ## Bottom line
@@ -16,7 +16,7 @@ same way. Earlier attempts failed on exactly this point:
 
 The static checks pass on Cort's PC:
 
-- the executable is the same build Sol inspected
+- the executable is the same build the team inspected
 - every address is found
 - her 20 test cases pass
 
@@ -62,9 +62,9 @@ The Status column uses these terms:
 | F1 | Locator can't find the setting (game patched) | No Quality/Balanced/Performance in our menu; boot log "settings relationship unavailable" | Checked on PC: same exe, found |
 | F2 | Hooking the exe trips its protection | Crash or freeze at start | Open: first run |
 | F3 | The settings tick never runs after J2 starts | Status stays "Waiting for the game's native settings update"; `ticks=0` | Logged |
-| F4 | The tick runs on changing worker threads. Sol's fixed "owner thread" then let the game's own apply on another thread resize back to 100%, and ours forward again. | Constant hitching, flicker between sizes | **Fixed:** override on any thread, one tick at a time |
+| F4 | The tick runs on changing worker threads. The fixed "owner thread" then let the game's own apply on another thread resize back to 100%, and ours forward again. | Constant hitching, flicker between sizes | **Fixed:** override on any thread, one tick at a time |
 | F5 | Engine clamps or refuses a scale (Ultra Performance 33% is below the menu's 50% minimum) | A rebuild every tick, so heavy stutter | **Fixed:** 30 tries, then one every 300 ticks; status names the scale it kept |
-| F6 | The engine defers the commit (its "inhibit" flag, loading screens) | A short delay | Handled by Sol's retry, now bounded |
+| F6 | The engine defers the commit (its "inhibit" flag, loading screens) | A short delay | Handled by the retry, now bounded |
 | F7 | The game calls its apply every tick (our cache ≠ its menu value) | Small CPU cost | Logged (`game_applies`) |
 | F8 | The game saves GraphicsOptions.ini inside its apply | The ini would keep 0.667 | Open: compare the ini before and after the first run |
 
@@ -80,14 +80,14 @@ The Status column uses these terms:
 | F14 | A reused command list carries a stale hint | A wrong target is possible | **Fixed:** the hint is tied to its recording |
 | F15 | Upscale pass uses depth, blending or a partial viewport or scissor | Rejected | Logged (`draw_state`, `viewport`) |
 | F16 | Upscale is a compute pass | — | Supported |
-| F17 | Discovery loses the scene at the smaller size | A few frames without DLSS after each change | Sol raised the allowance to 1/3; logged |
+| F17 | Discovery loses the scene at the smaller size | A few frames without DLSS after each change | The team raised the allowance to 1/3; logged |
 | F18 | DLSS is recorded but the target's state is unknown | Falls back to DLAA on the small image (no visible gain) | Logged (`record_failed`, J2's upscale note) |
 
 ### C. Side effects
 
 | # | Failure | Status |
 |---|---|---|
-| F19 | Sol's frame hook forced the mip bias to 0 every frame. That broke DLAA's −1 and the +4 check, and queued a sampler rebuild every frame. | **Fixed:** set only on a change, and DLAA keeps the menu total |
+| F19 | The frame hook forced the mip bias to 0 every frame. That broke DLAA's −1 and the +4 check, and queued a sampler rebuild every frame. | **Fixed:** set only on a change, and DLAA keeps the menu total |
 | F20 | Our HUD routes still run. With a native-size HUD they may composite something they shouldn't. | Open: watch the HUD log lines on the first run |
 | F21 | A window-mode switch while at Quality | Expected fine (the engine re-derives the size from its cache); first run |
 | F23 | **Not universal:** the locator knows Rebellion's settings code (SE5 and Resistance) only | This conflicts with the universal-only rule; Cort's call |
@@ -110,12 +110,12 @@ The status line under Render mode now names the reason. The run log has a
 |---|---|
 | d7dd453 | Merge of 8edb0bc onto 3b16d38. It was clean; flow snap 0.26 and draw replay are kept. |
 | 0f0640e | F4, F5, F12, F13, F14 and F19, plus the `native_bridge` status line and run-log event, the reason shown under Render mode, and tests for the retry limit and the other-thread apply |
-| bdd0fbd | XeGTAO temporal stability (separate issue, below) |
+| bdd0fbd | ambient occlusion temporal stability (separate issue, below) |
 
-The package must carry `[j2] native_scale=1` and `[layer2] enabled=0` (Sol's
+The package must carry `[j2] native_scale=1` and `[layer2] enabled=0` (the team's
 `construction/scripts/prepare_se5_native_scale.py` sets both).
 
-## XeGTAO edge shimmer (same build)
+## ambient occlusion edge shimmer (same build)
 
 Measured on Cort's capture: on still geometry, the AO changes about 9x more between
 frames with different jitter than between frames with the same jitter. The cause
@@ -152,4 +152,4 @@ Removing the clamp entirely would gain a little more, but makes moving shadows l
 
 A separate finding: the pan capture also shows two DLSS history resets mid-pan, and
 a few near-zero-motion frames. Either can cause edge shimmer without AO. Comparing
-with XeGTAO off during a pan would separate the two.
+with ambient occlusion off during a pan would separate the two.

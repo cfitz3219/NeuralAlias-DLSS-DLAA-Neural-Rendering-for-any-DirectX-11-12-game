@@ -1,4 +1,4 @@
-// Exercise Claude's real H3 fixture with the discovery decoder on every batch.
+// Exercise the real H3 fixture with the discovery decoder on every batch.
 #include "../host/test_support.hpp"
 #include "providers/discovery/capture_decoder.hpp"
 #include <atomic>

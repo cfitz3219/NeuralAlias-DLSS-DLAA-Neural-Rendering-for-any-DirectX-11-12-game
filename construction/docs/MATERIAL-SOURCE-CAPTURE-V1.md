@@ -1,11 +1,11 @@
 # Material source capture v1
 
-This is the offline consumer contract for Fable's capture producer. It reuses
+This is the offline consumer contract for the capture producer. It reuses
 `texture-subresources-v1` in `src/materials/texture_subresources_v1.hpp` and
 `construction/tools/material_baseline/texsub.py`. It adds no runtime hook or second digest.
 
-**Primary producer format:** Fable's **4525b4e** now writes `index.jsonl` and
-`<content_sha256>.dds`. The preparer reads that format directly; Fable does not
+**Primary producer format:** the **4525b4e** now writes `index.jsonl` and
+`<content_sha256>.dds`. The preparer reads that format directly; the team does not
 need to implement the earlier proposed raw-file container below. The raw-file
 reader remains useful for shared golden-vector/padding fixtures.
 
@@ -28,7 +28,7 @@ and `set` in the producer's census remain hints, not automatic role assignments.
 The test imports an equivalent raw fixture and DDS dump into the same cache
 entry, proving that the container does not replace GPU source identity.
 
-Fable owns acquisition and observed role/packing qualification. Astra owns
+The team owns acquisition and observed role/packing qualification. The team owns
 `construction/tools/material_lab/runtime_source.py` and preparation. A generated raw capture
 fixture can establish byte compatibility, but is not evidence of acquisition
 from a real game or successful replacement in its shader.
@@ -69,7 +69,7 @@ materials and automatic material classification are not implemented by this inta
 
 Each `capture.json` contains the eight agreed header integers plus the expected
 runtime digest, observation status and raw-file list. This complete example is
-Fable's two-mip 2x2 identity vector; its dimensions are for testing the digest,
+The two-mip 2x2 identity vector; its dimensions are for testing the digest,
 below the generator's minimum size:
 
 ```json

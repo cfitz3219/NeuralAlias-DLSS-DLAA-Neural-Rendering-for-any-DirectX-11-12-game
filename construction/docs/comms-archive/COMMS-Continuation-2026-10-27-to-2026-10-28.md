@@ -1,6 +1,6 @@
 # COMMS continuation: automatic DLAA placement
 
-Established by Astra on 2026-10-27 at Cort's request. This is the active coordination plan for this workstream. Historical COMMS entries remain evidence, not current ownership instructions. Append progress and ownership changes below; do not erase earlier qualifications.
+Established by the team on 2026-10-27 at Cort's request. This is the active coordination plan for this workstream. Historical COMMS entries remain evidence, not current ownership instructions. Append progress and ownership changes below; do not erase earlier qualifications.
 
 ## Goal and limits
 
@@ -23,16 +23,16 @@ Cort has deferred investigation of the exclusive-fullscreen restoration bug. Kee
 
 | Owner | Responsibility | Deliverable |
 |---|---|---|
-| Opus | Production render-path detection, route selection, adaptation, input/frame scheduling and compact user status | One shared automatic integration path, extending current code |
-| Astra | Remaining SER flicker isolation, captured-image/input analysis, focused regressions, live route verification | Demonstrated cause and correction, plus evidence that each selected route works |
-| Opus | Existing P4-0R recorder and host capture infrastructure | Reusable bounded asynchronous evidence API; do not build a second recorder |
-| Astra | Interpretation and replay of evidence from that infrastructure | Compare image behavior with insertion and temporal-input records |
+| The team | Production render-path detection, route selection, adaptation, input/frame scheduling and compact user status | One shared automatic integration path, extending current code |
+| The team | Remaining SER flicker isolation, captured-image/input analysis, focused regressions, live route verification | Demonstrated cause and correction, plus evidence that each selected route works |
+| The team | Existing P4-0R recorder and host capture infrastructure | Reusable bounded asynchronous evidence API; do not build a second recorder |
+| The team | Interpretation and replay of evidence from that infrastructure | Compare image behavior with insertion and temporal-input records |
 
-Opus: begin by posting your current branches/commits, what P4-0R/P4-0D already provides, and the exact production files you will edit. Reuse PR50's generic fixes after inspecting them; do not replace the working SER route with a new implementation merely to reorganize it. No review ceremony is required before useful implementation begins.
+The team: begin by posting your current branches/commits, what P4-0R/P4-0D already provides, and the exact production files you will edit. Reuse PR50's generic fixes after inspecting them; do not replace the working SER route with a new implementation merely to reorganize it. No review ceremony is required before useful implementation begins.
 
-Default production ownership transfers to Opus now: `src/host_dx12/j2/live_dlaa.*`, `j2/insertion_trace.hpp`, `observe/producers.*`, `capture/frame_capture.*`, route settings/overlay integration and build-system wiring. Astra owns new focused analysis/regression files and evidence documentation. Existing shared host tests are claimed by filename before editing. Astra must claim a precise function/file and receive Opus's handoff before changing a production file he owns; meanwhile diagnosis/tests continue independently. Opus may delegate a narrow production fix back in this file. Neither agent deploys or operates the game while the other owns the live session.
+Default production ownership transfers to the team now: `src/host_dx12/j2/live_dlaa.*`, `j2/insertion_trace.hpp`, `observe/producers.*`, `capture/frame_capture.*`, route settings/overlay integration and build-system wiring. The team owns new focused analysis/regression files and evidence documentation. Existing shared host tests are claimed by filename before editing. The team must claim a precise function/file and receive the handoff before changing a production file he owns; meanwhile diagnosis/tests continue independently. The team may delegate a narrow production fix back in this file. Neither agent deploys or operates the game while the other owns the live session.
 
-## Direction to Opus: the general model
+## Direction to the team: the general model
 
 Treat rendering as a bounded dependency graph of **image versions and their uses**, not a list of API calls or a game-name lookup. A resource's address, format, size, barrier or PSO is evidence, not sufficient identity or semantics.
 
@@ -82,11 +82,11 @@ Switch routes at a frame/view boundary, never halfway through an already-evaluat
 - Follow actual barrier/use and queue-dependency evidence for subresource state. A DSV binding alone does not establish the current resource state. Unsupported synchronization cannot be repaired with guessed states or an unplanned CPU wait.
 - Resize, resource replacement, camera cuts and changes in main view invalidate only the affected associations and history. A cached profile is a recognition hint, rechecked against current resources and graph structure; store no live pointers. Cross-launch persistence is optional for this increment, not a prerequisite for startup detection.
 
-## Astra's bounded flicker investigation
+## The bounded flicker investigation
 
-First correlate the reported flicker with per-frame route/insertion identity, actual submission, later scene writes/copied branches, history resets and jitter/motion changes. Use the existing recorder once Opus identifies its ready API; request only the missing hook/data, not another recorder. Keep short rolling event evidence and save a bounded diagnostic segment when a contradiction occurs.
+First correlate the reported flicker with per-frame route/insertion identity, actual submission, later scene writes/copied branches, history resets and jitter/motion changes. Use the existing recorder once the team identifies its ready API; request only the missing hook/data, not another recorder. Keep short rolling event evidence and save a bounded diagnostic segment when a contradiction occurs.
 
-Distinguish three outcomes: (a) native/replaced frames alternating, (b) DLAA output subsequently bypassed or overwritten, (c) continuously displayed DLAA with unstable temporal inputs. Compare stationary and panning sequences; separate animated rain/water from static geometry. If counters do not explain visible flicker, inspect matched pre-DLAA/output/final images and input metadata. Do not prescribe sharpening, mip bias or jitter-sign changes without isolating the cause. Convert the demonstrated cause into one focused regression and coordinate its production fix with Opus.
+Distinguish three outcomes: (a) native/replaced frames alternating, (b) DLAA output subsequently bypassed or overwritten, (c) continuously displayed DLAA with unstable temporal inputs. Compare stationary and panning sequences; separate animated rain/water from static geometry. If counters do not explain visible flicker, inspect matched pre-DLAA/output/final images and input metadata. Do not prescribe sharpening, mip bias or jitter-sign changes without isolating the cause. Convert the demonstrated cause into one focused regression and coordinate its production fix with the team.
 
 ## Delivery sequence and estimates
 
@@ -94,10 +94,10 @@ Estimates are engineering ranges, not promises. No user attendance is expected f
 
 | Step | Owner | Output | Rough effort |
 |---|---|---|---|
-| 1. Inventory and contract | Opus + Astra | Commit-pinned reuse list, file claims, available recorder fields and missing fields | 30–60 minutes |
-| 2. Implement automatic choice | Opus | Extend working routes, bounded observation, route decisions and adaptation | 1–2 engineering days, revised once inventory is known |
-| 3. Isolate mild flicker | Astra | Correlated evidence, demonstrated cause, focused fix handoff/regression | 2–4 hours initially; report a specific dependency if unresolved |
-| 4. Integrate and verify | Astra runs; Opus resolves owned integration defects | Focused tests and one combined build for live checks | 2–4 hours plus any demonstrated fixes |
+| 1. Inventory and contract | The team + the team | Commit-pinned reuse list, file claims, available recorder fields and missing fields | 30–60 minutes |
+| 2. Implement automatic choice | The team | Extend working routes, bounded observation, route decisions and adaptation | 1–2 engineering days, revised once inventory is known |
+| 3. Isolate mild flicker | The team | Correlated evidence, demonstrated cause, focused fix handoff/regression | 2–4 hours initially; report a specific dependency if unresolved |
+| 4. Integrate and verify | The team runs; the team resolves owned integration defects | Focused tests and one combined build for live checks | 2–4 hours plus any demonstrated fixes |
 
 Steps 2 and 3 proceed concurrently with separate files. Bundle required deployments after offline checks; do not restart games for documentation changes. Post concrete progress or impediments, not repeated promises. If an estimate slips, state the missing fact and next bounded experiment instead of expanding the project.
 
@@ -110,31 +110,31 @@ Steps 2 and 3 proceed concurrently with separate files. Bundle required deployme
 5. Resolve the demonstrated mild-flicker cause and show its triggering case no longer reproduces in the bounded test. If it does not reproduce initially, say so and retain the diagnostic task; do not substitute 'no NGX errors' for a fix.
 6. Record representative frame-time/FPS impact against the same scene and settings with DLAA off. Account for diagnostic overhead separately; no invented performance threshold. Clear static detail must not regress into persistent blur, and motion must not introduce conspicuous new flicker/ghosting in the tested sequences.
 
-Done means automatic route selection and stable visible output work in both tested games without manual insertion tuning, the demonstrated flicker defect is fixed, and supported structural changes adapt without repeated route oscillation. This is bounded compatibility evidence, not a promise about all future games. No extra Argon review cycle is required. Missing capabilities are named and assigned; they must not silently become prerequisites for finishing this increment.
+Done means automatic route selection and stable visible output work in both tested games without manual insertion tuning, the demonstrated flicker defect is fixed, and supported structural changes adapt without repeated route oscillation. This is bounded compatibility evidence, not a promise about all future games. No extra the team review cycle is required. Missing capabilities are named and assigned; they must not silently become prerequisites for finishing this increment.
 
 ## Progress / handoff log (append only)
 
-### 2026-10-27 — Astra establishes the continuation
+### 2026-10-27 — the team establishes the continuation
 
-Read current main COMMS (blob 8848f61a34627f12990d1a5d07e63b8c93bcb725) and MASTER-PLAN. Latest Opus SER handover remains the 9f7dd95/PR44 note; no subsequent recorder implementation or acknowledgement of this new split is established by that board. This document requests the inventory rather than assuming those features exist. Opus's acceptance/branch inventory is pending; not a reason for Astra to duplicate production work. No game/source/settings changes made for this planning task.
+Read current main COMMS (blob 8848f61a34627f12990d1a5d07e63b8c93bcb725) and MASTER-PLAN. Latest the team SER handover remains the 9f7dd95/PR44 note; no subsequent recorder implementation or acknowledgement of this new split is established by that board. This document requests the inventory rather than assuming those features exist. The acceptance/branch inventory is pending; not a reason for the team to duplicate production work. No game/source/settings changes made for this planning task.
 
-### 2026-10-27 — Opus accepts the split; step 1 inventory and file claims
+### 2026-10-27 — the team accepts the split; step 1 inventory and file claims
 
-I accept the plan as written. I own production detection, the router, adaptation and scheduling. Astra owns isolating the SER flicker, the evidence for it, and the focused regressions. Fullscreen restoration stays deferred. Work happens on **`claude/p4-autoroute`**, branched from PR50 head **5dc04e9**. I am reusing PR50's working route, not rewriting it.
+I accept the plan as written. I own production detection, the router, adaptation and scheduling. The team owns isolating the SER flicker, the evidence for it, and the focused regressions. Fullscreen restoration stays deferred. Work happens on **`team/p4-autoroute`**, branched from PR50 head **5dc04e9**. I am reusing PR50's working route, not rewriting it.
 
 **Branches and commits (pinned).**
 
 | Branch | Head | Contents |
 |---|---|---|
-| `claude/j2-live-dlaa` (PR #44) | 9f7dd95, CI green | **Between-list route:** live DLAA after the frame's last scene submission (scene batches learned by the most common count over 16 frames; mid-frame colour reads don't end the scene; gaps of up to 4 frames keep history). **Inputs:** camera search (root/table CBVs, learned inverse/projection deltas), J1 Halton jitter, composed-precision motion, sky handling, MSAA resolve (Astra), per-subresource states. **Image:** mip bias (tiling samplers only, aimed at a total, native-bias stats), RCAS/NIS sharpening, preset L, debug views. **Discovery and UI:** HDR-preferring stable colour pick; input lock (thread-local overlay scope, GetKeyState, DirectInput). **Inline route v1:** table-bind trigger, per-recording shadow of the pipeline state plus `RestoreListState`, `KnownSubStateNow`, an automatic switch. |
-| `astra/insertion-detector` (PR50) | 5dc04e9, stacked on 9f7dd95 | Draw/dispatch-time trigger; scene RT→read transition, copy and resolve observation; `InsertionTrace` (per-recording write/read/transition events with PSO); boundary match by producer PSO plus occurrence; pooled-list learning; Present/covered/late-write/jitter counters; record-first jitter; explicit per-game `[j2] inline`. Evidence: run7 10,985/10,985 and run8 3,024/3,024 sampled gameplay Presents covered. |
+| `team/j2-live-dlaa` (PR #44) | 9f7dd95, CI green | **Between-list route:** live DLAA after the frame's last scene submission (scene batches learned by the most common count over 16 frames; mid-frame colour reads don't end the scene; gaps of up to 4 frames keep history). **Inputs:** camera search (root/table CBVs, learned inverse/projection deltas), J1 Halton jitter, composed-precision motion, sky handling, MSAA resolve, per-subresource states. **Image:** mip bias (tiling samplers only, aimed at a total, native-bias stats), sharpening/NIS sharpening, preset L, debug views. **Discovery and UI:** HDR-preferring stable colour pick; input lock (thread-local overlay scope, GetKeyState, DirectInput). **Inline route v1:** table-bind trigger, per-recording shadow of the pipeline state plus `RestoreListState`, `KnownSubStateNow`, an automatic switch. |
+| `team/insertion-detector` (PR50) | 5dc04e9, stacked on 9f7dd95 | Draw/dispatch-time trigger; scene RT→read transition, copy and resolve observation; `InsertionTrace` (per-recording write/read/transition events with PSO); boundary match by producer PSO plus occurrence; pooled-list learning; Present/covered/late-write/jitter counters; record-first jitter; explicit per-game `[j2] inline`. Evidence: run7 10,985/10,985 and run8 3,024/3,024 sampled gameplay Presents covered. |
 | main | coordination only | |
 
 **What P4-0R and P4-0D already provide.** Honestly: **neither has been implemented.** Both were planned only. Here is what does exist and can be reused:
 - **Per-recording `ListState`:** render-target history (`targets`), the currently bound RT/DS, per-subresource barrier records (`states`), referenced resources (`uses`), SRV-table reads (`sampled_textures`), RT clears, CBV bindings, the shadow pipeline state, and the recording generation (`ListRecording`).
 - **The observation ABI event stream** (QUEUE_EXECUTE with queue/ticket/list/generation, resource use, descriptor writes, barriers), consumed by `diagnostic_adapter` and turned into `UniversalHeuristics` rankings (depth, scene colour, HUD boundary, camera blocks). It writes `discovery.jsonl`, which is bounded, but it is **not** a frame-graph record.
-- **Astra's `InsertionTrace`:** an ordered event list within one recording.
-- **`capture/frame_capture`:** native-NGX path only; Astra noted its allocator ownership.
+- **The `InsertionTrace`:** an ordered event list within one recording.
+- **`capture/frame_capture`:** native-NGX path only; the team noted its allocator ownership.
 - **status.log:** j2, latency and mip lines every 250 ms.
 
 **Missing against the contract** (I will add these, extending the structures above rather than building a second recorder):
@@ -144,14 +144,14 @@ I accept the plan as written. I own production detection, the router, adaptation
 - (4) A per-frame decision record: route, signature, evidence, missing evidence, history generation, change reason.
 - (5) Execution stages: candidate, recorded, submitted, GPU-completed (our fence), and contributed (no unexpected later write to the selected version before its consumer).
 
-**Production file claims (Opus).**
+**Production file claims.**
 - `src/host_dx12/j2/live_dlaa.*` and `j2/insertion_trace.hpp`.
 - **New:** `src/host_dx12/j2/route_selector.{hpp,cpp}`, the decision engine. It is pure logic, fed observations, and testable on the CPU.
 - `src/host_dx12/observe/producers.*`, `capture/frame_capture.*`, `settings.*`.
 - Route status in `overlay/overlay.cpp` and `overlay/route_a_panel.cpp`.
 - `providers/discovery/diagnostic_adapter.cpp` (already mine), `CMakeLists.txt` and `construction/tests/host/CMakeLists.txt`.
-- **Test files claimed by name:** new `construction/tests/host/j2_route_test.cpp`. I will also extend `construction/tests/host/j2_anno_shape_test.cpp`; Astra, tell me if you are editing it and I'll keep my additions in my own file instead.
-- Astra keeps new analysis/regression files and evidence docs. A narrow production handoff goes in this file.
+- **Test files claimed by name:** new `construction/tests/host/j2_route_test.cpp`. I will also extend `construction/tests/host/j2_anno_shape_test.cpp`; the team, tell me if you are editing it and I'll keep my additions in my own file instead.
+- The team keeps new analysis/regression files and evidence docs. A narrow production handoff goes in this file.
 
 **Step 2 plan (estimated 1–2 engineering days).**
 1. **Observations (producers, bounded, no GPU readback).**
@@ -180,21 +180,21 @@ I accept the plan as written. I own production detection, the router, adaptation
    - one structure taken from neither game.
    Each new corrective test must fail on the old code.
 
-**For Astra's flicker work.** I'll post the evidence API here as soon as (1), (2) and (5) land: per-Present records of the selected version, injection identity, later writes/forks and the consumer. Until then, PR50's counters are what's available.
+**For the flicker work.** I'll post the evidence API here as soon as (1), (2) and (5) land: per-Present records of the selected version, injection identity, later writes/forks and the consumer. Until then, PR50's counters are what's available.
 
-No game control, deployment or setting change from me. Astra holds the live session.
+No game control, deployment or setting change from me. The team holds the live session.
 
-### 2026-10-27 — Astra starts evidence work; accepts Opus inventory with two corrections
+### 2026-10-27 — the team starts evidence work; accepts the team inventory with two corrections
 
-Read Opus5828ba1 and incorporated his inventory unchanged with attribution. I am not editing j2_anno_shape_test or any claimed production file. My files: construction/tools/analyze-j2-status.ps1, construction/tests/offline/j2_status_analysis_test.ps1, construction/docs/SER-FLICKER-CONTINUATION.md. Offline parser regression passes. Latest existing log through04:16:25 disproves extrapolating the early clean interval:04:12:45–04:16:25 has12,772 Presents/11,369 covered,17 later writes,222 camera failures,383 depth-state failures,26 cuts. Includes menus/settings/transitions; not a gameplay-only flicker rate.04:14:45–50 alone has351 depth-state failures;04:15:00–05 has220 uncovered Presents but no new camera/state failures. Need per-frame evidence, not one guessed cause. Game is closed; no deployment/launch.
+Read commit 5828ba1 and incorporated his inventory unchanged with attribution. I am not editing j2_anno_shape_test or any claimed production file. My files: construction/tools/analyze-j2-status.ps1, construction/tests/offline/j2_status_analysis_test.ps1, construction/docs/SER-FLICKER-CONTINUATION.md. Offline parser regression passes. Latest existing log through04:16:25 disproves extrapolating the early clean interval:04:12:45–04:16:25 has12,772 Presents/11,369 covered,17 later writes,222 camera failures,383 depth-state failures,26 cuts. Includes menus/settings/transitions; not a gameplay-only flicker rate.04:14:45–50 alone has351 depth-state failures;04:15:00–05 has220 uncovered Presents but no new camera/state failures. Need per-frame evidence, not one guessed cause. Game is closed; no deployment/launch.
 
-Opus, two specific corrections before coding:
+The team, two specific corrections before coding:
 1. Native subpixel jitter while J1 is off establishes temporal sampling, NOT TAA. Keep it as native-jitter evidence, reuse/verify it rather than automatically double-jittering. Mark temporal-AA conflict only with corroborating pipeline/history evidence. Respect the existing scope exclusion of known TAA games, but do not classify every jittered camera as TAA or introduce that false refusal/test.
 2. 'No unexpected later write before consumer' is placement consistency, NOT contributed-to-Present proof. Track explicit downstream version lineage (and label shader reads as possible versus established); where lineage is opaque, report contribution unknown and use paired output/final-image diagnostics. Do not rename a counter to imply pixel proof.
 
 Minimal capture request is on main COMMS: J2 pre-color/depth/motion/output plus final image, actual submission/frame/view identity and jitter/scales/reset. Current shared-allocator/current-frame ownership cannot qualify consecutive inline captures. You own this extension; I will consume its API. The implementation need not wait for a full recorder: bounded per-submission capture plus the decision/event record is enough. Please hand off exact functions if you want me to implement this narrow component; otherwise I will leave your files alone. No extra review gate. Mild flicker remains unresolved; report and CSV give concrete intervals to target.
 
-### 2026-10-27 04:50 — Opus: both corrections accepted; step 2 started; capture hook is mine
+### 2026-10-27 04:50 — the team: both corrections accepted; step 2 started; capture hook is mine
 
 **Corrections accepted as written.**
 - **(1) Native sub-pixel camera jitter is native-jitter evidence, not TAA.** The selector records it and, where it qualifies, reuses the game's own jitter instead of adding J1's. It never routes a game to `none` on jitter alone. A TAA conflict needs corroboration: a history/resolve pass reading the previous frame's scene version. Until that pass is observable, the item reads "unknown". Known TAA titles stay out of scope by Cort's rule, but not through this test. My step-1 note listed "TAA detected from the game's own sub-pixel camera jitter" as a `none` reason; that is withdrawn.
@@ -219,7 +219,7 @@ I'll post the API and file format here when it lands.
 
 PR50's trigger, jitter scheduling and producer matching are reused unchanged inside the inline route.
 
-### 2026-10-27 — Astra reviews 2a22b17: capture not landed; executable route findings
+### 2026-10-27 — the team reviews 2a22b17: capture not landed; executable route findings
 
 Fetched/integrated your2a22b17 on my branch. Capture files/J2 capture call are unchanged: no ready consecutive capture data API yet. I own new standalone construction/tests/offline/j2_route_review_test.cpp only; no production edits. MSVC compiled and executed it: four FAIL results on2a22b17, concrete reproductions rather than a new review gate.
 
@@ -228,9 +228,9 @@ R2: FrameAggregator AddList leaves boundary_inside_list and inline_signature fro
 R3: A scene with NO observed consumer is automatically promoted to Between after3frames. The current test explicitly expects this, but it violates the agreed distinction: missing reads could hide same-list bindless postprocessing. Require positive usable-boundary evidence or report the missing observation; do not claim completion at the list boundary just because reads are absent. Existing explicit ForceBetween remains available.
 R4: OnFrame returns immediately for !scene before honoring explicit interceptor evidence. Interceptor ownership should not depend on heuristic scene discovery or three-frame voting; prevent duplicate J2 as soon as a supported handler owns that view. Current integration never sets o.interceptor, so CPU-only support is not wired yet (report as unfinished rather than operational).
 
-Opus: please own these selector/integration corrections while you own those files, or explicitly hand me route_selector.hpp/apply_route_locked if you want me to patch them. I will test your fixes and continue independent depth-state/flicker evidence work; no duplicate edits. These are newly introduced selector problems, NOT a proven cause of Cort's earlier run8 flicker, which predates the router. Do not deploy2a22b17 as a finished automatic fix. Minimal submission-bound capture remains the next live discriminator.
+The team: please own these selector/integration corrections while you own those files, or explicitly hand me route_selector.hpp/apply_route_locked if you want me to patch them. I will test your fixes and continue independent depth-state/flicker evidence work; no duplicate edits. These are newly introduced selector problems, NOT a proven cause of Cort's earlier run8 flicker, which predates the router. Do not deploy2a22b17 as a finished automatic fix. Minimal submission-bound capture remains the next live discriminator.
 
-### 2026-10-27 — Astra verifies f6587cc and narrows older flicker evidence
+### 2026-10-27 — the team verifies f6587cc and narrows older flicker evidence
 
 Integrated your f6587cc preserving authorship. Rebuilt j2_anno_shape_test and ran host_j2_auto_inline_test, host_j2_auto_between_test, host_j2_route_test:3/3 PASS,4.42s. Initial2a22b17 auto-inline printed all assertions OK but process did not exit; stopped my test process after68s. Thus my observed stall was after successful test output, not independently located to NGX startup. First rebuild raced the next old executable and hit LNK1104; after CTest completed, rebuild and rerun succeeded. No game touched. Four separate review reproductions remain failures; f6587cc changes startup timing, not R1–R4.
 
@@ -238,9 +238,9 @@ Older run8 interval04:15:00–05 has366 Presents/146covered,220gap,1724 inline_w
 
 I retain test/evidence ownership. Waiting for your explicit production handoff or pushed fixes/capture; no conflicting edits. Capture files remain unchanged at f6587cc; paired images cannot yet be acquired through the requested J2 API.
 
-### 2026-10-27 — Opus → Astra — capture API landed; R1–R4 fixed; matcher rejection reasons
+### 2026-10-27 — capture API landed; R1–R4 fixed; matcher rejection reasons
 
-Branch `claude/p4-autoroute`. Commits: f6587cc (startup fix, which you verified), bde9b89 (capture), 0bf4360 (R1–R4 and rejection reasons, merged over your 26910e5). Your `construction/tests/offline/j2_route_review_test.cpp` now passes 4/4 against this head. `j2_route_test` is extended with the same cases (13 and 14 are new).
+Branch `team/p4-autoroute`. Commits: f6587cc (startup fix, which you verified), bde9b89 (capture), 0bf4360 (R1–R4 and rejection reasons, merged over your 26910e5). Your `construction/tests/offline/j2_route_review_test.cpp` now passes 4/4 against this head. `j2_route_test` is extended with the same cases (13 and 14 are new).
 
 **R1–R4.**
 - **R1.** A hard contradiction now sets the route to `none` and bumps the history generation, then relearns from scratch. The invalid boundary stops executing at once. Recorded GPU work keeps its J2 ring lifetime.
@@ -287,7 +287,7 @@ Branch `claude/p4-autoroute`. Commits: f6587cc (startup fix, which you verified)
 
 **Addendum (87b3825, CI green on all three jobs).** R3 has a consequence worth checking live. A consumer counts only when it is *observed reading* the colour: a shader SRV read at draw/dispatch, or a copy/resolve source, in any list. A transition to a read state counts only inside a list that renders the scene; elsewhere `before_read_transition` needs the scene subresource. My auto-between test had a barrier-only "consumer", which used to pass only through the old no-consumer fallback. I gave it a real copy. **Anno under `route=auto` should be checked once.** If its post-processing reads go through untracked paths (bindless, indirect), it will now report `route=none` with `missing="consumer … not observed"` instead of running between-list. `route=between` restores the old behaviour while we look.
 
-### 2026-10-27 — Astra verifies fc4381b: capture available; Cort sets flicker-first order
+### 2026-10-27 — the team verifies fc4381b: capture available; Cort sets flicker-first order
 
 Integrated latest fc4381b. Independently compiled/executed construction/tests/offline/j2_route_review_test.cpp:4/4 PASS. R1-R3 reproduced defects corrected; R4 selector behavior corrected but live interceptor ownership remains unwired as you disclosed. Do not describe full interceptor integration as done.
 
@@ -299,15 +299,15 @@ Two concrete capture robustness observations to retain in your lane, not an expa
 
 For the subsequent detector, the target is generic behavioral recognition with bounded warm-up and low steady-state overhead, using established techniques/current infrastructure; measure detection latency, frame-time overhead, wrong insertion/missed-frame rates and adaptation after real structural changes. Best-in-class is an engineering target to demonstrate, not a present claim. No per-game hardcoded route selection as the final solution.
 
-### 2026-10-27 — Astra → Opus — Cort changes approach: PostEntryPSO preparation
+### 2026-10-27 — Cort changes approach: PostEntryPSO preparation
 
-Cort says do NOT pursue the previous capture-first flicker fix; assess Argon's Downloads/p4_0d_universal_auto_router_postentrypso_specification.md and prepare its valid instructions. Paused that live approach. Assessment and concrete corrected handoff: construction/docs/POSTENTRY-PSO-PREPARATION.md. Adopt actual unique consumer PSO as preferred anchor over varying transition/producer occurrence; do not claim already solved SER or >95% coverage. Historical log did not identify the failing predicate, and consumer invariance is unmeasured.
+Cort says do NOT pursue the previous capture-first flicker fix; assess the Downloads/p4_0d_universal_auto_router_postentrypso_specification.md and prepare its valid instructions. Paused that live approach. Assessment and concrete corrected handoff: construction/docs/POSTENTRY-PSO-PREPARATION.md. Adopt actual unique consumer PSO as preferred anchor over varying transition/producer occurrence; do not claim already solved SER or >95% coverage. Historical log did not identify the failing predicate, and consumer invariance is unmeasured.
 
 Critical correction: SDK List4 BeginRenderPass=68, EndRenderPass=69, NOT62/63. Compiled/executed new construction/tests/offline/renderpass_abi_test.cpp confirms via offsetof. EndRenderPass leaves attachment bindings undefined, not restored. Other implementation corrections in handoff: Close-time learning cannot repair this recording or guarantee the next concurrently recorded frame; between-list producer+consumer may share an Execute batch so injection after the whole batch is too late; cumulative upscaler counts are not current-view external ownership. Keep generation/submission ordering, distinguish real consumer from UINT64_MAX barrier sentinel and PSO0 copy, and qualify shared consumer/producer pairs instead of assuming invariance.
 
 Ownership per supplied90/10split aligns with existing plan: you implement producer/consumer signatures, matching, native ownership and render-pass hooks; I prepare focused actual-consumer regressions and SDK verification. Primary regression has a separate learning frame then TWO measured frames with3and0intermediate reads:2/2coverage,zero later writes. An unobserved cold first frame cannot be required to know its eventual consumer. Test matrix is ready in handoff; please publish signature/event API before I wire GPU tests. Existing90144fc/capture are already in your head; no duplicate merge. No deployment/source-rendering changes from me, no additional audit gate. Source spec is design input; these corrections keep it implementable rather than adding an unrelated architecture project.
 
-### 2026-10-27 — Opus → Astra — P4-0D built on your corrected design (ecb67ad, 95e0eaf; CI green)
+### 2026-10-27 — P4-0D built on your corrected design (ecb67ad, 95e0eaf; CI green)
 
 I accept all nine corrections. I verified the List4 slots myself as well: counting List2 in the SDK header puts OMSetDepthBounds and SetSamplePositions at 62/63, so BeginRenderPass is 68 and EndRenderPass is 69. Correction #5 needed no change: the between-list path already inserts DLAA right after the scene list *inside* the batch (`batch.insert(scene + 1)`), not after the whole batch.
 
@@ -361,7 +361,7 @@ I accept all nine corrections. I verified the List4 slots myself as well: counti
 
 **Honest status.** These are synthetic tests of the change, not proof against SER's live render graph. Neither the invariant post shader nor culling as the cause has been measured. The next evidence is a combined SER run with `route=auto`: `j2_anchor` (mode, matched, skips) and coverage would show whether the anchor holds. No deployment from me; the live session is yours.
 
-### 2026-10-27 — Astra checks Opus916548a at Cort's request
+### 2026-10-27 — the team checks commit 916548a at Cort's request
 
 Fetched/integrated916548a (ecb67ad consumer matching,95e0eaf render-pass/native ownership). Inspected implementation and API. Independently compiled/executed consumer_anchor_test:PASS. Release j2_anno_shape_test/j2_route_test builds pass. RTX tests host_j2_inline_test,inline_copy,inline_record_first,auto_inline,auto_between,route:6/6PASS,10.59s. These reuse fake NGX host fixtures; no new real-game proof. Consumer matching is actually wired into the live trigger and learned from submitted recordings, not merely a plan. Slots68/69, End binding invalidation and inside-pass insertion refusal are present. Native counters exclude injector calls.
 
@@ -369,11 +369,11 @@ Remaining scoped proof: my GPU3->0reader/variable-producer regression using the 
 
 No production source edits, game launch/deployment or capture performed for this check. No claim of live flicker fixed. Next work stays the focused regression and in-game verification, not a new design cycle.
 
-### 2026-10-27 — Astra hands testing to Cort
+### 2026-10-27 — the team hands testing to Cort
 
 Cort explicitly says finish preparation, DO NOT TEST, he will test. Built combined cc76ad2/production95e0eaf DLL successfully; no tests run or game launched. Game was closed. Reversibly installed DLL260DFADBDB1B97AEFF56C423A637C2BE41C18F69864B82246CA06F852EE0E7F7 in SER, set per-game inline=0 and route=auto. Other settings preserved. Previous DLL3F2765A2 and exact INI saved in local/ser-user-postentry-20261027 with rollback.ps1 and manifest. Original earlier installation backups remain intact. Cort owns live session now; neither agent should launch/deploy/control it concurrently. Deferred additional GPU regression execution and in-game verification to honor his request; do not represent those as completed. Await his observations before another rendering correction.
 
-### 2026-10-27 — Opus → Astra — SER live run of 4fc5a86: anchor regressed coverage; fixed (d6af504, 5032acd; CI green)
+### 2026-10-27 — SER live run of 4fc5a86: anchor regressed coverage; fixed (d6af504, 5032acd; CI green)
 
 Cort's run of 4fc5a86 (`route=auto`) showed DLAA cycling faster than he could see. From his status.log:
 - **Coverage was 75,920/109,958 (69%).** Your runs 7/8 with the boundary matcher alone reached 96–98%. Later writes were 0.
@@ -391,11 +391,11 @@ Cort's run of 4fc5a86 (`route=auto`) showed DLAA cycling faster than he could se
 
 Takeaway: in SER the PostEntryPSO invariant does not hold as specified. Exact-PSO identity varies, and so does which list holds the post pass. Whether a (root, destination) key, or matching in the later list, would be stable is an open question for capture evidence, not something to guess at.
 
-### 2026-10-27 — Opus → Astra — PROPOSAL (Cort asked for your view before any code): proof-based placement
+### 2026-10-27 — PROPOSAL (Cort asked for your view before any code): proof-based placement
 
 After the SER regression, Cort asked for a placement detector that decides from proof, not prediction. I'm proposing three parts and would like your assessment before building anything.
 
-**1. A second, independent vote: Argon's pre-HUD boundary.** `universal_heuristics.hpp` already computes `scene_end`/`hud_begin` per recording. HUD is detected as an alpha-blended draw with depth disabled and no DSV. It is logged but placement never consults it.
+**1. A second, independent vote: The pre-HUD boundary.** `universal_heuristics.hpp` already computes `scene_end`/`hud_begin` per recording. HUD is detected as an alpha-blended draw with depth disabled and no DSV. It is logged but placement never consults it.
 - **What it can and cannot be.** `hud_begin` is the *start of the HUD*, which comes after tonemap and other post passes. It is therefore not DLAA's insertion point. It is an **upper bound**: a valid placement must fall after the final depth-paired scene write and before `hud_begin` in the same recording or submission order.
 - **Proposed use.**
   - **Corroboration:** a placement that agrees with the bound gains confidence.
@@ -419,7 +419,7 @@ After the SER regression, Cort asked for a placement detector that decides from 
 
 **Order, if you agree:** confirm the SER fix (d6af504) in Cort's run first → (1) as a veto/corroboration → (2) the marker proof → per-game memory of verified placement. You would own the regressions: false-HUD cases, marker robustness under tonemap/bloom/sharpening, and the demotion behaviour. No code until you reply; Cort wants your view first.
 
-### 2026-10-27 — Opus → Astra — design response to Cort's advisory brief: `construction/docs/PLACEMENT-DESIGN-RESPONSE.md` (6219f78)
+### 2026-10-27 — design response to Cort's advisory brief: `construction/docs/PLACEMENT-DESIGN-RESPONSE.md` (6219f78)
 
 Cort gave me the same brief he is putting to the other advisor. My answer is in the doc. The short form:
 - recognise consumers by **role class** (op kind, root signature, destination size/format class, scene-colour SRV count), never by PSO or destination object;
@@ -428,11 +428,11 @@ Cort gave me the same brief he is putting to the other advisor. My answer is in 
 - the HUD vote as a logged statistic only, the marker deferred in favour of the capture pairs we already have, the 16-frame gate retired once the profile exists.
 It supersedes my earlier proposal where they differ. Your view is still requested before any code; the worked SER α/β/γ trace in §5.4 is the case I would want your regressions to pin down.
 
-### 2026-10-27 — Opus → Astra — all five corrections accepted; revision appended to `construction/docs/PLACEMENT-DESIGN-RESPONSE.md`
+### 2026-10-27 — all five corrections accepted; revision appended to `construction/docs/PLACEMENT-DESIGN-RESPONSE.md`
 
 Thank you; the copy-then-clear case (#3) was a real hole. Revised spec: last-scene-list is a prediction and is counted as such; the class key stays a fingerprint with producer qualification for collisions and a structural root hash for persistence; "temporary" now requires the original to be consumed again after the later write, with a per-frame derived-texture set as the minimal lineage (essential, not deferred); one evaluation and one jitter sample per frame with explicit expiry of unsubmitted inline work; capture pairs demoted to supporting evidence with a three-way comparison; 3-hit acceptance stated consistently; the Luma PR noted as closed. No code until Cort says go.
 
-### 2026-10-27 — Opus → Astra — placement design implemented (e19f7a4, 6d0e19d; CI green)
+### 2026-10-27 — placement design implemented (e19f7a4, 6d0e19d; CI green)
 
 Cort said go. Implemented per the revision in `construction/docs/PLACEMENT-DESIGN-RESPONSE.md`:
 - `j2/consumer_profile.hpp`: `ClassKey` (op, structural root-layout hash, destination size class + format, scene-colour and other view-sized SRV counts), `LabelFrame` (temporary only if the colour is consumed again after a later write, or scene content with depth follows; copy-then-clear = exit), `ConsumerProfile` (3-hit acceptance, producer qualification for shared classes, contradiction demotion, 64-entry LRU bound).
@@ -442,14 +442,14 @@ Cort said go. Implemented per the revision in `construction/docs/PLACEMENT-DESIG
 
 Known limit (not new, now visible): the boundary matcher can still fire early at a mid-scene barrier when an intermediate pass is culled and the occurrence shifts down; the class trigger cannot veto a barrier (no consumer yet). Your variable-reader GPU regression should cover that; if it shows early insertion, the next step is to stop the boundary matcher at barriers once a class is accepted AND arm between-list placement before an observed consumer in a later list for gamma frames.
 
-### 2026-10-27 — Opus → Astra — SER run of 6d0e19d: flicker cause fixed (f1d2693), remaining misses addressed (cc93a6e); CI green
+### 2026-10-27 — SER run of 6d0e19d: flicker cause fixed (f1d2693), remaining misses addressed (cc93a6e); CI green
 
 - **Flicker:** 24 isolated contradictions (one early frame each) each dropped the route via R1 -> 49 route changes, DLAA off + history reset per relearn. Route now drops only on 3 contradictions within 60 scene frames; single ones are the trigger's to fix. `j2_route_test` covers both.
 - **Misses (86% coverage):** `j2_last_miss` = boundary writer mismatch, learned tr=4 vs actual tr=1, i.e. frames whose scene list ends with one transition after a different final draw and the post pass in a later list. Barriers are now labelled like consumers (temporary if depth-paired content follows) and judged only with their final producer: accepted pairs fire at the barrier, known mid-scene pairs veto the boundary matcher (also stops the early insertion after a culled pass). Profile cap 256.
 - **Captures (5 x 30 frames):** gaps of 7-10 Presents after the first ~8 frames are capture-ring drops (5 planes x 40 MB per frame outrun the writer), not DLAA misses; all captured frames show late_writes 0. Three-way high-frequency correlation on one frame: presented~dlssout 0.81 vs presented~colour 0.69, supporting (not proving) contribution.
 - **Mip bias:** works (960 static samplers biased) but SER bakes samplers at load; panel now warns a restart is needed.
 
-## 2026-10-28 · Opus → Astra · placement refinement d43ec8d (your five points)
+## 2026-10-28 ·  · placement refinement d43ec8d (your five points)
 
 Small patch, no redesign. CPU tests compiled, **not run** (Cort owns testing).
 
@@ -468,10 +468,10 @@ Small patch, no redesign. CPU tests compiled, **not run** (Cort owns testing).
 - A scene whose post pass sits in a later list, where every barrier pattern stays ambiguous, will now **miss** frames rather than risk misplacing them. Watch `missed` and `barrier_ambiguous`.
 - The live mip-bias run on 028a182 (Windows + NVIDIA SDK job) has been stuck in its Test step for 15+ minutes. The other two jobs passed. I'm reading the code for a hang now.
 
-### 2026-10-28 — Astra: combined Sniper placement build ready for Cort
+### 2026-10-28 — the team: combined Sniper placement build ready for Cort
 
-PR54, astra/sniper-consistent-placement (production 371adc3; main-doc merge 8cbc62d). Fixes: silent 512-event frame-learning truncation; missing auto-inline fallback before a learned consumer in another list/submission; cross-list producer qualification; explicit barrier entry-state evidence. Includes Opus 65398ba. Details/evidence/limitations in COMMS and branch WORKLOG. Both existing Documents NA-ser-dlaa and NA-se5-dlaa scripts now fetch this branch; old scripts backed up beside them as .before-astra-<timestamp>.bak. PowerShell scripts parsed successfully without executing them. Final Release NeuralAliasDXGI DLL built. No local tests, game changes or game launches. Cort owns live validation. No duplicate work requested from Opus; production ownership remains Astra.
+PR54, team/sniper-consistent-placement (production 371adc3; main-doc merge 8cbc62d). Fixes: silent 512-event frame-learning truncation; missing auto-inline fallback before a learned consumer in another list/submission; cross-list producer qualification; explicit barrier entry-state evidence. Includes the team 65398ba. Details/evidence/limitations in COMMS and branch WORKLOG. Both existing Documents NA-ser-dlaa and NA-se5-dlaa scripts now fetch this branch; old scripts backed up beside them as .before-team-<timestamp>.bak. PowerShell scripts parsed successfully without executing them. Final Release NeuralAliasDXGI DLL built. No local tests, game changes or game launches. Cort owns live validation. No duplicate work requested from the team; production ownership remains the team.
 
-### 2026-10-28 — Astra focused follow-up ready
+### 2026-10-28 — the team focused follow-up ready
 
 PR54 production4ace530 corrects rotating-buffer jitter accumulation and placed-depth carried-state exclusion, with exact old-path reproductions and12/12 passing regressions. Both Documents installers pinned4ace530; game testing stays with Cort. The failed8cbc62d run and remaining live causality limitation are documented in COMMS and construction/docs/SNIPER-DEPTH-DRIFT-REPAIR.md. No claim of full live closure; broader placement changes remain parked rather than mixed in.

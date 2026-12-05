@@ -1,4 +1,4 @@
-// Argon audit #2 (2026-10): which game depth formats may be copied (plane 0)
+// the team audit #2 (2026-10): which game depth formats may be copied (plane 0)
 // into the R32_FLOAT textures FG / NR / live motion use. No device needed.
 #include "test_support.hpp"
 #include "host_dx12/depth_format.hpp"

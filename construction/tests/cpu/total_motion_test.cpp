@@ -3,7 +3,7 @@
 // with no anti-aliasing at the frame's raster jitter, kept at 8 bits, then resampled by that jitter
 // into the unjittered frame (the encode step), and the pair is measured with no camera at all.
 //
-// What must hold (Astra's corrections of 2026-11-16):
+// What must hold (the corrections of 2026-11-16):
 //  - a still scene under jitter alone measures as still, not as small motion;
 //  - 0.125 px and 0.25 px pans, which the whole-pixel search reports as zero, are measured as
 //    motion in the right direction, and never thrown away by a small-motion cutoff;
@@ -441,7 +441,7 @@ int main()
             CHECK(square_s.own == 0 && bar_s.own == 0);
         }},
         {"through the arbiter a measured field keeps its values and is never labelled the game's own", [] {
-            // Astra's correction 5: the tier-1 arithmetic is reused, the label and the counter are not.
+            // the correction 5: the tier-1 arithmetic is reused, the label and the counter are not.
             using namespace na::motion;
             const float nan = std::numeric_limits<float>::quiet_NaN();
             float field[]{0, 0, 0.1f, -0.0625f, -3.4f, 2.25f, 40, -70, 9, 9, nan, 1};
@@ -477,7 +477,7 @@ int main()
             CHECK(s.pixels_engine == 4 && s.pixels_estimated == 0 && s.tier_used == Tier::EngineDxil);
         }},
         {"the game's or a replay's vectors cover their own pixels and the measured field keeps the rest", [] {
-            // Astra, 2026-11-17, on Cort's Sniper Elite Resistance run of 3621e3a8: with no camera, draw
+            // the team, 2026-11-17, on Cort's Sniper Elite Resistance run of 3621e3a8: with no camera, draw
             // replay's partial field replaced the measured one whole, and every pixel outside its mask
             // was handed no motion at all. The measured field now stands behind tier 1, per pixel.
             using namespace na::motion;

@@ -1,6 +1,6 @@
 # Shared frame candidates: GPU verification
 
-Runtime verified: Fable `0c0eacd9703b9fe0a87f06e9d8c0660deff2ba1b`, integrated with Astra's prior regressions at `c35747aa` on `claude/project-thread-axt148`. Auditor: Astra. Hardware: NVIDIA GeForce RTX 5070 Ti, Release x64, MSVC 19.51, SDK-enabled build. Fable owns production; this increment changes tests and documentation only.
+Runtime verified: the team `0c0eacd9703b9fe0a87f06e9d8c0660deff2ba1b`, integrated with the prior regressions at `c35747aa` on `team/project-thread-axt148`. Auditor: the team. Hardware: NVIDIA GeForce RTX 5070 Ti, Release x64, MSVC 19.51, SDK-enabled build. The team owns production; this increment changes tests and documentation only.
 
 ## Decision
 
@@ -75,7 +75,7 @@ The new optional `--candidate-benchmark` uses the existing `SetFrameCandidates` 
 
 Normal single-motion cases have little extra cost. Ambiguous/multiple-motion cases cost materially more: even blocks with already-correct local motion compare a distant offered candidate. Mixed-region measurements show this clearly: 32,163 offered blocks, only 924 changed in the final pair. This is disclosed performance evidence, not a reason to revert the verified correction.
 
-Sent Fable an exact optimization opportunity without duplicating his production work: if the own integer `BlockError < kGain`, skip scoring alternatives. `BestOfNine(own) <= integer_error`, and every alternative error is non-negative, so the required absolute improvement is mathematically impossible. Strict less-than preserves the equal-to-margin case. This is a proposed cost reduction, **not implemented or benchmarked here**; offered-count semantics must stay explicit if adopted. Preserve shader group-barrier participation when adding such a shortcut; skip work inside the block rather than returning individual lanes before `GroupMemoryBarrierWithGroupSync`.
+Sent the team an exact optimization opportunity without duplicating his production work: if the own integer `BlockError < kGain`, skip scoring alternatives. `BestOfNine(own) <= integer_error`, and every alternative error is non-negative, so the required absolute improvement is mathematically impossible. Strict less-than preserves the equal-to-margin case. This is a proposed cost reduction, **not implemented or benchmarked here**; offered-count semantics must stay explicit if adopted. Preserve shader group-barrier participation when adding such a shortcut; skip work inside the block rather than returning individual lanes before `GroupMemoryBarrierWithGroupSync`.
 
 ## Scope that remains
 
@@ -89,9 +89,9 @@ These are implementation limits, separate from the now-corrected concrete regres
 
 ## Reproduction and receipts
 
-Worktree `C:\Users\Cort\NA-camera-runtime-audit`, branch `astra/frame-candidates-gpu-verification`, build `local/audit-build`. Ignored receipts under `local/candidate-verification/`:
+Worktree `C:\Users\Cort\NA-camera-runtime-audit`, branch `team/frame-candidates-gpu-verification`, build `local/audit-build`. Ignored receipts under `local/candidate-verification/`:
 
-- `build.log`, `baseline-tests.log`, `ambiguity.log`, `ambiguity-debug.log`: unchanged Fable runtime and prior tests.
+- `build.log`, `baseline-tests.log`, `ambiguity.log`, `ambiguity-debug.log`: unchanged the team runtime and prior tests.
 - `expanded-build.log`, `cpu-build.log`: rebuilt fixtures and affected integration executables.
 - `expanded-debug.log`: sixteen actual GPU cases, candidate counters, debug validation.
 - `timings.log`: twenty ABBA timing blocks, 400 measured timestamps.
@@ -107,11 +107,11 @@ j2_compute_flow_test.exe --ambiguity --debug
 j2_compute_flow_test.exe --candidate-benchmark
 ```
 
-No SDK, DLL or capture data is committed. Production code remains Fable's implementation unchanged.
+No SDK, DLL or capture data is committed. Production code remains the implementation unchanged.
 
 ## Follow-up: parallel shader and exact shortcut verified
 
-Fable merged this report/tests in `1621cf1b`, then implemented the performance change in **`3621e3a81ee0c7d2fe3b1f9eaab6f265ddeeb910`**. Astra independently rebuilt and verified that exact source on the same RTX 5070 Ti. Production ownership remained Fable's; this follow-up changes documentation only.
+The team merged this report/tests in `1621cf1b`, then implemented the performance change in **`3621e3a81ee0c7d2fe3b1f9eaab6f265ddeeb910`**. The team independently rebuilt and verified that exact source on the same RTX 5070 Ti. Production ownership remained the team's; this follow-up changes documentation only.
 
 `cand_apply` now uses one thread group per block and one thread per pixel, with lane zero summing per-pixel differences in the original row-major order. Its dispatch changes correspondingly to grid-width by grid-height groups. The exact own-error shortcut skips the half-pixel comparison while preserving the offered count. Source inspection confirms valid-pixel masking for partial blocks and group-uniform barriers; no individual lane returns before synchronization.
 
@@ -132,8 +132,8 @@ Verification:
 | Repeating 6.5 px | 0.614 ms | 0.858 ms | 0.245 ms | 1.091 ms |
 | Independent-region pair | 0.601 ms | 0.688 ms | 0.087 ms | 1.325 ms |
 
-The difficult-pair added cost drops **78-93%**, meeting Fable's requested below-0.3-ms measured-median target. The ordinary/still cases cost about 0.05 ms more than before: a disclosed tradeoff of the wider dispatch, not a motion regression. These are stage timings, not game FPS or a guarantee about the worst individual frame.
+The difficult-pair added cost drops **78-93%**, meeting the requested below-0.3-ms measured-median target. The ordinary/still cases cost about 0.05 ms more than before: a disclosed tradeoff of the wider dispatch, not a motion regression. These are stage timings, not game FPS or a guarantee about the worst individual frame.
 
 **Decision: approve `3621e3a8` for integration.** The earlier correction is preserved on the supplied cases and its expensive cases are substantially cheaper. No production correction, new rule review or game capture was needed for this rerun. The previous 17-test/actual-NGX results remain evidence for their stated earlier build; they are not falsely reattributed to this narrower rerun. Existing algorithm limits and the distinction from game evidence above remain unchanged.
 
-Receipts: `local/candidate-parallel-verification/{build.log,tests.log,debug.log,timings.log,counter-comparison.json,metric-comparison.json,timing-summary.json}`. Coordination approval is posted on central `main` COMMS; Fable retains combined-package ownership and Cort retains game testing.
+Receipts: `local/candidate-parallel-verification/{build.log,tests.log,debug.log,timings.log,counter-comparison.json,metric-comparison.json,timing-summary.json}`. Coordination approval is posted on central `main` COMMS; the team retains combined-package ownership and Cort retains game testing.

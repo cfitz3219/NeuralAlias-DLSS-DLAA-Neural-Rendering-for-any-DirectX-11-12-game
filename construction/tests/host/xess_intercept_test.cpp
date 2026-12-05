@@ -214,7 +214,7 @@ int main(int argc, char** argv)
             CHECK(fake::last_eval_handle != h1 && fake::last_eval_handle != h2 && dlss_reset() == 1);
             CHECK(destroy(ctx3) == kSuccess);
         }
-        // ARGON-G2-006: re-initialising an existing context restarts DLSS history.
+        // REVIEW-G2-006: re-initialising an existing context restarts DLSS history.
         {
             auto p = Exec();
             p.resetHistory = 0;
@@ -222,7 +222,7 @@ int main(int argc, char** argv)
             CHECK(execute(ctx, l.list.Get(), &p) == kSuccess && fake::I(fake::last_eval, NVSDK_NGX_Parameter_Reset) == 0);
             REQUIRE(init(ctx, &ip) == kSuccess);
             CHECK(execute(ctx, l.list.Get(), &p) == kSuccess && fake::I(fake::last_eval, NVSDK_NGX_Parameter_Reset) == 1);
-            fake::eval_hook = [] { (void)na::xess::GetStats(); }; // ARGON-G2-005 for XeSS
+            fake::eval_hook = [] { (void)na::xess::GetStats(); }; // REVIEW-G2-005 for XeSS
             CHECK(execute(ctx, l.list.Get(), &p) == kSuccess);
             fake::eval_hook = nullptr;
         }
@@ -257,7 +257,7 @@ int main(int argc, char** argv)
                         [&] { destroy_result = destroy(victim); },
                         [] { (void)na::xess::GetStats(); });
         CHECK(eval_result == kSuccess && destroy_result == kSuccess);
-        // ARGON-G2-001: dynamic input size keeps one feature (created at the output size) and its history.
+        // REVIEW-G2-001: dynamic input size keeps one feature (created at the output size) and its history.
         {
             const int creates = fake::creates;
             const uint32_t widths[10] = {960, 1000, 1114, 1200, 1280, 1180, 1050, 1280, 990, 1114};

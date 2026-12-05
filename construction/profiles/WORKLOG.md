@@ -3,7 +3,7 @@
 ## 2026-10-24 — bounded layout persistence checkpoint
 
 Continued independent Phase3 work while host pass/snapshot capture is pending. Created
-astra/a8-profile-cache from main9c0eafb. Added C++17 bounded versioned profile codec,
+team/a8-profile-cache from main9c0eafb. Added C++17 bounded versioned profile codec,
 atomic file replacement, executable/layout/algorithm invalidation and evidence digest
 retention. Stored bindings are hints only, no runtime identities or activation state.
 Actual hash calculation, evidence qualification and runtime rebinding remain caller

@@ -1,6 +1,6 @@
 # Render-small size and input integration (S1/S2)
 
-Owner: Astra. Presenter/J2/overlay integration: Opus. The projection-window route
+Owner: the team. Presenter/J2/overlay integration: the team. The projection-window route
 is parked. These helpers do not alter cameras, render targets, user settings or
 desktop modes. They give the game a coherent client extent and map input to it.
 
@@ -104,7 +104,7 @@ screen space has that same origin but uses render-size units inside the client.
 ## Build and evidence
 
 `src/host_dx12/native_present/CMakeLists.txt` defines `host_native_present`.
-Opus's root integration adds that directory after `host_hooking` and links the
+The root integration adds that directory after `host_hooking` and links the
 target to the host. CPU test registration also creates the target if needed, so
 the helpers can be built/tested before root integration without editing his files.
 
@@ -124,7 +124,7 @@ The posted-message case re-enters the helper from the simulated game callback,
 queries the new size, commits it, and verifies the physical window never moved.
 This proves helper behavior,
 not that Anno or SE5 has accepted the smaller output. The first actual game run
-belongs to Cort, after Opus integrates C1-C4 and these helpers.
+belongs to Cort, after the team integrates C1-C4 and these helpers.
 
 Primary coordinate/resize contracts:
 

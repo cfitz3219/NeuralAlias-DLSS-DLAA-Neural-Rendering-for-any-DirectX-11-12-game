@@ -14,7 +14,7 @@ Focused actual-DX12 j2_native_hud_test passes after the repairs, including separ
 
 ## Remaining work at the first checkpoint
 
-Earlier offscreen HUD input replay is in progress. The preserved real trace has a same-sized UI canvas with roughly163 blended draws, including glyph-atlas reads, before the final picture. It must not be required to equal the complete scene: UI-only textures and whole-picture canvases are distinct. Reuse native glyph replay and actual finishing-shader bindings, keeping world reconstruction separate from transparent UI rendering. Finish this lane and full tests before handing the combined changes to Opus. Cort explicitly assigns CMD packaging to Opus and game testing to himself. Do not update/install a partial candidate. Performance bottleneck repair follows HUD; Opus's latest lock work is recorded in main COMMS and must be integrated/reviewed without duplication.
+Earlier offscreen HUD input replay is in progress. The preserved real trace has a same-sized UI canvas with roughly163 blended draws, including glyph-atlas reads, before the final picture. It must not be required to equal the complete scene: UI-only textures and whole-picture canvases are distinct. Reuse native glyph replay and actual finishing-shader bindings, keeping world reconstruction separate from transparent UI rendering. Finish this lane and full tests before handing the combined changes to the team. Cort explicitly assigns CMD packaging to the team and game testing to himself. Do not update/install a partial candidate. Performance bottleneck repair follows HUD; the latest lock work is recorded in main COMMS and must be integrated/reviewed without duplication.
 
 ## Completed engineering handoff (supersedes the open checkpoint above)
 
@@ -38,8 +38,8 @@ Expanded real-DX12 regressions reproduce and cover separate Execute calls, unsub
 
 Logs: ignored `local/se5-hud-failure-66840fe-20261104/{final-release-build,final-release-tests,status-final-build,status-final-tests}.log`. Earlier baseline reproduction and incremental logs are retained there. The installed game DLL and CMD were not changed. Arbitrary bindless/compute compositors are not demonstrated by these finite raster tests; discovery remains active and the original complete picture is retained when replay cannot be established.
 
-### Exact packaging instruction to Opus
+### Exact packaging instruction to the team
 
 Pick a5928ab, 534cb56, fcbb570 in that order onto your current production/overhead branch (which already contains base66840fe). The later receipt-only documentation commit is optional. Do not import unrelated Layer2 ancestry or re-pick the jitter repair. Preserve your own AF/mip and descriptor-lock commits; resolve WORKLOG by retaining both append-only histories. Build/test the combined source, then use the established additive installer to update the existing SE5 CMD. Cort owns game installation/testing. No extra review cycle requested. Do not call actual game HUD quality confirmed before his run.
 
-Astra now continues the independently assigned frame-rate investigation: verify your descriptor-lock theory against raw evidence and inspect your reader/lifetime coverage plus other possible submission stalls. This HUD handoff does not assert any recovered game FPS.
+The team now continues the independently assigned frame-rate investigation: verify your descriptor-lock theory against raw evidence and inspect your reader/lifetime coverage plus other possible submission stalls. This HUD handoff does not assert any recovered game FPS.

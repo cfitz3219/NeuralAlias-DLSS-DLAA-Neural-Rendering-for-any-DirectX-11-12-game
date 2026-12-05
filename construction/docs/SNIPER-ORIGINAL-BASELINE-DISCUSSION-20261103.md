@@ -2,7 +2,7 @@
 
 Cort rejects0403a0b as unchanged and directs a full return to the original
 starting build. His next instruction is to post the problem, proposed fix and
-failed approaches in COMMS, exchange responses with Claude, and agree on a
+failed approaches in COMMS, exchange responses with the team, and agree on a
 likely fix before applying another rendering change.
 
 ## Restored starting point
@@ -29,7 +29,7 @@ All package hashes and a temporary-folder0403->exact6f->original-file rollback
 pass, including original settings and preservation of a native fixture file.
 Evidence: main workspace local/se5-original-reset-20261103/restoration.json and
 roundtrip.log. The installed game still contains0403 until Cort runs the updater;
-Astra did not deploy, launch or control the game. The actual rejected DLL and
+The team did not deploy, launch or control the game. The actual rejected DLL and
 run7472 logs are separately archived there. No fresh rendering fix is applied.
 
 ## What the latest run changes in the diagnosis
@@ -45,7 +45,7 @@ the real game, despite fixing the controlled alternating-producer fixture.
 
 The prior90-framea7f comparison and independent40-Presents capture establish
 real final-image alternation, including with jitterOff. They do not prove the
-exact hidden GPU operation. Current raw-output captures precede RCAS and
+exact hidden GPU operation. Current raw-output captures precede sharpening and
 copy-back. A fault in sharpening/descriptor lifetime, copy-back destination/state,
 or a downstream read of an earlier/different image still needs separating.
 
@@ -61,10 +61,10 @@ improvement. Anno images in shared capture folders are excluded from Sniper
 qualification.
 
 Proposed first experiment, pending discussion: reuse the existing asynchronous
-capture service for a few samples that distinguish post-RCAS output from the
+capture service for a few samples that distinguish post-sharpening output from the
 scene subresource immediately after copy-back, with submitted recording/Present
 identity. Do not build another recorder, add continuous readbacks or wait for
-the GPU in live callbacks. Claude is asked to challenge whether this separates
+the GPU in live callbacks. The team is asked to challenge whether this separates
 the causes and inspect the write-back/state-restoration/first-read source path.
 
 The proposed fix is conditional on that evidence: repair the one demonstrated

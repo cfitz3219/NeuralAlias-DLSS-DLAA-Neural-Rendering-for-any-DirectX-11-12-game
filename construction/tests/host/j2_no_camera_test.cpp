@@ -17,7 +17,7 @@
 //     frames as before, then measured, with the raster sample moved to the viewports). No frame
 //     waits for the camera.
 //  4. [j2] camera = 2: a frame without a camera waits for one, as before 2026-11-16.
-// --recording-proof (Astra's R5, 2026-11-16): the depth direction is proven only by recordings the
+// --recording-proof (the R5, 2026-11-16): the depth direction is proven only by recordings the
 // queue was really given, in the order it was given them. A recording that is closed and never
 // submitted, one that is Reset, and one recorded a frame ahead prove nothing until (and unless)
 // they are submitted; two recordings submitted in the reverse of their recording order count in
@@ -297,7 +297,7 @@ float4 PS(float4 p : SV_Position) : SV_Target
     na::observe::SetLiveSelection(na::observe::IdOf(depth.Get()), na::observe::IdOf(color.Get()));
 
     if (argc > 1 && std::strcmp(argv[1], "--recording-proof") == 0) {
-        // Astra's R5: which recordings may prove the depth direction. The scene list itself only
+        // the R5: which recordings may prove the depth direction. The scene list itself only
         // TESTS the depth here (no write, no clear), so whatever is proven comes from the other
         // recordings, and only once the queue has been given them.
         const auto depth_id = na::observe::IdOf(depth.Get());

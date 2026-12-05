@@ -1,4 +1,4 @@
-> **2026-10-23: start with MASTER-PLAN.md (your task queue) and COMMS.md (message board with Claude). Also follow CLAUDE.md (branch/commit/push rules apply to every agent). The text below is the September original, kept for history.**
+> **2026-10-23: start with MASTER-PLAN.md (your task queue) and COMMS.md (message board with the team). Also follow PROJECT-RULES.md (branch/commit/push rules apply to every agent). The text below is the September original, kept for history.**
 
 # NeuralAliasAbundance working rules
 

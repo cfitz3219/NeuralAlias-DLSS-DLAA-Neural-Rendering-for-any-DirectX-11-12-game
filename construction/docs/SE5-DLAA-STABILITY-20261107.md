@@ -1,7 +1,7 @@
 # Sniper DLAA stability repair, 2026-11-07
 
-Astra owns native DLAA. Fable owns Quality. The combined source includes Fable's
-b66b1ea (including 7c3a577 and 557c1d6) plus Astra's boundary, reader-recovery, retired-selection and Home-capture
+The team owns native DLAA. The team owns Quality. The combined source includes the team's
+b66b1ea (including 7c3a577 and 557c1d6) plus the boundary, reader-recovery, retired-selection and Home-capture
 changes. The additive installer preserves the user's preferences. Cort owns game
 testing. No game launch, game control, deployment or native game-file changes were
 performed while preparing this repair.
@@ -38,7 +38,7 @@ Successful-evaluation captures are not used to count missed presents.
   still count. This operates at publication time, with no draw-hook or GPU cost.
 * Preserve the previously completed Home-capture repair. Present captures can
   include the Home overlay and record whether its draw was submitted. Existing
-  DLSS and XeGTAO plane captures remain separate.
+  DLSS and ambient occlusion plane captures remain separate.
 
 ## Regression evidence
 
@@ -82,16 +82,16 @@ decoy/boundary placement, native Quality, AO and Home overlay. Five isolated
 installer checks passed for additive install, retained settings, corrupt-package
 rejection, exact rollback and preservation of a foreign DLL.
 
-Fable then posted b66b1ea while packaging was in progress. It is retained in the
+The team then posted b66b1ea while packaging was in progress. It is retained in the
 final combined source and its affected tests are rerun. Its Quality-only warmup
 counts preliminary admission. It does not include every possible refusal inside
 record(), and frames with no learned-step attempt do not reset its counter. These
-limits were sent to Fable in COMMS. It is not described as proof of uninterrupted
+limits were sent to the team in COMMS. It is not described as proof of uninterrupted
 Quality delivery. Native DLAA does not use that gate. The native DLAA repair makes
 the qualified reader and correct frame boundary available directly.
 
 ## Final package receipt
 
-Final runtime source e96502a5e44926e19d36d791395cb11a297c9f88, including Fable b66b1ea. All27 affected GPU integration tests passed in90.03seconds after the final merge, including both new native DLAA regressions and the real NVIDIA evaluation. The preceding50-test combined qualification passed as recorded above. Final additive package Documents/NA-se5-motion-e96502a has19 hash-verified payloads. Core DLL SHA256 7F81F088E3E927245B9CE5A2895441F1F06DDC8F4BC44CE9205CE441D87690B9. Five isolated installer checks passed again for the exact final package.
+Final runtime source e96502a5e44926e19d36d791395cb11a297c9f88, including the team b66b1ea. All27 affected GPU integration tests passed in90.03seconds after the final merge, including both new native DLAA regressions and the real NVIDIA evaluation. The preceding50-test combined qualification passed as recorded above. Final additive package Documents/NA-se5-motion-e96502a has19 hash-verified payloads. Core DLL SHA256 7F81F088E3E927245B9CE5A2895441F1F06DDC8F4BC44CE9205CE441D87690B9. Five isolated installer checks passed again for the exact final package.
 
-The update, results, rollback and legacy DLAA CMDs all point to this package. NA-se5-dlss-previous.cmd retains b66b1ea. Original launchers are backed up under local/se5-dlaa-solid-20261107. No actual game deployment/control occurred. No new game capture was requested. Cort tests native DLAA by selecting DLAA in Picture > Render mode. Quality remains Fable's work with the limits above. Raw build/regression logs remain in the source worktree's build directory; package and installer receipts are in local/se5-dlaa-solid-20261107. The earlier a1d0666 candidate was never published to a launcher.
+The update, results, rollback and legacy DLAA CMDs all point to this package. NA-se5-dlss-previous.cmd retains b66b1ea. Original launchers are backed up under local/se5-dlaa-solid-20261107. No actual game deployment/control occurred. No new game capture was requested. Cort tests native DLAA by selecting DLAA in Picture > Render mode. Quality remains the work with the limits above. Raw build/regression logs remain in the source worktree's build directory; package and installer receipts are in local/se5-dlaa-solid-20261107. The earlier a1d0666 candidate was never published to a launcher.

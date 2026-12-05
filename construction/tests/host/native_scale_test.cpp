@@ -116,7 +116,7 @@ int main(int argc,char** argv){
     // after our apply. The next tick puts the user's value back into the cache it saves.
     Request(2);inhibited=true;TickForTest();const float deferred=f.get<float>(f.cache);CHECK(deferred<1.f&&deferred>.25f);inhibited=false;
     f.put(f.active,deferred);f.put(f.sw,uint32_t(3440.f*deferred));f.put(f.sh,uint32_t(1440.f*deferred));
-    // Sol 697b223: the save inside the game's own tick runs BEFORE our post-tick code, so
+    // the team 697b223: the save inside the game's own tick runs BEFORE our post-tick code, so
     // the cache is also corrected before that tick: the save in the commit-detecting tick
     // already sees the user's 1.0, and so does every later one.
     save_each_tick=true;TickForTest();CHECK(saved_cache==1.f);CHECK(f.get<float>(f.cache)==1.f);CHECK(f.get<float>(f.active)==deferred);

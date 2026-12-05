@@ -663,7 +663,7 @@ int main(int argc, char** argv)
         // NVIDIA's feature is made beside the caller (frame_gen.cpp). This tool replays a fixed list of frames with no
         // clock, so it waits here: as before, exactly the frame that asked for a new feature goes without a picture.
         na::fg::WaitIdle(30000);
-        // NA_FG_STEADY=1: Astra's still-area steadying (fg/steady_pass), as the live presenter runs it: on the
+        // NA_FG_STEADY=1: The still-area steadying (fg/steady_pass), as the live presenter runs it: on the
         // generated picture, with the previous and current back buffers and the motion in render pixels.
         // Route B (mode 5) uses the module's prepared motion (filled, no dead zone) exactly as live does.
         if (steady_on && have_prev) {
@@ -717,7 +717,7 @@ int main(int argc, char** argv)
             char fn[160];
             snprintf(fn, sizeof fn, "\\gen-%s-%05u-%u.ppm", tag, j, i + 1);
             SavePpm(out + fn, o, ofp.Footprint.RowPitch, W, H);
-            if (raw_out) { // tight RGBA16F, before any display clamp (Astra's measure.py reads these)
+            if (raw_out) { // tight RGBA16F, before any display clamp (the measure.py reads these)
                 snprintf(fn, sizeof fn, "\\gen-%s-%05u-%u.raw", tag, j, i + 1);
                 FILE* fp = nullptr;
                 if (fopen_s(&fp, (out + fn).c_str(), "wb") == 0 && fp) {

@@ -18,7 +18,7 @@ An adjacent back-buffer pair may still show flicker when the incumbent changes i
 
 ## What the previous failures teach
 
-- Shadow of War showed a repeating difference in the input and a separate false-motion effect in the output. Fable's round 13 replay held the recorded sequence steady and changed one input at a time. Removing background motion in same-parity replays reduced the measured slow field by 67–86 percent. Reaching the screen and having correct motion are independent questions.
+- Shadow of War showed a repeating difference in the input and a separate false-motion effect in the output. The round 13 replay held the recorded sequence steady and changed one input at a time. Removing background motion in same-parity replays reduced the measured slow field by 67–86 percent. Reaching the screen and having correct motion are independent questions.
 - Shadow of War's scene arrived at 3440×1433 inside a 3440×1440 presentation. Registering the actual pixels changed the conclusion. Equal screen sizes or a visually close image are weak evidence for ownership of the final pass.
 - Sniper's deferred submissions and late descriptors made recording-time guesses unreliable. Store the executed writer, actual resource view, context version and the queue handoff before drawing conclusions from a read. A queue-relative fence orders capture and measurement on supported paths.
 - A full-frame average hides small reflective and HUD regions. Separate regions give a better way to probe known failure classes. A stable foreground plus an oscillating sky can leave whole-screen delivery and motion judgements positive.
@@ -28,7 +28,7 @@ An adjacent back-buffer pair may still show flicker when the incumbent changes i
 
 This traces image stages and independently preflights observed readers. The native D3D11 and D3D12 Present/Present1 hooks supply exact acceptance. Streamline boundaries, frame-generated proxy frames, and obscure copies without a verified queue and ordinal still need their own accepted-frame link before they can provide this proof. The shared comparison can be used by any provider that supplies registered presentation evidence and can safely activate and restore a verified alternative. Native DX11's rotating lighting reader is the first such adapter. The regional metric covers repeatable local luminance changes. Fine-edge shimmer, geometric motion distortion, and scan-out cadence require different evidence. A successful comparison qualifies the observed rendering route, and game testing covers how it behaves across other gameplay.
 
-## Audit against Sol's 02ed22b control
+## Audit against the 02ed22b control
 
 The original three-arm route comparison and both independent reader proofs are retained. This follow-up changes the evidence used to approve, retain and reopen a route. The primary symptom still awaiting a live result is the reflection in the Shadow of War pause menu. The last six game recordings use the original routing, before the replacement was built.
 
@@ -38,10 +38,10 @@ The original three-arm route comparison and both independent reader proofs are r
 | The first Present returned successfully and the second supplied an image without a return receipt | The RTX worker offered the pair to the trial. | Both receipts are required. Invalidating the display also withdraws an unread measurement belonging to that display. |
 | The winning route's original flicker returns, or the user changes evaluation settings | The control ceased taking trial measurements after approval. | Monitor with the ordinary trace cadence. Repeated matching changes in both directions, a measured bypass, or a changed display or evaluation configuration restore ordinary delivery. A single real light change cannot trigger the recurrence rule. |
 | An interrupted trial had already measured the incumbent | Losing the reader could make that alternative ineligible for the rest of the scene. | Restore ordinary DLAA immediately and allow independent requalification with an 8-to-60-second retry delay. A measured failure to improve still suppresses the same alternative in the same configuration. |
-| Detailed surfaces at the probe positions looked identical in both images | Sol's texture search selected strong edges with no discriminating information. | In ambiguous textured pictures, four probes seek detail that differs between the original and reconstructed image. Four keep their actual positions as independent controls. No additional GPU probe or render callback is needed. |
+| Detailed surfaces at the probe positions looked identical in both images | The texture search selected strong edges with no discriminating information. | In ambiguous textured pictures, four probes seek detail that differs between the original and reconstructed image. Four keep their actual positions as independent controls. No additional GPU probe or render callback is needed. |
 | A log contains accepted gameplay frame counts but no sampled DLAA result | Results said the Referee had been off. | Report observed versus submitted separately for each API, even before the first qualified picture. |
 
-Six archived runs from PID 33800 were replayed on the revised sampler, 30 frames each. Five reports matched Sol's reports verbatim. On the sixth, per-frame comparison found one changed verdict. Frame 64753 went from zero deciding tiles to five favoring the output and none favoring the input. Across the 180 frames the aggregate count favoring reconstructed pixels went from 173 to 174. These were sampled evaluations from the old game run. They establish continuity of earlier findings, not a new game's frame coverage or the effect of the replacement in gameplay.
+Six archived runs from PID 33800 were replayed on the revised sampler, 30 frames each. Five reports matched the reports verbatim. On the sixth, per-frame comparison found one changed verdict. Frame 64753 went from zero deciding tiles to five favoring the output and none favoring the input. Across the 180 frames the aggregate count favoring reconstructed pixels went from 173 to 174. These were sampled evaluations from the old game run. They establish continuity of earlier findings, not a new game's frame coverage or the effect of the replacement in gameplay.
 
 The full-resolution comparison uses existing readback data on the background worker. A release microbenchmark on Cort's PC ran the ambiguous probe search, delivery test and regional comparison together 256 times per batch for seven batches. Median cost was 117 microseconds per sampled pair. This is a CPU measurement of the three scoring operations; a matched in-game run is needed for frame time. After approval, additional trace copies use the ordinary 750 ms spacing cap. No new GPU allocation or blocking readback was introduced.
 
@@ -51,7 +51,7 @@ The full-resolution comparison uses existing readback data on the background wor
 |---|---|
 | DLAA stops at a bow, camera cut or menu transition | Check eligible frames and the last executed writer/consumer order. Retain ordinary delivery while a returning reader earns proof. Examine temporal inputs separately if submission continues. |
 | A glare layer, HUD or reflection differs locally while most of the result reaches the screen | Inspect the first changing stage, then compare only a qualified reversible alternative. A whole-screen success cannot clear a local fault. Current trials act on repeatable local brightness changes in comparable views. |
-| The far background moves with a near character while input pixels remain still | Check the motion field and the subsequent reconstruction. Fable owns the supported near-actor contamination finding. Changing a reader or invalidating all history cannot establish a better vector field. |
+| The far background moves with a near character while input pixels remain still | Check the motion field and the subsequent reconstruction. The team owns the supported near-actor contamination finding. Changing a reader or invalidating all history cannot establish a better vector field. |
 | Render scale, viewport, projection, or HDR changes | Re-establish matching frame, extents, settings and geometry before carrying a decision forward. A differently sized resource or a physically recycled texture can represent a different logical image. |
 | Two sources are visually identical, a composition pass is opaque, or the frame is generated by a proxy | Preserve existing delivery while independent evidence is unavailable. Native DX12 has screen preflight and stage tracing. A reversible actuator for the shared quality trial on DX12, exact identity for generated presentations, and counterfactual motion-field tests remain separate engineering capabilities. |
 
@@ -70,9 +70,9 @@ The native DX11 and DX12 renderers now pass the earliest measured change and the
 
 | First observed change | Controls eligible for a temporary comparison |
 |---|---|
-| DLAA input | Halve the existing Bloom contribution. If eligible, compare current-frame XeGTAO against its accumulated result. |
+| DLAA input | Halve the existing Bloom contribution. If eligible, compare current-frame ambient occlusion against its accumulated result. |
 | DLAA output | Keep camera motion and omit its optional object-flow correction, or use measured motion without the fitted fill on camera-free frames. Each requires a matching submitted motion supplier and measurable correspondence. |
-| After DLAA, on the accepted presentation | Compare half-strength RCAS when the sharpening pass actually ran. An opaque game compositor can leave this stage with no remaining eligible control. |
+| After DLAA, on the accepted presentation | Compare half-strength sharpening when the sharpening pass actually ran. An opaque game compositor can leave this stage with no remaining eligible control. |
 
 The DX11 lighting-placement comparison gets the first opportunity when its reader is verified. On a failure, ordinary rendering resumes and the observer locates the fault again across input, reconstruction and presentation. A confirmed failure is specific to the measured view and control. Loss of evidence defers that control, giving another eligible control priority. Each arm has a bounded observation window, renewed only on a phase transition. Quiet frames and slow collection do not renew it.
 

@@ -23,7 +23,7 @@ Halton sign cannot repair it.
 
 ## Evidence from the actual game
 
-Read Opus's complete record on claude/se5-motion-pkg at c822b3f, including the
+Read the complete record on team/se5-motion-pkg at c822b3f, including the
 withdrawn frozen-frame conclusions. Independently read results
 `Documents/NA-se5-results-20261104-054356`, PID44832/build32e25dd, and all five
 0542xx/0543xx capture sets. Local analysis and primary NVIDIA guide are under
@@ -73,7 +73,7 @@ as our repair. It does not score Sniper foliage or establish a game-quality pass
 4. Camera fitting still reconstructs from raw depth at p and unjittered position
    p-R. Its image validation samples the encoded pair at p-E. Optional
    `FitImages.raster_to_image_px` supplies -E; existing callers default to zero.
-   P4-JITTER-1 was acknowledged by Opus in main COMMS d460853.
+   P4-JITTER-1 was acknowledged by the team in main COMMS d460853.
 5. Image acceptance uses that same encoded position. Temporal residual history
    uses the previous RAW raster position, including the known offset change.
    For confirmed, correctly stabilised images, the competing phantom-jitter
@@ -107,10 +107,10 @@ game address, shader hash, queue, callback GPU wait or synchronous readback.
 * Final complete Release build/CTest receipt is appended to WORKLOG and COMMS
   after it finishes; do not infer completion from the focused numbers above.
 
-## Integration instructions for Opus
+## Integration instructions for the team
 
 Pick the focused repair commit announced READY in COMMS onto
-claude/se5-motion-pkg. It starts at32e25dd and does not replace your core or pull
+team/se5-motion-pkg. It starts at32e25dd and does not replace your core or pull
 in the paused HUD prototype. Your c822b3f documentation can stay. Resolve by
 preserving these contracts, not by reverting to another guessed sign:
 

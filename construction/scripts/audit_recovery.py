@@ -51,12 +51,12 @@ def main():
         if len(body) != item["bytes"] or sha(body) != item["sha256"]:
             raise ValueError(f"Bundle span mismatch: {item['path']}")
         baseline = subprocess.check_output([
-            "git", "show", f"{manifest['claude_baseline_commit']}:{item['path']}"
+            "git", "show", f"{manifest['baseline_commit']}:{item['path']}"
         ], cwd=ROOT)
-        if sha(baseline) != item["claude_recovery_sha256"] or normalized(body) != normalized(baseline):
+        if sha(baseline) != item["recovery_sha256"] or normalized(body) != normalized(baseline):
             raise ValueError(f"Recovered baseline mismatch: {item['path']}")
         current = ROOT / item["path"]
-        if not current.is_file() or sha(current.read_bytes()) != item["claude_recovery_sha256"]:
+        if not current.is_file() or sha(current.read_bytes()) != item["recovery_sha256"]:
             changed.append(item["path"])
     print(f"PASS: {len(manifest['uploads'])} uploads and {len(manifest['extracted_files'])} exported source bodies verified against the recorded Git baseline.")
     print(f"Worktree files changed since that baseline: {len(changed)} (later development is permitted).")

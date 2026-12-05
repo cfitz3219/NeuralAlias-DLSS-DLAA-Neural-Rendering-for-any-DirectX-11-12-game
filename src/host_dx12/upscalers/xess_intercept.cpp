@@ -66,7 +66,7 @@ bool ToDlss(const Observation& o, na::dlss::EvalDesc* out, const char** reason)
     const float scale = (o.exposure_scale > 0.f ? o.exposure_scale : 1.f) * (o.exposure_multiplier > 0.f ? o.exposure_multiplier : 1.f);
     d.exposure_scale = scale;
     d.reset = o.reset;
-    // ARGON-G2-001: the game's chosen XeSS mode fixes the DLSS mode, and the
+    // REVIEW-G2-001: the game's chosen XeSS mode fixes the DLSS mode, and the
     // feature is created at the output size (XeSS states no maximum render
     // size; it is never larger than the output), so dynamic resolution never
     // recreates or resets DLSS.
@@ -187,7 +187,7 @@ Result DetourInit(Context c, const D3D12InitParams* p)
     ++g_stats.contexts_initialized;
     if (ContextInfo* ci = find_or_add(c)) {
         ci->initialized = true;
-        ci->last = Backend::None; // ARGON-G2-006: (re)Init starts fresh DLSS history
+        ci->last = Backend::None; // REVIEW-G2-006: (re)Init starts fresh DLSS history
         ci->flags = p->initFlags;
         ci->quality = p->qualitySetting;
         ci->out_w = p->outputResolution.x;
@@ -291,7 +291,7 @@ Result DetourExecute(Context c, ID3D12GraphicsCommandList* list, const D3D12Exec
         Backend last = Backend::None;
         if (const ContextInfo* ci0 = find(c)) { view_id = ci0->view_id; last = ci0->last; }
         const bool replace = na::settings::EffectsReady() && static_cast<Mode>(g_mode.load(std::memory_order_relaxed)) == Mode::ReplaceWithDlss;
-        lock.unlock(); // ARGON-G2-005: NGX start-up and evaluation run without g_m
+        lock.unlock(); // REVIEW-G2-005: NGX start-up and evaluation run without g_m
         bool replaced = false;
         const char* why = nullptr;
         if (replace) {
@@ -300,13 +300,13 @@ Result DetourExecute(Context c, ID3D12GraphicsCommandList* list, const D3D12Exec
                 d.view_id = view_id;
                 if (last != Backend::Dlss) d.reset = true; // R-304 / G2-006: DLSS did not see the previous frame
                 Microsoft::WRL::ComPtr<ID3D12Device> from_list;
-                ID3D12Device* dev = o.device; // ARGON-G2-002: fall back to the list's device
+                ID3D12Device* dev = o.device; // REVIEW-G2-002: fall back to the list's device
                 if (!dev && list && SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&from_list)))) dev = from_list.Get();
                 if (!ensure_dlss(dev)) why = "DLSS could not start on this device.";
                 else replaced = na::dlss::Evaluate(list, d);
             }
         }
-        // ARGON-G2-005: the backend's lock is never taken under g_m.
+        // REVIEW-G2-005: the backend's lock is never taken under g_m.
         const na::dlss::Stats backend = (replace && !replaced && !why) ? na::dlss::GetStats() : na::dlss::Stats{};
         lock.lock();
         ContextInfo* ci = find(c);

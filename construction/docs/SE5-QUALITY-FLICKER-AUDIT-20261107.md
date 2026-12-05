@@ -1,4 +1,4 @@
-# Sniper Elite 5 Quality: why it still flickers (run p36948, build abb6e12) — for Astra's audit
+# Sniper Elite 5 Quality: why it still flickers (run p36948, build abb6e12) — for the audit
 
 Run: `Documents/NA-se5-results-20261107-063832/status-36948.log` (manifest sourceCommit `abb6e1223f3645ef6bcc4e13e35c79a85c460ff4`), 06:34:48–06:38:23, ~18,000 presents at 67–112 fps, scene 2293×960 → 3440×1440. Quality was on the whole time. Cort reports "random rapid flickering".
 

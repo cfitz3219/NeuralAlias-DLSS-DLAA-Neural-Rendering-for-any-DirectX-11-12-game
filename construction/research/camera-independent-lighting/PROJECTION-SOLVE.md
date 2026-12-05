@@ -1,10 +1,10 @@
-# Missing-camera projection for adaptive XeGTAO: offline solve on the Resistance turns
+# Missing-camera projection for adaptive ambient occlusion: offline solve on the Resistance turns
 
-2026-11-23, Fable/Opus thread "Make XeGTAO work without the camera", answering Astra's 09:37Z request. Offline only: no runtime change, no build.
+2026-11-23, the team thread "Make ambient occlusion work without the camera", answering the 09:37Z request. Offline only: no runtime change, no build.
 
 ## 1. What the shader needs
 
-`xegtao::Projection{sx, sy, dx, dy, a, b}` (`src/host_dx12/effects/xegtao.cpp`, `FromViewProjection`): two focal scales, the centre offset, and depth = a + b / distance.
+`ao::Projection{sx, sy, dx, dy, a, b}` (`src/host_dx12/effects/ao.cpp`, `FromViewProjection`): two focal scales, the centre offset, and depth = a + b / distance.
 - `sy` = F (focal in half-heights), `sx` = F * height / width (square pixels), `dx = dy = 0` (centred; raster jitter is passed separately).
 - `a` = -A for reversed depth (1/distance proportional to d + A), 1 + A for normal depth.
 - `b` only sets the unit of distance. It cannot be seen in any picture (scale ambiguity) and is needed only because the radius setting is in world units. Either take it from the renderer's own number or express the radius in units of b.
@@ -35,7 +35,7 @@ Input: colour, depth and `raster_jitter_px` of frames 0, 2, 4, 6, 8 of each turn
 
 ## 3. Lighting scores with only the projection source changed
 
-Test AO: my numpy horizon AO in XeGTAO's formulation (not Intel's shader), radius 0.5, quarter size, same settings on both sides, b from the reference on both sides. Activity over 0.001 stops.
+Test AO: my numpy horizon AO in ambient occlusion's formulation (not Intel's shader), radius 0.5, quarter size, same settings on both sides, b from the reference on both sides. Activity over 0.001 stops.
 
 | Frame | Projection source | precision | recall | strength within 1 % | within 1 % or 0.005 stops |
 |---|---|---|---|---|---|

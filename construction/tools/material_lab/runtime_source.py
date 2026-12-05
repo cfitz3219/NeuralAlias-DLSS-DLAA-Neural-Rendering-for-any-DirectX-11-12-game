@@ -1,6 +1,6 @@
 """Offline intake of immutable texture-subresources-v1 captures.
 
-Uses Fable's canonical serializer. Capture and material-role qualification remain
+Uses the canonical serializer. Capture and material-role qualification remain
 the runtime owner's job; this module never discovers roles from filenames/colour.
 """
 import io
@@ -28,7 +28,7 @@ def child(folder, name):
 
 
 def load_dump_entry(index_path, content_sha256):
-    """Read Fable's actual 4525b4e index.jsonl + tightly packed DX10 DDS output.
+    """Read the actual 4525b4e index.jsonl + tightly packed DX10 DDS output.
 
     Filename, bind slot and candidate class never stand in for source identity.
     Association/packing is supplied separately in source.json.

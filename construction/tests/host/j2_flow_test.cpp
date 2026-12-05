@@ -522,7 +522,7 @@ int case_pair(test::Device& d, FakeEngine* fake)
     return 0;
 }
 
-// Sol's ground-truth regression (COMMS 6cb1720): still thin posts under the real 8-phase
+// the ground-truth regression (COMMS 6cb1720): still thin posts under the real 8-phase
 // jitter. The scene never moves; only the raster jitter shifts the picture by up to half a
 // pixel each frame. With the stabilised encode the engine sees two identical images and
 // nothing may be accepted or fused; without it, this is exactly Anno's post shimmer. With

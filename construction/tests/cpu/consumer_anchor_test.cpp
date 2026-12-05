@@ -1,6 +1,6 @@
 // P4-0D consumer anchor (insertion_trace.hpp): learn the first actual consumer after
 // the final scene write in one recording, match it in a later recording.
-// CPU-only cases from Astra's matrix (construction/docs/POSTENTRY-PSO-PREPARATION.md):
+// CPU-only cases from the matrix (construction/docs/POSTENTRY-PSO-PREPARATION.md):
 //   variable mid-scene readers, variable final producer, shared consumer PSO,
 //   copy-only consumer, barrier sentinel never a consumer, mode change.
 #include "host_dx12/j2/insertion_trace.hpp"

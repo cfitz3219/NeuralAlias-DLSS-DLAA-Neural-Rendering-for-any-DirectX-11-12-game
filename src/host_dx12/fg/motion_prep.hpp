@@ -4,7 +4,7 @@
 //     -2 %). A pixel with no known neighbour stays zero.
 //  2. For Frame Generation only, vectors shorter than one render pixel become exactly zero. With the motion
 //     read in render pixels (MvecScale = mv_scale, exact-motion test: error 1.5 against 10.3), the near-still
-//     bunker lost fine detail to our sub-pixel flow noise (detail 84.9 % -> 75.8 %, Astra's scorer); the dead
+//     bunker lost fine detail to our sub-pixel flow noise (detail 84.9 % -> 75.8 %, the scorer); the dead
 //     zone restores it (84.7 %) and keeps the turn's gain (slow capture 19.72 against 19.71).
 // Two outputs: `filled` (step 1, for the still-area steadying's motion test, which was tuned on unclipped
 // vectors) and `for_fg` (steps 1 and 2).

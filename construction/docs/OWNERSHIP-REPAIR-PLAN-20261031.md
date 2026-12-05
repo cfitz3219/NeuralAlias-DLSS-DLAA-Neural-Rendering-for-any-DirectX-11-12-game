@@ -1,6 +1,6 @@
 # NeuralAlias ownership repairs — implementation plan for Cort's audit
 
-Revision 1 — 2026-10-31. Author: Astra (Codex).
+Revision 1 — 2026-10-31. Author: the team.
 
 **Current status: review received; Cort authorized only approved/corrected implementation. See revision 2 below for the controlling staged scope.** Original revision-1 proposal follows for provenance. The interrupted implementation turn performed source reads only. No runtime source, build, installer, game file or running game was changed by that turn.
 
@@ -31,7 +31,7 @@ This first milestone repairs ownership. It does not claim completion of every br
 - Broad legacy SL-tag normalization, motion/jitter convention conversion and full enhanced-barrier coverage except the minimal identity observation needed below.
 - More engine quality-setter families, general game-library UI, DX11/Vulkan runtime integration and new extraction algorithms.
 - HDR/composition changes, NR model behavior, sharpening, allocation-pool optimization and cursor repair. The frozen cursor is still a reported issue; this plan does not call it fixed by an ownership change.
-- Opus PR72's FG wording is a separate small change. Do not silently merge its inference of an old interface from a zero maximum.
+- The team PR72's FG wording is a separate small change. Do not silently merge its inference of an old interface from a zero maximum.
 
 The deferred items remain visible, not declared solved by this milestone. Any required identity observation discovered during the design review must be named and bounded before coding it.
 
@@ -63,7 +63,7 @@ The deferred items remain visible, not declared solved by this milestone. Any re
 
 ## 5. Work package O1 — presentation owner consistency
 
-**Owner after audit:** Astra. **Estimate:** about0.5-1working day including regressions.
+**Owner after audit:** The team. **Estimate:** about0.5-1working day including regressions.
 
 ### Defect
 
@@ -80,7 +80,7 @@ Overlay native Present bypasses our presenter for a Streamline-owned base, but G
 
 ### Files and tests
 
-Primary: overlay/overlay.cpp, overlay/boundary_fallback.hpp, overlay/presenter.cpp/.hpp; small sl_boundary association seam if needed, agreed with Opus before edit.
+Primary: overlay/overlay.cpp, overlay/boundary_fallback.hpp, overlay/presenter.cpp/.hpp; small sl_boundary association seam if needed, agreed with the team before edit.
 
 Extend overlay_test and presenter lifecycle fixtures with actual DX12 resources on distinct queues. Test both event orders: SL association before GetBuffer; presenter buffer acquired before SL association. Verify output pixels from the buffer actually acquired, not only Present/draw counters. Include extra native/generated Presents, TEST/retry, resize failure/success, queue replacement, two chains and same-address new generation. Existing WARP and RTX tests must still pass.
 
@@ -88,7 +88,7 @@ Extend overlay_test and presenter lifecycle fixtures with actual DX12 resources 
 
 ## 6. Work package O2 — NR stream ownership and handover
 
-**Owner after audit:** Astra; Opus reviews the identity bridge. **Estimate:** about2-4working days once the bridge below is settled; report a concrete unresolved association instead of guessing.
+**Owner after audit:** The team; the team reviews the identity bridge. **Estimate:** about2-4working days once the bridge below is settled; report a concrete unresolved association instead of guessing.
 
 ### Defect
 
@@ -112,7 +112,7 @@ Proposed binding order:
 2. If native FG consumes a preservation copy, reuse existing copy/submit observation to trace the relevant recorded copy to that same source and submission generation. Observe only the already tracked candidate resources; no whole-scene graph or pixels/descriptor-name heuristic.
 3. Where neither proves a relation, keep the association explicitly unknown. Do not assign a view from 'same device', pointer proximity, latest callback or similar dimensions. Do not enable a new competing route for an image that could already be owned.
 
-**R1 for Opus:** verify whether current hooks/metadata already provide this binding on the supported native paths. If not, specify the minimum extra copy/evaluation/viewport event and exact publication point. Account for asynchronous FG workers, multiple views, reused buffers, current-vs-prior frame and API versions without frame-based tags. We will revise this section before O2 implementation; it is not acceptable to hide the missing bridge behind another global claim.
+**R1 for the team:** verify whether current hooks/metadata already provide this binding on the supported native paths. If not, specify the minimum extra copy/evaluation/viewport event and exact publication point. Account for asynchronous FG workers, multiple views, reused buffers, current-vs-prior frame and API versions without frame-based tags. We will revise this section before O2 implementation; it is not acceptable to hide the missing bridge behind another global claim.
 
 The conservative unknown case is not completion of universal scoping. Acceptance requires independent streams to continue when their independence is proven, and ambiguous ones to state exactly which association is missing. Known-working Ghost source1 must remain available when source2 cannot qualify.
 
@@ -136,7 +136,7 @@ Extend native-FG, SL-consumer/NR queue and frame-delivery fixtures. Require: two
 
 ## 7. Work package O3 — process, preferences and recovery ownership
 
-**Owner after audit:** Astra. **Estimate:** about1-2working days including multi-process tests.
+**Owner after audit:** The team. **Estimate:** about1-2working days including multi-process tests.
 
 ### Defect
 
@@ -153,7 +153,7 @@ Every process loading our host can read/write the same game scope. Any existing 
 - Only the owner may save shared settings or delete its journal on clean exit. Forced termination leaves recovery evidence. A helper exiting cleanly leaves the renderer's journal unchanged. Safe-start overrides remain distinct from the user's saved wishes.
 - On authority acquisition, merge/reload current persisted preferences before writing, while respecting explicit local user edits already queued. A stale bootstrap snapshot must not replace newer choices. Legacy marker files with no live lease still trigger the existing conservative recovery behavior; migration is recorded rather than silently deleting historical failure evidence.
 
-**R2 for Opus:** check qualification/startup ordering against saved SR/model/native-FG requests, especially before first Present. Specify how the existing control worker is awakened and which features remain provisional. Avoid enabling saved effects before recovery is known or leaving a healthy renderer waiting indefinitely. Confirm behavior for two real renderer instances, helper-first and renderer-first startup, and same-exe helpers.
+**R2 for the team:** check qualification/startup ordering against saved SR/model/native-FG requests, especially before first Present. Specify how the existing control worker is awakened and which features remain provisional. Avoid enabling saved effects before recovery is known or leaving a healthy renderer waiting indefinitely. Confirm behavior for two real renderer instances, helper-first and renderer-first startup, and same-exe helpers.
 
 ### Files and acceptance
 
@@ -165,7 +165,7 @@ Extend session_exit_test and settings tests with child processes and barriers/ev
 
 ## 8. Work package O4 — core attachment independent of menu
 
-**Owner after audit:** Astra, shared seams checked with Opus. **Estimate:** about1-2working days; overlaps O1/O3.
+**Owner after audit:** The team, shared seams checked with the team. **Estimate:** about1-2working days; overlaps O1/O3.
 
 - Split the existing overlay::Start responsibilities minimally: core queue/chain/reset/submission attachment remains the existing implementation and is callable without successful ImGui/input setup. Menu/input readiness is a separate result.
 - Host boot must start eligible adapters and the NGX logger even if the menu cannot initialize. Preserve the early factory gate as bounded; log expiration and continue late attachment, rather than calling the absence of early capture success.
@@ -177,9 +177,9 @@ Acceptance: inject menu creation/input failure while actual queue/NGX/adapter ev
 
 ## 9. Coordination and change boundaries
 
-**Astra proposed implementation ownership:** O1-O4, production worktree/PR59, automation and eventual combined package. **Opus requested role now:** read-only design reviewer; no parallel edits or package refresh. Review can recommend a bounded implementation split later, but a new assignment must name exact files and seams before either agent edits shared files.
+**The team proposed implementation ownership:** O1-O4, production worktree/PR59, automation and eventual combined package. **The team requested role now:** read-only design reviewer; no parallel edits or package refresh. Review can recommend a bounded implementation split later, but a new assignment must name exact files and seams before either agent edits shared files.
 
-Preserve Opus's separate FG UI work. Do not silently broaden this into native FG controls/HDR/engine-locator replacement. Do not start implementing a response to every review idea automatically; reconcile the one review into this plan and make substantive scope/design changes visible to Cort.
+Preserve the separate FG UI work. Do not silently broaden this into native FG controls/HDR/engine-locator replacement. Do not start implementing a response to every review idea automatically; reconcile the one review into this plan and make substantive scope/design changes visible to Cort.
 
 Commit independently reviewable increments after meaningful regression success; never overwrite the working Ghost package. No new subagents are proposed. Communication stays in COMMS.
 
@@ -196,7 +196,7 @@ Commit independently reviewable increments after meaningful regression success; 
 
 Estimated combined engineering scope: roughly4-8working days if existing observations resolve R1/R2; extra identity-observation work requires an explicit revised estimate before implementation. This covers ownership, not all remaining installer/engine/convention work. No user attendance during code/automated tests. Plan review and Cort's requested audit happen first.
 
-## 11. Reviewer checklist (Opus)
+## 11. Reviewer checklist
 
 Please respond in COMMS with PLAN-REVIEW, the reviewed plan revision/commit and a verdict: ready for Cort audit, or needs revision. Rank concrete findings and cite code where the proposed contract fails.
 
@@ -222,13 +222,13 @@ No runtime changes are requested from the reviewer during this review. Do not in
 
 ## Review and audit log
 
-- Revision1 authored by Astra; Opus review requested through COMMS. No peer review received at publication.
+- Revision1 authored by the team; the team review requested through COMMS. No peer review received at publication.
 - Cort's audit pending. No implementation approval inferred from elapsed time or lack of a reply.
 
 
 ## Revision 2 — disposition of PLAN-REVIEW 72d3aaf
 
-Cort authorized implementation after the review recorded in COMMS at f3d58d1. That entry is by Claude/Opus, with Fable attribution in its commits. The separately named project-file writeup was not accessible in this checkout/Downloads; no additional approval is inferred from it. The explicit COMMS review controls this revision.
+Cort authorized implementation after the review recorded in COMMS at f3d58d1. That entry is by the team, with the team attribution in its commits. The separately named project-file writeup was not accessible in this checkout/Downloads; no additional approval is inferred from it. The explicit COMMS review controls this revision.
 
 1. **First candidate: O4 + O1 + cursor + FG wording.** Core queue/submission/discovery readiness is separate from optional input/ImGui readiness; independent engine/logger startup continues after a menu failure. Streamline retries unfinished installation groups after acquisition contention, with completed originals preserved and preparation/commit failures terminal. External presentation ownership is observed before new buffer substitution; existing proxy images retain their delivery until successful resize. Failed resize restores exact images/index, and unretired presenter work prevents native resize. Streamline observation never changes its private queue while handing over retained images. No route-table lock spans presenter/COM/consumer calls. Cached GetBuffer access uses a separate short buffer publication lock, avoiding the consumer/presenter lock inversion.
 2. **Cursor is included now.** Balance every ShowCursor increment, including the final visible one; force the menu arrow against competing SetCursor calls while Home is open; forward application cursor requests while closed. This fixes reproducible cursor ownership/count defects. Cort's actual frozen-cursor appearance still requires his live confirmation.
@@ -254,4 +254,4 @@ R2's rendering-evidence ordering is useful, with two corrections for the later O
 
 ### Remaining approved work completed — O3, 2026-10-31
 
-Cort directed completion after the first-stage handoff. O3 now implements the corrected light renderer-qualified per-process journals, one shared writer, helper/read-only behavior, queued preference saving, fresh untouched preferences, recovery-before-saved-effects and clean-exit handling. See OWNERSHIP-STAGE2-20261031.md for exact policy, evidence and failure behavior. A short election/clean-close mutex plus held per-process journal handles are used; no owner UUID, new worker service or elaborate lease/migration framework. Fable closed first-stage review at COMMS c422a03. All unconditional approved ownership work is implemented; O2 remains intentionally unchanged under its unmet R1 condition. No new review cycle or user game run was requested/performed.
+Cort directed completion after the first-stage handoff. O3 now implements the corrected light renderer-qualified per-process journals, one shared writer, helper/read-only behavior, queued preference saving, fresh untouched preferences, recovery-before-saved-effects and clean-exit handling. See OWNERSHIP-STAGE2-20261031.md for exact policy, evidence and failure behavior. A short election/clean-close mutex plus held per-process journal handles are used; no owner UUID, new worker service or elaborate lease/migration framework. The team closed first-stage review at COMMS c422a03. All unconditional approved ownership work is implemented; O2 remains intentionally unchanged under its unmet R1 condition. No new review cycle or user game run was requested/performed.

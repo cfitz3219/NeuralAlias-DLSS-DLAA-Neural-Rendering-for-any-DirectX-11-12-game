@@ -107,7 +107,7 @@ int main(int argc, char** argv)
         CHECK(na::ffx::ToDlss(o, &d, &why) && d.pre_exposure == 1.f);
         o = GoodObservation(); o.context_known = false;
         CHECK(!na::ffx::ToDlss(o, &d, &why) && why && std::strstr(why, "before"));
-        o = GoodObservation(); o.output_state = FFX_API_RESOURCE_STATE_COMMON; // ARGON-G2-003: transitioned, not refused
+        o = GoodObservation(); o.output_state = FFX_API_RESOURCE_STATE_COMMON; // REVIEW-G2-003: transitioned, not refused
         CHECK(na::ffx::ToDlss(o, &d, &why));
         o = GoodObservation(); o.color_state = FFX_API_RESOURCE_STATE_COPY_DEST;
         CHECK(na::ffx::ToDlss(o, &d, &why));
@@ -274,7 +274,7 @@ int main(int argc, char** argv)
             CHECK(fake::last_eval_handle != h_ctx && fake::last_eval_handle != h_ctx2 && dlss_reset() == 1);
             CHECK(destroy(&ctx3, nullptr) == FFX_API_RETURN_OK);
         }
-        // ARGON-G2-005: DLSS evaluation runs without the interceptor's lock, so a
+        // REVIEW-G2-005: DLSS evaluation runs without the interceptor's lock, so a
         // stats read (the menu) from inside it cannot wait on it. With the old
         // locking this self-deadlocks on the same thread.
         {
@@ -285,7 +285,7 @@ int main(int argc, char** argv)
             CHECK(na::ffx::GetStats().replaced == replaced + 1);
             fake::eval_hook = nullptr;
         }
-        // ARGON-G2-003: a COMMON output is transitioned to UAV and back, not refused.
+        // REVIEW-G2-003: a COMMON output is transitioned to UAV and back, not refused.
         {
             const uint64_t replaced = na::ffx::GetStats().replaced, barriers = na::ffx::GetStats().barriers;
             auto u = UpscaleDesc(l.list.Get());
@@ -311,7 +311,7 @@ int main(int argc, char** argv)
                         [&] { destroy_result = destroy(&victim, nullptr); },
                         [] { (void)na::ffx::GetStats(); });
         CHECK(eval_result == FFX_API_RETURN_OK && destroy_result == FFX_API_RETURN_OK);
-        // ARGON-G2-001: dynamic resolution inside the context's maxRenderSize keeps one feature and its history.
+        // REVIEW-G2-001: dynamic resolution inside the context's maxRenderSize keeps one feature and its history.
         {
             const int creates = fake::creates;
             const uint32_t widths[10] = {960, 1000, 1114, 1200, 1280, 1180, 1050, 1280, 990, 1114};

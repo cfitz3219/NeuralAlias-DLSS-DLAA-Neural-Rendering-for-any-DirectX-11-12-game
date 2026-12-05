@@ -4,12 +4,12 @@
 
 Cort reported that the combined build was substantially better, with a few
 remaining flickers and complete Quality dropouts. One flicker was in the menu;
-another may have coincided with XeGTAO settings. Evidence is the saved
+another may have coincided with ambient occlusion settings. Evidence is the saved
 `Documents/NA-se5-results-20261107-170815`, process 2740, source 8503d19.
 
 The old recurring three-on/two-off loop is absent from this run. Only six
 remembered-boundary rescues and five retirements occurred. Preserve abf70fd,
-the viewport-edge repair, and Opus's TOX2 changes.
+the viewport-edge repair, and the TOX2 changes.
 
 Quality reached a 15,189-delivery uninterrupted streak. Its remaining failures
 include 3,269 refusals to append reconstruction after a recording that already
@@ -19,7 +19,7 @@ the interruptions. Last-drawn-image prediction consequently becomes unavailable
 or selects an unsuitable input. The final image cannot be repaired at the end
 of that recording because the HUD/composition has already read it.
 
-This is not evidence that XeGTAO itself disables DLSS. Its slider activity and
+This is not evidence that ambient occlusion itself disables DLSS. Its slider activity and
 the Quality dropouts must not be equated. Neither shader IDs nor game-specific
 resource addresses are used by the repair.
 
@@ -106,18 +106,18 @@ captured interruption causes.
   The optional NR runtime probe and three unsupported 16x MSAA cases skipped.
   This run preceded the final combined rebuild and latest fixture registrations;
   do not describe it as an immutable full-suite run of the final package.
-- Combined 2523220 (including Opus a42171b unchanged): complete Release build;
+- Combined 2523220 (including the team a42171b unchanged): complete Release build;
   all 99 affected tests finished, 96 PASS, 3 unsupported MSAA16 SKIP, 0 FAIL
   (280.30 s), including five real-NVIDIA cases and the new input/camera cases.
 - Final runtime 1ebb7b7d243dac63ffff8bb6759f4a0762a75a66 adds only the cleanup/device
   access completion above. Complete Release build passed, then all five direct
   input-format, camera-gap and stale-boundary regressions passed (16.33 s).
-- `git diff --check` passed. Source is pushed on astra/se5-quality-continuity,
-  PR126 into claude/se5-tox2-gates. No new live-game acceptance is claimed.
+- `git diff --check` passed. Source is pushed on team/se5-quality-continuity,
+  PR126 into team/se5-tox2-gates. No new live-game acceptance is claimed.
 
 ### Package and handoff
 
-Prepared Documents/NA-se5-motion-1ebb7b7 from Opus's a42171b additive installer,
+Prepared Documents/NA-se5-motion-1ebb7b7 from the a42171b additive installer,
 with final runtime 1ebb7b7. DLL SHA256:
 `B3390C50E447E40530BBD576BB8D7290B600A0451C013C70D9962A2DD8404659`.
 All 22 payload hashes and five isolated installer checks passed: additive install,
@@ -127,7 +127,7 @@ Results/Rollback CMDs, now agree on this package. Previous launchers are preserv
 under main local/se5-continuity-20261107/public-cmd-before. Dedicated TOX2/play
 launchers are unchanged. No game installation or launch occurred this turn.
 
-Main COMMS/HANDOFF receipt 61a0a71 gives Opus the complete source/package chain;
+Main COMMS/HANDOFF receipt 61a0a71 gives the team the complete source/package chain;
 installation remains with him. CI was still running when handed off. Prior game
 acceptance of preceding repairs is not acceptance of this new package. The
 package contains this report through the completed automated validation section;

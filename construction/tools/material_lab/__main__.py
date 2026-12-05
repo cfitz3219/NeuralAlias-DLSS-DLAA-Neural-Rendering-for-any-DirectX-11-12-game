@@ -13,7 +13,7 @@ def main():
     demo.add_argument("--texconv", type=Path, required=True)
     demo.add_argument("--size", type=int, default=256)
     demo.add_argument("--strength", type=float, default=1.)
-    demo.add_argument("--baseline-index", type=Path, help="JSON object mapping material ids to Fable's cache directories")
+    demo.add_argument("--baseline-index", type=Path, help="JSON object mapping material ids to the cache directories")
     demo.add_argument("--conventional-index", type=Path, help="Matching conventional-upscale control index")
     compare = sub.add_parser("compare", help="update an existing comparison without regenerating its sources")
     compare.add_argument("--comparison", type=Path, required=True)

@@ -1,10 +1,10 @@
-// Still-area steadying for x2 Frame Generation (Astra, construction/research/fg-wire-shimmer, PR 202, 2026-11-26).
+// Still-area steadying for x2 Frame Generation (construction/research/fg-wire-shimmer, PR 202, 2026-11-26).
 //
 // On the generated world picture, before the HUD paste: where the motion around a pixel is under
 // one display pixel AND the two real HUD-free frames agree on the local brightness pattern, the
 // generated pixel is blended toward the two real frames' linear midpoint. The weight falls to
 // zero as either test fails, so moving edges and changing areas keep the generated picture.
-// Measured by Astra on the bunker cable (capture j2-20261126-023013): broad error 32-96 px from the
+// Measured by the team on the bunker cable (capture j2-20261126-023013): broad error 32-96 px from the
 // cable down ~47 %, 0.171 ms median on an RTX 5070 Ti at 3440x1440; no effect in turns.
 //
 // Conditions (her README): the agreement test assumes linear light. Linear FP16 pictures are read as

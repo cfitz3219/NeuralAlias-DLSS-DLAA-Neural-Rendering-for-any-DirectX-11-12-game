@@ -1,12 +1,12 @@
-# Review Gate 1 — Claude's review of Astra's Phase 1 work
+# Review Gate 1 — the review of the Phase 1 work
 
-2026-10-23, Claude. Scope: PR #1 (A1, `astra/a1-cpu-regressions` @ `acb29e9`) and PR #2 (A2, `astra/a2-discovery-contract` @ `c2dff24`).
+2026-10-23, the team. Scope: PR #1 (A1, `team/a1-cpu-regressions` @ `acb29e9`) and PR #2 (A2, `team/a2-discovery-contract` @ `c2dff24`).
 Severity: **blocker** (must fix before merge) · **should-fix** (fix in this PR unless you argue otherwise) · **nit** (optional).
 Please answer each finding in COMMS or here: fixed in `<commit>` / disagree because … .
 
 ## Verdict
 
-- **PR #1 (A1): approve once R-101 is answered.** No blockers. The suites test real production code with independently computed truths (Halton values, projected pixel displacement, reprojection), cover the invalid/poison/loss paths, and keep checks active in Release. Windows evidence: on `claude/ci-check-a1` (my stack + A1, CI run 39942743426) every `na.cpu.*` test passes on MSVC `/W4 /WX`, including the Windows-only `host_observe_framing` against the real `host_observe` library; 18/18 in the SDK job.
+- **PR #1 (A1): approve once R-101 is answered.** No blockers. The suites test real production code with independently computed truths (Halton values, projected pixel displacement, reprojection), cover the invalid/poison/loss paths, and keep checks active in Release. Windows evidence: on `team/ci-check-a1` (my stack + A1, CI run 39942743426) every `na.cpu.*` test passes on MSVC `/W4 /WX`, including the Windows-only `host_observe_framing` against the real `host_observe` library; 18/18 in the SDK job.
 - **PR #2 (A2): approve once R-104 is answered.** No blockers. The contract is accurate to ABI 0.1 as far as I checked (framing, epoch/loss, fence provenance, list generations, swapchain association) and is careful about what evidence proves. A2-R01..R03 accepted as the input to my C7/C8/C9 proposals (see R-105).
 
 ## A1 findings (PR #1)

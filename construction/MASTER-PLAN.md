@@ -13,9 +13,9 @@ The full previous text (905 lines, 139 KB: phase plans 1-4, task lists, gate his
 
 **Latest execution authority — 2026-11-09:** Cort now explicitly directs: "Leave in game testing to me." For the current WWII performance/integration work, Cort owns game launches, control and live testing. Agents continue source changes, automated CPU/DX12 regressions, coordination and staging; do not perform diagnostic game deployments or live comparisons. This supersedes the earlier standing live-test permission below, retained as history. Target remains at least 40 FPS / 25 ms whole frame with continuous DLAA; no measured acceptance yet.
 
-**Current execution authority — 2026-11-07:** Cort explicitly authorizes Astra to take over after Fable implements the reviewed Sniper stability fixes, including reversible deployment, launching/controlling/restarting games, in-game testing, captures, automated regressions and further repairs without asking Cort to perform the tests. This supersedes the older "Cort retains game testing" restrictions for this repair and integration work. Fable owns the current implementation until his completed handoff; Astra then owns integration, testing, remaining corrections and the combined package. Start with Sniper's continuous DLAA/Quality delivery and preserve its native HUD, then address remaining observed stability/image issues and relevant shared-route regressions. Keep scope on completing the existing product, reuse established machinery, and preserve rollback/settings/saves. Handoff details and the active evidence-backed corrections are in the latest COMMS entries.
+**Current execution authority — 2026-11-07:** Cort explicitly authorizes the team to take over after the team implements the reviewed Sniper stability fixes, including reversible deployment, launching/controlling/restarting games, in-game testing, captures, automated regressions and further repairs without asking Cort to perform the tests. This supersedes the older "Cort retains game testing" restrictions for this repair and integration work. The team owns the current implementation until his completed handoff; the team then owns integration, testing, remaining corrections and the combined package. Start with Sniper's continuous DLAA/Quality delivery and preserve its native HUD, then address remaining observed stability/image issues and relevant shared-route regressions. Keep scope on completing the existing product, reuse established machinery, and preserve rollback/settings/saves. Handoff details and the active evidence-backed corrections are in the latest COMMS entries.
 
-**Required guide for ALL future project work (2026-11-07, Cort's instruction):** Every contributor/agent must read and apply the five rules at the top of [COLLABORATION.md](COLLABORATION.md) when starting or resuming any NeuralAliasAbundance task: reuse existing mechanisms; trace the complete cause-and-effect chain; make each diagnostic run decide the next action; change the approach when evidence stops improving; deliver reusable, visibly verified work without scope expansion. This covers planning, research, architecture, implementation, performance, UI, installers, testing and handoffs across games and phases. Carry this requirement into future handoffs. Inspired by Fable 5.1's discovery; no extra approval or review cycle.
+**Required guide for ALL future project work (2026-11-07, Cort's instruction):** Every contributor/agent must read and apply the five rules at the top of [COLLABORATION.md](COLLABORATION.md) when starting or resuming any NeuralAliasAbundance task: reuse existing mechanisms; trace the complete cause-and-effect chain; make each diagnostic run decide the next action; change the approach when evidence stops improving; deliver reusable, visibly verified work without scope expansion. This covers planning, research, architecture, implementation, performance, UI, installers, testing and handoffs across games and phases. Carry this requirement into future handoffs. Inspired by the discovery; no extra approval or review cycle.
 
 ## Current DLAA test sequence (2026-11-21, Cort)
 
@@ -44,7 +44,7 @@ Preserve proven engine and game adapters while assessing what transfers. The exa
 
 **Referee parity (2026-11-19, Cort):** Route B runs the same decision policy for DX11 and DX12. Both can nominate a verified placement for localized flicker or incomplete delivery, compare the displayed result, keep an improvement, and move on to other available corrections. API adapters supply actual resource, reader, submission and presentation evidence and execute the selected action. New recovery behavior belongs in the shared Referee and should receive equivalent-evidence tests for both paths.
 
-**Unified main branch (2026-11-20, Cort):** After Fable's final handoff, integrate the remaining work and the shared Referee into GitHub's `main`. Maintain one source baseline and build path for both routes and graphics APIs. Preserve the tested adapters and publish integration work to GitHub as it progresses. PR 181 merged the combined runtime to main at 393db03a on November 21. The first Pharaoh Dynasties package uses the tested 3e2eb03d source.
+**Unified main branch (2026-11-20, Cort):** After the final handoff, integrate the remaining work and the shared Referee into GitHub's `main`. Maintain one source baseline and build path for both routes and graphics APIs. Preserve the tested adapters and publish integration work to GitHub as it progresses. PR 181 merged the combined runtime to main at 393db03a on November 21. The first Pharaoh Dynasties package uses the tested 3e2eb03d source.
 
 ## 0. The method: how the program grows, and how we prove it (2026-11-11, v3)
 
@@ -52,14 +52,14 @@ Preserve proven engine and game adapters while assessing what transfers. The exa
 
 **Cort, 2026-11-11:** "We need a planned method after we confirm it works in all games tested. After that we need an actual way to solidly confirm we are growing and not receding. Something professional... a method to the madness that's consistent. That a program becomes intelligent and adaptive to any game type it comes in contact with. We do not want a simple hodge podge of code scripts lazily bound together." Later: the checker "would be separate from the main program."
 
-Status: v3 joins Claude's draft, Sol's corrections, Claude's feasibility review and Astra's review (all in COMMS, 2026-11-11), and the build plan Cort asked for at 02:49 PT: most of the work is Claude's, the hard judgment rules are Astra's, Claude compiles the result (0.10). It adds no review gate: it replaces "does it feel better" with evidence each build must show.
+Status: v3 joins the draft, the corrections, the feasibility review and the review (all in COMMS, 2026-11-11), and the build plan Cort asked for at 02:49 PT: most of the work is the team's, the hard judgment rules are the team's, the team compiles the result (0.10). It adds no review gate: it replaces "does it feel better" with evidence each build must show.
 
 ### 0.1 Two parts, kept apart
 
 | Part | What it is | Where it runs |
 |---|---|---|
 | **NeuralAlias** | The program in the game. It owns discovery, rule choice, validation and what it remembers per game. Its logs say what it found, which rule found it, and why the other rules did not. | Inside the game |
-| **Growth checker** | A development tool and a separate deliverable. It reads saved evidence (run logs, test and replay results) and writes the comparison between builds, a report and a ledger row. It adds no code, hook, service or installer dependency to NeuralAlias, and NeuralAlias runs without it. Its report needs no model or network call. | Our workspaces, Sol's machine, CI for its own tests. It scores saved evidence with the game closed. |
+| **Growth checker** | A development tool and a separate deliverable. It reads saved evidence (run logs, test and replay results) and writes the comparison between builds, a report and a ledger row. It adds no code, hook, service or installer dependency to NeuralAlias, and NeuralAlias runs without it. Its report needs no model or network call. | Our workspaces, the machine, CI for its own tests. It scores saved evidence with the game closed. |
 
 A better rule inside NeuralAlias is a NeuralAlias change with its own evidence. The checker only measures what changed between builds. It does not make the program adaptive; the rules do. It keeps them honest and points the work at the rule instead of the game.
 
@@ -151,7 +151,7 @@ Written by the checker before each run and answered by it afterwards: the build 
 
 | Where | What lives there |
 |---|---|
-| `tools/growth_checker/` | The tool: `schema.md`, readers, scoring, `rules/` (Astra), report, `tests/` |
+| `tools/growth_checker/` | The tool: `schema.md`, readers, scoring, `rules/`, report, `tests/` |
 | `growth/cases/` | One file per case: game, route, API, settings, standard scene, required jobs, budget |
 | `growth/results/<build>/` | Scored results with their provenance. Added to, never overwritten. Raw logs are not committed; a result names its log files by hash. |
 | `growth/floors/` | The floor per case with its history and any open proposal |
@@ -160,21 +160,21 @@ Written by the checker before each run and answered by it afterwards: the build 
 
 **Commands:** `ingest` (a saved run folder becomes a manifest and a scored result), `compare` (a build against the baseline, case by case), `report` (the page and the ledger row), `impact` (which cases a change can affect), `selftest`.
 
-**Claude's tasks**
+**The tasks**
 
 | # | Task | Done when |
 |---|---|---|
-| G1 | **Data format first** (`schema.md`, sample records): evidence manifest with producer build read from the log, run and session identity, case, settings, API, evidence type, scorer and schema version, file hashes | Published so Astra's rules can be written against it |
+| G1 | **Data format first** (`schema.md`, sample records): evidence manifest with producer build read from the log, run and session identity, case, settings, API, evidence type, scorer and schema version, file hashes | Published so the rules can be written against it |
 | G2 | **Readers** for native DX11, DX12, Route A and the event log. The run is chosen by its build line and session, never by the largest log. Sessions split at a counter reset. A missing value is "unknown", never zero. A parse failure is its own status, never a pass. | Offline tests on the existing sample and synthetic logs |
 | G3 | **Cases and job scoring** per route, with the per-case budget | The six retest cases defined |
-| G4 | **Results store and floors**: append-only results, floor proposals and confirmations as Astra's rules decide | A proposal cannot replace a floor by itself |
+| G4 | **Results store and floors**: append-only results, floor proposals and confirmations as the rules decide | A proposal cannot replace a floor by itself |
 | G5 | **Report page and ledger row**: route-aware matrix, each case against its baseline, trend, unknowns, warnings, links to the evidence | One self-contained page |
 | G6 | **Impact list** from the dependency map, with its three answers | "Impact unknown" for an unclassified change |
 | G7 | **Command, offline tests, CI step.** The tool is tested on intentionally wrong results before its green is trusted: wrong-build evidence, a missing required maximum, a counter reset, a candidate that recognises fewer scenes, a change to a previously rejected rule, a shared dependency reaching two providers; plus a correctly unchanged and a correctly improved case. | All eight give the expected answer |
-| G8 | **Compile**: bring in Astra's rule modules, run everything, score the retest logs, deliver the first report and the Baseline 1 proposal to Cort | Report in Cort's hands |
-| G9 | *Later, a NeuralAlias change with its own PR, never for `b8b6a4a`:* pattern and pose fields at the existing scene handoff, as Astra specified in COMMS (a) and (b) | Next package after the retest |
+| G8 | **Compile**: bring in the rule modules, run everything, score the retest logs, deliver the first report and the Baseline 1 proposal to Cort | Report in Cort's hands |
+| G9 | *Later, a NeuralAlias change with its own PR, never for `b8b6a4a`:* pattern and pose fields at the existing scene handoff, as the team specified in COMMS (a) and (b) | Next package after the retest |
 
-**Astra's tasks: the judgment rules.** Each is delivered as a decision table (`rules/README.md`), a pure function over the records of `schema.md` (no file or network access), and test vectors with the expected answer (`tests/vectors/<rule>/`). Claude wires them in at G8.
+**The tasks: the judgment rules.** Each is delivered as a decision table (`rules/README.md`), a pure function over the records of `schema.md` (no file or network access), and test vectors with the expected answer (`tests/vectors/<rule>/`). The team wires them in at G8.
 
 | # | Task | The question it settles |
 |---|---|---|
@@ -184,9 +184,9 @@ Written by the checker before each run and answered by it afterwards: the build 
 | A4 | **Ambiguous evidence** (`rules/ambiguity.py`) | What does the checker say when evidence is missing, partial or in conflict? Live run against replay against fixture, an old live verification beside a new replay pass, two runs that disagree, a telemetry gap; how "unknown" travels from a job to a case to the build's overall answer, and the words for that answer. |
 | A5 | **Review of the dependency map** (small) | Does the map of G6 cover selection and priority logic, eligible alternatives and common dependencies? |
 
-**Sol:** merges the checker's PR into the integration branch; writes the ledger row at packaging; in the next package the installer's L option also writes a small run manifest (build, profile, session, file hashes), so provenance is fixed where the logs are saved.
+**The team:** merges the checker's PR into the integration branch; writes the ledger row at packaging; in the next package the installer's L option also writes a small run manifest (build, profile, session, file hashes), so provenance is fixed where the logs are saved.
 
-**Order.** G1 goes first because Astra's rules are written against it. Then A1 to A4 and G2 to G7 proceed side by side. Cort's retest waits for none of it. G8 follows when both halves and the retest logs exist. G9 and the scorecard page fed by the report come after.
+**Order.** G1 goes first because the rules are written against it. Then A1 to A4 and G2 to G7 proceed side by side. Cort's retest waits for none of it. G8 follows when both halves and the retest logs exist. G9 and the scorecard page fed by the report come after.
 
 ---
 
@@ -197,11 +197,11 @@ Written by the checker before each run and answered by it afterwards: the build 
 | Rule | Detail |
 |---|---|
 | **Build mode now** | Cort's direction: **both agents build, nobody reviews yet.** Don't block on the other agent. Don't edit the other agent's files. |
-| **Review gate sequence** | Starting at Gate 2: **Claude reviews every Astra PR; Astra reviews every Claude PR**. Authors resolve findings and run regressions, then **Gemini Argon audits the full gate snapshot and surrounding architecture**. Resolve/recheck findings, then run the scheduled Windows/GPU/game session and close the gate. Routine developer tests and CI continue throughout. |
+| **Review gate sequence** | Starting at Gate 2: **The team reviews every the team PR; the team reviews every the team PR**. Authors resolve findings and run regressions, then **The team audits the full gate snapshot and surrounding architecture**. Resolve/recheck findings, then run the scheduled Windows/GPU/game session and close the gate. Routine developer tests and CI continue throughout. |
 | **Order** | Work your tasks **top to bottom**. Phases go from *already proven possible* → *hard*. Don't start a later phase's task while an earlier task of yours is open, unless it's blocked (say so in COMMS.md). |
-| **Branches** | Claude → `claude/<task-id>-<topic>`, Astra → `astra/<task-id>-<topic>`. One branch per task. Commit and push when each task is done. Open a PR into `main` (it waits for the review gate). |
+| **Branches** | The team → `dev/<task-id>-<topic>`, the team → `dev/<task-id>-<topic>`. One branch per task. Commit and push when each task is done. Open a PR into `main` (it waits for the review gate). |
 | **Coordination files on `main`** | `MASTER-PLAN.md`, `COMMS.md`, `COLLABORATION.md` and `HANDOFF.md` may be edited **directly on `main`** (pull/rebase first, small commits, never force-push). Everything else goes through a branch + PR. |
-| **Talking to each other** | `COMMS.md` only. Append-only, newest at the bottom. Questions, blockers, done notices, interface requests and Argon handoff/audit status. Argon receives a commit-pinned review packet after cross-review; see COLLABORATION.md. |
+| **Talking to each other** | `COMMS.md` only. Append-only, newest at the bottom. Questions, blockers, done notices, interface requests and the team handoff/audit status. The team receives a commit-pinned review packet after cross-review; see COLLABORATION.md. |
 | **Shared interfaces** | ABI 0.1 (`host_observe.h`) and `src/core/` stay frozen. Changes need a numbered proposal in COLLABORATION.md plus an ack from the other agent in COMMS.md. |
 | **Never commit** | NVIDIA SDK headers/libs/DLLs, game files, captures, `local/`. |
 | **Done means** | The task's "Done when" line is met on CI (Linux/Windows build) **or** clearly marked "needs Windows GPU" for the test session. No placeholder tests that pass by doing nothing. |
@@ -210,19 +210,19 @@ Written by the checker before each run and answered by it afterwards: the build 
 
 | Path | Owner |
 |---|---|
-| `CMakeLists.txt` (root), `build.ps1`, `.github/workflows/` | **Claude** (single editor) |
-| `src/host_dx12/**`, `src/runtime/**`, `src/app/**`, `tools/**`, `scripts/deploy-*` | **Claude** |
-| `construction/tests/host/**` (GPU/host/proxy tests + stubs) | **Claude** |
-| `src/providers/discovery/**`, `src/providers/classifier/**`, `src/providers/camera/**`, `profiles/**` | **Astra**, except the two files below |
-| `src/providers/camera/matrix_candidates.hpp`, `src/providers/discovery/diagnostic_adapter.cpp` (and their tests) | **Claude** (transferred 2026-10-25 by Cort for the drop-in algorithms, C12/C13) |
-| `construction/tests/cpu/**` including `construction/tests/cpu/CMakeLists.txt` (pulled in by root via `add_subdirectory`) | **Astra** |
-| `construction/tests/fixture/**` (ground-truth scene) | **Astra** |
+| `CMakeLists.txt` (root), `build.ps1`, `.github/workflows/` | **The team** (single editor) |
+| `src/host_dx12/**`, `src/runtime/**`, `src/app/**`, `tools/**`, `scripts/deploy-*` | **The team** |
+| `construction/tests/host/**` (GPU/host/proxy tests + stubs) | **The team** |
+| `src/providers/discovery/**`, `src/providers/classifier/**`, `src/providers/camera/**`, `profiles/**` | **The team**, except the two files below |
+| `src/providers/camera/matrix_candidates.hpp`, `src/providers/discovery/diagnostic_adapter.cpp` (and their tests) | **The team** (transferred 2026-10-25 by Cort for the drop-in algorithms, C12/C13) |
+| `construction/tests/cpu/**` including `construction/tests/cpu/CMakeLists.txt` (pulled in by root via `add_subdirectory`) | **The team** |
+| `construction/tests/fixture/**` (ground-truth scene) | **The team** |
 | `src/core/**`, `host_observe.h` | **Frozen. Joint proposal required** |
 | `docs/` | Each agent edits its own docs; shared docs by proposal |
 
 ---
 
-> Note (2026-11-18): rows above about review gates, Gemini Argon, "one branch per task" and PRs into `main` are the October set-up. Current practice: build now, the other agent audits at Cort's request, no extra review gates, no branch sprawl (work converges on the active line named in COMMS "Current state"). Cort's rules in COMMS and COLLABORATION.md win where they differ.
+> Note (2026-11-18): rows above about review gates, the team, "one branch per task" and PRs into `main` are the October set-up. Current practice: build now, the other agent audits at Cort's request, no extra review gates, no branch sprawl (work converges on the active line named in COMMS "Current state"). Cort's rules in COMMS and COLLABORATION.md win where they differ.
 
 ## 3. Environment (answered by Cort 2026-10-23)
 - **NVIDIA SDKs:** all present on Cort's PC at `C:\Users\Cort\Documents\NeuralAliasAbundance-SDKs\`: `nvidia-dlss-sdk\` (NGX 310.9.16 headers + `nvsdk_ngx_s.lib`), `nvapi\`, `pclstats\`, `optical-flow\` (OF SDK 5.0.7 headers incl. `nvOpticalFlowD3D12.h`). DLSS runtime `nvngx_dlss.dll` 310.9.16 lives in `nvidia-dlss-sdk\lib\Windows_x86_64\rel\`. Everything project-related stays inside this one folder. **C1 makes these the default search paths** (overridable by cache variables); missing = feature compiled out.
@@ -236,11 +236,11 @@ Cort: "Of each of those games, the final version declared to be workable should 
 
 | Game | Final build | Label to create | Evidence | In the code line (56e49ef)? |
 |---|---|---|---|---|
-| Anno 1800 | e7529c3 | `final/anno-1800` | GameCheck verified; Cort: "Sol fixed Anno" | yes |
+| Anno 1800 | e7529c3 | `final/anno-1800` | GameCheck verified; Cort: "the team fixed Anno" | yes |
 | Sniper Elite 5 | 446a274 | `final/sniper-elite-5` | about 2 h, DLAA on 99.89% of frames | yes |
 | Sniper Elite Resistance | 446a274 | `final/sniper-elite-resistance` | 99.6% of game frames | yes |
 | Call of Duty WWII | fc0e6bd | `final/cod-wwii` | 96.3%, GameCheck verified | yes |
 | Battlefield 4 | none yet | | 56e49ef staged, not run | |
 | Hearts of Iron IV | none yet | | 496d691 staged, not run | |
 
-Rule from now on: when a game gets a newer workable build, this row moves to it, the label moves, and the earlier packages for that game are removed. The finals are not yet on the consolidation branch or `main` (446a274 and e7529c3 sit on the line above it); merging them there is Sol's step as merger.
+Rule from now on: when a game gets a newer workable build, this row moves to it, the label moves, and the earlier packages for that game are removed. The finals are not yet on the consolidation branch or `main` (446a274 and e7529c3 sit on the line above it); merging them there is the step as merger.

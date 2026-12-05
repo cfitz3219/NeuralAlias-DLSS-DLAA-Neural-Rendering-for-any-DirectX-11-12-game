@@ -46,7 +46,7 @@ void upsample_motion(uint3 id : SV_DispatchThreadID) {
     uint2 src = uint2(min((id.x * sw) / width, sw - 1), min((id.y * sh) / height, sh - 1));
     u_out[id.xy] = t_a[src];
 }
-// Argon audit #2 / C12: 24-bit (R24_UNORM_X8 view) or 16-bit (R16_UNORM view)
+// the team audit #2 / C12: 24-bit (R24_UNORM_X8 view) or 16-bit (R16_UNORM view)
 // depth -> R32F, for the rendered region starting at (src_w, src_h).
 [numthreads(8, 8, 1)]
 void depth_to_r32(uint3 id : SV_DispatchThreadID) {

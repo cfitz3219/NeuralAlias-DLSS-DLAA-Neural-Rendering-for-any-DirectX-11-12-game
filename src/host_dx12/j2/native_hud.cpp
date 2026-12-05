@@ -59,7 +59,7 @@ struct Proxy {
     DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
     uint32_t scene = 0, redirected = 0, forwarded = 0;
     uint32_t depth_draws = 0, blended = 0, covered = 0, world = 0, masks = 0; // of `redirected`: with a depth target / with RT0 blending
-    // H1b (COMMS b07e083 / Astra 16bbca8): an UPSTREAM target is one the game composes the whole
+    // H1b (COMMS b07e083 / the team 16bbca8): an UPSTREAM target is one the game composes the whole
     // picture in (scene composite, then its HUD) before handing it to the back buffer in one
     // full-screen copy or draw. It is learned from structure and then handled exactly like the
     // back buffer: its HUD draws go to the native layers, so the copy carries the scene only.
@@ -74,7 +74,7 @@ struct Proxy {
     bool source_ambiguous = false;
     bool source_copy = false;    // that hand-off was a whole-resource Copy* (a transfer), not a draw (processing)
     // Upstream only: presents in a row whose hand-off did not come from it (current lineage,
-    // Astra 20cddb8 H1b point 3), and paused = its HUD draws stay in it (the original full
+    // the team 20cddb8 H1b point 3), and paused = its HUD draws stay in it (the original full
     // picture is preserved) until the hand-off comes from it again.
     uint32_t lineage_miss = 0;
     bool paused = false;
@@ -1612,7 +1612,7 @@ bool TakeFrame(ID3D12Resource* frame, uint32_t rw, uint32_t rh, uint32_t ow, uin
             if (!dims(g_cand.id, &w, &h, &f)) std::snprintf(g_stats.upstream_why, sizeof g_stats.upstream_why, "candidate gone");
             else if (TypelessOf(f) == DXGI_FORMAT_UNKNOWN || TypelessOf(f) != TypelessOf(p->format))
                 // A format change in the hand-off is a colour transformation, not a copy: laying the
-                // upstream HUD over the final picture would be wrong (Astra 16bbca8 point 4).
+                // upstream HUD over the final picture would be wrong (the team 16bbca8 point 4).
                 std::snprintf(g_stats.upstream_why, sizeof g_stats.upstream_why, "hand-off changes format %u->%u", unsigned(f), unsigned(p->format));
             else {
                 Proxy* slot = nullptr;

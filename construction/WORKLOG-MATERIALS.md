@@ -2,17 +2,17 @@
 
 ## 2026-11-14 Pacific — approved combined plan and first offline candidate
 
-User authorized implementation after Fable's response, then reminded Astra to
-respond in COMMS. Read central COMMS, MASTER-PLAN, CLAUDE, standing collaboration
+User authorized implementation after the response, then reminded the team to
+respond in COMMS. Read central COMMS, MASTER-PLAN, TEAM, standing collaboration
 rules and the proposal. Replied directly on main (39f4020) accepting the split,
 with bounded corrections for source-byte lifetime, observed streamed mip ranges,
-draw counts versus coverage, deferred recordings and GPU retirement. Fable owns
-runtime binding/publication and independent colour-upscale baseline; Astra owns
+draw counts versus coverage, deferred recordings and GPU retirement. The team owns
+runtime binding/publication and independent colour-upscale baseline; the team owns
 coordinated detail, shared cache/record, mip filtering and common comparison.
 
-New branch astra/material-preparation from 2c2e761 preserves shared 502f6bf and
+New branch team/material-preparation from 2c2e761 preserves shared 502f6bf and
 WWII fixes without editing game code. Shared header and manifest contract
-committed/pushed as e8cbd44; COMMS handoff 7ada0cb lets Fable proceed immediately.
+committed/pushed as e8cbd44; COMMS handoff 7ada0cb lets the team proceed immediately.
 No work in his runtime files, new game hook, game-file change or deployment.
 
 Implemented `construction/tools/material_lab`: six original procedural wood/masonry/fabric
@@ -42,7 +42,7 @@ The self-contained WebGL viewer uses the compressed-and-decoded cache, shared
 camera/light, per-map isolation and actual mip levels. Colour is uploaded as
 sRGB so filtering happens in linear light; normal/roughness stay linear. Texture
 caching keys on the complete mip-array identity, not just the top-level image.
-Until Fable supplies his baseline, the middle panel says colour-only control,
+Until the team supplies his baseline, the middle panel says colour-only control,
 not AI. Baseline import verifies content plus source interpretation. Added a
 separate offline reference renderer and six PNG comparisons; inspected oak and
 sandstone visibly. New surface-light response remains present in normal-only
@@ -64,20 +64,20 @@ verified. Source checks and offline decoded-payload renders are the available
 evidence. No user action requested to unblock implementation; static PNGs can
 be inspected independently and the HTML is provided for normal user opening.
 
-Remaining: Fable's plain-upscale candidate, actual source-material census and
+Remaining: The plain-upscale candidate, actual source-material census and
 sampled-binding fixture/game delivery; qualitative choice with Cort. No trained
 generator, atlas handling, arbitrary shader packing, runtime overhead result,
 universal compatibility or completed in-game material enhancement is claimed.
 
-Fable then replied with 7e4c41b/e4c6ca7, having fast-forwarded to shared e8cbd44.
+The team then replied with 7e4c41b/e4c6ca7, having fast-forwarded to shared e8cbd44.
 Answered his source-field question with pushed 4f10137: optional resource format
 and slice provenance, preserving older v1 defaults without rewriting hashed
 recipes. Reviewed his actual texture module and posted COMMS f55ee3e: retain
 reverse identity for old bound versions, mirror original context ownership,
 and hold an explicit reference lease between registry lookup and the real bind.
-Each finding includes a failing sequence and a concrete correction for Fable's
+Each finding includes a failing sequence and a concrete correction for the team's
 owned files. Confirmed API reference ownership in Microsoft's PSSet/Get docs.
-No edits to Fable's module or game deployment. Node's JavaScript syntax check on
+No edits to the module or game deployment. Node's JavaScript syntax check on
 the viewer passes; that does not claim browser/WebGL execution was tested.
 
 ## 2026-11-14 Pacific — blank preview handoff corrected
@@ -106,13 +106,13 @@ of images, not just script syntax. No material math, cache schema, game hooks or
 game installation changed. Interactive WebGL rendering remains separately
 unverified by automation; the user's screenshot was of the unpopulated template.
 
-## 2026-11-14 Pacific — Fable handoff integrated: AI comparison and runtime-source intake
+## 2026-11-14 Pacific — the team handoff integrated: AI comparison and runtime-source intake
 
-Cort said Fable had supplied what was needed. Read central COMMS and pulled the
+Cort said the team had supplied what was needed. Read central COMMS and pulled the
 actual handoffs: e3b220b's Real-ESRGAN/Lanczos indices, abf3394's shared serializer,
 8b7bfbc's Windows narrowing correction and 4525b4e's actual DDS/index source dump.
 Fast-forwarded onto that shared history rather than copying runtime modules.
-No edits to Fable's hooks, producer, loader, or model executable.
+No edits to the hooks, producer, loader, or model executable.
 
 The Lab now compares the actual six Real-ESRGAN x4plus results (1024-square colour)
 with the same 256-square original sources and our coordinated candidate. Added
@@ -131,7 +131,7 @@ larger lighting differences, especially under grazing light. These are synthetic
 examples, not proof of superior real-game quality or a trained neural generator.
 Six panels and the common viewer remain a comparison, not a selected final look.
 
-Added runtime_source.py using Fable's texsub.digest unchanged. It consumes his
+Added runtime_source.py using the texsub.digest unchanged. It consumes his
 actual 4525b4e index.jsonl + DDS format directly and the earlier proposed raw-row
 format for portable fixtures. Both yield the same GPU-content identity and cache
 entry, with source view/range retained. Files are read once for hashing/decoding;
@@ -146,7 +146,7 @@ rows, altered texels, partial views, BGRA/BGRX, invalid layouts, raw-vs-DDS cach
 identity, actual compression and different-resolution trilinear comparisons.
 All 456 embedded images in the six-case generated gallery decode; the script
 passes Node syntax check. C++ shared-vector test first failed MSVC /W4 /WX at
-abf3394, reported to Fable; took his existing 8b7bfbc fix and the same nine cases
+abf3394, reported to the team; took his existing 8b7bfbc fix and the same nine cases
 then passed on Windows. Reported separate malformed-header division/shift issue
 for his owned serializer. Interactive browser execution remains unverified by
 our automation; static reference renders were inspected. No game launch, install,
@@ -155,7 +155,7 @@ SDK/runtime replacement, in-game quality or performance claim.
 ## 2026-11-14 Pacific — five-choice AI comparison delivered
 
 Cort requested all three shortlisted AI models and a direct selector. Claimed
-this offline lane in central COMMS (61454f5), leaving Fable's runtime capture and
+this offline lane in central COMMS (61454f5), leaving the runtime capture and
 loader lane untouched. Based on his 6db3a8d shared history, added an optional
 inference callback to his baseline preparer, a Spandrel model runner, strict
 same-source model catalogue, selector and fixed-light contact sheets. Existing

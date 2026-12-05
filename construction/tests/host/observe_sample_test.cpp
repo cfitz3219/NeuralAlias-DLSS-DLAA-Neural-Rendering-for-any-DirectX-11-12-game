@@ -41,7 +41,7 @@
 //      other queue: no deadlock, and since each re-entry began inside the
 //      other queue's copy window, neither sample is copied (both stay ARMED);
 //      a nested operation after a copy was submitted leaves it READY.
-// Argon Gate 3 (G3-03/06/07):
+// the team Gate 3 (G3-03/06/07):
 //   G3-03: a texture and a shader-visible heap created BEFORE the producers
 //      were installed are registered on first sight (barrier, SetDescriptorHeaps)
 //      and the texture can be sampled;
@@ -672,7 +672,7 @@ int main()
         CHECK(dev->GetDeviceRemovedReason() == S_OK);
     }
 
-    // ---- ASTRA-P3-R8: cross-queue re-entry while both queues hold submission locks ----
+    // ---- P3-R8: cross-queue re-entry while both queues hold submission locks ----
     {
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;

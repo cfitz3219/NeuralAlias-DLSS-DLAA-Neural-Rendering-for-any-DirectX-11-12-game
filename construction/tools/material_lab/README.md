@@ -1,6 +1,6 @@
 # Material Lab: first coordinated-detail candidate
 
-Owner: Astra. Runtime acquisition and binding: Fable. This is the offline M1
+Owner: the team. Runtime acquisition and binding: the team. This is the offline M1
 prototype from the approved material-enhancement plan, not an injected effect.
 
 The preparer uses one deterministic fine-detail field for colour, tangent-space
@@ -42,12 +42,12 @@ Controls: material, moving light, view angle, flat/curved surface, map-isolation
 comparison and distance. All panels use identical light/camera/exposure. The
 distance control selects the prepared mip levels; it does not regenerate maps.
 
-Until Fable supplies his baseline, the middle panel is explicitly **colour-only
+Until the team supplies his baseline, the middle panel is explicitly **colour-only
 control**, using this candidate's colour with the original normal/roughness.
 It is not labelled an AI upscale. Import his baseline with a JSON object:
 
 ```json
-{"oak_boards":"C:/materials/fable-cache/<entry-key>"}
+{"oak_boards":"C:/materials/material-cache/<entry-key>"}
 ```
 
 Then append `--baseline-index path/to/baselines.json` to `demo`. Entries must
@@ -82,7 +82,7 @@ python -m tools.material_lab validate local/material-cache/<entry-key>
 This first candidate accepts periodic power-of-two textures with matching map
 sizes. No atlas, alpha-tested foliage, arbitrary packed maps, automatically
 recognized channel roles or in-game texture identification is claimed. Runtime
-mapping and any channel repacking remain Fable's work. Synthetic sources remain
+mapping and any channel repacking remain the work. Synthetic sources remain
 marked `fixture: true`. Original game files are never modified.
 
 ## Verify
@@ -108,7 +108,7 @@ functional checks, not game compatibility or visual-benefit proof.
 - Rendering uses standard microfacet lighting for comparison. This is not a
   claim that NeuralAlias invented microfacet rendering or AI material generation.
 - No borrowed GPL implementation, model weights or proprietary SDK is included.
-# Fable baseline and runtime capture handoff
+# The team baseline and runtime capture handoff
 
 To update the existing gallery without regenerating any inputs:
 
@@ -125,7 +125,7 @@ footprint; a 1024-pixel colour map does not force 256-pixel normals to mip 2.
 
 For raw runtime-source preparation, see [the shared capture contract](../../docs/MATERIAL-SOURCE-CAPTURE-V1.md).
 The same `prepare` command accepts explicit `runtime_maps` in `source.json`,
-reusing Fable's source digest and retaining the original view/mip identity.
+reusing the source digest and retaining the original view/mip identity.
 
 ## Multiple AI models in the same Lab
 

@@ -1,6 +1,6 @@
 # Render-only resizing across display modes
 
-Cort assigned fullscreen/borderless repair to Astra on2026-11-04 Pacific. Branch astra/fullscreen-sizing starts at Opus0951118. Opus retains motion, selection and HUD integration. This change extends the existing render-small controller/presenter; it introduces no monitor-mode virtualization, executable addresses, alternative renderer or game installation.
+Cort assigned fullscreen/borderless repair to the team on2026-11-04 Pacific. Branch team/fullscreen-sizing starts at commit 0951118. The team retains motion, selection and HUD integration. This change extends the existing render-small controller/presenter; it introduces no monitor-mode virtualization, executable addresses, alternative renderer or game installation.
 
 ## Corrected faults
 
@@ -26,7 +26,7 @@ Focused helper/controller suites and the new DX12 allocation test pass. Full Rel
 
 ## Integration and remaining live qualification
 
-Integrate the focused delta from this branch onto Opus's current I1 branch. It touches native_present size_spoof/size_controller APIs, two narrow overlay integration locations (small_follow_mode and the existing descriptor query in presenter_present), existing sizing fixtures and a new host test. Preserve Opus's newer motion/capture/HUD hunks. Include in the agreed combined package; Astra did not publish a competing installer or change the game.
+Integrate the focused delta from this branch onto the current I1 branch. It touches native_present size_spoof/size_controller APIs, two narrow overlay integration locations (small_follow_mode and the existing descriptor query in presenter_present), existing sizing fixtures and a new host test. Preserve the newer motion/capture/HUD hunks. Include in the agreed combined package; the team did not publish a competing installer or change the game.
 
 Cort retains game testing. The code repairs two reproduced shared sizing defects. Actual Sniper fullscreen/borderless acceptance, physical exclusive-mode transitions, another engine that ignores ordinary WM_SIZE entirely, and final DLSS image quality are not established by the hidden-window fixtures. The offline WndProc also has an early application-state branch; its live condition is not established here. Do not call all exclusive-fullscreen engines universally qualified or substitute allocation success for an actual scene-size/delivery result. The existing controller will continue to report an ignored request if an engine uses another resolution-setting interface.
 

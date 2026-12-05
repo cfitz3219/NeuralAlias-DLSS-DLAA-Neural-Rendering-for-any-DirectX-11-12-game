@@ -30,7 +30,7 @@ def prepare(template, dll, documents, source, commit):
     script = script.replace("Home > Moving-object motion (test)", "Home > Enhancements > DLAA enhancements > Moving-object motion (test)")
     script = script.replace("flicker-diagnostic", "post-entry and flow").replace("flicker diagnostic", "post-entry and flow")
     # Header describes this increment; the historical original remains intact.
-    script = ("# Original6f transaction, post-entry + depth provenance repair + Claude flow/UI/logging.\n"
+    script = ("# Original6f transaction, post-entry + depth provenance repair + the team flow/UI/logging.\n"
               "# Additive installation only; previous logs/settings retained; rollback uses the existing receipt.\n"
               + script[script.index("param("):])
     if "flow_loosen=$($Keep['flow_loosen'])" not in script:
@@ -45,7 +45,7 @@ def prepare(template, dll, documents, source, commit):
     shutil.copy2(source / "construction/docs/SE5-DEPTH-PROVENANCE-20261103.md", package / "DEPTH-REPAIR.md")
     (package / "README.txt").write_text(
         "NeuralAlias SE5 camfix " + commit + "\n"
-        "Original6f + actual post-entry placement + private-completion depth repair + Claude flow/UI/logging.\n"
+        "Original6f + actual post-entry placement + private-completion depth repair + the team flow/UI/logging.\n"
         "Close SE5, run Documents\\NA-se5-camfix-update.cmd, then use the existing NA-se5-play.cmd.\n"
         "Home > Enhancements > DLAA enhancements: moving-object motion, rules, jitter, texture detail.\n"
         "Flow starts ON. Moving-object rules defaults to 50%; 0% restores the original strict gates.\n"
@@ -63,7 +63,7 @@ def prepare(template, dll, documents, source, commit):
         "The usual rollback command restores the installation's original files, rather than selecting a prior build.\n",
         encoding="utf-8")
     manifest = {"source_commit": commit, "base_commit": baseline["source_commit"],
-        "claude_flow_commit": "b033474da3e8e088e8681c1f9ca06a855cdbb53c",
+        "flow_commit": "b033474da3e8e088e8681c1f9ca06a855cdbb53c",
         "payload": [{"name": p.name, "sha256": digest(p)} for p in sorted(package.iterdir())
                     if p.is_file() and p.name != "package.json"]}
     (package / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

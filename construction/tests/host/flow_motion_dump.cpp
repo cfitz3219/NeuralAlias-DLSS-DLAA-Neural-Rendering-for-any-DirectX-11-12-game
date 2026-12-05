@@ -16,7 +16,7 @@
 //                   measures when it runs at the size DLSS gets.
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
-//                   keeps of each block (Astra's plan, COMMS 2026-11-25): the output is folded size, and
+//                   keeps of each block (the plan, COMMS 2026-11-25): the output is folded size, and
 //                   each kept vector should be exactly the whole-picture run's vector at that pixel.
 //   --compare DIR     a whole-picture run's output folder (its motion.raw planes): every frame's kept
 //                   vectors are compared with that run's at the same pixels (bit for bit, and the largest

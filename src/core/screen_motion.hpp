@@ -117,7 +117,7 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 }
 
 // ------------------------------------------------------------------------------------------------
-// A guess only where the picture does not contradict it (Referee, 2026-12-03; Sol's audit of part 15).
+// A guess only where the picture does not contradict it (Referee, 2026-12-03; the audit of part 15).
 //
 // Why. The fit is one camera movement. A side view built from flat layers that scroll at speeds an
 // artist chose is not one. Any two layers are a camera's movement as far as two pictures can tell

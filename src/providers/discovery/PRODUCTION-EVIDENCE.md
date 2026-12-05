@@ -40,8 +40,8 @@ submission. H2 pass ordering alone cannot certify that end-of-submission bytes
 contain no HUD. Acquire an independently retained source version or add an
 explicitly reviewed pass-boundary mechanism; do not relabel final color.
 
-Claude owns the off-by-default read-only host activation/worker integration.
-Astra owns these consumers, fixture accuracy evidence and the Anno report.
+The team owns the off-by-default read-only host activation/worker integration.
+The team owns these consumers, fixture accuracy evidence and the Anno report.
 No game deployment or live activation is part of this checkpoint.
 
 ## Completion path for diagnostic confirmation

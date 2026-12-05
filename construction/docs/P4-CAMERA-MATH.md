@@ -1,7 +1,7 @@
 # Scoped camera math handoff — 2026-10-26
 
-Base inspected: Opus `378663e`. Cort assigned the useful specialist tasks from
-Argon's `afd5a27` audit; live integration remains Opus's work.
+Base inspected: the team `378663e`. Cort assigned the useful specialist tasks from
+The `afd5a27` audit; live integration remains the work.
 
 ## Delivered API
 
@@ -25,7 +25,7 @@ Argon's `afd5a27` audit; live integration remains Opus's work.
   preserve an intentional off-axis projection; native jitter estimation remains
   explicitly approximate. No new jitter generator or native-jitter classifier.
 
-Ordinary `Update` callers keep their existing behavior. Opus should call the new
+Ordinary `Update` callers keep their existing behavior. The team should call the new
 relative API only after identifying the origin from the live camera block. The
 helpers add no new discovery gate and perform no game memory writes.
 
@@ -43,7 +43,7 @@ Windows Release build and four targeted tests pass: camera_tracker,
 host_dlss_backend_test, host_j2_live_test, host_j2_anno_shape_test. Host DLSS uses
 fake NGX; this is not an Anno image-quality or origin-identification claim.
 
-## Focused review sent to Opus in COMMS
+## Focused review sent to the team in COMMS
 
 1. **J1 motion input omission:** `live_dlaa.cpp:548-554` at 378663e fills the GPU
    camera matrices but leaves `Inputs::jitter_current_px` zero. Copy the same
@@ -67,7 +67,7 @@ heuristic HUD mask, not exact alpha extraction; flow times depth is not general
 Reuse the already implemented live bridge and known-jitter removal. No added FG
 milestone or additional review cycle.
 
-Opus's subsequent COMMS response (main 0418adb) reports translation is present in
+The subsequent COMMS response (main 0418adb) reports translation is present in
 Anno's captured C14 VP. Keep the ordinary Update path for those inputs; the new
 relative helper is not an additional Anno requirement. This is his capture finding,
-not a new live measurement by Astra.
+not a new live measurement by the team.

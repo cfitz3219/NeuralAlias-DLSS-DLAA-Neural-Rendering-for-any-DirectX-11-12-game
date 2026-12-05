@@ -1,8 +1,8 @@
 // Native DX11 input provider (WWII 40-50 fps plan, B1). See input_provider.hpp.
 //
-// Ported from the PR #90 DX11 host (src/host_dx11/dx11_host.cpp on claude/project-thread-2b5ysj): the
+// Ported from the PR #90 DX11 host (src/host_dx11/dx11_host.cpp on team/project-thread-2b5ysj): the
 // same hook set and frame model, with that host's own bridge/helper replaced by the SceneCallback, so
-// the existing DX12 backend (Astra's B2 handoff) does the evaluation inside the one program.
+// the existing DX12 backend (the B2 handoff) does the evaluation inside the one program.
 //
 // Hook set (vtable functions of d3d11.dll's own context classes, found on a small private device;
 // hooking the function covers every game context of that class). Immediate and deferred contexts

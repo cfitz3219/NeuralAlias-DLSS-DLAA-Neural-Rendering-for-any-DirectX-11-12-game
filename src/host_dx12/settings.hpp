@@ -205,7 +205,7 @@ struct Settings {
     // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
     std::atomic<uint32_t> fg_model{0};
     std::atomic<uint32_t> fg_target_fps{0};
-    // Route B live x2: Astra's still-area steadying on the generated picture (fg/steady_pass.hpp).
+    // Route B live x2: The still-area steadying on the generated picture (fg/steady_pass.hpp).
     // 1 On (default), 0 Off. Remembered per game under [fg_steady_games] <game key>; applies live.
     std::atomic<uint32_t> fg_steady{1};
     // VARIANT: hudpaste/moves-with-scene (1, default) | hudpaste/screen-fixed (0): x2 places interface that

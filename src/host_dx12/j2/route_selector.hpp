@@ -1,5 +1,5 @@
 #pragma once
-// J2 automatic route selection (COMMS-Continuation step 2, Opus).
+// J2 automatic route selection (COMMS-Continuation step 2, the team).
 //
 // Decides, per selected view, WHERE live DLAA is integrated:
 //   Between   - after the frame's last scene-writing command list, as J2's own list
@@ -16,7 +16,7 @@
 // Present (RouteSelector::OnFrame). Decisions change only at frame boundaries and
 // carry a history generation so output of an old route never feeds a new one.
 //
-// Evidence semantics (Astra's corrections, 2026-10-27):
+// Evidence semantics (the corrections, 2026-10-27):
 //   * native sub-pixel camera jitter is recorded as evidence only, never "TAA";
 //   * "no later scene write after our insertion" is PLACEMENT CONSISTENCY, not proof
 //     that the output reached the presented image: contribution stays UNKNOWN unless
@@ -97,7 +97,7 @@ public:
             if (s.clears_color) {
                 // The image was restarted outside the depth-paired scene pass: the
                 // earlier list's in-list boundary no longer describes the final image
-                // (Astra R2). Ordinary composites into it keep the association.
+                // (R2). Ordinary composites into it keep the association.
                 obs_.boundary_inside_list = false;
                 obs_.inline_signature = 0;
                 obs_.inline_consumer = false;
@@ -181,7 +181,7 @@ public:
         if (o.interceptor && mode_ == RouteMode::Auto) {
             // A supported upscaler handler owns the view: explicit ownership, honoured at
             // once and without heuristic scene discovery or voting, so J2 never runs a
-            // duplicate (Astra R4).
+            // duplicate (R4).
             if (d_.route != Route::Interceptor) set_route(Route::Interceptor, kInterceptorSignature, "upscaler call owns the view");
             d_.state = RouteState::Active;
             d_.matches = d_.observed = 0;
@@ -213,7 +213,7 @@ public:
         // ownership above still takes precedence and cancels the comparison.
         if (mode_ != RouteMode::Auto || comparing_placement) return d_;
 
-        // Positive boundary evidence only (Astra R3): a usable in-list boundary, or a
+        // Positive boundary evidence only (R3): a usable in-list boundary, or a
         // later list that reads the final scene version. No observed consumer is NOT a
         // list boundary (same-list bindless post-processing would be invisible).
         Route proposal = Route::None;
@@ -255,7 +255,7 @@ public:
         if (d_.state == RouteState::Active && contradiction) {
             recent_contradictions_ = 0;
             // A hard contradiction invalidates the active placement: stop executing it
-            // (route none, new history generation) and relearn from scratch (Astra R1).
+            // (route none, new history generation) and relearn from scratch (R1).
             // Already-recorded GPU work keeps its own lifetime in J2's ring.
             set_route(Route::None, 0, "contradiction: the scene was written again after our insertion");
             d_.state = RouteState::Observe;

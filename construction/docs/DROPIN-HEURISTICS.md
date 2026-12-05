@@ -1,6 +1,6 @@
 # Drop-In C++ Heuristics: Battle-Tested Depth, Camera & Pre-HUD Discovery
 
-**Target Audience:** Astra (GPT-6) and Claude (Opus 5.5)  
+**Target Audience:** The team  
 **Mandate from Cort:** Stop inventing academic "all-or-nothing" gates that output zeros in real games. Drop in these exact, battle-tested algorithms (proven across hundreds of DX12 games by *ReShade `generic_depth`*, *UEVR / Geo-11*, and *Special K / Luma*) into `matrix_candidates.hpp` and `diagnostic_adapter.cpp`.
 
 ---
@@ -87,7 +87,7 @@ inline Matrix Multiply(const Matrix& a, const Matrix& b) {
     return out;
 }
 
-// True if A * B == Identity within tolerance (matches Claude's camera.hpp check)
+// True if A * B == Identity within tolerance (matches the camera.hpp check)
 inline bool IsInversePair(const Matrix& a, const Matrix& b, double tol = 1.5e-2) {
     if (!Finite(a) || !Finite(b)) return false;
     for (size_t r = 0; r < 4; ++r) {

@@ -1,4 +1,4 @@
-# Shared S1/S2 helper; root integration is owned by Opus.
+# Shared S1/S2 helper; root integration is owned by the team.
 if(NOT TARGET host_native_present)
   add_library(host_native_present STATIC size_spoof.cpp size_probe.cpp size_controller.cpp input_map.cpp)
   target_include_directories(host_native_present PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../..")

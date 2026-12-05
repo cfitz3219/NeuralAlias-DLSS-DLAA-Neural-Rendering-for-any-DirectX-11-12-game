@@ -1,6 +1,6 @@
 # Same-frame AMD optical flow for Sniper's inline DLAA route
 
-Owner: Astra, at Cort's direction. Fable retains Anno/NVOFA. Reuses Opus aa68134's unmodified AMD shader import and DXC build step, pinned to FidelityFX FSR3 3.0.3 a0632abf1350bb64c098573d84c42f053f053a6e, MIT. No second solver or FidelityFX runtime DLL. Source/license notices remain in third_party/ffx-opticalflow.
+Owner: the team, at Cort's direction. The team retains Anno/NVOFA. Reuses the team aa68134's unmodified AMD shader import and DXC build step, pinned to FidelityFX FSR3 3.0.3 a0632abf1350bb64c098573d84c42f053f053a6e, MIT. No second solver or FidelityFX runtime DLL. Source/license notices remain in third_party/ffx-opticalflow.
 
 ## Data path
 
@@ -29,7 +29,7 @@ Automated evidence includes:
 - Recording lifetime: completed-but-executable slot refused; reset/generation/missing history/cut/abandoned recording cannot become stale history.
 - J2 inline fixture with larger array/mipped scene, resolved depth, fake DLSS runtime: AMD pair submitted before evaluation, original post-processing runs after it, state restored, device survives. This is actual shader orchestration with a stand-in DLSS model, not Sniper visual acceptance.
 
-Cort retains both Sniper live checks: enable Moving-object motion, inspect stationary scenery and moving characters while standing still and panning; compare trails/shimmer, check GPU time and j2compute log, then toggle off/on. No game launch, control or deployment by Astra. Prebuilt reversible test installers are prepared separately using the existing Sniper add-only transaction/manifest and retaining the MIT notice. Native game DLLs are never replaced.
+Cort retains both Sniper live checks: enable Moving-object motion, inspect stationary scenery and moving characters while standing still and panning; compare trails/shimmer, check GPU time and j2compute log, then toggle off/on. No game launch, control or deployment by the team. Prebuilt reversible test installers are prepared separately using the existing Sniper add-only transaction/manifest and retaining the MIT notice. Native game DLLs are never replaced.
 
 References: AMD pinned host schedule sdk/src/components/opticalflow/ffx_opticalflow.cpp and vendored pass entry points; [AMD optical-flow documentation](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/optical-flow/). Fine geometry, transparency, occlusion and block-boundary quality remain estimation limits, not proof that motion is exact for every pixel.
 
@@ -37,7 +37,7 @@ Execution also requires 32/64-lane waves, matching AMD's pinned search shader's 
 
 ## Delivery receipt
 
-Runtime source: `a450adfcb1a54692e0087f16f5b036b59b3f0559`, PR74 stacked on PR73. The integration includes Fable's newer Anno changes through c4a6e44. Anno's NVOFA implementation was preserved from that branch; AMD's encode/accept shader helper is an independently retained snapshot of the existing NeuralAlias helper, not a replacement for Fable's temporal filter. The earlier description of shared helpers does not mean the Anno filter was ported into AMD. Live jitter/edge quality remains part of Cort's game check.
+Runtime source: `a450adfcb1a54692e0087f16f5b036b59b3f0559`, PR74 stacked on PR73. The integration includes the newer Anno changes through c4a6e44. Anno's NVOFA implementation was preserved from that branch; AMD's encode/accept shader helper is an independently retained snapshot of the existing NeuralAlias helper, not a replacement for the temporal filter. The earlier description of shared helpers does not mean the Anno filter was ported into AMD. Live jitter/edge quality remains part of Cort's game check.
 
 Final Release build passed with real local NGX/NVOF and embedded AMD DXIL. The clean, subsequent full CTest run completed in 246.32 seconds: 152 passed, 0 failed, 5 skipped out of 157. Skips: opt-in NR model probe, three unsupported 16x-MSAA cases, optional upscaler jitter fixture. All four AMD/inline tests ran and passed. Earlier runs during integration are not substituted for this final run. Evidence: `local/amd-flow-reference/final-build.log`, `final-tests.log`, `hd-compute-test.log`, and the focused logs in that folder.
 

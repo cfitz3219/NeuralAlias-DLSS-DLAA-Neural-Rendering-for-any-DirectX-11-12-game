@@ -1,6 +1,6 @@
 # NeuralAlias sharpening hybrid audit
 
-This source proposal applies to Fable's glass-menu base `eccacaf1`. It replaces the RCAS weights with the five-point trial's directional luma correction and RGB edge vote. It uses the immediate color cross, four wider samples, two depth gathers, and one output write. DLAA and upscaling pass through the shared host dispatch, including when native DX11 submits sharpening on its D3D12 sidecar.
+This source proposal applies to the glass-menu base `eccacaf1`. It replaces the sharpening weights with the five-point trial's directional luma correction and RGB edge vote. It uses the immediate color cross, four wider samples, two depth gathers, and one output write. DLAA and upscaling pass through the shared host dispatch, including when native DX11 submits sharpening on its D3D12 sidecar.
 
 The host passes the tested 125% detail curve and the existing halo and vibrance settings independently. The controls, saved values, and Referee's reduced-strength path use the existing effective-strength interface. Displayed 75% maps to 141 detail units and 100% maps to 188. The point-clamp sampler is part of the pass's root signature.
 

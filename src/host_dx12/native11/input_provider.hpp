@@ -3,15 +3,15 @@
 // Purpose: a DX11 game renders through its own D3D11 driver (no D3D11On12). This provider watches
 // the game's D3D11 contexts and publishes, per frame, the facts our existing DX12 backend needs:
 // which texture is the scene colour and depth, where the scene ends (the insertion point, before the
-// HUD), and the camera bytes and jitter that belong to that same scene. Astra's B2 handoff copies
+// HUD), and the camera bytes and jitter that belong to that same scene. The B2 handoff copies
 // the named inputs into shared D3D12 resources, evaluates with the existing dlss::EvalDesc / motion /
 // effects path, and writes the result back. One program: this module is selected by the same
 // activation owner as the D3D11On12 route, never installed beside it.
 //
-// Ownership: Opus fills this (D3D11 hooks, frame model reused from the PR #90 frame_model.hpp /
+// Ownership: the team fills this (D3D11 hooks, frame model reused from the PR #90 frame_model.hpp /
 // camera_pick.hpp, which already cover the ReShade depth rule, colour-drawn-with-depth, camera
 // buffer ranking, the "first read after the last scene draw" point, deferred contexts and indirect
-// draws). Astra consumes it (B2) and owns the camera math contract (B3 review).
+// draws). The team consumes it (B2) and owns the camera math contract (B3 review).
 //
 // Threading: the provider calls the consumer on the game's immediate-context thread, inside the
 // game's call, with the immediate context passed in. The consumer records its D3D11 copies/signal

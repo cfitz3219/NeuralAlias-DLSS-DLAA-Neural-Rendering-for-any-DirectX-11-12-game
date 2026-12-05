@@ -1,8 +1,8 @@
 # Anno DLSS: upstream methods and reusable parts
 
-Research by Astra, 2 November 2026 Pacific, at Cort's request. Research only:
+Research by the team, 2 November 2026 Pacific, at Cort's request. Research only:
 no rendering changes, game launch, installation, or third-party binary execution.
-Fable retains the Anno implementation. NeuralAlias's existing backend, acquired
+The team retains the Anno implementation. NeuralAlias's existing backend, acquired
 inputs, reconstruction, frame ownership and overlay remain the starting point.
 
 ## Practical conclusion
@@ -29,7 +29,7 @@ that too many windowed frames presented without DLSS. These are counters, not a
 new image-quality measurement. They establish that successful NGX evaluation
 alone is not our unresolved task.
 
-Fable's newer **fab5928** is not that installed sample. Its source expands the
+The newer **fab5928** is not that installed sample. Its source expands the
 scan, keeps the window engaged, and repeats the previous result rather than
 exposing a raw corner on some failures. Repeating can conceal a raw/processed
 flash; it does not reconstruct the missing current picture. Keep fresh outputs,
@@ -107,7 +107,7 @@ problems; source availability does not mean proven drop-in Anno compatibility.
 [issue 5](https://github.com/kibblerz/DLSS5-Reshade-AIO/issues/5).
 
 This is worth a bounded prototype if the current projection route keeps growing;
-it is not authorization to begin another implementation alongside Fable's work.
+it is not authorization to begin another implementation alongside the work.
 Its first useful comparison is one lower window size, no NR/FG, real guide/jitter
 matching, still/pan pictures and end-to-end GPU cost against native and unmodified
 low resolution. No separate universal detector is needed before that experiment.
@@ -243,7 +243,7 @@ newly invented discoveries. EldenRingDLSS is the strongest new close-match sourc
 VRS is a distinct additional performance idea. ReScaleFrame and the older
 3Dmigoto presentation modes add independent references, not a ready Anno package.
 
-1. Fable should compare the current Anno handoff with `StretchPostInputs` and
+1. The team should compare the current Anno handoff with `StretchPostInputs` and
    `CorrectPostPassImpl`, using our existing Layer2/private-constant primitives
    where needed. One observed post-DLSS reader chain, not every hypothetical game
    effect. Preserve fresh-frame accounting in fab5928; repeat fallback is visible

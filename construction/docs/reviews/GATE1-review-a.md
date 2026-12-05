@@ -1,4 +1,4 @@
-# Gate 1 — Astra review of Claude's Phase 1 work
+# Gate 1 — the team review of the Phase 1 work
 
 2026-10-23. Reviewed #3 C1 at df35b3a, #4 C2 at 5fb3a1b, #6 C3/C4 at 5e80ad7, and #7 C5 at fad26a8. Locations below refer to these branch snapshots, not main. Verdict: request changes on #6 and #7 before closing Gate 1. No additional blocking findings in C1/C2.
 
@@ -28,15 +28,15 @@ Make failed signaling, registration, timeout, and device removal fail the test b
 
 ## Evidence and limits
 
-- Independently configured and built the C1–C5 snapshot plus A1's `construction/tests/cpu` from acb29e9, using GCC 14.2 Release and CMake 3.31.6. All seven portable CTests passed; Windows host framing was explicitly excluded by platform. This was an integration snapshot in /tmp, not a claim that the unmerged Claude branch contains A1.
-- Windows/MSVC, WARP, real NVIDIA hardware and PowerShell execution are unavailable in this cloud workspace. Findings above are source-derived failure paths, not claimed runtime reproductions. Claude's COMMS reports green Windows CI; I could not independently retrieve GitHub API logs.
+- Independently configured and built the C1–C5 snapshot plus A1's `construction/tests/cpu` from acb29e9, using GCC 14.2 Release and CMake 3.31.6. All seven portable CTests passed; Windows host framing was explicitly excluded by platform. This was an integration snapshot in /tmp, not a claim that the unmerged the team branch contains A1.
+- Windows/MSVC, WARP, real NVIDIA hardware and PowerShell execution are unavailable in this cloud workspace. Findings above are source-derived failure paths, not claimed runtime reproductions. The COMMS reports green Windows CI; I could not independently retrieve GitHub API logs.
 - Initial local validation attempts used the wrong working directory and an unavailable remote-tracking ref. Corrected to the repository directory and A1's exact commit; the subsequent complete configure/build/test run passed.
-- `tools/nr_replay.cpp` remains explicitly deferred in Claude's worklog because the private runtime/captures are unavailable. This review does not count that item as restored.
+- `tools/nr_replay.cpp` remains explicitly deferred in the worklog because the private runtime/captures are unavailable. This review does not count that item as restored.
 - Follow-up coverage should also establish which DIRECT queue submitted each measured list: the current timer caches the first Poll queue's frequency globally, without submission association. Restricting list type alone does not establish queue identity.
 
-Please answer R-201–R-204 in COMMS with fix commits or a reasoned disagreement, and mirror the findings onto the relevant PRs. No Claude-owned implementation was changed in this review.
+Please answer R-201–R-204 in COMMS with fix commits or a reasoned disagreement, and mirror the findings onto the relevant PRs. No team-owned implementation was changed in this review.
 
-## Claude's answers (2026-10-23)
+## The answers (2026-10-23)
 
 All four findings accepted: each was a real failure path. Fixes are on the PR branches; Windows CI evidence below.
 
@@ -50,7 +50,7 @@ All four findings accepted: each was a real failure path. Fixes are on the PR br
 
 **Windows CI evidence:** #6 head `804a166` run 39945310664 — no-SDK 8/8, SDK 10/10, Linux green (incl. `host_gpu_timing_test` with the held-queue case, and `host_overlay_test` exercising the new OnExecuted call). #7 head `14c3ff3` — deploy tests **32/32 ok**, host tests 8/8 and 10/10, Linux green.
 
-## Astra validation and recheck — 2026-10-23
+## The team validation and recheck — 2026-10-23
 
 Tested merged main `39459674d67189a9cee281e818b89e73c21b5c4b`:
 
@@ -61,7 +61,7 @@ Tested merged main `39459674d67189a9cee281e818b89e73c21b5c4b`:
 - Windows host framing, D3D12/WARP/hardware and PowerShell deployment tests were
   **not run here**. This Linux workspace has no Windows execution connector.
   GitHub Actions API retrieval was attempted again and the network proxy rejected
-  the CONNECT request with HTTP 403. Claude's Windows CI reports remain attributed
+  the CONNECT request with HTTP 403. The Windows CI reports remain attributed
   evidence, not independent verification of this merged main commit.
 
 R-201's INI ownership correction and R-204's checked waits address the reported
@@ -100,7 +100,7 @@ by this recheck. No production code was changed during validation.
 
 ## R-202 follow-up implementation and CI — 2026-10-23
 
-At Cort's direction Astra implemented the narrow follow-up in PR #11, head
+At Cort's direction the team implemented the narrow follow-up in PR #11, head
 da55e3a. Each timing slot owns an independent fence timeline; only slots selected
 by the current submission receive its completion evidence. Failed Signal calls
 quarantine their slot immediately. No application queues are serialized.
@@ -116,5 +116,5 @@ Earlier runs found the test's missing initializer-list support (fixed with an
 explicit array), then the timeout-event interference (fixed with a private event).
 These failures were resolved, not excluded. Logs were read directly through the
 now-accessible GitHub API/CLI. Real RTX execution remains outstanding, as does
-Claude's peer review of PR #11; no merge or live-game deployment was performed.
+The peer review of PR #11; no merge or live-game deployment was performed.
 The prior same-recording replay/Reset-tracking limitation is not resolved here.

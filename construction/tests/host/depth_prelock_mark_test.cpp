@@ -1,8 +1,8 @@
-// Astra's regression (COMMS 2026-11-02, reproduced on a real DX12 device against db60492):
+// the regression (COMMS 2026-11-02, reproduced on a real DX12 device against db60492):
 // a second thread submitting to the same queue must not mark the known-state store inside
 // the first thread's serialized submission, or the carried depth state is reset
 // (kResetOverlap / overlapped_submissions). Fixed in e8e6b4f by taking the queue lock
-// before capture_submission/known_mark. Test by Astra; committed by Claude.
+// before capture_submission/known_mark. Test by the team; committed by the team.
 #include "test_support.hpp"
 #include <thread>
 #include <atomic>

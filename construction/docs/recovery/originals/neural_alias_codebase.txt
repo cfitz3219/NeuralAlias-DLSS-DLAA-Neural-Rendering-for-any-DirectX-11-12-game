@@ -1,6 +1,6 @@
 ﻿
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\app\main.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\app\main.cpp ---
 
 #include <windows.h>
 #include <d3d12.h>
@@ -43,7 +43,7 @@ int main(int argc,char** argv) {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\app\window.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\app\window.cpp ---
 
 #include <windows.h>
 #include <string>
@@ -118,7 +118,7 @@ int run_window(bool smoke) {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_contract.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_contract.cpp ---
 
 #include "frame_contract.hpp"
 #include <cmath>
@@ -189,7 +189,7 @@ Decision Continuity::observe(const Frame& f, Feature feature, const BackendSuppo
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_contract.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_contract.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -250,7 +250,7 @@ const char* route_name(Route);
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_history.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\frame_history.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -318,7 +318,7 @@ private:
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter.cpp ---
 
 #include "core/motion_arbiter.hpp"
 
@@ -541,7 +541,7 @@ bool Arbitrate(const Tier1Input& t1, const Tier2Input& t2, const Tier3Input& t3,
 } // namespace na::motion
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter.hpp ---
 
 // MotionArbiter â€” the Cascading Priority Motion Pipeline (proposal M-001, rev2
 // after Route B's M-001-REVIEW).
@@ -707,7 +707,7 @@ bool DeriveResidual(const Field2& raw_flow, const Tier2Input& t2,
 } // namespace na::motion
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter_gpu.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter_gpu.cpp ---
 
 #include "core/motion_arbiter_gpu.hpp"
 
@@ -1211,7 +1211,7 @@ Stats Arbiter::DecodeStats(const uint32_t counters[8]) const
 } // namespace na::motion::gpu
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter_gpu.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\motion_arbiter_gpu.hpp ---
 
 // MotionArbiter GPU port (M-001, A34). A D3D12 compute pass that runs the
 // SAME arbitration as the CPU reference in motion_arbiter.cpp, per pixel,
@@ -1323,7 +1323,7 @@ private:
 } // namespace na::motion::gpu
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\temporal_jitter.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\temporal_jitter.hpp ---
 
 #pragma once
 #include <array>
@@ -1362,7 +1362,7 @@ inline std::array<double,16> jitter_projection(const std::array<double,16>& unji
 } // namespace neural_alias
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\upload_cache.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\core\upload_cache.hpp ---
 
 #pragma once
 #include <algorithm>
@@ -1428,7 +1428,7 @@ public:
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe.cpp ---
 
 // H1 observation host: framing, loss accounting, epochs and status â€” the
 // contract frozen as ABI 0.1 (host_observe.h). Producers (D3D12 hooks) attach
@@ -2058,7 +2058,7 @@ int __cdecl na_observe_resync(void)
 } // extern "C"
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe.h ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe.h ---
 
 /*
  * B-002 â€” DX12 host observation ABI. *** FROZEN at ABI 0.1 (2026-09-23) ***
@@ -2587,7 +2587,7 @@ int  __cdecl na_observe_resync(void);
 #endif /* NA_HOST_OBSERVE_H */
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe_internal.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_observe_internal.hpp ---
 
 // Internal producer/testing interface for the H1 observation host.
 // Consumers use ONLY host_observe.h; this header is for the host's own
@@ -2625,7 +2625,7 @@ void TestForceFoundationalOverflow(bool enable);
 } // namespace na::observe_internal
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\settings.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\settings.cpp ---
 
 #include "host_dx12/settings.hpp"
 
@@ -2793,7 +2793,7 @@ uint32_t LastSaveResult() { return g_last_save.load(); }
 } // namespace na::settings
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\settings.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\settings.hpp ---
 
 // Route A runtime settings: the single source the ini, the menu and the NGX
 // override layer all agree on. Every field is a std::atomic so cross-thread
@@ -2904,7 +2904,7 @@ uint32_t LastSaveResult();
 } // namespace na::settings
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply.cpp ---
 
 #include "host_dx12/adapters/tlou1/apply.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
@@ -3175,7 +3175,7 @@ bool InstallApplyForTest(uintptr_t frame, uintptr_t predicate, uintptr_t caller,
 } // namespace na::tlou1
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply.hpp ---
 
 #pragma once
 #include "host_dx12/adapters/tlou1/apply_request.hpp"
@@ -3198,7 +3198,7 @@ ApplyStatus GetApplyStatus();
 } // namespace na::tlou1
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply_request.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\apply_request.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -3250,7 +3250,7 @@ struct ApplyRequest {
 } // namespace na::tlou1
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\present_batch.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\present_batch.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -3275,7 +3275,7 @@ inline uint64_t PresentBatchFrame(const uint8_t* records, size_t size) {
 
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\timing.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\timing.cpp ---
 
 #include "host_dx12/adapters/tlou1/timing.hpp"
 #include "host_dx12/adapters/tlou1/present_batch.hpp"
@@ -3428,7 +3428,7 @@ bool TimingAttached() { return attached.load(std::memory_order_acquire); }
 
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\timing.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\adapters\tlou1\timing.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -3443,7 +3443,7 @@ TimingTrace GetTimingTrace();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\capture\frame_capture.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\capture\frame_capture.cpp ---
 
 #include "host_dx12/capture/frame_capture.hpp"
 
@@ -3738,7 +3738,7 @@ void Shutdown()
 } // namespace na::capture
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\capture\frame_capture.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\capture\frame_capture.hpp ---
 
 // Phase-1 frame capture for the NR design (docs/NR-INSERTION-DESIGN.md).
 //
@@ -3797,7 +3797,7 @@ void Shutdown(); // waits for the writer; releases everything
 } // namespace na::capture
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\color\color_space.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\color\color_space.hpp ---
 
 // A60: one answer to "what kind of picture is in this swap chain?" shared by
 // Neural Rendering, motion analysis, Frame Generation and the presenter.
@@ -3861,7 +3861,7 @@ inline const char* Name(Encoding e)
 } // namespace na::color
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\camera.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\camera.cpp ---
 
 #include "host_dx12/fg/camera.hpp"
 #include <mutex>
@@ -3895,7 +3895,7 @@ uint32_t EvaluationViewport() { return view_id; }
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\camera.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\camera.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -3951,7 +3951,7 @@ uint32_t EvaluationViewport();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\frame_gen.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\frame_gen.cpp ---
 
 #include "host_dx12/fg/frame_gen.hpp"
 
@@ -4593,7 +4593,7 @@ void Shutdown()
 } // namespace na::fg
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\frame_gen.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\frame_gen.hpp ---
 
 // Frame Generation (A59): NVIDIA DLSS Frame Generation (NGX feature 11,
 // "DLSSG") driven by NeuralAlias in a game that never asked for it.
@@ -4725,7 +4725,7 @@ void NotePaused(const char* why);
 } // namespace na::fg
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\preset_profile.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\preset_profile.cpp ---
 
 #include "host_dx12/fg/preset_profile.hpp"
 #include "host_dx12/settings.hpp"
@@ -4862,7 +4862,7 @@ Status GetStatus() { std::lock_guard<std::mutex> lock(mutex); return status; }
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\preset_profile.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\fg\preset_profile.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -4880,7 +4880,7 @@ Status GetStatus();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\variant_registry.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\variant_registry.cpp ---
 
 #include "host_dx12/hooking/variant_registry.hpp"
 
@@ -5395,7 +5395,7 @@ CallScope::~CallScope() { if (t_depth) --t_depth; }
 } // namespace na::hooking::variants
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\variant_registry.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\variant_registry.hpp ---
 
 // A48/A49: implementation-variant registry for COM vtable observation
 // (COLLABORATION.md B-005/B-006 Â§3 as amended; corrections per
@@ -5558,7 +5558,7 @@ struct CallScope {
 } // namespace na::hooking::variants
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\vtable_hook.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\vtable_hook.cpp ---
 
 #include "host_dx12/hooking/vtable_hook.hpp"
 
@@ -5938,7 +5938,7 @@ uint32_t InstalledCount()
 } // namespace na::hooking
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\vtable_hook.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\hooking\vtable_hook.hpp ---
 
 // Shared hooking core for the DX12 observation host and the SL/NGX
 // interception paths (OBSERVATION-API.md). Wraps MinHook with:
@@ -6067,7 +6067,7 @@ uint32_t InstalledCount();
 } // namespace na::hooking
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\game_adapter.h ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\game_adapter.h ---
 
 /* A54: the contract between the shared host bootstrap and a game adapter
  * linked into the same proxy DLL (COLLABORATION.md B-005 Â§2, packaging).
@@ -6109,7 +6109,7 @@ const char* na_adapter_name(void);
 #endif
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\host_boot.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\host_boot.cpp ---
 
 #include "host_dx12/adapters/tlou1/apply.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
@@ -6287,7 +6287,7 @@ Status GetStatus()
 } // namespace na::host
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\host_boot.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\host_boot\host_boot.hpp ---
 
 // A54: shared host bootstrap for proxy DLLs that carry a game adapter
 // (the DXGI proxy for non-Streamline titles such as Anno 1800; the
@@ -6330,7 +6330,7 @@ Status GetStatus();
 } // namespace na::host
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\engine_frames.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\engine_frames.hpp ---
 
 #pragma once
 #include <array>
@@ -6364,7 +6364,7 @@ struct EngineFrames {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\native_audit.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\native_audit.hpp ---
 
 #pragma once
 #include <array>
@@ -6392,7 +6392,7 @@ struct NativeAudit {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\nvidia_latency.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\nvidia_latency.cpp ---
 
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/latency/policy.hpp"
@@ -6624,7 +6624,7 @@ void GeneratedPresent(uint64_t frame, bool end) {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\nvidia_latency.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\nvidia_latency.hpp ---
 
 #pragma once
 #include <d3d12.h>
@@ -6659,7 +6659,7 @@ Stats GetStats();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\pcl_stats.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\pcl_stats.cpp ---
 
 #include "host_dx12/latency/pcl_stats.hpp"
 #include <atomic>
@@ -6710,7 +6710,7 @@ bool Sample(uint64_t frame) {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\pcl_stats.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\pcl_stats.hpp ---
 
 #pragma once
 #include <windows.h>
@@ -6725,7 +6725,7 @@ bool Available();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\policy.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\latency\policy.hpp ---
 
 #pragma once
 #include <algorithm>
@@ -6761,7 +6761,7 @@ struct Samples {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\motion\live_flow.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\motion\live_flow.cpp ---
 
 #include "host_dx12/motion/live_flow.hpp"
 
@@ -7525,7 +7525,7 @@ void Shutdown()
 } // namespace na::motion
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\motion\live_flow.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\motion\live_flow.hpp ---
 
 // A52: live hardware optical flow at Present â€” the Tier-3 raw-flow supplier
 // running inside the game (M-001 pipeline, "not done: live wiring" in A36).
@@ -7620,7 +7620,7 @@ void Shutdown(); // waits for in-flight work (bounded), honours the engine teard
 } // namespace na::motion
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\gpu_timing.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\gpu_timing.cpp ---
 
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 
@@ -7758,7 +7758,7 @@ Stats GetStats()
 } // namespace na::gputime
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\gpu_timing.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\gpu_timing.hpp ---
 
 // GPU cost of the DLSS evaluate, measured in-game (A23): timestamp queries
 // recorded on the game's own command list immediately around the original
@@ -7801,7 +7801,7 @@ void SetEnabled(bool enabled);
 } // namespace na::gputime
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\ngx_observe.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\ngx_observe.cpp ---
 
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 
@@ -8317,7 +8317,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
         EvalParams ep{};
         ReadEvalParams(params, &ep);
         if (watch) {
-            // A66/A67 (Astra R2/R4): every evaluation reaches the monitor. A
+            // A66/A67 (R2/R4): every evaluation reaches the monitor. A
             // failed call or unreadable parameters is an observation of the
             // feature that breaks the streak; it is never skipped.
             confirm::EvalObs obs{};
@@ -9325,7 +9325,7 @@ void StopLogger()
 } // namespace na::ngx
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\ngx_observe.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\ngx_observe.hpp ---
 
 // NGX-layer observation for Route A (OBSERVATION-API.md).
 //
@@ -9376,7 +9376,7 @@ struct EvalParams {
     uint32_t perf_quality;   // PerfQualityValue at create; 0xFFFFFFFF unknown
     uint32_t create_flags;   // DLSS.Feature.Create.Flags; 0xFFFFFFFF unknown
     uint32_t overridden;     // 1 = host overrides were applied to this call
-    // A67 (Astra R4): subrect origins per input; 0xFFFFFFFF unknown. Coverage
+    // A67 (R4): subrect origins per input; 0xFFFFFFFF unknown. Coverage
     // of a resource is base + size, not size alone.
     uint32_t color_base_x, color_base_y, depth_base_x, depth_base_y;
     uint32_t mv_base_x, mv_base_y, out_base_x, out_base_y;
@@ -9451,7 +9451,7 @@ struct Stats {
     uint64_t create_records;
 };
 
-// A66/A67 (Astra's A65/A66 reviews): request-scoped render-size confirmation.
+// A66/A67 (the A65/A66 reviews): request-scoped render-size confirmation.
 // Arm pins the requested size BEFORE the window is touched, so a creation the
 // game performs from inside the resize is observed; MarkSizeConfirmationRestored
 // sets the boundary after which evaluations count. The evaluate detour then
@@ -9513,7 +9513,7 @@ struct CreateRecord {
 // returns the count. Keeps the last 16.
 uint32_t GetCreateRecords(uint64_t after_seq, CreateRecord* out, uint32_t capacity);
 
-// A71 (Astra A70 response: "follow the job producer path"): the game's calls
+// A71 (A70 response: "follow the job producer path"): the game's calls
 // at the Streamline boundary that carry its DLSS settings â€” the proxy's typed
 // wrappers for slSetFeatureConstants (kind 1) and slGetFeatureSettings
 // (kind 2) record them here. These run on the thread that applies the
@@ -9608,9 +9608,9 @@ void StopLogger();
 } // namespace na::ngx
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\size_confirm.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\ngx_observe\size_confirm.hpp ---
 
-// A66/A67 (Astra's A65 and A66 reviews): request-scoped render-size confirmation.
+// A66/A67 (the A65 and A66 reviews): request-scoped render-size confirmation.
 //
 // One "Apply changes" request pins the requested render size immutably at
 // admission, BEFORE the window is touched, so a DLSS creation the game
@@ -9635,7 +9635,7 @@ void StopLogger();
 
 namespace na::ngx::confirm {
 
-// A66 (Astra's A65 review, R2): scalar input checks for one evaluation.
+// A66 (the A65 review, R2): scalar input checks for one evaluation.
 // `missing` is the "never provided" sentinel ReadEvalParams leaves in place
 // (1e38f). Jitter must be present, finite and within one pixel; the motion
 // scale must be present, finite and non-zero on both axes. std::isfinite
@@ -9650,7 +9650,7 @@ inline bool ScalarInputsCoherent(float jitter_x, float jitter_y, float mv_scale_
            mv_scale_x != 0.f && mv_scale_y != 0.f;
 }
 
-// A68 (Astra's A67 review, 2): subrect coverage in 64-bit on both axes, so a
+// A68 (the A67 review, 2): subrect coverage in 64-bit on both axes, so a
 // malformed base near 2^32 cannot wrap into a passing value. Unknown base
 // (0xFFFFFFFF) or a missing resource is NOT coverage.
 inline bool CoversSubrect(uint64_t res_w, uint64_t res_h, uint32_t bx, uint32_t by, uint32_t w, uint32_t h)
@@ -9659,7 +9659,7 @@ inline bool CoversSubrect(uint64_t res_w, uint64_t res_h, uint32_t bx, uint32_t 
     return res_w >= static_cast<uint64_t>(bx) + w && res_h >= static_cast<uint64_t>(by) + h;
 }
 
-// A68 (Astra's A67 review, 1): creation flags bound to the feature they were
+// A68 (the A67 review, 1): creation flags bound to the feature they were
 // created with, keyed by the handle the game uses, so a feature created
 // between two evaluations cannot change the MVLowRes reading of another.
 // Bounded (8 live features); a re-created handle value overwrites its entry.
@@ -9878,7 +9878,7 @@ private:
 } // namespace na::ngx::confirm
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nr\nr_pass.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nr\nr_pass.cpp ---
 
 #include "host_dx12/nr/nr_pass.hpp"
 
@@ -10905,7 +10905,7 @@ void Shutdown()
 } // namespace na::nr
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nr\nr_pass.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nr\nr_pass.hpp ---
 
 // Live Neural Rendering pass (phase 3 of docs/NR-INSERTION-DESIGN.md, A30).
 //
@@ -10998,7 +10998,7 @@ void Shutdown(); // releases the feature and all resources (game exit / tests)
 } // namespace na::nr
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\flow_expand.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\flow_expand.cpp ---
 
 #include "host_dx12/nvof/flow_expand.hpp"
 
@@ -11208,7 +11208,7 @@ bool FlowExpand::dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* grid_
 } // namespace na::nvof
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\flow_expand.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\flow_expand.hpp ---
 
 // Expands the NVOFA output grid (R16G16_SINT, S10.5 fixed point, one vector
 // per gridÃ—grid block; NVOFA-specific decode Ã·32) into the MotionArbiter's
@@ -11292,7 +11292,7 @@ private:
 } // namespace na::nvof
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\nvof_flow.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\nvof_flow.cpp ---
 
 #include "host_dx12/nvof/nvof_flow.hpp"
 
@@ -11561,7 +11561,7 @@ bool Flow::Shutdown()
 } // namespace na::nvof
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\nvof_flow.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\nvof\nvof_flow.hpp ---
 
 // NVIDIA hardware optical flow (NVOFA) through the driver's nvofapi64.dll â€”
 // the Route A Tier-3 raw-flow supplier for the MotionArbiter (M-001).
@@ -11660,7 +11660,7 @@ private:
 } // namespace na::nvof
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\freeze_watchdog.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\freeze_watchdog.cpp ---
 
 #include "host_dx12/overlay/freeze_watchdog.hpp"
 
@@ -11810,7 +11810,7 @@ bool Watchdog::Check(uint64_t game_presents, uint64_t now_ms)
 } // namespace na::freeze
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\freeze_watchdog.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\freeze_watchdog.hpp ---
 
 // A69: freeze watchdog. Session 12 (2026-09-26) froze about five seconds
 // after Frame Generation started generating in The Last of Us Part I: the
@@ -11887,7 +11887,7 @@ private:
 } // namespace na::freeze
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\menu.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\menu.cpp ---
 
 #include "host_dx12/overlay/menu.hpp"
 
@@ -12015,7 +12015,7 @@ void DrawSections(bool enabled)
 } // namespace na::menu
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\menu.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\menu.hpp ---
 
 // NeuralAlias menu framework: the in-game menu is four pages (Picture,
 // Enhancements, Preferences, Details & support) whose content comes from
@@ -12083,14 +12083,14 @@ void DrawSections(bool enabled);
 } // namespace na::menu
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\na_style.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\na_style.hpp ---
 
 // NeuralAlias UI style â€” the single shared implementation of docs/UI-STYLE.md.
 // Both routes call na::ui::ApplyStyle() / LoadFonts() and the widget helpers;
 // do not fork per route. Header-only so Route B can include it without
 // linking Route A code.
 //
-// A30 direction (Astra's redesign, approved by the user): quiet dark
+// A30 direction (the redesign, approved by the user): quiet dark
 // surfaces, readable type, generous spacing, one restrained blue selection
 // accent. Premium through alignment and clarity; no glass, charts, gradients
 // or a coding-tool look. One logo, in the title bar. Every metric derives
@@ -12706,7 +12706,7 @@ inline bool TitleBar(const char* game_name)
 } // namespace na::ui
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\overlay.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\overlay.cpp ---
 
 #include "host_dx12/adapters/tlou1/timing.hpp"
 #include "host_dx12/adapters/tlou1/apply.hpp"
@@ -13735,7 +13735,7 @@ bool ensure_buffers_locked(IDXGISwapChain* sc)
         }
     }
     g_state.format = desc.BufferDesc.Format;
-    // A71 (Astra B-007): back buffers are NOT retained here. A cached buffer
+    // A71 (the team B-007): back buffers are NOT retained here. A cached buffer
     // reference keeps the swap chain alive past the game's last Release and
     // makes its replacement chain for the same window fail (E_ACCESSDENIED).
     // acquire_back_buffer_locked fetches the current buffer for one frame.
@@ -13762,7 +13762,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
         // A78: a replacement chain for the same window (on_chain_gone cleared
         // the slot) must be adopted here; the early return never did, so
         // resizes and later chain deaths went unnoticed and the buffer
-        // bookkeeping (format, heap, frame count) stayed stale (Astra's
+        // bookkeeping (format, heap, frame count) stayed stale (the team's
         // lifecycle matrix: menu open across replacement removed the device).
         const DXGI_FORMAT before = g_state.format;
         const size_t frames_before = g_state.frames.size();
@@ -14484,7 +14484,7 @@ HRESULT STDMETHODCALLTYPE DetourSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_S
     if (SUCCEEDED(hr) && sc != g_state.dummy_swapchain_identity) g_color_space.store(static_cast<int>(cs), std::memory_order_release);
     return hr;
 }
-// A71 (Astra B-007): a chain the game let go of. Forget it at once so the
+// A71 (the team B-007): a chain the game let go of. Forget it at once so the
 // next Present (from a replacement chain on the same window) initialises
 // immediately instead of after the 2 s silence rule.
 void on_chain_gone(IDXGISwapChain* sc)
@@ -14909,7 +14909,7 @@ int SwapChainColorSpace() { return g_color_space.load(std::memory_order_acquire)
 } // namespace na::overlay
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\overlay.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\overlay.hpp ---
 
 // In-game DX12 overlay (Dear ImGui) for NeuralAlias, toggled with Home.
 //
@@ -14980,7 +14980,7 @@ Stats GetStats();
 
 void SetOpen(bool open);
 
-// A63 experiment (Astra's request): ask the game to rebuild its picture
+// A63 experiment (the request): ask the game to rebuild its picture
 // pipeline by nudging its window size by one pixel and back a few frames
 // later. Engines re-create their render targets on a size change and most
 // re-query DLSS's optimal settings then, at which point NeuralAlias's chosen
@@ -14998,7 +14998,7 @@ void SetOpen(bool open);
 // rejected, not merged); once the window is back a new request supersedes
 // the previous confirmation.
 bool RequestPictureRebuild(uint32_t render_w, uint32_t render_h);
-// A64 (Astra's A63 review): every step is checked and the restoration runs
+// A64 (the A63 review): every step is checked and the restoration runs
 // on a window timer (a message, not a frame), so a game that stops
 // presenting while resized is still put back; a failed step ends in `Failed`
 // with a plain reason, never in a pending state.
@@ -15074,7 +15074,7 @@ int SwapChainColorSpace();
 } // namespace na::overlay
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\presenter.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\presenter.cpp ---
 
 #include "host_dx12/overlay/presenter.hpp"
 
@@ -15370,7 +15370,7 @@ bool ensure_ready_locked(Chain& c)
             c.desc.BufferDesc.Format,c.desc.Flags,masks.data(),queues.data());
         c.queues_bound=SUCCEEDED(hr);
     }
-    // A71 (Astra B-007): the real back buffers are NOT retained. DXGI keeps a
+    // A71 (the team B-007): the real back buffers are NOT retained. DXGI keeps a
     // swap chain alive while any of its buffers is referenced, so a cached
     // buffer made the game's last Release leave the chain in place and the
     // next CreateSwapChainForHwnd on the same window fail (E_ACCESSDENIED).
@@ -16170,7 +16170,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
 }
 } // namespace
 
-// A71 (Astra B-007): how many references THIS module holds on the chain
+// A71 (the team B-007): how many references THIS module holds on the chain
 // object itself: one (`sc3`) once the presenter is set up on it, else none.
 // No back buffer is retained (see ensure_ready_locked), so when the game's
 // Release leaves exactly this many, only NeuralAlias keeps the chain alive.
@@ -16266,7 +16266,7 @@ bool Shutdown(uint32_t timeout_ms)
 } // namespace na::present
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\presenter.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\presenter.hpp ---
 
 // Presenter (A59): NeuralAlias owns the game's swap chain so it can show
 // more pictures than the game renders (Frame Generation).
@@ -16407,7 +16407,7 @@ bool OwnsQueue(ID3D12CommandQueue* queue);
 // exit within the timeout (state retained; call again).
 bool Shutdown(uint32_t timeout_ms = 5000);
 
-// A71 (Astra B-007, same-window swap-chain replacement): the presenter never
+// A71 (the team B-007, same-window swap-chain replacement): the presenter never
 // retains the real back buffers and holds exactly one reference on a chain
 // it is set up on (`HeldReferences` = 1; 0 otherwise). The overlay's Release
 // detour compares the count the game's Release left with this value and, when
@@ -16436,7 +16436,7 @@ void SetWorkerGateForTest(HANDLE entered, HANDLE resume);
 } // namespace na::present
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\route_a_panel.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\route_a_panel.cpp ---
 
 #include "host_dx12/adapters/tlou1/apply.hpp"
 // Route A menu content (A30 redesign): the Picture page (status, master
@@ -16875,7 +16875,7 @@ void DrawFrameGenerationRow()
         time_t tt = static_cast<time_t>(frozen);
         struct tm lt{};
         localtime_s(&lt, &tt);
-        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for Claude (status log and a dump file). Switch it on again only if asked to.",
+        snprintf(buf, sizeof(buf), "Frame Generation was switched off after the game froze on %04d-%02d-%02d at %02d:%02d. The freeze was recorded for the team (status log and a dump file). Switch it on again only if asked to.",
                  lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday, lt.tm_hour, lt.tm_min);
         StatusLine(2, buf);
     }
@@ -17052,7 +17052,7 @@ void RegisterRouteAMenu()
 } // namespace na::overlay
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\route_a_panel.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\overlay\route_a_panel.hpp ---
 
 #pragma once
 
@@ -17063,7 +17063,7 @@ void RegisterRouteAMenu();
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\sl_proxy\sl_proxy.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\sl_proxy\sl_proxy.cpp ---
 
 #include "host_dx12/fg/camera.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
@@ -17337,7 +17337,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\sl_proxy\sl_proxy_exports.inl ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\host_dx12\sl_proxy\sl_proxy_exports.inl ---
 
 // Generated by construction/scripts/generate-sl-proxy-def.ps1 from sl.interposer.dll 1.4.7.0 (TLOU I) + 2.7.2.0 (TLOU II) (union)
 // 267 forwarded exports as linker /export pragmas (PE forwarders).
@@ -17614,7 +17614,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
 #pragma comment(linker, "/export:vkWaitSemaphores=sl_interposer_real.vkWaitSemaphores")
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\runtime\dxgi_proxy.cpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\runtime\dxgi_proxy.cpp ---
 
 #include <windows.h>
 #include <atomic>
@@ -17700,7 +17700,7 @@ BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID) {
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\runtime\proxy_api.hpp ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\src\runtime\proxy_api.hpp ---
 
 #pragma once
 #include <cstdint>
@@ -17711,7 +17711,7 @@ using QueryProxyStatus=int(__cdecl*)(ProxyStatus*);
 }
 
 
-// --- FILE: C:\Users\cortf\Documents\Codex\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\shaders\reference_scene.hlsl ---
+// --- FILE: C:\Users\cortf\Documents\workspace\2026-09-21\we-re-starting-a-reusable-dx11\.worktrees\route-a\outputs\NeuralAliasAbundance\shaders\reference_scene.hlsl ---
 
 // Controlled layered scene, not an engine adapter. Motion is previous-current
 // in render pixels, excluding jitter. Depth is normalized forward Z.

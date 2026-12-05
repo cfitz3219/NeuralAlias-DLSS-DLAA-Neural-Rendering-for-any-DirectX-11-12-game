@@ -1,7 +1,7 @@
-// Display-independent scene route, presentation half (COMMS 2026-11-06, Sol's split).
+// Display-independent scene route, presentation half (COMMS 2026-11-06, the split).
 // The game NEVER resizes its source buffers and ignores window notifications: its back
 // buffers stay full size in every window mode. The reduced scene is reconstructed by J2
-// into the game's full-size scene colour before Present (Sol's lane). This test proves the
+// into the game's full-size scene colour before Present (the lane). This test proves the
 // presenter's half of that contract with real DX12 swap chains on WARP:
 //   - the full-size picture the game hands to Present reaches the real back buffer
 //     byte-for-byte (no stretch, crop, shift, clamp or older picture copied over it);

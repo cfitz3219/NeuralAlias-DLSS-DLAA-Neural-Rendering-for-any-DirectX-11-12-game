@@ -71,7 +71,7 @@ O PSRead(V v){float s=layer.Load(int3(v.p.xy,0));O o;o.a=o.b=float4(abs(s-v.p.z)
     pd.PS={ps_read->GetBufferPointer(),ps_read->GetBufferSize()};pd.NumRenderTargets=2;pd.RTVFormats[0]=pd.RTVFormats[1]=F4;
     pd.DepthStencilState.DepthEnable=FALSE;pd.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
     REQUIRE(SUCCEEDED(dev->CreateGraphicsPipelineState(&pd,IID_PPV_ARGS(&read))));
-    // Astra's stationary source (2026-11-26): the layer drawn with no depth bound and the test off, so it keeps the
+    // the stationary source (2026-11-26): the layer drawn with no depth bound and the test off, so it keeps the
     // game's grid while a sample is live.
     test::ComPtr<ID3D12PipelineState> write_still;
     {
@@ -216,9 +216,9 @@ O PSRead(V v){float s=layer.Load(int3(v.p.xy,0));O o;o.a=o.b=float4(abs(s-v.p.z)
                 (unsigned long long)stats.left.rule_off,(unsigned long long)stats.left.after_handover);
     CHECK(stats.overlays&&stats.overlay_moved>=1);
 
-    // VARIANT: jitter/stationary-source-readers (Astra's reproducer): the layer drawn on the game's grid while the
+    // VARIANT: jitter/stationary-source-readers (the reproducer): the layer drawn on the game's grid while the
     // sample is live. Its readers, of the layer itself and of its exact copy, keep the game's grid at both of the
-    // samples Three Kingdoms failed on; moved they read the wrong texel (0.0 in Astra's fixture).
+    // samples Three Kingdoms failed on; moved they read the wrong texel (0.0 in the fixture).
     for(const auto& off:{std::pair{.323165f,-.452396f},std::pair{-.470734f,.419042f}}){
         static uint32_t f=5;na::observe::SetSceneViewportJitter(f++,off.first,off.second);
         l.Reset();

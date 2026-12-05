@@ -71,7 +71,7 @@ int main()
         CHECK(patch("RenderScale = 1.000000\n", 0.666667, &n, nullptr, true) == "RenderScale = 0.666668\n" && n == 1);
         CHECK(patch("ScreenPercentage=100\n", 0.5, &n, nullptr, true) == "ScreenPercentage= 50\n" && n == 1);
     }
-    // Tag status is reported per rewritten entry (Astra 2026-11-01): a short field is rewritten
+    // Tag status is reported per rewritten entry (the team 2026-11-01): a short field is rewritten
     // but NOT marked, so live discovery must not start from it.
     {
         PatchInfo info;

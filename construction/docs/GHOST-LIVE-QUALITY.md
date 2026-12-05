@@ -1,6 +1,6 @@
 # Ghost of Tsushima: live DLSS quality Apply
 
-2026-10-31, Astra. Cort requires live mode changes from NeuralAlias, with no restart or trip to the game menu. This implements a focused engine adapter, not a universal per-game claim. No game was launched, controlled or modified during this work. Live acceptance remains Cort's.
+2026-10-31, the team. Cort requires live mode changes from NeuralAlias, with no restart or trip to the game menu. This implements a focused engine adapter, not a universal per-game claim. No game was launched, controlled or modified during this work. Live acceptance remains Cort's.
 
 ## Evidence from the installed executable
 
@@ -40,4 +40,4 @@ Scope: this tolerates link/address changes, unrelated executable changes and ASL
 
 Verification: full Release build PASS; same CPU/host/DX12 regression selection plus locator:55PASS,1optional actual-modelSKIP (56 selected),12.31s. Dedicated locator fixtures cover relocated functions/table/strings, changed direct-call displacements, ASLR, schema disagreement, wrong/duplicate class tables, changed instructions, duplicate functions, invalid targets and bounded decoding. Final additional independently moved-string case plus existing Apply regression:2/2PASS. Test fixtures contain synthetic instructions, not copied game functions. The optional read-only file-inspection mode maps PE sections into a byte vector without LoadLibrary or executing anything; it resolves the installed Ghost request421c00/dispatcher422760/caller42596f, matching the independent earlier trace.
 
-Receipts: root local/ghost-live-quality-20261031/locator-build.log and locator-regressions.log. Code is prepared for integration with Opus's mode-layers changes; no game launch/control/deployment and no updater change in this increment. Live acceptance remains Cort's.
+Receipts: root local/ghost-live-quality-20261031/locator-build.log and locator-regressions.log. Code is prepared for integration with the mode-layers changes; no game launch/control/deployment and no updater change in this increment. Live acceptance remains Cort's.

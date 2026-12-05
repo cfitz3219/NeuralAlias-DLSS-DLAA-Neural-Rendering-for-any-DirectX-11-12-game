@@ -41,7 +41,7 @@ struct Reference {
 struct Stats {
     uint64_t frames = 0, fed = 0, draws = 0, prev_draws = 0, matched_exact = 0, matched_loose = 0, unmatched = 0, verts = 0;
     uint64_t checked = 0; // draws from a list not yet submitted at record time, kept only if its GPU stamp matches
-    // Read back from the GPU (Sol: CPU counts can rise with an empty mask): pixels on a
+    // Read back from the GPU (CPU counts can rise with an empty mask): pixels on a
     // 1-in-64 grid (x%8==0, y%8==0) that got replay motion, per recorded pass.
     uint64_t gpu_read = 0, gpu_nonzero = 0, gpu_samples = 0; uint32_t gpu_last = 0;
     uint32_t last_draws = 0, last_pairs = 0;

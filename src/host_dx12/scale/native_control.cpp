@@ -71,7 +71,7 @@ void apply_hook(void* context){
     if(!inside){std::lock_guard<std::mutex> lock(g.mutex);++g.stats.game_applies;}
     apply_native(context,ours);
 }
-// Sol 697b223: the game's own tick (which can save) runs before our correction
+// the team 697b223: the game's own tick (which can save) runs before our correction
 // below, so the user's value is also put back BEFORE it, whenever our committed
 // scale is sitting in the cache the save writes.
 void restore_user_cache(){

@@ -367,7 +367,7 @@ int main(int argc, char** argv)
     if(inline_flow && !na::ffx_flow::Built())return test::kSkip;
     const bool inline_list = entry_test || inline_flow || auto_inline || inline_record_first || inline_copy || (argc > 3 && std::strcmp(argv[3], "--inline") == 0);
     // auto-between needs an OBSERVABLE consumer (a copy of the colour): a barrier-only
-    // hand-back is not evidence of a list boundary (Astra R3).
+    // hand-back is not evidence of a list boundary (R3).
     const bool post_reader = argc > 3 && !real_ngx && !planes && !split && !inline_list;
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("j2_anno_shape_test");

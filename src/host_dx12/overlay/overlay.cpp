@@ -1220,7 +1220,7 @@ void write_status_line()
                 j2.window_unpacked_note, j2.window_note);
             if (wn > 0) WriteFile(f, wl, DWORD((std::min)(wn, int(sizeof wl - 1))), &written, nullptr);
         }
-        if (na::j2::RenderSmall()) { // render-small S1/S2 counters (Astra's formatters)
+        if (na::j2::RenderSmall()) { // render-small S1/S2 counters (the formatters)
             char size_text[512] = {}, input_text[512] = {}, screen_text[512] = {}, size_line[1600];
             na::native_present::FormatSizeStatus(size_text, sizeof size_text);
             na::native_present::FormatInputStatus(input_text, sizeof input_text);
@@ -1478,7 +1478,7 @@ void write_status_line()
             }
         }
         {
-            // P4-0b moving-object motion (Opus; one status line, read-only snapshot).
+            // P4-0b moving-object motion.
             const auto fs = na::j2::flow::GetStats();
             char fl[640];
             const int fn = snprintf(fl, sizeof(fl),
@@ -1608,7 +1608,7 @@ void write_status_line()
             }
             const auto cs = na::capture::j2::GetStats();
             {
-                // Four separate outcomes (Astra): frames without DLAA, DLAA placed before more
+                // Four separate outcomes: frames without DLAA, DLAA placed before more
                 // scene work, route changes / history resets, captures the recorder skipped.
                 const auto& rt = j2.route;
                 char sl[320];
@@ -2773,7 +2773,7 @@ bool ensure_buffers_locked(IDXGISwapChain* sc)
         g_state.rtv_heap=std::move(rtv_heap);
     }
     g_state.format = desc.BufferDesc.Format;
-    // A71 (Astra B-007): back buffers are NOT retained here. A cached buffer
+    // A71 (the team B-007): back buffers are NOT retained here. A cached buffer
     // reference keeps the swap chain alive past the game's last Release and
     // makes its replacement chain for the same window fail (E_ACCESSDENIED).
     // acquire_back_buffer_locked fetches the current buffer for one frame.
@@ -2826,7 +2826,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
         // A78: a replacement chain for the same window (on_chain_gone cleared
         // the slot) must be adopted here; the early return never did, so
         // resizes and later chain deaths went unnoticed and the buffer
-        // bookkeeping (format, heap, frame count) stayed stale (Astra's
+        // bookkeeping (format, heap, frame count) stayed stale (the team's
         // lifecycle matrix: menu open across replacement removed the device).
         const DXGI_FORMAT before = g_state.format;
         const size_t frames_before = g_state.frames.size();
@@ -4123,7 +4123,7 @@ void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Reso
     menu_step(sc, queue, static_cast<const PresenterFrameContext*>(user)->menu_open, frame);
 }
 
-// Render-small mode changes (COMMS 4bd474c I1.2, Astra a066d76): one change at a time through the
+// Render-small mode changes (COMMS 4bd474c I1.2, the team a066d76): one change at a time through the
 // size controller. A choice only ASKS the game (virtual WM_SIZE); the mode, mip bias and status
 // apply when the game's scene is seen at the new size (3 fresh samples after its buffers were
 // rebuilt). A game that ignores the request keeps native DLAA and the whole picture; one that
@@ -4552,7 +4552,7 @@ HRESULT STDMETHODCALLTYPE DetourSetColorSpace1(IDXGISwapChain3* sc, DXGI_COLOR_S
     }
     return hr;
 }
-// A71 (Astra B-007): a chain the game let go of. Forget it at once so the
+// A71 (the team B-007): a chain the game let go of. Forget it at once so the
 // next Present (from a replacement chain on the same window) initialises
 // immediately instead of after the 2 s silence rule.
 void on_chain_gone(IDXGISwapChain* sc)

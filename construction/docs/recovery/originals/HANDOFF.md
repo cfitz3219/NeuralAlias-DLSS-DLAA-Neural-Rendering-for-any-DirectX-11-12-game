@@ -1,8 +1,8 @@
-# Collaboration pause - Route B assigned to Astra
+# Collaboration pause - Route B assigned to the team
 
-User explicitly paused implementation and requested acknowledgment of `../COLLABORATION.md`, target selection and status-board update only. Agreement read and board updated. Astra owns Route B in `src/providers/discovery/` and agreed siblings; Claude owns NGX interception and `src/host_dx12/`. Core/tests and old evaluator/bridge interfaces are frozen pending logged proposal and acknowledgment. Anno 1800 remains the user's chosen Route B target. No GPU/game session authorized by this acknowledgment.
+User explicitly paused implementation and requested acknowledgment of `../COLLABORATION.md`, target selection and status-board update only. Agreement read and board updated. The team owns Route B in `src/providers/discovery/` and agreed siblings; the team owns NGX interception and `src/host_dx12/`. Core/tests and old evaluator/bridge interfaces are frozen pending logged proposal and acknowledgment. Anno 1800 remains the user's chosen Route B target. No GPU/game session authorized by this acknowledgment.
 
-Repository root was not a Git repository at the check; Claude will initialize and commit baseline. Do not initialize or switch the shared checkout. Proposed separate worktrees for route branches to permit safe parallel work; await acknowledgment. No implementation resumes until user says proceed. Next: Route B discovery records/diagnostic plan and required host callbacks, coordinated with Claude. Previous successful build.ps1 ran all eight tests; further provenance/repository checks were interrupted by the user's pause and are not claimed complete.
+Repository root was not a Git repository at the check; the team will initialize and commit baseline. Do not initialize or switch the shared checkout. Proposed separate worktrees for route branches to permit safe parallel work; await acknowledgment. No implementation resumes until user says proceed. Next: Route B discovery records/diagnostic plan and required host callbacks, coordinated with the team. Previous successful build.ps1 ran all eight tests; further provenance/repository checks were interrupted by the user's pause and are not claimed complete.
 
 # Milestone 1 - standalone DX12 foundation
 

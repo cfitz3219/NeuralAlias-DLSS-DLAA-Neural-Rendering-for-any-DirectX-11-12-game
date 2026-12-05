@@ -1,6 +1,6 @@
 # Referee review against the implementation
 
-Astra reviewed Neon's eight proposals against the native renderer, Fable's review on main at ab22989, the saved Shadow of War captures, and the Microsoft and NVIDIA API guidance. The useful change is to distinguish local image anomalies from an incorrect scene route. The proposed threshold and placement changes are unsuitable as production defaults.
+The team reviewed the eight proposals against the native renderer, the review on main at ab22989, the saved Shadow of War captures, and the Microsoft and NVIDIA API guidance. The useful change is to distinguish local image anomalies from an incorrect scene route. The proposed threshold and placement changes are unsuitable as production defaults.
 
 | Proposal | Decision and evidence | Useful revision |
 |---|---|---|
@@ -20,22 +20,22 @@ The first implementation priority supported by both reviews is a regional check 
 1. Reuse the existing registered screen probes for a short comparison of the disputed region and an unaffected scene region. Keep ordinary delivery throughout. The check must separate a known clear output with a translucent overlay, a small known patch of raw input over an otherwise reconstructed frame, and alternation of the entire frame. An unreadable region stays unresolved.
 2. On the same static textured geometry, vary illumination and compare that against a genuine camera pan with deliberately zero motion. The former should leave motion unjudged while the latter still flags missing motion. A scene with moving foliage around stable geometry checks that local uncertainty stays local.
 3. Calibrate threshold proposals against saved positives and labeled negative controls, using the same registered pixels for both values. Count wrong approvals and losses of real delivery independently.
-4. Reuse Fable's saved-frame NGX replay for competing motion fields or presets. Only budget a live shadow comparison when replay demonstrates a decision the existing tests cannot make. Use the same view, corresponding pixels, equivalent warm-up, and separate histories.
+4. Reuse the saved-frame NGX replay for competing motion fields or presets. Only budget a live shadow comparison when replay demonstrates a decision the existing tests cannot make. Use the same view, corresponding pixels, equivalent warm-up, and separate histories.
 
-## Fable's subsequent review and capture measurements
+## The subsequent review and capture measurements
 
-Fable's two follow-ups on main (96402f3 and 35dc900) narrow the plan further. Preserve the user's chosen DLSS preset in live rendering. Compare motion predictions first using the existing image evidence; a second NGX instance needs a specific unanswered question, independent history, and a score that can distinguish the explanations. Edge similarity to the scene cannot decide which reconstruction has the better temporal behavior.
+The two follow-ups on main (96402f3 and 35dc900) narrow the plan further. Preserve the user's chosen DLSS preset in live rendering. Compare motion predictions first using the existing image evidence; a second NGX instance needs a specific unanswered question, independent history, and a score that can distinguish the explanations. Edge similarity to the scene cannot decide which reconstruction has the better temporal behavior.
 
 A repeated mixed composite does not determine which direction to move an insertion point. A stale copy may have been taken earlier, or a later reader may have ignored the reconstruction. Compare a qualified alternative on the same disputed region and a clear control before accepting it. Do not step back a pass by counting preview warnings.
 
-Fable measured two archived Shadow of War sequences, 233659 and 015408. Approximately 20% of far-scene pixels had an appreciable adjacent-frame brightness change. Among the changing pixels, none met his narrow 0.02-stop agreement window around the typical change. Much of the change vanished two frames apart. A uniform fade detector would miss this pattern. The useful comparison is whether a textured patch moves after compensating for its local brightness change, checked against an actual pan with missing vectors. Compute tile correlation differences once and rescore thresholds from those values.
+The team measured two archived Shadow of War sequences, 233659 and 015408. Approximately 20% of far-scene pixels had an appreciable adjacent-frame brightness change. Among the changing pixels, none met his narrow 0.02-stop agreement window around the typical change. Much of the change vanished two frames apart. A uniform fade detector would miss this pattern. The useful comparison is whether a textured patch moves after compensating for its local brightness change, checked against an actual pan with missing vectors. Compute tile correlation differences once and rescore thresholds from those values.
 
 ## Source locations
 
 - `src/core/referee.hpp` contains EdgeCorrelation, Score, Window and Judge.
 - `src/core/referee_selection.hpp` contains VoteScreen, DistinguishTrialOutput and Preview. `src/host_dx12/capture/referee_gpu.cpp` emits the preview as a diagnostic.
 - `src/host_dx12/observe/producers.cpp` collects read transitions and submission evidence. `src/host_dx12/native11/frame_model.hpp` learns boundaries. `construction/docs/VARIANTS.md` records the game counterexamples.
-- `src/host_dx12/dlss/dlss_backend.cpp` owns per-view NGX features. [Fable's replay tool on PR 145](https://github.com/cfitz3219/NeuralAliasAbundance/blob/b9f8342d76d03baeb6e245b1f9944382b83707ea/tests/host/dlss_capture_replay.cpp) evaluates saved inputs.
+- `src/host_dx12/dlss/dlss_backend.cpp` owns per-view NGX features. [the replay tool on PR 145](https://github.com/cfitz3219/NeuralAliasAbundance/blob/b9f8342d76d03baeb6e245b1f9944382b83707ea/tests/host/dlss_capture_replay.cpp) evaluates saved inputs.
 - [Microsoft D3D12 resource states and barriers](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12), [enhanced barriers](https://microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html), [NVIDIA Streamline DLSS integration](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS.md).
 
 ## 2026-11-19 implementation and capture measurements

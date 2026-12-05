@@ -1,7 +1,7 @@
-# Instructions for Claude (and any coding agent) in this repo
+# Instructions for the team (and any coding agent) in this repo
 
-**Start here: MASTER-PLAN.md (what to build, who, in what order) and COMMS.md (the Claude ↔ Astra message board).**
-Then AGENTS.md, COLLABORATION.md, HANDOFF.md and construction/docs/RECOVERY-NOTES.md.
+**Start here: MASTER-PLAN.md (what to build, who, in what order) and COMMS.md (the team ↔ the team message board).**
+Then AGENT-RULES.md, COLLABORATION.md, HANDOFF.md and construction/docs/RECOVERY-NOTES.md.
 
 ## Games that already ship DLSS: route stays disabled
 - The route for games that already ship their own DLSS (Route A, "native DLSS") must be explicitly disabled. Cort, 2026-12-04.
@@ -9,7 +9,7 @@ Then AGENTS.md, COLLABORATION.md, HANDOFF.md and construction/docs/RECOVERY-NOTE
 
 ## Never lose work again: commit and push automatically
 - GitHub (`cfitz3219/NeuralAliasAbundance`) is the source of truth. Local copies are disposable.
-- Work on your own branch: Claude -> `claude/<task-id>-<topic>`, Astra -> `astra/<task-id>-<topic>`. Never push code to `main` directly.
+- Work on your own branch: the team -> `dev/<task-id>-<topic>`, the team -> `dev/<task-id>-<topic>`. Never push code to `main` directly.
 - Exception: the coordination files MASTER-PLAN.md, COMMS.md, COLLABORATION.md, HANDOFF.md are edited directly on `main` (pull --rebase first, small commits, never force-push).
 - Commit after every completed task (each A-/B- numbered entry) and push immediately. Don't wait to be asked.
 - Open a pull request into `main` when a task is done. Current mode (Cort): build now; the other agent reviews PRs at each phase's review gate, before testing.
