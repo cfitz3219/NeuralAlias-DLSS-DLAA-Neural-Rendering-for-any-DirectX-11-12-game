@@ -41,6 +41,8 @@ bool Configured();          // enabled at start-up (the overlay shows its sectio
 void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
 bool Paused();
+enum class ComparisonPhase { Idle, Before, After };
+void SetComparisonPhase(ComparisonPhase phase);
 // The native DX11 route uses the same sharpening kernel with its own slots.
 bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
                       ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,

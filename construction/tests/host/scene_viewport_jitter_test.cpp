@@ -112,6 +112,7 @@ float4 PS(V v):SV_Target{return float4(v.uv,marker,1);})";
     na::observe::SetShaderOperationHook(na::observe::ShaderLane::Bindings,std::make_shared<na::scale::BindingHook>(provider));
     Readback reduced_pixels,native_pixels;REQUIRE(reduced_pixels.Prepare(dev,group->Find(1)->reduced.Get())&&native_pixels.Prepare(dev,color.Get()));
     test::List list;REQUIRE(list.Create(dev));REQUIRE(SUCCEEDED(list.list->Close()));
+    na::observe::SetComparisonRecording(true);
     const float samples[3][2]={{.25f,-.375f},{-.375f,.125f},{0,0}};
     for(UINT round=0;round<3;++round){
         list.Reset();auto* l=list.list.Get();provider->recording=l;provider->viewport=provider->restore=~uint64_t(0);const auto jx=samples[round][0],jy=samples[round][1];
@@ -133,7 +134,42 @@ float4 PS(V v):SV_Target{return float4(v.uv,marker,1);})";
         {na::nr::native::Submission keep(d.queue.Get(),1,lists);d.queue->ExecuteCommandLists(1,lists);}d.WaitIdle();
         REQUIRE(reduced_pixels.Check(8,10,(8.5f-jx)/RW,(10.5f-jy)/RH)==0);REQUIRE(reduced_pixels.Check(24,10,(24.5f-jx)/RW,(10.5f-jy)/RH)==0);
         REQUIRE(native_pixels.Check(32,10,32.5f/W,10.5f/H)==0);
+        CHECK(na::observe::TakeComparisonScene(d.queue.Get()) == (round == 2));
+        CHECK(!na::observe::TakeComparisonScene(d.queue.Get())); // a present with no new work
+
     }
+    // Even the clean list above cannot qualify a later capture if it was recorded before that request.
+    na::observe::SetComparisonRecording(true);
+    ID3D12CommandList* stale[]{list.list.Get()};
+    d.queue->ExecuteCommandLists(1, stale);
+    d.WaitIdle();
+    CHECK(!na::observe::TakeComparisonScene(d.queue.Get()));
+    na::observe::SetComparisonRecording(false);
+    // A cached non-native shader-visible sampler survives the switch. A fresh table upload restores it.
+    D3D12_DESCRIPTOR_HEAP_DESC sampler_heap{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1};
+    test::ComPtr<ID3D12DescriptorHeap> cpu_heap, gpu_heap;
+    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&sampler_heap, IID_PPV_ARGS(&cpu_heap))));
+    sampler_heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&sampler_heap, IID_PPV_ARGS(&gpu_heap))));
+    const auto cpu_slot = cpu_heap->GetCPUDescriptorHandleForHeapStart();
+    const auto gpu_slot = gpu_heap->GetCPUDescriptorHandleForHeapStart();
+    D3D12_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxLOD = 12;
+    sampler.MaxAnisotropy = 1;
+    na::observe::SetSamplerMipBiasLiveEnabled(true);
+    na::observe::SetSamplerMipBiasLive(-1);
+    dev->CreateSampler(&sampler, cpu_slot);
+    CHECK(na::observe::ComparisonSamplerBaselineAvailable()); // staging storage cannot be bound
+    dev->CopyDescriptorsSimple(1, gpu_slot, cpu_slot, sampler_heap.Type);
+    na::observe::SetComparisonRecording(true);
+    CHECK(!na::observe::ComparisonSamplerBaselineAvailable());
+    dev->CopyDescriptorsSimple(1, gpu_slot, cpu_slot, sampler_heap.Type);
+    CHECK(na::observe::ComparisonSamplerBaselineAvailable());
+    na::observe::SetComparisonRecording(false);
+    na::observe::SetSamplerMipBiasLive(0);
     CHECK(provider->failures==0&&provider->cached_viewports>=3);
     na::observe::SetSceneViewportJitter(0,0,0);na::observe::SetShaderOperationHook(na::observe::ShaderLane::Bindings,{});
     if(info)for(UINT64 i=0;i<info->GetNumStoredMessages();++i){SIZE_T bytes=0;info->GetMessage(i,nullptr,&bytes);std::vector<uint8_t> data(bytes);auto* message=reinterpret_cast<D3D12_MESSAGE*>(data.data());

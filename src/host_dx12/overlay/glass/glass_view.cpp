@@ -84,6 +84,14 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
             if (e->GetId() == "lodbox") return;
         SetLodOpen(false);
     });
+    c.Bind("loupe_available", &loupe_available_);
+    c.Bind("loupe_open", &loupe_open_);
+    c.Bind("loupe_ready", &loupe_ready_);
+    c.Bind("loupe_saving", &loupe_saving_);
+    c.Bind("loupe_note", &loupe_note_);
+    c.BindEventCallback("loupe", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (actions_.loupe && !args.empty()) actions_.loupe(args[0].Get<int>(0));
+    });
     c.Bind("enabled", &enabled_);
     c.Bind("preparing", &preparing_);
     c.Bind("failed", &failed_);
@@ -347,6 +355,11 @@ void View::Update(const Snapshot& s, const Actions& actions)
         open_stage_ = 2;
     }
     const auto dirty = [this](const char* name) { model_.DirtyVariable(name); };
+    if (Assign(loupe_available_, s.loupe_available)) dirty("loupe_available");
+    if (Assign(loupe_open_, s.loupe_open)) dirty("loupe_open");
+    if (Assign(loupe_ready_, s.loupe_ready)) dirty("loupe_ready");
+    if (Assign(loupe_saving_, s.loupe_saving)) dirty("loupe_saving");
+    if (Assign(loupe_note_, s.loupe_note)) dirty("loupe_note");
     StepSwap(s);
     if (Assign(upscaler_offered_, s.upscaler_offered)) dirty("upscaler_offered");
     if (Assign(dlss_offered_, s.dlss_offered)) dirty("dlss_offered");

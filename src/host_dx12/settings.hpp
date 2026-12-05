@@ -288,6 +288,9 @@ void DeferForRenderer(SaveDispatcher dispatcher);
 bool BeginRendererSession(bool journal_allowed=true); // worker only; returns shared-persistence ownership
 void PublishRendererReady();
 bool EffectsReady();
+// A transient capture override, independent of the user's saved effect choices.
+bool ComparisonBaseline();
+void SetComparisonBaseline(bool active);
 bool CanPersist();
 bool SaveFromWorker();
 void SetSavePending();

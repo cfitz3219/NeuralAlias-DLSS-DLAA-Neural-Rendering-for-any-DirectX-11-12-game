@@ -56,6 +56,8 @@ private:
     // Bound data
     bool enabled_ = true, fg_offered_ = false, fg_can_ = false, fg_x3_ = true, nr_offered_ = false, nr_can_ = false, nr_on_ = false, more_open_ = false, jitter_r2_ = false, lod_can_ = true;
     bool native_dlss_ = false;
+    bool loupe_available_ = false, loupe_open_ = false, loupe_ready_ = false, loupe_saving_ = false;
+    Rml::String loupe_note_;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true;
     Rml::String nr_note_;
     int lod_ = 100;

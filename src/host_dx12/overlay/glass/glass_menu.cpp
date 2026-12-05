@@ -317,6 +317,14 @@ bool Settled()
     return !g_menu->view.Animating() && !g_menu->buttons[0];
 }
 
+bool PointerOverDock()
+{
+    if (!Started()) return false;
+    for (auto* e = g_menu->context->GetHoverElement(); e; e = e->GetParentNode()) {
+        if (e->GetId() == "bar" || e->GetId() == "sheet" || e->GetId() == "loupe-tools") return true;
+    }
+    return false;
+}
 MenuStats Stats() { return g_menu ? g_menu->stats : MenuStats{}; }
 
 void AdvanceClockForTests(double seconds)

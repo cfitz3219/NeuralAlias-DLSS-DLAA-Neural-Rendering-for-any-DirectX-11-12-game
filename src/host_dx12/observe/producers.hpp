@@ -67,6 +67,8 @@ bool ProducersActive();
 struct ExecuteToken {
     uint64_t ticket = 0;
     uint64_t overlap_gen = 0;
+    uint64_t comparison_epoch = 0;
+    uint32_t comparison_work = 0;
     bool overlapped_at_entry = false;
     // Retains bookkeeping through finalization; not a COM reference or GPU lifetime.
     std::shared_ptr<void> queue_state;
@@ -339,6 +341,10 @@ struct MipLiveStats {
     uint64_t bound_pso_twin = 0, bound_pso_game = 0, bound_rs_twin = 0, bound_rs_game = 0;
 };
 MipLiveStats GetMipLiveStats();
+bool ComparisonSamplerBaselineAvailable();
+void SetComparisonRecording(bool enabled);
+// Consume evidence from game submissions on this presentation queue only.
+bool TakeComparisonScene(ID3D12CommandQueue* queue);
 float SamplerMipBias();
 uint32_t SamplerAnisotropyWanted(); // the AF level wanted for world samplers (0 = the game's own, 16)
 uint32_t SamplerAfActionWanted();   // the af::Action wanted (core/anisotropic_auto.hpp), read by the native DX11 binds

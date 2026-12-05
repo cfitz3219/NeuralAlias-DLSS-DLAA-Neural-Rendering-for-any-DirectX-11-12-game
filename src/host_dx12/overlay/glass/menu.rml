@@ -26,6 +26,11 @@ div { display: block; }
 	left: 0; right: 0; bottom: 4.5vh;
 }
 
+#loupe-tools { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
+    display: flex; align-items: center; justify-content: center; background-color: #171D24ED;
+    border-radius: 0.65em; padding: 0.4em; }
+#dock.capturing #sheet, #dock.capturing .row .c, #dock.capturing .pw { opacity: 0.55; pointer-events: none; }
+#loupe-tools .val { margin-left: 0.75em; }
 /* ---- the bar ---- */
 #bar {
 	position: relative;
@@ -308,7 +313,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 </style>
 </head>
 <body data-model="na" data-event-mousedown="body_down">
-<div id="dock">
+<div id="dock" data-class-capturing="loupe_open &amp;&amp; !loupe_ready">
 	<div id="sheet" data-class-open="more_open" data-class-debug="debug_open">
 		<div class="deck" id="main">
 			<div class="card">
@@ -407,6 +412,11 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 			</div>
 		</div>
 	</div>
+	<div id="loupe-tools" data-if="loupe_note != '' || loupe_open">
+		<span>{{loupe_note}}</span>
+		<div class="val" data-if="loupe_ready" data-event-click="loupe(2)">New pair</div>
+		<div class="val" data-if="loupe_ready" data-class-na="loupe_saving" data-event-click="loupe(1)">Snapshot</div>
+	</div>
 	<div id="bar">
 		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/>
 		<div class="row">
@@ -443,6 +453,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="cap two">Neural<br/>Rendering</div>
 				<div class="sw" data-class-on="nr_on" data-class-na="!nr_can" data-event-click="toggle_nr"><div class="knob"/></div>
 			</div>
+			<div class="more stg d4" data-if="loupe_available" data-event-click="loupe(0)">{{loupe_open ? 'Close loupe' : 'Loupe'}}</div>
 			<div class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>
 	</div>

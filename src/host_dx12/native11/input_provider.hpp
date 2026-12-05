@@ -224,8 +224,10 @@ struct PresentReceipt {
     bool scene = false;
     bool submitted = false;
     bool evaluation_paused = false;
+    bool jittered = false, stale_recording = false;
     bool EligibleForDlaa() const { return submitted || (scene && !evaluation_paused); }
 };
+void SetComparisonRecording(bool enabled);
 bool ObservePresent(void* swapchain, PresentReceipt* receipt = nullptr);
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted);
 void BeforeResize(void* swapchain);
