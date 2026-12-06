@@ -4517,12 +4517,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const HRESULT rz = g.swap->ResizeBuffers(0, g.w, g.h, DXGI_FORMAT_UNKNOWN, 0);
     expect(SUCCEEDED(rz), "ResizeBuffers succeeds under the hooks (no back buffer held)");
     expect(SUCCEEDED(rz) && MakeTargets(g), "the game makes its new-size targets");
+    // With the presenter serving the chain (NA_TEST_PROXY_ON: DX11 proxy + live Frame Generation, Off), the
+    // resized buffers must be the presenter's again: every later Present succeeds and no device is lost.
+    HRESULT after_resize = S_OK;
     for (int i = 0; SUCCEEDED(rz) && i < 200 && g_seen.calls - calls2 < 20; ++i, ++frame) {
         Pump();
         Scene(g.ctx.Get(), g, frame);
         Post(g.ctx.Get(), g, true);
-        g.swap->Present(0, 0);
+        const HRESULT shown = g.swap->Present(0, 0);
+        if (FAILED(shown) && SUCCEEDED(after_resize)) after_resize = shown;
     }
+    if (FAILED(after_resize)) std::printf("first failed Present after the resize: 0x%08lX\n", static_cast<unsigned long>(after_resize));
+    expect(SUCCEEDED(after_resize), "every Present after the resize succeeds");
+    expect(g.device->GetDeviceRemovedReason() == S_OK, "the graphics device is still there after the resize");
     na::native11::FormatStatus(status, sizeof status);
     std::printf("resize: calls=+%llu | %s\n", static_cast<unsigned long long>(g_seen.calls - calls2), status);
     expect(g_seen.calls - calls2 >= 20 && g_seen.color_w == 256 && g_seen.color_h == 144, "after the resize the new scene colour is handed over");
@@ -4556,6 +4563,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     }
     expect(native_status, "status worker records native FPS and DLAA delivery without a DX12 swap chain");
     expect(na::overlay::GetStats().initialized == 1, "Home renderer initialized on the native swap chain");
+    // Two ways Home reaches the screen on a DX11 game. Without the proxy the menu is drawn on a canvas
+    // and composited by the game's device (counted in menu{draws=}). With the proxy the chain is a
+    // D3D12 one and the menu is drawn straight into it, as on a DX12 game: menu{draws=} stays 0 and
+    // the overlay's own rendered-frame count is the evidence.
+    const bool proxied_chain = na::on12::NativeProxy(g.swap.Get());
+    const uint64_t home_frames_before = na::overlay::GetStats().frames_rendered;
     SendMessageW(g.wnd, WM_KEYDOWN, VK_HOME, 1);
     for (unsigned i = 0; i < 12; ++i) {
         Scene(g.ctx.Get(), g, frame++);
@@ -4567,12 +4580,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     na::on12::FormatStatus(menu_status, sizeof menu_status);
     std::printf("%s\n", menu_status);
     const char* draws = std::strstr(menu_status, "menu{draws=");
+    std::printf("Home frames drawn by the overlay with Home open: %llu (chain %s)\n",
+                static_cast<unsigned long long>(na::overlay::GetStats().frames_rendered - home_frames_before), proxied_chain ? "proxied" : "not proxied");
+    if (proxied_chain)
+        expect(na::overlay::GetStats().open && na::overlay::GetStats().frames_rendered >= home_frames_before + 8 &&
+               g.device->GetDeviceRemovedReason() == S_OK, "Home is drawn repeatedly on the proxied DX11 chain and the device stays");
+    else
     expect(na::overlay::GetStats().open && draws && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= 8 &&
            std::strstr(draws, " failures=0}") != nullptr, "Home is composited repeatedly on native DX11 without failures");
     {
         // The glass menu's frosted glass needs the game's picture on this route: the game's context
         // copies the back buffer into a second shared image before each menu draw.
-        const unsigned long long draws_before = std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10);
+        const unsigned long long draws_before = draws ? std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) : 0;
+        const uint64_t menu_frames_before = na::overlay::GetStats().frames_rendered;
         na::overlay::SetGlassMenu(true);
         for (unsigned i = 0; i < 30; ++i) { // the change of menu waits for the earlier menu's draws to finish
             Scene(g.ctx.Get(), g, frame++);
@@ -4584,6 +4604,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         std::printf("%s\nglass menu frames drawn: %llu\n", menu_status, static_cast<unsigned long long>(na::overlay::GlassMenuFrames()));
         draws = std::strstr(menu_status, "menu{draws=");
         const char* pictures = draws ? std::strstr(draws, "game_pictures=") : nullptr;
+        // The glass menu's own frame count stays 0 in this fixture on both routes (measured 2026-12-05,
+        // with and without the proxy), so it cannot be the evidence here: the overlay's count is.
+        std::printf("menu frames drawn by the overlay after the menu change: %llu\n",
+                    static_cast<unsigned long long>(na::overlay::GetStats().frames_rendered - menu_frames_before));
+        if (proxied_chain)
+            expect(na::overlay::GetStats().frames_rendered >= menu_frames_before + 8 && g.device->GetDeviceRemovedReason() == S_OK,
+                   "the menu keeps being drawn on the proxied DX11 chain after the menu change and the device stays");
+        else
         expect(draws && pictures && std::strtoull(draws + std::strlen("menu{draws="), nullptr, 10) >= draws_before + 8 &&
                std::strtoull(pictures + std::strlen("game_pictures="), nullptr, 10) >= 8 && std::strstr(draws, " failures=0}") != nullptr,
                "the game's picture is handed to the menu on native DX11, frame after frame, without failures");
@@ -4952,6 +4980,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         const auto prior_preset = na::settings::Get().j2_preset.load();
         na::settings::Get().j2_jitter_r2.store(1);
         na::settings::Get().j2_preset.store(13); // Cort keeps M throughout the new R2 cycle.
+        // jitter/full-after-restart for the checks that follow the sample frame by frame: the restart ramp
+        // (jitter/ramp-after-restart, the default) holds the first picture after a restart at no offset and
+        // brings the sample back in steps, so those pictures do not carry the full sequence. The ramp has
+        // its own check at the end of this block.
+        const auto prior_ramp = na::settings::Get().j2_restart_ramp.exchange(0);
         const auto jitter_before_viewport = g_seen.jitter_reported;
         const auto delivered_before_viewport = evaluations;
         bool exact_r2 = true;
@@ -5005,6 +5038,25 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         for (int i = 0; i < 3; ++i) present_campaign();
         expect(jitter_resets() == before_switch + 4 && g_seen.last.raster.applied,
                "normal jitter restores delivered history once and keeps raster jitter on");
+        {
+            // jitter/ramp-after-restart: switching jitter off and on restarts the history once each way; the
+            // pictures held at no offset by the ramp keep that history, and the full sample is back afterwards.
+            na::settings::Get().j2_restart_ramp.store(8);
+            const auto before_ramp = jitter_resets();
+            na::j2::SetJitter(false);
+            for (int i = 0; i < 4; ++i) present_campaign();
+            na::j2::SetJitter(true);
+            for (int i = 0; i < 20; ++i) present_campaign();
+            const auto& f = g_seen.last;
+            const auto want = na::native11::DlaaJitterSample(uint32_t(f.frame - 1), true);
+            std::printf("restart ramp: resets +%llu, last offset %.4f,%.4f (full sample %.4f,%.4f)\n",
+                        (unsigned long long)(jitter_resets() - before_ramp), f.camera.jitter_px[0], f.camera.jitter_px[1],
+                        float(want.x_pixels), float(want.y_pixels));
+            expect(jitter_resets() == before_ramp + 2 && f.camera.jitter_applied &&
+                   f.camera.jitter_px[0] == float(want.x_pixels) && f.camera.jitter_px[1] == float(want.y_pixels),
+                   "with the restart ramp on, a jitter switch restarts the history once each way and the full R2 sample returns");
+        }
+        na::settings::Get().j2_restart_ramp.store(prior_ramp);
         na::j2::SetJitter(false);
         na::settings::Get().j2_jitter_r2.store(prior_r2);
         na::settings::Get().j2_preset.store(prior_preset);
