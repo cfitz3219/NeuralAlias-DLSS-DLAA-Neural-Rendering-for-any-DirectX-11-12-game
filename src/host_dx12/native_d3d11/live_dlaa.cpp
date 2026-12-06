@@ -1542,11 +1542,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             dlss::ReleaseView(kNativeView + 0x100 + s.last_world_level);
         if (s.fold_release_view_after) { dlss::ReleaseView(s.fold_release_view_after); s.fold_release_view_after = 0; }
         // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
-        if (!evaluated && fold_shown != na::fold::Mode::Off && !s.companion && !dlss::UpscalerSwitchPending()) {
-            s.fold.hand.Refuse(fold_shown);
-            g_fold_status.Why("fold11", "DLSS did not accept the folded picture");
-            na::eventlog::Emit("fold11", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",
-                               na::fold::Name(fold_shown), static_cast<unsigned long long>(frame.frame), eval.render_w, eval.render_h);
+        if (evaluated) s.fold.hand.EvaluationSucceeded();
+        else if (fold_shown != na::fold::Mode::Off && !s.companion && !dlss::UpscalerSwitchPending()) {
+            const auto backend = dlss::GetStats();
+            const bool refused = s.fold.hand.EvaluationFailed(fold_shown);
+            if (refused) g_fold_status.Why("fold11", backend.reason);
+            na::eventlog::Emit("fold11", "%s %s at frame %llu: %s (jitter=%.3f,%.3f input=%ux%u)",
+                               refused ? "REFUSED" : "retrying", na::fold::Name(fold_shown),
+                               static_cast<unsigned long long>(frame.frame), backend.reason, eval.jitter_x, eval.jitter_y, eval.render_w, eval.render_h);
         }
         if (!physical && s.fold_prepare_after) {
             s.fold_prepare_after = false;
@@ -1813,7 +1816,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto phase = static_cast<uint32_t>(frame.frame);
         const bool r2 = settings::Get().j2_jitter_r2.load() != 0;
         const na::fold::Mode level = s.fold_next;
-        const auto spacing = na::fold::JitterSpacing(level, na::fold::Mode::Off); // nothing runs unseen beside the shown level
+        const auto requested = na::fold::ModeFrom(settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+        const auto spacing = na::fold::JitterSpacing(requested == na::fold::Mode::Off ? requested : level, requested);
         const auto fold_block = spacing.block;
         const auto fold_pick = spacing.pick;
         const bool spaced = fold_block.x * fold_block.y > 1;
@@ -2102,6 +2106,7 @@ int FormatStatus(char* out, size_t capacity)
     }
     return n;
 }
+bool FoldRefused(uint32_t level) { return level && g_fold_status.refused.load(std::memory_order_relaxed) == level; }
 void FoldStatus(char* out, size_t capacity)
 {
     // The menu runs on Present. An evaluation can hold the session lock while NVIDIA works.
@@ -2141,7 +2146,7 @@ bool FormatMenuStatus(char* out, size_t capacity)
     const auto size = delivered_size.load(std::memory_order_relaxed);
     const bool running = j2::Enabled() && !j2::Paused() && last && GetTickCount64() - last < 1000;
     if (running)
-        std::snprintf(out, capacity, "Native DX11 DLAA running at %u × %u. %llu frames improved.%s",
+        std::snprintf(out, capacity, "Native DX11 DLAA running at %u Ã— %u. %llu frames improved.%s",
                       unsigned(size >> 32), unsigned(size), static_cast<unsigned long long>(delivered.load()),
                       j2::Jitter() && raster_slot.load() < 0 ? " Jitter is waiting for a matched scene sample." : "");
     else if (j2::Paused()) {

@@ -9,6 +9,7 @@
 // midpoint, and encodes back; checked against her shader given the same pictures decoded to linear
 // (32-bit float) and encoded back, within one 8-bit code.
 #include "test_support.hpp"
+#include "host_dx12/fg/hdr10.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
 #include "host_dx12/fg/steady_pass.hpp"
 
@@ -231,6 +232,11 @@ int main()
             }
             older[i + 3] = newer[i + 3] = gen[i + 3] = pv::XMConvertFloatToHalf(1.f);
         }
+    // One isolated, changing leaf sample in a still neighbourhood. Its two x3 times
+    // are far enough apart to resolve after the FP16 UAV store.
+    const size_t leaf = (20 * W + 12) * 4;
+    older[leaf] = pv::XMConvertFloatToHalf(0.21f);
+    newer[leaf] = pv::XMConvertFloatToHalf(0.24f);
     // Motion (render px, R32G32): still left of x 20, slow (0.2) to x 26, moving right of it, a
     // thin moving strip at row 5, one non-finite vector.
     std::vector<float> motion(size_t(MW) * MH * 2, 0.f);
@@ -250,7 +256,7 @@ int main()
     REQUIRE(pass.Init(d.device.Get(), fmt, why, sizeof why));
     Reference ref;
     REQUIRE(ref.Init(d.device.Get()));
-    auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label) -> int {
+    auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label, float fraction = 0.5f) -> int {
         test::List l;
         REQUIRE(l.Create(d.device.Get()));
         std::vector<ComPtr<ID3D12Resource>> keep;
@@ -267,7 +273,7 @@ int main()
         upload(d, l, g_ref.Get(), gen.data(), W * 8, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
         upload(d, l, m_prod.Get(), prod_motion.data(), MW * 8, MH, srv, keep);
         upload(d, l, m_ref.Get(), ref_motion.data(), MW * 8, MH, srv, keep);
-        REQUIRE(pass.Record(l.list.Get(), g_prod.Get(), t_old.Get(), t_new.Get(), m_prod.Get(), W, H, scale, scale, 5));
+        REQUIRE(pass.Record(l.list.Get(), g_prod.Get(), t_old.Get(), t_new.Get(), m_prod.Get(), W, H, scale, scale, 5, na::fg::SteadyPass::kLinear, fraction));
         ref.Record(d.device.Get(), l.list.Get(), g_ref.Get(), t_old.Get(), t_new.Get(), m_ref.Get());
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fa{}, fb{};
         auto ra = readback(d, l, g_prod.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, fa);
@@ -289,13 +295,25 @@ int main()
         uint32_t counted = 0;
         const bool have_count = pass.ReadChanged(5, &counted);
         std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against the shader %u\n", label, n, changed, counted, mismatches);
-        CHECK(mismatches == 0);
+        if (fraction == 0.5f) {
+            CHECK(mismatches == 0);
+        } else {
+            // A stationary sample with changing brightness must occupy its own x3 time.
+            const size_t p = leaf;
+            const float a0 = pv::XMConvertHalfToFloat(older[p]), a1 = pv::XMConvertHalfToFloat(newer[p]);
+            const auto expected = pv::XMConvertFloatToHalf(a0 + (a1 - a0) * fraction);
+            CHECK(std::abs(int(a[p]) - int(expected)) <= 1);
+            CHECK(a[p] != b[p]);
+        }
         CHECK(changed > 200 && changed < n - 200); // both kinds of area are present
         if (have_count) CHECK(counted >= changed && counted <= changed + n / 10); // weight > 0 can round back to the same half value
         return 0;
     };
     if (run(motion, 1.f, motion, "mv_scale 1") != 0) return 1;
     if (run(motion, 0.5f, halved, "mv_scale 0.5") != 0) return 1;
+
+    if (run(motion, 1.f, motion, "x3 first", 1.f / 3.f) != 0) return 1;
+    if (run(motion, 1.f, motion, "x3 second", 2.f / 3.f) != 0) return 1;
 
     {   // SDR: 8-bit sRGB-encoded pictures (the same scene, clipped to SDR white).
         auto dec = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
@@ -372,6 +390,54 @@ int main()
         CHECK(changed > 200 && changed < n - 200);
     }
 
+    {   // Round-trip the actual FG surfaces, including highlights above SDR white.
+        constexpr uint32_t width = 17, height = 9;
+        constexpr float colors[][4] = {{0, 0, 0, 1}, {.18f, .18f, .18f, 1}, {1, 1, 1, 1},
+                                        {5.39f, 5.77f, 6.11f, 1}, {4, 1.8f, .3f, 1}, {1, 4, 12, 1}};
+        std::vector<uint16_t> pixels(width * height * 4);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = pv::XMConvertFloatToHalf(colors[(i / 4) % 6][i % 4]);
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        constexpr auto format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        test::List list;
+        REQUIRE(list.Create(d.device.Get()));
+        auto source = test::CreateTexture(d.device.Get(), width, height, format, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        REQUIRE(source);
+        std::vector<ComPtr<ID3D12Resource>> uploads;
+        upload(d, list, source.Get(), pixels.data(), width * 8, height, read, uploads);
+        na::fg::Hdr10 hdr;
+        REQUIRE(hdr.Init(d.device.Get(), width, height));
+        hdr.Encode(list.list.Get(), source.Get(), 7);
+        auto input = test::Transition(hdr.Input(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        auto output = test::Transition(hdr.Output(), write, D3D12_RESOURCE_STATE_COPY_DEST);
+        list.list->ResourceBarrier(1, &input);
+        list.list->ResourceBarrier(1, &output);
+        list.list->CopyResource(hdr.Output(), hdr.Input());
+        input = test::Transition(hdr.Input(), D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+        output = test::Transition(hdr.Output(), D3D12_RESOURCE_STATE_COPY_DEST, write);
+        list.list->ResourceBarrier(1, &input);
+        list.list->ResourceBarrier(1, &output);
+        ComPtr<ID3D12Resource> targets[2], downloads[2];
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[2]{};
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            targets[slot] = test::CreateTexture(d.device.Get(), width, height, format, write, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            REQUIRE(targets[slot]);
+            hdr.Decode(list.list.Get(), targets[slot].Get(), 7, slot);
+            downloads[slot] = readback(d, list, targets[slot].Get(), write, footprints[slot]);
+        }
+        REQUIRE(SUCCEEDED(list.list->Close()));
+        ID3D12CommandList* commands[] = {list.list.Get()};
+        d.queue->ExecuteCommandLists(1, commands);
+        d.WaitIdle();
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            const auto result = rows_of<uint16_t>(downloads[slot].Get(), footprints[slot], width * 4, height);
+            for (size_t i = 0; i < pixels.size(); ++i) {
+                const float expected = pv::XMConvertHalfToFloat(pixels[i]);
+                CHECK(std::abs(pv::XMConvertHalfToFloat(result[i]) - expected) <= .012f + .02f * expected);
+            }
+        }
+    }
     {   // Motion preparation: fill and dead zone.
         constexpr uint32_t PW = 37, PH = 21;
         std::vector<float> m(size_t(PW) * PH * 2, 0.f);

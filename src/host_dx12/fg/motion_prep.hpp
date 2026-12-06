@@ -2,7 +2,7 @@
 //  1. "Nothing known" vectors (exactly zero: our flow found nothing and no fit covered the pixel) are filled
 //     from the nearest known vectors within 16 render pixels (fast-flick capture: generated-picture error
 //     -2 %). A pixel with no known neighbour stays zero.
-//  2. For Frame Generation only, vectors shorter than one render pixel become exactly zero. With the motion
+//  2. For Frame Generation only, vectors shorter than one display pixel become exactly zero. With the motion
 //     read in render pixels (MvecScale = mv_scale, exact-motion test: error 1.5 against 10.3), the near-still
 //     bunker lost fine detail to our sub-pixel flow noise (detail 84.9 % -> 75.8 %, the scorer); the dead
 //     zone restores it (84.7 %) and keeps the turn's gain (slow capture 19.72 against 19.71).
@@ -20,7 +20,7 @@ namespace na::fg {
 class MotionPrep {
 public:
     // `in` NON_PIXEL_SHADER_RESOURCE (stays). Outputs are made at the input's size and format and left in
-    // NON_PIXEL_SHADER_RESOURCE. mv_scale: value * mv_scale = render pixels. false = not done (format without
+    // NON_PIXEL_SHADER_RESOURCE. mv_scale: value * mv_scale = display pixels for the dead-zone test. false = not done (format without
     // typed UAV stores, or no resources): the caller hands Frame Generation `in` unchanged.
     bool Record(ID3D12GraphicsCommandList* list, ID3D12Device* device, ID3D12Resource* in, float mv_scale_x, float mv_scale_y,
                 float deadzone_px, uint32_t page);

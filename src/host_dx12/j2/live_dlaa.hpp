@@ -510,6 +510,7 @@ int FormatInlineCost(char* out, size_t n);
 Stats GetStats();
 uint64_t FoldDeliveredFrames();
 // Fold the shading (core/fold_shading.hpp): one plain sentence on what is on screen and why, for the menu.
+bool FoldRefused(uint32_t level);
 void FoldStatus(char* out, size_t n);
 // Smear test (live_dlaa.cpp): a fixed sequence of DLAA variants, 8 captured frames each, into
 // captures\smear-<time>-<exe>-p<pid>\<n-variant>. Starts with the next native DLAA frame.
