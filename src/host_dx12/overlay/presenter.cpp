@@ -91,11 +91,7 @@ std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0}
 std::atomic<bool> g_live{false};
 std::atomic<HudFreeFn> g_hudfree_fn{nullptr};
 std::atomic<HudCoverFn> g_hudcover_fn{nullptr};
-uint64_t g_cover_frames = 0, g_cover_px = 0; // the interface counts already handed to the judge (game's thread)
-uint32_t g_cover_answer = 0;                 // the judge's last answer (na::fglive::kCover*), kept between its calls
 std::atomic<uint64_t> g_skip_hud_search{0};  // frames whose generated pictures were held back while the copy point was searched for
-na::fg::HudPaste g_paste; // compiled by the preparation thread, used on the game's thread afterwards
-std::atomic<bool> g_paste_ready{false};
 std::atomic<uint64_t> g_live_inline{0}, g_live_worker{0}, g_skip_hudfree{0}, g_skip_menu{0}, g_skip_preparing{0};
 struct Timing { std::atomic<float> last{0.f}, avg{0.f};
     void add(float ms) { last.store(ms); const float a = avg.load(); avg.store(a > 0.f ? a * 0.95f + ms * 0.05f : ms); } };
@@ -275,6 +271,10 @@ struct Chain {
     float display_reported_hz = 0.f, display_max_hz = 0.f;
     // Still-area steadying: the frame whose HUD-free picture the previous slot holds (UINT64_MAX none),
     // the HUD epoch it was made in, and a resize since (the slot textures were made again).
+    fg::HudPaste paste; // descriptor pages and coverage readback belong to this chain
+    uint64_t coverage_fence = 0, coverage_epoch = 0;
+    ComPtr<ID3D12Resource> coverage_source;
+    uint32_t coverage_encoding = 0;
     uint64_t steady_prev_id = UINT64_MAX, steady_prev_epoch = 0;
     bool steady_resized = false;
     Capture cap;
@@ -666,6 +666,8 @@ bool release_size_dependent_locked(Chain& c)
         g_inline_owner.store(1);
     }
     for (Slot& s : c.slots) { s.hudfree.Reset(); s.steady_ran = false; }
+    c.coverage_fence = 0;
+    c.coverage_source.Reset();
     c.steady_prev_id = UINT64_MAX; // the slots' HUD-free pictures are made again
     c.steady_resized = true;
     if (c.cap.state.load() >= 2) { // F8 capture: the picture size changes, so an unfinished burst is dropped
@@ -808,10 +810,7 @@ void prepare_live_locked(Chain& c)
                 ok = ok && SUCCEEDED(device->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.veto_readback)));
             }
         }
-        if (ok && !g_paste_ready.load(std::memory_order_acquire)) {
-            ok = g_paste.Init(device);
-            g_paste_ready.store(ok, std::memory_order_release);
-        }
+        if (ok) ok = c.paste.Init(device, true);
         if (ok && !g_steady_ready.load(std::memory_order_acquire)) { // optional: x2 runs without it, with the reason shown
             char why[112] = {};
             const bool steady = g_steady.Init(device, fmt, why, sizeof why);
@@ -855,6 +854,8 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
 {
     c.live_ready.store(false, std::memory_order_release);
     c.live_interps = 0;
+    c.coverage_fence = 0;
+    c.coverage_source.Reset();
     g_live_ready.store(0);
     c.worker_owner = false;
     g_inline_owner.store(1);
@@ -2318,6 +2319,7 @@ HRESULT Present(const PresentArgs& a)
     ID3D12Resource* gen_color = s.real_copy.Get();
     s.live_split = live;
     s.hudfree_used = false;
+    bool measured_coverage = false;
     bool nr_judges_hud = false;
     if (live) {
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery);
@@ -2355,6 +2357,43 @@ HRESULT Present(const PresentArgs& a)
                 gen_color = s.hudfree.Get();
                 live_first("HUD-free picture used as Frame Generation's input", true, nullptr);
                 s.hudfree_used = true;
+                const auto judge = g_hudcover_fn.load(std::memory_order_acquire);
+                if (judge && !nr_judges_hud) {
+                    // Judge the two real pictures before interpolation. A held frame, missing motion,
+                    // or screen-fixed HUD can then supply the next observation on its own.
+                    const uint64_t epoch = g_hud_epoch.load(std::memory_order_relaxed);
+                    const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(c->desc.BufferDesc.Format, a.hdr));
+                    uint32_t decision = judge(0, 0, 0), hits = 0;
+                    bool consumed = false;
+                    const uint64_t completed = c->fence->GetCompletedValue();
+                    if (c->coverage_fence && completed != UINT64_MAX && completed >= c->coverage_fence) {
+                        c->coverage_fence = 0;
+                        if (c->coverage_epoch == epoch && c->coverage_source.Get() == hf &&
+                            c->coverage_encoding == encoding && c->paste.ReadCoverage(hits)) {
+                            decision = judge(hits, fg::HudPaste::kCoverageSamples, 1);
+                            consumed = true;
+                        }
+                        c->coverage_source.Reset();
+                    }
+                    // This frame was drawn before the judge's answer could move the copy point.
+                    if (completed != UINT64_MAX && !consumed && !c->coverage_fence && decision != na::fglive::kCoverDropped) {
+                        measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
+                            c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
+                        if (measured_coverage) {
+                            c->coverage_epoch = epoch;
+                            c->coverage_source = hf;
+                            c->coverage_encoding = encoding;
+                        }
+                    }
+                    if (decision != na::fglive::kCoverShow) {
+                        want_fg = false;
+                        g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
+                        fg::NotePaused("Frame Generation preparing: finding where the game's interface starts; real frames are shown meanwhile.");
+                    }
+                } else {
+                    // Another judge took over. Let any in-flight readback retire before reuse.
+                    c->coverage_source.Reset();
+                }
                 set_live_text(g_hudfree_text, "");
             } else {
                 char text[112];
@@ -2468,34 +2507,16 @@ HRESULT Present(const PresentArgs& a)
                                                     um.mv_scale_y, float(i + 1) / float(count + 1), fi.width, fi.height, fi.format, picture);
                     if (!moving_paste) { count = 0; live_first("HUD pasted onto the generated picture", false, "the moving-interface paste failed; the picture is not shown"); }
                     else live_first("interface that moves with the scene placed at the generated picture's time", true, nullptr);
-                    // The judgement on the picture for the HUD-free variant in use: how much of the screen was
-                    // separated as interface in the frames classified since the last call (read back a few frames late).
-                    if (const HudCoverFn judge = g_hudcover_fn.load(std::memory_order_acquire)) {
-                        const auto ms = g_move.Read();
-                        const uint64_t px = ms.pixels_moving + ms.pixels_fixed;
-                        if (ms.frames < g_cover_frames || px < g_cover_px) { g_cover_frames = ms.frames; g_cover_px = px; } // counters started again
-                        if (ms.frames > g_cover_frames) {
-                            const uint32_t frames = uint32_t(ms.frames - g_cover_frames);
-                            // NR compares the original pair before enhancement. Count each real frame only once.
-                            g_cover_answer = nr_judges_hud ? na::fglive::kCoverShow : judge(px - g_cover_px, uint64_t(fi.width) * fi.height * frames, frames);
-                            g_cover_frames = ms.frames; g_cover_px = px;
-                        }
-                    }
                 } else {
                     g_move.Forget();
                     g_move.NoteFallback(fallback ? fallback : "size");
                 }
-                if (!nr_judges_hud && g_cover_answer == na::fglive::kCoverHold && count && g_hudcover_fn.load(std::memory_order_acquire)) {
-                    // The HUD-free variant is still finding its copy point: the real frame only (also on a frame that could not be classified).
-                    count = 0;
-                    g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
-                    fg::NotePaused("Frame Generation preparing: finding where the game's interface starts; real frames are shown meanwhile.");
-                }
+
             }
             // T2: the newer real frame's HUD, exactly, through its own HUD mask.
             // A generated picture whose HUD could not be pasted is never shown (it would carry a warped HUD).
             for (uint32_t i = 0; i < count && !moving_paste; ++i)
-                if (!g_paste.Record(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), fi.width, fi.height, fi.format,
+                if (!c->paste.Record(c->list_gen.Get(), outs[i], s.real_copy.Get(), s.hudfree.Get(), fi.width, fi.height, fi.format,
                                     static_cast<uint32_t>((c->frame_id * kMaxGenerated + i) % na::fg::HudPaste::kPages), picture)) {
                     live_first("HUD pasted onto the generated picture", false, "the paste pass is not ready; the picture is not shown");
                     count = 0;
@@ -2517,10 +2538,9 @@ HRESULT Present(const PresentArgs& a)
     c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + 1);
     c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot, 2, c->query_readback.Get(), si * kQueriesPerSlot*sizeof(UINT64));
     if (live) {
-        if (!count) { // nothing was evaluated: the split marks still need values to resolve
+        if (!want_fg) { // generation was skipped: its timing marks still need values to resolve
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 2);
             c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 3);
-            s.hudfree_used = false;
             s.steady_ran = false;
         }
         c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery, 4, c->query_readback.Get(),
@@ -2537,6 +2557,7 @@ HRESULT Present(const PresentArgs& a)
     a.queue->ExecuteCommandLists(1, lists);
     UINT64 gen_value = signal_progress(*c, a.queue);
     if (use_fsr) fg::SubmittedGeneration(c->list_gen.Get(), c->fence.Get(), gen_value);
+    if (measured_coverage) c->coverage_fence = gen_value;
     s.gen_fence.store(gen_value, std::memory_order_release);
     if (gen_value == UINT64_MAX) return c->last_hr.load();
     c->frame_id++;
@@ -2670,6 +2691,9 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
         s.gen_fence = 0;
         s.owned = false;
     }
+    c.coverage_fence = 0;
+    c.coverage_source.Reset();
+    c.paste = {};
     c.list_gen.Reset();
     c.list_present.Reset();
     c.queries.Reset();

@@ -2917,7 +2917,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // The model-change case needs the same cold-start order as a game.
     // Inline setup can hit its watchdog before the model is ever requested.
     na::first_setup::InlineForTests().store(!first_setup && !fg_model_case);
-    const bool fg_x2 = fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
+    const bool fg_recovery = !std::strcmp(arg1, "--fg-hud-recovery");
+    const bool fg_x2 = fg_recovery || fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
     // shared fold pass, the waiting period with DLAA on screen).
@@ -3204,6 +3205,48 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(pr.device_hr == S_OK, "no device removal");
             DeleteFileW(ini.c_str());
             std::printf(g_failed ? "FAIL: %d check(s) failed\n" : "PASS: x2 waits with the plain reason\n", g_failed);
+            std::fflush(stdout);
+            ExitProcess(g_failed ? 1u : 0u);
+        }
+        if (fg_recovery) {
+            // Exercise the live presenter with a screen-fixed HUD. The test judge loses its
+            // split after x3 starts and requires fresh GPU measurements before showing more.
+            st.fg_hud_move.store(0);
+            st.fg_multiplier.store(3);
+            static uint32_t observations = 0;
+            uint64_t before_hold = 0, before_x2 = 0, preparing = 0;
+            for (int frame = 0; frame < 1200; ++frame) {
+                Pump();
+                Scene(g.ctx.Get(), g, frame);
+                Post(g.ctx.Get(), g, true);
+                if (FAILED(g.swap->Present(0, 0))) { expect(false, "the real frame presents throughout the search"); break; }
+                const auto shown = na::present::GetStats().generated_shown;
+                const auto live = na::present::GetLiveStats();
+                if (!before_hold && shown >= 20) {
+                    before_hold = shown;
+                    na::present::SetHudCoverJudge([](uint64_t hits, uint64_t total, uint32_t frames) -> uint32_t {
+                        if (total && frames && hits <= total) observations += frames;
+                        return observations < 12 ? na::fglive::kCoverHold : na::fglive::kCoverShow;
+                    });
+                } else if (!before_x2 && observations >= 12 && shown >= before_hold + 24) {
+                    before_x2 = shown;
+                    preparing = live.skipped_preparing;
+                    na::fg::SetLiveChoice(1);
+                } else if (before_x2 && shown >= before_x2 + 24) {
+                    expect(live.skipped_preparing == preparing, "x3 to x2 reuses the existing allocation");
+                    break;
+                }
+                Sleep(4);
+            }
+            const auto pr = na::present::GetStats();
+            expect(before_hold >= 20, "x3 generated pictures before the split changed");
+            expect(observations >= 12 && na::present::GetLiveStats().skipped_hud_search >= 10,
+                   "the fixed-HUD route kept measuring real frames while generated pictures were withheld");
+            expect(before_x2 && pr.generated_shown >= before_x2 + 24, "generation resumed and continued at x2");
+            expect(pr.device_hr == S_OK, "no device removal");
+            std::printf("HUD recovery: shown before hold %llu, coverage samples %u, shown at x2 switch %llu, final %llu\n",
+                (unsigned long long)before_hold, observations, (unsigned long long)before_x2, (unsigned long long)pr.generated_shown);
+            DeleteFileW(ini.c_str());
             std::fflush(stdout);
             ExitProcess(g_failed ? 1u : 0u);
         }

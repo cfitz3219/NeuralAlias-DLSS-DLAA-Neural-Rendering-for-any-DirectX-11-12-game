@@ -3652,6 +3652,8 @@ void WorldRouteFrame(uint64_t ended)
     // levels and back does not try a world that just failed again at once.
     if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
+        // An active route that lost its reader must requalify even if the old targets reappear.
+        if (r.live) r.rehearsal.Frame(false);
         LeaveWorldLevel(r, ended);
         r.live = false;
         r.job_color = job->color; r.job_depth = job->depth; r.job_proof = job->proof; r.job_level = job->level;
@@ -4574,7 +4576,7 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
             if (!job->visible_ready) return;
             job->visible_active = true;
             g_route.check.Reset();
-            g_route.rehearsal.Reset();
+            g_route.rehearsal.Resume(g_route.rehearsal.Needed());
             g_route.frame_tag = 0;
         } else if (!job->visible_requested) {
             ComPtr<ID3D11Texture2D> screen;
@@ -5424,6 +5426,7 @@ void Uninstall()
     g_adaptive_scene.store(false, std::memory_order_relaxed);
     g_world_level.store(0);
     g_route = {};
+    g_route_levels.Forget();
     g_world_live.store(false);
     g_world_reference.store(false);
     g_world_frame_hold.store(0);
