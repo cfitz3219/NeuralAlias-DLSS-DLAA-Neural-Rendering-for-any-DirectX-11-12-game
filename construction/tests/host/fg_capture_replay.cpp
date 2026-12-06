@@ -11,6 +11,7 @@
 //   <camera>         a50 | a30 | a90: a static plausible camera (perspective, vertical field of view 50/30/90
 //                    degrees, aspect from the capture, near 0.1, far 1000, reversed depth, view = identity,
 //                    clip-to-previous = identity; the motion already holds the camera's motion).
+//                    free: run the live camera-free motion path on a capture without a separate HUD plane.
 //                    zero: every camera field zero, passed as valid (the module's camera gate is bypassed
 //                    here only) to see what the runtime does with no camera.
 //   <hud mode>       0 none. 1: the HUD-free picture of frame j is given as NVSDK_NGX_DLSSG_Parameter_HUDLess. It is
@@ -409,7 +410,7 @@ int main(int argc, char** argv)
     if (m0.present.format != 10 || m0.depth.format != 41 || (m0.motion.format != 16 && m0.motion.format != 34)) { Log("unexpected plane formats"); return 1; }
     const float aspect = static_cast<float>(W) / static_cast<float>(H);
     na::fg::Camera cam{};
-    const bool zero_cam = cam_name == "zero";
+    const bool zero_cam = cam_name == "zero" || cam_name == "free";
     if (!zero_cam) cam = MakeCamera(static_cast<float>(std::atof(cam_name.c_str() + 1)), aspect, m0.depth_inverted);
     {   // NA_FG_CAMMOTION=1: the motion INCLUDES the camera's motion (CameraMotionIncluded=1) even with the zero camera
         char cm[8] = {};
@@ -549,7 +550,7 @@ int main(int argc, char** argv)
         in.engine_frame = m.ordinal;
         in.camera = cam;
         in.camera_valid = hud_mode != 5; // the zero variant is passed as valid on purpose (tool only)
-        in.camera_free = hud_mode == 5;  // live T2: the module's own Route B camera-free path
+        in.camera_free = hud_mode == 5 || cam_name == "free";  // live T2: the module's own Route B camera-free path
         in.depth = depth.tex.Get();
         in.motion = motion.tex.Get();
         in.render_w = iw; in.render_h = ih; in.out_w = W; in.out_h = H;
@@ -671,7 +672,7 @@ int main(int argc, char** argv)
             ID3D12Resource* sm = um.filled ? um.filled : motion.tex.Get();
             const float sx = um.filled ? um.mv_scale_x : m.mv_x, sy = um.filled ? um.mv_scale_y : m.mv_y;
             for (uint32_t i = 0; i < n; ++i)
-                if (!steady.Record(lb.list.Get(), outs[i].Get(), color_prev.Get(), color.tex.Get(), sm, W, H, sx, sy, i)) { Log("frame %u: steadying not recorded", j); return 1; }
+                if (!steady.Record(lb.list.Get(), outs[i].Get(), color_prev.Get(), color.tex.Get(), sm, W, H, sx, sy, i, na::fg::SteadyPass::kLinear, float(i + 1) / float(n + 1))) { Log("frame %u: steadying not recorded", j); return 1; }
         }
         if (hud_mode == 5) /* live T2: the real frame's HUD through its own mask, by the live pass */
             for (uint32_t i = 0; i < n; ++i)

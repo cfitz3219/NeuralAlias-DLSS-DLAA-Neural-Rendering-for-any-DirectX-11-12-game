@@ -1,3 +1,4 @@
+#include "host_dx12/color/hdr10_shader.hpp"
 #include "glass_renderer.hpp"
 
 #include "glass_fringe.hpp"
@@ -55,25 +56,6 @@ float3 LinearToSrgb(float3 v)
 {
     v = max(v, 0.0);
     return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
-}
-static const float pq_m1 = 0.1593017578125, pq_m2 = 78.84375, pq_c1 = 0.8359375, pq_c2 = 18.8515625, pq_c3 = 18.6875;
-float3 NitsToPq(float3 n)
-{
-    float3 y = pow(saturate(n / 10000.0), pq_m1);
-    return pow((pq_c1 + pq_c2 * y) / (1.0 + pq_c3 * y), pq_m2);
-}
-float3 PqToNits(float3 e)
-{
-    float3 ep = pow(saturate(e), 1.0 / pq_m2);
-    return pow(max(ep - pq_c1, 0.0) / (pq_c2 - pq_c3 * ep), 1.0 / pq_m1) * 10000.0;
-}
-float3 Rec709To2020(float3 c)
-{
-    return float3(dot(c, float3(0.6274, 0.3293, 0.0433)), dot(c, float3(0.0691, 0.9195, 0.0114)), dot(c, float3(0.0164, 0.0880, 0.8956)));
-}
-float3 Rec2020To709(float3 c)
-{
-    return float3(dot(c, float3(1.6605, -0.5876, -0.0728)), dot(c, float3(-0.1246, 1.1329, -0.0083)), dot(c, float3(-0.0182, -0.1006, 1.1187)));
 }
 float4 ToScreen(float4 c)
 {
@@ -294,7 +276,7 @@ void Multiply(const float* a, const float* b, float* out)
 bool CompileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& out, std::string& error, bool post = false)
 {
     ComPtr<ID3DBlob> messages;
-    const std::string source = std::string(kOutputSource) + (post ? kPostSource : kShaderSource);
+    const std::string source = std::string(na::color::kHdr10Shader) + kOutputSource + (post ? kPostSource : kShaderSource);
     const HRESULT hr = D3DCompile(source.data(), source.size(), "NeuralAlias glass menu", nullptr, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &messages);
     if (SUCCEEDED(hr)) return true;

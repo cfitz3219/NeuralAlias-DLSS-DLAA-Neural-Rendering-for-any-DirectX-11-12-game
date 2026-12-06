@@ -2,6 +2,8 @@
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/depth_format.hpp"
 #include "host_dx12/fg/motion_prep.hpp"
+#include "host_dx12/fg/hdr10.hpp"
+#include <memory>
 #include "core/live_frame_gen.hpp"
 
 #include <windows.h>
@@ -64,6 +66,7 @@ struct State {
     uint32_t inputs_fresh = 0; // an evaluate happened since the last Generate
     // Route B: motion prepared for Frame Generation (fill + dead zone) and for the steadying (fill only).
     MotionPrep prep;
+    std::shared_ptr<Hdr10> hdr10;
     ID3D12Resource* mvecs = nullptr; // what evaluate_locked hands the runtime this frame
     UsedMotion used{};
     // Recording and submission are different events. Protect receipts with a
@@ -101,9 +104,10 @@ struct State {
         uint32_t w = 0, h = 0, rw = 0, rh = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
         uint32_t hudless = 0, ui = 0;
-        bool operator==(const FeatureKey& o) const { return w == o.w && h == o.h && rw == o.rw && rh == o.rh && format == o.format && hudless == o.hudless && ui == o.ui; }
+        bool convert_hdr = false;
+        bool operator==(const FeatureKey& o) const { return w == o.w && h == o.h && rw == o.rw && rh == o.rh && format == o.format && hudless == o.hudless && ui == o.ui && convert_hdr == o.convert_hdr; }
     };
-    struct Made { void* feature = nullptr; FeatureKey key{}; size_t vram = 0; };
+    struct Made { void* feature = nullptr; FeatureKey key{}; size_t vram = 0; std::shared_ptr<Hdr10> hdr10; };
     Made made;                     // finished beside the game, not yet taken over
     uint32_t making = 0;           // a creation is running on its own thread (NVIDIA's calls are not made under g.m)
     uint64_t epoch = 0;            // Shutdown advances it: a creation started before is not taken over
@@ -118,7 +122,7 @@ struct State {
     // slot ring (kSlots = 3 frames back) guarantees the lists that used it
     // have completed. Shutdown (called after the presenter waited for the
     // GPU) releases everything immediately.
-    struct Retired { void* feature; ComPtr<ID3D12Resource> tex[2]; uint64_t due; };
+    struct Retired { void* feature; ComPtr<ID3D12Resource> tex[2]; uint64_t due; std::shared_ptr<Hdr10> hdr10; };
     std::vector<Retired> retired;
     uint64_t generate_calls = 0;
     std::atomic<uint32_t> mv_size_mismatch{0}; // A74 review: motion vectors not at the depth's size (output-size MVs)
@@ -276,7 +280,7 @@ void drain_retired_locked(bool all)
 
 void release_feature_locked()
 {
-    if (g.feature) g.retired.push_back({g.feature, {}, g.generate_calls + kRetireAfter}); // A74 review: deferred
+    if (g.feature) g.retired.push_back({g.feature, {}, g.generate_calls + kRetireAfter, std::move(g.hdr10)}); // A74 review: deferred
     g.feature = nullptr;
     g.need_reset = 1;
 }
@@ -340,6 +344,12 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
     void* params = nullptr;
     void* handle = nullptr;
     int32_t r = 0;
+    std::shared_ptr<Hdr10> hdr10;
+    if (ok && k.convert_hdr) {
+        hdr10 = std::make_shared<Hdr10>();
+        ok = hdr10->Init(dev.Get(), k.w, k.h);
+        if (!ok) stage = "the HDR10 conversion surfaces could not be prepared";
+    }
     ULONGLONG create_ms = 0;
     if (ok) {
         r = reinterpret_cast<PfnAllocParams>(rt.allocate_parameters)(&params);
@@ -414,13 +424,13 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
                 const bool wanted = g.epoch == epoch;
                 if (ok && wanted) {
                     if (g.made.feature) release.push_back(g.made.feature);
-                    g.made = {handle, k, bytes};
+                    g.made = {handle, k, bytes, std::move(hdr10)};
                 } else if (handle) {
                     release.push_back(handle);
                 }
                 if (!ok && wanted) {
                     char buf[112];
-                    snprintf(buf, sizeof(buf), "Frame Generation could not start (NVIDIA code 0x%08X).", static_cast<unsigned>(r));
+                    snprintf(buf, sizeof(buf), "Frame Generation could not start: %s (code 0x%08X).", stage, static_cast<unsigned>(r));
                     latch(buf);
                 }
             }
@@ -441,8 +451,12 @@ enum class FeatureNow { Failed, Ready, Starting };
 FeatureNow ensure_feature_locked(const FrameInfo& f)
 {
     const bool ui = f.hudless && f.ui, ui_alpha = f.hudless && f.ui_alpha;
-    const State::FeatureKey want{f.width, f.height, g.in_w, g.in_h, f.format, f.hudless ? 1u : 0u, (ui ? 1u : 0u) | (ui_alpha ? 2u : 0u)};
-    const State::FeatureKey have{g.feat_w, g.feat_h, g.feat_rw, g.feat_rh, g.feat_format, g.feat_hudless, g.feat_ui};
+    // The live presenter supplies a HUD-free scene and pastes its own HUD after generation.
+    // NVIDIA's HDR input is 10-bit PQ. A game can still present its real pictures in linear scRGB.
+    const bool convert_hdr = f.hdr && f.format == DXGI_FORMAT_R16G16B16A16_FLOAT && !f.hudless && !f.ui && !f.ui_alpha;
+    const State::FeatureKey want{f.width, f.height, g.in_w, g.in_h, convert_hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : f.format,
+                                 f.hudless ? 1u : 0u, (ui ? 1u : 0u) | (ui_alpha ? 2u : 0u), convert_hdr};
+    const State::FeatureKey have{g.feat_w, g.feat_h, g.feat_rw, g.feat_rh, g.feat_format, g.feat_hudless, g.feat_ui, static_cast<bool>(g.hdr10)};
     if (g.feature && have == want) return FeatureNow::Ready;
     release_feature_locked(); // the previous one stays owned by the retired list until the graphics card is past it
     if (g.made.feature) {
@@ -453,6 +467,7 @@ FeatureNow ensure_feature_locked(const FrameInfo& f)
             g.feat_rw = want.rw;
             g.feat_rh = want.rh;
             g.feat_format = want.format;
+            g.hdr10 = std::move(g.made.hdr10);
             g.feat_hudless = want.hudless;
             g.feat_ui = want.ui;
             g.need_reset = 1;
@@ -822,7 +837,7 @@ void NotePaused(const char* why)
 
 static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
 {
-    // Route B: fill "nothing known" motion, and give Frame Generation a 1-render-pixel dead zone
+    // Route B: fill "nothing known" motion, and give Frame Generation a 1-display-pixel dead zone
     // (motion_prep.hpp). Without typed UAV stores for the motion format, the copy goes as it is.
     g.mvecs = nullptr;
     g.used = {};
@@ -834,7 +849,10 @@ static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const Fr
                 g.prep.Release();
             }
         }
-        if (g.prep.Record(list, g.device.Get(), g.motion_copy.Get(), g.last_in.mv_scale_x, g.last_in.mv_scale_y, 1.0f,
+        const auto grid = g.motion_copy->GetDesc();
+        const float display_scale_x = g.last_in.mv_scale_x * float(f.width) / float(grid.Width);
+        const float display_scale_y = g.last_in.mv_scale_y * float(f.height) / float(grid.Height);
+        if (g.prep.Record(list, g.device.Get(), g.motion_copy.Get(), display_scale_x, display_scale_y, 1.0f,
                           static_cast<uint32_t>(g.generate_calls % MotionPrep::kPages))) {
             g.mvecs = g.prep.ForFg();
             g.used.filled = g.prep.Filled();
@@ -972,8 +990,17 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     // game's V-Sync setting's business, exactly as for a native title:
     // V-Sync off tears above the refresh rate, V-Sync on queues and paces.
     if (count < 1) count = 1;
+    FrameInfo input = f;
+    const uint32_t page = static_cast<uint32_t>(g.generate_calls % Hdr10::kPages);
+    if (g.hdr10) {
+        g.hdr10->Encode(list, f.color, page);
+        input.color = g.hdr10->Input();
+        input.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    }
     for (uint32_t i = 0; i < count; ++i) {
-        if (!evaluate_locked(list, f, outputs[i], count, i + 1)) { if (!i) g.used = {}; return i; } // latched; earlier outputs stay usable
+        ID3D12Resource* out = g.hdr10 ? g.hdr10->Output() : outputs[i];
+        if (!evaluate_locked(list, input, out, count, i + 1)) { if (!i) g.used = {}; return i; }
+        if (g.hdr10) g.hdr10->Decode(list, outputs[i], page, i);
     }
     g.need_reset=0;
     g.last_count = count;

@@ -117,6 +117,7 @@ struct Handover {
     Mode preparing = Mode::Off; // asked for and being made ready (Off: nothing)
     Mode refused = Mode::Off;   // a request that was given up on (cleared when another mode is asked for)
     uint32_t waited = 0;        // frames the mode being prepared has waited so far
+    uint32_t missed_evaluations = 0;
     uint64_t switches = 0, refusals = 0;
 
     struct Step {
@@ -133,10 +134,11 @@ struct Handover {
         if (asked != refused) refused = asked == Mode::Off ? Mode::Off : refused == asked ? refused : Mode::Off;
         if (asked == refused && asked != Mode::Off) asked = shown; // given up on: stay where we are
         Step s;
+        s.show_reset = missed_evaluations != 0;
         if (asked == shown) { preparing = Mode::Off; waited = 0; s.show = shown; return s; }
         if (preparing != asked) { preparing = asked; waited = 0; }
         if (ready) { // the screen changes now
-            shown = asked; preparing = Mode::Off; waited = 0; ++switches;
+            shown = asked; missed_evaluations = 0; preparing = Mode::Off; waited = 0; ++switches;
             s.show = shown; s.show_reset = true; s.switched = true;
             return s;
         }
@@ -144,12 +146,21 @@ struct Handover {
         s.show = shown; s.prepare = asked;
         return s;
     }
+    // A first evaluation can reject a scene still carrying the previous level's sample.
+    // Retry with fresh history. A continuing failure retains the existing hard-refusal path.
+    bool EvaluationFailed(Mode m)
+    {
+        if (++missed_evaluations < 3) return false;
+        Refuse(m);
+        return true;
+    }
+    void EvaluationSucceeded() { missed_evaluations = 0; }
     // Mode m cannot run here (NVIDIA refused its feature, or it failed on screen): it is given up on until
     // another mode is asked for; if it was on screen, DLAA takes over.
     constexpr void Refuse(Mode m)
     {
         if (m == Mode::Off) return;
-        refused = m; ++refusals; waited = 0;
+        missed_evaluations = 0; refused = m; ++refusals; waited = 0;
         if (preparing == m) preparing = Mode::Off;
         if (shown == m) { shown = Mode::Off; ++switches; }
     }

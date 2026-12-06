@@ -2426,13 +2426,13 @@ HRESULT Present(const PresentArgs& a)
                 else if (um.reset || um.frame_id != c->frame_id) { g_drop_reset.fetch_add(1, std::memory_order_relaxed); drop = "history reset"; }
                 else if (!um.filled) { g_drop_motion.fetch_add(1, std::memory_order_relaxed); drop = "no motion guide"; }
                 else {
-                    // Every generated picture of the frame is steadied (x3: both): a still area is the same at any
-                    // time between the two real frames. The first picture's page is the one counted.
+                    // Use the same display time as the HUD paste, including both x3 phases.
                     const uint32_t page = static_cast<uint32_t>((c->frame_id * na::fglive::kMaxGeneratedThisBuild) % na::fg::SteadyPass::kPages);
                     bool steadied = true;
                     for (uint32_t i = 0; i < count && steadied; ++i)
                         steadied = g_steady.Record(c->list_gen.Get(), outs[i], older.hudfree.Get(), s.hudfree.Get(), um.filled, fi.width, fi.height,
-                                                   um.mv_scale_x, um.mv_scale_y, (page + i) % na::fg::SteadyPass::kPages, picture);
+                                                   um.mv_scale_x, um.mv_scale_y, (page + i) % na::fg::SteadyPass::kPages, picture,
+                                                   float(i + 1) / float(count + 1));
                     if (steadied) {
                         s.steady_ran = true;
                         s.steady_page = page;

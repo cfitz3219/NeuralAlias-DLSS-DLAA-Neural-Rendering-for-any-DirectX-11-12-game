@@ -105,6 +105,19 @@ int main() { return test::run({
         const auto s = h.Begin(Mode::Performance, true, true);
         CHECK(s.show == Mode::Off && !s.switched);
     }},
+    {"a transient failure retries the requested level and resets history", [] {
+        Handover h;
+        h.Begin(Mode::Quality, true, true);
+        CHECK(!h.EvaluationFailed(Mode::Quality));
+        const auto retry = h.Begin(Mode::Quality, true, true);
+        CHECK(retry.show == Mode::Quality && retry.show_reset);
+        h.EvaluationSucceeded();
+        CHECK(!h.Begin(Mode::Quality, true, true).show_reset);
+        CHECK(!h.EvaluationFailed(Mode::Quality));
+        CHECK(!h.EvaluationFailed(Mode::Quality));
+        CHECK(h.EvaluationFailed(Mode::Quality));
+        CHECK(h.refused == Mode::Quality && h.shown == Mode::Off);
+    }},
     {"a picture the fold cannot run on goes back to DLAA at once", [] {
         Handover h;
         auto s = h.Begin(Mode::Performance, false, false);
