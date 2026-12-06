@@ -352,6 +352,16 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
 						</div>
 					</div>
+					<h4 class="second">RESPONSIVENESS</h4>
+					<div class="rowl" data-class-na="!reflex_offered"><span>NVIDIA Reflex</span>
+						<div class="seg small" id="rfseg">
+							<div class="hlglow" id="rfhlglow"/><div class="hl" id="rfhl"/>
+							<div class="opt" data-class-on="reflex == 0" data-class-na="!reflex_offered" data-event-click="set_reflex(0)">Off</div>
+							<div class="opt" data-class-on="reflex == 1" data-class-na="!reflex_offered" data-event-click="set_reflex(1)">On</div>
+							<div class="opt" data-class-on="reflex == 2" data-class-na="!reflex_offered" data-event-click="set_reflex(2)">Boost</div>
+						</div>
+					</div>
+					<div class="note" data-if="reflex_note != ''">{{reflex_note}}</div>
 				</div>
 			</div>
 			<div class="card last">

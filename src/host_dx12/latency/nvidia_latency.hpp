@@ -1,8 +1,12 @@
 #pragma once
 #include <d3d12.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+#include <array>
 #include <cstdint>
 #include "host_dx12/latency/native_audit.hpp"
 #include "host_dx12/latency/engine_frames.hpp"
+#include "host_dx12/latency/present_timed.hpp"
 
 namespace na::latency {
 struct Stats {
@@ -18,14 +22,41 @@ struct Stats {
     uint32_t engine_attached = 0, engine_available = 0, external_owner = 0;
     uint64_t engine_sleep = 0, engine_markers = 0, engine_complete = 0, engine_rejected = 0, engine_errors = 0;
     int32_t engine_last_result = -1;
+    // Reflex for every game (present_timed.hpp): who times it, why, and what it measured.
+    Timing timing = Timing::None;
+    const char* timing_why = "";
+    const char* present_device = "none"; // which device the driver is told about
+    uint64_t present_frames = 0, present_sleeps = 0, present_errors = 0, chain_switches = 0;
+    int32_t present_result = -1;
+    float sleep_ms = 0, sleep_p95 = 0;   // time the game's thread waited in the driver's Sleep (last 256 frames)
+    float render_p95 = 0, gpu_frame_ms = 0; // driver report: frame start to GPU end (95th percentile), GPU frame time
+    std::array<float, 3> mode_ms{};      // session mean of frame start to GPU end, by switch position (Off, On, On + Boost)
+    std::array<uint64_t, 3> mode_frames{};
 };
-// Init thread only. Official NVAPI entry points, system driver, process lifetime.
+// Init thread only. Official NVAPI entry points, system driver, process lifetime. Safe to call twice.
 void Initialize();
-// Present only binds the device and polls diagnostics. Sleep belongs to the
-// hash-pinned engine simulation entry, never to Present or the message loop.
-void Update(ID3D12Device* device, HWND window);
+// Hidden switch [latency] present_timed (default 1): 0 keeps NeuralAlias from timing Reflex at Present.
+void SetPresentTimingAllowed(bool allowed);
+// The driver's mode, Sleep and marker functions were all reached (an NVIDIA graphics card and driver).
+bool DriverReady();
+// Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
+// Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
+// Sleep is timed at the game's Present (GamePresentEnd below).
+void Update(IUnknown* device, HWND window);
 void EngineBegin(uint64_t frame);
 void EngineMark(uint64_t frame, Phase phase);
 void GeneratedPresent(uint64_t frame, bool end);
 Stats GetStats();
+
+// Reflex timed at the game's Present, for any DX11 or DX12 game without Reflex of its own. Both
+// Present hooks (Present and Present1, every API) call Begin before the game's Present and End after
+// it returned; End waits in the driver's Sleep when Reflex is on. Nested and test presents, and the
+// presenter's own presents, are not the game's frames and are passed over.
+struct PresentToken {
+    bool timed = false;  // this Present is the game's frame and NeuralAlias times Reflex for it
+    uint64_t frame = 0;  // the frame its Present closes (0: none was started, e.g. the first Present)
+    Microsoft::WRL::ComPtr<IUnknown> device;
+};
+PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags);
+void GamePresentEnd(const PresentToken& token);
 }

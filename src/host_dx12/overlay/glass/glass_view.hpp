@@ -65,6 +65,10 @@ private:
     int dlss_model_ = 255;
     float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
+    bool reflex_offered_ = false;
+    int reflex_ = 1;
+    Rml::String reflex_note_;
+    float rf_hl_[2] = {-1.f, -1.f};
     int nr_style_ = 0, nr_style_count_ = 1;
     std::vector<int> nr_styles_; // 1, 2, 3 ...
     float ns_hl_[2] = {-1.f, -1.f};

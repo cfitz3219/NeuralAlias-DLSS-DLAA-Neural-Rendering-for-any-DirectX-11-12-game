@@ -1661,6 +1661,19 @@ void write_status_line()
     char lm[900];
     int ln = snprintf(lm, sizeof(lm), "latency request=%d available=%u confirmed=%u game_sleep=%u native_n=%llu native_ms=%.2f set=%d query=%d foreground=%u vrr=%u cpl_vsync=%u iflip=%u sync=%u flags=0x%X ready_ms=%.2f ready_p95=%.2f real_age_ms=%.2f real_age_p95=%.2f interval_ms=%.2f interval_p95=%.2f present_ms=%.2f backlog=%u\r\n", na::settings::Get().reflex_mode.load(), latency.available, latency.low_latency, latency.game_sleep, static_cast<unsigned long long>(latency.native_samples), latency.native_render_ms, latency.set_result, latency.query_result, latency.foreground, latency.fullscreen_vrr, latency.vsync_override, latency.independent_flip, pr.requested_sync, pr.requested_flags, pr.ready_age.mean, pr.ready_age.p95, pr.real_age.mean, pr.real_age.p95, pr.submit_interval.mean, pr.submit_interval.p95, pr.present_call.mean, pr.backlog);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
+    {   // Reflex for every game: who times it and why, then the driver's measured delay by switch position
+        // (frame start to the graphics card finishing it; the mouse and the screen are not included).
+        const int sw = na::settings::Get().reflex_mode.load();
+        ln = snprintf(lm, sizeof(lm), "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
+                      na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
+                      static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
+                      static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
+                      latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms,
+                      latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
+                      latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),
+                      na::settings::Get().fg_enabled.load() != 0 ? 1u : 0u, latency.timing_why);
+        if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
+    }
     ln = snprintf(lm, sizeof(lm), "reflex_observers sleep=%u marker=%u dropped=%llu (incoming calls, not engine-placement qualification)\r\n", latency.sleep_observer, latency.marker_observer, static_cast<unsigned long long>(latency.audit_dropped));
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     for (uint32_t kind = 0; kind < na::latency::NativeAudit::Slots; ++kind) {
@@ -4547,8 +4560,26 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
     return live && na::present::Enabled();
 }
 
+// NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the markers go around the
+// game's Present and the driver's wait runs right after it returns, once everything below has finished
+// (the object lives for the whole hook). The presenter's own presents are not the game's frames.
+struct ReflexFrame {
+    bool counted = false;
+    na::latency::PresentToken token;
+    ReflexFrame(IDXGISwapChain* sc, UINT flags)
+    {
+        if (na::present::IsPresentThread()) return;
+        counted = true;
+        token = na::latency::GamePresentBegin(sc, flags);
+    }
+    ~ReflexFrame() { if (counted) na::latency::GamePresentEnd(token); }
+    ReflexFrame(const ReflexFrame&) = delete;
+    ReflexFrame& operator=(const ReflexFrame&) = delete;
+};
+
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present(sc, sync, flags);
     if (api == na::on12::GraphicsApi::Dx11) {
@@ -4604,6 +4635,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
 HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* pp)
 {
+    ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present1(sc, sync, flags, pp);
     if (api == na::on12::GraphicsApi::Dx11) {

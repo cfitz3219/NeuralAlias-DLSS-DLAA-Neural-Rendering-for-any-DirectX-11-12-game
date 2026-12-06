@@ -115,6 +115,9 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("nr_can", &nr_can_);
     c.Bind("nr_on", &nr_on_);
     c.Bind("nr_model", &nr_model_);
+    c.Bind("reflex_offered", &reflex_offered_);
+    c.Bind("reflex", &reflex_);
+    c.Bind("reflex_note", &reflex_note_);
     c.Bind("upscaler_offered", &upscaler_offered_);
     c.Bind("upscaler", &upscaler_);
     c.Bind("dlss_offered", &dlss_offered_);
@@ -195,6 +198,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         const int m = args[0].Get<int>(-1);
         if ((m != 0 && m != 1) || m == nr_model_) return;
         if (actions_.set_nr_model) actions_.set_nr_model(m);
+    });
+    // NVIDIA Reflex: Off (0), On (1) or On + Boost (2). Live, no restart.
+    c.BindEventCallback("set_reflex", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !reflex_offered_) return;
+        const int m = args[0].Get<int>(-1);
+        if (m < 0 || m > 2 || m == reflex_) return;
+        if (actions_.set_reflex) actions_.set_reflex(m);
     });
     // Frame Gen Models: Quality (2) or Fast (3).
     c.BindEventCallback("set_fg_model", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
@@ -401,6 +411,9 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(nr_can_, s.nr_can)) dirty("nr_can");
     if (Assign(nr_on_, s.nr_on)) dirty("nr_on");
     if (Assign(nr_model_, s.nr_model)) dirty("nr_model");
+    if (Assign(reflex_offered_, s.reflex_offered)) dirty("reflex_offered");
+    if (Assign(reflex_, s.reflex)) dirty("reflex");
+    if (Assign(reflex_note_, Rml::String(s.reflex_note))) dirty("reflex_note");
     if (Assign(game_, Rml::String(s.game))) dirty("game");
     if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";
@@ -541,6 +554,7 @@ void View::AfterLayout()
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
+    PlaceHighlight("rfseg", "rfhl", "rfhlglow", reflex_, reflex_offered_, rf_hl_);                              // NVIDIA Reflex: Off | On | Boost
     PlaceHover();
 }
 
