@@ -39,6 +39,7 @@ struct DebugItem {
 // What the menu shows. Filled by the host once per menu frame.
 struct Snapshot {
     bool loupe_available = false, loupe_open = false, loupe_ready = false, loupe_saving = false;
+    bool loupe_split = false; // the open comparison is shown as the whole screen in two halves, not as the Loupe
     std::string loupe_note;
     std::string game;           // window title, for the support card
     bool enabled = true;        // NeuralAlias picture work on
@@ -86,7 +87,7 @@ struct Snapshot {
 
 // What the person asked for. Every member may be null (the harness leaves most of them out).
 struct Actions {
-    void (*loupe)(int action) = nullptr; // 0 open/close, 1 snapshot, 2 take a new pair
+    void (*loupe)(int action) = nullptr; // 0 Loupe on/off, 1 snapshot, 2 take a new pair, 3 Split screen on/off
     void (*set_enabled)(bool on) = nullptr;
     void (*set_level)(int index) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
