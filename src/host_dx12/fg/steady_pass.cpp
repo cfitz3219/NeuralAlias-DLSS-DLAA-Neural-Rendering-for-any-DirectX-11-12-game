@@ -13,7 +13,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace na::fg {
 namespace {
-// the fg_static_midpoint.hlsl (construction/research/fg-wire-shimmer, 93d279ca). Unchanged in what it writes.
+// Based on fg_static_midpoint.hlsl (construction/research/fg-wire-shimmer, 93d279ca).
 // Added: the cbuffer carries mvScale (each motion sample is decoded to render pixels with it before the
 // existing render-to-display scale), and a count of the pixels it changed (one atomic per 16x16 group
 // into `touched` at `countAt`; the early return became an `inside` test so every lane reaches the
@@ -55,7 +55,7 @@ Texture2D<float4> newer : register(t1);
 Texture2D<float2> motion : register(t2);
 RWTexture2D<float4> generated : register(u0);
 RWByteAddressBuffer touched : register(u1);
-cbuffer Frame : register(b0) { uint width, height; float2 mvScale; uint countAt; };
+cbuffer Frame : register(b0) { uint width, height; float2 mvScale; uint countAt; float fraction; };
 groupshared uint changed;
 groupshared float diff[28*28];
 groupshared float h5[28*24];
@@ -114,8 +114,8 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
     float weight=saturate((.85-speed)/.55)*saturate((2.3-disagreement)/1.4);
     if(weight>0) {
         float4 g=generated[p];
-        float3 mid=.5*(DECODE(older[p].rgb)+DECODE(newer[p].rgb));
-        generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),mid,weight)),g.a);
+        float3 atTime=lerp(DECODE(older[p].rgb),DECODE(newer[p].rgb),fraction);
+        generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),atTime,weight)),g.a);
         InterlockedAdd(changed,1);
     }
     }
@@ -153,7 +153,7 @@ bool SteadyPass::Init(ID3D12Device* device, DXGI_FORMAT format, char* reason, si
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[0].DescriptorTable = {2, ranges};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants = {0, 0, 5};
+    p[1].Constants = {0, 0, 6};
     D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
@@ -204,7 +204,7 @@ bool SteadyPass::Init(ID3D12Device* device, DXGI_FORMAT format, char* reason, si
 
 bool SteadyPass::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* older, ID3D12Resource* newer,
                         ID3D12Resource* motion, uint32_t w, uint32_t h, float mv_scale_x, float mv_scale_y, uint32_t page,
-                        uint32_t encoding)
+                        uint32_t encoding, float fraction)
 {
     if (!pso_ || !list || !generated || !older || !newer || !motion || !w || !h || encoding >= kEncodings) return false;
     ID3D12PipelineState* pso = variants_[encoding].Get();
@@ -257,8 +257,8 @@ bool SteadyPass::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generat
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(pso);
     list->SetComputeRootDescriptorTable(0, gpu);
-    struct { uint32_t w, h; float sx, sy; uint32_t at; } k{w, h, mv_scale_x, mv_scale_y, 4u * page};
-    list->SetComputeRoot32BitConstants(1, 5, &k, 0);
+    struct { uint32_t w, h; float sx, sy; uint32_t at; float fraction; } k{w, h, mv_scale_x, mv_scale_y, 4u * page, fraction};
+    list->SetComputeRoot32BitConstants(1, 6, &k, 0);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     b.UAV.pResource = generated;

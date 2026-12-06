@@ -3681,7 +3681,11 @@ void WorldRouteFrame(uint64_t ended)
         else clean = true;
         if (tally.last_query_draw) {
             job->query_free_frames = 0;
-            if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) &&
+            // A shorter frame can put its entire post-query tail below last frame's cutoff.
+            // No draws pass in that case, so the break counter alone can never move the cutoff back.
+            const bool prefix_hid_tail = job->after_query_draw >= tally.world_draws &&
+                                         tally.held[size_t(WorldHold::Interleaved)] && !tally.would && !tally.went_small;
+            if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores || prefix_hid_tail) &&
                 tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw) {
                 // VARIANT: world/after-visibility-queries
                 job->after_query_draw = tally.last_query_draw;

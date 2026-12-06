@@ -25,5 +25,6 @@ bool FormatMenuStatus(char* out, size_t capacity);
 bool FormatReplayStatus(char* out, size_t capacity);
 // DLSS Quality / Performance on this route (the fold, core/fold_shading.hpp): the Home menu's line, and
 // the texture-detail step a level adds to the game's samplers (0 for DLAA, -1 while a level is on screen).
+bool FoldRefused(uint32_t level);
 void FoldStatus(char* out, size_t capacity);
 }

@@ -56,7 +56,7 @@ WorldNow ReadWorld(bool native11, uint32_t stored)
         using State = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = na::native11::WorldRoute();
         w.balanced_offered = world.state != State::Held;
-        w.small_on_screen = world.state == State::Small || world.state == State::Checking;
+        w.small_on_screen = stored && world.level == stored && (world.state == State::Small || world.state == State::Checking);
     } else {
         const auto world = na::scale::GetAutomaticSceneStats();
         w.balanced_offered = world.manages_levels && !world.held;
@@ -430,8 +430,10 @@ void FillSnapshot(Snapshot& s, const char* game)
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;
-        else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() != 0)
+        else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
             s.status = PictureStatus::UpscaledShaders;
+        else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))
+            s.status = PictureStatus::FailedToStart;
         else s.status = stored ? PictureStatus::Preparing : PictureStatus::Quiet;
     }
 

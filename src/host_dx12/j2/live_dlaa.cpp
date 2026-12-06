@@ -2985,7 +2985,7 @@ void fold_advance(bool running)
     const bool back_to_dlaa = na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed) == 0;
     const na::fold::Mode m = running && !Paused() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
     g_fold.frame_mode = m;
-    g_fold.spacing = na::fold::JitterSpacing(m, na::fold::Mode::Off); // nothing runs unseen beside the shown mode
+    g_fold.spacing = na::fold::JitterSpacing(m, na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed)));
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
     if (rate != g_fold.rate_set) {
         na::observe::SetSceneCoarseShading(rate);
@@ -6108,11 +6108,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // frame the new one is shown, and the next mode's feature is started now, right after this Evaluate.
         if (g_fold.release_view_after) { na::dlss::ReleaseView(g_fold.release_view_after); g_fold.release_view_after = 0; }
         // (DLSS <-> FSR 3.1 being switched refuses frames for a moment: not the level's fault.)
-        if (!evaluated && fold_shown != na::fold::Mode::Off && !na::dlss::UpscalerSwitchPending()) {
-            g_fold.pass.hand.Refuse(fold_shown);
-            fold_why("DLSS did not accept the folded picture");
-            na::eventlog::Emit("fold", "REFUSED %s at frame %llu: DLSS did not accept the folded picture (%ux%u). DLAA takes over.",
-                               na::fold::Name(fold_shown), static_cast<unsigned long long>(g.frame), e.render_w, e.render_h);
+        if (evaluated) g_fold.pass.hand.EvaluationSucceeded();
+        else if (fold_shown != na::fold::Mode::Off && !na::dlss::UpscalerSwitchPending()) {
+            const auto backend = na::dlss::GetStats();
+            const bool refused = g_fold.pass.hand.EvaluationFailed(fold_shown);
+            if (refused) fold_why(backend.reason);
+            na::eventlog::Emit("fold", "%s %s at frame %llu: %s (jitter=%.3f,%.3f input=%ux%u)",
+                               refused ? "REFUSED" : "retrying", na::fold::Name(fold_shown),
+                               static_cast<unsigned long long>(g.frame), backend.reason, e.jitter_x, e.jitter_y, e.render_w, e.render_h);
         }
         if (g_fold.prepare_after) {
             g_fold.prepare_after = false;
@@ -11224,6 +11227,7 @@ int FormatInlineCost(char* out, size_t n)
         t[kIcRecord] * us, t[kIcCamera] * us, t[kIcEvaluate] * us, t[kIcAfter] * us, t[kIcSetup]*us, t[kIcCopies]*us, t[kIcFlow]*us, t[kIcTextures]*us, t[kIcGameMotion]*us, t[kIcMotion]*us, t[kIcAO]*us, t[kIcFinish]*us, double(mx) * us);
 }
 
+bool FoldRefused(uint32_t level) { return level && g_fold.st.refused.load(std::memory_order_relaxed) == level; }
 void FoldStatus(char* out, size_t n) { g_fold.st.Format(out, n); }
 uint64_t FoldDeliveredFrames() { return g_fold_delivered_frames.load(std::memory_order_relaxed); }
 
