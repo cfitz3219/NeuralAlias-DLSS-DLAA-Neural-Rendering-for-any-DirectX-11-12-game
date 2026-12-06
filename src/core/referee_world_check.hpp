@@ -293,8 +293,13 @@ public:
                uint64_t hold_until = 0)
     {
         if (!level || level >= kLevels) return;
-        auto& m = kept_[level];
-        m = {true, check.Failed(), check.Inconclusive(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
+        auto& layouts = kept_[level];
+        auto* slot = &layouts.front();
+        for (auto& entry : layouts) {
+            if (entry.known && entry.scope == scope) { slot = &entry; break; }
+            if (!entry.known || (slot->known && entry.left < slot->left)) slot = &entry;
+        }
+        *slot = {true, check.Failed(), check.Inconclusive(), check.RestFrames(), check.Rested(), rehearsal.Needed(), scope, frame, hold_until};
     }
     // True when something was kept for this level and world. `hold_until`: the caller's own wait, if it has one.
     bool Enter(uint32_t level, uint64_t scope, WorldCheck& check, WorldRehearsal& rehearsal, uint64_t frame,
@@ -304,14 +309,17 @@ public:
         rehearsal.Reset();
         if (hold_until) *hold_until = 0;
         if (!level || level >= kLevels) return false;
-        const auto& m = kept_[level];
-        if (!m.known || m.scope != scope || frame < m.left) return false;
-        const uint64_t away = frame - m.left;
-        const uint64_t rested = m.rested + away;
-        check.Resume(m.failed, m.rest, rested > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(rested), m.inconclusive);
-        rehearsal.Resume(m.need);
-        if (hold_until) *hold_until = m.hold_until;
-        return true;
+        for (const auto& m : kept_[level]) {
+            if (!m.known || m.scope != scope || frame < m.left) continue;
+            const uint64_t away = frame - m.left;
+            // Saturate before adding to avoid an overflow on a long absence.
+            const uint32_t extra = away > WorldCheck::kLongestRest ? WorldCheck::kLongestRest : uint32_t(away);
+            check.Resume(m.failed, m.rest, m.rested + extra, m.inconclusive);
+            rehearsal.Resume(m.need);
+            if (hold_until) *hold_until = m.hold_until;
+            return true;
+        }
+        return false;
     }
     void Forget() { *this = {}; }
 
@@ -321,7 +329,9 @@ private:
         uint32_t rest = WorldCheck::kFirstRest, rested = 0, need = WorldRehearsal::kFirst;
         uint64_t scope = 0, left = 0, hold_until = 0;
     };
-    std::array<Kept, kLevels> kept_{};
+    // A game can alternate between several scene targets at one level (views, menus, reflections).
+    // Keep only recent waiting times. Every return still requires fresh picture evidence.
+    std::array<std::array<Kept, 4>, kLevels> kept_{};
 };
 
 } // namespace na::referee

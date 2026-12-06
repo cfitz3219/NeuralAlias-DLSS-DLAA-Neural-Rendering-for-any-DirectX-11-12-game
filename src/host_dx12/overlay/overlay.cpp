@@ -979,7 +979,7 @@ void write_fglive_line()
         static char last_wait[200] = {};
         if (std::strcmp(last_wait, lv.waiting)) { // x2 on but nothing generated for over a second: say why, once per change
             strncpy_s(last_wait, lv.waiting, _TRUNCATE);
-            na::eventlog::Emit("fg_live", "%s", lv.waiting[0] ? lv.waiting : "x2 is generating pictures (or Off).");
+            na::eventlog::Emit("fg_live", "%s", lv.waiting[0] ? lv.waiting : "Frame Generation is no longer reporting a wait.");
         }
     }
 }
