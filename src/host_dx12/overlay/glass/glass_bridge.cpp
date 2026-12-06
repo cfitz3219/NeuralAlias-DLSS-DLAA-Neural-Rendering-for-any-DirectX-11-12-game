@@ -11,6 +11,7 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/samplers.hpp"
@@ -184,6 +185,14 @@ void SetDlssModel(int model)
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA and Quality, M for Balanced and Performance)");
 }
+// NVIDIA Reflex, live: the next Present applies the new mode on the timed device (or the game's own Reflex).
+void SetReflex(int mode)
+{
+    if (mode < 0 || mode > 2) return;
+    na::settings::Get().reflex_mode.store(mode);
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=reflex value=%s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
+}
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
 // LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
@@ -304,6 +313,27 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
+// The note says what times Reflex in this game, then what the driver measured: the delay from a frame's
+// start to the graphics card finishing it, for the switch position in use and, once known, for Off.
+static void FillReflex(Snapshot& s, const na::settings::Settings& st)
+{
+    const auto l = na::latency::GetStats();
+    s.reflex_offered = na::latency::DriverReady();
+    const int mode = st.reflex_mode.load();
+    s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
+    if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
+    if (l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
+    if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
+    constexpr uint64_t kEnough = 120; // about two seconds of frames before a figure is shown
+    const size_t now = static_cast<size_t>(s.reflex);
+    if (l.mode_frames[now] < kEnough) { s.reflex_note = "Measuring the delay..."; return; }
+    char text[160];
+    if (s.reflex != 0 && l.mode_frames[0] >= kEnough)
+        std::snprintf(text, sizeof text, "Measured delay %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
+    else std::snprintf(text, sizeof text, "Measured delay %.1f ms.", l.mode_ms[now]);
+    s.reflex_note = text;
+}
+
 static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, bool offered)
 {
     const auto status = na::nr::GetStats();
@@ -357,6 +387,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
     s.fg_count = fg.sent_mode == 0 || fg.sent_mode == UINT32_MAX ? 0 : static_cast<int>(fg.sent_frames);
     if (s.fg_offered) s.fg_model_note = fg.reason;
     FillNeuralRendering(s, st, true);
+    FillReflex(s, st);
     FillDebug(s, false);
     s.debug_capture.erase(s.debug_capture.begin());
     s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
@@ -428,6 +459,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     }
     s.fg_offered = na::present::LiveFrameGeneration();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
+    FillReflex(s, st);
     { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
     const bool fg_on = st.fg_enabled.load() != 0;
     {
@@ -463,6 +495,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_nr_paper_white = &SetNrPaperWhite;
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
+    a.set_reflex = &SetReflex;
     a.debug = &DebugAction;
     g_close_menu = close;
     a.open_full_menu = open_full_menu;

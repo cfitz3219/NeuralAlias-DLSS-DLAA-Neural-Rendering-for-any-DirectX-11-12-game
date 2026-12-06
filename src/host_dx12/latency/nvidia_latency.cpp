@@ -4,8 +4,10 @@
 #include "host_dx12/settings.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
+#include "host_dx12/on12/d3d11_on12.hpp"
 #include <wrl/client.h>
 #include <dxgi.h>
+#include <d3d11.h>
 #include <nvapi.h>
 #include <mutex>
 #include <atomic>
@@ -40,6 +42,65 @@ EngineFrames engine_frames;
 uint64_t engine_sleep_count = 0, engine_marker_count = 0, engine_errors = 0;
 uint64_t last_sleep_frame = 0;
 int32_t engine_result = -1;
+std::atomic<bool> initialized{false};
+
+// ---- Reflex timed at the game's Present (present_timed.hpp) ----
+thread_local unsigned t_present_depth = 0; // only the outermost Present of a thread is the game's frame
+std::atomic<bool> present_allowed{true};    // [latency] present_timed, read at start
+std::atomic<IUnknown*> present_owner{nullptr}; // identity only: the device timed at Present
+std::mutex present_lock;                    // never held during the driver's Sleep
+ChainBinding binding;
+PresentFrames present_frames;
+Microsoft::WRL::ComPtr<IUnknown> present_device;
+HWND present_window = nullptr;
+const char* present_kind = "none";
+Timing present_timing = Timing::None;
+const char* present_why = "Waiting for the game's first picture.";
+uint64_t present_frame_count = 0, present_sleep_count = 0, present_error_count = 0;
+int32_t present_last = -1;
+Samples sleep_samples;
+// Driver reports by switch position (stats_lock).
+ModeLatency by_mode;
+Samples render_samples, gpu_frame_samples;
+int last_polled_mode = -2;
+
+uint64_t NowUs()
+{
+    static const int64_t frequency = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart ? f.QuadPart : 1; }();
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    return static_cast<uint64_t>(now.QuadPart / frequency * 1000000 + now.QuadPart % frequency * 1000000 / frequency);
+}
+
+// The device the driver must be told about is the one that owns the swap chain the picture is shown
+// with: the game's D3D12 device, NeuralAlias's D3D12 presentation of a DX11 game (the DX11 proxy chain:
+// that queue waits on the game's DX11 work, so its frame ends when the game's frame ends), or the
+// game's own D3D11 device when its chain was not taken over.
+Microsoft::WRL::ComPtr<IUnknown> ResolveDevice(IDXGISwapChain* chain, const char** kind, HWND* window)
+{
+    *kind = "none";
+    DXGI_SWAP_CHAIN_DESC desc{};
+    *window = SUCCEEDED(chain->GetDesc(&desc)) ? desc.OutputWindow : nullptr;
+    Microsoft::WRL::ComPtr<IUnknown> out;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    if (SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&queue))) && queue) {
+        Microsoft::WRL::ComPtr<ID3D12Device> d12;
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d12))) && d12) {
+            *kind = na::on12::NativeProxy(chain) ? "d3d12_presenting_dx11" : "d3d12";
+            out = d12;
+            return out;
+        }
+    }
+    Microsoft::WRL::ComPtr<ID3D11Device> d11;
+    if (SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&d11))) && d11) { *kind = "d3d11"; out = d11; }
+    return out;
+}
+
+NvAPI_Status PresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYPE type)
+{
+    NV_LATENCY_MARKER_PARAMS p{}; p.version = NV_LATENCY_MARKER_PARAMS_VER;
+    p.frameID = frame; p.markerType = type;
+    return native_marker(device, &p);
+}
 
 NativeCall BeginCall(IUnknown* device, void* caller) {
     LARGE_INTEGER qpc{}; QueryPerformanceCounter(&qpc);
@@ -93,6 +154,7 @@ NvAPI_Status __cdecl SetMode(IUnknown* dev, NV_SET_SLEEP_MODE_PARAMS* params) {
 }
 }
 void Initialize() {
+    if (initialized.exchange(true)) return; // the DXGI host and the Streamline proxy may both start it
     // Never load a game-directory nvapi proxy or alter system-wide profiles.
     HMODULE module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) return;
@@ -112,8 +174,16 @@ void Initialize() {
     // The module and hooking session intentionally live until process exit.
     ready.store(true, std::memory_order_release);
 }
-void Update(ID3D12Device* device, HWND window) {
+bool DriverReady() { return ready.load(std::memory_order_acquire) && set_mode && native_sleep && native_marker; }
+void SetPresentTimingAllowed(bool allowed) { present_allowed.store(allowed, std::memory_order_release); }
+namespace { void UpdateDevice(IUnknown* device, HWND window, bool from_present); }
+void Update(IUnknown* device, HWND window) { UpdateDevice(device, window, false); }
+namespace {
+void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
     if (!settings::EffectsReady() || !device || !ready.load(std::memory_order_acquire)) return;
+    // While Reflex is timed at Present, that device is the one the driver is told about; another caller
+    // (the presenter on another queue) must not move the mode to a second device every frame.
+    if (!from_present) { IUnknown* owner = present_owner.load(std::memory_order_acquire); if (owner && owner != device) return; }
     std::unique_lock<std::mutex> lock(control, std::try_to_lock);
     if (!lock.owns_lock()) return;
     const auto now = GetTickCount64();
@@ -151,10 +221,19 @@ void Update(ID3D12Device* device, HWND window) {
             NV_LATENCY_RESULT_PARAMS result{}; result.version = NV_LATENCY_RESULT_PARAMS_VER;
             if (get_latency(device, &result) == NVAPI_OK) {
                 uint64_t newest = last_native_frame;
+                // Frames reported in the first poll after the switch moved may still belong to the old
+                // position: they are counted for nothing, so each position's figure is its own.
+                const int mode = requested < 0 ? 0 : (std::min)(requested, 2);
+                const bool attribute = last_polled_mode == mode;
+                last_polled_mode = mode;
+                std::lock_guard<std::mutex> out(stats_lock);
                 for (const auto& r : result.frameReport) {
                     float ms = 0;
                     if (r.frameID > last_native_frame && NativeDuration(r.simStartTime, r.gpuRenderEndTime, ms)) {
                         ++s.native_samples; s.native_render_ms += ms; newest = (std::max)(newest, r.frameID);
+                        render_samples.Add(ms);
+                        if (r.gpuFrameTimeUs && r.gpuFrameTimeUs < 1000000) gpu_frame_samples.Add(static_cast<float>(r.gpuFrameTimeUs) / 1000.f);
+                        if (attribute) by_mode.Add(mode, ms);
                     }
                 }
                 last_native_frame = newest;
@@ -164,11 +243,15 @@ void Update(ID3D12Device* device, HWND window) {
     }
     s.game_mode_calls = game_calls.load();
     if (tlou1::TimingAttached()) {
-        std::lock_guard<std::mutex> engine(engine_mutex);
-        if (engine_device.Get() != device) { engine_device = device; engine_frames = {}; last_sleep_frame = 0; }
+        Microsoft::WRL::ComPtr<ID3D12Device> d12; // the engine adapter's games are DX12
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d12)))) {
+            std::lock_guard<std::mutex> engine(engine_mutex);
+            if (engine_device.Get() != d12.Get()) { engine_device = d12; engine_frames = {}; last_sleep_frame = 0; }
+        }
     }
     { std::lock_guard<std::mutex> out(stats_lock); stats = s; }
 }
+} // namespace
 Stats GetStats() {
     Stats s;
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
@@ -181,7 +264,97 @@ Stats GetStats() {
       s.engine_sleep = engine_sleep_count; s.engine_markers = engine_marker_count;
       s.engine_complete = engine_frames.complete; s.engine_rejected = engine_frames.rejected;
       s.engine_errors = engine_errors; s.engine_last_result = engine_result; }
+    { std::lock_guard<std::mutex> lock(present_lock);
+      s.timing = present_timing; s.timing_why = present_why; s.present_device = present_kind;
+      s.present_frames = present_frame_count; s.present_sleeps = present_sleep_count; s.present_errors = present_error_count;
+      s.present_result = present_last; s.chain_switches = binding.switches;
+      const auto slept = sleep_samples.Read(); s.sleep_ms = slept.mean; s.sleep_p95 = slept.p95; }
+    { std::lock_guard<std::mutex> lock(stats_lock);
+      s.render_p95 = render_samples.Read().p95; s.gpu_frame_ms = gpu_frame_samples.Read().mean;
+      for (int m = 0; m < 3; ++m) { s.mode_ms[static_cast<size_t>(m)] = by_mode.Mean(m); s.mode_frames[static_cast<size_t>(m)] = by_mode.Frames(m); } }
     return s;
+}
+
+PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
+{
+    PresentToken token;
+    if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
+    if (!chain || (flags & DXGI_PRESENT_TEST) || !ready.load(std::memory_order_acquire)) return token;
+    TimingFacts facts;
+    facts.driver = set_mode && native_sleep && native_marker;
+    facts.game_calls = external_owner.load(std::memory_order_acquire);
+    facts.engine = tlou1::TimingAttached();
+    facts.allowed = present_allowed.load(std::memory_order_acquire);
+    facts.effects = settings::EffectsReady();
+    const char* why = "";
+    const Timing timing = ChooseTiming(facts, &why);
+    Microsoft::WRL::ComPtr<IUnknown> device;
+    HWND window = nullptr;
+    uint64_t frame = 0;
+    bool resolve = false;
+    {
+        std::lock_guard<std::mutex> lock(present_lock);
+        present_timing = timing; present_why = why;
+        bool rebound = false;
+        if (!binding.Accept(reinterpret_cast<uintptr_t>(chain), NowUs(), &rebound)) return token; // another window's chain
+        resolve = rebound || !present_device;
+    }
+    if (resolve) { // the chain's own calls (our hooks among them) never run under present_lock
+        const char* kind = "none";
+        HWND found = nullptr;
+        auto resolved = ResolveDevice(chain, &kind, &found);
+        std::lock_guard<std::mutex> lock(present_lock);
+        present_device = std::move(resolved); present_kind = kind; present_window = found;
+        present_frames.Reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(present_lock);
+        if (timing != Timing::Present || !present_device) {
+            present_frames.Reset();
+            present_owner.store(nullptr, std::memory_order_release);
+            return token;
+        }
+        device = present_device; window = present_window;
+        present_owner.store(device.Get(), std::memory_order_release);
+        frame = present_frames.Present();
+    }
+    UpdateDevice(device.Get(), window, true); // the mode on this device: applied on a device or switch change only
+    if (frame) {
+        NvAPI_Status r = PresentMark(device.Get(), frame, RENDERSUBMIT_END);
+        if (r == NVAPI_OK) r = PresentMark(device.Get(), frame, PRESENT_START);
+        if (r != NVAPI_OK) { std::lock_guard<std::mutex> lock(present_lock); ++present_error_count; present_last = r; }
+    }
+    token.timed = true; token.frame = frame; token.device = std::move(device);
+    return token;
+}
+
+void GamePresentEnd(const PresentToken& token)
+{
+    struct Leave { ~Leave() { if (t_present_depth) --t_present_depth; } } leave;
+    if (!token.timed || !token.device) return;
+    IUnknown* device = token.device.Get();
+    if (token.frame) PresentMark(device, token.frame, PRESENT_END);
+    // The game's next frame begins now. With Reflex on, the driver holds the game's thread here until the
+    // graphics card is about to need that frame, so the frame is made from the newest input instead of
+    // waiting in line. With Reflex off the call returns at once (NVIDIA asks for it either way, so the
+    // driver keeps measuring and Off can be compared with On).
+    const uint64_t before = NowUs();
+    const NvAPI_Status result = native_sleep(device);
+    const float slept_ms = static_cast<float>(NowUs() - before) / 1000.f;
+    uint64_t next = 0;
+    {
+        std::lock_guard<std::mutex> lock(present_lock);
+        ++present_sleep_count; present_last = result;
+        if (result != NVAPI_OK) ++present_error_count;
+        sleep_samples.Add(slept_ms);
+        if (present_device.Get() == device) { next = present_frames.Start(); ++present_frame_count; }
+    }
+    if (!next) return;
+    // NeuralAlias cannot see where the game's simulation ends inside its frame: the whole frame up to its
+    // Present is reported as render submission, which is where the driver measures the CPU's part.
+    PresentMark(device, next, SIMULATION_START);
+    PresentMark(device, next, SIMULATION_END);
+    PresentMark(device, next, RENDERSUBMIT_START);
 }
 void EngineBegin(uint64_t frame) {
     if (!frame || !ready.load(std::memory_order_acquire) || external_owner.load() || !native_sleep || !native_marker) return;

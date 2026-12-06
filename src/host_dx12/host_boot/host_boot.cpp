@@ -50,6 +50,7 @@
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/overlay/route_a_panel.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
 #include "host_dx12/observe/producers.hpp"
@@ -135,6 +136,14 @@ DWORD WINAPI InitThread(LPVOID)
     // Older explicit DX11 packages still install their device hook here.
     na::on12::Start(g_ini, &boot_log);
     na::host::StartSession();
+    // NVIDIA Reflex for every game (latency/present_timed.hpp): the driver's low-latency functions are
+    // reached before the game creates its device, so a game's own Reflex calls are seen from its first
+    // call (then the game keeps timing it). One live menu switch; [latency] present_timed=0 keeps
+    // NeuralAlias from timing it at Present for one game. Nothing happens without an NVIDIA driver.
+    na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
+    na::latency::Initialize();
+    boot_log(na::latency::DriverReady() ? "reflex: NVIDIA low-latency functions ready (timed at Present unless the game has its own Reflex)"
+                                        : "reflex: NVIDIA low-latency functions not available; the Reflex switch is greyed out");
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
     // D3D12 device, which waits for this thread. Report beside the status log.
     {

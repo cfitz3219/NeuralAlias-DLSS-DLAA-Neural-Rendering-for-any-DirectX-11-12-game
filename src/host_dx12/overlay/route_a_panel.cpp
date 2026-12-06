@@ -871,21 +871,6 @@ void DrawConnectionRow()
     EndRow();
 }
 
-void DrawLatencyRow()
-{
-    using namespace na::ui;
-    const auto s = na::latency::GetStats();
-    int choice = na::settings::Get().reflex_mode.load();
-    const char* choices[] = {"Off", "On", "On + Boost"};
-    BeginRow("NVIDIA Reflex", "Reduces the delay between your input and the game drawing its response.", DropdownWidth());
-    ImGui::BeginDisabled(!s.available);
-    if (Combo("reflex", &choice, choices, 3, DropdownWidth())) { na::settings::Get().reflex_mode.store(choice); na::settings::Save(); }
-    ImGui::EndDisabled(); EndRow();
-    if (choice == 2) Hint("Boost keeps graphics clocks higher and can use more power.");
-    Hint(s.engine_complete && !s.engine_errors ? (s.low_latency ? "On â€” connected to the game's input and frame timings." : "Off â€” frame timing remains connected.") : !s.available ? "NVIDIA low-latency controls are unavailable." : !s.status_valid ? "Waiting for driver confirmation." : s.low_latency ? (s.game_sleep ? "Driver confirms On; game timing calls are present." : "Driver confirms On; engine-timed Reflex is not connected.") : "Driver reports low-latency mode Off.");
-    if (s.available && na::settings::Get().reflex_mode.load() >= 0 && s.set_result != 0) Hint("The driver did not accept the requested setting; see Details.");
-}
-
 void DrawLatencyDetails()
 {
     using namespace na::ui;
@@ -1633,7 +1618,7 @@ void RegisterRouteAMenu()
                         Page::Enhancements});
     na::menu::Register({"Frame Generation", Availability::Available, nullptr, &DrawFrameGenerationRow,
                         Page::Enhancements});
-    na::menu::Register({"Responsiveness", Availability::Available, nullptr, &DrawLatencyRow, Page::Enhancements});
+    // NVIDIA Reflex has one control, in the glass menu (More, RESPONSIVENESS), for every route.
     na::menu::Register({"Latency and display", Availability::Available, nullptr, &DrawLatencyDetails, Page::Details});
     na::menu::Register({"DLSS in use", Availability::Available, nullptr, &DrawDlssInUseRow, Page::Enhancements});
     na::menu::Register({"Motion analysis", Availability::Available, nullptr, &DrawMotionRow, Page::Enhancements});
