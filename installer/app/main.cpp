@@ -896,8 +896,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = instance;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // Icon 1 is app/installer.rc. The small one is asked for at its own size so the title bar and taskbar get the
+    // drawing made for that size, not the large one shrunk.
     wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    wc.hIconSm = wc.hIcon;
+    wc.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                               GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!wc.hIconSm) wc.hIconSm = wc.hIcon;
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
 

@@ -44,7 +44,7 @@ if(NOT EXISTS "${NA_WEBVIEW2_DIR}/build/native/include/WebView2.h")
   return()
 endif()
 
-add_executable(NeuralAliasInstaller WIN32 app/main.cpp app/installer.manifest)
+add_executable(NeuralAliasInstaller WIN32 app/main.cpp app/installer.manifest app/installer.rc)
 target_compile_options(NeuralAliasInstaller PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(NeuralAliasInstaller SYSTEM PRIVATE "${NA_WEBVIEW2_DIR}/build/native/include")
 target_link_libraries(NeuralAliasInstaller PRIVATE na_installer_core
