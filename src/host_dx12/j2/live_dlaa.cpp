@@ -5222,6 +5222,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // First-time set-up never runs on the game's thread (as on the DX11 route): the motion measurement's
     // working set for this picture size is built on its own thread, also after a change of size, and
     // until it is there the frame is left as the game drew it. Not built when nothing would measure.
+    if (phys && phys->world_level && (rw != ow || rh != oh)) {
+        // Keep the native return size ready while this reduced scene owns the frame.
+        if (measured || na::j2::flow::Enabled() || na::nr::WantsInputs())
+            na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), ow, oh);
+        else
+            na::j2::compute_flow::Keep(ow, oh);
+    }
     if ((measured || na::j2::flow::Enabled()) && g.color_in) {
         const auto picture = g.color_in->GetDesc();
         if (!na::j2::compute_flow::Warm(g.device.Get(), g.queue.Get(), static_cast<unsigned>(picture.Width), picture.Height)) {

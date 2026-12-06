@@ -1335,7 +1335,7 @@ int DepthReadFixture(Game& g, bool debug_layer)
 
 // A centered picture or a reduced world reaches the screen after an identical-looking decoy draw.
 // The reduced world can also go through another texture before presentation.
-int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_world = false)
+int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_world = false, bool test_native_motion_return = false)
 {
     D3D11_TEXTURE2D_DESC d{};
     game.color->GetDesc(&d);
@@ -1728,6 +1728,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
             return pictures;
         };
+        bool checked_motion_return = false;
         for (unsigned level : {1u,3u,2u,1u,0u}) {
             na::settings::Get().j2_fold_mode.store(level);
             const auto before = consumer.count[level];
@@ -1740,6 +1741,16 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             dimensions[level] = consumer.width[level];
             if (level) expect(route.state == na::native11::WorldRouteStatus::State::Small && route.looks >= 1,
                               "the Referee looked at the smaller picture before it stayed");
+            if (test_native_motion_return && !checked_motion_return && level == 1 && pictures == 4) {
+                // Age the idle native allocation past the motion cache's five-second expiry.
+                Sleep(5250);
+                expect(small_pictures(level, 8, 2) == 2, "two fresh reduced frames arrive after the idle interval");
+                expect(na::j2::compute_flow::Ready(game.w, game.h),
+                       "the verified native motion allocation survives a long reduced scene");
+                na::settings::Get().j2_fold_mode.store(0);
+                expect(small_pictures(0, 12, 2) == 2, "native delivery resumes with fresh frames");
+                checked_motion_return = true;
+            }
             if (level == 3 && pictures == 4) {
                 game.referee_test_query = false; // same query, now visible as the game's own query
                 const auto old = consumer.count[level];
@@ -3086,7 +3097,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
            "production host installed the native provider exactly once");
     if (g_failed) return 1;
     if (world_direct || world_post) {
-        const auto result = ScreenExtentFixture(g, true, world_post, true);
+        const auto result = ScreenExtentFixture(g, true, world_post, true, world_measured);
         if (world_measured) {
             char report[8192]{};
             na::native_d3d11::FormatStatus(report, sizeof report);

@@ -746,6 +746,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         out->GetDesc(&desc);
         if (s.companion || level != frame.world_level || !CompatibleImageCopy(desc, 0, {out_w, out_h, cf}))
             return Skip("World resolution changed before DLSS delivery.");
+        if (out_w != ci.width || out_h != ci.height) {
+            // A missing reduced scene returns to this verified destination on the next frame.
+            if (measured || j2::flow::Enabled() || nr::WantsInputs())
+                j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), out_w, out_h);
+            else
+                j2::compute_flow::Keep(out_w, out_h);
+        }
     } else if (!s.companion && level && level <= 3 && frame.screen_proof && frame.scaled_reader.target) {
         if (s.optimal_level != level || s.optimal_w != cw || s.optimal_h != ch) {
             s.optimal = {};
