@@ -2,6 +2,8 @@
 #include "host_dx12/overlay/looking_glass.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/settings.hpp"
+#include <cstdlib>
+#include <string>
 
 int main()
 {
@@ -55,13 +57,24 @@ int main()
     Draw(list, *pair, {0.f, 0.f, 2.f});
     auto edge = RecordExport(list, *pair, target.Get());
     REQUIRE(edge);
+    View halves;
+    halves.mode = Mode::Split;
+    halves.accent[0] = 0.f, halves.accent[1] = 1.f, halves.accent[2] = 0.f;
+    Draw(list, *pair, halves);
+    auto split = RecordExport(list, *pair, target.Get());
+    REQUIRE(split);
     REQUIRE(SUCCEEDED(list->Close()));
     ID3D12CommandList *lists[]{list};
     gpu.queue->ExecuteCommandLists(1, lists);
     gpu.WaitIdle(); // fixture only
     REQUIRE(gpu.device->GetDeviceRemovedReason() == S_OK);
-    // Integer lens centres for this 640 x 256 target. Test a common interior grid away from lettering.
-    constexpr int left = 494, right = 577, cy = 56;
+    // The two rectangles' integer centres for this 640 x 256 target. Test a common interior grid away from the captions.
+    const Panels at_panels = PanelLayout(w, h);
+    CHECK(at_panels.width == 117 && at_panels.height == 109 && at_panels.before_x == 383 && at_panels.after_x == 511 &&
+          at_panels.before_y == 15 && at_panels.after_y == 15);
+    const int left = int(at_panels.before_x) + int(at_panels.width) / 2, right = int(at_panels.after_x) + int(at_panels.width) / 2,
+              cy = int(at_panels.before_y) + int(at_panels.height) / 2;
+    const float crop_x = at_panels.width * .5f / 2, crop_y = at_panels.height * .5f / 2; // the corner view's clamped centre at zoom 2
     for (const auto& image : {result, edge}) {
         BYTE *pixels = nullptr;
         REQUIRE(SUCCEEDED(image->memory->Map(0, nullptr, reinterpret_cast<void **>(&pixels))));
@@ -70,8 +83,8 @@ int main()
         };
         for (int dy = -24; dy <= 16; ++dy) {
             for (int dx = -24; dx <= 24; ++dx) {
-                const int x = image == result ? int(320 + (dx + .5f) / 4) : int(19.84f + (dx + .5f) / 2);
-                const int y = image == result ? int(128 + (dy + .5f) / 4) : int(19.84f + (dy + .5f) / 2);
+                const int x = image == result ? int(320 + (dx + .5f) / 4) : int(crop_x + (dx + .5f) / 2);
+                const int y = image == result ? int(128 + (dy + .5f) / 4) : int(crop_y + (dy + .5f) / 2);
                 const bool detail = (318 <= x && x < 322 && 125 <= y && y < 131) ||
                                     (324 <= x && x < 326 && 128 <= y && y < 132) || (16 <= x && x < 21 && 12 <= y && y < 19);
                 const auto a = at(left + dx, cy + dy), b = at(right + dx, cy + dy);
@@ -80,8 +93,46 @@ int main()
             }
         }
         CHECK(at(320,128)[2] == 255 && at(320,128)[0] == 0);
+        // Borders lie outside the pictures: quiet grey around the game's rectangle, the accent around NeuralAlias's.
+        const auto grey_rim = at(int(at_panels.before_x) - 1, cy), accent_rim = at(int(at_panels.after_x) - 2, cy);
+        CHECK(grey_rim[0] > 120 && grey_rim[0] < 190 && std::abs(int(grey_rim[0]) - int(grey_rim[2])) < 24);
+        CHECK(accent_rim[1] > accent_rim[0] && accent_rim[1] > accent_rim[2] && accent_rim[1] > 180);
+        // Each rectangle carries its caption: light lettering on the darkened plate at its lower left.
+        for (const int x0 : {int(at_panels.before_x), int(at_panels.after_x)}) {
+            int lit = 0;
+            for (int y = int(at_panels.before_y + at_panels.height) - 20; y < int(at_panels.before_y + at_panels.height); ++y)
+                for (int x = x0; x < x0 + 100; ++x) lit += at(x, y)[0] > 90 && at(x, y)[1] > 90 && at(x, y)[2] > 90;
+            CHECK(lit > 10);
+        }
         D3D12_RANGE none{};
         image->memory->Unmap(0, &none);
+    }
+    {
+        // Split: the game's own picture left of the middle, NeuralAlias's right of it, the accent line between them,
+        // and no rectangles.
+        BYTE *pixels = nullptr;
+        REQUIRE(SUCCEEDED(split->memory->Map(0, nullptr, reinterpret_cast<void **>(&pixels))));
+        const auto at = [&](int x, int y) {
+            return pixels + split->footprint.Offset + size_t(y) * split->footprint.Footprint.RowPitch + 4 * x;
+        };
+        CHECK(at(18, 15)[0] == 255 && at(18, 15)[2] == 0);     // the corner detail, as the game drew it (left half)
+        CHECK(at(324, 130)[2] == 255 && at(324, 130)[0] == 0); // the middle detail right of the line, as NeuralAlias drew it
+        CHECK(at(320, 200)[1] == 255 && at(320, 200)[0] == 0 && at(320, 200)[2] == 0); // the line, in the accent
+        CHECK(at(left, cy)[0] == 0 && at(left, cy)[1] == 0 && at(left, cy)[2] == 0);     // no rectangle here
+        CHECK(at(int(at_panels.after_x) - 2, cy)[1] == 0);
+        int lit_left = 0, lit_right = 0;
+        for (int y = 30; y < 60; ++y)
+            for (int x = 200; x < 440; ++x)
+                (x < 320 ? lit_left : lit_right) += at(x, y)[0] > 90 && at(x, y)[1] > 90 && at(x, y)[2] > 90;
+        CHECK(lit_left > 20 && lit_right > 20); // both captions, one each side of the line
+        D3D12_RANGE none{};
+        split->memory->Unmap(0, &none);
+    }
+    // NA_TEST_LOUPE_PNG=<folder>: keep the two pictures for a person to look at.
+    wchar_t keep[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"NA_TEST_LOUPE_PNG", keep, MAX_PATH) && keep[0]) {
+        CHECK(WritePng(*result, (std::wstring(keep) + L"\\loupe-test.png").c_str()));
+        CHECK(WritePng(*split, (std::wstring(keep) + L"\\split-test.png").c_str()));
     }
     wchar_t directory[MAX_PATH]{}, file[MAX_PATH]{};
     REQUIRE(GetTempPathW(MAX_PATH, directory) && GetTempFileNameW(directory, L"nlg", 0, file));

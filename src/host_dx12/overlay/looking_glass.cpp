@@ -1,6 +1,7 @@
 #include "host_dx12/overlay/looking_glass.hpp"
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cmath>
 
 namespace na::looking_glass
 {
@@ -9,6 +10,7 @@ namespace
 constexpr char shader[] =
 #include "looking_glass.hlsl.inc"
     ;
+#include "looking_glass_labels.inc"
 void Barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
     D3D12_RESOURCE_BARRIER b{};
@@ -16,16 +18,86 @@ void Barrier(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RE
     list->ResourceBarrier(1, &b);
 }
 
+constexpr UINT kLensConstants = 28;
+
+// The two captions as one small picture, uploaded with the pair that shows them.
+bool Captions(ID3D12Device *device, ID3D12GraphicsCommandList *list, Pair &p)
+{
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = kLabelAtlasWidth;
+    d.Height = kLabelAtlasHeight;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = DXGI_FORMAT_R8_UNORM;
+    d.SampleDesc.Count = 1;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes{};
+    device->GetCopyableFootprints(&d, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&p.labels))))
+        return false;
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = bytes;
+    b.Height = 1;
+    b.MipLevels = 1;
+    b.DepthOrArraySize = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    BYTE *memory = nullptr;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&p.labels_upload))) ||
+        FAILED(p.labels_upload->Map(0, nullptr, reinterpret_cast<void **>(&memory))))
+        return false;
+    UINT texel = 0;
+    for (size_t i = 0; i + 1 < sizeof(kLabelRuns); i += 2)
+        for (UINT n = kLabelRuns[i]; n && texel < kLabelAtlasWidth * kLabelAtlasHeight; --n, ++texel)
+            memory[footprint.Offset + size_t(texel / kLabelAtlasWidth) * footprint.Footprint.RowPitch + texel % kLabelAtlasWidth] =
+                kLabelRuns[i + 1];
+    p.labels_upload->Unmap(0, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+    from.pResource = p.labels_upload.Get();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint = footprint;
+    to.pResource = p.labels.Get();
+    list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    Barrier(list, p.labels.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return true;
+}
+
+// An sRGB-coded colour as this target stores it: as it is in SDR, 203-nit reference white in scRGB and HDR10 (PQ).
+void Encoded(const float in[3], color::Encoding encoding, float out[3])
+{
+    for (int i = 0; i < 3; ++i) {
+        const float v = std::clamp(in[i], 0.f, 1.f);
+        if (encoding == color::Encoding::SDR) { out[i] = v; continue; }
+        const float linear = v <= .04045f ? v / 12.92f : std::pow((v + .055f) / 1.055f, 2.4f);
+        if (encoding == color::Encoding::scRGB) { out[i] = linear * 203.f / 80.f; continue; }
+        const float y = std::pow(linear * 203.f / 10000.f, .1593017578125f);
+        out[i] = std::pow((.8359375f + 18.8515625f * y) / (1.f + 18.6875f * y), 78.84375f);
+    }
+}
+
 bool Pipeline(ID3D12Device *device, Pair &p)
 {
-    D3D12_DESCRIPTOR_RANGE textures{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+    D3D12_DESCRIPTOR_RANGE textures{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
     D3D12_ROOT_PARAMETER args[2]{};
     args[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     args[0].DescriptorTable = {1, &textures};
     args[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     args[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    args[1].Constants = {0, 0, 6};
-    D3D12_ROOT_SIGNATURE_DESC sig{2, args, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    args[1].Constants = {0, 0, kLensConstants};
+    D3D12_STATIC_SAMPLER_DESC smooth{};
+    smooth.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    smooth.AddressU = smooth.AddressV = smooth.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    smooth.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    smooth.MaxLOD = D3D12_FLOAT32_MAX;
+    smooth.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC sig{2, args, 1, &smooth, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> root, vs, ps;
     if (FAILED(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &root, nullptr)) ||
         FAILED(device->CreateRootSignature(0, root->GetBufferPointer(), root->GetBufferSize(), IID_PPV_ARGS(&p.root))) ||
@@ -100,9 +172,10 @@ std::shared_ptr<Pair> Pin(ID3D12GraphicsCommandList *list, ID3D12CommandQueue *q
     if (before)
     {
         p->before = before->before;
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                                       0};
-        if (!Pipeline(device.Get(), *p) || FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p->views))))
+        if (!Pipeline(device.Get(), *p) || !Captions(device.Get(), list, *p) ||
+            FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p->views))))
             return {};
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Format = target;
@@ -113,6 +186,9 @@ std::shared_ptr<Pair> Pin(ID3D12GraphicsCommandList *list, ID3D12CommandQueue *q
         device->CreateShaderResourceView(p->before.Get(), &srv, handle);
         handle.ptr += device->GetDescriptorHandleIncrementSize(hd.Type);
         device->CreateShaderResourceView(p->after.Get(), &srv, handle);
+        handle.ptr += device->GetDescriptorHandleIncrementSize(hd.Type);
+        srv.Format = DXGI_FORMAT_R8_UNORM;
+        device->CreateShaderResourceView(p->labels.Get(), &srv, handle);
     }
     // COMMON is the shared DX11 backdrop, already ordered by the existing bridge.
     if (state != D3D12_RESOURCE_STATE_COMMON)
@@ -138,8 +214,21 @@ void Draw(ID3D12GraphicsCommandList *list, const Pair &p, View view)
     const float white = p.encoding == color::Encoding::HDR10   ? .58069f
                         : p.encoding == color::Encoding::scRGB ? 203.f / 80.f
                                                                : 1.f;
-    const float k[]{float(p.width), float(p.height), view.x, view.y, std::clamp(view.zoom, 2.f, 8.f), white};
-    list->SetGraphicsRoot32BitConstants(1, 6, k, 0);
+    const float neutral[3] = {.60f, .62f, .64f}; // the game's own rectangle: a quiet border beside the accent
+    float accent[3], grey[3];
+    Encoded(view.accent, p.encoding, accent);
+    Encoded(neutral, p.encoding, grey);
+    const Panels at = PanelLayout(p.width, p.height);
+    const float k[kLensConstants]{
+        float(p.width), float(p.height), view.x, view.y,
+        std::clamp(view.zoom, 2.f, 8.f), white, view.mode == Mode::Split ? 1.f : 0.f, 0,
+        accent[0], accent[1], accent[2], 0,
+        grey[0], grey[1], grey[2], 0,
+        at.before_x, at.before_y, at.after_x, at.after_y,
+        at.width, at.height, at.rim_before, at.rim_after,
+        float(kLabelWidths[0]) / kLabelRow, float(kLabelWidths[1]) / kLabelRow,
+        float(kLabelWidths[0]) / kLabelAtlasWidth, float(kLabelWidths[1]) / kLabelAtlasWidth};
+    list->SetGraphicsRoot32BitConstants(1, kLensConstants, k, 0);
     D3D12_VIEWPORT viewport{0, 0, float(p.width), float(p.height), 0, 1};
     D3D12_RECT rect{0, 0, LONG(p.width), LONG(p.height)};
     list->RSSetViewports(1, &viewport);
