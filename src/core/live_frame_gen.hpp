@@ -31,10 +31,9 @@ inline bool ChoiceOffered(uint32_t generated, uint32_t card_max_generated)
     if (generated > kMaxGeneratedThisBuild) return false;
     return generated == 0 || card_max_generated == 0 || generated <= card_max_generated;
 }
-// The presenter keeps one picture per generated frame of the chosen count. Another count than it
-// holds means its textures are made again (while real frames only are shown): no memory is kept
-// for a count that is not chosen.
-inline bool TexturesNeedRemake(uint32_t wanted, uint32_t held) { return held != 0 && wanted != held; }
+// A smaller count uses the first output(s) already allocated. Release spare capacity with the
+// rest of the textures on Off or resize. Growing beyond capacity still needs a fenced rebuild.
+inline bool TexturesNeedRemake(uint32_t wanted, uint32_t held) { return held != 0 && wanted > held; }
 
 // Stored per game as the shown multiplier: 0 = Off, 2 = x2, 3 = x3 ... (1 is read as Off).
 inline uint32_t GeneratedFromStored(uint32_t stored, uint32_t max_generated = kMaxGeneratedThisBuild)

@@ -246,6 +246,28 @@ int main() { return test::run({
         levels.Forget();
         CHECK(!levels.Enter(3, 11, c, r, 101));
     }},
+    {"alternating layouts retain separate retry histories on the same quality level", [] {
+        WorldCheck c; WorldRehearsal r; WorldLevels levels;
+        for (uint32_t n = 0; n < WorldRehearsal::kFirst; ++n) r.Frame(true);
+        r.Frame(false);
+        levels.Leave(1, 11, c, r, 100, 250);
+        uint64_t hold = 0;
+        CHECK(!levels.Enter(1, 22, c, r, 101, &hold));
+        CHECK(r.Needed() == WorldRehearsal::kFirst && hold == 0);
+        levels.Leave(1, 22, c, r, 115);
+        CHECK(levels.Enter(1, 11, c, r, 116, &hold));
+        CHECK(r.Needed() == WorldRehearsal::kFirst * 8 && hold == 250 && !r.Live() && !c.Steady());
+        for (uint32_t n = 0; n < r.Needed(); ++n) r.Frame(true);
+        CHECK(r.Live());
+        levels.Leave(1, 11, c, r, 185);
+        CHECK(levels.Enter(1, 22, c, r, 186, &hold));
+        CHECK(r.Needed() == WorldRehearsal::kFirst && !r.Live() && hold == 0);
+        // Bounded cache: the least recently left layout goes first.
+        for (uint64_t scope = 30; scope < 33; ++scope) levels.Leave(1, scope, c, r, 200 + scope);
+        CHECK(!levels.Enter(1, 22, c, r, 240));
+        CHECK(levels.Enter(1, 11, c, r, 240));
+        CHECK(!levels.Enter(2, 11, c, r, 240));
+    }},
     {"launch memory: the way that held up before is looked at first, and when it fails every other way is still tried", [] {
         WorldCheck c; uint64_t tag = 0;
         c.Prefer(WorldInputs::AsDrawn);

@@ -110,7 +110,8 @@ int main() { return test::run({
         CHECK(std::fabs(p.offset_ms[0]) < 1e-9 && std::fabs(p.offset_ms[1] - 10.0) < 1e-9 && std::fabs(p.offset_ms[2] - 20.0) < 1e-9);
         CHECK(!TexturesNeedRemake(1, 0) && !TexturesNeedRemake(2, 0)); // nothing held yet: the ordinary first preparation
         CHECK(!TexturesNeedRemake(1, 1) && !TexturesNeedRemake(2, 2));
-        CHECK(TexturesNeedRemake(2, 1) && TexturesNeedRemake(1, 2));   // x2 <-> x3: made again, no memory kept for a count not chosen
+        CHECK(TexturesNeedRemake(2, 1));  // growing an x2 allocation still needs a safe rebuild
+        CHECK(!TexturesNeedRemake(1, 2)); // x2 can use the first output of an x3 allocation
     }},
     {"presentation goes back to the game's thread only once the presenter thread is idle", [] {
         CHECK(NextOwner(false, Owner::GameThread, 0) == Owner::GameThread);
