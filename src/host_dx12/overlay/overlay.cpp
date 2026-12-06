@@ -1945,7 +1945,7 @@ InputState g_in;
 
 // All photo controls run under g_state.mutex. Each immutable pair stays owned by every
 // frame slot using it, including submissions whose completion could not be signalled.
-constexpr int kLoupeToggle = 8100, kLoupeSnapshot = 8101, kLoupeRetake = 8102;
+constexpr int kLoupeToggle = 8100, kLoupeSnapshot = 8101, kLoupeRetake = 8102, kSplitToggle = 8103;
 std::atomic<bool> g_lens_allowed{true}, g_lens_enabled{false};
 struct LensSession {
     enum class Stage { Idle, Before, After, Review } stage = Stage::Idle;
@@ -2002,6 +2002,13 @@ void lens_failed(const char* reason)
     clear_lens_pair();
     g_lens.note = reason;
 }
+// What the person does with the pair on screen: the Loupe's two rectangles, or the whole screen in two halves.
+const char* lens_review_note()
+{
+    return g_lens.view.mode == looking_glass::Mode::Split
+        ? "The game's own picture is on the left, NeuralAlias on the right. New pair captures current settings."
+        : "Click a detail. Scroll to zoom. New pair captures current settings.";
+}
 void looking_glass_action(int id)
 {
     if (!g_lens_allowed.load()) return;
@@ -2010,9 +2017,22 @@ void looking_glass_action(int id)
             g_lens.snapshot = true;
         return;
     }
-    if (id == kLoupeToggle && g_lens.stage != LensStage::Idle) { clear_lens_pair(); return; }
-    if (id != kLoupeToggle && id != kLoupeRetake) return;
+    // Loupe and Split screen are two switches over the same pair of pictures: one at a time. Selecting the
+    // one that is on closes it; selecting the other one shows the same pair its way, with no new capture.
+    const bool toggle = id == kLoupeToggle || id == kSplitToggle;
+    const auto wanted = id == kSplitToggle ? looking_glass::Mode::Split : looking_glass::Mode::Loupe;
+    if (toggle && g_lens.stage != LensStage::Idle) {
+        if (g_lens.view.mode == wanted) { clear_lens_pair(); return; }
+        g_lens.view.mode = wanted;
+        g_lens.save.reset();
+        if (g_lens.stage == LensStage::Review) g_lens.note = lens_review_note();
+        na::eventlog::Emit("looking_glass", "view=%s", wanted == looking_glass::Mode::Split ? "split" : "loupe");
+        return;
+    }
+    if (!toggle && id != kLoupeRetake) return;
+    const auto mode = toggle ? wanted : g_lens.view.mode;
     clear_lens_pair();
+    g_lens.view.mode = mode;
     if (!na::j2::Configured() || !na::settings::EffectsReady()) {
         g_lens.note = "Loupe needs the NeuralAlias renderer to be ready.";
         return;
@@ -2064,7 +2084,9 @@ void add_lens_controls(std::vector<na::glass::DebugItem>& rows, std::string& not
 {
     if (!g_lens_allowed.load()) return;
     const bool open = g_lens.stage != LensStage::Idle;
-    rows.push_back({kLoupeToggle,"Loupe",open ? "Close" : "Open",open,true});
+    const bool split = open && g_lens.view.mode == looking_glass::Mode::Split;
+    rows.push_back({kLoupeToggle,"Loupe",open && !split ? "Close" : "Open",open && !split,true});
+    rows.push_back({kSplitToggle,"Split screen",split ? "Close" : "Open",split,true});
     if (g_lens.stage == LensStage::Review) {
         rows.push_back({kLoupeRetake,"New comparison","New pair",false,true});
         rows.push_back({kLoupeSnapshot,"Save comparison","Snapshot",false,!g_lens.save || g_lens.save->load() != 1});
@@ -3468,6 +3490,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
         na::eventlog::ScopedSource source("panel"); // settings changed by the menu are the user's
         snapshot.loupe_available = g_lens_allowed.load();
         snapshot.loupe_open = g_lens.stage != LensStage::Idle;
+        snapshot.loupe_split = snapshot.loupe_open && g_lens.view.mode == looking_glass::Mode::Split;
         snapshot.loupe_ready = g_lens.stage == LensStage::Review;
         snapshot.loupe_saving = g_lens.save && g_lens.save->load() == 1;
         snapshot.loupe_note = lens_note();
@@ -3479,11 +3502,12 @@ bool glass_frame_locked(bool just_opened, bool frost)
         na::glass::Update(in, snapshot, actions, w, h, scale);
         if (g_lens.stage == LensStage::Review) {
             const bool outside = !na::glass::PointerOverDock();
-            if (outside && in.have_mouse && in.buttons[0] && !g_lens.left_down) {
+            const bool loupe = g_lens.view.mode == looking_glass::Mode::Loupe; // the split view has no spot to pick
+            if (loupe && outside && in.have_mouse && in.buttons[0] && !g_lens.left_down) {
                 g_lens.view.x = std::clamp(in.mouse_x / w, 0.f, 1.f);
                 g_lens.view.y = std::clamp(in.mouse_y / h, 0.f, 1.f);
             }
-            if (outside) g_lens.view.zoom = std::clamp(g_lens.view.zoom + in.wheel, 2.f, 8.f);
+            if (loupe && outside) g_lens.view.zoom = std::clamp(g_lens.view.zoom + in.wheel, 2.f, 8.f);
             g_lens.left_down = in.buttons[0];
         }
         na::settings::WatchChanges();
@@ -3760,6 +3784,19 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
     }
     if (reviewing) {
         f.photo_pair = g_lens.pair;
+        {   // The NeuralAlias border, the split line and the spot marker take the menu's colour: the game's
+            // leading hue while the glass menu's colours follow the game, the menu's own accent otherwise.
+            const na::glass::MenuStats menu = na::glass::Stats();
+            float accent[3] = {.718f, .812f, .592f};
+            if (glass && menu.tint) {
+                const float hue = menu.game_hue / 60.f, low = .42f; // full value, a little over half saturation
+                for (int i = 0; i < 3; ++i) {
+                    const float k = std::fmod(5.f - 2.f * i + hue, 6.f); // red, green, blue
+                    accent[i] = 1.f - (1.f - low) * std::clamp((std::min)(k, 4.f - k), 0.f, 1.f);
+                }
+            }
+            std::copy(accent, accent + 3, g_lens.view.accent);
+        }
         looking_glass::Draw(g_state.list.Get(), *f.photo_pair, g_lens.view);
         g_state.list->SetDescriptorHeaps(1, heaps);
         // The dock samples the two-lens composition, including when DX11 uses a separate menu canvas.
@@ -3829,7 +3866,7 @@ void render_locked(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool just_open
                 if (g_lens.originally_paused) restore_lens_settings();
                 g_lens.sampler_restore = false;
                 g_lens.stage = LensStage::Review;
-                g_lens.note = "Click a detail. Scroll to zoom. New pair captures current settings.";
+                g_lens.note = lens_review_note();
             }
         }
         if (f.photo_export) save_lens_photo(f.photo_export,f.completion,f.fence_value);
@@ -4804,10 +4841,20 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
             std::lock_guard<std::mutex> lock(g_state.mutex);
             if (g_state.swapchain == sc) release_buffers_locked();
         }
+        // The presenter serves a proxied DX11 chain as it serves a DX12 one: it has bound the real buffers
+        // to its own presentation queue, and DXGI gives the resized buffers back to the creation queue.
+        // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
+        // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
+        if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // DX11 proxy chain: D3D12 chain parameters; the shared back buffer is rebuilt on success.
-        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
+            na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            return DXGI_ERROR_INVALID_CALL;
+        }
         const auto result = g_orig_resize(sc, count, w, h, fmt, flags);
         na::on12::AfterResize(sc, result);
+        na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
         return result;
     }
@@ -4842,11 +4889,18 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
             std::lock_guard<std::mutex> lock(g_state.mutex);
             if (g_state.swapchain == sc) release_buffers_locked();
         }
-        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
+        if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
+            na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
+            return DXGI_ERROR_INVALID_CALL;
+        }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
         const auto result = g_orig_resize1(sc, count, w, h, fmt, flags, proxy ? nullptr : node_masks, proxy ? nullptr : queues);
         na::on12::AfterResize(sc, result);
+        na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
         return result;
     }

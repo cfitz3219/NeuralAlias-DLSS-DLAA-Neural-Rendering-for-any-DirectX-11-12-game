@@ -87,6 +87,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("loupe_available", &loupe_available_);
     c.Bind("loupe_open", &loupe_open_);
     c.Bind("loupe_ready", &loupe_ready_);
+    c.Bind("loupe_split", &loupe_split_);
     c.Bind("loupe_saving", &loupe_saving_);
     c.Bind("loupe_note", &loupe_note_);
     c.BindEventCallback("loupe", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
@@ -368,6 +369,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(loupe_available_, s.loupe_available)) dirty("loupe_available");
     if (Assign(loupe_open_, s.loupe_open)) dirty("loupe_open");
     if (Assign(loupe_ready_, s.loupe_ready)) dirty("loupe_ready");
+    if (Assign(loupe_split_, s.loupe_split)) dirty("loupe_split");
     if (Assign(loupe_saving_, s.loupe_saving)) dirty("loupe_saving");
     if (Assign(loupe_note_, s.loupe_note)) dirty("loupe_note");
     StepSwap(s);

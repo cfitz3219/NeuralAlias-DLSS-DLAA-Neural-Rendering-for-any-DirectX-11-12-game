@@ -46,7 +46,7 @@ void Log(const char* text) { std::printf("menu log: %s\n", text); }
 
 struct Calls {
     int level = -1, levels = 0, sharpness = -1, sharpness_calls = 0, commits = 0, fg = 0, enabled = 0, closes = 0, full = 0;
-    int loupe[3]{};
+    int loupe[4]{};
     bool level_seen[4] = {};
     bool fg_seen[3] = {};
     int fg_models = 0;
@@ -62,7 +62,7 @@ na::glass::Actions TestActions()
     a.set_frame_generation = [](int n) { ++g_calls.fg; if (n >= 0 && n < 3) g_calls.fg_seen[n] = true; g_snapshot.fg_count = n; };
     a.set_frame_gen_model = [](int m) { ++g_calls.fg_models; g_snapshot.fg_model = m; };
     a.set_enabled = [](bool on) { ++g_calls.enabled; g_snapshot.enabled = on; };
-    a.loupe = [](int action) { if (action >= 0 && action < 3) ++g_calls.loupe[action]; };
+    a.loupe = [](int action) { if (action >= 0 && action < 4) ++g_calls.loupe[action]; };
     a.open_full_menu = [] { ++g_calls.full; };
     a.close = [] { ++g_calls.closes; };
     return a;
@@ -365,7 +365,7 @@ int main(int argc, char** argv)
     frame(in, false);
     in.just_opened = false;
     for (int n = 0; n < 120; ++n) frame(in, false);
-    for (int y = 800; y < 1010 && (!g_calls.loupe[0] || !g_calls.loupe[1] || !g_calls.loupe[2]); y += 8) {
+    for (int y = 800; y < 1010 && (!g_calls.loupe[0] || !g_calls.loupe[1] || !g_calls.loupe[2] || !g_calls.loupe[3]); y += 8) {
         for (int x = 200; x < 1860; x += 14) {
             na::glass::MenuInput click{};
             click.have_mouse = true;
@@ -379,7 +379,8 @@ int main(int argc, char** argv)
             frame(click, false);
         }
     }
-    CHECK(g_calls.loupe[0] && g_calls.loupe[1] && g_calls.loupe[2]);
+    std::printf("loupe controls: loupe=%d snapshot=%d new_pair=%d split_screen=%d\n", g_calls.loupe[0], g_calls.loupe[1], g_calls.loupe[2], g_calls.loupe[3]);
+    CHECK(g_calls.loupe[0] && g_calls.loupe[1] && g_calls.loupe[2] && g_calls.loupe[3]); // Loupe, Snapshot, New pair, Split screen
     na::glass::MenuInput scene{};
     scene.have_mouse = true;
     scene.mouse_x = 400; scene.mouse_y = 200;
