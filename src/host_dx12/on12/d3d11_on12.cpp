@@ -348,7 +348,7 @@ void install_native(ID3D11Device* device)
     na::native_d3d11::SyncCameraUse();
     na::native11::SetParitySignal(&na::referee::gpu::ParityRoleSwapSeen);
     if (na::native11::Install(device, &na::native_d3d11::EvaluateFrame, nullptr, true,
-                             &na::referee::gpu::TakeTrialSample)) {
+                             &na::referee::gpu::TakeTrialSample, true)) {
         g_native_installs.fetch_add(1);
         note("native DX11 route: the input provider is on the game's own D3D11 device");
     } else {

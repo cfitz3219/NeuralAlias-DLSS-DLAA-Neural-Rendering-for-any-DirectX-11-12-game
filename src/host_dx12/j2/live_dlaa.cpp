@@ -1,4 +1,7 @@
 #include "host_dx12/scale/frame_trial.hpp"
+#if defined(_WIN64)
+#include "host_dx12/scale/edge_coverage.hpp"
+#endif
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -122,6 +125,9 @@ LateInputCopy g_late_input_copy;
 
 struct Slot {
     LateInputCopy::Buffer late_input_buffer;
+#if defined(_WIN64)
+    scale::EdgeCoverage::Scratch edge_coverage;
+#endif
     ComPtr<ID3D12CommandAllocator> alloc;
     ComPtr<ID3D12GraphicsCommandList> list;
     UINT64 fence_value = 0;
@@ -241,6 +247,9 @@ struct State {
     ComPtr<ID3D12Fence> fence;
     UINT64 fence_next = 1;
     Slot slots[kRing];
+#if defined(_WIN64)
+    scale::EdgeCoverage edge_coverage;
+#endif
     uint32_t slot = 0;
     // Our textures (render size == output size: DLAA).
     ComPtr<ID3D12Resource> depth32, motion, provenance, output;
@@ -6132,6 +6141,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::dlss::WarmLevels(q, p);
         }
     }
+    const bool world = phys && phys->world_level && (rw < ow || rh < oh);
+#if defined(_WIN64)
+    if (!na::dlss::UsingFsr316() && (world || fold_shown != na::fold::Mode::Off) &&
+        g.edge_coverage.Init(g.device.Get())) {
+        g.edge_coverage.Record(l, s.edge_coverage, e.color, e.depth, e.render_w, e.render_h,
+                               e.jitter_x, e.jitter_y, e.depth_inverted);
+    }
+#endif
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
     if (inl) na::gputime::End(l);
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
@@ -6514,7 +6531,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (windowed) { ++g.stats.window_frames; g.win.last_eval = g.frame; }
     if (phys) phys_report.result = PhysicalOutcome::Evaluated;
     pending.folded = fold_shown != na::fold::Mode::Off;
-    const bool world = phys && phys->world_level && (rw < ow || rh < oh);
     pending.scale_picture = {world ? scale::Method::World : pending.folded ? scale::Method::Fold : scale::Method::Native,
                              world ? phys->world_level : uint32_t(fold_shown), depth_id, ow, oh};
     *out_list = l;
@@ -11325,6 +11341,10 @@ void Shutdown()
     g.depth32.Reset(); g.motion.Reset(); g.provenance.Reset(); g.output.Reset(); g.color_in.Reset(); g.sharp.Reset(); g.jshift.Reset();
     g.msaa = MsaaResolve{};
     for (auto& s : g.slots) { s.list.Reset(); s.alloc.Reset(); s.fence_value = 0; s.native_scale_resources={}; s.late_input_buffer={}; }
+#if defined(_WIN64)
+    for (auto& s : g.slots) s.edge_coverage = {};
+    g.edge_coverage = {};
+#endif
     na::j2::flow::Shutdown(); // before the device and J2's fence go
     na::j2::depth_reads::Shutdown(); // the game's views go back to its own depth; the twin's users keep it alive
     na::j2::compute_flow::Reset();

@@ -1,4 +1,7 @@
 #include "host_dx12/scale/frame_trial.hpp"
+#if defined(_WIN64)
+#include "host_dx12/scale/edge_coverage.hpp"
+#endif
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
 #include "host_dx12/fsr316/projection.hpp"
@@ -64,6 +67,9 @@ constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
 struct Slot {
     SharedTexture color, depth, output;
+#if defined(_WIN64)
+    scale::EdgeCoverage::Scratch edge_coverage;
+#endif
     // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
     SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
@@ -87,6 +93,9 @@ struct Session {
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
     motion::gpu::Arbiter arbiter;
+#if defined(_WIN64)
+    scale::EdgeCoverage edge_coverage;
+#endif
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
     camera::CameraTracker camera;
@@ -1533,6 +1542,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 dlss::WarmLevels(q, p);
             }
         }
+#if defined(_WIN64)
+        if (!fsr && (physical || fold_shown != na::fold::Mode::Off) && s.edge_coverage.Init(s.device.Get())) {
+            s.edge_coverage.Record(list, slot.edge_coverage, eval.color, eval.depth,
+                                   eval.render_w, eval.render_h, eval.jitter_x, eval.jitter_y, eval.depth_inverted);
+        }
+#endif
         bool actual_reset = false;
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
         if (evaluated) eval.reset = actual_reset;

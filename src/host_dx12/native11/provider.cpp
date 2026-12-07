@@ -463,6 +463,7 @@ struct ListRecord {
 std::mutex g_install_mu;
 std::atomic<bool> g_installed{false};
 SceneCallback g_cb = nullptr;
+bool g_replaces_world_color = false;
 void* g_cb_user = nullptr;
 TrialReader g_trial_reader = nullptr;
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
@@ -1979,10 +1980,10 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     f.stream = g_stream;
     g_last_selection = cam_sel;
     std::shared_ptr<Ctx::WorldJob> world;
+    bool pending_world_color = false;
     auto world_ctx = g_ctx.find(immediate);
     if (!lit_color && world_ctx != g_ctx.end()) {
         auto* x = world_ctx->second.get();
-        FinishWorld(immediate, x);
         x->world_closed_frame = g_frame;
         world = x->world;
         // The worker publishes both the raster and the probe together.
@@ -1993,7 +1994,16 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         // (drawn at full size by plan, its draws all able to go small).
         const bool drawn_small = x->world_small_frame == g_frame;
         const bool comparison = !drawn_small && g_world_reference.load(std::memory_order_relaxed) && x->tally_frame == g_frame && x->tally.would;
-        if (ready && ours && (drawn_small || comparison) && world->level == g_world_level.load()) {
+        const bool deliver_reduced = ready && ours && (drawn_small || comparison) && world->level == g_world_level.load();
+#if defined(_WIN64)
+        // The native consumer overwrites the whole destination on success.
+        // Keep the reduced color for the fallback and publish depth and MRTs now.
+        pending_world_color = deliver_reduced && x->world_frame == g_frame &&
+            x->world_color_dirty && g_replaces_world_color;
+        if (pending_world_color) x->world_color_dirty = false;
+#endif
+        FinishWorld(immediate, x);
+        if (deliver_reduced) {
             Inside own;
             // The full-size pictures are the newer ones (the comparison picture, or full-size draws after the
             // last small one): the small pictures are made from them, so DLSS is given the whole frame.
@@ -2036,10 +2046,15 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     {
         Inside in; // the consumer's D3D11 calls on the game's context are not observed
         ok = cb(user, immediate, f);
+        if (!ok && pending_world_color) world->raster.Restore(immediate, false, true, false);
     }
     lk.lock();
+    if (pending_world_color) {
+        if (ok) ++g_stats.world_color_replaced;
+        else ++g_stats.world_color_fallbacks;
+    }
     if (!ok && f.world_level && world) {
-        // Restore already placed the spatial result. A rejecting evaluator cannot repeatedly
+        // The spatial result is in place for the reader. A rejecting evaluator cannot repeatedly
         // reduce the next frame; the ordinary renderer and the other resolution routes resume.
         if (++world->missed_evaluations >= 3) {
             world->refused.store(true, std::memory_order_release);
@@ -5446,7 +5461,7 @@ OwnWorkScope::OwnWorkScope() : was_(t_inside) { t_inside = true; }
 OwnWorkScope::~OwnWorkScope() { t_inside = was_; }
 
 void SetParitySignal(ParitySignal seen) { g_parity_signal.store(seen, std::memory_order_relaxed); }
-bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present, TrialReader trial_reader)
+bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present, TrialReader trial_reader, bool replaces_world_color)
 {
     std::lock_guard<std::mutex> g(g_install_mu);
     {
@@ -5454,6 +5469,7 @@ bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present,
         g_cb = cb;
         g_cb_user = user;
         g_trial_reader = trial_reader;
+        g_replaces_world_color = replaces_world_color;
     }
     if (device) {
         ID3D11Device* was = g_device_raw.exchange(static_cast<ID3D11Device*>(device), std::memory_order_acq_rel);
@@ -5493,6 +5509,7 @@ void Uninstall()
     g_cb = nullptr;
     g_cb_user = nullptr;
     g_trial_reader = nullptr;
+    g_replaces_world_color = false;
     g_screen = {};
     g_post_screen = {};
     g_placement.ClearPresentation();
@@ -5789,13 +5806,16 @@ int FormatStatus(char* out, unsigned long n)
     // Whose contexts the calls came from: a game drawing on a device we do not watch shows here as
     // other_device_calls rising while draws stay at zero.
     const int tail = std::snprintf(out + head, n - head,
-                                   " game_device{generation=%u contexts_rechecked=%llu became_game=%llu other_device_calls=%llu} second_depth=%d jitter_stopped_after_scene=%llu",
+                                   " game_device{generation=%u contexts_rechecked=%llu became_game=%llu other_device_calls=%llu} second_depth=%d jitter_stopped_after_scene=%llu"
+                                   " world_color{replaced=%llu spatial_fallbacks=%llu}",
                                    g_device_gen.load(std::memory_order_relaxed),
                                    static_cast<unsigned long long>(g_ctx_rechecked.load(std::memory_order_relaxed)),
                                    static_cast<unsigned long long>(g_ctx_became_game.load(std::memory_order_relaxed)),
                                    static_cast<unsigned long long>(g_foreign_calls.load(std::memory_order_relaxed)),
                                    g_sel_depth2.load(std::memory_order_relaxed) ? 1 : 0,
-                                   static_cast<unsigned long long>(g_vpj_stopped_after_scene.load(std::memory_order_relaxed)));
+                                   static_cast<unsigned long long>(g_vpj_stopped_after_scene.load(std::memory_order_relaxed)),
+                                   static_cast<unsigned long long>(s.world_color_replaced),
+                                   static_cast<unsigned long long>(s.world_color_fallbacks));
     if (tail < 0 || static_cast<size_t>(head + tail) >= n) return tail < 0 ? head : head + tail;
     // The camera's part in handing frames over, and the depth direction learned without one.
     const auto use = CameraSetting();

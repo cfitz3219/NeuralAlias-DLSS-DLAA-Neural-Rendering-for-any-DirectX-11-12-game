@@ -175,6 +175,9 @@ target_link_libraries(host_observe PUBLIC abundance_options)
 # resources remain the bypass. Recognition/binding integration is separate.
 add_library(host_scene_scale STATIC src/host_dx12/scale/scene_group.cpp src/host_dx12/scale/depth_restore.cpp
   src/host_dx12/scale/depth_unjitter.cpp src/host_dx12/scale/gpu_constants.cpp)
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  target_sources(host_scene_scale PRIVATE src/host_dx12/scale/edge_coverage.cpp)
+endif()
 target_link_libraries(host_scene_scale PUBLIC abundance_options d3d12 d3dcompiler)
 
 # C8a: H1 observation producers (device/queue hooks emitting ABI events).

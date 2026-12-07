@@ -1386,7 +1386,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         bool scaled, through_post;
         ID3D11RenderTargetView* expected;
         unsigned accepted = 0, count[4]{}, width[4]{}, height[4]{}, last_level = 0;
-        bool live = false;
+        bool live = false, reject_reduced = false;
     } consumer{game, scaled, through_post, through_post ? post_target.Get() : game.back_rtv.Get()};
     consumer.live = live_world;
     const auto evaluate = [](void* opaque, void* context, const na::native11::SceneFrame& f) {
@@ -1394,7 +1394,14 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         const auto& g = state.game;
 #if defined(NA_TEST_NATIVE_DLAA)
         if (state.live) {
+            auto& level = na::settings::Get().j2_fold_mode;
+            const bool reject = state.reject_reduced && f.world_drawn_small;
+            const auto requested = reject ? level.exchange(0) : 0;
             const bool delivered = na::native_d3d11::EvaluateFrame(nullptr, context, f);
+            if (reject) {
+                level.store(requested);
+                expect(!delivered, "the production evaluator declined the mismatched resolution");
+            }
             if (delivered && f.world_level <= 3) {
                 const bool draw_count_ok = g.prefix_visibility ? f.world_draws == 24 : f.world_draws == 40;
                 if (f.world_level && (!draw_count_ok || f.native_output.d3d11_resource != g.color.Get() || !f.screen_proof ||
@@ -1428,7 +1435,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         ++state.accepted;
         return true;
     };
-    if (!na::native11::Install(game.device.Get(), evaluate, &consumer)) return 1;
+    if (!na::native11::Install(game.device.Get(), evaluate, &consumer, false, nullptr, consumer.live)) return 1;
     na::native11::SetScreenCheck(true, scaled);
     D3D11_RASTERIZER_DESC raster{};
     raster.FillMode = D3D11_FILL_SOLID;
@@ -1560,7 +1567,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
     }
     uint64_t scene_pixels = 0;
     unsigned sample_ordinal = 0, mrt_wrong = 0;
-    bool deliberately_bad_mrt = false;
+    bool deliberately_bad_mrt = false, skip_decoy_draw = false;
     auto frame = [&](bool show, bool overwrite_post = false) {
         Pump();
         if (swap_context) {
@@ -1608,7 +1615,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         if (scaled) Viewport(ctx, d.Width, d.Height);
         ctx->PSSetShaderResources(slot, 1, &view);
         ctx->PSSetShader(scaled ? ps.Get() : game.ps_tonemap.Get(), nullptr, 0);
-        ctx->Draw(4, 0);
+        if (!skip_decoy_draw) ctx->Draw(4, 0);
 
         rt = game.back_rtv.Get();
         ctx->OMSetRenderTargets(1, &rt, nullptr);
@@ -2045,6 +2052,27 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(invocations[0] && std::abs(double(invocations[level])/invocations[0] - grid) < .04,
                    "hardware world shading count follows the actual low raster area");
         }
+#if defined(_WIN64)
+        if (!through_post && !game.prefix_visibility && !test_native_motion_return) {
+            na::settings::Get().j2_fold_mode.store(2);
+            expect(small_pictures(2, 180, 4) == 4, "verify the output reader alongside a decoy");
+            skip_decoy_draw = true;
+            const auto initial = na::native11::Stats();
+            for (unsigned n = 0; n < 36 && na::native11::Stats().world_color_replaced == initial.world_color_replaced; ++n)
+                frame(true);
+            expect(na::native11::Stats().world_color_replaced > initial.world_color_replaced,
+                   "full output from the successful evaluator replaces the pending color");
+            bool fallback_displayed = false;
+            for (unsigned n = 0; n < 36 && na::native11::Stats().world_color_fallbacks == initial.world_color_fallbacks; ++n) {
+                consumer.reject_reduced = true;
+                fallback_displayed = frame(true);
+                consumer.reject_reduced = false;
+            }
+            expect(na::native11::Stats().world_color_fallbacks > initial.world_color_fallbacks && fallback_displayed,
+                   "the game reader receives the spatial fallback and one-pixel HUD after an evaluation failure");
+            skip_decoy_draw = false;
+        }
+#endif
         return g_failed ? 1 : 0;
     }
 #endif

@@ -117,8 +117,8 @@ struct SceneFrame {
     uint64_t scene_stream = 0;
     uint64_t screen_proof = 0;     // current verified reader, or zero for ordinary placement
     ScaledReaderFacts scaled_reader{};
-    // Physical world inputs and a separate, native-size destination. The original picture already
-    // contains the spatial fallback if the evaluator declines this frame.
+    // Physical world inputs and a separate, native-size destination. A consumer
+    // that promises full replacement may receive the destination before the spatial fallback.
     TextureFacts native_output{};
     uint32_t world_level = 0, world_draws = 0;
     bool world_drawn_small = false;
@@ -166,13 +166,14 @@ struct ProviderStats {
     uint64_t depth_unproven = 0, depth_camera_disagrees = 0;
     uint64_t screen_confirmed = 0, screen_refuted = 0, screen_pairs = 0, screen_delivered = 0;
     uint64_t scaled_compositor_confirmed = 0, scaled_compositor_refuted = 0, scaled_compositor_draws = 0;
+    uint64_t world_color_replaced = 0, world_color_fallbacks = 0;
     const char* last_miss = "";
 };
 
 // Installs the D3D11 hooks on `device` (ID3D11Device*) and its immediate context. Idempotent.
 using TrialReader = bool (*)(uint64_t ticket, referee::TrialSample& sample);
 bool Install(void* device, SceneCallback cb, void* user, bool host_owns_present = false,
-             TrialReader trial_reader = nullptr);
+             TrialReader trial_reader = nullptr, bool replaces_world_color = false);
 // VARIANT: referee/parity-role-swap
 // The host's Referee says whether it has
 // recognized the parity signature (admission for referee/proved-roles-kept).

@@ -82,57 +82,10 @@ float3 sampleLinear(Texture2D<float4> picture, float2 pos, int2 edge) {
                 lerp(DECODE(picture[int2(a.x,b.y)].rgb),DECODE(picture[b].rgb),f.x),f.y);
 #endif
 }
-// Match the visible detail in a tile against the previous finished picture. The
-// game may have supplied the motion of a surface behind this feature.
-groupshared float oldTile[22*22], newTile[8*8], costs[256];
-groupshared uint choices[256];
-groupshared float fixedCost, detailTrust;
-groupshared float2 displacement;
+groupshared float costs[256];
 float visibleY(float3 rgb) {
     float y=max(0,luminance(DECODE(rgb)));
     return y/(.25+y);
-}
-void matchTile(uint2 tile, uint lane, int2 edge, bool canSearch) {
-    if(lane==0) { displacement=0; detailTrust=0; }
-    GroupMemoryBarrierWithGroupSync();
-    if(!canSearch) return;
-    const int2 origin=int2(tile)*16;
-    for(uint j=lane;j<22*22;j+=256) {
-        int2 at=clamp(origin-14+2*int2(j%22,j/22),int2(0,0),edge);
-        oldTile[j]=visibleY(older[at].rgb);
-    }
-    if(lane<64) {
-        int2 at=min(origin+2*int2(lane%8,lane/8),edge);
-        newTile[lane]=visibleY(newer[at].rgb);
-    }
-    GroupMemoryBarrierWithGroupSync();
-    float cost=1e6;
-    if(lane<225) {
-        uint x=lane%15,y=lane/15;
-        float sum=0;
-        [unroll] for(uint row=0;row<8;row++) {
-            [unroll] for(uint col=0;col<8;col++) {
-                sum+=min(.32,abs(oldTile[(row+y)*22+col+x]-newTile[row*8+col]));
-            }
-        }
-        cost=sum/64+.0002*length(float2(x,y)-7);
-    }
-    costs[lane]=cost;
-    choices[lane]=lane;
-    if(lane==112) fixedCost=cost;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll] for(uint stride=128;stride;stride>>=1) {
-        if(lane<stride && costs[lane+stride]<costs[lane]) {
-            costs[lane]=costs[lane+stride]; choices[lane]=choices[lane+stride];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if(lane==0) {
-        uint winner=choices[0];
-        displacement=2*(int2(winner%15,winner/15)-7);
-        detailTrust=saturate((fixedCost-costs[0]-.001)/.016)*(1-smoothstep(.025,.095,costs[0]));
-    }
-    GroupMemoryBarrierWithGroupSync();
 }
 // During fast turns the magnitude alone cannot identify a bad guide. Test its
 // displacement against the two real pictures before it can move a generated pixel.
@@ -201,8 +154,6 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
     uint2 tileCenter=min(tile.xy*16+8,uint2(edge));
     uint2 tileAt=min(tileCenter*uint2(mw,mh)/uint2(width,height),uint2(mw-1,mh-1));
     float2 tileMotion=motion[tileAt]*mvScale*float2(width,height)/float2(mw,mh);
-    float tileChange=abs(diff[8*28+8])+abs(diff[8*28+18])+abs(diff[18*28+8])+abs(diff[18*28+18]);
-    matchTile(tile.xy,lane,edge,tileChange>.04 && all(abs(tileMotion)<32) && width>=32 && height>=32);
     matchTurn(tile.xy,lane,edge,uint2(mw,mh),length(tileMotion)>=min(width,height)*.25 && width>=32 && height>=32);
     if(p.x<width && p.y<height) {
     bool pixelChanged=false;
@@ -222,7 +173,11 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
             spread=max(spread,length(v-center));
         }
     }
-    float weight=saturate((.85-speed)/.55)*saturate((2.3-disagreement)/1.4);
+    // Opposite signs in the blurred difference can cancel around moving detail.
+    // Require the actual pixel to agree as well before averaging the real pictures.
+    float pixelDelta=255*abs(diff[(tid.y+6)*28+tid.x+6]);
+    float weight=saturate((.85-speed)/.55)*saturate((2.3-disagreement)/1.4)*
+                 (1-smoothstep(4.,12.,pixelDelta));
     if(weight>0) {
         float4 g=generated[p];
         float3 atTime=lerp(DECODE(older[p].rgb),DECODE(newer[p].rgb),fraction);
@@ -241,8 +196,7 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         float lowScale=lerp(.68,.94,localChange), highScale=lerp(1.10,1.06,localChange);
         float slack=lerp(.075,.025,localChange);
         bool movingContrast=fixedDelta>.09+.12*max(0,lo);
-        const bool fastMotion=speed>8;
-        if(fastMotion || (y>0 && (movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack))) {
+        if(y>0 && (movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)) {
             // Vectors live on the newer picture. Look up the vector at the estimated
             // arrival point to account for changing displacement across a zoom or pan.
             float2 next=float2(p)-(1-fraction)*center;
@@ -262,40 +216,9 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
                     lower=lerp(lower,.97*pathLo-.035,trust);
                     upper=lerp(upper,1.03*pathHi+.035,trust);
                 }
-                float target=(movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)
-                    ? clamp(y,lower,max(0,upper)) : y;
-                // The two real pictures can recover a moving detail that the interpolator blurred.
-                // Require agreement at the two ends of the motion path, in all channels,
-                // so a disocclusion or translucent layer can keep the interpolator's result.
-                // Large pans can still supply a coherent path when fixed-pixel colors disagree.
-                float pathError=length(oldPath-newPath)/(0.20+max(0,pathHi));
-                float agreement=1-smoothstep(.045,.16,pathError);
-                float coherence=1-smoothstep(.08,.24,spread/max(speed,2));
-                float motionDetail=.85*agreement*coherence*smoothstep(8.0,12.0,speed);
-                if(fastMotion && coherence>0 && all(prev>=2) && all(next>=2) &&
-                   all(prev<=edge-2) && all(next<=edge-2)) {
-                    // Check nearby real detail on the same trajectory. Overlapping layers
-                    // can have the same central brightness but different neighbourhoods.
-                    float along=abs(a-b), fixed=abs(luminance(fixedOld)-luminance(fixedNew));
-                    const int2 offsets[4]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2)};
-                    [unroll] for(uint tap=0;tap<4;tap++) {
-                        int2 offset=offsets[tap];
-                        float oldY=luminance(DECODE(older[int2(round(prev))+offset].rgb));
-                        float newY=luminance(DECODE(newer[int2(round(next))+offset].rgb));
-                        along+=abs(oldY-newY);
-                        fixed+=abs(luminance(DECODE(older[int2(p)+offset].rgb))-
-                                   luminance(DECODE(newer[int2(p)+offset].rgb)));
-                    }
-                    float unit=.1+max(0,pathHi);
-                    float pathWins=saturate((fixed-along)/(5*.12*unit));
-                    float localMatch=1-smoothstep(.04,.22,along/(5*unit));
-                    float colorMatch=1-smoothstep(.08,.35,pathError);
-                    motionDetail=max(motionDetail,.92*coherence*pathWins*localMatch*colorMatch);
-                }
-                if((y>0 && target!=y) || motionDetail>0) {
-                    float3 limited=y>0 ? rgb*min(target/y,2.0) : rgb;
-                    float3 atTime=lerp(oldPath,newPath,fraction);
-                    generated[p]=float4(ENCODE(lerp(limited,atTime,motionDetail)),g.a);
+                float target=clamp(y,lower,max(0,upper));
+                if(target!=y) {
+                    generated[p]=float4(ENCODE(rgb*min(target/y,2.0)),g.a);
                     pixelChanged=true;
                 }
             }
@@ -320,21 +243,6 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
             if(use>0) {
                 float4 g=generated[p];
                 generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),target,use)),g.a);
-                pixelChanged=true;
-            }
-        }
-    }
-    if(detailTrust>0) {
-        float2 prev=float2(p)+fraction*float2(displacement);
-        float2 next=float2(p)-(1-fraction)*float2(displacement);
-        if(all(prev>=0)&&all(next>=0)&&all(prev<=edge)&&all(next<=edge)) {
-            float3 a=sampleLinear(older,prev,edge), b=sampleLinear(newer,next,edge);
-            float3 t=lerp(a,b,fraction);
-            float relative=length(a-b)/(.15+max(0,luminance(t)));
-            float use=detailTrust*(1-smoothstep(.11,.43,relative));
-            if(use>0) {
-                float4 g=generated[p];
-                generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),t,use)),g.a);
                 pixelChanged=true;
             }
         }

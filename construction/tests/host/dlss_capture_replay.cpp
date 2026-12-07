@@ -89,6 +89,7 @@
 // A measuring tool for saved captures: it reads files and runs DLSS on this machine's card. It does
 // not touch a game, an install or a setting. Needs an RTX card and the DLSS runtime beside it.
 #include "test_support.hpp"
+#include "host_dx12/scale/edge_coverage.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 
 #include <algorithm>
@@ -467,7 +468,7 @@ int Usage()
     std::printf("dlss_capture_replay <capture folder> <out folder> [--name N] [--motion captured|zero|far-zero] [--far-depth D] [--motion-dir DIR] [--bias-dir DIR]\n"
                 "    [--preset 0|10..13] [--parity all|even|odd] [--first INDEX] [--frames N] [--all] [--preroll N] [--pingpong N]\n"
                 "    [--crop X Y W H] [--save-last N] [--fold cycle|fixed] [--fold-block 2x2|2x1] [--fold-create folded|full] [--fold-declare pixel|block] [--fold-sign 1|-1] [--time]\n"
-                "    [--fold-pick first|last] [--motion-folded] [--second-at S] [--second-every] [--second-release-at S] [--main-recreate-at S] [--ordered-features]\n");
+                "    [--fold-pick first|last] [--motion-folded] [--second-at S] [--second-every] [--second-release-at S] [--main-recreate-at S] [--ordered-features] [--repair-edge]\n");
     return 2;
 }
 } // namespace
@@ -491,6 +492,9 @@ int main(int argc, char** argv)
     uint32_t fold_bx = 2, fold_by = 2;
     int second_at = -1, second_release_at = -1, main_recreate_at = -1;
     bool second_every = false, ordered_features = false;
+#if defined(_WIN64)
+    bool edge_coverage = false;
+#endif
     int resets_mode = 0;           // --resets: 0 first frame only, 1 as captured, 2 as captured without the camera's cuts
     uint64_t replay_resets = 0;    // history restarts after the first frame
     bool fold_pick_last = false, motion_folded = false;
@@ -541,6 +545,9 @@ int main(int argc, char** argv)
         }
         else if (a == "--second-feature") second_feature = true;
         else if (a == "--ordered-features") ordered_features = true;
+#if defined(_WIN64)
+        else if (a == "--repair-edge") edge_coverage = true;
+#endif
         else if (a == "--motion-folded") motion_folded = true;
         else if (a == "--fold-pick" && value) {
             const std::string v = value;
@@ -668,6 +675,10 @@ int main(int argc, char** argv)
     }
 
     test::Device d;
+#if defined(_WIN64)
+    na::scale::EdgeCoverage edge;
+    na::scale::EdgeCoverage::Scratch edge_scratch;
+#endif
     if (!test::CreateDevice(d, false)) { Log("FATAL: no hardware D3D12 device"); return test::kSkip; }
     {
         test::ComPtr<IDXGIAdapter1> adapter;
@@ -959,6 +970,12 @@ int main(int argc, char** argv)
         }
         if (timing) l.list->EndQuery(time_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         bool main_reset = false;
+#if defined(_WIN64)
+        if (edge_coverage && (e.jitter_x || e.jitter_y)) {
+            REQUIRE(edge.Init(d.device.Get()) && edge.Record(l.list.Get(), edge_scratch, e.color, e.depth,
+                    e.render_w, e.render_h, e.jitter_x, e.jitter_y, e.depth_inverted));
+        }
+#endif
         const bool evaluated = na::dlss::Evaluate(l.list.Get(), e, &main_reset);
         if (evaluated && main_reset && !e.reset) Log("step %zu: the backend restarted the main feature's history (created again after a smaller one)", si);
         if (timing) {

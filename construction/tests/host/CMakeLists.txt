@@ -803,6 +803,9 @@ na_host_test(fg_hud_paste_test SOURCES fg_hud_paste_test.cpp LIBS host_dx12 d3d1
 # VARIANT hudpaste/moves-with-scene: interface anchored to a panning map placed at the generated picture's time.
 na_host_test(fg_hud_move_test SOURCES fg_hud_move_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
 # Live x2 still-area steadying equals the reference shader; motion fill and dead zone (WARP when no GPU).
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  na_host_test(edge_coverage_test SOURCES edge_coverage_test.cpp LIBS host_scene_scale d3d12 dxgi LABELS gpu)
+endif()
 na_host_test(fg_steady_pass_test SOURCES fg_steady_pass_test.cpp LIBS host_dx12 d3d12 dxgi d3dcompiler LABELS gpu)
 # Live Frame Generation: the HUD sheet state at the final draw from same-recording barriers only (WARP).
 na_host_test(fg_sheet_state_test SOURCES fg_sheet_state_test.cpp LIBS host_dx12 d3d12 dxgi)
@@ -844,7 +847,7 @@ endif()
 # compiles it; it only runs where an RTX card, the NGX library and the DLSS runtime are present.
 # Carried from PR 145 (gap audit 2026-11-21 item 3) so the active line holds the only copy no longer.
 add_executable(dlss_capture_replay dlss_capture_replay.cpp)
-target_link_libraries(dlss_capture_replay PRIVATE abundance_options host_dlss dxgi d3d12)
+target_link_libraries(dlss_capture_replay PRIVATE abundance_options host_dlss host_scene_scale dxgi d3d12)
 target_include_directories(dlss_capture_replay PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 if(NA_DLSS_DLL AND EXISTS "${NA_DLSS_DLL}")
   add_custom_command(TARGET dlss_capture_replay POST_BUILD
