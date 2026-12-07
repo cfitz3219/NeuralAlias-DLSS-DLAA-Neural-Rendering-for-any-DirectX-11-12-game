@@ -134,6 +134,38 @@ void matchTile(uint2 tile, uint lane, int2 edge, bool canSearch) {
     }
     GroupMemoryBarrierWithGroupSync();
 }
+// During fast turns the magnitude alone cannot identify a bad guide. Test its
+// displacement against the two real pictures before it can move a generated pixel.
+groupshared float turnScale, turnTrust;
+void matchTurn(uint2 tile, uint lane, int2 edge, uint2 motionSize, bool enabled) {
+    if(lane==0) { turnScale=0; turnTrust=0; }
+    GroupMemoryBarrierWithGroupSync();
+    if(!enabled) return;
+    uint choice=lane/32, tap=lane%32;
+    int2 at=min(int2(tile)*16+int2(2*(tap%8)+1,4*(tap/8)+1),edge);
+    uint2 size=uint2(edge+1);
+    float2 v=motion[min(uint2(at)*motionSize/size,motionSize-1)]*mvScale*float2(size)/float2(motionSize);
+    float2 prev=float2(at)+v*(float(choice)*.25);
+    float error=.35;
+    if(all(isfinite(prev)) && all(prev>=0) && all(prev<=edge))
+        error=min(.35,abs(visibleY(older[int2(round(prev))].rgb)-visibleY(newer[at].rgb)));
+    costs[lane]=error;
+    GroupMemoryBarrierWithGroupSync();
+    if(lane==0) {
+        float fixedError=0, bestError=1;
+        uint best=0;
+        [unroll] for(uint i=0;i<8;i++) {
+            float sum=0;
+            [unroll] for(uint j=0;j<32;j++) sum+=costs[32*i+j];
+            float average=sum/32;
+            if(i==0) fixedError=average;
+            if(average<bestError) { bestError=average; best=i; }
+        }
+        turnScale=best*.25;
+        turnTrust=saturate((fixedError-bestError-.008)/.045)*(1-smoothstep(.025,.095,bestError));
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
 [numthreads(16,16,1)]
 void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupIndex) {
     uint2 p=tile.xy*16+tid.xy;
@@ -171,6 +203,7 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
     float2 tileMotion=motion[tileAt]*mvScale*float2(width,height)/float2(mw,mh);
     float tileChange=abs(diff[8*28+8])+abs(diff[8*28+18])+abs(diff[18*28+8])+abs(diff[18*28+18]);
     matchTile(tile.xy,lane,edge,tileChange>.04 && all(abs(tileMotion)<32) && width>=32 && height>=32);
+    matchTurn(tile.xy,lane,edge,uint2(mw,mh),length(tileMotion)>=min(width,height)*.25 && width>=32 && height>=32);
     if(p.x<width && p.y<height) {
     bool pixelChanged=false;
     float disagreement=0;
@@ -265,6 +298,29 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
                     generated[p]=float4(ENCODE(lerp(limited,atTime,motionDetail)),g.a);
                     pixelChanged=true;
                 }
+            }
+        }
+    }
+    if(turnTrust>0) {
+        float2 v=center*turnScale;
+        [unroll] for(uint step=0;step<2;step++) {
+            float2 landing=float2(p)-(1-fraction)*v;
+            v=motion.SampleLevel(bilinear,(landing+.5)/float2(size),0)*mvScale*scale*turnScale;
+        }
+        float2 prev=float2(p)+fraction*v, next=float2(p)-(1-fraction)*v;
+        if(all(prev>=0)&&all(next>=0)&&all(prev<=edge)&&all(next<=edge)) {
+            float3 a=sampleLinear(older,prev,edge), b=sampleLinear(newer,next,edge);
+            float3 target=lerp(a,b,fraction);
+            float error=length(a-b)/(.12+max(0,luminance(target)));
+            // Keep the original edge on fast turns as content enters or leaves the view.
+            float2 margin=min(float2(p),float2(edge)-float2(p));
+            float border=max(16.,.125*length(v));
+            float interior=smoothstep(border,2*border,min(margin.x,margin.y));
+            float use=turnTrust*interior*(1-smoothstep(.07,.33,error));
+            if(use>0) {
+                float4 g=generated[p];
+                generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),target,use)),g.a);
+                pixelChanged=true;
             }
         }
     }
