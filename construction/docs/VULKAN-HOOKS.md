@@ -24,11 +24,12 @@ unless a game's ini turns it on.
   picture. Live: DLAA's power switch, NeuralAlias Sharpening, DLSS Model, NVIDIA Reflex, the
   Debug menu (captures, jitter pattern, NVIDIA's DLSS indicator). Proven in the `menu` test;
   the Windows mouse/keyboard part and Reflex have not run in a game yet.
-- Quality / Balanced / Performance by the first method, the world drawn small (see "Levels").
+- Quality / Balanced / Performance by the first method, the world drawn small, and where that
+  cannot hold by the second method, shaders (see "Levels").
   Jitter goes through the game's viewports as on DX (R2, 16/20/24/32 positions). LOD Bias is
-  live and follows the level. Proven in the `levels` test; none of it has run in a game yet.
-- Not there yet, so NOT at parity with DX11/DX12: the second method for the levels (the
-  shaders method), Frame Generation, FSR 3.1, Neural Rendering, the Loupe and Split screen,
+  live and follows the level. Proven in the `levels` and `fold` tests; none of it has run in
+  a game yet, and shading in blocks itself has never run at all (the test driver cannot).
+- Not there yet, so NOT at parity with DX11/DX12: Frame Generation, FSR 3.1, Neural Rendering, the Loupe and Split screen,
   the Referee, optical-flow motion (camera motion from depth only).
 - 64-bit games only.
 
@@ -154,8 +155,31 @@ frames, four times longer after each failure). What holds it today, each named i
 world passes drawn with dynamic rendering, through secondary command lists, with several
 subpasses or an imageless framebuffer; pictures of another size; multisampled or layered
 pictures; a format the card cannot stretch (depth needs blit to depth); a pipeline with fixed
-viewports or scissors; more than 8 catch-ups in a frame. **Until the second method (shaders)
-is built, a level that cannot hold leaves DLAA on screen with the level still picked.**
+viewports or scissors; more than 8 catch-ups in a frame. Where it is held the second method takes
+over; the world drawn small is still tried again after each rest and takes over when it holds.
+
+**The second method: shaders** (DX: the Fold, `core/fold_shading.hpp`, the same numbers). The
+picture stays at full size; the scene's draws are shaded once per block of pixels, 2x1 at
+Quality and 2x2 at Performance, and DLSS is given one pixel of each block (half the width, or
+half of both). Menu word: "Upscaled Shaders".
+- *Blocks.* `VK_KHR_fragment_shading_rate`, the pipeline rate. The layer asks for the extension
+  at device creation (when the card has it and the game did not ask itself), adds the rate to
+  every graphics pipeline's dynamic state, and sets it per draw: blocks for a scene draw while
+  the method is on, one per pixel for everything else (`SyncBlockRate`; DX sets the rate before
+  each scene draw the same way). Left alone: pipelines that carry a rate of their own, and
+  pipeline libraries.
+- *Kept pixel.* A compute pass (`shaders/fold.comp`) copies the last pixel of every block of
+  the colour and the depth into the pictures DLSS is given.
+- *Jitter.* The scene's sample is the block's width times the sample plus the kept pixel's
+  centring; DLSS is told the sample itself (`KeptPixelCentring`, `DeclaredJitter`).
+- *Balanced* exists only as a smaller picture. As on DX it is greyed in the menu while the
+  world is held, and a Balanced already picked is shown with Quality's blocks (never as DLAA)
+  and becomes Quality after 300 pictures; the log says `dlss_level asked=Balanced now=Quality`.
+- *Where it cannot run*, each named in the log: the driver cannot shade in blocks; the scene's
+  colour cannot be read pixel by pixel. Then the level stays picked, DLAA stays on screen, and
+  the word says so.
+- The ini key `fold_without_rate=1` is for tests only: everything of the method runs on a
+  driver that cannot shade in blocks (nothing is saved).
 
 **LOD Bias.** The total is the level's (-1 / -1.58 / -2 / -2.25) or the number picked in the
 menu, which holds until the level changes. DX swaps samplers at bind time; Vulkan fixes a
@@ -267,6 +291,13 @@ processed picture.
   the LOD Bias measured on the picture (a texture whose mip level N holds N/8), once through a
   set written at the start and once through a set written every frame by a template.
 
+- `fold`: the same game drawn with dynamic rendering, which the first method does not take
+  yet, so the levels are shown by the shaders method (`fold_without_rate=1`: the test driver
+  cannot shade in blocks). Quality and Performance: the level and the word on screen, DLSS
+  given half the width (and half the height at Performance) on every frame, the scene's draws
+  counted as the ones shaded in blocks, LOD measured on the picture, Balanced greyed. Then
+  Balanced picked from DLAA: Quality's blocks at once, Quality in the menu after 300 pictures.
+
 With `NA_VK_TEST_VALIDATION=1` the test also runs the Khronos validation layer,
 synchronization checks included, *below* our layer, so it checks the commands we
 add too. It reports nothing about the layer's commands. (Its remaining messages
@@ -276,8 +307,10 @@ on an RTX GPU yet.
 
 ## Not done yet (honest list)
 
-- The second method for the levels (shaders); the world drawn small for dynamic rendering,
-  secondary lists, several subpasses and imageless framebuffers; the Referee's picture check.
+- The world drawn small for dynamic rendering, secondary lists, several subpasses and
+  imageless framebuffers (the shaders method covers those meanwhile); the Referee's picture check.
+- Shading in blocks has not run on any card: the test driver lacks it. The test proves the
+  rest of the shaders method, not the saving.
 - The menu's Windows input part has not run in a game. The menu's power switch is not saved.
   No menu when the game presents on a queue that cannot draw (logged).
 - DLSS's reset on a camera cut lands one frame late, because DLSS is recorded

@@ -1404,7 +1404,9 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
 // Quality, Balanced and Performance from the menu: the world is drawn small and DLSS (here the
 // copy test) makes the full picture. The menu's order is DLAA, Quality, Balanced, Performance;
 // the layer numbers them as DX does (0 DLAA, 1 Quality, 2 Performance, 3 Balanced).
-int LevelsRun(Game& g, const std::string& work, const std::string& log)
+// `fold`: the game draws with dynamic rendering, which the first method (world drawn small) does not take yet, so the
+// levels are shown by the second method (shaders): the scene shaded in blocks, DLSS given one pixel of each block.
+int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fold)
 {
     expect(g_menu_test != nullptr, "the layer has the menu's test door");
     if (!g_menu_test) return 1;
@@ -1419,6 +1421,13 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
     float px[4];
     for (const Pick& p : picks) {
         const Box box = Where("#seg", p.seg);
+        if (fold && p.level == 3) { // Balanced exists only as a smaller picture: not offered while the world cannot be drawn small
+            expect(box.found && box.grey != 0, "Balanced is greyed while the shaders method is the one in use");
+            Click(g, box);
+            for (int i = 0; i < 6; ++i) Frame(g);
+            expect(Stats().level == 1, "a click on the greyed Balanced changes nothing");
+            continue;
+        }
         expect(box.found && box.grey == 0, "the level is live in the menu");
         Click(g, box);
         for (int i = 0; i < 12; ++i) Frame(g);
@@ -1433,7 +1442,10 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
             }
         }
         const NaVkStats b = Stats();
-        const uint32_t rw = uint32_t(float(g.w) * p.scale + 0.5f), rh = uint32_t(float(g.h) * p.scale + 0.5f);
+        const uint32_t shown = p.level;
+        const uint32_t rw = fold ? (p.level ? g.w / 2 : g.w) : uint32_t(float(g.w) * p.scale + 0.5f);
+        const uint32_t rh = fold ? (p.level == 2 ? g.h / 2 : g.h) : uint32_t(float(g.h) * p.scale + 0.5f);
+        const int lod = p.lod;
         std::printf("levels: %s: level %u shown %u method %u hold %u render %ux%u (wanted %ux%u) upscaled +%llu small passes +%llu catch-ups +%llu seeds +%llu "
                     "delivered +%llu missed %llu jitter mismatch %llu LOD total %d\n",
                     p.name, b.level, b.level_shown, b.method_shown, b.world_hold, b.render_w, b.render_h, rw, rh, (unsigned long long)(b.upscaled - a.upscaled),
@@ -1441,16 +1453,21 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
                     (unsigned long long)(b.world_seeds - a.world_seeds), (unsigned long long)(b.delivered - a.delivered), (unsigned long long)b.missed,
                     (unsigned long long)b.jitter_mismatch, b.lod_total_x100);
         std::fflush(stdout);
-        expect(b.level == p.level && b.level_shown == p.level, "the picked level is the one on screen, with no restart");
+        expect(b.level == p.level && b.level_shown == shown, "the picked level is the one on screen, with no restart");
         expect(b.render_w == rw && b.render_h == rh, "DLSS is given the picture at the level's size");
         expect(b.delivered >= a.delivered + 38 && b.missed == a.missed, "DLSS is on every frame at the level");
-        if (p.level) {
+        if (p.level && fold) {
+            std::printf("levels: %s: scene draws shaded in blocks +%llu\n", p.name, (unsigned long long)(b.fold_draws - a.fold_draws));
+            expect(b.method_shown == 2 && b.upscaled >= a.upscaled + 38, "the method is the shaders one, on every frame");
+            expect(b.fold_draws >= a.fold_draws + 38, "the scene's draws are the ones shaded in blocks");
+            expect(b.world_small_passes == a.world_small_passes, "nothing is drawn small under the shaders method");
+        } else if (p.level) {
             expect(b.method_shown == 1 && b.upscaled >= a.upscaled + 38, "the method is the world drawn small, on every frame");
             expect(b.world_small_passes >= a.world_small_passes + 80, "both scene passes are drawn small");
             expect(b.world_restores >= a.world_restores + 38, "the mid-scene copy gets the picture caught up at full size first");
         } else expect(b.method_shown == 0 && b.upscaled == a.upscaled, "back at DLAA the world is drawn at full size");
         expect(b.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get");
-        expect(b.lod_total_x100 == p.lod, "LOD Bias follows the level");
+        expect(b.lod_total_x100 == lod, "LOD Bias follows the level");
         Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, px);
         expect(Near(px, 0.f, 0.25f, 1.f), "the tonemap read sees the processed scene at full size");
         Pixel(g.tone_rb, g.w, g.w - 2, g.h - 2, px);
@@ -1462,7 +1479,7 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
         // layer binds its copy), once through the set the game writes again every frame.
         {
             const NaVkStats c = Stats();
-            const double want = 3.0 + std::log2(1.0 / double(p.scale)) - p.lod / 100.0;
+            const double want = 3.0 + (fold ? 0.0 : std::log2(1.0 / double(p.scale))) - lod / 100.0; // blocks leave the picture's size alone
             g_texture = true;
             for (int fresh = 0; fresh < 2; ++fresh) {
                 g.set_tex = fresh ? g.set_tex_fresh : g.set_tex_once;
@@ -1490,7 +1507,28 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
             expect(d.lod_swaps > c.lod_swaps, "a set written while the total is in force gets the twin when it is written");
         }
         Settle(g);
-        Shot(g, work + "/levels-" + p.name + ".ppm");
+        Shot(g, work + (fold ? "/fold-" : "/levels-") + p.name + ".ppm");
+    }
+    if (fold) {
+        // Balanced picked from DLAA (offered there: nothing is held yet). The world cannot be drawn small, so it is
+        // shown with Quality's blocks at once, never as DLAA, and becomes Quality in the menu after 300 pictures.
+        const Box box = Where("#seg", 3);
+        expect(box.found && box.grey == 0, "Balanced is offered at DLAA");
+        Click(g, box);
+        for (int i = 0; i < 12; ++i) Frame(g);
+        const NaVkStats a = Stats();
+        expect(a.level == 3 && a.level_shown == 1 && a.method_shown == 2 && a.render_w == g.w / 2 && a.render_h == g.h, "Balanced is shown with Quality's blocks, not as DLAA");
+        int n = 0;
+        for (; n < 400 && Stats().level != 1; ++n) Frame(g);
+        for (int i = 0; i < 12; ++i) Frame(g);
+        const NaVkStats b = Stats();
+        std::printf("levels: Balanced under the shaders method: became level %u after %d more frames; shown %u method %u upscaled +%llu missed %llu LOD total %d\n",
+                    b.level, n, b.level_shown, b.method_shown, (unsigned long long)(b.upscaled - a.upscaled), (unsigned long long)b.missed, b.lod_total_x100);
+        expect(b.level == 1 && b.level_shown == 1 && b.method_shown == 2, "Balanced becomes Quality, so the menu names the level on screen");
+        expect(b.upscaled >= a.upscaled + uint64_t(n) + 10 && b.missed == a.missed, "the picture stays upscaled on every frame through the change");
+        expect(b.lod_total_x100 == 158, "LOD Bias is Quality's");
+        Settle(g);
+        Shot(g, work + "/fold-Balanced-became-Quality.ppm");
     }
     g_menu_test(0, 0, 0, nullptr, 0);
     for (int i = 0; i < 5; ++i) Frame(g);
@@ -1502,40 +1540,46 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log)
         ss << lf.rdbuf();
         text = ss.str();
     }
-    for (const char* line : {"positions=16", "positions=20", "positions=24", "positions=32", "sequence=R2", "method=world-small", "level Quality is on screen",
-                             "level Balanced is on screen", "level Performance is on screen"})
+    const std::vector<const char*> small_lines = {"positions=16", "positions=20", "positions=24", "positions=32", "sequence=R2", "method=world-small",
+                                                  "level Quality is on screen", "level Balanced is on screen", "level Performance is on screen"};
+    const std::vector<const char*> fold_lines = {"positions=16", "positions=20", "positions=32", "sequence=R2", "method=shaders",
+                                                 "level Quality is shown by the second method", "level Balanced is shown by the second method",
+                                                 "level Performance is shown by the second method", "this method has no Balanced", "2x2 blocks",
+                                                 "dlss_level api=vulkan asked=Balanced now=Quality"};
+    for (const char* line : fold ? fold_lines : small_lines)
         if (text.find(line) == std::string::npos) {
             ++g_failed;
             std::printf("FAIL the log does not say: %s\n", line);
         }
     {
-        std::ifstream cf(work + "/choices-levels.ini");
+        std::ifstream cf(work + (fold ? "/choices-fold.ini" : "/choices-levels.ini"));
         std::stringstream cs;
         cs << cf.rdbuf();
-        expect(cs.str().find("level=0") != std::string::npos, "the level is saved for the next run");
+        expect(cs.str().find(fold ? "level=1" : "level=0") != std::string::npos, "the level is saved for the next run");
     }
     vkDestroyDevice(g.v.dev, nullptr);
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
-    else std::printf("PASS: Quality, Balanced and Performance on a synthetic Vulkan game\n");
+    else std::printf("PASS: Quality, Balanced and Performance on a synthetic Vulkan game (%s)\n", fold ? "shaders method" : "world drawn small");
     return g_failed ? 1 : 0;
 }
 
 int main(int argc, char** argv)
 {
     if (argc < 4) {
-        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu|levels\n");
+        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu|levels|fold\n");
         return 2;
     }
     const std::string layer_dir = argv[1], work = argv[2], mode = argv[3];
     g_flip = mode == "flip";
     g_cuts = mode == "cuts";
-    g_dynamic = mode == "dynamic";                          // motion, drawn D3D-style with a flipped viewport
+    g_dynamic = mode == "dynamic" || mode == "fold";                        // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels";
+    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels" || mode == "fold";
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
         f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (motion ? 3 : 2) << "\nlog=" << log << "\n";
+        if (mode == "fold") f << "fold_without_rate=1\n"; // the CPU driver cannot shade in blocks; everything else of the method runs
     }
     {
         // VK_LAYER_PATH replaces the system's layer folders; keep them when validation is asked for.
@@ -1554,9 +1598,9 @@ int main(int argc, char** argv)
     }
 
     Game g;
-    g_menu = mode == "menu" || mode == "levels";
+    g_menu = mode == "menu" || mode == "levels" || mode == "fold";
     g_squares = mode == "menu";
-    if (mode == "levels") { g.w = 1280; g.h = 720; }
+    if (mode == "levels" || mode == "fold") { g.w = 1280; g.h = 720; }
     else if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
     if (!Init(g)) return 77;
 #if defined(_WIN32)
@@ -1570,7 +1614,7 @@ int main(int argc, char** argv)
 #endif
     expect(g_get_stats != nullptr, "the layer is loaded into the game");
     if (mode == "menu") return MenuRun(g, work, log);
-    if (mode == "levels") return LevelsRun(g, work, log);
+    if (mode == "levels" || mode == "fold") return LevelsRun(g, work, log, mode == "fold");
 
     // A mip-mapped sampler made after the device: biased when jitter is on.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};

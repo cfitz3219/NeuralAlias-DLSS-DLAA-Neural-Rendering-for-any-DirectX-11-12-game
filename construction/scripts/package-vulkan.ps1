@@ -81,12 +81,12 @@ NeuralAlias Vulkan - $GameName
 Build: $Commit
 
 What is in this build: DLAA, the Home menu (the same menu as DirectX 11/12), and new:
-Quality / Balanced / Performance by the first method (the world drawn small), jitter
+Quality / Balanced / Performance by the first method (the world drawn small) and,
+where the game cannot be drawn small, by the second method (shaders; the word beside
+the level then reads "Upscaled Shaders" and Balanced is greyed, as on DirectX), jitter
 done the DirectX way (R2), and LOD Bias live (it follows the level, or the number
-you pick under More).
-NOT in this build yet: the second method for the levels (shaders). If the game cannot
-be drawn small, the level stays picked, the word beside it does not reach "Upscaled",
-DLAA stays on screen, and the log says why.
+you pick under More). If neither method can run, the level stays picked, DLAA stays
+on screen, and the log says why.
 Still greyed out on purpose: Frame Generation, Neural Rendering, FSR 3.1, Loupe and
 Split screen (Ctrl+Delete+Home shows and hides them).
 

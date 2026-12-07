@@ -46,6 +46,7 @@
 #include <ctime>
 #include "host_vk/shaders/camera_motion_spv.h"
 #include "host_vk/shaders/copy_test_spv.h"
+#include "host_vk/shaders/fold_spv.h"
 #include "host_vk/shaders/sharpen_spv.h"
 #include "host_dx12/settings.hpp" // the sharpening slider's strength mapping, shared with DX11/DX12
 
@@ -164,6 +165,7 @@ struct Config {
     uint32_t jitter_phases = 16; // DLAA: a 16-sample cycle
     uint32_t preset = 12;       // DLSS preset L for DLAA, same as DX11
     uint32_t copy_test = 0;     // 1: copy instead of DLSS; tests: 2 swaps red and blue, 3 shows the motion vectors
+    bool fold_without_rate = false; // tests only: the shaders method runs on a driver that cannot shade in blocks (nothing is saved)
     std::filesystem::path log_path;
     std::filesystem::path ini_path;
 };
@@ -204,6 +206,7 @@ Config LoadConfig()
         else if (k == "jitter_phases") c.jitter_phases = static_cast<uint32_t>(std::clamp(num(16), 2.0, 64.0));
         else if (k == "preset") c.preset = static_cast<uint32_t>(std::clamp(num(12), 0.0, 20.0));
         else if (k == "copy_test") c.copy_test = static_cast<uint32_t>(std::clamp(num(0), 0.0, 3.0));
+        else if (k == "fold_without_rate") c.fold_without_rate = num(0) != 0;
         else if (k == "log" && !v.empty()) c.log_path = std::filesystem::u8path(v);
     }
     return c;
@@ -267,6 +270,13 @@ std::atomic<uint64_t> g_lod_gen{0};      // moves whenever the total in force ch
 std::atomic<uint32_t> g_level{0}, g_level_shown{0};
 // How the level on the screen is made: 0 full size (DLAA), 1 the world drawn small, 2 the shaders.
 std::atomic<uint32_t> g_method_shown{0};
+// The shaders method (core/fold_shading.hpp) for the frame being drawn: 0 off, 1 Quality (2x1 blocks), 2 Performance (2x2).
+// Published with the frame's jitter sample; the scene's draws are shaded in these blocks and DLSS is given one pixel of each.
+std::atomic<uint32_t> g_fold_pub{0};
+// The world cannot be drawn small here at the level asked for (DX: world.held). Balanced exists only as a smaller
+// picture, so the menu does not offer it meanwhile, and a Balanced already picked becomes Quality.
+std::atomic<bool> g_world_held{false};
+std::atomic<uint64_t> g_fold_draws{0}, g_fold_rate_sets{0};
 std::atomic<int> g_level_word{0}; // the menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 3 Upscaled Shaders, 4 it cannot be done here
 // Jitter the DX way (native11/viewport_jitter.hpp): the frame's sample moves the game's viewports on
 // draws into the scene depth with the depth test on, and DLSS is told exactly that value. Nothing
@@ -547,7 +557,7 @@ bool IsFloatFormat(VkFormat f)
     X(UpdateDescriptorSetWithTemplate, "vkUpdateDescriptorSetWithTemplateKHR")                                       \
     X(CmdSetViewportWithCount, "vkCmdSetViewportWithCountEXT") X(CmdSetScissorWithCount, "vkCmdSetScissorWithCountEXT")
 
-#define NA_VK_DEVICE_FNS_KHR(X) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(QueuePresentKHR) X(CmdPushDescriptorSetKHR) X(CmdPushDescriptorSetWithTemplateKHR)
+#define NA_VK_DEVICE_FNS_KHR(X) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(QueuePresentKHR) X(CmdPushDescriptorSetKHR) X(CmdPushDescriptorSetWithTemplateKHR) X(CmdSetFragmentShadingRateKHR)
 
 struct DeviceDispatch {
 #define NA_DECL(n) PFN_vk##n n = nullptr;
@@ -618,6 +628,9 @@ struct DeviceData {
     DeviceDispatch d;
     VkPhysicalDeviceMemoryProperties mem{};
     VkPhysicalDeviceProperties props{};
+    // Shading in blocks (VK_KHR_fragment_shading_rate, the rate set per pipeline): on for this device, or why not.
+    bool fsr = false;
+    const char* fsr_why = "this graphics card's driver cannot shade in blocks";
     std::unique_ptr<Host> host;
     // For the menu, which draws on the queue the game presents on: which family each queue is of,
     // and whether that family can draw.
@@ -691,7 +704,7 @@ struct RenderPassInfo {
     std::vector<Sub> subs;
 };
 struct FramebufferInfo { std::vector<VkImageView> views; bool imageless = false; uint32_t w = 0, h = 0, layers = 1; };
-struct PipelineInfo { bool dynamic_viewport = false, dynamic_scissor = false, depth_test = true; float viewport_h = 1.f; };
+struct PipelineInfo { bool dynamic_viewport = false, dynamic_scissor = false, depth_test = true, block_rate = false; float viewport_h = 1.f; };
 struct SetLayoutInfo {
     struct B { uint32_t binding, count; VkDescriptorType type; VkShaderStageFlags stages; bool immutable = false; };
     std::vector<B> bindings;
@@ -928,6 +941,8 @@ struct CbState {
     bool sc_ours = false, sc_stale = false;
     uint64_t vp_sample = 0;
     bool pipe_depth_test = true, pipe_dynamic_scissor = true;
+    bool pipe_block_rate = false;       // the bound pipeline takes its shading rate from the command list (the layer made it so)
+    uint8_t block_rate = 0xFF;          // the rate this list last set: 0 per pixel, 1 2x1 blocks, 2 2x2; 0xFF none yet
     uint32_t pass_w = 0, pass_h = 0;    // the size of this pass's pictures
     uint64_t jitter_noted_frame = ~0ull; // the frame this list last noted its sample for the submit
     // A pass whose pictures are the layer's small ones (the world drawn small).
@@ -974,6 +989,8 @@ struct CbState {
         vp_ours = vp_stale = vp_jit = vp_small = sc_ours = sc_stale = false;
         vp_sample = 0;
         pipe_depth_test = pipe_dynamic_scissor = true;
+        pipe_block_rate = false;
+        block_rate = 0xFF;
         pass_w = pass_h = 0;
         jitter_noted_frame = ~0ull;
         small_pass = false;
@@ -1043,6 +1060,10 @@ static_assert(sizeof(SlotParams) == 96, "camera motion parameter block");
 struct Slot {
     uint64_t frame = 0;
     double jx = 0, jy = 0; // injected jitter, render pixels (+Y down); 0 when not injected
+    // The shaders method: the draws carried jx, jy on the full-size grid raster_w x raster_h, and DLSS is told
+    // djx, djy on the kept-pixel picture (fold_shading.hpp DeclaredJitter). Otherwise the same as jx, jy and w, h.
+    double djx = 0, djy = 0;
+    uint32_t raster_w = 0, raster_h = 0;
     bool jittered = false, y_down = true;
     bool off = false; // the person switched DLAA off: the spot was found, nothing was recorded there
     uint32_t w = 0, h = 0;
@@ -1146,6 +1167,7 @@ struct Host {
     bool jitter_written_this_frame = false, inj_expanded = false;
     uint32_t jitter_phase = 0, since_restart = 0, said_positions = 0;
     bool said_r2 = false;
+    uint32_t said_method = 0;
     bool scene_y_down = true;
     // DLSS slots
     Slot slots[kSlots];
@@ -1174,6 +1196,19 @@ struct Host {
     VkDescriptorSetLayout motion_dsl = VK_NULL_HANDLE, copy_dsl = VK_NULL_HANDLE;
     VkPipelineLayout motion_pl = VK_NULL_HANDLE, copy_pl = VK_NULL_HANDLE;
     VkPipeline motion_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE;
+    // The shaders method: its pass (one pixel of each block kept), the kept depth, and why it cannot run here (null: it can).
+    VkShaderModule fold_sm = VK_NULL_HANDLE;
+    VkDescriptorSetLayout fold_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout fold_pl = VK_NULL_HANDLE;
+    VkPipeline fold_pipe = VK_NULL_HANDLE;
+    bool fold_ok = false, res_fold = false;
+    const char* fold_why = nullptr;
+    const char* fold_said = nullptr;
+    OwnImage fold_depth;
+    struct FoldSet { VkImage color_image = VK_NULL_HANDLE, depth_image = VK_NULL_HANDLE; VkImageView color = VK_NULL_HANDLE, depth = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; };
+    std::unordered_map<uint64_t, FoldSet> fold_sets; // by the game's colour and depth pictures
+    uint64_t fold_frames = 0;
+    uint32_t balanced_held = 0;
     // NeuralAlias Sharpening. Its own switch: if it cannot be made, DLAA goes on without it and the log says why.
     VkShaderModule sharp_sm = VK_NULL_HANDLE;
     VkDescriptorSetLayout sharp_dsl = VK_NULL_HANDLE;
@@ -1197,7 +1232,7 @@ struct Host {
     bool resources_ok = false;
     // Resources of an old size: command buffers recorded (or still running) with
     // them may exist, so they are freed some frames later, never in place.
-    struct Retired { OwnImage input, motion, output, sharp; VkDescriptorSet copy_set = VK_NULL_HANDLE; std::vector<DepthSet> depth; uint64_t free_at = 0; };
+    struct Retired { OwnImage input, motion, output, sharp, fold_depth; VkDescriptorSet copy_set = VK_NULL_HANDLE; std::vector<DepthSet> depth; uint64_t free_at = 0; };
     std::vector<Retired> retired;
     // DLSS
     na::vk::VkDlss dlss;
@@ -1384,6 +1419,31 @@ bool InitResources(Host& h)
         if (why) Log("sharpening: off for this run, %s. DLAA is not affected.", why);
     }
     {
+        // The shaders method's pass: the scene colour and depth in, the kept pixels out. Its own switch, like sharpening.
+        VkDescriptorSetLayoutBinding b[4] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 4;
+        li.pBindings = b;
+        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 24};
+        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pi.setLayoutCount = 1;
+        pi.pSetLayouts = &h.fold_dsl;
+        pi.pushConstantRangeCount = 1;
+        pi.pPushConstantRanges = &pc;
+        const char* why = nullptr;
+        if (!FormatHas(dd, VK_FORMAT_R32_SFLOAT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) why = "this graphics card cannot write a one-number picture for the kept depth";
+        else if (!module(kFoldSpv, sizeof(kFoldSpv), &h.fold_sm)) why = "its shader was refused";
+        else if (d.CreateDescriptorSetLayout(dev, &li, nullptr, &h.fold_dsl) != VK_SUCCESS || d.CreatePipelineLayout(dev, &pi, nullptr, &h.fold_pl) != VK_SUCCESS)
+            why = "its layouts could not be made";
+        else if (!pipeline(h.fold_sm, h.fold_pl, &h.fold_pipe)) why = "its compute pipeline could not be made";
+        h.fold_ok = !why;
+        if (why) h.fold_why = why;
+    }
+    {
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size = kSlots * kSlotStride;
         ci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -1423,6 +1483,7 @@ void FreeRetired(Host& h, Host::Retired& r)
     FreeImage(dd, &r.motion);
     FreeImage(dd, &r.output);
     FreeImage(dd, &r.sharp);
+    FreeImage(dd, &r.fold_depth);
 }
 
 // Frees retired resources whose time has come (all of them when `all`, only once the device is idle).
@@ -1448,6 +1509,13 @@ void FreeSizedResources(Host& h)
     r.sharp = h.sharp;
     r.copy_set = h.copy_set;
     for (auto& kv : h.depth_sets) r.depth.push_back(kv.second);
+    for (auto& kv : h.fold_sets) { // the shaders method's views and sets go the same way
+        r.depth.push_back(Host::DepthSet{kv.second.color, kv.second.set, VK_NULL_HANDLE});
+        r.depth.push_back(Host::DepthSet{kv.second.depth, VK_NULL_HANDLE, VK_NULL_HANDLE});
+    }
+    h.fold_sets.clear();
+    r.fold_depth = h.fold_depth;
+    h.fold_depth = OwnImage{};
     r.free_at = h.frame + kRetireFrames;
     if (r.input.image || r.motion.image || r.output.image || r.copy_set || !r.depth.empty()) h.retired.push_back(std::move(r));
     h.depth_sets.clear();
@@ -1459,9 +1527,10 @@ void FreeSizedResources(Host& h)
 }
 
 // `rw` x `rh`: the picture DLSS is given (the small one; the full size for DLAA). `w` x `hgt`: the picture it makes.
-bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hgt, VkFormat color_format)
+// `fold`: the shaders method: the picture DLSS is given is written by the layer's pass (so it can be), and the kept depth goes with it.
+bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hgt, VkFormat color_format, bool fold)
 {
-    if (h.resources_ok && h.res_w == w && h.res_h == hgt && h.res_rw == rw && h.res_rh == rh && h.res_color_format == color_format) return true;
+    if (h.resources_ok && h.res_w == w && h.res_h == hgt && h.res_rw == rw && h.res_rh == rh && h.res_color_format == color_format && h.res_fold == fold) return true;
     FreeSizedResources(h);
     DeviceData& dd = *h.dev;
     if (!FormatHas(dd, color_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
@@ -1478,7 +1547,12 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
         return false;
     }
     const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!MakeImage(dd, rw, rh, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &h.input) ||
+    if (fold && !MakeImage(dd, rw, rh, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.fold_depth)) {
+        FreeSizedResources(h);
+        h.SetReason("Could not create the kept-depth picture for this size.");
+        return false;
+    }
+    if (!MakeImage(dd, rw, rh, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (fold ? VK_IMAGE_USAGE_STORAGE_BIT : 0), &h.input) ||
         !MakeImage(dd, rw, rh, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.motion) ||
         !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, made, &h.output)) {
         FreeSizedResources(h);
@@ -1507,6 +1581,7 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
     h.res_rw = rw;
     h.res_rh = rh;
     h.res_color_format = color_format;
+    h.res_fold = fold;
     h.resources_ok = true;
     Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F", rw, rh, w, hgt, static_cast<int>(color_format));
     return true;
@@ -1524,7 +1599,7 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
     vi.image = depth;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    vi.subresourceRange = {fmt == VK_FORMAT_R32_SFLOAT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}; // R32F: the shaders method's kept depth
     if (dd.d.CreateImageView(dd.device, &vi, nullptr, &ds.view) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = h.pool;
@@ -1555,6 +1630,48 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
     }
     h.depth_sets[H(depth)] = ds;
     return ds.set;
+}
+
+// The shaders method's descriptor set for one pair of the game's scene colour and depth: both read pixel by
+// pixel, the kept colour (h.input) and kept depth written. Made again whenever the sized pictures are. Under h.mu.
+VkDescriptorSet FoldSetFor(Host& h, VkImage color, VkFormat cfmt, VkImage depth, VkFormat dfmt)
+{
+    const uint64_t key = Mix(H(color), H(depth));
+    auto it = h.fold_sets.find(key);
+    if (it != h.fold_sets.end()) return it->second.set;
+    if (h.fold_sets.size() >= 16) return VK_NULL_HANDLE;
+    DeviceData& dd = *h.dev;
+    Host::FoldSet fs;
+    fs.color_image = color;
+    fs.depth_image = depth;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.image = color;
+    vi.format = cfmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (dd.d.CreateImageView(dd.device, &vi, nullptr, &fs.color) != VK_SUCCESS) return VK_NULL_HANDLE;
+    vi.image = depth;
+    vi.format = dfmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = h.pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &h.fold_dsl;
+    if (dd.d.CreateImageView(dd.device, &vi, nullptr, &fs.depth) != VK_SUCCESS || dd.d.AllocateDescriptorSets(dd.device, &ai, &fs.set) != VK_SUCCESS) {
+        dd.d.DestroyImageView(dd.device, fs.color, nullptr);
+        if (fs.depth) dd.d.DestroyImageView(dd.device, fs.depth, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    const VkDescriptorImageInfo cin{h.sampler, fs.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, din{h.sampler, fs.depth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo cout{VK_NULL_HANDLE, h.input.view, VK_IMAGE_LAYOUT_GENERAL}, dout{VK_NULL_HANDLE, h.fold_depth.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[4] = {};
+    w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fs.set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cin, nullptr, nullptr};
+    w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fs.set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &din, nullptr, nullptr};
+    w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fs.set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &cout, nullptr, nullptr};
+    w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, fs.set, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dout, nullptr, nullptr};
+    dd.d.UpdateDescriptorSets(dd.device, 4, w, 0, nullptr);
+    h.fold_sets[key] = fs;
+    return fs.set;
 }
 
 // ---------------------------------------------------------------- Debug menu: DLAA frames, in and out
@@ -1816,13 +1933,14 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     VkFormat cfmt = VK_FORMAT_UNDEFINED, dfmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, hh = 0;
     VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    bool color_ok = false, depth_ok = false, depth_stencil = false;
+    bool color_ok = false, color_sampled = false, depth_ok = false, depth_stencil = false;
     {
         std::shared_lock<std::shared_mutex> ol(g_obj_mu);
         const ImageInfo* ci = ImageOf(color);
         const ImageInfo* di = depth ? ImageOf(depth) : nullptr;
         if (ci && ci->samples == VK_SAMPLE_COUNT_1_BIT && (ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) && (ci->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
             color_ok = true;
+            color_sampled = (ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
             cfmt = ci->format;
             w = ci->w;
             hh = ci->h;
@@ -1859,10 +1977,31 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         tc = nullptr;
     }
     const bool smaller = tc && td;
-    const uint32_t rw = smaller ? tc->w : w, rh = smaller ? tc->h : hh, level = smaller ? tc->level : 0;
-    if (!InitResources(h) || !EnsureSizedResources(h, rw, rh, w, hh, cfmt)) { ++h.stats.failed; return false; }
-    const VkImage dimg = smaller ? td->image : depth;
+    if (!InitResources(h)) { ++h.stats.failed; return false; }
+    // The shaders method this frame (published with the jitter the draws carried): one pixel of each block is
+    // kept from the full-size colour and depth; DLSS is given those and makes the full-size picture.
+    uint32_t fold = smaller || !g_user_on.load(std::memory_order_relaxed) ? 0u : g_fold_pub.load(std::memory_order_relaxed);
+    const na::fold::Block blk = na::fold::BlockFor(fold == 2 ? na::fold::Mode::Performance : fold ? na::fold::Mode::Quality : na::fold::Mode::Off);
+    if (fold) {
+        const char* why = nullptr;
+        if (!h.fold_ok) why = h.fold_why ? h.fold_why : "its pass could not be made";
+        else if (!color_sampled) why = "the scene's colour picture cannot be read pixel by pixel (made before the layer could ask, or its format cannot be)";
+        else if (w / blk.x < 16 || hh / blk.y < 16) why = "the picture is too small";
+        if (why) { // it cannot run on this picture: this frame is DLAA, and the plan stops asking for it (the log says why)
+            h.fold_why = why;
+            fold = 0;
+        }
+    }
+    const uint32_t rw = smaller ? tc->w : fold ? na::fold::Folded(w, blk.x) : w, rh = smaller ? tc->h : fold ? na::fold::Folded(hh, blk.y) : hh;
+    const uint32_t level = smaller ? tc->level : fold;
+    const VkFormat ifmt = fold ? VK_FORMAT_R16G16B16A16_SFLOAT : cfmt; // the picture DLSS is given: the game's format, or the kept pixels'
+    if (!EnsureSizedResources(h, rw, rh, w, hh, ifmt, fold != 0)) { ++h.stats.failed; return false; }
+    const VkDescriptorSet fold_set = fold ? FoldSetFor(h, color, cfmt, depth, dfmt) : VK_NULL_HANDLE;
+    if (fold && !fold_set) { ++h.stats.refused; h.SetReason("Could not bind the scene's pictures for the shaders method."); return false; }
+    const VkImage dimg = smaller ? td->image : fold ? h.fold_depth.image : depth;
     const VkImageLayout dlayout = smaller ? static_cast<VkImageLayout>(td->layout.load()) : depth_layout;
+    const VkFormat gdfmt = dfmt; // the game's depth format
+    if (fold) dfmt = VK_FORMAT_R32_SFLOAT;
     const VkDescriptorSet dset = DepthSetFor(h, dimg, dfmt);
     if (!dset) { ++h.stats.refused; h.SetReason("Could not bind the scene depth for camera motion."); return false; }
     const bool copy_test = Cfg().copy_test != 0;
@@ -1887,6 +2026,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     const bool off = !g_user_on.load(std::memory_order_relaxed);
     slot.off = off;
     // The sample is the one this frame's scene draws carried through their viewports (SyncViewports).
+    slot.raster_w = fold ? w : rw;
+    slot.raster_h = fold ? hh : rh;
     if (!off && g_vpj_applied_frame.load(std::memory_order_acquire) == g_vpj_frame.load(std::memory_order_relaxed)) {
         float jx = 0, jy = 0;
         UnpackSample(g_vpj_sample.load(std::memory_order_relaxed), &jx, &jy);
@@ -1894,6 +2035,10 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         slot.jy = jy;
         slot.jittered = true;
     }
+    // What DLSS is told: the sample itself, or under the shaders method the kept pixel's own (DX: fold_pass DeclaredJitter).
+    slot.djx = fold ? na::fold::DeclaredJitter(blk.x, blk.x - 1, static_cast<float>(slot.jx)) : slot.jx;
+    slot.djy = fold ? na::fold::DeclaredJitter(blk.y, blk.y - 1, static_cast<float>(slot.jy)) : slot.jy;
+    if (fold && !slot.jittered) slot.djx = slot.djy = 0;
     ++h.insert_counter;
     {
         SlotParams p{};
@@ -1921,20 +2066,35 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     const VkImageAspectFlags daspect = VK_IMAGE_ASPECT_DEPTH_BIT | (depth_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     std::vector<VkImageMemoryBarrier> bs;
     const VkImageLayout tclayout = smaller ? static_cast<VkImageLayout>(tc->layout.load()) : VK_IMAGE_LAYOUT_UNDEFINED;
-    Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    // Where the game's colour is while it is read: copied from, or under the shaders method read pixel by pixel.
+    const VkImageLayout cread = fold ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    // The game's own depth is read only by the shaders method's pass; otherwise the depth DLSS gets is read (the game's, or the small twin).
+    const VkImage dread = fold ? depth : dimg;
+    VkImageCopy cp{};
+    cp.srcSubresource = cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, color_layout, cread, &bs);
     if (smaller) Barrier(d, cs.cb, tc->image, VK_IMAGE_ASPECT_COLOR_BIT, tclayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     if (dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        Barrier(d, cs.cb, dimg, daspect, dlayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
-    Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
+        Barrier(d, cs.cb, dread, daspect, dlayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, fold ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
+    if (fold) Barrier(d, cs.cb, h.fold_depth.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
     Barrier(d, cs.cb, h.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
     Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
     Flush(d, cs.cb, &bs);
-    VkImageCopy cp{};
-    cp.srcSubresource = cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    cp.extent = {rw, rh, 1};
-    d.CmdCopyImage(cs.cb, smaller ? tc->image : color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    if (fold) {
+        d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.fold_pipe);
+        d.CmdBindDescriptorSets(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.fold_pl, 0, 1, &fold_set, 0, nullptr);
+        const uint32_t pc[6] = {rw, rh, blk.x, blk.y, blk.x - 1, blk.y - 1}; // the kept pixel is the last of each block (fold_shading.hpp Pick)
+        d.CmdPushConstants(cs.cb, h.fold_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        d.CmdDispatch(cs.cb, (rw + 7) / 8, (rh + 7) / 8, 1);
+        Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+        Barrier(d, cs.cb, h.fold_depth.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    } else {
+        cp.extent = {rw, rh, 1};
+        d.CmdCopyImage(cs.cb, smaller ? tc->image : color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    }
     cp.extent = {w, hh, 1};
-    Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
     if (smaller && tclayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
         Barrier(d, cs.cb, tc->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tclayout, &bs);
     Flush(d, cs.cb, &bs);
@@ -1975,15 +2135,15 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
             h.preset_used = rec.preset;
             h.reset_pending = true;
         }
-        rec.jitter_x = static_cast<float>(slot.jx);
-        rec.jitter_y = static_cast<float>(slot.jy);
+        rec.jitter_x = static_cast<float>(slot.djx);
+        rec.jitter_y = static_cast<float>(slot.djy);
         rec.flags = na::bridge::kCameraMotion | na::bridge::kAutoExposure;
         if (IsFloatFormat(cfmt)) rec.flags |= na::bridge::kHdr;
         if (h.camera.reversed) rec.flags |= na::bridge::kDepthInverted;
         if (h.reset_pending) rec.flags |= na::bridge::kReset;
         na::vk::DlssResources r;
-        r.color = {h.input.image, h.input.view, cfmt, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
-        r.depth = {dimg, h.depth_sets[H(dimg)].view, dfmt, rw, rh, VK_IMAGE_ASPECT_DEPTH_BIT};
+        r.color = {h.input.image, h.input.view, ifmt, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
+        r.depth = {dimg, h.depth_sets[H(dimg)].view, dfmt, rw, rh, fold ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT};
         r.motion = {h.motion.image, h.motion.view, VK_FORMAT_R32G32_SFLOAT, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
         r.output = {h.output.image, h.output.view, VK_FORMAT_R16G16B16A16_SFLOAT, w, hh, VK_IMAGE_ASPECT_COLOR_BIT};
         if (const char* why = h.dlss.Evaluate(cs.cb, r, rec, na::bridge::SessionLimits{rw, rh, w, hh})) {
@@ -2040,9 +2200,9 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     // Write back (only when DLSS recorded), then restore the game's layouts.
     if (!sharpen) Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     else Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
-    Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
+    Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, cread, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
-    if (ok) CaptureDlaa(h, cs.cb, rw, rh, w, hh, cfmt, result, slot.jx, slot.jy, sharpen ? percent : 0, level);
+    if (ok) CaptureDlaa(h, cs.cb, rw, rh, w, hh, ifmt, result, slot.djx, slot.djy, sharpen ? percent : 0, level);
     if (ok) {
         if (cfmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             d.CmdCopyImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -2053,6 +2213,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
             d.CmdBlitImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                            VK_FILTER_NEAREST);
         }
+    } else if (fold) {
+        // Nothing from DLSS: the game's full-size colour was only read, so it still holds this frame.
     } else if (!smaller) {
         // Nothing to write: the colour goes back unchanged (copy of itself from input).
         d.CmdCopyImage(cs.cb, h.input.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -2064,8 +2226,10 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color_layout, &bs);
     if (dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        Barrier(d, cs.cb, dimg, daspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dlayout, &bs);
+        Barrier(d, cs.cb, dread, daspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dlayout, &bs);
     Flush(d, cs.cb, &bs);
+    if (fold) ++h.stats.upscaled;
+    (void)gdfmt;
     if (smaller) { // the game's full-size colour now holds this frame: it no longer waits for its twin
         for (auto it = cs.world_dirty.begin(); it != cs.world_dirty.end(); ++it)
             if (it->game == color) { cs.world_dirty.erase(it); break; }
@@ -2821,9 +2985,26 @@ void SyncViewports(CbState& cs)
     if (smaller && cs.pipe_dynamic_scissor && cs.sc_n && (!cs.sc_ours || cs.sc_stale)) EmitScissors(cs, true);
 }
 
+// The shading rate this draw needs is given to the driver: blocks for a scene draw while the shaders method
+// is on (DX: coarse11 / RSSetShadingRate before each scene draw), one per pixel for everything else.
+void SyncBlockRate(CbState& cs, bool draw)
+{
+    const bool scene = draw && cs.in_pass && cs.sel_depth && cs.depth_cls == cs.sel_depth;
+    const uint8_t want = scene ? static_cast<uint8_t>(g_fold_pub.load(std::memory_order_relaxed)) : uint8_t(0);
+    if (want) g_fold_draws.fetch_add(1, std::memory_order_relaxed);
+    if (!cs.pipe_block_rate || !cs.dev->d.CmdSetFragmentShadingRateKHR) return;
+    if (cs.block_rate == want) return;
+    const VkExtent2D size{want ? 2u : 1u, want == 2 ? 2u : 1u};
+    const VkFragmentShadingRateCombinerOpKHR keep[2] = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
+    cs.dev->d.CmdSetFragmentShadingRateKHR(cs.cb, &size, keep);
+    cs.block_rate = want;
+    g_fold_rate_sets.fetch_add(1, std::memory_order_relaxed);
+}
+
 void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
 {
     if (cs.in_pass) SyncViewports(cs);
+    SyncBlockRate(cs, true);
     Event e;
     e.kind = Kind::Draw;
     if (cs.secondary && cs.continue_pass && !cs.rt_cls && !cs.depth_cls) e.rt0 = e.depth = kInherit;
@@ -2946,8 +3127,8 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
             std::memcpy(p.reproject, id, sizeof(id));
             p.size[0] = slot.w;
             p.size[1] = slot.h;
-            p.jitter[0] = static_cast<float>(slot.jx);
-            p.jitter[1] = static_cast<float>(slot.jy);
+            p.jitter[0] = static_cast<float>(slot.djx);
+            p.jitter[1] = static_cast<float>(slot.djy);
             CameraPick cam;
             if (CameraNow(h, &cam)) {
                 h.stats.camera = 1;
@@ -2956,7 +3137,7 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                 if (h.tracker_reset) h.tracker.Reset();
                 // The camera as the game wrote it, on the raster grid the scene was really drawn on
                 // (a full-picture viewport is widened by half a pixel each side while it is moved; DX: jitter11/expanded-raster).
-                const auto raster_vp = na::native11::RasterViewProjection(cam.vp, h.jitter_written_this_frame && h.inj_expanded, slot.w, slot.h);
+                const auto raster_vp = na::native11::RasterViewProjection(cam.vp, h.jitter_written_this_frame && h.inj_expanded, slot.raster_w, slot.raster_h);
                 const na::camera::CameraFrame f = h.tracker.Update(raster_vp, h.frame, slot.w, slot.h, nullptr);
                 const bool same = slot.jittered ? h.jitter_written_this_frame && static_cast<float>(h.inj_jx) == static_cast<float>(slot.jx) &&
                                                       static_cast<float>(h.inj_jy) == static_cast<float>(slot.jy)
@@ -3119,16 +3300,22 @@ void PublishJitter(Host& h)
     const bool r2 = g_jitter_r2.load(std::memory_order_relaxed) != 0;
     const bool on = g_user_on.load(std::memory_order_relaxed) && Cfg().jitter && h.model.Current().valid() && h.camera.found &&
                     (h.dlss_ok || Cfg().copy_test != 0);
+    // The shaders method: the sample is spaced by its blocks and centred on the kept pixel, so that the
+    // kept-pixel picture carries exactly the sample DLSS is told (fold_shading.hpp KeptPixelCentring).
+    const uint32_t fold = on && g_method_shown.load(std::memory_order_relaxed) == 2 ? (level == 2 ? 2u : 1u) : 0u;
+    const na::fold::Block blk = na::fold::BlockFor(fold == 2 ? na::fold::Mode::Performance : fold ? na::fold::Mode::Quality : na::fold::Mode::Off);
     float x = 0, y = 0;
     if (on) {
         const auto js = na::native11::DlaaJitterSample(h.jitter_phase++, r2, positions);
         const float ramp = neural_alias::RestartJitterScale(h.since_restart + 1, kRestartRamp);
-        x = static_cast<float>(js.x_pixels) * ramp;
-        y = static_cast<float>(js.y_pixels) * ramp;
+        x = static_cast<float>(js.x_pixels) * ramp * static_cast<float>(blk.x) + na::fold::KeptPixelCentring(blk.x, blk.x - 1);
+        y = static_cast<float>(js.y_pixels) * ramp * static_cast<float>(blk.y) + na::fold::KeptPixelCentring(blk.y, blk.y - 1);
     }
-    if (on && (h.said_positions != positions || h.said_r2 != r2)) {
+    g_fold_pub.store(fold, std::memory_order_relaxed);
+    if (on && (h.said_positions != positions || h.said_r2 != r2 || h.said_method != g_method_shown.load())) {
         h.said_positions = positions;
         h.said_r2 = r2;
+        h.said_method = g_method_shown.load();
         Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions, r2 ? "R2" : "Halton",
             g_method_shown.load() == 1 ? "world-small" : g_method_shown.load() == 2 ? "shaders" : "full-size", LevelName(level));
     }
@@ -3285,15 +3472,51 @@ void WorldPlan(Host& h)
     w.frame.store(h.frame, std::memory_order_relaxed);
     w.prepare.store(w.level && !w.is_live && !resting ? w.level : 0, std::memory_order_relaxed);
     w.live.store(w.is_live ? w.level : 0, std::memory_order_release);
-    const uint32_t shown = w.is_live ? w.level : 0;
+    // The second method (DX: the Fold): where the world cannot be drawn small, the scene's draws are shaded in
+    // blocks and DLSS is given one pixel of each. It has no Balanced: until Balanced becomes Quality (below) it is shown with Quality's blocks, never as DLAA.
+    // The world drawn small is still tried again after each rest, beside it, and takes over when it holds.
+    const bool world_held = w.level && !w.is_live && w.why && w.why != kHoldNoWorld;
+    const char* fold_why = nullptr;
+    if (world_held) {
+        if (!h.dev->fsr && !Cfg().fold_without_rate) fold_why = h.dev->fsr_why;
+        else if (h.init_tried && !h.fold_ok) fold_why = h.fold_why ? h.fold_why : "its pass could not be made";
+        else if (h.fold_why) fold_why = h.fold_why;
+    }
+    g_world_held.store(world_held, std::memory_order_relaxed);
+    // DX (live_dlaa): Balanced held for 300 pictures becomes Quality, so the menu never names a level that is not on screen.
+    h.balanced_held = world_held && w.level == 3 ? h.balanced_held + 1 : 0;
+    if (h.balanced_held >= 300) {
+        h.balanced_held = 0;
+        if (g_level.exchange(1) != 1) {
+            g_lod_pick_x100.store(0);
+            SaveChoices();
+            Log("dlss_level api=vulkan asked=Balanced now=Quality why=\"%s\"", kWorldHoldWhy[w.why < kHoldCount ? w.why : 0]);
+        }
+    }
+    const uint32_t fold = world_held && !fold_why ? (w.level == 2 ? 2u : 1u) : 0u;
+    const uint32_t shown = w.is_live ? w.level : fold;
     g_level_shown.store(shown, std::memory_order_relaxed);
-    g_method_shown.store(w.is_live ? 1u : 0u, std::memory_order_relaxed);
-    // The menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 4 it cannot be done here (see the log).
-    g_level_word.store(!w.level ? 0 : w.is_live ? 2 : (w.why && w.why != kHoldNoWorld) ? 4 : 1, std::memory_order_relaxed);
+    g_method_shown.store(w.is_live ? 1u : fold ? 2u : 0u, std::memory_order_relaxed);
+    if (fold) ++h.fold_frames;
+    if (world_held && (h.fold_said != (fold ? "on" : fold_why) || w.said_level != w.level)) {
+        h.fold_said = fold ? "on" : fold_why;
+        if (fold)
+            Log("world: level %s is shown by the second method (shaders: the scene is shaded in %s blocks and DLSS is given one pixel of each%s). "
+                "Why not the first: %s",
+                LevelName(w.level), fold == 2 ? "2x2" : "2x1", w.level == 3 ? "; this method has no Balanced, so Quality's blocks are used" : "",
+                kWorldHoldWhy[w.why < kHoldCount ? w.why : 0]);
+        else
+            Log("world: level %s cannot be shown: the world cannot be drawn small (%s) and the shaders method cannot run (%s). DLAA stays on screen.",
+                LevelName(w.level), kWorldHoldWhy[w.why < kHoldCount ? w.why : 0], fold_why);
+    }
+    if (!world_held) h.fold_said = nullptr;
+    // The menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 3 Upscaled Shaders, 4 it cannot be done here (see the log).
+    g_level_word.store(!w.level ? 0 : w.is_live ? 2 : fold ? 3 : world_held ? 4 : 1, std::memory_order_relaxed);
     LodRefresh(true);
     h.stats.level = g_level.load(std::memory_order_relaxed);
     h.stats.level_shown = shown;
-    h.stats.method_shown = w.is_live ? 1u : 0u;
+    h.stats.method_shown = w.is_live ? 1u : fold ? 2u : 0u;
+    h.stats.fold_draws = g_fold_draws.load(std::memory_order_relaxed);
     h.stats.world_hold = w.is_live ? 0u : w.why;
     h.stats.vpj_draws = g_vpj_draws.load(std::memory_order_relaxed);
     h.stats.vpj_still = g_vpj_still.load(std::memory_order_relaxed);
@@ -3405,6 +3628,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage_h(VkDevice device, const VkImageCreat
     if (!external && c.tiling == VK_IMAGE_TILING_OPTIMAL && c.imageType == VK_IMAGE_TYPE_2D) {
         if ((c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && FormatHas(*dd, c.format, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
             c.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        // The shaders method reads the scene colour pixel by pixel.
+        if ((c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && c.samples == VK_SAMPLE_COUNT_1_BIT && !(c.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+            FormatHas(*dd, c.format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            c.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
         if ((c.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && c.samples == VK_SAMPLE_COUNT_1_BIT &&
             FormatHas(*dd, c.format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
             c.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -3481,6 +3708,13 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage_h(VkDevice device, VkImage image, const 
             if (ds->second.set) dd->d.FreeDescriptorSets(device, h->pool, 1, &ds->second.set);
             dd->d.DestroyImageView(device, ds->second.view, nullptr);
             h->depth_sets.erase(ds);
+        }
+        for (auto it = h->fold_sets.begin(); it != h->fold_sets.end();) { // the shaders method's views of this picture, the same way
+            if (it->second.color_image != image && it->second.depth_image != image) { ++it; continue; }
+            if (it->second.set) dd->d.FreeDescriptorSets(device, h->pool, 1, &it->second.set);
+            dd->d.DestroyImageView(device, it->second.color, nullptr);
+            dd->d.DestroyImageView(device, it->second.depth, nullptr);
+            it = h->fold_sets.erase(it);
         }
     }
     dd->d.DestroyImage(device, image, a);
@@ -4040,7 +4274,43 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines_h(VkDevice device, VkPipe
                                                          const VkAllocationCallbacks* a, VkPipeline* out)
 {
     NA_DEV(device);
-    const VkResult r = dd->d.CreateGraphicsPipelines(device, cache, n, ci, a, out);
+    // The shaders method shades the scene's draws in blocks. Vulkan takes that rate from the command list only
+    // when the pipeline says so, so each pipeline is made to say so (the list is then always given a rate before
+    // a draw: one per pixel, unless the method is on and the draw is a scene draw). A pipeline that sets a rate
+    // of its own, or is put together from pipeline libraries, is left exactly as the game made it.
+    std::vector<uint8_t> ours(n, 0);
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    bool made = false;
+    if (dd->fsr && HostOf(dd)) {
+        std::vector<VkGraphicsPipelineCreateInfo> cis(ci, ci + n);
+        std::vector<VkPipelineDynamicStateCreateInfo> dyns(n);
+        std::vector<std::vector<VkDynamicState>> states(n);
+        bool any = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            bool leave = (ci[i].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+            for (auto* p = static_cast<const VkBaseInStructure*>(ci[i].pNext); p; p = p->pNext)
+                leave = leave || p->sType == VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR ||
+                        p->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR || p->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+            if (const auto* ds = ci[i].pDynamicState) {
+                states[i].assign(ds->pDynamicStates, ds->pDynamicStates + ds->dynamicStateCount);
+                for (VkDynamicState st : states[i]) leave = leave || st == VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
+                dyns[i] = *ds;
+            } else dyns[i] = VkPipelineDynamicStateCreateInfo{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            if (leave) continue;
+            states[i].push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
+            dyns[i].dynamicStateCount = static_cast<uint32_t>(states[i].size());
+            dyns[i].pDynamicStates = states[i].data();
+            cis[i].pDynamicState = &dyns[i];
+            ours[i] = 1;
+            any = true;
+        }
+        if (any) {
+            r = dd->d.CreateGraphicsPipelines(device, cache, n, cis.data(), a, out);
+            made = r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED;
+            if (!made) std::fill(ours.begin(), ours.end(), uint8_t(0)); // refused that way: made exactly as the game asked
+        }
+    }
+    if (!made) r = dd->d.CreateGraphicsPipelines(device, cache, n, ci, a, out);
     if (r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) {
         std::unique_lock<std::shared_mutex> l(g_obj_mu);
         for (uint32_t i = 0; i < n; ++i) {
@@ -4059,6 +4329,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines_h(VkDevice device, VkPipe
                 p.viewport_h = ci[i].pViewportState->pViewports[0].height;
             // Tested against depth (DX: a scene draw for jitter writes the scene depth with the depth test on).
             p.depth_test = dynamic_depth_test || (ci[i].pDepthStencilState && ci[i].pDepthStencilState->depthTestEnable);
+            p.block_rate = ours[i] != 0;
             g_pipes[H(out[i])] = p;
         }
     }
@@ -5087,9 +5358,12 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline_h(VkCommandBuffer cb, VkPipelineBindP
             // A pipeline with its own fixed viewports or scissors replaces whatever was set before it.
             if (!cs->pipe_dynamic_viewport) cs->vp_ours = cs->vp_stale = false;
             if (!cs->pipe_dynamic_scissor) cs->sc_ours = cs->sc_stale = false;
+            cs->pipe_block_rate = it != g_pipes.end() && it->second.block_rate;
         }
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBindPipeline(cb, bp, p);
+    // A pipeline that takes its shading rate from the list must find one there, whatever draw call follows.
+    if (cs && bp == VK_PIPELINE_BIND_POINT_GRAPHICS && cs->pipe_block_rate && cs->block_rate == 0xFF) SyncBlockRate(*cs, false);
 }
 VKAPI_ATTR void VKAPI_CALL CmdSetViewport_h(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v)
 {
@@ -5472,6 +5746,7 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
     CbState* cs = Cb(cb);
     if (cs && !cs->in_pass) ResolveReads(*cs, kUserSecondary, 0, 0);
     if (cs && !cs->in_pass) WorldInterrupt(*cs);
+    if (cs) cs->block_rate = 0xFF; // what the lists run here leave set is not known: the next draw sets the rate again
     if (cs)
         for (uint32_t i = 0; i < n; ++i) {
             RecEvent e;
@@ -5680,7 +5955,7 @@ void MenuFill(na::glass::Snapshot& n)
     if (dd) ReflexFill(*dd, n);
     // The levels, as on DX. The word beside them says how the level on screen is made.
     const uint32_t asked = g_level.load(std::memory_order_relaxed);
-    n.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
+    n.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", !g_world_held.load(std::memory_order_relaxed)}, {"Performance", true}};
     n.level = asked == 1 ? 1 : asked == 3 ? 2 : asked == 2 ? 3 : 0; // the menu's order: DLAA, Quality, Balanced, Performance
     if (n.enabled && asked) {
         switch (g_level_word.load(std::memory_order_relaxed)) {
@@ -5722,6 +5997,7 @@ void MenuFill(na::glass::Snapshot& n)
 void MenuSetLevel(int index)
 {
     const uint32_t level = index == 1 ? 1u : index == 2 ? 3u : index == 3 ? 2u : 0u;
+    if (level == 3 && g_world_held.load(std::memory_order_relaxed)) return; // not offered while the world cannot be drawn small (DX: balanced_offered)
     if (g_level.exchange(level) == level) return;
     g_lod_pick_x100.store(0); // DX: a number picked by hand holds until the level is changed
     SaveChoices();
@@ -5791,9 +6067,56 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         }
     }
     for (const auto& k : keep) exts.push_back(k.c_str());
+    // Shading in blocks, for the shaders method of Quality / Performance: the extension and its per-pipeline
+    // rate are switched on where the card has them and the game did not ask itself. A game that asked is left as it asked.
+    bool fsr_added = false, fsr_game = false;
+    const char* fsr_why = "this graphics card's driver cannot shade in blocks";
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_feature{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (inst->active && inst->EnumerateDeviceExtensionProperties) {
+        uint32_t cnt = 0;
+        std::vector<VkExtensionProperties> have;
+        if (inst->EnumerateDeviceExtensionProperties(phys, nullptr, &cnt, nullptr) == VK_SUCCESS) {
+            have.resize(cnt);
+            inst->EnumerateDeviceExtensionProperties(phys, nullptr, &cnt, have.data());
+            have.resize(cnt);
+        }
+        bool present = false, listed = false;
+        for (const auto& hx : have) present = present || !std::strcmp(hx.extensionName, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        for (const char* e : exts) listed = listed || !std::strcmp(e, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+        const VkPhysicalDeviceFragmentShadingRateFeaturesKHR* game = nullptr;
+        for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR) game = reinterpret_cast<const VkPhysicalDeviceFragmentShadingRateFeaturesKHR*>(p);
+        if (listed || game) {
+            fsr_game = listed && game && game->pipelineFragmentShadingRate;
+            if (!fsr_game) fsr_why = "the game sets up shading rates itself, without the per-pipeline rate";
+        } else if (present) {
+            auto features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance, "vkGetPhysicalDeviceFeatures2"));
+            if (!features2) features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance, "vkGetPhysicalDeviceFeatures2KHR"));
+            VkPhysicalDeviceProperties pp{};
+            if (inst->GetPhysicalDeviceProperties) inst->GetPhysicalDeviceProperties(phys, &pp);
+            VkPhysicalDeviceFragmentShadingRateFeaturesKHR can{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &can;
+            if (features2) features2(phys, &f2);
+            if (can.pipelineFragmentShadingRate && pp.apiVersion >= VK_API_VERSION_1_2) { // 1.2: what the extension builds on is part of the card's Vulkan
+                exts.push_back(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+                // A game that asked for an older Vulkan than the card's: what the extension builds on is named too.
+                bool rp2_has = false, rp2_listed = false;
+                for (const auto& hx : have) rp2_has = rp2_has || !std::strcmp(hx.extensionName, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+                for (const char* e : exts) rp2_listed = rp2_listed || !std::strcmp(e, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+                if (rp2_has && !rp2_listed) exts.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+                fsr_feature.pipelineFragmentShadingRate = VK_TRUE;
+                fsr_added = true;
+            }
+        }
+    }
     VkDeviceCreateInfo c = *ci;
     c.enabledExtensionCount = static_cast<uint32_t>(exts.size());
     c.ppEnabledExtensionNames = exts.data();
+    if (fsr_added) {
+        fsr_feature.pNext = const_cast<void*>(c.pNext);
+        c.pNext = &fsr_feature;
+    }
 
     // NVIDIA Reflex: the driver's low-latency extension, and the timeline semaphores its wait signals.
     // Tried first with them; if the device cannot be made that way it is made without, and Reflex is
@@ -5844,7 +6167,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     }
 #endif
     if (!made) r = create(phys, &c, a, out);
-    if (r != VK_SUCCESS && !keep.empty()) { keep.clear(); r = create(phys, ci, a, out); }
+    if (r != VK_SUCCESS && (!keep.empty() || fsr_added)) {
+        keep.clear();
+        if (fsr_added) fsr_why = "the device could not be made with shading in blocks switched on";
+        fsr_added = false;
+        r = create(phys, ci, a, out);
+    }
     if (r != VK_SUCCESS) return r;
 
     auto dd = std::make_unique<DeviceData>();
@@ -5852,6 +6180,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     dd->phys = phys;
     dd->inst = inst;
     dd->gdpa = gdpa;
+    dd->fsr = fsr_added || fsr_game;
+    dd->fsr_why = fsr_why;
     dd->reflex.extension = reflex_ext;
     dd->reflex.by_game = reflex_by_game;
     dd->reflex.timeline = reflex_timeline;
@@ -5891,6 +6221,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     if (!dd->d.CmdPushDescriptorSetKHR) dd->d.CmdPushDescriptorSetKHR = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(gdpa(*out, "vkCmdPushDescriptorSet"));
     if (!dd->d.CmdPushDescriptorSetWithTemplateKHR)
         dd->d.CmdPushDescriptorSetWithTemplateKHR = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(gdpa(*out, "vkCmdPushDescriptorSetWithTemplate"));
+    if (dd->fsr && !dd->d.CmdSetFragmentShadingRateKHR) {
+        dd->fsr = false;
+        dd->fsr_why = "the driver's shading-rate function did not answer";
+    }
+    if (inst->active)
+        Log("shading rate: %s", dd->fsr ? (fsr_game ? "the game switched block shading on itself; the shaders method can use it"
+                                                    : "block shading is switched on for the shaders method (added by NeuralAlias)")
+                                        : dd->fsr_why);
     if (!dd->d.CmdDrawIndirectCount) dd->d.CmdDrawIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndirectCount>(gdpa(*out, "vkCmdDrawIndirectCountAMD"));
     if (!dd->d.CmdDrawIndexedIndirectCount)
         dd->d.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(gdpa(*out, "vkCmdDrawIndexedIndirectCountAMD"));
@@ -5985,6 +6323,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         if (h->copy_dsl) d.DestroyDescriptorSetLayout(device, h->copy_dsl, nullptr);
         if (h->motion_sm) d.DestroyShaderModule(device, h->motion_sm, nullptr);
         if (h->copy_sm) d.DestroyShaderModule(device, h->copy_sm, nullptr);
+        if (h->fold_pipe) d.DestroyPipeline(device, h->fold_pipe, nullptr);
+        if (h->fold_pl) d.DestroyPipelineLayout(device, h->fold_pl, nullptr);
+        if (h->fold_dsl) d.DestroyDescriptorSetLayout(device, h->fold_dsl, nullptr);
+        if (h->fold_sm) d.DestroyShaderModule(device, h->fold_sm, nullptr);
         Log("device: closed after %llu frames (delivered %llu)", static_cast<unsigned long long>(h->frame), static_cast<unsigned long long>(h->stats.delivered));
     }
     {

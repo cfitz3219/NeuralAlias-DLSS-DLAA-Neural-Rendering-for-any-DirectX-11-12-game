@@ -53,6 +53,7 @@ struct NaVkStats {
     uint32_t level, level_shown;   // the level asked for and the one on screen: 0 DLAA, 1 Quality, 2 Performance, 3 Balanced
     uint32_t method_shown;         // 0 full size, 1 the world drawn small, 2 the shaders
     uint32_t world_hold;           // why the world is not drawn small right now (0: nothing holds it)
+    uint64_t fold_draws; // scene draws shaded in blocks (the shaders method)
     uint64_t world_small_passes, world_restores, world_seeds; // of the game's passes sent to the small pictures; stretches back; fills
     uint64_t vpj_draws, vpj_still; // scene draws that carried the jitter through their viewports, and that could not
     int32_t lod_total_x100;        // LOD Bias in force, as a total (158 = -1.58)
