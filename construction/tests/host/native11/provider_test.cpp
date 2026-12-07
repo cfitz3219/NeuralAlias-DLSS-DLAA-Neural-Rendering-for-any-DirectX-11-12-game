@@ -5000,9 +5000,19 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     for (int i = 0; i < 4; ++i) present_campaign();
     char measured_ao[4096]{};
     na::native_d3d11::FormatStatus(measured_ao, sizeof measured_ao);
-    expect(evaluations == delivered_with_no_camera + 4 &&
-           g_seen.last.camera_known && std::strstr(measured_ao, "motion measured, no camera"),
-           "with the camera switched off DLAA keeps running on picture-measured motion");
+    // Three separate checks, with the numbers printed, so a failure says which part it is.
+    {
+        const char* why = std::strstr(measured_ao, "reason=");
+        std::printf("camera off: delivered %llu of 4, scene camera_known=%d, status %.200s\n",
+                    (unsigned long long)(evaluations - delivered_with_no_camera), int(g_seen.last.camera_known),
+                    why ? why : measured_ao);
+    }
+    expect(evaluations == delivered_with_no_camera + 4,
+           "with the camera switched off DLAA delivers every frame");
+    expect(g_seen.last.camera_known,
+           "with the camera switched off the scene still reports the camera it found");
+    expect(std::strstr(measured_ao, "motion measured, no camera") != nullptr,
+           "with the camera switched off the status says motion is measured from the picture");
     effect_options.j2_camera.store(prior_camera);
     auto& draw_replay = na::settings::Get().j2_draw_replay;
     draw_replay.store(1);

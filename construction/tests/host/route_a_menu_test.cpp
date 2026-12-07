@@ -87,10 +87,11 @@ int main() {
     int experimental=0;
     for(int i=0;i<na::menu::Count();++i){
         const auto* section=na::menu::At(i);
-        if(!strcmp(section->title,"Lighting")){
+        if(!strcmp(section->title,"GPU infrastructure")){
             CHECK(na::menu::ResolvePage(*section)==na::menu::Page::Experimental);++experimental;
         }
         CHECK(strstr(section->title,"Ambient Occlusion")==nullptr);
+        CHECK(strcmp(section->title,"Lighting")!=0); // the removed glow effect's row
     }
     CHECK(experimental==1);
     // Draw the real DLAA enhancements too, including the large automatic total.
@@ -105,9 +106,10 @@ int main() {
     // Live-DLAA-only games must expose the same pages without Route A registration.
     na::menu::Clear();na::overlay::RegisterLiveDlaaMenu();int effects=0;
     for(int i=0;i<na::menu::Count();++i){const auto* section=na::menu::At(i);
-        if(!strcmp(section->title,"Lighting")||!strcmp(section->title,"GPU infrastructure")){CHECK(section->page==na::menu::Page::Experimental);++effects;}
+        if(!strcmp(section->title,"GPU infrastructure")){CHECK(section->page==na::menu::Page::Experimental);++effects;}
+        CHECK(strcmp(section->title,"Lighting")!=0);
     }
-    CHECK(effects==2);
+    CHECK(effects==1);
     na::j2::SetEnabled(false);
     {
         namespace native = na::referee::route_a;
