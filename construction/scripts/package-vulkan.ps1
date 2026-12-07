@@ -1,0 +1,78 @@
+[CmdletBinding()]
+param(
+    # Folder holding the built NeuralAliasVulkan.dll and NeuralAliasVulkan.json.
+    [Parameter(Mandatory)][string]$BuildDir,
+    # nvngx_dlss.dll to ship (NVIDIA's DLSS runtime).
+    [Parameter(Mandatory)][string]$DlssDll,
+    # Full path of the game's Vulkan .exe, and the name used in file names and texts.
+    [Parameter(Mandatory)][string]$GameExe,
+    [Parameter(Mandatory)][string]$GameName,
+    [Parameter(Mandatory)][string]$Commit,
+    # The package folder to create (must not exist).
+    [Parameter(Mandatory)][string]$Out
+)
+# Makes a Vulkan test package: the layer, the DLSS runtime, deploy-vulkan.ps1 and the four
+# numbered launchers (PLAY, UNINSTALL, INSTALL, RESULTS). Installs nothing and starts nothing.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if (Test-Path -LiteralPath $Out) { throw "$Out already exists." }
+if (-not (Test-Path -LiteralPath $GameExe -PathType Leaf)) { throw "Game exe not found: $GameExe" }
+$dll = Join-Path $BuildDir 'NeuralAliasVulkan.dll'
+$json = Join-Path $BuildDir 'NeuralAliasVulkan.json'
+foreach ($f in $dll, $json, $DlssDll) { if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Missing $f" } }
+# A layer built without NVIDIA's library has only the stand-in and could never run DLSS.
+$bytes = [IO.File]::ReadAllBytes($dll)
+$text = [Text.Encoding]::ASCII.GetString($bytes)
+if ($text -match 'built without the NVIDIA NGX library' -or $text -notmatch 'The NVIDIA DLSS runtime did not start') { throw 'This NeuralAliasVulkan.dll was built without the DLSS library (stand-in only). Not packaging it.' }
+
+New-Item -ItemType Directory -Path $Out | Out-Null
+Copy-Item -LiteralPath $dll, $json, $DlssDll -Destination $Out
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'deploy-vulkan.ps1') -Destination $Out
+$Commit | Set-Content -LiteralPath (Join-Path $Out 'commit.txt') -Encoding ASCII
+$tag = ($GameName -replace '[^A-Za-z0-9]', '')
+$exe = [IO.Path]::GetFullPath($GameExe)
+$dir = Split-Path -Parent $exe
+$leaf = Split-Path -Leaf $exe
+function Launcher($name, $title, $action, $extra) {
+@"
+@echo off
+title NeuralAlias Vulkan - $GameName - $title
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0deploy-vulkan.ps1" -Action $action$extra
+set "NA_EXIT=%ERRORLEVEL%"
+if not "%NA_EXIT%"=="0" echo The operation failed. Read the message above.
+echo.
+pause
+exit /b %NA_EXIT%
+"@ | Set-Content -LiteralPath (Join-Path $Out $name) -Encoding ASCII
+}
+@"
+@echo off
+rem Starts $GameName in Vulkan directly.
+echo Starting $GameName (Vulkan).
+cd /d "$dir"
+start "" "$leaf"
+"@ | Set-Content -LiteralPath (Join-Path $Out "00-PLAY-$tag-Vulkan.cmd") -Encoding ASCII
+Launcher "01-UNINSTALL-$tag-Vulkan.cmd" 'UNINSTALL' 'Rollback' ''
+Launcher "02-INSTALL-$tag-Vulkan.cmd" 'INSTALL' 'Install' " -GameExe `"$exe`" -Jitter"
+Launcher "03-RESULTS-$tag-Vulkan.cmd" 'RESULTS' 'Results' ''
+@"
+NeuralAlias Vulkan - $GameName - first Vulkan test
+Build: $Commit
+
+What this run answers: does the Vulkan layer find the scene in a real game and
+deliver DLAA? Nothing else is in this build: no Home menu, no Quality/Balanced/
+Performance, no Frame Generation. There is nothing to press in the game.
+
+1. Close the game. Run 02-INSTALL-$tag-Vulkan.cmd.
+   If a DirectX NeuralAlias build is installed in the same game folder, it is set
+   aside and comes back when you uninstall.
+2. In the game's settings turn Anti-Aliasing OFF.
+3. Run 00-PLAY-$tag-Vulkan.cmd. Play a minute or two in a level.
+   If DLAA is working, edges are smooth with the game's Anti-Aliasing off.
+4. Quit the game. Run 03-RESULTS-$tag-Vulkan.cmd. It saves the logs and a short
+   summary in Documents\NA-vulkan-results-<time>.
+5. Run 01-UNINSTALL-$tag-Vulkan.cmd to put everything back.
+
+How to confirm the build: the INSTALL window and summary.txt both name $Commit.
+"@ | Set-Content -LiteralPath (Join-Path $Out 'READ-ME-FIRST.txt') -Encoding ASCII
+Write-Host "Package ready: $Out"

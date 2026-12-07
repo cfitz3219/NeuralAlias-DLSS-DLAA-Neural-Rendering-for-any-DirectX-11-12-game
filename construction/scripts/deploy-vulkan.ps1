@@ -1,21 +1,24 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Install','Rollback','Status','Collect')][string]$Action = 'Install',
+    [ValidateSet('Install','Rollback','Status','Collect','Results')][string]$Action = 'Install',
     # Full path of the game's .exe (NeuralAliasHost.ini goes beside it).
     [string]$GameExe,
     [string]$PackageRoot,
     [switch]$Jitter,
     [switch]$CopyTest
 )
-# Generic Vulkan test install (docs/VULKAN-HOOKS.md). Never changes a game file.
+# Generic Vulkan test install (construction/docs/VULKAN-HOOKS.md). Never changes a game's own file.
 #  - The layer (NeuralAliasVulkan.dll + .json, nvngx_dlss.dll) goes into
 #    %LOCALAPPDATA%\NeuralAlias\vulkan\layer, NOT the game folder.
 #  - It is registered for this Windows user as an implicit Vulkan layer
 #    (HKCU\Software\Khronos\Vulkan\ImplicitLayers). Every Vulkan program then
 #    loads it, but it does nothing unless NeuralAliasHost.ini beside that
 #    program's exe says [vulkan] enabled=1. Only the game named here gets one.
-#  - An existing NeuralAliasHost.ini (for example from the DX11 test) is refused.
+#  - A DirectX NeuralAlias install already beside the exe (our dxgi.dll with
+#    NeuralAliasHost.ini) is set aside under a .parked name, so the two never run
+#    in one game at once, and Rollback puts it back exactly as it was.
 # Rollback removes exactly what Install added. Collect copies this run's logs.
+# Results saves the logs and a short plain summary into Documents.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $PackageRoot) { $PackageRoot = $PSScriptRoot }
@@ -31,6 +34,30 @@ if ($Action -eq 'Collect') {
     New-Item -ItemType Directory -Force -Path $out | Out-Null
     if (Test-Path $base) { Get-ChildItem $base -Filter '*.log' | Copy-Item -Destination $out -Force }
     Write-Host "Logs copied to $out"
+    return
+}
+if ($Action -eq 'Results') {
+    $commit = if (Test-Path (Join-Path $PackageRoot 'commit.txt')) { (Get-Content -Raw (Join-Path $PackageRoot 'commit.txt')).Trim() } else { 'unknown' }
+    $out = Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("NA-vulkan-results-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Force -Path $out | Out-Null
+    $logs = @(); if (Test-Path $base) { $logs = @(Get-ChildItem $base -Filter '*.log') }
+    $logs | Copy-Item -Destination $out -Force
+    $sum = @("NeuralAlias Vulkan results, build $commit", "Logs found: $($logs.Count)")
+    if ($logs.Count -eq 0) { $sum += 'No log: the layer was never switched on in a game. Was the game started in Vulkan after INSTALL?' }
+    foreach ($l in $logs) {
+        $t = @(Get-Content -LiteralPath $l.FullName)
+        $sum += '', "== $($l.Name) ($($t.Count) lines)"
+        $sum += @($t | Select-Object -First 1)
+        foreach ($k in 'device: ', 'swapchain: ', 'selection: ', 'camera: ', 'resources: ', 'dlss: ', 'skip: ', 'jitter: ') {
+            $hit = @($t | Where-Object { $_ -like "*$k*" })
+            if ($hit.Count) { $sum += "[$($hit.Count)x] $($hit[-1])" } else { $sum += "[0x] no '$($k.Trim())' line" }
+        }
+        $frames = @($t | Where-Object { $_ -like '*frame *: draws*' })
+        if ($frames.Count) { $sum += "last frame line: $($frames[-1])" } else { $sum += 'no frame line: the game never presented a frame through the layer' }
+    }
+    $sum | Set-Content -LiteralPath (Join-Path $out 'summary.txt') -Encoding UTF8
+    $sum | ForEach-Object { Write-Host $_ }
+    Write-Host "Saved to $out"
     return
 }
 if ($Action -eq 'Status') {
@@ -52,6 +79,12 @@ if ($Action -eq 'Rollback') {
             Remove-Item -LiteralPath $f.destination -Force
         }
     }
+    if ($m.PSObject.Properties['parked']) {
+        foreach ($p in @($m.parked)) {
+            if ((Test-Path -LiteralPath $p.parked_as) -and -not (Test-Path -LiteralPath $p.original)) { Move-Item -LiteralPath $p.parked_as -Destination $p.original }
+            else { Write-Warning "Could not put back $($p.original) (see $($p.parked_as))." }
+        }
+    }
     if ((Test-Path $layerDir) -and -not (Get-ChildItem $layerDir)) { Remove-Item $layerDir -Force }
     Remove-Item -LiteralPath $manifest -Force
     Write-Host 'Removed the NeuralAlias Vulkan layer and its registration. No game file was changed.'
@@ -71,8 +104,17 @@ foreach ($f in $files) {
     if (Test-Path (Join-Path $layerDir $f)) { throw "$f is already in $layerDir (another install?). Not replacing it." }
 }
 $ini = Join-Path $gameDir 'NeuralAliasHost.ini'
-if (Test-Path $ini) { throw 'NeuralAliasHost.ini already exists in the game folder (the DX11 test?). Roll that back first. Not replacing it.' }
+$parked = @()
+$dxProxy = Join-Path $gameDir 'dxgi.dll'
+$toPark = @()
+if (Test-Path $ini) { $toPark += $ini }
+if ((Test-Path $ini) -and (Test-Path $dxProxy)) { $toPark += $dxProxy } # ours: a game never ships dxgi.dll beside our ini
+foreach ($f in $toPark) { if (Test-Path -LiteralPath "$f.parked") { throw "$f.parked already exists. Run Rollback of the package that made it first." } }
 New-Item -ItemType Directory -Force -Path $state, $layerDir | Out-Null
+foreach ($f in $toPark) {
+    Move-Item -LiteralPath $f -Destination "$f.parked"
+    $parked += [PSCustomObject]@{ original = $f; parked_as = "$f.parked" }
+}
 # Old logs out of the way, so Collect returns only this run.
 if (Test-Path $base) { Get-ChildItem $base -Filter '*.log' | Remove-Item -Force -ErrorAction SilentlyContinue }
 $records = @()
@@ -83,7 +125,7 @@ foreach ($f in $files) {
 }
 $json = Join-Path $layerDir 'NeuralAliasVulkan.json'
 @"
-; NeuralAlias Vulkan test (docs/VULKAN-HOOKS.md). Delete this file (or run Rollback) to turn it off.
+; NeuralAlias Vulkan test (construction/docs/VULKAN-HOOKS.md). Delete this file (or run Rollback) to turn it off.
 [vulkan]
 enabled=1
 jitter=$([int][bool]$Jitter)
@@ -95,6 +137,7 @@ $records += [PSCustomObject]@{ destination = $ini; hash = (Hash $ini) }
 if (-not (Test-Path $regKey)) { New-Item -Path $regKey -Force | Out-Null }
 New-ItemProperty -Path $regKey -Name $json -PropertyType DWord -Value 0 -Force | Out-Null
 $commit = if (Test-Path (Join-Path $PackageRoot 'commit.txt')) { (Get-Content -Raw (Join-Path $PackageRoot 'commit.txt')).Trim() } else { 'unknown' }
-[PSCustomObject]@{ game_exe = $gameExe; layer_json = $json; source_commit = $commit; files = $records } |
+[PSCustomObject]@{ game_exe = $gameExe; layer_json = $json; source_commit = $commit; files = $records; parked = $parked } |
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
-Write-Host "Installed for $gameExe (jitter=$([int][bool]$Jitter), copy_test=$([int][bool]$CopyTest)). Play for a minute, quit, then run: .\deploy-vulkan.ps1 -Action Collect"
+Write-Host "Installed for $gameExe (jitter=$([int][bool]$Jitter), copy_test=$([int][bool]$CopyTest)). Build $commit. Play for a minute, quit, then run Results."
+if ($parked.Count) { Write-Host "The DirectX NeuralAlias install in that folder was set aside; Rollback puts it back." }
