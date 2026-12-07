@@ -910,6 +910,10 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     for (auto& p : g.pending) {
         if (p.in.frame.source != game_frame.source ||
             (game_frame.source != FrameSource::External && p.in.frame.ordinal != game_frame.ordinal)) continue;
+        // A game's own DLSS/FG can queue a future frame behind this Present.
+        // That producer has no frame ordinal. Keep its completed-snapshot contract.
+        if (game_frame.source == FrameSource::External && p.fence && p.queue.Get() != queue &&
+            p.fence->GetCompletedValue() < p.submitted) continue;
         if (!p.list && p.serial > g.last_consumed_input && p.fence &&
             (!newest || p.serial > newest->serial)) newest = &p;
     }

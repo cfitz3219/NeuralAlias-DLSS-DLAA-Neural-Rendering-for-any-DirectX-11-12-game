@@ -151,6 +151,7 @@ struct PendingHistory {
     uint64_t camera_age=0;
     bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
     neural_alias::JitterMode jitter_history{};
+    std::array<uint64_t, 2> scene_inputs{}; // actual color and depth IDs used on this recording
     uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
     bool referee_handoff = false; // this recording used a validated separate-list reader
     uint64_t referee_logical_color = 0; // physical lighting input differs from the selected scene id
@@ -295,6 +296,7 @@ struct State {
     } depth_batch;
     uint64_t depth_fed_id = 0;      // the depth the facts gathered this frame are about
     bool depth_post_scene = false;  // this frame's scene was handed over and submitted: later lists are not evidence for it
+    std::array<uint64_t, 2> last_scene_inputs{};
     uint64_t eval_selection_version = 0; // live selection version of the last committed evaluation
     // Games may draw the scene across several submissions per frame (Sniper Elite
     // Resistance). DLAA belongs after the LAST of them, before post-processing
@@ -2448,6 +2450,7 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
         g_fold_delivered_frames.fetch_add(1, std::memory_order_relaxed);
@@ -5183,7 +5186,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     constexpr uint64_t kMaxGapFrames = 4, kMaxSameEpochGapFrames = 32;
     pending.selection_version = na::observe::LiveSelectionVersion();
     const bool same_epoch = g.eval_selection_version && g.eval_selection_version == pending.selection_version;
-    const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch;
+    pending.scene_inputs = {color_id, depth_id};
+    // Discovery can lose and reacquire the same textures. That alone changes
+    // its version; the last submitted color/depth pair still owns the history.
+    const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch &&
+                               g.last_scene_inputs != pending.scene_inputs;
     const uint64_t max_gap = same_epoch ? kMaxSameEpochGapFrames : kMaxGapFrames;
     const bool gap_restart = g.resume_reset || (g.submitted_frame && g.frame > g.submitted_frame + max_gap);
     // After a frame delivered with no camera the tracker's previous camera is older than the frame
@@ -9596,9 +9603,10 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         // copying it (and running the final draw again) every frame while it is on.
         bool live_learn = false, scene_changed = false;
         if (!reduced && !native && frame && live_fg_on()) {
-            const auto selection = na::observe::LiveSelectionVersion();
+            uint64_t selected_depth = 0, selected_color = 0;
+            na::observe::GetLiveSelection(&selected_depth, &selected_color);
             std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
-            scene_changed = g_live_hud.scene.Changed(selection);
+            scene_changed = g_live_hud.scene.Changed(selected_color, selected_depth);
             if (scene_changed) {
                 ++g_live_hud.relearns;
                 g_live_hud.learned = 0;
@@ -11298,6 +11306,7 @@ void Shutdown()
     g.frame = 1;
     g.submitted_frame = 0;
     g.eval_selection_version = 0;
+    g.last_scene_inputs = {};
     g.scene_batches_cur = g.scene_batches_target = 0;
     g.batch_hist_n = 0;
     g.inline_mode = false;

@@ -9,6 +9,7 @@
 //  - The HUD sheet, learned by its shape from one traced frame: the output-size target whose run
 //    of blended, depth-less draws ends right before the one draw into the shown buffer.
 #pragma once
+#include <array>
 
 #include <cstdio>
 #include <cmath>
@@ -466,12 +467,13 @@ struct SplitSearch {
 // HUD search can be discarded. A rotating map, a missing frame, or a single bad
 // coverage sample cannot replenish the retry budget for the same scene.
 struct HudSceneSelection {
-    uint64_t stable = 0, candidate = 0;
+    std::array<uint64_t, 2> stable{}, candidate{};
     unsigned consecutive = 0;
-    bool Changed(uint64_t selection)
+    bool Changed(uint64_t scene, uint64_t depth = 0)
     {
-        if (!selection || selection == stable) {
-            candidate = 0;
+        const std::array<uint64_t, 2> selection{scene, depth};
+        if (!scene || selection == stable) {
+            candidate = {};
             consecutive = 0;
             return false;
         }
@@ -480,9 +482,9 @@ struct HudSceneSelection {
             consecutive = 0;
         }
         if (++consecutive < 3) return false;
-        const bool changed = stable != 0;
+        const bool changed = stable[0] != 0;
         stable = selection;
-        candidate = 0;
+        candidate = {};
         consecutive = 0;
         return changed;
     }
