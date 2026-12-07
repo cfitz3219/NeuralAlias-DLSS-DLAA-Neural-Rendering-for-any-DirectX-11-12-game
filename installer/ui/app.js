@@ -219,20 +219,20 @@
   var STEPS=["Saving a copy of the game's own files","Adding NeuralAlias beside the game","Adding the parts you picked","Checking the result"];
   var USTEPS=["Checking the game is closed","Removing NeuralAlias files","Putting back the game's own files","Checking the folder matches how it was"];
   var PERM="Windows asks for permission";
-  var job=null;
+  var job=null,mini=$("mini");
   function steps(list,at,bad){
     $("steps").innerHTML=list.map(function(x,i){var st=bad===i?"bad":i<at?"done":i===at?"now":"";return'<li class="'+st+'"><i>'+(st==="bad"?XS:CHK)+'</i>'+esc(x)+'</li>'}).join("");
   }
-  function bar(p){var fill=$("pfill");fill.style.width=p+"%";var f=$("mini").querySelector(".fillimg");if(f)f.style.clipPath="inset("+(100-p)+"% 0 0 0)";var ln=$("mini").querySelector(".fline");if(ln)ln.style.top=(100-p)+"%"}
+  function coverProgress(p){mini.style.setProperty("--install-fill",p+"%")}
   function extrasOff(){$("inote").hidden=true;$("retry").hidden=true;$("report").hidden=true}
   function begin(g,kind,chosen){
-    var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed");if(kind==="uninstall")box.classList.add("out");extrasOff();
-    $("mini").innerHTML='<div class="grey">'+art(g)+'</div><div class="fillimg">'+art(g)+'</div><div class="fline"></div>';
+    var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed","complete");if(kind==="uninstall")box.classList.add("out");extrasOff();
+    mini.innerHTML='<div class="grey">'+art(g)+'</div><div class="fillimg">'+art(g)+'</div><div class="fline"></div>';
     var what=(chosen||[]).map(function(k){return NAMES[k]}).join(" and ");
     $("inst-h").textContent=kind==="uninstall"?"Removing NeuralAlias from "+g.n:"Adding "+what+" to "+g.n;
     $("inst-note").textContent="";$("back").disabled=true;
     job={id:g.id,g:g,kind:kind,chosen:chosen||[],list:(kind==="uninstall"?USTEPS:STEPS).slice(),at:0,over:false};
-    var fill=$("pfill"),aa=$("aa");fill.style.transition="none";aa.style.transition="none";bar(0);void fill.offsetWidth;fill.style.transition="";aa.style.transition="";
+    mini.style.transition="none";coverProgress(0);void mini.offsetWidth;mini.style.transition="";
     steps(job.list,0);show("inst");
   }
   function install(g,chosen){begin(g,"install",chosen);send({cmd:"install",id:g.id,parts:chosen})}
@@ -241,25 +241,28 @@
     if(!job||job.id!==m.id||job.over)return;
     if(m.perm){
       if(job.list[0]!==PERM)job.list.unshift(PERM);
-      steps(job.list,0);bar(8);
+      steps(job.list,0);coverProgress(8);
       $("inote").hidden=false;$("inote").className="note";$("inote-b").textContent="Choose Yes on the Windows prompt.";
       $("inote-t").textContent="This game is in a protected folder. NeuralAlias only changes this game's folder.";
       $("inst-note").textContent="If Windows says No, nothing is changed.";return;
     }
     var off=job.list[0]===PERM?1:0,i=Math.max(0,Math.min(job.list.length-1,m.step+off));
+    if(i<job.at)return;
     if(off){$("inote").hidden=true;$("inst-note").textContent=""}
-    job.at=i;steps(job.list,i);bar((i+1)/job.list.length*100-6);
+    job.at=i;steps(job.list,i);coverProgress((i+1)/job.list.length*100-6);
   }
   function onDone(m){
-    if(!job||job.id!==m.id)return;
+    if(!job||job.id!==m.id||job.over)return;
     var g=job.g,box=$("view-inst").querySelector(".inst");job.over=true;$("back").disabled=false;
     if(m.game)merge(m.game);
     if(m.ok){
-      steps(job.list,job.list.length);bar(100);
+      box.classList.add("complete");steps(job.list,job.list.length);coverProgress(100);
       if(job.kind==="uninstall"){$("inst-h").textContent=g.n+" is back to how it was";$("inst-note").textContent=m.note||"Your NeuralAlias settings for this game are kept."}
       else{$("inst-h").textContent=g.n+" is ready";$("inst-note").textContent=m.note||("Build "+build.hash+" is installed. Start the game as usual and press Home in the game for the menu.")}
     }else{
-      box.classList.add("failed");$("inst-h").textContent=g.n+" was not changed";bar(100);
+      // Freeze the visible fill where the operation stopped.
+      mini.style.setProperty("--install-fill",getComputedStyle(mini).getPropertyValue("--install-fill"));
+      box.classList.add("failed");$("inst-h").textContent=g.n+" was not changed";
       steps(job.list,job.at,job.at);
       $("inote").hidden=false;$("inote").className="note bad";$("inote-b").textContent=m.why||"The step could not finish.";
       $("inote-t").textContent=m.todo||"Everything was put back the way it was.";
@@ -287,14 +290,58 @@
   }
 
   /* ---------- colour from the cover; the chosen game's art, frosted, behind the glass ---------- */
-  var hueNow=null;
+  var artwork=$("artbd"), backdropLayer=null, requestedCover=null, coverRequest=0, requestedHue=null;
+  var reducePaletteMotion=matchMedia("(prefers-reduced-motion: reduce)");
+  function fadeArtwork(layer,opacity){
+    var from=Number(getComputedStyle(layer).opacity);
+    layer.getAnimations().forEach(function(animation){animation.cancel()});
+    layer.style.opacity=opacity;
+    if(reducePaletteMotion.matches||from===opacity){
+      if(opacity===0)layer.remove();
+      return;
+    }
+    var fade=layer.animate({opacity:[from,opacity]},{duration:700,easing:"ease"});
+    if(opacity===0)fade.onfinish=function(){layer.remove()};
+  }
+  function setBackdrop(cover){
+    cover=cover||"";
+    if(cover===requestedCover)return;
+    requestedCover=cover;
+    var request=++coverRequest;
+    function reveal(next){
+      if(request!==coverRequest)return;
+      if(backdropLayer)fadeArtwork(backdropLayer,0);
+      backdropLayer=next;
+      if(next){
+        artwork.appendChild(next);
+        fadeArtwork(next,1);
+      }
+    }
+    if(!cover){reveal(null);return}
+    var image=new Image();
+    image.alt="";
+    image.src=cover;
+    image.decode().then(function(){reveal(image)},function(){reveal(null)});
+  }
+  function setPalette(hue){
+    if(hue===requestedHue)return;
+    var current=Number(getComputedStyle(win).getPropertyValue("--ah"));
+    // During quick navigation, take the short path from the colour already on screen.
+    var delta=((hue-current)%360+540)%360-180;
+    win.style.setProperty("--ah",current+delta);
+    requestedHue=hue;
+  }
   function paint(){
     var g=G[target];if(!g)return;
-    var ab=$("artbd");if(ab)ab.style.backgroundImage=g.cover?"url(\""+g.cover+"\")":"none";
-    hueNow=hueNow==null?g.tint:hueNow+((g.tint-hueNow)%360+540)%360-180; /* the short way round the colour wheel */
-    win.style.setProperty("--ah",hueNow);
+    setBackdrop(g.cover);
+    setPalette(g.tint);
     var hl=$("azhl"),b=azBtn[key(g).charAt(0)];
-    var lb=[].slice.call(document.querySelectorAll(".az button"));var ci=lb.findIndex(function(b){return b.getAttribute("aria-current")==="true"});lb.forEach(function(b,i){var s=1+Math.max(0,1.05-Math.abs(i-ci)*0.38);b.style.transform="scale("+s.toFixed(2)+")";b.style.margin="0 "+((s-1)*9).toFixed(1)+"px"});
+    var lb=Object.values(azBtn),ci=lb.indexOf(b);
+    lb.forEach(function(button,i){
+      var bump=Math.max(0,1.05-Math.abs(i-ci)*0.38)*0.5;
+      button.style.transform="scale("+(1+bump)+")";
+      button.style.margin="0 "+(bump*9).toFixed(1)+"px";
+    });
     [].forEach.call(document.querySelectorAll(".card"),function(c,i){var im=c.querySelector(".face img");var d=Math.abs(i-target);if(im)im.style.filter=d?"blur("+(d*0.9)+"px)":""});
     if(b){hl.style.left=(az.offsetLeft+b.offsetLeft)+"px";hl.style.top=(az.offsetTop+b.offsetTop)+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px";hl.style.opacity="1"}else hl.style.opacity="0";
   }
