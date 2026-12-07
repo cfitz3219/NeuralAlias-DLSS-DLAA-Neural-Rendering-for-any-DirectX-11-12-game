@@ -111,10 +111,13 @@ bool g_flip = false;
 // `dynamic`: Vulkan 1.3 dynamic rendering (no render passes), and the second
 // half of the scene drawn from a secondary command buffer.
 bool g_dynamic = false;
+bool g_texture = false; // the scene's draws show the test texture, so the LOD it is sampled at can be read (LOD Bias test)
+bool g_measure = false; // the scene's draws write how far each pixel was moved (jitter test)
 // "cuts": the frame is recorded over several command buffers whose cut points, pass counts and
 // number of mid-scene reads change from frame to frame (as a job-system engine does).
 bool g_cuts = false;
 bool g_sky = false;  // the shown picture is the evening sky of the DX menu's reference pictures
+bool g_squares = false; // the menu test's scene is laid in squares (edges for the sharpening check)
 bool g_menu = false; // the Home menu test: the shown picture is a warm colour, so the menu's colours have something to follow
 Mat ViewProj(double cx, double cy, double cz, double aspect)
 {
@@ -244,6 +247,14 @@ struct Game {
     VkPipeline pipe_scene = VK_NULL_HANDLE, pipe_shadow = VK_NULL_HANDLE, pipe_hud = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet set_main = VK_NULL_HANDLE, set_shadow = VK_NULL_HANDLE;
+    // The test texture (mip level N holds N/8) with a texture sampler, in two sets of their own layout: one
+    // written once at the start, one written again every frame through an update template.
+    VkDescriptorSetLayout tex_dsl = VK_NULL_HANDLE;
+    VkDescriptorSet set_tex_once = VK_NULL_HANDLE, set_tex_fresh = VK_NULL_HANDLE, set_tex = VK_NULL_HANDLE;
+    VkDescriptorUpdateTemplate tex_template = VK_NULL_HANDLE;
+    VkSampler tex_sampler = VK_NULL_HANDLE;
+    VkImage tex_image = VK_NULL_HANDLE;
+    VkImageView tex_view = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE, sec = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> lists;  // cuts: this frame's command buffers, in GPU order (cb = the one being filled)
@@ -436,6 +447,108 @@ void FreeSized(Game& g)
     }
 }
 
+// The test texture and its two sets (see Game).
+void WriteTexSet(Game& g, VkDescriptorSet set, bool by_template)
+{
+    const VkDescriptorImageInfo info[2] = {{g.tex_sampler, g.tex_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {g.tex_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED}};
+    if (by_template) {
+        vkUpdateDescriptorSetWithTemplate(g.v.dev, set, g.tex_template, info);
+        return;
+    }
+    VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &info[0], nullptr, nullptr},
+                                  {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &info[1], nullptr, nullptr}};
+    vkUpdateDescriptorSets(g.v.dev, 2, wr, 0, nullptr);
+}
+void MakeTexture(Game& g)
+{
+    constexpr uint32_t kSize = 64, kMips = 7;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {kSize, kSize, 1};
+    ci.mipLevels = kMips;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VKCHECK(vkCreateImage(g.v.dev, &ci, nullptr, &g.tex_image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(g.v.dev, g.tex_image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = MemType(g.v, req.memoryTypeBits, 0);
+    VkDeviceMemory mem;
+    VKCHECK(vkAllocateMemory(g.v.dev, &ai, nullptr, &mem));
+    VKCHECK(vkBindImageMemory(g.v.dev, g.tex_image, mem, 0));
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g.tex_image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 1};
+    VKCHECK(vkCreateImageView(g.v.dev, &vi, nullptr, &g.tex_view));
+    Buf up = MakeBuffer(g.v, kSize * kSize * 4 * 2, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::vector<VkBufferImageCopy> regions;
+    VkDeviceSize at = 0;
+    for (uint32_t m = 0; m < kMips; ++m) {
+        const uint32_t side = kSize >> m;
+        std::memset(up.ptr + at, static_cast<int>(m * 32), size_t(side) * side * 4); // level m reads back as m * 32 / 255
+        VkBufferImageCopy r{};
+        r.bufferOffset = at;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+        r.imageExtent = {side, side, 1};
+        regions.push_back(r);
+        at += VkDeviceSize(side) * side * 4;
+    }
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VKCHECK(vkBeginCommandBuffer(g.cb, &bi));
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = g.tex_image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(g.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    vkCmdCopyBufferToImage(g.cb, up.buf, g.tex_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()), regions.data());
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(g.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VKCHECK(vkEndCommandBuffer(g.cb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g.cb;
+    VKCHECK(vkQueueSubmit(g.v.q, 1, &si, VK_NULL_HANDLE));
+    VKCHECK(vkQueueWaitIdle(g.v.q));
+    // A texture sampler as games make them: trilinear, tiling, no bias of its own.
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.maxLod = 16.f;
+    VKCHECK(vkCreateSampler(g.v.dev, &sci, nullptr, &g.tex_sampler));
+    const VkDescriptorSetLayout two[2] = {g.tex_dsl, g.tex_dsl};
+    VkDescriptorSet sets[2];
+    VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    dai.descriptorPool = g.pool;
+    dai.descriptorSetCount = 2;
+    dai.pSetLayouts = two;
+    VKCHECK(vkAllocateDescriptorSets(g.v.dev, &dai, sets));
+    g.set_tex_once = sets[0];
+    g.set_tex_fresh = sets[1];
+    const VkDescriptorUpdateTemplateEntry te[2] = {{0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, sizeof(VkDescriptorImageInfo)},
+                                                   {1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, sizeof(VkDescriptorImageInfo), sizeof(VkDescriptorImageInfo)}};
+    VkDescriptorUpdateTemplateCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+    tci.descriptorUpdateEntryCount = 2;
+    tci.pDescriptorUpdateEntries = te;
+    tci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+    tci.descriptorSetLayout = g.tex_dsl;
+    VKCHECK(vkCreateDescriptorUpdateTemplate(g.v.dev, &tci, nullptr, &g.tex_template));
+    WriteTexSet(g, g.set_tex_once, false);
+    WriteTexSet(g, g.set_tex_fresh, true);
+    g.set_tex = g.set_tex_once;
+}
+
 bool Init(Game& g)
 {
     // NA_VK_TEST_VALIDATION=1: Khronos validation BELOW our layer, so it checks the commands we add too.
@@ -506,8 +619,13 @@ bool Init(Game& g)
     VKCHECK(vkCreateDescriptorSetLayout(g.v.dev, &dl, nullptr, &g.dsl));
     VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
     VkPipelineLayoutCreateInfo plc{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plc.setLayoutCount = 1;
-    plc.pSetLayouts = &g.dsl;
+    VkDescriptorSetLayoutBinding tb[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                          {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    dl.pBindings = tb;
+    VKCHECK(vkCreateDescriptorSetLayout(g.v.dev, &dl, nullptr, &g.tex_dsl));
+    const VkDescriptorSetLayout both[2] = {g.dsl, g.tex_dsl};
+    plc.setLayoutCount = 2;
+    plc.pSetLayouts = both;
     plc.pushConstantRangeCount = 1;
     plc.pPushConstantRanges = &pc;
     VKCHECK(vkCreatePipelineLayout(g.v.dev, &plc, nullptr, &g.pl));
@@ -524,10 +642,11 @@ bool Init(Game& g)
         const float off[4] = {0.f, 0.f, 0.05f * i, 0.f};
         std::memcpy(g.obj.ptr + 256 * i, off, 16);
     }
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4}};
+    VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 4},
+                                  {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 4;
-    pci.poolSizeCount = 2;
+    pci.maxSets = 8;
+    pci.poolSizeCount = 4;
     pci.pPoolSizes = ps;
     VKCHECK(vkCreateDescriptorPool(g.v.dev, &pci, nullptr, &g.pool));
     VkDescriptorSetLayout two[2] = {g.dsl, g.dsl};
@@ -571,13 +690,17 @@ bool Init(Game& g)
     VKCHECK(vkCreateSemaphore(g.v.dev, &sci, nullptr, &g.acquire));
     VKCHECK(vkCreateSemaphore(g.v.dev, &sci, nullptr, &g.done));
     MakeSized(g);
+    MakeTexture(g);
     return true;
 }
 
 void Draws(Game& g, VkDescriptorSet set, uint32_t first, uint32_t count, const float color[4])
 {
     const float squares[4] = {color[0], color[1], color[2], 2.f}; // menu test: edges for the sharpening check
-    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, color[3] > 2.5f ? color : g_menu ? squares : color);
+    const float measure[4] = {float(g.w), float(g.h), 0.f, 4.f};  // jitter test: each pixel says how far the layer moved it
+    const float texture[4] = {float(g.w), float(g.h), 0.f, 5.f};  // LOD Bias test: the test texture
+    vkCmdBindDescriptorSets(g.rec, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pl, 1, 1, &g.set_tex, 0, nullptr);
+    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, g_texture ? texture : g_measure ? measure : color[3] > 2.5f ? color : g_squares ? squares : color);
     for (uint32_t i = first; i < first + count; ++i) {
         const uint32_t off = 256 * i;
         vkCmdBindDescriptorSets(g.rec, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pl, 0, 1, &set, 1, &off);
@@ -1049,7 +1172,7 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
                 more.y, more.w, more.h);
     expect(power.found && power.grey == 0 && power.w > 10 && power.y > static_cast<int>(g.h) / 2, "the power switch is there, live, in the strip at the bottom");
     expect(dlaa.found && dlaa.grey == 0, "DLAA is live");
-    expect(quality.grey == 1 && balanced.grey == 1 && performance.grey == 1, "Quality, Balanced and Performance are greyed out");
+    expect(quality.grey == 0 && balanced.grey == 0 && performance.grey == 0, "Quality, Balanced and Performance are live");
     expect(sharp.found && sharp.grey == 0, "NeuralAlias Sharpening is live");
     expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
     expect(neural.grey == 1, "Neural Rendering is greyed out");
@@ -1136,17 +1259,12 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     Settle(g);
     expect(!Where(".more", 1).found, "Ctrl+Delete+Home again puts them away");
 
-    // A greyed-out control does nothing: Quality stays unpicked.
-    Click(g, quality);
-    Settle(g);
-    expect(Where("#seg", 1).grey == 0 && Stats().delivered > s.delivered, "pressing a greyed-out level changes nothing");
-
     // More: the two cards above the strip.
     Click(g, more);
     Settle(g, 30);
     const Box dlss_model = Where("#dmseg", 1), fsr = Where("#upseg", 2), reflex = Where("#rfseg", 2), lod = Where("#lodbox"), close2 = Where(".closebtn");
     expect(dlss_model.found && dlss_model.grey == 0, "under More: DLSS Model is live");
-    expect(fsr.grey == 1 && reflex.grey == 1 && lod.grey == 1, "under More: FSR 3.1, Reflex and LOD Bias are greyed out");
+    expect(fsr.grey == 1 && reflex.grey == 1 && lod.grey == 0, "under More: FSR 3.1 and Reflex are greyed out here, LOD Bias is live");
     Click(g, Where("#dmseg", 3));
     Settle(g);
     {
@@ -1283,10 +1401,129 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     return g_failed ? 1 : 0;
 }
 
+// Quality, Balanced and Performance from the menu: the world is drawn small and DLSS (here the
+// copy test) makes the full picture. The menu's order is DLAA, Quality, Balanced, Performance;
+// the layer numbers them as DX does (0 DLAA, 1 Quality, 2 Performance, 3 Balanced).
+int LevelsRun(Game& g, const std::string& work, const std::string& log)
+{
+    expect(g_menu_test != nullptr, "the layer has the menu's test door");
+    if (!g_menu_test) return 1;
+    for (int i = 0; i < 30; ++i) Frame(g);
+    NaVkStats s = Stats();
+    Print("before the menu", s);
+    expect(s.delivered >= 15 && s.level_shown == 0 && s.render_w == g.w && s.render_h == g.h, "DLAA at full size before a level is picked");
+    g_menu_test(0, 1, 0, nullptr, 0);
+    Settle(g, 30);
+    struct Pick { const char* name; int seg; uint32_t level; float scale; int positions; int lod; };
+    const Pick picks[] = {{"Quality", 2, 1, 0.66666667f, 20, 158}, {"Balanced", 3, 3, 0.58f, 24, 200}, {"Performance", 4, 2, 0.5f, 32, 225}, {"DLAA", 1, 0, 1.f, 16, 100}};
+    float px[4];
+    for (const Pick& p : picks) {
+        const Box box = Where("#seg", p.seg);
+        expect(box.found && box.grey == 0, "the level is live in the menu");
+        Click(g, box);
+        for (int i = 0; i < 12; ++i) Frame(g);
+        const NaVkStats a = Stats();
+        for (int i = 0; i < 40; ++i) {
+            Frame(g);
+            Pixel(g.refr_rb, g.w, g.w / 2, g.h / 2, px);
+            if (!(std::fabs(px[0] - 1.f) < 0.02f && std::fabs(px[1] - 0.25f) < 0.02f && std::fabs(px[2]) < 0.02f)) {
+                ++g_failed;
+                std::printf("FAIL %s frame %d: the mid-scene copy at full size reads %.3f %.3f %.3f\n", p.name, i, px[0], px[1], px[2]);
+                break;
+            }
+        }
+        const NaVkStats b = Stats();
+        const uint32_t rw = uint32_t(float(g.w) * p.scale + 0.5f), rh = uint32_t(float(g.h) * p.scale + 0.5f);
+        std::printf("levels: %s: level %u shown %u method %u hold %u render %ux%u (wanted %ux%u) upscaled +%llu small passes +%llu catch-ups +%llu seeds +%llu "
+                    "delivered +%llu missed %llu jitter mismatch %llu LOD total %d\n",
+                    p.name, b.level, b.level_shown, b.method_shown, b.world_hold, b.render_w, b.render_h, rw, rh, (unsigned long long)(b.upscaled - a.upscaled),
+                    (unsigned long long)(b.world_small_passes - a.world_small_passes), (unsigned long long)(b.world_restores - a.world_restores),
+                    (unsigned long long)(b.world_seeds - a.world_seeds), (unsigned long long)(b.delivered - a.delivered), (unsigned long long)b.missed,
+                    (unsigned long long)b.jitter_mismatch, b.lod_total_x100);
+        std::fflush(stdout);
+        expect(b.level == p.level && b.level_shown == p.level, "the picked level is the one on screen, with no restart");
+        expect(b.render_w == rw && b.render_h == rh, "DLSS is given the picture at the level's size");
+        expect(b.delivered >= a.delivered + 38 && b.missed == a.missed, "DLSS is on every frame at the level");
+        if (p.level) {
+            expect(b.method_shown == 1 && b.upscaled >= a.upscaled + 38, "the method is the world drawn small, on every frame");
+            expect(b.world_small_passes >= a.world_small_passes + 80, "both scene passes are drawn small");
+            expect(b.world_restores >= a.world_restores + 38, "the mid-scene copy gets the picture caught up at full size first");
+        } else expect(b.method_shown == 0 && b.upscaled == a.upscaled, "back at DLAA the world is drawn at full size");
+        expect(b.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get");
+        expect(b.lod_total_x100 == p.lod, "LOD Bias follows the level");
+        Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, px);
+        expect(Near(px, 0.f, 0.25f, 1.f), "the tonemap read sees the processed scene at full size");
+        Pixel(g.tone_rb, g.w, g.w - 2, g.h - 2, px);
+        const bool corner = px[3] == 1.f || px[3] == 0.f;
+        expect(corner && !(px[0] == 0.f && px[1] == 0.f && px[2] == 0.f && px[3] == 0.f), "the far corner of the full picture is filled too");
+        // LOD Bias, measured on the picture: the test texture's mip level N holds N/8, laid at 8 texels a pixel
+        // of the full picture, so a draw reads 3 + (what the smaller picture adds) - (the total in force).
+        // Once through the set written at the start (it holds a sampler written for the old total, so the
+        // layer binds its copy), once through the set the game writes again every frame.
+        {
+            const NaVkStats c = Stats();
+            const double want = 3.0 + std::log2(1.0 / double(p.scale)) - p.lod / 100.0;
+            g_texture = true;
+            for (int fresh = 0; fresh < 2; ++fresh) {
+                g.set_tex = fresh ? g.set_tex_fresh : g.set_tex_once;
+                double got = 0;
+                for (int i = 0; i < 3; ++i) {
+                    if (fresh) WriteTexSet(g, g.set_tex_fresh, true);
+                    Frame(g);
+                    Pixel(g.refr_rb, g.w, g.w / 2, g.h / 2, px);
+                    got = px[0] * 255.0 / 32.0;
+                }
+                std::printf("levels: %s: texture sampled at mip %.3f through the set %s (wanted %.3f)\n", p.name, got,
+                            fresh ? "written every frame" : "written once at the start", want);
+                if (std::fabs(got - want) > 0.08) {
+                    ++g_failed;
+                    std::printf("FAIL %s: LOD Bias on screen is not the level's (%s)\n", p.name, fresh ? "set written every frame" : "set written once");
+                }
+            }
+            g_texture = false;
+            g.set_tex = g.set_tex_once;
+            const NaVkStats d = Stats();
+            std::printf("levels: %s: LOD: %llu twins, %llu entries written as twins (+%llu), %llu sets copied (+%llu), %llu left behind\n", p.name,
+                        (unsigned long long)d.lod_twins, (unsigned long long)d.lod_swaps, (unsigned long long)(d.lod_swaps - c.lod_swaps),
+                        (unsigned long long)d.lod_shadows, (unsigned long long)(d.lod_shadows - c.lod_shadows), (unsigned long long)d.lod_left);
+            expect(d.lod_left == 0, "no sampler is left behind");
+            expect(d.lod_swaps > c.lod_swaps, "a set written while the total is in force gets the twin when it is written");
+        }
+        Settle(g);
+        Shot(g, work + "/levels-" + p.name + ".ppm");
+    }
+    g_menu_test(0, 0, 0, nullptr, 0);
+    for (int i = 0; i < 5; ++i) Frame(g);
+    vkDeviceWaitIdle(g.v.dev);
+    std::string text;
+    {
+        std::ifstream lf(log);
+        std::stringstream ss;
+        ss << lf.rdbuf();
+        text = ss.str();
+    }
+    for (const char* line : {"positions=16", "positions=20", "positions=24", "positions=32", "sequence=R2", "method=world-small", "level Quality is on screen",
+                             "level Balanced is on screen", "level Performance is on screen"})
+        if (text.find(line) == std::string::npos) {
+            ++g_failed;
+            std::printf("FAIL the log does not say: %s\n", line);
+        }
+    {
+        std::ifstream cf(work + "/choices-levels.ini");
+        std::stringstream cs;
+        cs << cf.rdbuf();
+        expect(cs.str().find("level=0") != std::string::npos, "the level is saved for the next run");
+    }
+    vkDestroyDevice(g.v.dev, nullptr);
+    if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
+    else std::printf("PASS: Quality, Balanced and Performance on a synthetic Vulkan game\n");
+    return g_failed ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 4) {
-        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu\n");
+        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu|levels\n");
         return 2;
     }
     const std::string layer_dir = argv[1], work = argv[2], mode = argv[3];
@@ -1294,7 +1531,7 @@ int main(int argc, char** argv)
     g_cuts = mode == "cuts";
     g_dynamic = mode == "dynamic";                          // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu";
+    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels";
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
@@ -1317,8 +1554,10 @@ int main(int argc, char** argv)
     }
 
     Game g;
-    g_menu = mode == "menu";
-    if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
+    g_menu = mode == "menu" || mode == "levels";
+    g_squares = mode == "menu";
+    if (mode == "levels") { g.w = 1280; g.h = 720; }
+    else if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
     if (!Init(g)) return 77;
 #if defined(_WIN32)
     HMODULE m = GetModuleHandleA("NeuralAliasVulkan.dll");
@@ -1331,6 +1570,7 @@ int main(int argc, char** argv)
 #endif
     expect(g_get_stats != nullptr, "the layer is loaded into the game");
     if (mode == "menu") return MenuRun(g, work, log);
+    if (mode == "levels") return LevelsRun(g, work, log);
 
     // A mip-mapped sampler made after the device: biased when jitter is on.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -1343,42 +1583,33 @@ int main(int argc, char** argv)
     uint32_t jitter_rows_ok = 0, jitter_rows_bad = 0, jitter_sign_ok = 0, jitter_sign_bad = 0;
     for (int i = 0; i < 40; ++i) {
         Frame(g);
-        if (jitter && i >= 5) {
-            // What the GPU saw: the camera block after the layer's submit-time write.
-            float game[16], seen[16];
-            std::memcpy(game, g.cam_written.data() + 64, 64);
-            std::memcpy(seen, g.cam.ptr + 64, 64);
-            bool rows01 = false, rows23 = true;
-            for (int c = 0; c < 4; ++c)
-                for (int r = 0; r < 4; ++r) {
-                    const bool diff = std::fabs(game[c * 4 + r] - seen[c * 4 + r]) > 1e-7f;
-                    if (r < 2 && diff) rows01 = true;
-                    if (r >= 2 && diff) rows23 = false;
-                }
-            if (rows01 && rows23) ++jitter_rows_ok;
+        if (jitter) g_measure = i >= 4 && i < 36; // frames 5..36 are drawn with the measuring colour
+        if (jitter && i >= 5 && i < 37) {
+            // The game's camera block must be exactly as the game wrote it: the jitter goes through the viewports.
+            if (std::memcmp(g.cam_written.data() + 64, g.cam.ptr + 64, 64) == 0) ++jitter_rows_ok;
             else ++jitter_rows_bad;
-            // The picture must move by exactly the jitter DLSS is told (pixels, +Y down), in either clip convention.
+            // The picture must have moved by exactly the jitter DLSS was told (pixels, +x right, +y down).
+            // A full-picture viewport W x H is drawn as (-.5, -.5, W+1, H+1) moved by the jitter, so at the pixel
+            // centre x the content is the one the game's own viewport has at W * (x - jx + .5) / (W + 1).
             const NaVkStats js = Stats();
-            Mat seen_m{};
-            for (int r = 0; r < 4; ++r)
-                for (int c = 0; c < 4; ++c) seen_m[r * 4 + c] = seen[c * 4 + r];
-            const std::array<double, 4> wp{0.7, 1.3, 9.0, 1.0};
-            auto to_px = [&](const Mat& m) {
-                std::array<double, 4> c{};
-                for (int r = 0; r < 4; ++r)
-                    for (int k = 0; k < 4; ++k) c[r] += m[r * 4 + k] * wp[k];
-                const double nx = c[0] / c[3], ny = c[1] / c[3];
-                return std::array<double, 2>{(nx + 1) * 0.5 * g.w, g_flip ? (1 - ny) * 0.5 * g.h : (ny + 1) * 0.5 * g.h};
-            };
-            const auto a = to_px(g.last_vp), b = to_px(seen_m);
-            const double dx = b[0] - a[0], dy = b[1] - a[1];
-            if (std::fabs(dx - js.jitter_x) < 1e-3 && std::fabs(dy - js.jitter_y) < 1e-3 && (std::fabs(dx) + std::fabs(dy)) > 1e-3) ++jitter_sign_ok;
+            float px[4];
+            const uint32_t cx = g.w / 2, cy = g.h / 2;
+            // Where the tonemap read shows motion vectors (motion, flip), the mid-scene copy is measured instead.
+            Pixel(motion ? g.refr_rb : g.tone_rb, g.w, cx, cy, px);
+            if (px[0] != px[2]) continue; // not a pixel of a measuring draw (the scene's first half left it clear)
+            px[0] -= 2.f; // the shader writes the distance plus 2
+            px[1] -= 2.f;
+            const double x = cx + 0.5, y = cy + 0.5, W = g.w, H = g.h;
+            const double dx = x + 0.5 - (px[0] + x) * (W + 1) / W;
+            const double dy = g_flip ? y + 0.5 - (1.0 - (px[1] + y) / H) * (H + 1) : y + 0.5 - (px[1] + y) * (H + 1) / H;
+            if (std::fabs(dx - js.jitter_x) < 0.02 && std::fabs(dy - js.jitter_y) < 0.02 && (std::fabs(dx) + std::fabs(dy)) > 1e-3) ++jitter_sign_ok;
             else {
                 ++jitter_sign_bad;
-                if (jitter_sign_bad <= 2) std::printf("jitter: picture moved %.4f %.4f px, DLSS told %.4f %.4f\n", dx, dy, js.jitter_x, js.jitter_y);
+                if (jitter_sign_bad <= 4) std::printf("jitter: frame %d picture moved %.4f %.4f px, DLSS told %.4f %.4f (raw %.4f %.4f %.4f)\n", i, dx, dy, js.jitter_x, js.jitter_y, px[0], px[1], px[2]);
             }
         }
     }
+    g_measure = false;
     NaVkStats s = Stats();
     Print("phase 1", s);
     expect(s.active == 1, "the ini turned the layer on");
@@ -1416,10 +1647,10 @@ int main(int argc, char** argv)
     }
     expect(Near(refr, 1.f, 0.25f, 0.f), "the mid-scene copy sees the scene as the game drew it");
     if (jitter) {
-        std::printf("jitter: rows 0/1 changed only in %u frames, wrong in %u\n", jitter_rows_ok, jitter_rows_bad);
+        std::printf("jitter: the game's camera block untouched in %u frames, changed in %u\n", jitter_rows_ok, jitter_rows_bad);
         expect(s.jitter_writes >= 25 && jitter_rows_ok >= 25 && jitter_rows_bad == 0,
-               "jitter is written into the game's camera block before the GPU reads it, rows 0/1 only");
-        expect(s.samplers_biased == 1, "the mip-mapped sampler got the mip bias");
+               "the jitter goes through the game's viewports (as on DX): its camera block is left exactly as the game wrote it");
+        expect(s.samplers_biased == 2, "both texture samplers (the test texture's and the one made after the device) got a twin with the mip bias");
         std::printf("jitter: picture moved by the told jitter in %u frames, wrong in %u\n", jitter_sign_ok, jitter_sign_bad);
         expect(jitter_sign_ok >= 25 && jitter_sign_bad == 0, "the picture moves by exactly the jitter DLSS is given (direction and size)");
         expect(s.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get");
@@ -1452,7 +1683,7 @@ int main(int argc, char** argv)
         text = ss.str();
     }
     expect(text.find("selection: scene colour 320x180") != std::string::npos && text.find("camera: found") != std::string::npos &&
-               text.find("resources: 320x180") != std::string::npos && text.find("frame 60:") != std::string::npos,
+               text.find("resources: DLSS is given 320x180 and makes 320x180") != std::string::npos && text.find("frame 60:") != std::string::npos,
            "the log has the selection, the camera, the layer's resources and a summary line");
     vkDestroyDevice(g.v.dev, nullptr); // the rest goes with the process
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);

@@ -521,6 +521,16 @@ void ActReflex(int mode)
     State& s = S();
     if (s.services.set_reflex) s.services.set_reflex(mode);
 }
+void ActLevel(int index)
+{
+    State& s = S();
+    if (s.services.set_level) s.services.set_level(index);
+}
+void ActLod(int x100)
+{
+    State& s = S();
+    if (s.services.set_lod) s.services.set_lod(x100);
+}
 void ActClose();
 void ActDebug(int id)
 {
@@ -571,6 +581,8 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     actions.commit = &ActCommit;
     actions.set_dlss_model = &ActDlssModel;
     actions.set_reflex = &ActReflex;
+    actions.set_level = &ActLevel;
+    actions.set_lod = &ActLod;
     actions.debug = &ActDebug;
 
     if (s.just_opened) {

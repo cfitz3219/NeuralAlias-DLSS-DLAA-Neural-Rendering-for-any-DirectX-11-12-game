@@ -30,6 +30,9 @@
 
 #include "host_vk/frame_record.hpp"
 #include "core/temporal_jitter.hpp"
+#include "core/fold_shading.hpp"
+#include "host_dx12/native11/sampler_policy.hpp"
+#include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/frame_model.hpp"
 #include "host_dx12/overlay/glass/glass_model.hpp"
@@ -256,17 +259,64 @@ std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 i
 std::atomic<uint32_t> g_dlss_model{255}; // DLSS Model: 255 Automatic, 12 L, 13 M, 11 K, 10 J (as DX: j2_preset)
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
 std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
-std::atomic<int> g_lod_total_x100{0};    // LOD Bias as a total, in hundredths below zero (158 = -1.58); set from the ini at start
+std::atomic<int> g_lod_total_x100{0};    // LOD Bias in force, as a total, in hundredths below zero (158 = -1.58)
+std::atomic<int> g_lod_pick_x100{0};     // a total picked by hand in the menu; 0: it sets itself from the level (as DX)
+std::atomic<uint64_t> g_lod_gen{0};      // moves whenever the total in force changes
+// The level asked for in the menu and the level on the screen, numbered as on DX (settings.hpp
+// j2_fold_mode): 0 DLAA, 1 Quality, 2 Performance, 3 Balanced. Live; kept per game.
+std::atomic<uint32_t> g_level{0}, g_level_shown{0};
+// How the level on the screen is made: 0 full size (DLAA), 1 the world drawn small, 2 the shaders.
+std::atomic<uint32_t> g_method_shown{0};
+std::atomic<int> g_level_word{0}; // the menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 3 Upscaled Shaders, 4 it cannot be done here
+// Jitter the DX way (native11/viewport_jitter.hpp): the frame's sample moves the game's viewports on
+// draws into the scene depth with the depth test on, and DLSS is told exactly that value. Nothing
+// is written into the game's camera. Published at each present for the frame recorded next; read
+// on whichever thread records the scene.
+std::atomic<bool> g_vpj_on{false};
+std::atomic<uint64_t> g_vpj_sample{0};             // both float axes as one value: render pixels, +x right, +y down
+std::atomic<uint64_t> g_vpj_frame{0};              // the frame being recorded
+std::atomic<uint64_t> g_vpj_applied_frame{~0ull};  // the last frame some scene draw carried the sample
+std::atomic<uint64_t> g_vpj_draws{0}, g_vpj_still{0}, g_vpj_sets{0}, g_vpj_restores{0};
+constexpr uint32_t kRestartRamp = 8; // DX: [j2] restart_ramp (core/temporal_jitter.hpp RestartJitterScale)
+inline uint64_t PackSample(float x, float y)
+{
+    const float v[2] = {x, y};
+    uint64_t u = 0;
+    std::memcpy(&u, v, sizeof u);
+    return u;
+}
+inline void UnpackSample(uint64_t u, float* x, float* y)
+{
+    float v[2];
+    std::memcpy(v, &u, sizeof u);
+    *x = v[0];
+    *y = v[1];
+}
+constexpr float LevelScale(uint32_t level) { return level == 1 ? 0.66666667f : level == 3 ? 0.58f : level == 2 ? 0.5f : 1.f; } // settings.hpp ScaleForMode
+constexpr const char* LevelName(uint32_t level) { return level == 1 ? "Quality" : level == 3 ? "Balanced" : level == 2 ? "Performance" : "DLAA"; }
+// LOD Bias sets itself from the level on screen (DLAA -1, Quality -1.58, Balanced -2, Performance
+// -2.25: settings.hpp LevelLodBiasX100) until a number is picked in the menu; a new level takes it back.
+void LodRefresh(bool settle = false);
 
-// "Automatic" is L for DLAA and Quality, M below (DX: na::j2::PresetFor). Vulkan runs DLAA only.
-uint32_t DlssPresetNow()
+// "Automatic" is L for DLAA and Quality, M below (DX: na::j2::PresetFor).
+uint32_t DlssPresetNow(uint32_t level = 0)
 {
     const uint32_t m = g_dlss_model.load(std::memory_order_relaxed);
-    return m >= 10 && m <= 13 ? m : 12u;
+    return m >= 10 && m <= 13 ? m : (level == 2 || level == 3) ? 13u : 12u;
 }
-neural_alias::JitterSample JitterNow(uint32_t phase, uint32_t period)
+// `settle` (once per shown picture): a new total takes force once it has held for 8 pictures, so a
+// slider being dragged does not remake the game's samplers at every step.
+void LodRefresh(bool settle)
 {
-    return g_jitter_r2.load(std::memory_order_relaxed) ? neural_alias::temporal_jitter_r2(phase, period) : neural_alias::temporal_jitter(phase, period);
+    const int pick = g_lod_pick_x100.load(std::memory_order_relaxed);
+    const int total = !Cfg().jitter || Cfg().mip_bias == 0.f ? 0 : pick > 0 ? pick : -na::settings::LevelLodBiasX100(g_level_shown.load(std::memory_order_relaxed));
+    static std::atomic<int> waiting{-1}, held{0};
+    if (settle && total != g_lod_total_x100.load(std::memory_order_relaxed)) {
+        if (waiting.exchange(total) != total) held.store(0);
+        if (held.fetch_add(1) + 1 < 8) return;
+    }
+    waiting.store(-1);
+    if (g_lod_total_x100.exchange(total) != total) g_lod_gen.fetch_add(1, std::memory_order_release);
 }
 
 std::filesystem::path ExePath()
@@ -288,11 +338,11 @@ std::filesystem::path ChoicesPath()
 void LoadChoices()
 {
     g_dlss_model.store(Cfg().preset == 12 ? 255u : Cfg().preset);
-    g_lod_total_x100.store(Cfg().jitter ? static_cast<int>(-Cfg().mip_bias * 100.f + 0.5f) : 0);
     const std::filesystem::path path = ChoicesPath();
     std::ifstream in(path);
     if (!in) {
         Log("choices: none saved yet for this game (%s); the menu starts from the defaults", path.u8string().c_str());
+        LodRefresh();
         return;
     }
     std::string line;
@@ -305,10 +355,13 @@ void LoadChoices()
         else if (k == "dlss_model") g_dlss_model.store(v >= 10 && v <= 13 ? static_cast<uint32_t>(v) : 255u);
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
         else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
-        else if (k == "lod_total_x100" && Cfg().jitter) g_lod_total_x100.store(std::clamp(v, 0, 300));
+        else if (k == "lod_pick_x100") g_lod_pick_x100.store(std::clamp(v, 0, 300));
+        else if (k == "level") g_level.store(v >= 0 && v <= 3 ? static_cast<uint32_t>(v) : 0u);
     }
-    Log("choices: read from %s: sharpening %u, DLSS model %u, jitter %s, Reflex %d, LOD total -%.2f", path.u8string().c_str(), g_sharpness.load(),
-        g_dlss_model.load(), g_jitter_r2.load() ? "R2" : "Halton", g_reflex.load(), g_lod_total_x100.load() / 100.0);
+    LodRefresh();
+    Log("choices: read from %s: level %s, sharpening %u, DLSS model %u, jitter %s, Reflex %d, LOD total -%.2f (%s)", path.u8string().c_str(),
+        LevelName(g_level.load()), g_sharpness.load(), g_dlss_model.load(), g_jitter_r2.load() ? "R2" : "Halton", g_reflex.load(),
+        g_lod_total_x100.load() / 100.0, g_lod_pick_x100.load() ? "picked by hand" : "set by the level");
 }
 // The menu's "commit": written whole to a new file, then put in place of the old one.
 void SaveChoices()
@@ -322,7 +375,7 @@ void SaveChoices()
         std::ofstream out(fresh, std::ios::trunc);
         out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
             << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
-            << g_reflex.load() << "\nlod_total_x100=" << g_lod_total_x100.load() << "\n";
+            << g_reflex.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
         if (!out) {
             Log("choices: could not write %s; the choice holds for this run only", fresh.u8string().c_str());
             return;
@@ -474,6 +527,7 @@ bool IsFloatFormat(VkFormat f)
     X(AllocateCommandBuffers) X(FreeCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer)                        \
     X(ResetCommandBuffer) X(ResetCommandPool) X(DestroyCommandPool) X(CmdBeginRenderPass) X(CmdNextSubpass)          \
     X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport)            \
+    X(CmdSetScissor) X(CmdClearAttachments)                                                                          \
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdPipelineBarrier) X(CmdCopyImage)  \
     X(CmdBlitImage) X(CmdResolveImage) X(CmdCopyImageToBuffer) X(CmdClearDepthStencilImage) X(CmdCopyBuffer)         \
     X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle) X(GetDeviceQueue)
@@ -490,9 +544,10 @@ bool IsFloatFormat(VkFormat f)
     X(CmdDrawIndirectCount, "vkCmdDrawIndirectCountKHR") X(CmdDrawIndexedIndirectCount, "vkCmdDrawIndexedIndirectCountKHR") \
     X(CreateDescriptorUpdateTemplate, "vkCreateDescriptorUpdateTemplateKHR")                                         \
     X(DestroyDescriptorUpdateTemplate, "vkDestroyDescriptorUpdateTemplateKHR")                                       \
-    X(UpdateDescriptorSetWithTemplate, "vkUpdateDescriptorSetWithTemplateKHR")
+    X(UpdateDescriptorSetWithTemplate, "vkUpdateDescriptorSetWithTemplateKHR")                                       \
+    X(CmdSetViewportWithCount, "vkCmdSetViewportWithCountEXT") X(CmdSetScissorWithCount, "vkCmdSetScissorWithCountEXT")
 
-#define NA_VK_DEVICE_FNS_KHR(X) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(QueuePresentKHR)
+#define NA_VK_DEVICE_FNS_KHR(X) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(QueuePresentKHR) X(CmdPushDescriptorSetKHR) X(CmdPushDescriptorSetWithTemplateKHR)
 
 struct DeviceDispatch {
 #define NA_DECL(n) PFN_vk##n n = nullptr;
@@ -618,25 +673,48 @@ struct ImageInfo {
     uint32_t w = 0, h = 0, mips = 1, layers = 1;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageUsageFlags usage = 0; // as created (with what we added)
+    VkImageCreateFlags flags = 0;
     bool depth = false, stencil = false;
     std::atomic<int32_t> layout{VK_IMAGE_LAYOUT_UNDEFINED}; // last layout as recorded (record order)
 };
-struct ViewInfo { VkImage image = VK_NULL_HANDLE; };
+struct ViewInfo {
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageViewType type = VK_IMAGE_VIEW_TYPE_2D;
+    VkComponentMapping components{};
+    VkImageSubresourceRange range{};
+};
 struct RenderPassInfo {
-    struct Att { VkFormat format; VkAttachmentLoadOp load; VkImageLayout final_layout; };
+    struct Att { VkFormat format; VkAttachmentLoadOp load; VkImageLayout final_layout; VkAttachmentLoadOp stencil_load; VkImageLayout initial_layout; };
     struct Sub { uint32_t color0 = VK_ATTACHMENT_UNUSED, depth = VK_ATTACHMENT_UNUSED; };
     std::vector<Att> atts;
     std::vector<Sub> subs;
 };
-struct FramebufferInfo { std::vector<VkImageView> views; bool imageless = false; };
-struct PipelineInfo { bool dynamic_viewport = false; float viewport_h = 1.f; };
+struct FramebufferInfo { std::vector<VkImageView> views; bool imageless = false; uint32_t w = 0, h = 0, layers = 1; };
+struct PipelineInfo { bool dynamic_viewport = false, dynamic_scissor = false, depth_test = true; float viewport_h = 1.f; };
 struct SetLayoutInfo {
-    struct B { uint32_t binding, count; VkDescriptorType type; VkShaderStageFlags stages; };
+    struct B { uint32_t binding, count; VkDescriptorType type; VkShaderStageFlags stages; bool immutable = false; };
     std::vector<B> bindings;
     std::vector<B> dynamic; // dynamic-offset bindings only, in binding order (worked out once, not per bind)
     bool vertex_ubo = false; // has a vertex-visible uniform buffer binding
+    uint8_t no_copy = 0;     // LOD Bias: why a set of this layout cannot be bound through a copy (kLodLeft...), 0: it can
+};
+// LOD Bias, live: what a set holds that carries one of the game's texture samplers, and the layer's
+// copy of the set that is bound in its place while some of that was written for an older total.
+struct SetLod {
+    struct Tex { VkSampler sampler; VkImageView view; VkImageLayout layout; VkDescriptorType type; uint64_t gen; };
+    std::map<uint64_t, Tex> tex;               // (binding << 32 | element); under the set's shard lock
+    std::atomic<uint64_t> clean_gen{~0ull};    // every entry was written for this total
+    std::atomic<uint64_t> copy_gen{~0ull};     // the copy was made for this total
+    std::atomic<uint64_t> left_gen{~0ull};     // counted as left behind for this total
+    std::atomic<VkDescriptorSet> copy{VK_NULL_HANDLE};
+    std::atomic<bool> copy_dirty{false};       // the game copied descriptors into the set: the copy is made again
+    VkDescriptorPool copy_pool = VK_NULL_HANDLE;
 };
 struct SetInfo {
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    uint8_t no_copy = 0;
+    std::unique_ptr<SetLod> lod;
     std::vector<SetLayoutInfo::B> bindings;
     std::vector<SetLayoutInfo::B> dynamic;
     struct Ubo { VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = 0; bool dynamic = false; };
@@ -646,6 +724,9 @@ struct TemplateInfo {
     std::vector<VkDescriptorUpdateTemplateEntry> entries;
     bool for_sets = true;
     bool has_ubo = false; // writes a uniform buffer (the only kind we note)
+    std::vector<uint8_t> bears; // per entry: writes samplers the layer may swap (LOD Bias)
+    bool has_tex = false;
+    size_t span = 0;            // bytes of the caller's data the entries read; 0: not known (nothing is swapped)
 };
 struct MemoryInfo { VkDeviceSize size = 0; bool coherent = false; uint8_t* mapped = nullptr; VkDeviceSize map_offset = 0, map_size = 0; };
 struct BufferInfo { VkDeviceSize size = 0; VkDeviceMemory mem = VK_NULL_HANDLE; VkDeviceSize mem_offset = 0; };
@@ -696,7 +777,7 @@ constexpr int kMaxSets = 8;
 constexpr uint64_t kSecondaryTag = 1ull << 63;
 
 struct RecEvent {
-    enum T : uint8_t { Model, Insert, BufCopy, BufUpdate, Exec, Push, Read } t = Model;
+    enum T : uint8_t { Model, Insert, BufCopy, BufUpdate, Exec, Push, Read, Jitter } t = Model; // Jitter: so = the sample, a = viewport widened
     bool y_down = false;          // Model Draw: positive viewport height
     Event ev;                     // Model
     uint32_t a = 0, b = 0;        // Insert: slot; BufUpdate/Push: blob offset, size; Read: index into read_notes
@@ -741,6 +822,69 @@ struct ReadNote {
 };
 enum : uint8_t { kUserPass = 1, kUserCopy = 2, kUserCompute = 3, kUserSecondary = 4, kUserListEnd = 5 };
 
+// ================================================================ the world drawn small: what it keeps
+// DX: native11/provider.cpp "The world drawn small" and native11/world_raster.hpp. The game's own
+// world passes are sent to smaller pictures of the layer's (a "twin" of each picture such a pass draws
+// into) with the game's viewports and scissors scaled. DLSS brings the scene colour back to full size
+// at the DLSS point; every other full-size picture is brought up to date from its twin (a stretch)
+// before anything of the game's can read it. Nothing is ever read back to the CPU.
+enum WorldHold : uint8_t {
+    kHoldNone, kHoldRecordedLists, kHoldSubpasses, kHoldDynamicRendering, kHoldImageless, kHoldOtherSize, kHoldPictureKind, kHoldViewports,
+    kHoldMemory, kHoldInterleaved, kHoldNoWorld, kHoldNoCopy, kHoldDepthStretch, kHoldCount
+};
+constexpr const char* kWorldHoldWhy[kHoldCount] = {
+    "nothing holds it",
+    "a world pass is recorded through secondary command lists",
+    "a world pass has more than one subpass",
+    "the world is drawn with dynamic rendering (not carried over to Vulkan's small pictures yet)",
+    "a world pass names its pictures only when it begins (imageless framebuffer)",
+    "a world pass draws into a picture of another size than the scene",
+    "a world pass draws into a picture that cannot be made small (multisampled, layered, with mip levels, or a format this card cannot stretch)",
+    "a world draw uses a pipeline with fixed viewports or scissors",
+    "the small pictures could not be made (out of memory)",
+    "too many other passes sit between the world's passes",
+    "no world pass was seen",
+    "a world picture has no copy access (it was made before the layer could ask for it)",
+    "this card cannot stretch the scene's depth format (no blit to depth)",
+};
+constexpr uint32_t kWorldRestores = 8; // DX: more full-size catch-ups in a frame than this and drawing small costs what it saves
+struct Twin { // the layer's small copy of one of the game's pictures
+    VkImage game = VK_NULL_HANDLE, image = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    bool depth = false, stencil = false;
+    uint32_t w = 0, h = 0, full_w = 0, full_h = 0, level = 0;
+    VkFilter filter = VK_FILTER_NEAREST;
+    std::unordered_map<uint64_t, VkImageView> views;  // by the game's view (under World::mu)
+    std::atomic<int32_t> layout{VK_IMAGE_LAYOUT_UNDEFINED}; // as last recorded
+    std::atomic<uint64_t> live_frame{~0ull};          // the last frame a pass drew into it
+    VkImageAspectFlags Aspect() const
+    {
+        if (!depth) return VK_IMAGE_ASPECT_COLOR_BIT;
+        return stencil ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+};
+struct World {
+    std::shared_mutex mu; // twins, fbs, old
+    std::unordered_map<uint64_t, std::unique_ptr<Twin>> twins; // by the game's image
+    std::unordered_map<uint64_t, VkFramebuffer> fbs;           // by the game's framebuffer
+    struct Old { uint64_t free_at = 0; std::unique_ptr<Twin> twin; VkFramebuffer fb = VK_NULL_HANDLE; };
+    std::vector<Old> old;
+    // The plan for the frame being recorded, read on any recording thread.
+    std::atomic<uint32_t> live{0};    // the level the world's passes are drawn small for (0: none)
+    std::atomic<uint32_t> prepare{0}; // the level being rehearsed: twins are made and passes judged, nothing is redirected
+    std::atomic<uint64_t> frame{0};
+    // This frame's count, from the recording threads.
+    std::atomic<uint32_t> t_passes{0}, t_small{0}, t_would{0}, t_restores{0}, t_seeds{0}, t_hold{0};
+    // The plan's own books (under Host::mu).
+    uint32_t level = 0, good = 0, bad = 0;
+    bool is_live = false;
+    uint64_t rest_until = 0, rest = 0, small_frames = 0, held_frames = 0;
+    uint8_t why = 0, said_why = 0xff;
+    uint32_t said_level = ~0u;
+    bool said_live = false;
+};
+
 struct CbState {
     DeviceData* dev = nullptr;
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -773,6 +917,30 @@ struct CbState {
     VkPipeline gfx_pipe = VK_NULL_HANDLE, comp_pipe = VK_NULL_HANDLE;
     bool pipe_dynamic_viewport = true;
     float pipe_viewport_h = 1.f, dyn_viewport_h = 1.f;
+    // The game's own viewports and scissors as it last set them, and whether the driver currently
+    // holds ours instead (the frame's jitter, and the scale of a pass drawn small).
+    static constexpr uint32_t kViewports = 8;
+    VkViewport vps[kViewports] = {};
+    VkRect2D scs[kViewports] = {};
+    uint32_t vp_n = 0, sc_n = 0;
+    bool vp_count_call = false, sc_count_call = false; // set with the ...WithCount call
+    bool vp_ours = false, vp_stale = false, vp_jit = false, vp_small = false;
+    bool sc_ours = false, sc_stale = false;
+    uint64_t vp_sample = 0;
+    bool pipe_depth_test = true, pipe_dynamic_scissor = true;
+    uint32_t pass_w = 0, pass_h = 0;    // the size of this pass's pictures
+    uint64_t jitter_noted_frame = ~0ull; // the frame this list last noted its sample for the submit
+    // A pass whose pictures are the layer's small ones (the world drawn small).
+    bool small_pass = false;
+    float small_sx = 1.f, small_sy = 1.f;
+    uint32_t small_w = 0, small_h = 0;
+    uint8_t world_pass = 0; // this pass: 0 not the world's, 1 the world's at full size, 2 the world's and small
+    struct SmallAtt { VkImage game = VK_NULL_HANDLE; Twin* twin = nullptr; VkImageLayout initial = VK_IMAGE_LAYOUT_UNDEFINED, final = VK_IMAGE_LAYOUT_UNDEFINED; };
+    std::vector<SmallAtt> small_atts; // this small pass's pictures
+    struct Dirty { VkImage game = VK_NULL_HANDLE; Twin* twin = nullptr; };
+    std::vector<Dirty> world_dirty;   // full-size pictures of the game's that are behind their twins
+    bool world_would_dirty = false;   // rehearsal: they would be
+    uint32_t vpj_draws = 0, vpj_still = 0;
     SetBind gfx_sets[kMaxSets], comp_sets[kMaxSets];
     std::vector<Id> gfx_ubo_ids[kMaxSets];
     struct PushRange { VkPipelineLayout layout; VkShaderStageFlags stages; uint32_t offset; std::vector<uint8_t> bytes; };
@@ -801,6 +969,21 @@ struct CbState {
         gfx_pipe = comp_pipe = VK_NULL_HANDLE;
         pipe_dynamic_viewport = true;
         pipe_viewport_h = dyn_viewport_h = 1.f;
+        vp_n = sc_n = 0;
+        vp_count_call = sc_count_call = false;
+        vp_ours = vp_stale = vp_jit = vp_small = sc_ours = sc_stale = false;
+        vp_sample = 0;
+        pipe_depth_test = pipe_dynamic_scissor = true;
+        pass_w = pass_h = 0;
+        jitter_noted_frame = ~0ull;
+        small_pass = false;
+        small_sx = small_sy = 1.f;
+        small_w = small_h = 0;
+        world_pass = 0;
+        small_atts.clear();
+        world_dirty.clear();
+        world_would_dirty = false;
+        vpj_draws = vpj_still = 0;
         for (auto& s : gfx_sets) s = SetBind{};
         for (auto& s : comp_sets) s = SetBind{};
         for (auto& v : gfx_ubo_ids) v.clear();
@@ -960,15 +1143,20 @@ struct Host {
     std::unordered_map<uint64_t, std::vector<CopySrc>> copies; // dst buffer -> copies into it (this and last frame)
     std::unordered_map<Id, std::vector<uint8_t>> written;      // camera bytes as we last wrote them (jitter)
     std::unordered_map<Id, std::vector<uint8_t>> unjittered;   // ... and as the game had them
-    bool jitter_tried_this_frame = false, jitter_written_this_frame = false;
+    bool jitter_written_this_frame = false, inj_expanded = false;
+    uint32_t jitter_phase = 0, since_restart = 0, said_positions = 0;
+    bool said_r2 = false;
     bool scene_y_down = true;
     // DLSS slots
     Slot slots[kSlots];
     uint32_t next_slot = 0;
     uint64_t insert_counter = 0;
     std::deque<uint32_t> pending; // recorded insertions not yet submitted (oldest first)
-    double inj_jx = 0, inj_jy = 0; // the jitter actually written into the game's camera this frame
+    double inj_jx = 0, inj_jy = 0; // the jitter the scene's draws really carried this frame (their viewports)
     std::atomic<VkImage> last_scene_color{VK_NULL_HANDLE}, last_scene_depth{VK_NULL_HANDLE};
+    World world;
+    uint32_t res_rw = 0, res_rh = 0; // the size DLSS is given (the small picture's; the full size for DLAA)
+    uint32_t last_rw = 0;
     // The selection, readable without h.mu (vkBeginCommandBuffer runs on every recording thread).
     std::atomic<Id> pub_color{0}, pub_depth{0};
     std::atomic<uint64_t> pub_tag{0};
@@ -1018,7 +1206,7 @@ struct Host {
     // Debug menu: DLAA frames being captured, copied out of the game's command buffer; saved once
     // that command buffer has certainly run (the same wait as for retired pictures).
     struct Captured { VkBuffer in = VK_NULL_HANDLE, out = VK_NULL_HANDLE; VkDeviceMemory in_mem = VK_NULL_HANDLE, out_mem = VK_NULL_HANDLE;
-                      uint32_t w = 0, h = 0; VkFormat in_format = VK_FORMAT_UNDEFINED; uint64_t ready_at = 0; std::filesystem::path stem; std::string meta; };
+                      uint32_t w = 0, h = 0, in_w = 0, in_h = 0; VkFormat in_format = VK_FORMAT_UNDEFINED; uint64_t ready_at = 0; std::filesystem::path stem; std::string meta; };
     std::vector<Captured> captured;
     uint64_t menu_delivered = 0, menu_delivered_frame = 0; // for the menu's status word
     // log
@@ -1266,13 +1454,14 @@ void FreeSizedResources(Host& h)
     h.copy_set = VK_NULL_HANDLE;
     h.input = h.motion = h.output = h.sharp = OwnImage{};
     h.resources_ok = false;
-    h.res_w = h.res_h = 0;
+    h.res_w = h.res_h = h.res_rw = h.res_rh = 0;
     h.res_color_format = VK_FORMAT_UNDEFINED;
 }
 
-bool EnsureSizedResources(Host& h, uint32_t w, uint32_t hgt, VkFormat color_format)
+// `rw` x `rh`: the picture DLSS is given (the small one; the full size for DLAA). `w` x `hgt`: the picture it makes.
+bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hgt, VkFormat color_format)
 {
-    if (h.resources_ok && h.res_w == w && h.res_h == hgt && h.res_color_format == color_format) return true;
+    if (h.resources_ok && h.res_w == w && h.res_h == hgt && h.res_rw == rw && h.res_rh == rh && h.res_color_format == color_format) return true;
     FreeSizedResources(h);
     DeviceData& dd = *h.dev;
     if (!FormatHas(dd, color_format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
@@ -1288,15 +1477,15 @@ bool EnsureSizedResources(Host& h, uint32_t w, uint32_t hgt, VkFormat color_form
         h.SetReason("The scene colour's format cannot be written back by a blit on this GPU.");
         return false;
     }
-    const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!MakeImage(dd, w, hgt, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &h.input) ||
-        !MakeImage(dd, w, hgt, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.motion) ||
-        !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, rw, &h.output)) {
+    const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (!MakeImage(dd, rw, rh, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &h.input) ||
+        !MakeImage(dd, rw, rh, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.motion) ||
+        !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, made, &h.output)) {
         FreeSizedResources(h);
         h.SetReason("Could not create the layer's images for this size.");
         return false;
     }
-    if (h.sharp_ok && !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, rw, &h.sharp)) {
+    if (h.sharp_ok && !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, made, &h.sharp)) {
         h.sharp = OwnImage{};
         Log("sharpening: no room for its picture at %ux%u; this size goes unsharpened. DLAA is not affected.", w, hgt);
     }
@@ -1315,9 +1504,11 @@ bool EnsureSizedResources(Host& h, uint32_t w, uint32_t hgt, VkFormat color_form
     dd.d.UpdateDescriptorSets(dd.device, 3, w2, 0, nullptr);
     h.res_w = w;
     h.res_h = hgt;
+    h.res_rw = rw;
+    h.res_rh = rh;
     h.res_color_format = color_format;
     h.resources_ok = true;
-    Log("resources: %ux%u, colour format %d, motion RG32F, output RGBA16F", w, hgt, static_cast<int>(color_format));
+    Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F", rw, rh, w, hgt, static_cast<int>(color_format));
     return true;
 }
 
@@ -1367,6 +1558,9 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
 }
 
 // ---------------------------------------------------------------- Debug menu: DLAA frames, in and out
+void Stretch(const DeviceDispatch& d, VkCommandBuffer cb, VkImage src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh,
+             VkImageAspectFlags aspect, VkFilter filter);
+void WorldRestoreOne(CbState& cs, VkImage game);
 void Barrier(const DeviceDispatch& d, VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
              std::vector<VkImageMemoryBarrier>* out);
 void Flush(const DeviceDispatch& d, VkCommandBuffer cb, std::vector<VkImageMemoryBarrier>* bs);
@@ -1394,7 +1588,8 @@ bool MakeHostBuffer(DeviceData& dd, VkDeviceSize size, VkBuffer* buf, VkDeviceMe
 
 // Inside the insertion, after DLSS and sharpening: `input` holds what DLAA was given, `result`
 // (in transfer-source layout) what goes back to the game. Under h.mu.
-void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t w, uint32_t hh, VkFormat cfmt, VkImage result, double jx, double jy, uint32_t sharpness)
+void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hh, VkFormat cfmt, VkImage result, double jx, double jy,
+                 uint32_t sharpness, uint32_t level)
 {
     std::lock_guard<std::mutex> l(g_capture.mu);
     if (!g_capture.dlaa_left || NowSeconds() < g_capture.dlaa_at) return;
@@ -1402,7 +1597,7 @@ void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t w, uint32_t hh, VkFormat 
     const DeviceDispatch& d = dd.d;
     const uint32_t in_bpp = na::vkcapture::BytesPerPixel(cfmt);
     Host::Captured c;
-    if (!in_bpp || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * in_bpp, &c.in, &c.in_mem) || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * 8, &c.out, &c.out_mem)) {
+    if (!in_bpp || !MakeHostBuffer(dd, VkDeviceSize(rw) * rh * in_bpp, &c.in, &c.in_mem) || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * 8, &c.out, &c.out_mem)) {
         if (c.in) { d.DestroyBuffer(dd.device, c.in, nullptr); d.FreeMemory(dd.device, c.in_mem, nullptr); }
         g_capture.refused = in_bpp ? "Not enough memory for the capture." : "The scene's picture format is not one the capture can save.";
         g_capture.dlaa_left = 0;
@@ -1414,19 +1609,23 @@ void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t w, uint32_t hh, VkFormat 
     Flush(d, cb, &bs);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {w, hh, 1};
+    region.imageExtent = {rw, rh, 1};
     d.CmdCopyImageToBuffer(cb, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.in, 1, &region);
+    region.imageExtent = {w, hh, 1};
     d.CmdCopyImageToBuffer(cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.out, 1, &region);
     Barrier(d, cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
     Flush(d, cb, &bs);
     c.w = w;
     c.h = hh;
+    c.in_w = rw;
+    c.in_h = rh;
     c.in_format = cfmt;
     c.ready_at = h.frame + kRetireFrames;
     char name[48], meta[200];
     std::snprintf(name, sizeof name, "dlaa-%03u", ++g_capture.dlaa_recorded);
     c.stem = g_capture.dir / name;
-    std::snprintf(meta, sizeof meta, "frame %llu, jitter %.4f %.4f pixels, sharpening %u, DLSS preset %u", static_cast<unsigned long long>(h.frame + 1), jx, jy, sharpness, DlssPresetNow());
+    std::snprintf(meta, sizeof meta, "frame %llu, level %s (%ux%u to %ux%u), jitter %.4f %.4f pixels, sharpening %u, DLSS preset %u",
+                  static_cast<unsigned long long>(h.frame + 1), LevelName(level), rw, rh, w, hh, jx, jy, sharpness, DlssPresetNow(level));
     c.meta = meta;
     h.captured.push_back(std::move(c));
     --g_capture.dlaa_left;
@@ -1443,16 +1642,17 @@ void SaveCaptured(Host& h, bool all)
         const struct { VkDeviceMemory mem; VkFormat format; const char* tail; const char* what; } parts[2] = {
             {it->in_mem, it->in_format, "-in", "What DLAA was given"}, {it->out_mem, VK_FORMAT_R16G16B16A16_SFLOAT, "-out", "What went back to the game (after sharpening)"}};
         for (const auto& part : parts) {
+            const bool in = part.mem == it->in_mem;
             void* mapped = nullptr;
             if (d.MapMemory(dd.device, part.mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) continue;
             na::vkcapture::Job job;
             job.stem = it->stem;
             job.stem += part.tail;
-            job.w = it->w;
-            job.h = it->h;
+            job.w = in ? it->in_w : it->w;
+            job.h = in ? it->in_h : it->h;
             job.format = part.format;
             job.meta = std::string(part.what) + "; " + it->meta;
-            const size_t bytes = static_cast<size_t>(it->w) * it->h * na::vkcapture::BytesPerPixel(part.format);
+            const size_t bytes = static_cast<size_t>(job.w) * job.h * na::vkcapture::BytesPerPixel(part.format);
             job.bytes.assign(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + bytes);
             d.UnmapMemory(dd.device, part.mem);
             na::vkcapture::Writer::Get().Add(std::move(job));
@@ -1550,87 +1750,6 @@ bool CameraNow(Host& h, CameraPick* out)
     return false;
 }
 
-// Can the learned camera block be rewritten from the CPU (mapped, or copied from mapped memory)? Under h.mu.
-bool CameraWritable(Host& h)
-{
-    const Selection& s = h.model.Current();
-    if (!s.camera_cb || !h.camera.found) return false;
-    std::shared_lock<std::shared_mutex> l(g_obj_mu);
-    auto it = g_ubo_ids.find(s.camera_cb);
-    if (it == g_ubo_ids.end()) return false; // push constants / inline updates: not rewritten (see docs)
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkDeviceSize mo = 0;
-    return HostBytes(h, it->second.buffer, it->second.offset, std::min<VkDeviceSize>(it->second.range, kMaxCamBytes), &mem, &mo) != nullptr;
-}
-
-// The jitter the next DLSS insertion will be recorded with (used when the scene
-// is submitted before that insertion is recorded). Under h.mu.
-Slot NextSlot(Host& h, bool y_down)
-{
-    Slot s;
-    const Selection& sel = h.model.Current();
-    s.w = sel.color_info.width;
-    s.h = sel.color_info.height;
-    s.y_down = y_down;
-    const auto js = JitterNow(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
-    s.jx = js.x_pixels;
-    s.jy = js.y_pixels;
-    s.jittered = true;
-    return s;
-}
-
-// Jitter: rewrites the main camera's ViewProjection (and inverse) in the game's
-// mapped memory at submit, before the GPU can read it. Under h.mu.
-void InjectJitter(Host& h, const Slot& slot)
-{
-    const Selection& s = h.model.Current();
-    if (!s.camera_cb || !h.camera.found || !slot.jittered || !slot.w || !slot.h) return;
-    std::shared_lock<std::shared_mutex> l(g_obj_mu);
-    auto it = g_ubo_ids.find(s.camera_cb);
-    if (it == g_ubo_ids.end()) return; // push constants / inline updates: not rewritten (see docs)
-    const VkDeviceSize n = std::min<VkDeviceSize>(it->second.range, kMaxCamBytes);
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkDeviceSize mo = 0;
-    uint8_t* p = HostBytes(h, it->second.buffer, it->second.offset, n, &mem, &mo);
-    if (!p) return;
-    std::vector<uint8_t> now(p, p + n);
-    // The game did not rewrite the block since our last write: start from its own bytes.
-    auto wt = h.written.find(s.camera_cb);
-    if (wt != h.written.end() && wt->second == now) now = h.unjittered[s.camera_cb];
-    CameraPick cam;
-    if (!na::native11::CheckLearned(now, h.camera, &cam)) return;
-    na::camera::VpGeometry geo{};
-    if (!na::camera::DecomposeViewProjection(cam.vp, geo)) return;
-    const double aspect = geo.sy / geo.sx, screen = double(slot.w) / slot.h;
-    if (std::fabs(aspect - screen) > 0.01 * screen) return; // not the main camera
-    // jitter_projection works in D3D's +Y-up clip space; Vulkan's own is +Y down.
-    const neural_alias::JitterSample js{slot.jx, slot.y_down ? -slot.jy : slot.jy};
-    const auto jittered = neural_alias::jitter_projection(cam.vp, js, slot.w, slot.h);
-    na::camera::Matrix inv{};
-    if (!na::camera::Invert(jittered, inv)) return;
-    std::vector<uint8_t> out = now;
-    na::native11::StoreMatrix(out.data(), out.size(), cam.offset, cam.layout, jittered);
-    const int64_t io = static_cast<int64_t>(cam.offset) + cam.inverse_delta;
-    if (io >= 0) na::native11::StoreMatrix(out.data(), out.size(), static_cast<uint64_t>(io), cam.layout, inv);
-    std::memcpy(p, out.data(), out.size());
-    auto mt = g_mems.find(H(mem));
-    if (mt != g_mems.end() && !mt->second.coherent) {
-        const VkDeviceSize atom = std::max<VkDeviceSize>(1, h.dev->props.limits.nonCoherentAtomSize);
-        VkDeviceSize start = (mo / atom) * atom, end = ((mo + n + atom - 1) / atom) * atom;
-        start = std::max(start, mt->second.map_offset);
-        end = std::min(end, mt->second.map_offset + mt->second.map_size);
-        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, mem, start, end - start};
-        if (mt->second.map_offset + mt->second.map_size == mt->second.size && end == mt->second.size) r.size = VK_WHOLE_SIZE;
-        h.dev->d.FlushMappedMemoryRanges(h.dev->device, 1, &r);
-    }
-    h.unjittered[s.camera_cb] = std::move(now);
-    h.written[s.camera_cb] = std::move(out);
-    h.jitter_written_this_frame = true;
-    h.inj_jx = slot.jx;
-    h.inj_jy = slot.jy;
-    ++h.stats.jitter_writes;
-}
-
 // ---------------------------------------------------------------- recording DLSS into the game's command buffer
 void Barrier(const DeviceDispatch& d, VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
              std::vector<VkImageMemoryBarrier>* out)
@@ -1723,8 +1842,28 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         return false;
     }
     if (!h.camera_known) { ++h.stats.no_camera; h.SetReason("No camera matrix (with its inverse) was found in the scene's uniform buffers or push constants yet."); return false; }
-    if (!InitResources(h) || !EnsureSizedResources(h, w, hh, cfmt)) { ++h.stats.failed; return false; }
-    const VkDescriptorSet dset = DepthSetFor(h, depth, dfmt);
+    // The world drawn small this frame: DLSS is given the layer's small colour and depth and makes the
+    // full-size picture, which goes into the game's own colour as before.
+    Twin* tc = nullptr;
+    Twin* td = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> wl(h.world.mu);
+        const uint64_t now = h.world.frame.load(std::memory_order_relaxed);
+        auto ct = h.world.twins.find(H(color));
+        auto dt = h.world.twins.find(H(depth));
+        if (ct != h.world.twins.end() && ct->second->live_frame.load(std::memory_order_relaxed) == now) tc = ct->second.get();
+        if (dt != h.world.twins.end() && dt->second->live_frame.load(std::memory_order_relaxed) == now) td = dt->second.get();
+    }
+    if (tc && !td) { // the colour is small but the depth is not: the picture is first brought to full size, then treated as ever
+        WorldRestoreOne(cs, color);
+        tc = nullptr;
+    }
+    const bool smaller = tc && td;
+    const uint32_t rw = smaller ? tc->w : w, rh = smaller ? tc->h : hh, level = smaller ? tc->level : 0;
+    if (!InitResources(h) || !EnsureSizedResources(h, rw, rh, w, hh, cfmt)) { ++h.stats.failed; return false; }
+    const VkImage dimg = smaller ? td->image : depth;
+    const VkImageLayout dlayout = smaller ? static_cast<VkImageLayout>(td->layout.load()) : depth_layout;
+    const VkDescriptorSet dset = DepthSetFor(h, dimg, dfmt);
     if (!dset) { ++h.stats.refused; h.SetReason("Could not bind the scene depth for camera motion."); return false; }
     const bool copy_test = Cfg().copy_test != 0;
     if (!copy_test && !h.dlss_ok) {
@@ -1737,8 +1876,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     Slot& slot = h.slots[si];
     slot = Slot{};
     slot.frame = h.frame;
-    slot.w = w;
-    slot.h = hh;
+    slot.w = rw;
+    slot.h = rh;
     slot.y_down = h.scene_y_down;
     // Jitter only when it can really be written into the scene's camera: DLSS must
     // never be told a jitter the picture does not have.
@@ -1747,11 +1886,12 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     // game's picture is its own, bit for bit.
     const bool off = !g_user_on.load(std::memory_order_relaxed);
     slot.off = off;
-    const bool jitter = !off && Cfg().jitter && h.camera_known && CameraWritable(h);
-    if (jitter) {
-        const auto js = JitterNow(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
-        slot.jx = js.x_pixels;
-        slot.jy = js.y_pixels;
+    // The sample is the one this frame's scene draws carried through their viewports (SyncViewports).
+    if (!off && g_vpj_applied_frame.load(std::memory_order_acquire) == g_vpj_frame.load(std::memory_order_relaxed)) {
+        float jx = 0, jy = 0;
+        UnpackSample(g_vpj_sample.load(std::memory_order_relaxed), &jx, &jy);
+        slot.jx = jx;
+        slot.jy = jy;
         slot.jittered = true;
     }
     ++h.insert_counter;
@@ -1759,8 +1899,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         SlotParams p{};
         const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
         std::memcpy(p.reproject, id, sizeof(id));
-        p.size[0] = w;
-        p.size[1] = hh;
+        p.size[0] = rw;
+        p.size[1] = rh;
         std::memcpy(h.ring_ptr + si * kSlotStride, &p, sizeof(p)); // zero motion until the submit fills it
     }
     h.pending.push_back(si);
@@ -1780,25 +1920,30 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     // ---- commands
     const VkImageAspectFlags daspect = VK_IMAGE_ASPECT_DEPTH_BIT | (depth_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     std::vector<VkImageMemoryBarrier> bs;
+    const VkImageLayout tclayout = smaller ? static_cast<VkImageLayout>(tc->layout.load()) : VK_IMAGE_LAYOUT_UNDEFINED;
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, color_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
-    if (depth_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        Barrier(d, cs.cb, depth, daspect, depth_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    if (smaller) Barrier(d, cs.cb, tc->image, VK_IMAGE_ASPECT_COLOR_BIT, tclayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    if (dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        Barrier(d, cs.cb, dimg, daspect, dlayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
     Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Barrier(d, cs.cb, h.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
     Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
     Flush(d, cs.cb, &bs);
     VkImageCopy cp{};
     cp.srcSubresource = cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.extent = {rw, rh, 1};
+    d.CmdCopyImage(cs.cb, smaller ? tc->image : color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     cp.extent = {w, hh, 1};
-    d.CmdCopyImage(cs.cb, color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
     Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    if (smaller && tclayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        Barrier(d, cs.cb, tc->image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tclayout, &bs);
     Flush(d, cs.cb, &bs);
 
     // Camera motion.
     d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.motion_pipe);
     const uint32_t dyn = si * kSlotStride;
     d.CmdBindDescriptorSets(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.motion_pl, 0, 1, &dset, 1, &dyn);
-    d.CmdDispatch(cs.cb, (w + 7) / 8, (hh + 7) / 8, 1);
+    d.CmdDispatch(cs.cb, (rw + 7) / 8, (rh + 7) / 8, 1);
     ++h.stats.motion_dispatches;
     Barrier(d, cs.cb, h.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
@@ -1807,16 +1952,24 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     if (copy_test) {
         d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.copy_pipe);
         d.CmdBindDescriptorSets(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.copy_pl, 0, 1, &h.copy_set, 0, nullptr);
-        const uint32_t pc[3] = {w, hh, Cfg().copy_test};
+        const uint32_t pc[3] = {w, hh, Cfg().copy_test}; // the stand-in reads the picture it is given by position 0..1, so a small one is stretched
         d.CmdPushConstants(cs.cb, h.copy_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
         d.CmdDispatch(cs.cb, (w + 7) / 8, (hh + 7) / 8, 1);
     } else {
         na::bridge::FrameRecord rec;
         rec.source_frame = h.frame;
-        rec.render_w = rec.output_w = w;
-        rec.render_h = rec.output_h = hh;
-        rec.mode = static_cast<uint32_t>(na::bridge::Mode::DLAA);
-        rec.preset = DlssPresetNow();
+        rec.render_w = rw;
+        rec.render_h = rh;
+        rec.output_w = w;
+        rec.output_h = hh;
+        rec.mode = static_cast<uint32_t>(level == 1 ? na::bridge::Mode::Quality : level == 3 ? na::bridge::Mode::Balanced
+                                         : level == 2 ? na::bridge::Mode::Performance : na::bridge::Mode::DLAA);
+        rec.preset = DlssPresetNow(level);
+        if (h.last_rw != rw) { // another size: DLSS starts over (DX: a level change begins a new history)
+            if (h.last_rw) Log("dlss: the picture it is given is now %ux%u (%s); a new history starts on this frame", rw, rh, LevelName(level));
+            h.last_rw = rw;
+            h.reset_pending = true;
+        }
         if (h.preset_used != rec.preset) { // a new model starts without the old one's history
             if (h.preset_used) Log("dlss: model changed to preset %u; DLSS is made again with it on this frame, no restart", rec.preset);
             h.preset_used = rec.preset;
@@ -1829,16 +1982,17 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         if (h.camera.reversed) rec.flags |= na::bridge::kDepthInverted;
         if (h.reset_pending) rec.flags |= na::bridge::kReset;
         na::vk::DlssResources r;
-        r.color = {h.input.image, h.input.view, cfmt, w, hh, VK_IMAGE_ASPECT_COLOR_BIT};
-        r.depth = {depth, h.depth_sets[H(depth)].view, dfmt, w, hh, VK_IMAGE_ASPECT_DEPTH_BIT};
-        r.motion = {h.motion.image, h.motion.view, VK_FORMAT_R32G32_SFLOAT, w, hh, VK_IMAGE_ASPECT_COLOR_BIT};
+        r.color = {h.input.image, h.input.view, cfmt, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
+        r.depth = {dimg, h.depth_sets[H(dimg)].view, dfmt, rw, rh, VK_IMAGE_ASPECT_DEPTH_BIT};
+        r.motion = {h.motion.image, h.motion.view, VK_FORMAT_R32G32_SFLOAT, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
         r.output = {h.output.image, h.output.view, VK_FORMAT_R16G16B16A16_SFLOAT, w, hh, VK_IMAGE_ASPECT_COLOR_BIT};
-        if (const char* why = h.dlss.Evaluate(cs.cb, r, rec, na::bridge::SessionLimits{w, hh, w, hh})) {
+        if (const char* why = h.dlss.Evaluate(cs.cb, r, rec, na::bridge::SessionLimits{rw, rh, w, hh})) {
             ++h.stats.failed;
             h.SetReason(why);
             ok = false;
         }
     }
+    h.since_restart = h.reset_pending ? 0u : h.since_restart + 1u;
     h.reset_pending = false;
 
     // NeuralAlias Sharpening, on the picture DLSS made: the DX11/DX12 pass with the same numbers
@@ -1846,7 +2000,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     VkImage result = h.output.image;
     const uint32_t percent = (std::min)(g_sharpness.load(std::memory_order_relaxed), 100u);
     const uint32_t strength = na::settings::SharpenStrength(percent);
-    const VkDescriptorSet sharp_set = h.depth_sets[H(depth)].sharp_set;
+    const VkDescriptorSet sharp_set = h.depth_sets[H(dimg)].sharp_set;
     const bool sharpen = ok && strength && h.sharp_ok && h.sharp.image && sharp_set && Cfg().copy_test != 3; // 3: a test reads raw motion values
     if (h.sharp_logged != percent) {
         h.sharp_logged = percent;
@@ -1865,7 +2019,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         const bool unorm = !IsFloatFormat(cfmt);
         float max_output = 65504.0f; // the sharpened picture is RGBA16F
         if (cfmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) max_output = 64512.0f;
-        uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, w, hh, 0, unorm ? 1u : 0u, 0, 0};
+        uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, rw, rh, 0, unorm ? 1u : 0u, 0, 0};
         std::memcpy(&constants[0], &max_output, sizeof(max_output));
         std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
         std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
@@ -1888,7 +2042,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     else Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
-    if (ok) CaptureDlaa(h, cs.cb, w, hh, cfmt, result, slot.jx, slot.jy, sharpen ? percent : 0);
+    if (ok) CaptureDlaa(h, cs.cb, rw, rh, w, hh, cfmt, result, slot.jx, slot.jy, sharpen ? percent : 0, level);
     if (ok) {
         if (cfmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             d.CmdCopyImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -1899,14 +2053,26 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
             d.CmdBlitImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                            VK_FILTER_NEAREST);
         }
-    } else {
+    } else if (!smaller) {
         // Nothing to write: the colour goes back unchanged (copy of itself from input).
         d.CmdCopyImage(cs.cb, h.input.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    } else {
+        // Nothing from DLSS: the small picture is stretched to full size, so the game still shows this frame.
+        Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+        Flush(d, cs.cb, &bs);
+        Stretch(d, cs.cb, h.input.image, rw, rh, color, w, hh, VK_IMAGE_ASPECT_COLOR_BIT, tc->filter);
     }
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, color_layout, &bs);
-    if (depth_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-        Barrier(d, cs.cb, depth, daspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth_layout, &bs);
+    if (dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        Barrier(d, cs.cb, dimg, daspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dlayout, &bs);
     Flush(d, cs.cb, &bs);
+    if (smaller) { // the game's full-size colour now holds this frame: it no longer waits for its twin
+        for (auto it = cs.world_dirty.begin(); it != cs.world_dirty.end(); ++it)
+            if (it->game == color) { cs.world_dirty.erase(it); break; }
+        ++h.stats.upscaled;
+    }
+    h.stats.render_w = rw;
+    h.stats.render_h = rh;
 
     // The game's compute bindings and push constants, as they were.
     if (cs.comp_pipe) d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs.comp_pipe);
@@ -2028,6 +2194,16 @@ void OnCopyRead(CbState& cs, VkImage img, VkImageLayout layout, uint64_t dst, bo
     if (!waiting) OnRead(cs, img, layout, 3);
     ResolveReads(cs, kUserCopy, dst, dst_is_image ? dst_cls : 1);
 }
+void WorldInterrupt(CbState& cs);
+void WorldFullWrite(Host& h, VkImage game);
+// Any copy, blit, resolve or clear of the game's outside a pass: its pictures are brought up to date
+// first, and a picture written at full size is no longer the one its twin holds.
+void WorldOnTransfer(CbState& cs, VkImage written)
+{
+    if (!cs.world_dirty.empty() || cs.world_would_dirty) WorldInterrupt(cs);
+    if (written)
+        if (Host* h = HostOf(cs.dev)) WorldFullWrite(*h, written);
+}
 
 bool IsReadLayout(VkImageLayout l)
 {
@@ -2070,8 +2246,8 @@ void LoadSubpass(CbState& cs)
     };
     cs.rt_img = img_of(sub.color0);
     cs.depth_img = img_of(sub.depth);
-    if (const ImageInfo* i = cs.rt_img ? ImageOf(cs.rt_img) : nullptr) cs.rt_cls = i->cls;
-    if (const ImageInfo* i = cs.depth_img ? ImageOf(cs.depth_img) : nullptr) cs.depth_cls = i->cls;
+    if (const ImageInfo* i = cs.rt_img ? ImageOf(cs.rt_img) : nullptr) { cs.rt_cls = i->cls; cs.pass_w = i->w; cs.pass_h = i->h; }
+    if (const ImageInfo* i = cs.depth_img ? ImageOf(cs.depth_img) : nullptr) { cs.depth_cls = i->cls; cs.pass_w = i->w; cs.pass_h = i->h; }
 }
 
 void BeginPassCommon(CbState& cs, VkRenderPass rp, VkFramebuffer fb, const void* pnext)
@@ -2145,8 +2321,509 @@ void EndPassCommon(CbState& cs)
         if (IsReadLayout(f.second)) OnRead(cs, f.first, f.second, 2);
 }
 
+// ================================================================ the world drawn small: recording
+void WorldNoteHold(World& w, uint8_t why)
+{
+    uint32_t none = 0;
+    w.t_hold.compare_exchange_strong(none, why, std::memory_order_relaxed);
+}
+
+// One picture stretched (or made small) onto another: source in TRANSFER_SRC, destination in TRANSFER_DST.
+void Stretch(const DeviceDispatch& d, VkCommandBuffer cb, VkImage src, uint32_t sw, uint32_t sh, VkImage dst, uint32_t dw, uint32_t dh,
+             VkImageAspectFlags aspect, VkFilter filter)
+{
+    VkImageBlit bl{};
+    bl.srcSubresource = bl.dstSubresource = {aspect, 0, 0, 1};
+    bl.srcOffsets[1] = {static_cast<int32_t>(sw), static_cast<int32_t>(sh), 1};
+    bl.dstOffsets[1] = {static_cast<int32_t>(dw), static_cast<int32_t>(dh), 1};
+    d.CmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, filter);
+}
+
+// Brings one full-size picture of the game's up to date from its twin (DX: WorldRaster::Restore). The
+// game's picture is in the layout the game last gave it; both pictures go back to their layouts.
+void WorldRestoreEntry(CbState& cs, const CbState::Dirty& e)
+{
+    const DeviceDispatch& d = cs.dev->d;
+    VkImageLayout gl = VK_IMAGE_LAYOUT_UNDEFINED;
+    {
+        std::shared_lock<std::shared_mutex> l(g_obj_mu);
+        const ImageInfo* ii = ImageOf(e.game);
+        if (!ii) return; // the game destroyed it
+        gl = static_cast<VkImageLayout>(ii->layout.load());
+    }
+    Twin& t = *e.twin;
+    const VkImageLayout tl = static_cast<VkImageLayout>(t.layout.load());
+    const VkImageAspectFlags a = t.Aspect();
+    std::vector<VkImageMemoryBarrier> bs;
+    Barrier(d, cs.cb, e.game, a, gl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
+    Barrier(d, cs.cb, t.image, a, tl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    Flush(d, cs.cb, &bs);
+    Stretch(d, cs.cb, t.image, t.w, t.h, e.game, t.full_w, t.full_h, a, t.filter);
+    // A picture the game left without a layout stays where the copy put it: the game gives it one before it uses it.
+    if (gl != VK_IMAGE_LAYOUT_UNDEFINED && gl != VK_IMAGE_LAYOUT_PREINITIALIZED)
+        Barrier(d, cs.cb, e.game, a, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, gl, &bs);
+    Barrier(d, cs.cb, t.image, a, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tl, &bs);
+    Flush(d, cs.cb, &bs);
+}
+void WorldRestoreAll(CbState& cs)
+{
+    if (cs.world_dirty.empty()) return;
+    for (const auto& e : cs.world_dirty) WorldRestoreEntry(cs, e);
+    cs.world_dirty.clear();
+    if (Host* h = HostOf(cs.dev)) h->world.t_restores.fetch_add(1, std::memory_order_relaxed);
+}
+void WorldRestoreOne(CbState& cs, VkImage game)
+{
+    for (auto it = cs.world_dirty.begin(); it != cs.world_dirty.end(); ++it)
+        if (it->game == game) {
+            WorldRestoreEntry(cs, *it);
+            cs.world_dirty.erase(it);
+            if (Host* h = HostOf(cs.dev)) h->world.t_restores.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+}
+// Something that is not a small world pass comes next (another pass, a compute dispatch, a copy, the
+// end of the list): it may read any of the game's pictures, so they are brought up to date first
+// (DX: FinishWorld). Never inside a render pass.
+void WorldInterrupt(CbState& cs)
+{
+    if (cs.world_would_dirty) { // rehearsal: this is where a catch-up would be
+        cs.world_would_dirty = false;
+        if (Host* h = HostOf(cs.dev)) h->world.t_restores.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!cs.world_dirty.empty() && !cs.in_pass) WorldRestoreAll(cs);
+}
+// The game writes one of its pictures at full size (a pass kept at full size, a clear, a copy into it):
+// its twin no longer holds the newest picture and is filled again before its next use.
+void WorldFullWrite(Host& h, VkImage game)
+{
+    World& w = h.world;
+    std::shared_lock<std::shared_mutex> l(w.mu);
+    if (w.twins.empty()) return;
+    auto it = w.twins.find(H(game));
+    if (it != w.twins.end()) it->second->live_frame.store(~0ull, std::memory_order_relaxed);
+}
+
+void DestroyTwin(DeviceData& dd, Twin& t)
+{
+    for (auto& kv : t.views) dd.d.DestroyImageView(dd.device, kv.second, nullptr);
+    t.views.clear();
+    if (t.image) dd.d.DestroyImage(dd.device, t.image, nullptr);
+    if (t.mem) dd.d.FreeMemory(dd.device, t.mem, nullptr);
+    t.image = VK_NULL_HANDLE;
+    t.mem = VK_NULL_HANDLE;
+}
+
+// The twin of one of the game's pictures for this level, made on first need. Null: it cannot be had (*why says).
+Twin* TwinFor(DeviceData& dd, World& w, VkImage game, uint32_t level, uint8_t* why)
+{
+    {
+        std::shared_lock<std::shared_mutex> l(w.mu);
+        auto it = w.twins.find(H(game));
+        if (it != w.twins.end() && it->second->level == level) return it->second.get();
+    }
+    auto t = std::make_unique<Twin>();
+    VkImageUsageFlags usage = 0;
+    VkImageCreateFlags flags = 0;
+    {
+        std::shared_lock<std::shared_mutex> l(g_obj_mu);
+        const ImageInfo* ii = ImageOf(game);
+        if (!ii || ii->samples != VK_SAMPLE_COUNT_1_BIT || ii->mips != 1 || ii->layers != 1) { *why = kHoldPictureKind; return nullptr; }
+        t->format = ii->format;
+        t->full_w = ii->w;
+        t->full_h = ii->h;
+        t->depth = ii->depth;
+        t->stencil = ii->stencil;
+        usage = ii->usage;
+        flags = ii->flags;
+    }
+    const VkImageUsageFlags copies = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if ((usage & copies) != copies) { // made before the layer could ask for copy access, or the card refused it
+        *why = kHoldNoCopy;
+        return nullptr;
+    }
+    if (!FormatHas(dd, t->format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        *why = t->depth ? kHoldDepthStretch : kHoldPictureKind;
+        return nullptr;
+    }
+    const float scale = LevelScale(level);
+    t->game = game;
+    t->level = level;
+    t->w = (std::max)(1u, static_cast<uint32_t>(static_cast<float>(t->full_w) * scale + 0.5f));
+    t->h = (std::max)(1u, static_cast<uint32_t>(static_cast<float>(t->full_h) * scale + 0.5f));
+    t->filter = !t->depth && FormatHas(dd, t->format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.flags = flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = t->format;
+    ci.extent = {t->w, t->h, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_STORAGE_BIT)) |
+               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    const DeviceDispatch& d = dd.d;
+    bool ok = d.CreateImage(dd.device, &ci, nullptr, &t->image) == VK_SUCCESS;
+    if (ok) {
+        VkMemoryRequirements req{};
+        d.GetImageMemoryRequirements(dd.device, t->image, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = FindMemoryType(dd, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (ai.memoryTypeIndex == ~0u) ai.memoryTypeIndex = FindMemoryType(dd, req.memoryTypeBits, 0);
+        ok = ai.memoryTypeIndex != ~0u && d.AllocateMemory(dd.device, &ai, nullptr, &t->mem) == VK_SUCCESS &&
+             d.BindImageMemory(dd.device, t->image, t->mem, 0) == VK_SUCCESS;
+    }
+    if (!ok) {
+        DestroyTwin(dd, *t);
+        *why = kHoldMemory;
+        return nullptr;
+    }
+    std::unique_lock<std::shared_mutex> l(w.mu);
+    auto& slot = w.twins[H(game)];
+    if (slot && slot->level == level) { // another recording thread made it meanwhile
+        DestroyTwin(dd, *t);
+        return slot.get();
+    }
+    if (slot) {
+        World::Old o;
+        o.free_at = w.frame.load(std::memory_order_relaxed) + kRetireFrames;
+        o.twin = std::move(slot);
+        w.old.push_back(std::move(o));
+    }
+    slot = std::move(t);
+    return slot.get();
+}
+
+// The twin's view that stands in for one of the game's views of the full-size picture.
+VkImageView TwinView(DeviceData& dd, World& w, Twin& t, VkImageView game_view)
+{
+    {
+        std::shared_lock<std::shared_mutex> l(w.mu);
+        auto it = t.views.find(H(game_view));
+        if (it != t.views.end()) return it->second;
+    }
+    ViewInfo vi;
+    {
+        std::shared_lock<std::shared_mutex> l(g_obj_mu);
+        auto it = g_views.find(H(game_view));
+        if (it == g_views.end()) return VK_NULL_HANDLE;
+        vi = it->second;
+    }
+    if (vi.type != VK_IMAGE_VIEW_TYPE_2D || vi.range.baseMipLevel != 0 || vi.range.baseArrayLayer != 0) return VK_NULL_HANDLE;
+    VkImageViewCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ci.image = t.image;
+    ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ci.format = vi.format;
+    ci.components = vi.components;
+    ci.subresourceRange = {vi.range.aspectMask, 0, 1, 0, 1};
+    VkImageView v = VK_NULL_HANDLE;
+    if (dd.d.CreateImageView(dd.device, &ci, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    std::unique_lock<std::shared_mutex> l(w.mu);
+    auto ins = t.views.emplace(H(game_view), v);
+    if (!ins.second) dd.d.DestroyImageView(dd.device, v, nullptr);
+    return ins.first->second;
+}
+
+// A classic render pass of the game's begins (after BeginPassCommon, before the call goes down).
+// True: `*out` is the pass to begin in its place, on the small pictures.
+bool WorldBeginPass(CbState& cs, const VkRenderPassBeginInfo* bi, bool inline_contents, VkRenderPassBeginInfo* out)
+{
+    cs.world_pass = 0;
+    Host* h = HostOf(cs.dev);
+    if (!h) return false;
+    World& w = h->world;
+    const uint32_t live = w.live.load(std::memory_order_relaxed);
+    const uint32_t level = live ? live : w.prepare.load(std::memory_order_relaxed);
+    const bool world = level && !cs.secondary &&
+                       ((cs.sel_depth && cs.depth_cls == cs.sel_depth) || (cs.sel_color && cs.rt_cls == cs.sel_color));
+    if (!world) {
+        WorldInterrupt(cs);
+        if (level)
+            for (VkImageView v : cs.fb_views) {
+                VkImage img = VK_NULL_HANDLE;
+                {
+                    std::shared_lock<std::shared_mutex> l(g_obj_mu);
+                    img = ImageOfView(v);
+                }
+                if (img) WorldFullWrite(*h, img);
+            }
+        return false;
+    }
+    cs.world_pass = 1;
+    w.t_passes.fetch_add(1, std::memory_order_relaxed);
+    uint8_t why = kHoldNone;
+    std::vector<RenderPassInfo::Att> atts;
+    std::vector<VkImage> images;
+    size_t subs = 0;
+    bool imageless = false;
+    uint32_t fb_w = 0, fb_h = 0, fb_layers = 1;
+    {
+        std::shared_lock<std::shared_mutex> l(g_obj_mu);
+        auto pt = g_passes.find(H(bi->renderPass));
+        auto ft = g_fbs.find(H(bi->framebuffer));
+        if (pt != g_passes.end()) { atts = pt->second.atts; subs = pt->second.subs.size(); }
+        if (ft != g_fbs.end()) { imageless = ft->second.imageless; fb_w = ft->second.w; fb_h = ft->second.h; fb_layers = ft->second.layers; }
+        for (VkImageView v : cs.fb_views) {
+            const VkImage img = ImageOfView(v);
+            const ImageInfo* ii = img ? ImageOf(img) : nullptr;
+            if (!ii || ii->w != cs.pass_w || ii->h != cs.pass_h) why = kHoldOtherSize;
+            images.push_back(img);
+        }
+    }
+    if (!inline_contents) why = kHoldRecordedLists;
+    else if (subs != 1) why = kHoldSubpasses;
+    else if (imageless) why = kHoldImageless;
+    else if (fb_layers != 1 || atts.size() != cs.fb_views.size() || cs.fb_views.empty()) why = kHoldPictureKind;
+    else if (fb_w != cs.pass_w || fb_h != cs.pass_h) why = kHoldOtherSize;
+    std::vector<Twin*> twins;
+    std::vector<VkImageView> views;
+    for (size_t i = 0; !why && i < images.size(); ++i) {
+        Twin* t = TwinFor(*cs.dev, w, images[i], level, &why);
+        const VkImageView v = t ? TwinView(*cs.dev, w, *t, cs.fb_views[i]) : VK_NULL_HANDLE;
+        if (t && !v) why = kHoldPictureKind;
+        twins.push_back(t);
+        views.push_back(v);
+    }
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!why) {
+        {
+            std::shared_lock<std::shared_mutex> l(w.mu);
+            auto it = w.fbs.find(H(bi->framebuffer));
+            if (it != w.fbs.end()) fb = it->second;
+        }
+        if (!fb) {
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fi.renderPass = bi->renderPass;
+            fi.attachmentCount = static_cast<uint32_t>(views.size());
+            fi.pAttachments = views.data();
+            fi.width = twins[0]->w;
+            fi.height = twins[0]->h;
+            fi.layers = 1;
+            if (cs.dev->d.CreateFramebuffer(cs.dev->device, &fi, nullptr, &fb) != VK_SUCCESS) { fb = VK_NULL_HANDLE; why = kHoldMemory; }
+            else {
+                std::unique_lock<std::shared_mutex> l(w.mu);
+                auto ins = w.fbs.emplace(H(bi->framebuffer), fb);
+                if (!ins.second) { cs.dev->d.DestroyFramebuffer(cs.dev->device, fb, nullptr); fb = ins.first->second; }
+            }
+        }
+    }
+    if (why || !live) {
+        if (why) WorldNoteHold(w, why);
+        else w.t_would.fetch_add(1, std::memory_order_relaxed);
+        if (why || !live) {
+            if (why) WorldInterrupt(cs);
+            if (!why) cs.world_would_dirty = true;
+            else
+                for (VkImage img : images)
+                    if (img) WorldFullWrite(*h, img);
+        }
+        return false;
+    }
+    // Live: every picture of the pass is its twin.
+    const DeviceDispatch& d = cs.dev->d;
+    const uint64_t now = w.frame.load(std::memory_order_relaxed);
+    std::vector<VkImageMemoryBarrier> bs;
+    cs.small_atts.clear();
+    for (size_t i = 0; i < twins.size(); ++i) {
+        Twin& t = *twins[i];
+        const RenderPassInfo::Att& att = atts[i];
+        const VkImageAspectFlags a = t.Aspect();
+        const bool live_now = t.live_frame.load(std::memory_order_relaxed) == now;
+        const bool loads = att.load == VK_ATTACHMENT_LOAD_OP_LOAD || (t.stencil && att.stencil_load == VK_ATTACHMENT_LOAD_OP_LOAD);
+        if (loads && !live_now && att.initial_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            // The pass carries on from what the game's full-size picture holds: the twin is filled from it (DX: Seed).
+            Barrier(d, cs.cb, images[i], a, att.initial_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+            Barrier(d, cs.cb, t.image, a, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
+            Flush(d, cs.cb, &bs);
+            Stretch(d, cs.cb, images[i], t.full_w, t.full_h, t.image, t.w, t.h, a, t.filter);
+            Barrier(d, cs.cb, images[i], a, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, att.initial_layout, &bs);
+            Barrier(d, cs.cb, t.image, a, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, att.initial_layout, &bs);
+            w.t_seeds.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            const VkImageLayout from = live_now ? static_cast<VkImageLayout>(t.layout.load()) : VK_IMAGE_LAYOUT_UNDEFINED;
+            if (att.initial_layout != VK_IMAGE_LAYOUT_UNDEFINED && from != att.initial_layout)
+                Barrier(d, cs.cb, t.image, a, from, att.initial_layout, &bs);
+        }
+        CbState::SmallAtt sa;
+        sa.game = images[i];
+        sa.twin = &t;
+        sa.initial = att.initial_layout;
+        sa.final = att.final_layout;
+        cs.small_atts.push_back(sa);
+    }
+    Flush(d, cs.cb, &bs);
+    cs.small_w = twins[0]->w;
+    cs.small_h = twins[0]->h;
+    cs.small_sx = static_cast<float>(cs.small_w) / static_cast<float>(cs.pass_w);
+    cs.small_sy = static_cast<float>(cs.small_h) / static_cast<float>(cs.pass_h);
+    *out = *bi;
+    out->framebuffer = fb;
+    const VkRect2D ra = bi->renderArea;
+    const int32_t x0 = static_cast<int32_t>(std::floor(static_cast<float>(ra.offset.x) * cs.small_sx));
+    const int32_t y0 = static_cast<int32_t>(std::floor(static_cast<float>(ra.offset.y) * cs.small_sy));
+    const int32_t x1 = (std::min)(static_cast<int32_t>(cs.small_w),
+                                  static_cast<int32_t>(std::ceil(static_cast<float>(ra.offset.x + static_cast<int32_t>(ra.extent.width)) * cs.small_sx)));
+    const int32_t y1 = (std::min)(static_cast<int32_t>(cs.small_h),
+                                  static_cast<int32_t>(std::ceil(static_cast<float>(ra.offset.y + static_cast<int32_t>(ra.extent.height)) * cs.small_sy)));
+    out->renderArea.offset = {(std::max)(0, x0), (std::max)(0, y0)};
+    out->renderArea.extent = {static_cast<uint32_t>((std::max)(0, x1 - (std::max)(0, x0))), static_cast<uint32_t>((std::max)(0, y1 - (std::max)(0, y0)))};
+    cs.small_pass = true;
+    cs.world_pass = 2;
+    w.t_small.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// The game's pass has ended (its end call has gone down). Before EndPassCommon.
+void RestoreViewports(CbState& cs);
+void WorldEndPass(CbState& cs)
+{
+    const uint8_t kind = cs.world_pass;
+    cs.world_pass = 0;
+    if (kind != 2) return;
+    Host* h = HostOf(cs.dev);
+    const DeviceDispatch& d = cs.dev->d;
+    const uint64_t now = h ? h->world.frame.load(std::memory_order_relaxed) : 0;
+    std::vector<VkImageMemoryBarrier> bs;
+    for (const auto& sa : cs.small_atts) {
+        Twin& t = *sa.twin;
+        t.layout.store(sa.final, std::memory_order_relaxed);
+        t.live_frame.store(now, std::memory_order_relaxed);
+        // The game's own picture did not go through the pass: it is given the layout the pass would have left it in.
+        if (sa.initial != sa.final) Barrier(d, cs.cb, sa.game, t.Aspect(), sa.initial, sa.final, &bs);
+        bool have = false;
+        for (const auto& e : cs.world_dirty) have = have || e.game == sa.game;
+        if (!have) cs.world_dirty.push_back({sa.game, sa.twin});
+    }
+    Flush(d, cs.cb, &bs);
+    cs.small_atts.clear();
+    cs.small_pass = false;
+    RestoreViewports(cs);
+}
+
+// ---------------------------------------------------------------- the game's viewports and scissors
+// DX: provider.cpp SyncViewportJitter. Before each draw the driver is given what this draw needs:
+// the game's own viewports, or those scaled for a small pass, with the frame's jitter on a draw into
+// the scene depth that tests depth.
+void EmitViewports(CbState& cs, bool smaller, bool jit, uint64_t sample)
+{
+    const DeviceDispatch& d = cs.dev->d;
+    VkViewport v[CbState::kViewports];
+    const uint32_t n = cs.vp_n;
+    const float fw = static_cast<float>(cs.pass_w), fh = static_cast<float>(cs.pass_h);
+    for (uint32_t i = 0; i < n; ++i) {
+        v[i] = cs.vps[i];
+        if (!smaller) continue;
+        const bool whole = v[i].x == 0.f && v[i].width == fw && std::fabs(v[i].height) == fh && (v[i].y == 0.f || v[i].y == fh);
+        if (whole) { // exactly the small picture, with no rounding
+            v[i].width = static_cast<float>(cs.small_w);
+            v[i].y = v[i].y == 0.f ? 0.f : static_cast<float>(cs.small_h);
+            v[i].height = v[i].height < 0.f ? -static_cast<float>(cs.small_h) : static_cast<float>(cs.small_h);
+        } else {
+            v[i].x *= cs.small_sx;
+            v[i].width *= cs.small_sx;
+            v[i].y *= cs.small_sy;
+            v[i].height *= cs.small_sy;
+        }
+    }
+    bool expanded = false;
+    if (jit) {
+        float jx = 0, jy = 0;
+        UnpackSample(sample, &jx, &jy);
+        na::native11::ViewportRect r[CbState::kViewports];
+        // A viewport with a negative height (the usual way to turn Vulkan's Y up) covers y+height .. y.
+        for (uint32_t i = 0; i < n; ++i) r[i] = {v[i].x, v[i].height < 0.f ? v[i].y + v[i].height : v[i].y, v[i].width, std::fabs(v[i].height)};
+        expanded = na::native11::JitterViewports(r, n, jx, jy, smaller ? cs.small_w : cs.pass_w, smaller ? cs.small_h : cs.pass_h);
+        for (uint32_t i = 0; i < n; ++i) {
+            const bool flip = v[i].height < 0.f;
+            v[i].x = r[i].x;
+            v[i].width = r[i].w;
+            v[i].y = flip ? r[i].y + r[i].h : r[i].y;
+            v[i].height = flip ? -r[i].h : r[i].h;
+        }
+    }
+    if (cs.vp_count_call) d.CmdSetViewportWithCount(cs.cb, n, v);
+    else d.CmdSetViewport(cs.cb, 0, n, v);
+    cs.vp_ours = smaller || jit;
+    cs.vp_stale = false;
+    cs.vp_small = smaller;
+    cs.vp_jit = jit;
+    cs.vp_sample = sample;
+    if (jit) {
+        const uint64_t frame = g_vpj_frame.load(std::memory_order_relaxed);
+        if (cs.jitter_noted_frame != frame) { // once per list: the submit learns which sample the scene carried
+            cs.jitter_noted_frame = frame;
+            RecEvent e;
+            e.t = RecEvent::Jitter;
+            e.so = sample;
+            e.a = expanded ? 1u : 0u;
+            cs.ev.push_back(e);
+            g_vpj_applied_frame.store(frame, std::memory_order_release);
+        }
+    }
+}
+void EmitScissors(CbState& cs, bool smaller)
+{
+    const DeviceDispatch& d = cs.dev->d;
+    VkRect2D r[CbState::kViewports];
+    const uint32_t n = cs.sc_n;
+    for (uint32_t i = 0; i < n; ++i) {
+        r[i] = cs.scs[i];
+        if (!smaller) continue;
+        const float x0 = std::floor(static_cast<float>(r[i].offset.x) * cs.small_sx), y0 = std::floor(static_cast<float>(r[i].offset.y) * cs.small_sy);
+        const float x1 = std::ceil((static_cast<float>(r[i].offset.x) + static_cast<float>(r[i].extent.width)) * cs.small_sx);
+        const float y1 = std::ceil((static_cast<float>(r[i].offset.y) + static_cast<float>(r[i].extent.height)) * cs.small_sy);
+        r[i].offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
+        r[i].extent = {static_cast<uint32_t>((std::max)(0.f, x1 - x0)), static_cast<uint32_t>((std::max)(0.f, y1 - y0))};
+    }
+    if (cs.sc_count_call) d.CmdSetScissorWithCount(cs.cb, n, r);
+    else d.CmdSetScissor(cs.cb, 0, n, r);
+    cs.sc_ours = smaller;
+    cs.sc_stale = false;
+}
+// The game's own values go back to the driver (a pass ended, or a draw that takes neither).
+void RestoreViewports(CbState& cs)
+{
+    if (cs.vp_ours && cs.vp_n) {
+        EmitViewports(cs, false, false, 0);
+        g_vpj_restores.fetch_add(1, std::memory_order_relaxed);
+    }
+    cs.vp_ours = false;
+    if (cs.sc_ours && cs.sc_n) EmitScissors(cs, false);
+    cs.sc_ours = false;
+}
+void SyncViewports(CbState& cs)
+{
+    const bool smaller = cs.small_pass;
+    bool jit = false;
+    uint64_t sample = 0;
+    if (cs.sel_depth && cs.depth_cls == cs.sel_depth && g_vpj_on.load(std::memory_order_relaxed)) {
+        if (cs.pipe_depth_test && cs.pipe_dynamic_viewport && cs.vp_n) {
+            jit = true;
+            sample = g_vpj_sample.load(std::memory_order_relaxed);
+            ++cs.vpj_draws;
+        } else ++cs.vpj_still; // a fixed viewport, or no depth test: this draw keeps the game's own grid
+    }
+    if (cs.world_pass && (!cs.pipe_dynamic_viewport || !cs.pipe_dynamic_scissor)) {
+        if (Host* h = HostOf(cs.dev)) WorldNoteHold(h->world, kHoldViewports);
+    }
+    if (!smaller && !jit) {
+        if (cs.vp_ours || cs.sc_ours) RestoreViewports(cs);
+        return;
+    }
+    if (cs.pipe_dynamic_viewport && cs.vp_n &&
+        (!cs.vp_ours || cs.vp_stale || cs.vp_small != smaller || cs.vp_jit != jit || (jit && cs.vp_sample != sample))) {
+        EmitViewports(cs, smaller, jit, sample);
+        g_vpj_sets.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (smaller && cs.pipe_dynamic_scissor && cs.sc_n && (!cs.sc_ours || cs.sc_stale)) EmitScissors(cs, true);
+}
+
 void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
 {
+    if (cs.in_pass) SyncViewports(cs);
     Event e;
     e.kind = Kind::Draw;
     if (cs.secondary && cs.continue_pass && !cs.rt_cls && !cs.depth_cls) e.rt0 = e.depth = kInherit;
@@ -2203,13 +2880,6 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
             const bool scene = e.kind == Kind::Draw && h.model.IsSceneDraw(e);
             if (scene) {
                 h.scene_y_down = r.y_down;
-                // Jitter goes in before the first scene draw the GPU will run this frame.
-                if (!h.jitter_tried_this_frame && Cfg().jitter && h.camera.found) {
-                    h.jitter_tried_this_frame = true; // once per frame, even if it could not be written
-                    // The insertion already recorded for this frame, or (scene submitted
-                    // before the post-processing is recorded) the one that will be next.
-                    InjectJitter(h, h.pending.empty() ? NextSlot(h, r.y_down) : h.slots[h.pending.front()]);
-                }
             }
             const uint32_t v = h.model.Feed(e);
             (void)v;
@@ -2256,6 +2926,16 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
             if (sec) Replay(h, *sec, r.rt, r.depth, depth_guard + 1);
             break;
         }
+        case RecEvent::Jitter: { // this list's scene draws carried this sample
+            float jx = 0, jy = 0;
+            UnpackSample(r.so, &jx, &jy);
+            h.inj_jx = jx;
+            h.inj_jy = jy;
+            h.inj_expanded = r.a != 0;
+            if (!h.jitter_written_this_frame) ++h.stats.jitter_writes;
+            h.jitter_written_this_frame = true;
+            break;
+        }
         case RecEvent::Insert: {
             h.model.MarkFired();
             Slot& slot = h.slots[r.a];
@@ -2274,14 +2954,19 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                 h.stats.camera_offset = cam.offset;
                 h.stats.depth_reversed = cam.reversed;
                 if (h.tracker_reset) h.tracker.Reset();
-                // What the scene really got (the tracker removes exactly that from the camera).
-                const double injected[2] = {h.inj_jx, slot.y_down ? -h.inj_jy : h.inj_jy};
-                const na::camera::CameraFrame f = h.tracker.Update(cam.vp, h.frame, slot.w, slot.h, h.jitter_written_this_frame ? injected : nullptr);
-                if (slot.jittered && !(h.jitter_written_this_frame && h.inj_jx == slot.jx && h.inj_jy == slot.jy)) {
+                // The camera as the game wrote it, on the raster grid the scene was really drawn on
+                // (a full-picture viewport is widened by half a pixel each side while it is moved; DX: jitter11/expanded-raster).
+                const auto raster_vp = na::native11::RasterViewProjection(cam.vp, h.jitter_written_this_frame && h.inj_expanded, slot.w, slot.h);
+                const na::camera::CameraFrame f = h.tracker.Update(raster_vp, h.frame, slot.w, slot.h, nullptr);
+                const bool same = slot.jittered ? h.jitter_written_this_frame && static_cast<float>(h.inj_jx) == static_cast<float>(slot.jx) &&
+                                                      static_cast<float>(h.inj_jy) == static_cast<float>(slot.jy)
+                                                : !h.jitter_written_this_frame || slot.off;
+                if (!same) {
                     ++h.stats.jitter_mismatch;
                     if (h.stats.jitter_mismatch <= 5 || h.stats.jitter_mismatch % 600 == 0)
-                        Log("jitter: DLSS was told a jitter the scene did not get (%llu times; %s)", static_cast<unsigned long long>(h.stats.jitter_mismatch),
-                            h.jitter_written_this_frame ? "a different sample was written" : "nothing was written this frame");
+                        Log("jitter: DLSS was told %.3f %.3f but the scene's draws carried %s %.3f %.3f (%llu times)", slot.jx, slot.jy,
+                            h.jitter_written_this_frame ? "the sample" : "no sample;", h.inj_jx, h.inj_jy,
+                            static_cast<unsigned long long>(h.stats.jitter_mismatch));
                 }
                 if (f.valid) {
                     const auto m = na::camera::ComposeReprojectionRow(f.inv_view_proj_current_row, f.view_proj_previous_row);
@@ -2424,6 +3109,218 @@ void LogWhy(Host& h, uint64_t missed_before, const uint64_t* learned, int used_t
     h.frame_cbs = 0;
 }
 
+// Under h.mu, at each present: the jitter sample for the frame recorded next (DX: ask_next_jitter).
+// The cycle is the level's (core/fold_shading.hpp JitterCycle: DLAA 16, Quality 20, Balanced 24,
+// Performance 32), the same for R2 and Halton; after DLSS's history restarts the offset comes back in steps.
+void PublishJitter(Host& h)
+{
+    const uint32_t level = g_level_shown.load(std::memory_order_relaxed);
+    const uint32_t positions = na::fold::JitterCycle(level);
+    const bool r2 = g_jitter_r2.load(std::memory_order_relaxed) != 0;
+    const bool on = g_user_on.load(std::memory_order_relaxed) && Cfg().jitter && h.model.Current().valid() && h.camera.found &&
+                    (h.dlss_ok || Cfg().copy_test != 0);
+    float x = 0, y = 0;
+    if (on) {
+        const auto js = na::native11::DlaaJitterSample(h.jitter_phase++, r2, positions);
+        const float ramp = neural_alias::RestartJitterScale(h.since_restart + 1, kRestartRamp);
+        x = static_cast<float>(js.x_pixels) * ramp;
+        y = static_cast<float>(js.y_pixels) * ramp;
+    }
+    if (on && (h.said_positions != positions || h.said_r2 != r2)) {
+        h.said_positions = positions;
+        h.said_r2 = r2;
+        Log("jitter_cycle api=vulkan positions=%u sequence=%s method=%s level=%s route=viewports", positions, r2 ? "R2" : "Halton",
+            g_method_shown.load() == 1 ? "world-small" : g_method_shown.load() == 2 ? "shaders" : "full-size", LevelName(level));
+    }
+    g_vpj_sample.store(PackSample(x, y), std::memory_order_relaxed);
+    g_vpj_frame.store(h.frame, std::memory_order_relaxed);
+    g_vpj_on.store(on, std::memory_order_release);
+}
+
+// Every twin and small framebuffer is set aside, to be freed once no recorded command can still use it. Under h.mu.
+void FreeSizedResources(Host& h);
+void WorldRetireAll(Host& h)
+{
+    World& w = h.world;
+    bool any = false;
+    {
+        std::unique_lock<std::shared_mutex> l(w.mu);
+        for (auto& kv : w.twins) {
+            World::Old o;
+            o.free_at = h.frame + kRetireFrames;
+            o.twin = std::move(kv.second);
+            w.old.push_back(std::move(o));
+            any = true;
+        }
+        w.twins.clear();
+        for (auto& kv : w.fbs) {
+            World::Old o;
+            o.free_at = h.frame + kRetireFrames;
+            o.fb = kv.second;
+            w.old.push_back(std::move(o));
+        }
+        w.fbs.clear();
+    }
+    if (any) FreeSizedResources(h); // the DLSS-side views of the small depth go with them
+}
+void WorldFreeOld(Host& h, bool all)
+{
+    World& w = h.world;
+    DeviceData& dd = *h.dev;
+    std::unique_lock<std::shared_mutex> l(w.mu);
+    for (auto it = w.old.begin(); it != w.old.end();) {
+        if (!all && h.frame < it->free_at) { ++it; continue; }
+        if (it->fb) dd.d.DestroyFramebuffer(dd.device, it->fb, nullptr);
+        if (it->twin) DestroyTwin(dd, *it->twin);
+        it = w.old.erase(it);
+    }
+}
+// The game destroys one of its objects: what the layer made for it is set aside. Under h.mu.
+void WorldForget(Host& h, uint64_t image, uint64_t view, uint64_t fb)
+{
+    World& w = h.world;
+    std::unique_lock<std::shared_mutex> l(w.mu);
+    if (w.twins.empty() && w.fbs.empty()) return;
+    const uint64_t at = h.frame + kRetireFrames;
+    if (image) {
+        auto it = w.twins.find(image);
+        if (it != w.twins.end()) {
+            const uint64_t twin_image = H(it->second->image);
+            World::Old o;
+            o.free_at = at;
+            o.twin = std::move(it->second);
+            w.old.push_back(std::move(o));
+            w.twins.erase(it);
+            auto ds = h.depth_sets.find(twin_image);
+            if (ds != h.depth_sets.end()) {
+                Host::Retired r;
+                r.depth.push_back(ds->second);
+                r.free_at = at;
+                h.retired.push_back(std::move(r));
+                h.depth_sets.erase(ds);
+            }
+        }
+    }
+    if (view)
+        for (auto& kv : w.twins) {
+            auto vt = kv.second->views.find(view);
+            if (vt == kv.second->views.end()) continue;
+            // The view is used by small framebuffers made for the game's: they go first (the game destroys its own too).
+            auto dead = std::make_unique<Twin>();
+            dead->views.emplace(view, vt->second);
+            World::Old o;
+            o.free_at = at;
+            o.twin = std::move(dead);
+            w.old.push_back(std::move(o));
+            kv.second->views.erase(vt);
+        }
+    if (fb) {
+        auto it = w.fbs.find(fb);
+        if (it != w.fbs.end()) {
+            World::Old o;
+            o.free_at = at;
+            o.fb = it->second;
+            w.old.push_back(std::move(o));
+            w.fbs.erase(it);
+        }
+    }
+}
+
+void LodFreeOld(DeviceData& dd, bool all);
+void LodReport(Host& h);
+
+// Under h.mu, at each present: what the next frame's world passes do. A level asked for in the menu is
+// first rehearsed beside the picture on screen (its small pictures are made, every world pass is judged)
+// and goes live once three frames in a row could be drawn small whole; DLAA stays on screen until then.
+// A live world that meets something it cannot draw small goes back to full size and rests before it
+// is tried again, four times longer after each failure (DX: the Referee's rest). The log says why.
+void WorldPlan(Host& h)
+{
+    World& w = h.world;
+    const uint32_t passes = w.t_passes.exchange(0), smaller = w.t_small.exchange(0), would = w.t_would.exchange(0);
+    const uint32_t restores = w.t_restores.exchange(0), seeds = w.t_seeds.exchange(0);
+    uint8_t hold = static_cast<uint8_t>(w.t_hold.exchange(0));
+    h.stats.world_small_passes += smaller;
+    h.stats.world_seeds += seeds;
+    if (w.is_live) h.stats.world_restores += restores;
+    const bool can = g_user_on.load(std::memory_order_relaxed) && h.model.Current().valid() && h.camera.found && (h.dlss_ok || Cfg().copy_test != 0);
+    const uint32_t want = can ? g_level.load(std::memory_order_relaxed) : 0;
+    if (want != w.level) { // another level, or none: its pictures are made beside the one on screen
+        w.level = want;
+        w.is_live = false;
+        w.good = w.bad = 0;
+        w.rest_until = w.rest = 0;
+        w.why = 0;
+        WorldRetireAll(h);
+    }
+    if (!hold && passes && restores > kWorldRestores) hold = kHoldInterleaved;
+    if (!hold && !passes) hold = kHoldNoWorld;
+    if (w.level) {
+        if (w.is_live) {
+            bool leave = false;
+            if (hold == kHoldNoWorld) leave = ++w.bad > 120; // a menu or a loading screen draws no world: wait for it
+            else if (hold) leave = true;
+            else {
+                w.bad = 0;
+                if (++w.small_frames % 3600 == 0) w.rest = 0; // it holds: an old failure no longer lengthens the next rest
+            }
+            if (leave) {
+                w.is_live = false;
+                w.good = 0;
+                w.why = hold;
+                w.rest = w.rest ? (std::min<uint64_t>)(w.rest * 4, 108000) : 600;
+                w.rest_until = h.frame + w.rest;
+                ++w.held_frames;
+            }
+        } else if (h.frame >= w.rest_until) {
+            if (!hold && would == passes) {
+                if (++w.good >= 3) { w.is_live = true; w.bad = 0; w.why = 0; }
+            } else {
+                w.good = 0;
+                w.why = hold;
+            }
+        }
+    }
+    const bool resting = w.level && !w.is_live && h.frame < w.rest_until;
+    w.frame.store(h.frame, std::memory_order_relaxed);
+    w.prepare.store(w.level && !w.is_live && !resting ? w.level : 0, std::memory_order_relaxed);
+    w.live.store(w.is_live ? w.level : 0, std::memory_order_release);
+    const uint32_t shown = w.is_live ? w.level : 0;
+    g_level_shown.store(shown, std::memory_order_relaxed);
+    g_method_shown.store(w.is_live ? 1u : 0u, std::memory_order_relaxed);
+    // The menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 4 it cannot be done here (see the log).
+    g_level_word.store(!w.level ? 0 : w.is_live ? 2 : (w.why && w.why != kHoldNoWorld) ? 4 : 1, std::memory_order_relaxed);
+    LodRefresh(true);
+    h.stats.level = g_level.load(std::memory_order_relaxed);
+    h.stats.level_shown = shown;
+    h.stats.method_shown = w.is_live ? 1u : 0u;
+    h.stats.world_hold = w.is_live ? 0u : w.why;
+    h.stats.vpj_draws = g_vpj_draws.load(std::memory_order_relaxed);
+    h.stats.vpj_still = g_vpj_still.load(std::memory_order_relaxed);
+    h.stats.lod_total_x100 = g_lod_total_x100.load(std::memory_order_relaxed);
+    LodFreeOld(*h.dev, false);
+    LodReport(h);
+    if (w.said_level != w.level || w.said_live != w.is_live || w.said_why != w.why) {
+        const Selection& s = h.model.Current();
+        const uint32_t fw = s.color_info.width, fh = s.color_info.height;
+        const uint32_t rw = static_cast<uint32_t>(static_cast<float>(fw) * LevelScale(w.level) + 0.5f), rh = static_cast<uint32_t>(static_cast<float>(fh) * LevelScale(w.level) + 0.5f);
+        if (!w.level) Log("world: level DLAA: the world is drawn at full size");
+        else if (w.is_live)
+            Log("world: level %s is on screen from frame %llu: the world is drawn small at %ux%u and DLSS makes %ux%u (method=world-small)", LevelName(w.level),
+                static_cast<unsigned long long>(h.frame + 1), rw, rh, fw, fh);
+        else if (resting)
+            Log("world: level %s left the screen at frame %llu; DLAA carries on. Why: %s. It is tried again in %llu frames.", LevelName(w.level),
+                static_cast<unsigned long long>(h.frame), kWorldHoldWhy[w.why < kHoldCount ? w.why : 0], static_cast<unsigned long long>(w.rest));
+        else if (w.why)
+            Log("world: level %s is asked for but the world cannot be drawn small yet; DLAA stays on screen. Why: %s (this frame: %u world passes, %u could go small, %u catch-ups)",
+                LevelName(w.level), kWorldHoldWhy[w.why < kHoldCount ? w.why : 0], passes, would, restores);
+        else Log("world: level %s is being made ready beside the picture on screen (%ux%u)", LevelName(w.level), rw, rh);
+        w.said_level = w.level;
+        w.said_live = w.is_live;
+        w.said_why = w.why;
+    }
+}
+
 void OnPresent(DeviceData& dd)
 {
     Host* hp = HostOf(&dd);
@@ -2466,7 +3363,10 @@ void OnPresent(DeviceData& dd)
         if (!h.camera.found) Log("camera: none");
     }
     h.update_bytes.clear();
-    h.jitter_tried_this_frame = h.jitter_written_this_frame = false;
+    h.jitter_written_this_frame = false;
+    WorldPlan(h);
+    WorldFreeOld(h, false);
+    PublishJitter(h);
     ReleaseRetired(h, false);
     if (!h.captured.empty()) SaveCaptured(h, false);
     Publish(h);
@@ -2508,6 +3408,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage_h(VkDevice device, const VkImageCreat
         if ((c.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && c.samples == VK_SAMPLE_COUNT_1_BIT &&
             FormatHas(*dd, c.format, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
             c.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        // The world drawn small copies depth between the game's picture and its small twin (stretched both ways).
+        if ((c.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && c.samples == VK_SAMPLE_COUNT_1_BIT && !(c.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) &&
+            FormatHas(*dd, c.format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT))
+            c.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
     VkResult r = dd->d.CreateImage(device, &c, a, out);
     if (r != VK_SUCCESS && c.usage != ci->usage) { c.usage = ci->usage; r = dd->d.CreateImage(device, &c, a, out); }
@@ -2521,6 +3425,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage_h(VkDevice device, const VkImageCreat
     info->layers = c.arrayLayers;
     info->samples = c.samples;
     info->usage = c.usage;
+    info->flags = c.flags;
     info->depth = IsDepthFormat(c.format);
     info->stencil = HasStencil(c.format);
     info->layout.store(c.initialLayout);
@@ -2565,6 +3470,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage_h(VkDevice device, VkImage image, const 
             h->model.Forget(forget);
             Publish(*h);
         }
+        WorldForget(*h, H(image), 0, 0);
         if (h->last_scene_color.load() == image) h->last_scene_color.store(VK_NULL_HANDLE);
         if (h->last_scene_depth.load() == image) h->last_scene_depth.store(VK_NULL_HANDLE);
         auto ds = h->depth_sets.find(H(image));
@@ -2586,7 +3492,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImageView_h(VkDevice device, const VkImageV
     const VkResult r = dd->d.CreateImageView(device, ci, a, out);
     if (r == VK_SUCCESS) {
         std::unique_lock<std::shared_mutex> l(g_obj_mu);
-        g_views[H(*out)] = ViewInfo{ci->image};
+        g_views[H(*out)] = ViewInfo{ci->image, ci->format, ci->viewType, ci->components, ci->subresourceRange};
     }
     return r;
 }
@@ -2596,6 +3502,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView_h(VkDevice device, VkImageView v, co
     {
         std::unique_lock<std::shared_mutex> l(g_obj_mu);
         g_views.erase(H(v));
+    }
+    if (Host* h = HostOf(dd)) {
+        std::lock_guard<std::mutex> l(h->mu);
+        WorldForget(*h, 0, H(v), 0);
     }
     dd->d.DestroyImageView(device, v, a);
 }
@@ -2693,21 +3603,369 @@ VKAPI_ATTR VkResult VKAPI_CALL BindBufferMemory2_h(VkDevice device, uint32_t n, 
     return r;
 }
 
+// ================================================================ LOD Bias, live
+// DX swaps the game's samplers when they are bound. Vulkan fixes a sampler's bias when it is made and
+// names samplers inside descriptor sets, so here: each texture sampler of the game's (the DX rule,
+// native11/sampler_policy.hpp WantsBias) gets a twin for the total in force; whatever the game writes
+// into a descriptor set is written with the twin; a set that still holds samplers written for an
+// older total is bound through the layer's copy of it, made with the new twins. The game's own sets
+// are never rewritten behind its back. What cannot follow (samplers fixed into a set layout, set
+// kinds the layer cannot copy) is counted and named in the log.
+enum : uint8_t { kLodFollows = 0, kLodLeftImmutable, kLodLeftAfterBind, kLodLeftKind, kLodLeftVariable, kLodLeftMemory, kLodLeftCount };
+constexpr const char* kLodLeftWhy[kLodLeftCount] = {
+    "", "samplers fixed into a set layout when it was made", "sets that may change while in use (update-after-bind)",
+    "sets holding inline data or changeable descriptor kinds", "sets with a size picked when they were made", "no room for a copy of the set"};
+struct SamplerRecord {
+    VkSamplerCreateInfo ci{};
+    struct Twin { int total; VkSampler sampler; };
+    std::vector<Twin> twins; // newest last; at most kLodTwins
+};
+constexpr size_t kLodTwins = 6;
+constexpr uint64_t kLodRetireFrames = 600;
+std::shared_mutex g_smp_mu;
+std::unordered_map<uint64_t, SamplerRecord> g_samplers; // the game's texture samplers only
+struct LodOld { VkSampler sampler = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; uint64_t free_at = 0; };
+struct LodPool { VkDescriptorPool pool; uint64_t layout; };
+std::mutex g_lod_mu; // g_lod_old, g_lod_pools, g_lod_kept_layouts, and every use of the layer's pools
+std::vector<LodOld> g_lod_old;
+std::vector<LodPool> g_lod_pools;
+std::vector<VkDescriptorSetLayout> g_lod_kept_layouts; // layouts the game let go of: kept to the end, the layer's copies are made from them
+std::atomic<uint64_t> g_frame_clock{0};
+std::atomic<uint64_t> g_lod_samplers{0}, g_lod_twins{0}, g_lod_swaps{0}, g_lod_copies{0}, g_lod_copy_binds{0}, g_lod_copies_live{0};
+std::atomic<uint64_t> g_lod_left[kLodLeftCount]{};
+
+struct LodState { uint64_t gen; int total; };
+inline LodState LodNow()
+{
+    for (;;) {
+        const uint64_t g = g_lod_gen.load(std::memory_order_acquire);
+        const int t = g_lod_total_x100.load(std::memory_order_relaxed);
+        if (g_lod_gen.load(std::memory_order_acquire) == g) return {g, t};
+    }
+}
+inline bool BearsSampler(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_SAMPLER || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; }
+
+// The DX rule on Vulkan's fields: a surface sampler (anisotropic, or linear and tiling) with mip levels.
+bool SamplerWantsBias(const VkSamplerCreateInfo& ci)
+{
+    if (ci.pNext || ci.compareEnable || ci.unnormalizedCoordinates) return false; // conversions, custom borders, shadow maps: left alone
+    const auto tiles = [](VkSamplerAddressMode m) {
+        return m == VK_SAMPLER_ADDRESS_MODE_REPEAT || m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT || m == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    };
+    na::native11::SamplerFacts f;
+    f.filter = ci.anisotropyEnable ? na::native11::sampler_bits::kAnisotropic : ci.minFilter == VK_FILTER_LINEAR ? 0x10u : 0u;
+    f.address_u = tiles(ci.addressModeU) ? 1u : 3u;
+    f.address_v = tiles(ci.addressModeV) ? 1u : 3u;
+    f.max_lod = ci.maxLod;
+    return na::native11::WantsBias(f);
+}
+
+// The sampler to give the driver in place of the game's `s` at this total. `texture`: it is one the rule covers.
+VkSampler LodSampler(DeviceData& dd, VkSampler s, int total, bool* texture = nullptr)
+{
+    if (texture) *texture = false;
+    if (!s) return s;
+    {
+        std::shared_lock<std::shared_mutex> l(g_smp_mu);
+        auto it = g_samplers.find(H(s));
+        if (it == g_samplers.end()) return s;
+        if (texture) *texture = true;
+        if (total <= 0) return s;
+        for (const auto& t : it->second.twins)
+            if (t.total == total) return t.sampler;
+    }
+    std::unique_lock<std::shared_mutex> l(g_smp_mu);
+    auto it = g_samplers.find(H(s));
+    if (it == g_samplers.end()) return s;
+    for (const auto& t : it->second.twins)
+        if (t.total == total) return t.sampler;
+    VkSamplerCreateInfo ci = it->second.ci;
+    const float limit = dd.props.limits.maxSamplerLodBias > 0.f ? dd.props.limits.maxSamplerLodBias : 15.f;
+    ci.mipLodBias = std::clamp(-static_cast<float>(total) / 100.f, -limit, limit); // the total replaces the game's own bias, as on DX
+    VkSampler twin = VK_NULL_HANDLE;
+    if (dd.d.CreateSampler(dd.device, &ci, nullptr, &twin) != VK_SUCCESS) {
+        if (g_lod_left[kLodLeftMemory].fetch_add(1) == 0) Log("lod: the driver refused one more sampler; that sampler keeps the game's own bias");
+        return s;
+    }
+    g_lod_twins.fetch_add(1, std::memory_order_relaxed);
+    auto& twins = it->second.twins;
+    if (twins.size() >= kLodTwins) { // the oldest goes once nothing drawn with it can still be on its way
+        LodOld o;
+        o.sampler = twins.front().sampler;
+        o.free_at = g_frame_clock.load(std::memory_order_relaxed) + kLodRetireFrames;
+        twins.erase(twins.begin());
+        std::lock_guard<std::mutex> lo(g_lod_mu);
+        g_lod_old.push_back(o);
+    }
+    twins.push_back({total, twin});
+    return twin;
+}
+
+// The layer's copy of a set is let go (the set was freed, or a newer copy replaces it).
+void LodRetireCopy(SetLod& lod)
+{
+    const VkDescriptorSet c = lod.copy.exchange(VK_NULL_HANDLE);
+    if (!c) return;
+    g_lod_copies_live.fetch_sub(1, std::memory_order_relaxed);
+    LodOld o;
+    o.pool = lod.copy_pool;
+    o.set = c;
+    o.free_at = g_frame_clock.load(std::memory_order_relaxed) + kLodRetireFrames;
+    std::lock_guard<std::mutex> l(g_lod_mu);
+    g_lod_old.push_back(o);
+}
+
+// Once per shown picture: what was retired long enough ago is freed. `all`: the device is going.
+void LodFreeOld(DeviceData& dd, bool all)
+{
+    const uint64_t now = g_frame_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+    std::lock_guard<std::mutex> l(g_lod_mu);
+    size_t keep = 0;
+    for (size_t i = 0; i < g_lod_old.size(); ++i) {
+        const LodOld& o = g_lod_old[i];
+        if (!all && o.free_at > now) { g_lod_old[keep++] = o; continue; }
+        if (o.sampler) dd.d.DestroySampler(dd.device, o.sampler, nullptr);
+        if (o.set && !all) dd.d.FreeDescriptorSets(dd.device, o.pool, 1, &o.set);
+    }
+    g_lod_old.resize(keep);
+    if (!all) return;
+    for (const auto& lp : g_lod_pools) dd.d.DestroyDescriptorPool(dd.device, lp.pool, nullptr);
+    g_lod_pools.clear();
+    for (VkDescriptorSetLayout sl : g_lod_kept_layouts) dd.d.DestroyDescriptorSetLayout(dd.device, sl, nullptr);
+    g_lod_kept_layouts.clear();
+    std::unique_lock<std::shared_mutex> ls(g_smp_mu);
+    for (auto& kv : g_samplers)
+        for (const auto& t : kv.second.twins) dd.d.DestroySampler(dd.device, t.sampler, nullptr);
+    g_samplers.clear();
+}
+
+// A set of the layer's own with the game's layout. Under the set's shard lock (unique).
+VkDescriptorSet LodAllocate(DeviceData& dd, const SetInfo& si, VkDescriptorPool* pool)
+{
+    std::lock_guard<std::mutex> l(g_lod_mu);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &si.layout;
+    VkDescriptorSet out = VK_NULL_HANDLE;
+    for (auto it = g_lod_pools.rbegin(); it != g_lod_pools.rend(); ++it) {
+        if (it->layout != H(si.layout)) continue;
+        ai.descriptorPool = it->pool;
+        if (dd.d.AllocateDescriptorSets(dd.device, &ai, &out) == VK_SUCCESS) { *pool = it->pool; return out; }
+        break; // the newest pool of this layout is full
+    }
+    constexpr uint32_t kBatch = 16;
+    std::vector<VkDescriptorPoolSize> sizes;
+    for (const auto& b : si.bindings) {
+        if (!b.count) continue;
+        bool found = false;
+        for (auto& ps : sizes)
+            if (ps.type == b.type) { ps.descriptorCount += b.count * kBatch; found = true; }
+        if (!found) sizes.push_back({b.type, b.count * kBatch});
+    }
+    if (sizes.empty()) return VK_NULL_HANDLE;
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    pi.maxSets = kBatch;
+    pi.poolSizeCount = static_cast<uint32_t>(sizes.size());
+    pi.pPoolSizes = sizes.data();
+    VkDescriptorPool np = VK_NULL_HANDLE;
+    if (dd.d.CreateDescriptorPool(dd.device, &pi, nullptr, &np) != VK_SUCCESS) return VK_NULL_HANDLE;
+    g_lod_pools.push_back({np, H(si.layout)});
+    ai.descriptorPool = np;
+    if (dd.d.AllocateDescriptorSets(dd.device, &ai, &out) != VK_SUCCESS) return VK_NULL_HANDLE;
+    *pool = np;
+    return out;
+}
+
+// At a bind: the set to give the driver in place of the game's `set`, which holds samplers written for
+// an older total. Makes the layer's copy when there is none for this total.
+VkDescriptorSet LodCopyFor(DeviceData& dd, VkDescriptorSet set, const LodState& now)
+{
+    SetShard& sh = SetShardOf(H(set));
+    std::unique_lock<std::shared_mutex> l(sh.mu);
+    auto st = sh.sets.find(H(set));
+    if (st == sh.sets.end() || !st->second.lod) return set;
+    SetInfo& si = st->second;
+    SetLod& lod = *si.lod;
+    if (lod.clean_gen.load(std::memory_order_relaxed) == now.gen) return set;
+    if (!lod.copy_dirty.load(std::memory_order_relaxed) && lod.copy_gen.load(std::memory_order_relaxed) == now.gen) {
+        if (const VkDescriptorSet c = lod.copy.load(std::memory_order_relaxed)) return c; // another thread made it meanwhile
+    }
+    bool old = false;
+    for (const auto& kv : lod.tex) old = old || kv.second.gen != now.gen;
+    if (!old) {
+        lod.clean_gen.store(now.gen, std::memory_order_relaxed);
+        return set;
+    }
+    const auto left = [&](uint8_t why) {
+        if (lod.left_gen.exchange(now.gen) != now.gen) g_lod_left[why].fetch_add(1, std::memory_order_relaxed);
+        return set;
+    };
+    if (si.no_copy || !si.layout) return left(si.no_copy ? si.no_copy : static_cast<uint8_t>(kLodLeftKind));
+    LodRetireCopy(lod);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    const VkDescriptorSet copy = LodAllocate(dd, si, &pool);
+    if (!copy) return left(kLodLeftMemory);
+    // Everything the game's set holds, then the texture samplers again as twins for this total.
+    std::vector<VkCopyDescriptorSet> copies;
+    for (const auto& b : si.bindings) {
+        if (!b.count || (b.immutable && b.type == VK_DESCRIPTOR_TYPE_SAMPLER)) continue;
+        VkCopyDescriptorSet c{VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET};
+        c.srcSet = set;
+        c.dstSet = copy;
+        c.srcBinding = c.dstBinding = b.binding;
+        c.descriptorCount = b.count;
+        copies.push_back(c);
+    }
+    if (!copies.empty()) dd.d.UpdateDescriptorSets(dd.device, 0, nullptr, static_cast<uint32_t>(copies.size()), copies.data());
+    std::vector<VkDescriptorImageInfo> infos;
+    std::vector<VkWriteDescriptorSet> writes;
+    infos.reserve(lod.tex.size());
+    {
+        std::shared_lock<std::shared_mutex> lo(g_obj_mu);
+        for (const auto& kv : lod.tex) {
+            const SetLod::Tex& t = kv.second;
+            // A picture the game has destroyed since is not named again (its descriptor is not one the game can still use).
+            if (t.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && (!t.view || !g_views.count(H(t.view)))) continue;
+            infos.push_back({VK_NULL_HANDLE, t.view, t.layout});
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = copy;
+            w.dstBinding = static_cast<uint32_t>(kv.first >> 32);
+            w.dstArrayElement = static_cast<uint32_t>(kv.first);
+            w.descriptorCount = 1;
+            w.descriptorType = t.type;
+            writes.push_back(w);
+        }
+    }
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const uint64_t key = (uint64_t(writes[i].dstBinding) << 32) | writes[i].dstArrayElement;
+        infos[i].sampler = LodSampler(dd, lod.tex[key].sampler, now.total);
+        writes[i].pImageInfo = &infos[i];
+    }
+    if (!writes.empty()) dd.d.UpdateDescriptorSets(dd.device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    lod.copy_pool = pool;
+    lod.copy_dirty.store(false, std::memory_order_relaxed);
+    lod.copy_gen.store(now.gen, std::memory_order_relaxed);
+    lod.copy.store(copy, std::memory_order_release);
+    g_lod_copies.fetch_add(1, std::memory_order_relaxed);
+    g_lod_copies_live.fetch_add(1, std::memory_order_relaxed);
+    return copy;
+}
+
+// The game writes samplers into a set: the twins go to the driver in their place (`out`, `n` of them),
+// and the set remembers what the game named. Returns the layer's copy of the set when it has a
+// current one (the write is then repeated on it), else null.
+VkDescriptorSet LodNoteWrite(DeviceData& dd, VkDescriptorSet set, uint32_t binding, uint32_t first, VkDescriptorType type, const uint8_t* infos, size_t stride,
+                             uint32_t n, VkDescriptorImageInfo* out, const LodState& now, bool* swapped)
+{
+    thread_local std::vector<uint8_t> texture;
+    texture.assign(n, 0);
+    for (uint32_t k = 0; k < n; ++k) {
+        std::memcpy(&out[k], infos + k * stride, sizeof(VkDescriptorImageInfo));
+        bool tex = false;
+        const VkSampler twin = LodSampler(dd, out[k].sampler, now.total, &tex);
+        texture[k] = static_cast<uint8_t>(tex ? 1 : 0);
+        if (twin != out[k].sampler) *swapped = true;
+    }
+    SetShard& sh = SetShardOf(H(set));
+    std::unique_lock<std::shared_mutex> l(sh.mu);
+    auto st = sh.sets.find(H(set));
+    if (st == sh.sets.end()) return VK_NULL_HANDLE; // a set the layer never saw allocated: the game's own samplers go through
+    SetInfo& si = st->second;
+    for (const auto& b : si.bindings)
+        if (b.binding == binding && b.immutable) return VK_NULL_HANDLE; // the sampler field means nothing here
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint64_t key = (uint64_t(binding) << 32) | (first + k);
+        VkDescriptorImageInfo game;
+        std::memcpy(&game, infos + k * stride, sizeof(game));
+        if (texture[k]) {
+            if (!si.lod) si.lod = std::make_unique<SetLod>();
+            si.lod->tex[key] = {game.sampler, type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ? game.imageView : VK_NULL_HANDLE, game.imageLayout, type, now.gen};
+            const VkSampler twin = LodSampler(dd, game.sampler, now.total);
+            if (twin != game.sampler) g_lod_swaps.fetch_add(1, std::memory_order_relaxed);
+            out[k].sampler = twin;
+        } else {
+            if (si.lod) si.lod->tex.erase(key);
+            out[k].sampler = game.sampler;
+        }
+    }
+    if (!si.lod) return VK_NULL_HANDLE;
+    if (si.lod->copy_dirty.load(std::memory_order_relaxed) || si.lod->copy_gen.load(std::memory_order_relaxed) != now.gen) return VK_NULL_HANDLE;
+    return si.lod->copy.load(std::memory_order_relaxed);
+}
+// The layer's current copy of a set, if it has one (any other write of the game's is repeated on it).
+VkDescriptorSet LodCopyOf(VkDescriptorSet set, const LodState& now)
+{
+    SetShard& sh = SetShardOf(H(set));
+    std::shared_lock<std::shared_mutex> l(sh.mu);
+    auto st = sh.sets.find(H(set));
+    if (st == sh.sets.end() || !st->second.lod) return VK_NULL_HANDLE;
+    const SetLod& lod = *st->second.lod;
+    if (lod.copy_dirty.load(std::memory_order_relaxed) || lod.copy_gen.load(std::memory_order_relaxed) != now.gen) return VK_NULL_HANDLE;
+    return lod.copy.load(std::memory_order_relaxed);
+}
+
+// Once per shown picture, under h.mu: the numbers, and one log line once a new total has had two seconds to spread.
+void LodReport(Host& h)
+{
+    NaVkStats& st = h.stats;
+    st.samplers_biased = g_lod_twins.load(std::memory_order_relaxed);
+    st.lod_twins = st.samplers_biased;
+    st.lod_swaps = g_lod_swaps.load(std::memory_order_relaxed);
+    st.lod_shadows = g_lod_copies.load(std::memory_order_relaxed);
+    uint64_t left = 0;
+    for (int i = 1; i < kLodLeftCount; ++i) left += g_lod_left[i].load(std::memory_order_relaxed);
+    st.lod_left = left;
+    static uint64_t said_gen = ~0ull, since = 0;
+    const LodState now = LodNow();
+    if (said_gen == now.gen) return;
+    if (++since < 120) return;
+    since = 0;
+    said_gen = now.gen;
+    std::string why;
+    for (int i = 1; i < kLodLeftCount; ++i)
+        if (const uint64_t n = g_lod_left[i].load(std::memory_order_relaxed)) {
+            char t[160];
+            std::snprintf(t, sizeof t, "%s%llu: %s", why.empty() ? "" : "; ", static_cast<unsigned long long>(n), kLodLeftWhy[i]);
+            why += t;
+        }
+    Log("lod: total -%.2f in force (%s). The game has %llu texture samplers; %llu twins made so far, %llu sampler entries written as twins, "
+        "%llu sets bound through a copy (%llu alive). Left behind: %s",
+        now.total / 100.0, g_lod_pick_x100.load() ? "picked by hand" : "set by the level", static_cast<unsigned long long>(g_lod_samplers.load()),
+        static_cast<unsigned long long>(st.lod_twins), static_cast<unsigned long long>(st.lod_swaps), static_cast<unsigned long long>(st.lod_shadows),
+        static_cast<unsigned long long>(g_lod_copies_live.load()), why.empty() ? "nothing" : why.c_str());
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateSampler_h(VkDevice device, const VkSamplerCreateInfo* ci, const VkAllocationCallbacks* a, VkSampler* out)
 {
     NA_DEV(device);
-    Host* h = HostOf(dd);
-    if (h && Cfg().jitter && Cfg().mip_bias != 0.f && (ci->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR || ci->anisotropyEnable) && ci->maxLod > 0.f) {
-        VkSamplerCreateInfo c = *ci;
-        c.mipLodBias += Cfg().mip_bias;
-        const VkResult r = dd->d.CreateSampler(device, &c, a, out);
-        if (r == VK_SUCCESS) {
-            std::lock_guard<std::mutex> l(h->mu);
-            ++h->stats.samplers_biased;
-        }
-        return r;
+    const VkResult r = dd->d.CreateSampler(device, ci, a, out);
+    if (r != VK_SUCCESS || !HostOf(dd) || !SamplerWantsBias(*ci)) return r;
+    {
+        std::unique_lock<std::shared_mutex> l(g_smp_mu);
+        SamplerRecord rec;
+        rec.ci = *ci;
+        g_samplers[H(*out)] = std::move(rec);
     }
-    return dd->d.CreateSampler(device, ci, a, out);
+    g_lod_samplers.fetch_add(1, std::memory_order_relaxed);
+    LodSampler(*dd, *out, LodNow().total); // its twin for the total in force is made now, not at the first draw
+    return r;
+}
+VKAPI_ATTR void VKAPI_CALL DestroySampler_h(VkDevice device, VkSampler s, const VkAllocationCallbacks* a)
+{
+    NA_DEV(device);
+    std::vector<VkSampler> twins;
+    {
+        std::unique_lock<std::shared_mutex> l(g_smp_mu);
+        auto it = g_samplers.find(H(s));
+        if (it != g_samplers.end()) {
+            for (const auto& t : it->second.twins) twins.push_back(t.sampler);
+            g_samplers.erase(it);
+            g_lod_samplers.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
+    for (VkSampler t : twins) dd->d.DestroySampler(device, t, nullptr); // the game uses nothing made with its sampler any more
+    dd->d.DestroySampler(device, s, a);
 }
 
 template <class AttDesc, class SubDesc>
@@ -2715,7 +3973,7 @@ void NoteRenderPass(VkRenderPass rp, uint32_t na, const AttDesc* atts, uint32_t 
 {
     RenderPassInfo info;
     for (uint32_t i = 0; i < na; ++i) {
-        info.atts.push_back({atts[i].format, atts[i].loadOp, atts[i].finalLayout});
+        info.atts.push_back({atts[i].format, atts[i].loadOp, atts[i].finalLayout, atts[i].stencilLoadOp, atts[i].initialLayout});
     }
     for (uint32_t i = 0; i < ns; ++i) {
         RenderPassInfo::Sub s;
@@ -2757,6 +4015,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateFramebuffer_h(VkDevice device, const VkFram
         FramebufferInfo f;
         f.imageless = (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
         if (!f.imageless && ci->pAttachments) f.views.assign(ci->pAttachments, ci->pAttachments + ci->attachmentCount);
+        f.w = ci->width;
+        f.h = ci->height;
+        f.layers = ci->layers;
         std::unique_lock<std::shared_mutex> l(g_obj_mu);
         g_fbs[H(*out)] = std::move(f);
     }
@@ -2768,6 +4029,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyFramebuffer_h(VkDevice device, VkFramebuffer f
     {
         std::unique_lock<std::shared_mutex> l(g_obj_mu);
         g_fbs.erase(H(fb));
+    }
+    if (Host* h = HostOf(dd)) {
+        std::lock_guard<std::mutex> l(h->mu);
+        WorldForget(*h, 0, 0, H(fb));
     }
     dd->d.DestroyFramebuffer(device, fb, a);
 }
@@ -2781,12 +4046,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines_h(VkDevice device, VkPipe
         for (uint32_t i = 0; i < n; ++i) {
             if (!out[i]) continue;
             PipelineInfo p;
-            if (const auto* ds = ci[i].pDynamicState)
-                for (uint32_t k = 0; k < ds->dynamicStateCount; ++k)
-                    if (ds->pDynamicStates[k] == VK_DYNAMIC_STATE_VIEWPORT || ds->pDynamicStates[k] == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)
-                        p.dynamic_viewport = true;
+            bool dynamic_depth_test = false;
+            if (const auto* ds = ci[i].pDynamicState) {
+                for (uint32_t k = 0; k < ds->dynamicStateCount; ++k) {
+                    const VkDynamicState st = ds->pDynamicStates[k];
+                    if (st == VK_DYNAMIC_STATE_VIEWPORT || st == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) p.dynamic_viewport = true;
+                    else if (st == VK_DYNAMIC_STATE_SCISSOR || st == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) p.dynamic_scissor = true;
+                    else if (st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE) dynamic_depth_test = true;
+                }
+            }
             if (!p.dynamic_viewport && ci[i].pViewportState && ci[i].pViewportState->pViewports && ci[i].pViewportState->viewportCount)
                 p.viewport_h = ci[i].pViewportState->pViewports[0].height;
+            // Tested against depth (DX: a scene draw for jitter writes the scene depth with the depth test on).
+            p.depth_test = dynamic_depth_test || (ci[i].pDepthStencilState && ci[i].pDepthStencilState->depthTestEnable);
             g_pipes[H(out[i])] = p;
         }
     }
@@ -2808,8 +4080,26 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorSetLayout_h(VkDevice device, cons
     const VkResult r = dd->d.CreateDescriptorSetLayout(device, ci, a, out);
     if (r == VK_SUCCESS) {
         SetLayoutInfo s;
+        if (ci->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) s.no_copy = kLodLeftAfterBind;
+        else if (ci->flags & ~VkDescriptorSetLayoutCreateFlags(0)) s.no_copy = kLodLeftKind; // push descriptors, descriptor buffers, host-only pools
+        for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+                const auto* bf = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(p);
+                for (uint32_t i = 0; i < bf->bindingCount; ++i) {
+                    if (bf->pBindingFlags[i] & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) s.no_copy = kLodLeftVariable;
+                    else if (bf->pBindingFlags[i] & (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) && !s.no_copy)
+                        s.no_copy = kLodLeftAfterBind;
+                }
+            } else if (!s.no_copy) s.no_copy = kLodLeftKind; // changeable descriptor kinds and the like
         for (uint32_t i = 0; i < ci->bindingCount; ++i) {
-            const SetLayoutInfo::B b{ci->pBindings[i].binding, ci->pBindings[i].descriptorCount, ci->pBindings[i].descriptorType, ci->pBindings[i].stageFlags};
+            SetLayoutInfo::B b{ci->pBindings[i].binding, ci->pBindings[i].descriptorCount, ci->pBindings[i].descriptorType, ci->pBindings[i].stageFlags};
+            b.immutable = BearsSampler(b.type) && ci->pBindings[i].pImmutableSamplers != nullptr;
+            if (b.immutable) { // fixed for good when the layout is made: they cannot follow the menu
+                std::shared_lock<std::shared_mutex> ls(g_smp_mu);
+                for (uint32_t k = 0; k < b.count; ++k)
+                    if (g_samplers.count(H(ci->pBindings[i].pImmutableSamplers[k]))) g_lod_left[kLodLeftImmutable].fetch_add(1, std::memory_order_relaxed);
+            }
+            if (b.type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK || b.type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT) s.no_copy = kLodLeftKind;
             s.bindings.push_back(b);
             if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || b.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) s.dynamic.push_back(b);
             if ((b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) && (b.stages & kVertexStages))
@@ -2828,6 +4118,13 @@ VKAPI_ATTR void VKAPI_CALL DestroyDescriptorSetLayout_h(VkDevice device, VkDescr
         std::unique_lock<std::shared_mutex> l(g_layout_mu);
         g_set_layouts.erase(H(s));
     }
+    // Sets made from a layout outlive it, and the layer's copies of those sets are made from it: with no
+    // allocator of the game's own in the way it is kept until the device goes (a layout is a small thing).
+    if (s && !a && HostOf(dd)) {
+        std::lock_guard<std::mutex> l(g_lod_mu);
+        g_lod_kept_layouts.push_back(s);
+        return;
+    }
     dd->d.DestroyDescriptorSetLayout(device, s, a);
 }
 // The pool's sets are gone (pool reset or destroyed). The pool is externally synchronised by the game.
@@ -2844,7 +4141,10 @@ void ForgetPoolSets(uint64_t pool)
     for (uint64_t h : sets) {
         SetShard& sh = SetShardOf(h);
         std::unique_lock<std::shared_mutex> l(sh.mu);
-        sh.sets.erase(h);
+        auto it = sh.sets.find(h);
+        if (it == sh.sets.end()) continue;
+        if (it->second.lod) LodRetireCopy(*it->second.lod);
+        sh.sets.erase(it);
     }
 }
 VKAPI_ATTR VkResult VKAPI_CALL AllocateDescriptorSets_h(VkDevice device, const VkDescriptorSetAllocateInfo* ai, VkDescriptorSet* out)
@@ -2860,6 +4160,8 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateDescriptorSets_h(VkDevice device, const V
                 if (lt != g_set_layouts.end()) {
                     s.bindings = lt->second.bindings;
                     s.dynamic = lt->second.dynamic;
+                    s.no_copy = lt->second.no_copy;
+                    s.layout = ai->pSetLayouts[i];
                 }
             }
             SetShard& sh = SetShardOf(H(out[i]));
@@ -2879,7 +4181,10 @@ VKAPI_ATTR VkResult VKAPI_CALL FreeDescriptorSets_h(VkDevice device, VkDescripto
         if (!sets[i]) continue;
         SetShard& sh = SetShardOf(H(sets[i]));
         std::unique_lock<std::shared_mutex> l(sh.mu);
-        sh.sets.erase(H(sets[i]));
+        auto it = sh.sets.find(H(sets[i]));
+        if (it == sh.sets.end()) continue;
+        if (it->second.lod) LodRetireCopy(*it->second.lod);
+        sh.sets.erase(it);
     }
     return dd->d.FreeDescriptorSets(device, pool, n, sets);
 }
@@ -2944,10 +4249,66 @@ VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSets_h(VkDevice device, uint32_t nw, 
         auto& dst_sets = g_set_shards[b].sets;
         auto st = src_sets.find(sh_src);
         auto dt = dst_sets.find(sh_dst);
-        if (st == src_sets.end() || dt == dst_sets.end() || st->second.ubos.empty()) continue;
+        if (st == src_sets.end() || dt == dst_sets.end()) continue;
+        // LOD Bias: what the copied descriptors carry goes with them, and the layer's copy of the target is made again.
+        if (st->second.lod || dt->second.lod) {
+            for (uint32_t k = 0; k < c[i].descriptorCount; ++k) {
+                const uint64_t dkey = (uint64_t(c[i].dstBinding) << 32) | (c[i].dstArrayElement + k);
+                const SetLod::Tex* t = nullptr;
+                if (st->second.lod) {
+                    auto f = st->second.lod->tex.find((uint64_t(c[i].srcBinding) << 32) | (c[i].srcArrayElement + k));
+                    if (f != st->second.lod->tex.end()) t = &f->second;
+                }
+                if (t) {
+                    if (!dt->second.lod) dt->second.lod = std::make_unique<SetLod>();
+                    const SetLod::Tex copy = *t;
+                    dt->second.lod->tex[dkey] = copy;
+                    dt->second.lod->clean_gen.store(~0ull, std::memory_order_relaxed);
+                } else if (dt->second.lod) dt->second.lod->tex.erase(dkey);
+            }
+            if (dt->second.lod) dt->second.lod->copy_dirty.store(true, std::memory_order_relaxed);
+        }
+        if (st->second.ubos.empty()) continue;
         for (uint32_t k = 0; k < c[i].descriptorCount; ++k) {
             auto u = st->second.ubos.find((uint64_t(c[i].srcBinding) << 32) | (c[i].srcArrayElement + k));
             if (u != st->second.ubos.end()) dt->second.ubos[(uint64_t(c[i].dstBinding) << 32) | (c[i].dstArrayElement + k)] = u->second;
+        }
+    }
+    // LOD Bias: samplers the game names are written as their twins for the total in force, and a set the
+    // layer holds a copy of gets every write on the copy too (the game may only write a set that nothing
+    // on its way to the screen still uses, and the copy is used exactly where the set is).
+    if (HostOf(dd) && nw) {
+        const LodState now = LodNow();
+        const bool copies_live = g_lod_copies_live.load(std::memory_order_relaxed) != 0;
+        thread_local std::vector<VkWriteDescriptorSet> ww;
+        thread_local std::vector<VkDescriptorImageInfo> infos;
+        size_t total = 0;
+        for (uint32_t i = 0; i < nw; ++i)
+            if (BearsSampler(w[i].descriptorType) && w[i].pImageInfo) total += w[i].descriptorCount;
+        if (total || copies_live) {
+            infos.resize(total);
+            ww.assign(w, w + nw);
+            size_t at = 0;
+            bool changed = false;
+            for (uint32_t i = 0; i < nw; ++i) {
+                VkDescriptorSet copy = VK_NULL_HANDLE;
+                if (BearsSampler(w[i].descriptorType) && w[i].pImageInfo && w[i].descriptorCount) {
+                    copy = LodNoteWrite(*dd, w[i].dstSet, w[i].dstBinding, w[i].dstArrayElement, w[i].descriptorType, reinterpret_cast<const uint8_t*>(w[i].pImageInfo),
+                                        sizeof(VkDescriptorImageInfo), w[i].descriptorCount, &infos[at], now, &changed);
+                    ww[i].pImageInfo = &infos[at];
+                    at += w[i].descriptorCount;
+                } else if (copies_live) copy = LodCopyOf(w[i].dstSet, now);
+                if (copy) {
+                    VkWriteDescriptorSet m = ww[i];
+                    m.dstSet = copy;
+                    ww.push_back(m);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                dd->d.UpdateDescriptorSets(device, static_cast<uint32_t>(ww.size()), ww.data(), nc, c);
+                return;
+            }
         }
     }
     dd->d.UpdateDescriptorSets(device, nw, w, nc, c);
@@ -2963,6 +4324,24 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorUpdateTemplate_h(VkDevice device,
         t.for_sets = ci->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
         for (const auto& e : t.entries)
             if (e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || e.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) t.has_ubo = true;
+        // LOD Bias: which entries name samplers, and how many bytes of the caller's data the template reads.
+        bool sized = true;
+        for (const auto& e : t.entries) {
+            size_t one = 0;
+            switch (e.descriptorType) {
+            case VK_DESCRIPTOR_TYPE_SAMPLER: case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: one = sizeof(VkDescriptorImageInfo); break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: one = sizeof(VkDescriptorBufferInfo); break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: one = sizeof(VkBufferView); break;
+            case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: one = sizeof(VkAccelerationStructureKHR); break;
+            default: sized = false; break;
+            }
+            if (e.descriptorCount && one) t.span = (std::max)(t.span, e.offset + size_t(e.descriptorCount - 1) * e.stride + one);
+            t.bears.push_back(static_cast<uint8_t>(BearsSampler(e.descriptorType) && e.descriptorCount ? 1 : 0));
+            t.has_tex = t.has_tex || t.bears.back() != 0;
+        }
+        if (!sized) { t.span = 0; t.has_tex = false; }
         std::unique_lock<std::shared_mutex> l(g_layout_mu);
         g_templates[H(*out)] = std::move(t);
     }
@@ -2997,7 +4376,104 @@ VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSetWithTemplate_h(VkDevice device, Vk
                 }
         }
     }
+    // LOD Bias, as in UpdateDescriptorSets_h: the twins are written, and the layer's copy of the set gets the write too.
+    if (data && HostOf(dd)) {
+        const LodState now = LodNow();
+        thread_local std::vector<uint8_t> buf;
+        VkDescriptorSet copy = VK_NULL_HANDLE;
+        bool patched = false;
+        {
+            std::shared_lock<std::shared_mutex> lt(g_layout_mu);
+            auto tt = g_templates.find(H(t));
+            if (tt != g_templates.end() && tt->second.for_sets && tt->second.has_tex && tt->second.span) {
+                const TemplateInfo& ti = tt->second;
+                buf.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + ti.span);
+                thread_local std::vector<VkDescriptorImageInfo> out;
+                for (size_t i = 0; i < ti.entries.size(); ++i) {
+                    if (!ti.bears[i]) continue;
+                    const auto& e = ti.entries[i];
+                    out.resize(e.descriptorCount);
+                    bool changed = false;
+                    copy = LodNoteWrite(*dd, set, e.dstBinding, e.dstArrayElement, e.descriptorType, static_cast<const uint8_t*>(data) + e.offset, e.stride,
+                                        e.descriptorCount, out.data(), now, &changed);
+                    for (uint32_t k = 0; k < e.descriptorCount; ++k) std::memcpy(buf.data() + e.offset + k * e.stride, &out[k], sizeof(VkDescriptorImageInfo));
+                }
+                patched = true;
+            }
+        }
+        if (!patched && g_lod_copies_live.load(std::memory_order_relaxed)) copy = LodCopyOf(set, now);
+        const void* given = patched ? buf.data() : data;
+        dd->d.UpdateDescriptorSetWithTemplate(device, set, t, given);
+        if (copy) dd->d.UpdateDescriptorSetWithTemplate(device, copy, t, given);
+        return;
+    }
     dd->d.UpdateDescriptorSetWithTemplate(device, set, t, data);
+}
+// Push descriptors: written into the command list itself, so the twin for the total in force is all it takes.
+VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetKHR_h(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t set, uint32_t nw,
+                                                     const VkWriteDescriptorSet* w)
+{
+    DeviceData* dd = DeviceOf(cb);
+    size_t total = 0;
+    for (uint32_t i = 0; i < nw; ++i)
+        if (BearsSampler(w[i].descriptorType) && w[i].pImageInfo) total += w[i].descriptorCount;
+    if (total && HostOf(dd)) {
+        const int lod = LodNow().total;
+        thread_local std::vector<VkWriteDescriptorSet> ww;
+        thread_local std::vector<VkDescriptorImageInfo> infos;
+        ww.assign(w, w + nw);
+        infos.resize(total);
+        size_t at = 0;
+        for (uint32_t i = 0; i < nw; ++i) {
+            if (!(BearsSampler(w[i].descriptorType) && w[i].pImageInfo)) continue;
+            for (uint32_t k = 0; k < w[i].descriptorCount; ++k) {
+                infos[at + k] = w[i].pImageInfo[k];
+                const VkSampler twin = LodSampler(*dd, infos[at + k].sampler, lod);
+                if (twin != infos[at + k].sampler) g_lod_swaps.fetch_add(1, std::memory_order_relaxed);
+                infos[at + k].sampler = twin;
+            }
+            ww[i].pImageInfo = &infos[at];
+            at += w[i].descriptorCount;
+        }
+        dd->d.CmdPushDescriptorSetKHR(cb, bp, layout, set, nw, ww.data());
+        return;
+    }
+    dd->d.CmdPushDescriptorSetKHR(cb, bp, layout, set, nw, w);
+}
+VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR_h(VkCommandBuffer cb, VkDescriptorUpdateTemplate t, VkPipelineLayout layout, uint32_t set,
+                                                                 const void* data)
+{
+    DeviceData* dd = DeviceOf(cb);
+    if (data && HostOf(dd)) {
+        thread_local std::vector<uint8_t> buf;
+        bool patched = false;
+        {
+            std::shared_lock<std::shared_mutex> lt(g_layout_mu);
+            auto tt = g_templates.find(H(t));
+            if (tt != g_templates.end() && tt->second.has_tex && tt->second.span) {
+                const TemplateInfo& ti = tt->second;
+                const int lod = LodNow().total;
+                buf.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + ti.span);
+                for (size_t i = 0; i < ti.entries.size(); ++i) {
+                    if (!ti.bears[i]) continue;
+                    const auto& e = ti.entries[i];
+                    for (uint32_t k = 0; k < e.descriptorCount; ++k) {
+                        VkDescriptorImageInfo info;
+                        std::memcpy(&info, buf.data() + e.offset + k * e.stride, sizeof(info));
+                        const VkSampler twin = LodSampler(*dd, info.sampler, lod);
+                        if (twin == info.sampler) continue;
+                        g_lod_swaps.fetch_add(1, std::memory_order_relaxed);
+                        info.sampler = twin;
+                        std::memcpy(buf.data() + e.offset + k * e.stride, &info, sizeof(info));
+                    }
+                }
+                patched = true;
+            }
+        }
+        dd->d.CmdPushDescriptorSetWithTemplateKHR(cb, t, layout, set, patched ? buf.data() : data);
+        return;
+    }
+    dd->d.CmdPushDescriptorSetWithTemplateKHR(cb, t, layout, set, data);
 }
 
 // ================================================================ NVIDIA Reflex
@@ -3458,31 +4934,47 @@ VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer_h(VkCommandBuffer cb)
     CbState* cs = Cb(cb);
     // A read nothing in this command buffer used: the user is in a later one, DLSS can still go here.
     if (cs) ResolveReads(*cs, kUserListEnd, 0, 0);
+    if (cs) {
+        if (!cs->secondary || !cs->continue_pass) { cs->in_pass = false; WorldInterrupt(*cs); }
+        if (cs->vpj_draws) g_vpj_draws.fetch_add(cs->vpj_draws, std::memory_order_relaxed);
+        if (cs->vpj_still) g_vpj_still.fetch_add(cs->vpj_still, std::memory_order_relaxed);
+        cs->vpj_draws = cs->vpj_still = 0;
+    }
     return (cs ? cs->dev : DeviceOf(cb))->d.EndCommandBuffer(cb);
 }
 VKAPI_ATTR void VKAPI_CALL CmdDispatch_h(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
 {
     CbState* cs = Cb(cb);
     if (cs) ResolveReads(*cs, kUserCompute, H(cs->comp_pipe), H(cs->comp_pipe));
+    if (cs) WorldInterrupt(*cs);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdDispatch(cb, x, y, z);
 }
 VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect_h(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o)
 {
     CbState* cs = Cb(cb);
     if (cs) ResolveReads(*cs, kUserCompute, H(cs->comp_pipe), H(cs->comp_pipe));
+    if (cs) WorldInterrupt(*cs);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdDispatchIndirect(cb, b, o);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass_h(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, VkSubpassContents c)
 {
     CbState* cs = Cb(cb);
-    if (cs) BeginPassCommon(*cs, bi->renderPass, bi->framebuffer, bi->pNext);
+    VkRenderPassBeginInfo smaller;
+    if (cs) {
+        BeginPassCommon(*cs, bi->renderPass, bi->framebuffer, bi->pNext);
+        if (WorldBeginPass(*cs, bi, c == VK_SUBPASS_CONTENTS_INLINE, &smaller)) bi = &smaller;
+    }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBeginRenderPass(cb, bi, c);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2_h(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, const VkSubpassBeginInfo* sb)
 {
     CbState* cs = Cb(cb);
-    if (cs) BeginPassCommon(*cs, bi->renderPass, bi->framebuffer, bi->pNext);
+    VkRenderPassBeginInfo smaller;
+    if (cs) {
+        BeginPassCommon(*cs, bi->renderPass, bi->framebuffer, bi->pNext);
+        if (WorldBeginPass(*cs, bi, !sb || sb->contents == VK_SUBPASS_CONTENTS_INLINE, &smaller)) bi = &smaller;
+    }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBeginRenderPass2(cb, bi, sb);
 }
 VKAPI_ATTR void VKAPI_CALL CmdNextSubpass_h(VkCommandBuffer cb, VkSubpassContents c)
@@ -3501,12 +4993,14 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass_h(VkCommandBuffer cb)
 {
     CbState* cs = Cb(cb);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdEndRenderPass(cb);
+    if (cs) { RestoreViewports(*cs); WorldEndPass(*cs); }
     if (cs) EndPassCommon(*cs); // reads after the pass (and DLSS, if it is the point) come after the game's command
 }
 VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass2_h(VkCommandBuffer cb, const VkSubpassEndInfo* e)
 {
     CbState* cs = Cb(cb);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdEndRenderPass2(cb, e);
+    if (cs) { RestoreViewports(*cs); WorldEndPass(*cs); }
     if (cs) EndPassCommon(*cs);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBeginRendering_h(VkCommandBuffer cb, const VkRenderingInfo* ri)
@@ -3532,6 +5026,8 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRendering_h(VkCommandBuffer cb, const VkRende
                 cs->depth_img = ImageOfView(ri->pDepthAttachment->imageView);
                 if (ImageInfo* ii = cs->depth_img ? ImageOf(cs->depth_img) : nullptr) {
                     cs->depth_cls = ii->cls;
+                    cs->pass_w = ii->w;
+                    cs->pass_h = ii->h;
                     ii->layout.store(ri->pDepthAttachment->imageLayout);
                     if (ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) clear_cls = ii->cls;
                 }
@@ -3548,6 +5044,18 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRendering_h(VkCommandBuffer cb, const VkRende
             e.resource = clear_cls;
             AddModel(*cs, e);
         }
+        // The world drawn small is not carried over to dynamic rendering yet: such a world keeps its full size, and the log says so.
+        cs->in_pass = false;
+        WorldInterrupt(*cs);
+        cs->in_pass = true;
+        if (Host* h = HostOf(cs->dev)) {
+            World& w = h->world;
+            if ((w.live.load(std::memory_order_relaxed) || w.prepare.load(std::memory_order_relaxed)) && !cs->secondary &&
+                ((cs->sel_depth && cs->depth_cls == cs->sel_depth) || (cs->sel_color && cs->rt_cls == cs->sel_color))) {
+                w.t_passes.fetch_add(1, std::memory_order_relaxed);
+                WorldNoteHold(w, kHoldDynamicRendering);
+            }
+        }
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBeginRendering(cb, ri);
 }
@@ -3560,6 +5068,7 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRendering_h(VkCommandBuffer cb)
         cs->rt_img = cs->depth_img = VK_NULL_HANDLE;
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdEndRendering(cb);
+    if (cs) RestoreViewports(*cs);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline_h(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p)
@@ -3573,6 +5082,11 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline_h(VkCommandBuffer cb, VkPipelineBindP
             auto it = g_pipes.find(H(p));
             cs->pipe_dynamic_viewport = it == g_pipes.end() || it->second.dynamic_viewport;
             cs->pipe_viewport_h = it == g_pipes.end() ? 1.f : it->second.viewport_h;
+            cs->pipe_depth_test = it == g_pipes.end() || it->second.depth_test;
+            cs->pipe_dynamic_scissor = it == g_pipes.end() || it->second.dynamic_scissor;
+            // A pipeline with its own fixed viewports or scissors replaces whatever was set before it.
+            if (!cs->pipe_dynamic_viewport) cs->vp_ours = cs->vp_stale = false;
+            if (!cs->pipe_dynamic_scissor) cs->sc_ours = cs->sc_stale = false;
         }
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBindPipeline(cb, bp, p);
@@ -3581,7 +5095,69 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewport_h(VkCommandBuffer cb, uint32_t first, 
 {
     CbState* cs = Cb(cb);
     if (cs && first == 0 && n && v) cs->dyn_viewport_h = v[0].height;
+    if (cs && v) {
+        for (uint32_t i = 0; i < n && first + i < CbState::kViewports; ++i) cs->vps[first + i] = v[i];
+        cs->vp_n = (std::min)(CbState::kViewports, (std::max)(cs->vp_n, first + n));
+        cs->vp_count_call = false;
+        if (cs->vp_ours && cs->in_pass) { cs->vp_stale = true; return; } // ours stay in force; the next draw gets these, adjusted
+        cs->vp_ours = false;
+    }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdSetViewport(cb, first, n, v);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount_h(VkCommandBuffer cb, uint32_t n, const VkViewport* v)
+{
+    CbState* cs = Cb(cb);
+    if (cs && n && v) cs->dyn_viewport_h = v[0].height;
+    if (cs && v) {
+        for (uint32_t i = 0; i < n && i < CbState::kViewports; ++i) cs->vps[i] = v[i];
+        cs->vp_n = (std::min)(CbState::kViewports, n);
+        cs->vp_count_call = true;
+        if (cs->vp_ours && cs->in_pass) { cs->vp_stale = true; return; }
+        cs->vp_ours = false;
+    }
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdSetViewportWithCount(cb, n, v);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetScissor_h(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r)
+{
+    CbState* cs = Cb(cb);
+    if (cs && r) {
+        for (uint32_t i = 0; i < n && first + i < CbState::kViewports; ++i) cs->scs[first + i] = r[i];
+        cs->sc_n = (std::min)(CbState::kViewports, (std::max)(cs->sc_n, first + n));
+        cs->sc_count_call = false;
+        if (cs->sc_ours && cs->in_pass) { cs->sc_stale = true; return; }
+        cs->sc_ours = false;
+    }
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdSetScissor(cb, first, n, r);
+}
+VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount_h(VkCommandBuffer cb, uint32_t n, const VkRect2D* r)
+{
+    CbState* cs = Cb(cb);
+    if (cs && r) {
+        for (uint32_t i = 0; i < n && i < CbState::kViewports; ++i) cs->scs[i] = r[i];
+        cs->sc_n = (std::min)(CbState::kViewports, n);
+        cs->sc_count_call = true;
+        if (cs->sc_ours && cs->in_pass) { cs->sc_stale = true; return; }
+        cs->sc_ours = false;
+    }
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdSetScissorWithCount(cb, n, r);
+}
+// A clear of part of the pass's pictures: in a small pass the rectangles are the small picture's.
+VKAPI_ATTR void VKAPI_CALL CmdClearAttachments_h(VkCommandBuffer cb, uint32_t na, const VkClearAttachment* atts, uint32_t nr, const VkClearRect* rects)
+{
+    CbState* cs = Cb(cb);
+    if (cs && cs->small_pass && rects) {
+        std::vector<VkClearRect> r(rects, rects + nr);
+        for (auto& c : r) {
+            const float x0 = std::floor(static_cast<float>(c.rect.offset.x) * cs->small_sx), y0 = std::floor(static_cast<float>(c.rect.offset.y) * cs->small_sy);
+            const float x1 = (std::min)(static_cast<float>(cs->small_w), std::ceil((static_cast<float>(c.rect.offset.x) + static_cast<float>(c.rect.extent.width)) * cs->small_sx));
+            const float y1 = (std::min)(static_cast<float>(cs->small_h), std::ceil((static_cast<float>(c.rect.offset.y) + static_cast<float>(c.rect.extent.height)) * cs->small_sy));
+            c.rect.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
+            c.rect.extent = {static_cast<uint32_t>((std::max)(0.f, x1 - x0)), static_cast<uint32_t>((std::max)(0.f, y1 - y0))};
+        }
+        cs->dev->d.CmdClearAttachments(cb, na, atts, nr, r.data());
+        return;
+    }
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdClearAttachments(cb, na, atts, nr, rects);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets_h(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first, uint32_t n,
                                                     const VkDescriptorSet* sets, uint32_t ndyn, const uint32_t* dyn)
@@ -3591,6 +5167,11 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets_h(VkCommandBuffer cb, VkPipelin
         // Reused per thread: no heap allocation per bind once warmed up.
         thread_local std::vector<std::pair<Id, UboRef>> fresh; // candidate ids this bind produced
         thread_local std::vector<std::pair<uint64_t, uint32_t>> dyn_of; // (binding << 32 | element) -> dynamic offset
+        thread_local std::vector<VkDescriptorSet> bound; // what the driver is given, where it differs from the game's sets
+        thread_local std::vector<uint32_t> lod_make;
+        const LodState lod_now = LodNow();
+        bound.clear();
+        lod_make.clear();
         fresh.clear();
         uint32_t di = 0;
         for (uint32_t i = 0; i < n; ++i) {
@@ -3609,6 +5190,15 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets_h(VkCommandBuffer cb, VkPipelin
             std::shared_lock<std::shared_mutex> l(sh.mu);
             auto st = sh.sets.find(H(sets[i]));
             if (st == sh.sets.end()) continue;
+            // LOD Bias: a set holding samplers written for an older total is bound through the layer's copy.
+            if (const SetLod* lod = st->second.lod.get(); lod && lod->clean_gen.load(std::memory_order_relaxed) != lod_now.gen) {
+                const VkDescriptorSet c = lod->copy.load(std::memory_order_acquire);
+                if (bound.empty()) bound.assign(sets, sets + n);
+                if (c && !lod->copy_dirty.load(std::memory_order_relaxed) && lod->copy_gen.load(std::memory_order_relaxed) == lod_now.gen) {
+                    bound[i] = c;
+                    g_lod_copy_binds.fetch_add(1, std::memory_order_relaxed);
+                } else lod_make.push_back(i);
+            }
             // This set's dynamic offsets, in binding order (Vulkan's rule; the order is worked out at layout creation).
             dyn_of.clear();
             for (const auto& bd : st->second.dynamic)
@@ -3642,6 +5232,14 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets_h(VkCommandBuffer cb, VkPipelin
                 if (g_ubo_ids.size() > 200000) g_ubo_ids.clear(); // bounded: re-learned from the next binds
                 for (const auto& f : fresh) g_ubo_ids.emplace(f.first, f.second);
             }
+        }
+        for (uint32_t i : lod_make) {
+            bound[i] = LodCopyFor(*cs->dev, sets[i], lod_now);
+            if (bound[i] != sets[i]) g_lod_copy_binds.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!bound.empty()) {
+            cs->dev->d.CmdBindDescriptorSets(cb, bp, layout, first, n, bound.data(), ndyn, dyn);
+            return;
         }
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBindDescriptorSets(cb, bp, layout, first, n, sets, ndyn, dyn);
@@ -3714,6 +5312,18 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirectCount_h(VkCommandBuffer cb, VkB
 // Barriers: reads of the scene colour (the DLSS point is right before), and layouts.
 template <class B> void BarrierImages(CbState& cs, uint32_t n, const B* bs, bool sync2)
 {
+    // A full-size picture that is behind its twin is brought up to date before the game makes it readable.
+    // Not the scene colour: its reader is the DLSS point (or the next thing that uses it), which brings it back itself.
+    if (!cs.world_dirty.empty() && !cs.in_pass)
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!IsReadLayout(bs[i].newLayout) || bs[i].oldLayout == bs[i].newLayout) continue;
+            Id cls = 0;
+            {
+                std::shared_lock<std::shared_mutex> l(g_obj_mu);
+                if (const ImageInfo* ii = ImageOf(bs[i].image)) cls = ii->cls;
+            }
+            if (cls && cls != cs.sel_color) WorldRestoreOne(cs, bs[i].image);
+        }
     for (uint32_t i = 0; i < n; ++i) {
         const VkAccessFlags2 src = bs[i].srcAccessMask, dst = bs[i].dstAccessMask;
         (void)sync2;
@@ -3741,51 +5351,51 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2_h(VkCommandBuffer cb, const VkDep
 VKAPI_ATTR void VKAPI_CALL CmdCopyImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
+    if (cs) { OnCopyRead(*cs, s, sl, H(d), true); WorldOnTransfer(*cs, d); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImage(cb, s, sl, d, dl, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImage2_h(VkCommandBuffer cb, const VkCopyImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
+    if (cs) { OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true); WorldOnTransfer(*cs, i->dstImage); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBlitImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageBlit* r,
                                           VkFilter f)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
+    if (cs) { OnCopyRead(*cs, s, sl, H(d), true); WorldOnTransfer(*cs, d); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBlitImage(cb, s, sl, d, dl, n, r, f);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBlitImage2_h(VkCommandBuffer cb, const VkBlitImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
+    if (cs) { OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true); WorldOnTransfer(*cs, i->dstImage); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBlitImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdResolveImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,
                                              const VkImageResolve* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
+    if (cs) { OnCopyRead(*cs, s, sl, H(d), true); WorldOnTransfer(*cs, d); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdResolveImage(cb, s, sl, d, dl, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdResolveImage2_h(VkCommandBuffer cb, const VkResolveImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
+    if (cs) { OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true); WorldOnTransfer(*cs, i->dstImage); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdResolveImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImageToBuffer_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, s, sl, H(d), false);
+    if (cs) { OnCopyRead(*cs, s, sl, H(d), false); WorldOnTransfer(*cs, VK_NULL_HANDLE); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImageToBuffer(cb, s, sl, d, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImageToBuffer2_h(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstBuffer), false);
+    if (cs) { OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstBuffer), false); WorldOnTransfer(*cs, VK_NULL_HANDLE); }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImageToBuffer2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage_h(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue* v, uint32_t n,
@@ -3804,6 +5414,7 @@ VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage_h(VkCommandBuffer cb, VkIma
             e.resource = cls;
             AddModel(*cs, e);
         }
+        WorldOnTransfer(*cs, img);
     }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdClearDepthStencilImage(cb, img, l, v, n, r);
 }
@@ -3860,6 +5471,7 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
 {
     CbState* cs = Cb(cb);
     if (cs && !cs->in_pass) ResolveReads(*cs, kUserSecondary, 0, 0);
+    if (cs && !cs->in_pass) WorldInterrupt(*cs);
     if (cs)
         for (uint32_t i = 0; i < n; ++i) {
             RecEvent e;
@@ -4066,11 +5678,24 @@ void MenuFill(na::glass::Snapshot& n)
     using na::glass::DebugItem;
     DeviceData* dd = GameDevice();
     if (dd) ReflexFill(*dd, n);
-    // LOD Bias: shown as the total, as on DX. It cannot be picked on Vulkan yet: a Vulkan game's
-    // samplers cannot be changed once made, so a live change means re-writing every texture
-    // binding of the running game; that is a step of its own.
+    // The levels, as on DX. The word beside them says how the level on screen is made.
+    const uint32_t asked = g_level.load(std::memory_order_relaxed);
+    n.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
+    n.level = asked == 1 ? 1 : asked == 3 ? 2 : asked == 2 ? 3 : 0; // the menu's order: DLAA, Quality, Balanced, Performance
+    if (n.enabled && asked) {
+        switch (g_level_word.load(std::memory_order_relaxed)) {
+        case 2: n.status = na::glass::PictureStatus::Upscaled; break;
+        case 3: n.status = na::glass::PictureStatus::UpscaledShaders; break;
+        case 4: n.status = na::glass::PictureStatus::FailedToStart; break;
+        default: n.status = na::glass::PictureStatus::Preparing; break;
+        }
+    }
+    // LOD Bias, as on DX: the total sets itself from the level on screen; a number picked here
+    // replaces it until the level is changed. Live: the game's texture bindings are given samplers
+    // remade for the new total (LodSampler), no restart.
     n.lod_x100 = g_lod_total_x100.load(std::memory_order_relaxed);
-    n.lod_can = false;
+    n.lod_can = Cfg().jitter && Cfg().mip_bias != 0.f;
+    n.lod_word = n.lod_can ? "Applied" : "";
     const bool on = g_user_on.load(std::memory_order_relaxed);
     const CaptureState cap = CaptureNow();
     char text[200];
@@ -4090,6 +5715,24 @@ void MenuFill(na::glass::Snapshot& n)
         {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, kIndicatorHere},
     };
     n.debug_note = cap.note;
+}
+
+// The menu's level buttons, in the menu's order (DLAA, Quality, Balanced, Performance). Live: the level
+// is made ready beside the picture on screen and takes over when it is (WorldPlan).
+void MenuSetLevel(int index)
+{
+    const uint32_t level = index == 1 ? 1u : index == 2 ? 3u : index == 3 ? 2u : 0u;
+    if (g_level.exchange(level) == level) return;
+    g_lod_pick_x100.store(0); // DX: a number picked by hand holds until the level is changed
+    SaveChoices();
+    Log("menu: level set to %s (live)", LevelName(level));
+}
+// LOD Bias picked in the menu: a total, 158 = -1.58.
+void MenuSetLod(int x100)
+{
+    g_lod_pick_x100.store(std::clamp(x100, 0, 300));
+    SaveChoices();
+    Log("menu: LOD Bias picked: a total of -%.2f (live, in force within a few pictures)", std::clamp(x100, 0, 300) / 100.0);
 }
 
 // A Debug menu button. Returns 1 when the menu should go out of view (both capture buttons, as on DX).
@@ -4245,6 +5888,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     NA_VK_DEVICE_FNS_KHR(NA_LOAD)
 #undef NA_LOAD
 #undef NA_LOAD2
+    if (!dd->d.CmdPushDescriptorSetKHR) dd->d.CmdPushDescriptorSetKHR = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(gdpa(*out, "vkCmdPushDescriptorSet"));
+    if (!dd->d.CmdPushDescriptorSetWithTemplateKHR)
+        dd->d.CmdPushDescriptorSetWithTemplateKHR = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(gdpa(*out, "vkCmdPushDescriptorSetWithTemplate"));
     if (!dd->d.CmdDrawIndirectCount) dd->d.CmdDrawIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndirectCount>(gdpa(*out, "vkCmdDrawIndirectCountAMD"));
     if (!dd->d.CmdDrawIndexedIndirectCount)
         dd->d.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(gdpa(*out, "vkCmdDrawIndexedIndirectCountAMD"));
@@ -4280,6 +5926,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         sv.set_dlss_model = [](int model) { g_dlss_model.store(model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : 255u, std::memory_order_relaxed); };
         sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };
         sv.set_jitter_r2 = [](bool r2) { g_jitter_r2.store(r2 ? 1u : 0u, std::memory_order_relaxed); };
+        sv.set_level = [](int index) { MenuSetLevel(index); };
+        sv.set_lod = [](int x100) { MenuSetLod(x100); };
         na::vkmenu::Configure(sv);
         na::vkmenu::Api api;
         const VkDevice made_device = *out;
@@ -4315,6 +5963,9 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         std::lock_guard<std::mutex> l(h->mu);
         h->dlss.Shutdown();
         SaveCaptured(*h, true);
+        WorldRetireAll(*h);
+        WorldFreeOld(*h, true);
+        LodFreeOld(*dd, true);
         FreeSizedResources(*h);
         ReleaseRetired(*h, true); // the device is idle
         const DeviceDispatch& d = dd->d;
@@ -4352,7 +6003,8 @@ struct Hook { const char* name; PFN_vkVoidFunction fn; };
 const Hook kDeviceHooks[] = {
     NA_HOOK(DestroyDevice), NA_HOOK(CreateImage), NA_HOOK(DestroyImage), NA_HOOK(CreateImageView), NA_HOOK(DestroyImageView),
     NA_HOOK(CreateBuffer), NA_HOOK(DestroyBuffer), NA_HOOK(AllocateMemory), NA_HOOK(FreeMemory), NA_HOOK(MapMemory), NA_HOOK(UnmapMemory),
-    NA_HOOK(BindBufferMemory), NA_HOOK(BindBufferMemory2), NA_HOOK_ALT("vkBindBufferMemory2KHR", BindBufferMemory2), NA_HOOK(CreateSampler),
+    NA_HOOK(BindBufferMemory), NA_HOOK(BindBufferMemory2), NA_HOOK_ALT("vkBindBufferMemory2KHR", BindBufferMemory2), NA_HOOK(CreateSampler), NA_HOOK(DestroySampler), NA_HOOK(CmdPushDescriptorSetKHR), NA_HOOK(CmdPushDescriptorSetWithTemplateKHR),
+    NA_HOOK_ALT("vkCmdPushDescriptorSet", CmdPushDescriptorSetKHR), NA_HOOK_ALT("vkCmdPushDescriptorSetWithTemplate", CmdPushDescriptorSetWithTemplateKHR),
     NA_HOOK(CreateRenderPass), NA_HOOK(CreateRenderPass2), NA_HOOK_ALT("vkCreateRenderPass2KHR", CreateRenderPass2), NA_HOOK(DestroyRenderPass),
     NA_HOOK(CreateFramebuffer), NA_HOOK(DestroyFramebuffer), NA_HOOK(CreateGraphicsPipelines), NA_HOOK(DestroyPipeline),
     NA_HOOK(CreateDescriptorSetLayout), NA_HOOK(DestroyDescriptorSetLayout), NA_HOOK(AllocateDescriptorSets), NA_HOOK(FreeDescriptorSets),
@@ -4366,6 +6018,8 @@ const Hook kDeviceHooks[] = {
     NA_HOOK_ALT("vkCmdNextSubpass2KHR", CmdNextSubpass2), NA_HOOK(CmdEndRenderPass), NA_HOOK(CmdEndRenderPass2),
     NA_HOOK_ALT("vkCmdEndRenderPass2KHR", CmdEndRenderPass2), NA_HOOK(CmdBeginRendering), NA_HOOK_ALT("vkCmdBeginRenderingKHR", CmdBeginRendering),
     NA_HOOK(CmdEndRendering), NA_HOOK_ALT("vkCmdEndRenderingKHR", CmdEndRendering), NA_HOOK(CmdBindPipeline), NA_HOOK(CmdSetViewport),
+    NA_HOOK(CmdSetViewportWithCount), NA_HOOK_ALT("vkCmdSetViewportWithCountEXT", CmdSetViewportWithCount), NA_HOOK(CmdSetScissor),
+    NA_HOOK(CmdSetScissorWithCount), NA_HOOK_ALT("vkCmdSetScissorWithCountEXT", CmdSetScissorWithCount), NA_HOOK(CmdClearAttachments),
     NA_HOOK(CmdBindDescriptorSets), NA_HOOK(CmdPushConstants), NA_HOOK(CmdDraw), NA_HOOK(CmdDrawIndexed), NA_HOOK(CmdDrawIndirect),
     NA_HOOK(CmdDrawIndexedIndirect), NA_HOOK(CmdDrawIndirectCount), NA_HOOK_ALT("vkCmdDrawIndirectCountKHR", CmdDrawIndirectCount),
     NA_HOOK_ALT("vkCmdDrawIndirectCountAMD", CmdDrawIndirectCount), NA_HOOK(CmdDrawIndexedIndirectCount),

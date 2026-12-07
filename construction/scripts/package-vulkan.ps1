@@ -80,25 +80,27 @@ Launcher "03-RESULTS-$tag-Vulkan.cmd" 'RESULTS' 'Results' ''
 NeuralAlias Vulkan - $GameName
 Build: $Commit
 
-What is in this build: DLAA, and the Home menu (the same menu as DirectX 11/12).
-Working in the menu: the On/Off switch, NeuralAlias Sharpening, and under More:
-DLSS Model, NVIDIA Reflex and the Debug menu (the three captures, jitter pattern,
-NVIDIA DLSS indicator). Shown greyed out on purpose until built for Vulkan:
-Quality/Balanced/Performance, Frame Generation, Neural Rendering, FSR 3.1,
-LOD Bias (shows its number, cannot be picked yet), Loupe and Split screen
-(Ctrl+Delete+Home shows and hides them).
+What is in this build: DLAA, the Home menu (the same menu as DirectX 11/12), and new:
+Quality / Balanced / Performance by the first method (the world drawn small), jitter
+done the DirectX way (R2), and LOD Bias live (it follows the level, or the number
+you pick under More).
+NOT in this build yet: the second method for the levels (shaders). If the game cannot
+be drawn small, the level stays picked, the word beside it does not reach "Upscaled",
+DLAA stays on screen, and the log says why.
+Still greyed out on purpose: Frame Generation, Neural Rendering, FSR 3.1, Loupe and
+Split screen (Ctrl+Delete+Home shows and hides them).
 
-What this run answers: does the Home menu open over the game with the Home key,
-look like the DirectX one, take the mouse without the game reacting, and do the
-On/Off switch and the Sharpening slider change the picture while you play?
+What this run answers: with Quality, Balanced and Performance picked in the menu,
+does the word beside the level reach "Upscaled", does the frame rate go up clearly
+against DLAA, and does the picture stay whole (no flicker, no missing parts)?
 
 1. Close the game. Run 02-INSTALL-$tag-Vulkan.cmd.
    If a DirectX NeuralAlias build is installed in the same game folder, it is set
    aside and comes back when you uninstall.
 2. In the game's settings turn Anti-Aliasing OFF.
-3. Run 00-PLAY-$tag-Vulkan.cmd. In a level, press Home. Try the On/Off switch,
-   drag Sharpening to 0 and to 100, then More: DLSS Model, Reflex, Debug menu,
-   and Close Menu (or Home again, or Escape).
+3. Run 00-PLAY-$tag-Vulkan.cmd. In a level, press Home. Pick Quality, wait a few
+   seconds, look around; then Balanced, Performance, and DLAA again. Under More,
+   move LOD Bias once. Close Menu (or Home again, or Escape).
 4. Quit the game. Run 03-RESULTS-$tag-Vulkan.cmd. It saves the logs and a short
    summary in Documents\NA-vulkan-results-<time>.
 5. Run 01-UNINSTALL-$tag-Vulkan.cmd to put everything back.

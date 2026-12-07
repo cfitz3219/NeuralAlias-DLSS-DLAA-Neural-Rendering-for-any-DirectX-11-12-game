@@ -14,7 +14,7 @@ Brought onto `main` from the November draft and made to build against today's sh
 frame model. It is a separate file that no DX11/DX12 package loads, and it stays passive
 unless a game's ini turns it on.
 
-- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (seven modes).
+- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (eight modes).
 - First real game (a 64-bit Vulkan game on an RTX card): scene, depth and camera found, real
   DLSS delivered, but about 1 frame in 16 got none (seen as flicker). Cause: the point was
   recognised by its position in its command buffer, and that game cuts its command buffers
@@ -24,8 +24,11 @@ unless a game's ini turns it on.
   picture. Live: DLAA's power switch, NeuralAlias Sharpening, DLSS Model, NVIDIA Reflex, the
   Debug menu (captures, jitter pattern, NVIDIA's DLSS indicator). Proven in the `menu` test;
   the Windows mouse/keyboard part and Reflex have not run in a game yet.
-- Not there yet, so NOT at parity with DX11/DX12: Quality/Balanced/Performance, Frame
-  Generation, FSR 3.1, Neural Rendering, picking the LOD Bias live, the Loupe and Split screen,
+- Quality / Balanced / Performance by the first method, the world drawn small (see "Levels").
+  Jitter goes through the game's viewports as on DX (R2, 16/20/24/32 positions). LOD Bias is
+  live and follows the level. Proven in the `levels` test; none of it has run in a game yet.
+- Not there yet, so NOT at parity with DX11/DX12: the second method for the levels (the
+  shaders method), Frame Generation, FSR 3.1, Neural Rendering, the Loupe and Split screen,
   the Referee, optical-flow motion (camera motion from depth only).
 - 64-bit games only.
 
@@ -119,6 +122,54 @@ the scene colour in that frame: its command buffer, what used the picture next, 
 which keys knew it. `point:` lines say which key is in use, each change of key, how
 often each key was right lately, and each second match that was left alone.
 
+## Levels: Quality, Balanced, Performance
+
+The menu's level buttons are live. Levels are numbered as on DX (0 DLAA, 1 Quality,
+2 Performance, 3 Balanced), with the same sizes (0.667, 0.58, 0.5).
+
+**Jitter.** As on DX (`native11/viewport_jitter.hpp`, the same functions): the frame's sample
+moves the viewports of the draws into the scene depth that test depth; a viewport covering the
+whole picture is widened by half a pixel each side first. The game's camera block is never
+written. DLSS is told the same sample; the camera tracker gets the matrix as rasterised. R2 by
+default, Halton from the Debug menu; 16 positions at DLAA, 20 / 24 / 32 at Quality / Balanced /
+Performance. A draw with a fixed viewport, or with no depth test, keeps the game's grid (counted).
+
+**The world drawn small** (DX: `native11/provider.cpp`, "The world drawn small"). A world pass
+is a render pass whose depth is the scene's depth or whose first colour is the scene's colour.
+While a level is on screen each such pass is begun on small pictures of the layer's instead
+(a "twin" of each picture the pass draws into, a framebuffer of twins for the same render
+pass), with its area, viewports, scissors and clear rectangles scaled. A pass that keeps what
+was there is seeded from the game's full-size picture when the twin is not this frame's. The
+game's own picture is given the layout the pass would have left it in and marked as waiting.
+Before anything else touches a waiting picture (another pass, a compute dispatch, a copy, a
+blit, a resolve, a clear, secondary lists, the end of the command buffer, a barrier to a read
+layout) it is caught up from its twin, stretched. At the DLSS point DLSS takes the twins of
+colour and depth at the small size and writes the game's full-size colour.
+
+A level is first rehearsed beside the picture on screen (status "Preparing"): its pictures are
+made and every world pass is judged; after three frames that could be drawn small whole it
+goes on screen ("Upscaled"). If a frame meets something that cannot be drawn small, the world
+goes back to full size, the log says why, and the level rests before it is tried again (600
+frames, four times longer after each failure). What holds it today, each named in the log:
+world passes drawn with dynamic rendering, through secondary command lists, with several
+subpasses or an imageless framebuffer; pictures of another size; multisampled or layered
+pictures; a format the card cannot stretch (depth needs blit to depth); a pipeline with fixed
+viewports or scissors; more than 8 catch-ups in a frame. **Until the second method (shaders)
+is built, a level that cannot hold leaves DLAA on screen with the level still picked.**
+
+**LOD Bias.** The total is the level's (-1 / -1.58 / -2 / -2.25) or the number picked in the
+menu, which holds until the level changes. DX swaps samplers at bind time; Vulkan fixes a
+sampler's bias when it is made and names samplers inside descriptor sets, so: each texture
+sampler of the game's (the DX rule, `sampler_policy.hpp WantsBias`: no comparison, anisotropic
+or linear and tiling, with mip levels) gets a twin whose bias is the total; whatever the game
+writes into a set (plain writes, update templates, push descriptors) is written with the twin;
+a set that still holds samplers written for an older total is bound through the layer's own
+copy of it, and the game's later writes go to the copy too. The game's own sets are never
+rewritten behind its back. A new total takes force once it has held for 8 pictures (a dragged
+slider does not remake samplers at each step). Left behind and counted in the `lod:` log line:
+samplers fixed into a set layout, update-after-bind sets, sets with inline data, sets with a
+size picked at allocation. Unlike DX, samplers bound after the DLSS point are not told apart.
+
 ## The Home menu
 
 `src/host_vk/menu`. One menu for every API: the page (`src/host_dx12/overlay/glass/menu.rml`),
@@ -193,8 +244,8 @@ processed picture.
 
 - `plain`: checks the selection, the camera at byte 64, DLSS before the tonemap
   and not at the mid-scene copy, that draws are counted once, a resize, and the log.
-- `jitter`: checks that jitter reaches the GPU in rows 0/1 only, that the picture
-  moves by exactly the jitter DLSS is told, and the mip bias.
+- `jitter`: checks that the game's camera block is left untouched, that the picture
+  moves by exactly the jitter DLSS is told (measured on the picture), and the mip bias.
 - `motion`: the camera moves; the camera motion vectors are within 0.001 px of
   the true motion.
 - `flip`: the same with a D3D-style projection and a negative viewport.
@@ -207,8 +258,14 @@ processed picture.
 - `menu`: at 2580x1080 the menu is opened on the game's picture; checks it is drawn in full
   with frosted glass and colours that follow the picture, which controls are live and which
   greyed out, the power switch off and on (the game's own picture, then the processed one),
-  a greyed-out level doing nothing, More and Close Menu, and a resize with the menu open.
+  More and Close Menu, and a resize with the menu open.
   Saves pictures (`menu-*.ppm`) beside the log.
+
+- `levels`: at 1280x720 Quality, Balanced, Performance and DLAA again are picked in the menu.
+  For each: the level on screen, DLSS given the level's size on every frame, both scene passes
+  drawn small, the mid-scene copy still reading the scene at full size, the jitter cycle, and
+  the LOD Bias measured on the picture (a texture whose mip level N holds N/8), once through a
+  set written at the start and once through a set written every frame by a template.
 
 With `NA_VK_TEST_VALIDATION=1` the test also runs the Khronos validation layer,
 synchronization checks included, *below* our layer, so it checks the commands we
@@ -219,13 +276,12 @@ on an RTX GPU yet.
 
 ## Not done yet (honest list)
 
-- Render-small upscaling (Quality/Balanced/Performance) and RCAS.
+- The second method for the levels (shaders); the world drawn small for dynamic rendering,
+  secondary lists, several subpasses and imageless framebuffers; the Referee's picture check.
 - The menu's Windows input part has not run in a game. The menu's power switch is not saved.
   No menu when the game presents on a queue that cannot draw (logged).
 - DLSS's reset on a camera cut lands one frame late, because DLSS is recorded
   before the frame's camera is known (the camera motion itself is not late).
-- No jitter for cameras in push constants or `vkCmdUpdateBuffer`. Those are found,
-  but jitter is written only into mapped memory.
 - MSAA scene colour and depth are refused with a reason.
 - Not handled yet: descriptor buffers (`VK_EXT_descriptor_buffer`), push
   descriptors, and buffer device addresses (cameras read through a pointer).

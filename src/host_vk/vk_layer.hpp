@@ -48,6 +48,15 @@ struct NaVkStats {
     uint64_t user_off;             // frames where the DLSS spot was found while the person had DLAA switched off (nothing recorded)
     uint64_t sharpened;            // frames NeuralAlias Sharpening was recorded on
     uint32_t sharpness;            // the slider, 0..100, as the last frame used it
+    uint64_t upscaled;             // frames DLSS was given the world drawn small
+    uint32_t render_w, render_h;   // the size of the picture DLSS was last given
+    uint32_t level, level_shown;   // the level asked for and the one on screen: 0 DLAA, 1 Quality, 2 Performance, 3 Balanced
+    uint32_t method_shown;         // 0 full size, 1 the world drawn small, 2 the shaders
+    uint32_t world_hold;           // why the world is not drawn small right now (0: nothing holds it)
+    uint64_t world_small_passes, world_restores, world_seeds; // of the game's passes sent to the small pictures; stretches back; fills
+    uint64_t vpj_draws, vpj_still; // scene draws that carried the jitter through their viewports, and that could not
+    int32_t lod_total_x100;        // LOD Bias in force, as a total (158 = -1.58)
+    uint64_t lod_twins, lod_swaps, lod_shadows, lod_left; // samplers remade for a new total; texture bindings given them; sets copied; left as made
 };
 
 // Copies the current stats; returns 1 when `out->size` matched.

@@ -16,8 +16,11 @@ void main()
 {
     const uvec2 id = gl_GlobalInvocationID.xy;
     if (id.x >= pc.size.x || id.y >= pc.size.y) return;
-    vec4 c = texelFetch(u_in, ivec2(id), 0);
+    // The picture given may be smaller than the one made (a level below DLAA): it is read by
+    // position 0..1, which at the same size is exactly the same pixel.
+    const vec2 uv = (vec2(id) + 0.5) / vec2(pc.size);
+    vec4 c = textureLod(u_in, uv, 0.0);
     if (pc.mode == 2u) c = c.bgra;
-    if (pc.mode == 3u) c = vec4(texelFetch(u_motion, ivec2(id), 0).xy, 0.0, 1.0);
+    if (pc.mode == 3u) c = vec4(texelFetch(u_motion, ivec2(uv * vec2(textureSize(u_motion, 0))), 0).xy, 0.0, 1.0);
     imageStore(u_out, ivec2(id), c);
 }
