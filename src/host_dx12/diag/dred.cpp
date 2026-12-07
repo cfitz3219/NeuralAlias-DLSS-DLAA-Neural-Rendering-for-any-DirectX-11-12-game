@@ -169,6 +169,8 @@ void ReportIfRemoved(ID3D12Device* device)
         text += DescribeRemoval(device);
         const std::string trail = na::diag::crumbs::Status();
         if (!trail.empty()) text += "\r\n---- AMD FidelityFX Breadcrumbs (NeuralAlias passes) ----\r\n" + trail;
+        const std::string recent = na::eventlog::Recent();
+        if (!recent.empty()) text += "\r\n---- The last decisions before the removal (oldest first, newest last) ----\r\n" + recent;
     } catch (...) {
         text = "device removed: report failed (out of memory)\r\n";
     }
