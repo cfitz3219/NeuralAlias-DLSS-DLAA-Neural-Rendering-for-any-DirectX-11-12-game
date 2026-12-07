@@ -82,6 +82,58 @@ float3 sampleLinear(Texture2D<float4> picture, float2 pos, int2 edge) {
                 lerp(DECODE(picture[int2(a.x,b.y)].rgb),DECODE(picture[b].rgb),f.x),f.y);
 #endif
 }
+// Match the visible detail in a tile against the previous finished picture. The
+// game may have supplied the motion of a surface behind this feature.
+groupshared float oldTile[22*22], newTile[8*8], costs[256];
+groupshared uint choices[256];
+groupshared float fixedCost, detailTrust;
+groupshared float2 displacement;
+float visibleY(float3 rgb) {
+    float y=max(0,luminance(DECODE(rgb)));
+    return y/(.25+y);
+}
+void matchTile(uint2 tile, uint lane, int2 edge, bool canSearch) {
+    if(lane==0) { displacement=0; detailTrust=0; }
+    GroupMemoryBarrierWithGroupSync();
+    if(!canSearch) return;
+    const int2 origin=int2(tile)*16;
+    for(uint j=lane;j<22*22;j+=256) {
+        int2 at=clamp(origin-14+2*int2(j%22,j/22),int2(0,0),edge);
+        oldTile[j]=visibleY(older[at].rgb);
+    }
+    if(lane<64) {
+        int2 at=min(origin+2*int2(lane%8,lane/8),edge);
+        newTile[lane]=visibleY(newer[at].rgb);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    float cost=1e6;
+    if(lane<225) {
+        uint x=lane%15,y=lane/15;
+        float sum=0;
+        [unroll] for(uint row=0;row<8;row++) {
+            [unroll] for(uint col=0;col<8;col++) {
+                sum+=min(.32,abs(oldTile[(row+y)*22+col+x]-newTile[row*8+col]));
+            }
+        }
+        cost=sum/64+.0002*length(float2(x,y)-7);
+    }
+    costs[lane]=cost;
+    choices[lane]=lane;
+    if(lane==112) fixedCost=cost;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint stride=128;stride;stride>>=1) {
+        if(lane<stride && costs[lane+stride]<costs[lane]) {
+            costs[lane]=costs[lane+stride]; choices[lane]=choices[lane+stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(lane==0) {
+        uint winner=choices[0];
+        displacement=2*(int2(winner%15,winner/15)-7);
+        detailTrust=saturate((fixedCost-costs[0]-.001)/.016)*(1-smoothstep(.025,.095,costs[0]));
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
 [numthreads(16,16,1)]
 void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupIndex) {
     uint2 p=tile.xy*16+tid.xy;
@@ -114,7 +166,13 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         h9[i]=sum/9;
     }
     GroupMemoryBarrierWithGroupSync();
+    uint2 tileCenter=min(tile.xy*16+8,uint2(edge));
+    uint2 tileAt=min(tileCenter*uint2(mw,mh)/uint2(width,height),uint2(mw-1,mh-1));
+    float2 tileMotion=motion[tileAt]*mvScale*float2(width,height)/float2(mw,mh);
+    float tileChange=abs(diff[8*28+8])+abs(diff[8*28+18])+abs(diff[18*28+8])+abs(diff[18*28+18]);
+    matchTile(tile.xy,lane,edge,tileChange>.04 && all(abs(tileMotion)<32) && width>=32 && height>=32);
     if(p.x<width && p.y<height) {
+    bool pixelChanged=false;
     float disagreement=0;
     [unroll] for(uint k=0;k<9;k++) disagreement+=h9[(tid.y+k)*16+tid.x];
     disagreement*=255.0/9;
@@ -136,7 +194,7 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         float4 g=generated[p];
         float3 atTime=lerp(DECODE(older[p].rgb),DECODE(newer[p].rgb),fraction);
         generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),atTime,weight)),g.a);
-        InterlockedAdd(changed,1);
+        pixelChanged=true;
     } else if(speed>=.85 && speed<min(width,height)*.25 && spread<1.5+.12*speed) {
         // Keep moving detail from flashing outside both real pictures. A branch can
         // legitimately cross this pixel between frames: check its measured path too.
@@ -151,7 +209,7 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         float slack=lerp(.075,.025,localChange);
         bool movingContrast=fixedDelta>.09+.12*max(0,lo);
         const bool fastMotion=speed>8;
-        if(y>0 && (fastMotion || movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)) {
+        if(fastMotion || (y>0 && (movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack))) {
             // Vectors live on the newer picture. Look up the vector at the estimated
             // arrival point to account for changing displacement across a zoom or pan.
             float2 next=float2(p)-(1-fraction)*center;
@@ -181,15 +239,51 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
                 float agreement=1-smoothstep(.045,.16,pathError);
                 float coherence=1-smoothstep(.08,.24,spread/max(speed,2));
                 float motionDetail=.85*agreement*coherence*smoothstep(8.0,12.0,speed);
-                if(target!=y || motionDetail>0) {
-                    float3 limited=rgb*min(target/y,2.0);
+                if(fastMotion && coherence>0 && all(prev>=2) && all(next>=2) &&
+                   all(prev<=edge-2) && all(next<=edge-2)) {
+                    // Check nearby real detail on the same trajectory. Overlapping layers
+                    // can have the same central brightness but different neighbourhoods.
+                    float along=abs(a-b), fixed=abs(luminance(fixedOld)-luminance(fixedNew));
+                    const int2 offsets[4]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2)};
+                    [unroll] for(uint tap=0;tap<4;tap++) {
+                        int2 offset=offsets[tap];
+                        float oldY=luminance(DECODE(older[int2(round(prev))+offset].rgb));
+                        float newY=luminance(DECODE(newer[int2(round(next))+offset].rgb));
+                        along+=abs(oldY-newY);
+                        fixed+=abs(luminance(DECODE(older[int2(p)+offset].rgb))-
+                                   luminance(DECODE(newer[int2(p)+offset].rgb)));
+                    }
+                    float unit=.1+max(0,pathHi);
+                    float pathWins=saturate((fixed-along)/(5*.12*unit));
+                    float localMatch=1-smoothstep(.04,.22,along/(5*unit));
+                    float colorMatch=1-smoothstep(.08,.35,pathError);
+                    motionDetail=max(motionDetail,.92*coherence*pathWins*localMatch*colorMatch);
+                }
+                if((y>0 && target!=y) || motionDetail>0) {
+                    float3 limited=y>0 ? rgb*min(target/y,2.0) : rgb;
                     float3 atTime=lerp(oldPath,newPath,fraction);
                     generated[p]=float4(ENCODE(lerp(limited,atTime,motionDetail)),g.a);
-                    InterlockedAdd(changed,1);
+                    pixelChanged=true;
                 }
             }
         }
     }
+    if(detailTrust>0) {
+        float2 prev=float2(p)+fraction*float2(displacement);
+        float2 next=float2(p)-(1-fraction)*float2(displacement);
+        if(all(prev>=0)&&all(next>=0)&&all(prev<=edge)&&all(next<=edge)) {
+            float3 a=sampleLinear(older,prev,edge), b=sampleLinear(newer,next,edge);
+            float3 t=lerp(a,b,fraction);
+            float relative=length(a-b)/(.15+max(0,luminance(t)));
+            float use=detailTrust*(1-smoothstep(.11,.43,relative));
+            if(use>0) {
+                float4 g=generated[p];
+                generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),t,use)),g.a);
+                pixelChanged=true;
+            }
+        }
+    }
+    if(pixelChanged) InterlockedAdd(changed,1);
     }
     GroupMemoryBarrierWithGroupSync();
     if(lane==0 && changed) touched.InterlockedAdd(countAt,changed);

@@ -5,6 +5,9 @@
 #include "fake_ngx_runtime.hpp"
 #include "core/fold_shading.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
+#include "host_dx12/scale/frame_trial.hpp"
+#include <chrono>
+#include <thread>
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
@@ -101,7 +104,10 @@ int main(int argc,char** argv){
     // NVIDIA's optical flow offered first, as the host offers it (j2_flow.hpp): its vectors must feed the
     // measurement of the small picture, as on the DX11 route.
     const bool measured_flow=argc>1&&std::strcmp(argv[1],"--world-real-measured")==0;
-    const bool real_dlss=measured_flow||(argc>1&&std::strcmp(argv[1],"--world-real")==0);
+    // The uncapped variant is a manual benchmark. Different machines can be CPU or GPU limited.
+    const bool shader_load=argc>1&&std::strcmp(argv[1],"--world-real-load")==0;
+    const bool timed_trial=shader_load||(argc>1&&std::strcmp(argv[1],"--world-real-trial")==0);
+    const bool real_dlss=timed_trial||measured_flow||(argc>1&&std::strcmp(argv[1],"--world-real")==0);
     const bool stencil=argc>1&&std::strcmp(argv[1],"--stencil")==0;
     const bool vector4=argc>1&&std::strcmp(argv[1],"--vector4")==0;
     const bool boundary=argc>1&&std::strcmp(argv[1],"--boundary")==0;
@@ -170,7 +176,15 @@ Texture2D<uint> Attachment:register(t2);
 float4 vs(uint i:SV_VertexID):SV_Position{return float4(float2((i<<1)&2,i&2)*2-1,.5,1);}
 float4 hud():SV_Target{return float4(8,2,4,.75);}
 #ifdef REAL_DLSS
-float4 ps(float4 position:SV_Position):SV_Target{return float4(.25+.25*position.xy/ScreenSize.xy,.38,.75);}
+float4 ps(float4 position:SV_Position):SV_Target{
+    float blue=.38;
+#ifdef SHADER_LOAD
+    float4 phase=position.xyxy*.0031;
+    [loop] for(uint i=0;i<4096;++i) phase=sin(phase*1.01+float4(.041,.053,.067,.071));
+    blue+=.005*dot(phase,float4(.2,.3,.4,.1));
+#endif
+    return float4(.25+.25*position.xy/ScreenSize.xy,blue,.75);
+}
 float4 water(float4 position:SV_Position):SV_Target{uint2 p=uint2(position.xy);float4 c=CopiedColor.Load(int3(p,0));return float4(c.xy,c.b+.04*CopiedDepth.Load(int3(p,0)),.75);}
 #else
 float4 ps():SV_Target{return float4(ScreenSize.xy,marker+INVERSE_ERROR+MATERIAL,.75);}
@@ -189,6 +203,7 @@ float4 water(float4 position:SV_Position):SV_Target{
 )";
     code=std::string(materials?"#define MATERIAL Material.Load(int3(0,0,0)).x\n":"#define MATERIAL 0\n")+code;
     if(real_dlss)code="#define REAL_DLSS\n"+code;
+    if(shader_load)code="#define SHADER_LOAD\n"+code;
     if(mrt)code="#define MRT\n"+code;
     test::ComPtr<ID3DBlob> vs,ps,blob,error;REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,"vs","vs_5_0",0,0,&vs,&error)));
     REQUIRE(SUCCEEDED(D3DCompile(code.data(),code.size(),nullptr,nullptr,nullptr,mrt?"world_mrt":"ps","ps_5_0",0,0,&ps,&error)));
@@ -388,7 +403,46 @@ float4 water(float4 position:SV_Position):SV_Target{
     for(int i=0;i<8;++i)frame(false);
     auto status=na::scale::GetAutomaticSceneStats();
     if(unified){
-        if(wrong_picture){
+        if(timed_trial){
+            // A capped game cannot gain another 16 FPS. Both methods must reach the actual
+            // presenter. The retained native frame and DLSS output stay readable throughout.
+            using namespace na::scale;
+            const auto paced_frame = [&] {
+                const auto next = std::chrono::steady_clock::now() + std::chrono::milliseconds(45);
+                frame(true);
+                if (!shader_load) std::this_thread::sleep_until(next);
+            };
+            na::settings::Get().j2_fold_mode.store(0);
+            const auto warm_end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+            do { paced_frame(); } while (std::chrono::steady_clock::now() < warm_end);
+            na::settings::Get().j2_fold_mode.store(1);
+            bool world = false, fold = false;
+            double base = 0, world_fps = 0, fold_fps = 0;
+            const auto trial_end = std::chrono::steady_clock::now() + std::chrono::seconds(22);
+            while (std::chrono::steady_clock::now() < trial_end && !fold_fps &&
+                   !(shader_load && world_fps >= base + 16 && base > 0)) {
+                paced_frame();
+                auto& session = SessionFor(false);
+                std::lock_guard<std::mutex> lock(session.mutex);
+                if (session.chain != chain.Get()) continue;
+                const auto& shown = session.scope;
+                if (shown.width == w && shown.height == h && shown.level == 1) {
+                    world |= shown.method == Method::World;
+                    fold |= PreferFold(false, 1) && shown.method == Method::Fold;
+                }
+                base = session.trial.baseline;
+                world_fps = session.trial.WorldFps();
+                fold_fps = session.trial.FoldFps();
+            }
+            std::printf("Accepted DX12 frames: baseline %.2f, world %.2f, Fold %.2f, world seen %d, Fold seen %d\n",
+                        base, world_fps, fold_fps, world, fold);
+            CHECK(base > 0 && world && world_fps > 0);
+            if (!shader_load) {
+                CHECK(fold && fold_fps > 0);
+                CHECK(world_fps < base + 16 && fold_fps < base + 16);
+            }
+            REQUIRE(pixels(d,color.Get(),55,66,9,true,real_dlss)==0);
+        } else if(wrong_picture){
             for(unsigned i=0;i<90&&!status.held;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
             CHECK(status.held&&std::strstr(status.reason,"failed the Referee picture check"));
             CHECK(status.small_frames>=2&&status.comparison_frames>=4);

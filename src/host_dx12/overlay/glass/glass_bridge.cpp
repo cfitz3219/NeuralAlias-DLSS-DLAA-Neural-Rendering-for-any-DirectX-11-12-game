@@ -1,3 +1,4 @@
+#include "host_dx12/scale/frame_trial.hpp"
 #include "glass_bridge.hpp"
 
 #include "core/fold_shading.hpp"
@@ -411,11 +412,12 @@ void FillSnapshot(Snapshot& s, const char* game)
     const bool native11 = na::on12::NativeRoute();
     const uint32_t stored = st.j2_fold_mode.load();
     const WorldNow world = ReadWorld(native11, stored);
-    s.level = IndexOfStored(stored);
+    const bool fold_trial = na::scale::PreferFold(native11, stored);
+    s.level = IndexOfStored(fold_trial && stored == na::fold::kLevelBalanced ? 1 : stored);
     s.levels.clear();
     const bool fsr = na::dlss::UsingFsr316();
     const char* native_name = fsr ? "FSR Native AA" : "DLAA";
-    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, i != kBalancedIndex || world.balanced_offered});
+    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, i != kBalancedIndex || (world.balanced_offered && !fold_trial)});
 
     char running_text[240]{};
     bool running;
@@ -435,7 +437,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;
-        else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
+        else if (stored != 0 && st.j2_level_shown.load() == (fold_trial && stored == na::fold::kLevelBalanced ? 1u : stored))
             s.status = PictureStatus::UpscaledShaders;
         else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))
             s.status = PictureStatus::FailedToStart;

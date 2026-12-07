@@ -1,3 +1,4 @@
+#include "host_dx12/scale/frame_trial.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
@@ -132,6 +133,7 @@ struct Slot {
 
 struct PendingHistory {
     bool folded = false;
+    scale::ScalePicture scale_picture;
     na::nr::native::RecordingLease native_source;
     uint64_t native_source_serial=0;
     bool native_delivery=false;
@@ -275,6 +277,8 @@ struct State {
     std::atomic<bool> wwii_scene_camera{false};
     na::wwii::SceneCameraReceipt wwii_submitted_camera;
     uint64_t frame = 1;             // game Present interval, not Execute attempt
+    scale::ScalePicture submitted_scale;
+    uint64_t scale_frame = 0;
     uint64_t submitted_frame = 0;   // last interval that actually submitted DLAA
     // Camera-free DLAA (VARIANTS camera/optional, motion/measured-total, depth/direction-from-depth-writes).
     bool no_camera_last = false;    // the last delivered frame had no camera: the tracker is a frame or more behind
@@ -2450,6 +2454,8 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    g.submitted_scale = p.scale_picture;
+    g.scale_frame = p.frame;
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
@@ -2947,7 +2953,6 @@ struct FoldPass {
     bool prepare_after = false;
     na::dlss::EvalDesc prepare_desc{};
     uint64_t release_view_after = 0;
-    double prepare_wait_ms = 0, prepare_wait_longest_ms = 0; // how long a switch frame waited for NVIDIA
     na::fold::Status st;
 } g_fold;
 bool fold_init() { const bool ok = g_fold.pass.Init(g.device.Get(), kRing); g_fold.pass.Tag("dx12"); return ok; }
@@ -2963,9 +2968,9 @@ void fold_dispatch(ID3D12GraphicsCommandList* l, const na::dlss::EvalDesc& base,
 }
 // motion_ready: this mode's motion plane already holds this frame's kept vectors (sampled motion).
 void fold_record(ID3D12GraphicsCommandList* l, const na::dlss::EvalDesc& base, na::fold::Mode m, UINT slot, bool warming,
-                 na::dlss::EvalDesc* out, bool motion_ready = false)
+                 na::dlss::EvalDesc* out, bool motion_ready = false, bool planes_ready = false)
 {
-    g_fold.pass.Record(l, base, m, slot, warming, out, kFoldViewId, na::settings::Get().j2_preset.load(), motion_ready);
+    g_fold.pass.Record(l, base, m, slot, warming, out, kFoldViewId, na::settings::Get().j2_preset.load(), motion_ready, planes_ready);
 }
 void fold_done(ID3D12GraphicsCommandList* l, na::fold::Mode m) { g_fold.pass.Done(l, m); }
 na::fold::Mode fold_frame_mode() { return g_fold.frame_mode; }
@@ -5276,9 +5281,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     if (!phys) {
         // The world drawn small (as on the DX11 route, Cort's CK3 run 2026-11-29): the small picture's motion
-        // working set is built beside the game before the first small frame needs it and kept while a level is
-        // asked for, so that frame is not left out; and Balanced, which exists only as a smaller picture, becomes
-        // Quality where the smaller picture is held, so the menu never names a level that is not on screen.
+        // working set is prepared before the first small frame needs it. FSR keeps its
+        // existing fallback. DLSS can revisit physical Balanced after trying Fold Quality.
         const auto world = na::scale::GetAutomaticSceneStats();
         if (world.manages_levels && world.requested_level && world.render_w && world.render_h && (measured || na::j2::flow::Enabled())) {
             na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), world.render_w, world.render_h);
@@ -5286,7 +5290,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         static uint32_t balanced_held = 0;
         balanced_held = world.manages_levels && world.held && world.requested_level == na::fold::kLevelBalanced ? balanced_held + 1 : 0;
-        if (balanced_held >= 300) {
+        if (na::dlss::UsingFsr316() && balanced_held >= 300) {
             balanced_held = 0;
             na::settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
             na::eventlog::Emit("dlss_level", "api=dx12 asked=Balanced now=Quality why=\"%s\"", world.reason);
@@ -5536,6 +5540,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     static uint64_t folded_last_frame = 0; // the frame whose folded picture the folded working set holds
     static na::fold::Mode folded_last_mode = na::fold::Mode::Off;
     bool folded_ready = false;
+    bool folded_inputs_written = false;
     {
         const na::fold::Mode fold_asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         // The whole picture's working set is kept while motion is measured (a level searching its folded
@@ -5645,6 +5650,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 auto& fold_planes = g_fold.pass.PlanesFor(sampled_mode);
                 na::dlss::EvalDesc fold_src{};
                 fold_src.color = g.color_in.Get(); fold_src.depth = g.depth32.Get(); fold_src.motion = g.motion.Get();
+                folded_inputs_written = true;
                 fold_dispatch(l, fold_src, fold_planes, fold_blk, fold_pick, (g.slot % kRing) * 2 + 1, true);
                 std::vector<D3D12_RESOURCE_BARRIER> fold_bars;
                 fold_bars.push_back(uav_barrier(fold_planes.color.Get())); fold_bars.push_back(uav_barrier(fold_planes.depth.Get()));
@@ -6014,7 +6020,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // mode, waiting here only for whatever of NVIDIA's work is left (about none when a frame takes
         // longer than the creation). The old mode's feature is never evaluated after the new one exists.
         bool ready = false;
-        g_fold.prepare_wait_ms = 0;
         const Mode shown_before = g_fold.pass.hand.shown;
         const Mode target = why ? Mode::Off : (asked != Mode::Off && asked == g_fold.pass.hand.refused ? shown_before : asked);
         if (target != shown_before) {
@@ -6036,11 +6041,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 na::dlss::EvalDesc want{};
                 if (target == Mode::Off) want = e;
                 else na::fold::Pass::Describe(e, target, kFoldViewId, na::settings::Get().j2_preset.load(), &want);
-                auto st = na::dlss::PreparedState(want);
-                if (st == na::dlss::Prepared::Making) {
-                    st = na::dlss::WaitPrepared(want, &g_fold.prepare_wait_ms);
-                    g_fold.prepare_wait_longest_ms = (std::max)(g_fold.prepare_wait_longest_ms, g_fold.prepare_wait_ms);
-                }
+                // Keep this frame on its current feature while preparation finishes.
+                const auto st = na::dlss::PreparedState(want);
                 if (st == na::dlss::Prepared::Ready) ready = true;
                 else if (st == na::dlss::Prepared::Failed) {
                     g_fold.pass.hand.Refuse(target);
@@ -6080,7 +6082,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         if (step.show != Mode::Off) {
             na::dlss::EvalDesc fe{};
-            fold_record(l, e, step.show, g.slot, false, &fe, sampled_ok);
+            fold_record(l, e, step.show, g.slot, false, &fe, sampled_ok, folded_inputs_written && !shifted);
             e = fe;
             fold_shown = step.show;
             ++(coarse ? g_fold.coarse_frames : g_fold.fine_frames);
@@ -6512,6 +6514,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (windowed) { ++g.stats.window_frames; g.win.last_eval = g.frame; }
     if (phys) phys_report.result = PhysicalOutcome::Evaluated;
     pending.folded = fold_shown != na::fold::Mode::Off;
+    const bool world = phys && phys->world_level && (rw < ow || rh < oh);
+    pending.scale_picture = {world ? scale::Method::World : pending.folded ? scale::Method::Fold : scale::Method::Native,
+                             world ? phys->world_level : uint32_t(fold_shown), depth_id, ow, oh};
     *out_list = l;
     return true;
 }
@@ -10313,6 +10318,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
                 receipt->ordinal = g.frame;
                 receipt->owns_temporal_inputs = g.enabled.load(std::memory_order_relaxed);
                 receipt->eligible = o.scene;
+                if (g.scale_frame == g.frame) receipt->scale_trial.picture = g.submitted_scale;
                 // Upload buffers may be reused with an earlier matrix patch, even after jitter stops.
                 receipt->jittered = (g.jit.applied && g.jit.valid && g.jit.frame == g.frame) ||
                                     (settings::ComparisonBaseline() && g.jitter_writes.Size());

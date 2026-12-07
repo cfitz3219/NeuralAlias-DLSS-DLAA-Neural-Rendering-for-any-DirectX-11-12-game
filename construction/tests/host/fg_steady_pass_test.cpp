@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 #pragma comment(lib, "d3dcompiler.lib")
@@ -205,11 +206,50 @@ struct Reference {
 };
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("fg_steady_pass_test");
     const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // Offline replay of an already generated FP16 picture. A zero guide exercises
+    // recovery from the visible pair alone. Only the test waits for a readback.
+    if (argc == 9 && std::strcmp(argv[1], "--captured") == 0) {
+        const UINT w = std::stoul(argv[2]), h = std::stoul(argv[3]);
+        const float phase = std::stof(argv[4]);
+        test::List commands;
+        REQUIRE(w && h && phase > 0 && phase < 1 && commands.Create(d.device.Get()));
+        std::vector<ComPtr<ID3D12Resource>> uploads;
+        ComPtr<ID3D12Resource> frames[3];
+        const auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const auto write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        for (unsigned i = 0; i < 3; ++i) {
+            std::vector<uint16_t> pixels(size_t(w) * h * 4);
+            std::ifstream file(argv[5+i], std::ios::binary);
+            REQUIRE(file.read(reinterpret_cast<char*>(pixels.data()), pixels.size()*sizeof(uint16_t)));
+            frames[i] = test::CreateTexture(d.device.Get(),w,h,fmt,D3D12_RESOURCE_STATE_COPY_DEST,
+                                             i==2 ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+            REQUIRE(frames[i]);
+            upload(d,commands,frames[i].Get(),pixels.data(),w*8,h,i==2?write:read,uploads);
+        }
+        auto motion = test::CreateTexture(d.device.Get(),1,1,DXGI_FORMAT_R32G32_FLOAT,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+        REQUIRE(motion);
+        const float zero[2]{};
+        upload(d,commands,motion.Get(),zero,sizeof(zero),1,read,uploads);
+        na::fg::SteadyPass pass;
+        char why[160]{};
+        REQUIRE(pass.Init(d.device.Get(),fmt,why,sizeof why));
+        REQUIRE(pass.Record(commands.list.Get(),frames[2].Get(),frames[0].Get(),frames[1].Get(),motion.Get(),w,h,1,1,0,na::fg::SteadyPass::kLinear,phase));
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        auto result=readback(d,commands,frames[2].Get(),write,fp);
+        REQUIRE(result && SUCCEEDED(commands.list->Close()));
+        ID3D12CommandList* lists[]={commands.list.Get()};
+        d.queue->ExecuteCommandLists(1,lists);
+        d.WaitIdle();
+        const auto pixels=rows_of<uint16_t>(result.Get(),fp,w*4,h);
+        std::ofstream file(argv[8],std::ios::binary);
+        REQUIRE(file.write(reinterpret_cast<const char*>(pixels.data()),pixels.size()*sizeof(uint16_t)));
+        return 0;
+    }
     {   // A format other than linear FP16 is refused with a plain reason.
         na::fg::SteadyPass refused;
         char why[112] = {};
@@ -258,7 +298,7 @@ int main()
     Reference ref;
     REQUIRE(ref.Init(d.device.Get()));
     auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label,
-                   float fraction = 0.5f, bool flashes = false, bool translated = false) -> int {
+                   float fraction = 0.5f, bool flashes = false, bool translated = false, bool missing_guide = false) -> int {
         auto interpolated = gen;
         const size_t flash = size_t(30 * W + 72), crossing = size_t(30 * W + 58);
         if (flashes) for (int channel = 0; channel < 3; ++channel) {
@@ -303,6 +343,19 @@ int main()
         uint32_t counted = 0;
         const bool have_count = pass.ReadChanged(5, &counted);
         std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against the shader %u\n", label, n, changed, counted, mismatches);
+        if (missing_guide) {
+            double error = 0, uncorrected = 0;
+            const int shift = int(std::round(6 * fraction));
+            for (int y = 8; y < int(H)-8; ++y) for (int x = 16; x < int(W)-16; ++x) {
+                const size_t pos = 4*(y*W+x);
+                const float want = pv::XMConvertHalfToFloat(older[pos+4*shift]);
+                error += std::abs(pv::XMConvertHalfToFloat(a[pos])-want);
+                uncorrected += std::abs(pv::XMConvertHalfToFloat(interpolated[pos])-want);
+            }
+            std::printf("Moving detail with zero guide, phase %.2f: error %.1f -> %.1f\n",fraction,uncorrected,error);
+            CHECK(error < .5 * uncorrected);
+            return 0;
+        }
         if (translated) {
             // Red detail shifts left ten display pixels. The synthetic
             // interpolator supplies an equally bright neutral picture.
@@ -313,6 +366,10 @@ int main()
             const float uncorrected = pv::XMConvertHalfToFloat(interpolated[p]);
             CHECK(std::abs(actual - expected) < .75f * std::abs(uncorrected - expected));
             CHECK(a[p + 3] == interpolated[p + 3]);
+            const size_t black = (20 * W + 24) * 4;
+            CHECK(interpolated[black] == 0);
+            CHECK(pv::XMConvertHalfToFloat(a[black]) > .20f);
+            CHECK(a[black + 3] == interpolated[black + 3]);
         } else if (fraction == 0.5f) {
             CHECK(mismatches == 0);
             if (flashes) {
@@ -423,6 +480,7 @@ int main()
                 gen[at + c] = pv::XMConvertFloatToHalf(.2126f * (a + .09f) + .7874f * .03f);
             }
         }
+        for (int c = 0; c < 3; ++c) gen[(20 * W + 24) * 4 + c] = 0;
         const float sx = 10.f * MW / W;
         std::vector<float> translatedMotion(size_t(MW) * MH * 2);
         for (size_t i = 0; i < translatedMotion.size(); i += 2) translatedMotion[i] = sx;
@@ -430,6 +488,23 @@ int main()
             if (run(translatedMotion, 1.f, translatedMotion, "fast translated detail", phase, false, true) != 0) return 1;
     }
 
+    {   // A high-contrast picture moves six pixels left. The scene guide erroneously reports no motion.
+        const auto value = [](uint32_t x, uint32_t y) {
+            uint32_t hash = (x+1)*2654435761u ^ (y+3)*2246822519u;
+            return ((hash ^ (hash>>13)) % 670u + 30u) / 1000.f;
+        };
+        for (uint32_t y=0; y<H; ++y) for (uint32_t x=0; x<W; ++x) {
+            const auto pos=4*(y*W+x);
+            for (int channel=0;channel<3;++channel) {
+                older[pos+channel]=pv::XMConvertFloatToHalf(value(x,y));
+                newer[pos+channel]=pv::XMConvertFloatToHalf(value(x+6,y));
+                gen[pos+channel]=pv::XMConvertFloatToHalf(.35f);
+            }
+        }
+        std::vector<float> missing(size_t(MW)*MH*2,0.f);
+        for (float phase : {1.f/3.f,.5f,2.f/3.f})
+            if (run(missing,1.f,missing,"visible motion without a guide",phase,false,false,true)) return 1;
+    }
     {   // Round-trip the actual FG surfaces, including highlights above SDR white.
         constexpr uint32_t width = 17, height = 9;
         constexpr float colors[][4] = {{0, 0, 0, 1}, {.18f, .18f, .18f, 1}, {1, 1, 1, 1},

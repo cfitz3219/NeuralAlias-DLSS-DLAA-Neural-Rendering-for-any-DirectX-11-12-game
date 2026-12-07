@@ -1,3 +1,4 @@
+#include "host_dx12/scale/frame_trial.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -4206,6 +4207,22 @@ void note_identity(IDXGISwapChain* sc, ID3D12CommandQueue* queue)
 // Every real game-frame entry shares the source notification, independently
 // of whether presentation uses owned proxies or the physical backbuffer.
 // TEST/generated presents do not enter either caller.
+void stamp_scale_request(na::referee::gpu::Presentation& receipt)
+{
+    auto& trial = receipt.scale_trial;
+    const auto& settings = na::settings::Get();
+    trial.enabled = na::j2::Enabled() && !na::j2::Paused() && !na::dlss::UsingFsr316() && !na::j2::RenderSmall();
+    trial.menu = g_open.load(std::memory_order_relaxed);
+    trial.requested = settings.j2_fold_mode.load(std::memory_order_relaxed);
+    trial.configuration = settings.j2_preset.load() | (settings.nr_enabled.load() << 8) |
+        (settings.fg_enabled.load() ? (settings.fg_multiplier.load() << 10) : 0u);
+}
+void measure_scale_picture(const na::referee::gpu::Presentation& receipt, bool accepted)
+{
+    if (!receipt.swapchain || !receipt.ordinal) return;
+    na::scale::FinishTrialFrame(receipt.native11, receipt.swapchain, receipt.ordinal, receipt.scale_trial,
+        accepted, receipt.eligible || receipt.submitted, receipt.submitted && !receipt.stale_recording, qpc_us());
+}
 na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, IDXGISwapChain* swapchain = nullptr)
 {
     na::referee::gpu::Presentation receipt{0, swapchain};
@@ -4256,6 +4273,7 @@ na::referee::gpu::Presentation game_frame_boundary(ID3D12CommandQueue* queue, ID
     }
     na::settings::WatchChanges("code");
     // A game that runs its own DLSS with no added route: the Referee's witness owns the receipt.
+    if (receipt.owns_temporal_inputs) stamp_scale_request(receipt);
     na::referee::route_a::OnPresent(receipt);
     return receipt;
 }
@@ -4462,6 +4480,7 @@ void small_follow_mode()
 }
 void presenter_picture_result(na::referee::gpu::Presentation picture, bool accepted)
 {
+    measure_scale_picture(picture, accepted);
     if (picture.native11) {
         na::native11::ObservePresentResult(const_cast<void*>(picture.swapchain), picture.ordinal, accepted);
         if (accepted) na::native_d3d11::NoteGamePresent();
@@ -4564,6 +4583,7 @@ void acknowledge_picture(na::referee::gpu::Presentation receipt, UINT flags, HRE
 {
     if (!receipt.swapchain || !receipt.await_result) return;
     const bool accepted = accepted_picture(flags, result, parameters);
+    measure_scale_picture(receipt, accepted);
     na::j2::NativeProbeResult(receipt.swapchain, receipt.ordinal, accepted);
     na::referee::gpu::PresentResult(receipt.swapchain, receipt.ordinal, accepted);
 }
@@ -4577,12 +4597,15 @@ na::on12::GraphicsApi presentation_api(IDXGISwapChain* chain)
 struct Native11Present {
     bool outer = !t_native11_present;
     bool observed = false;
+    na::referee::gpu::Presentation witness{};
     na::native11::PresentReceipt receipt{};
     na::referee::gpu::Presentation Picture(IDXGISwapChain* sc) const {
         na::referee::gpu::Presentation p{receipt.ordinal, observed ? sc : nullptr, observed && receipt.EligibleForDlaa(), observed && receipt.submitted, true};
         p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
         p.stale_recording = receipt.stale_recording;
+        p.scale_trial.picture = receipt.scale_picture;
+        stamp_scale_request(p);
         return p;
     }
     Native11Present(IDXGISwapChain* sc, UINT flags, bool menu_by_presenter = false) {
@@ -4597,6 +4620,7 @@ struct Native11Present {
             na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         observed = na::native11::ObservePresent(sc, &receipt);
         if (!observed) return;
+        witness = Picture(sc);
         std::lock_guard<std::mutex> lock(g_state.mutex);
         ComPtr<ID3D12CommandQueue> retained;
         ID3D12CommandQueue* queue = nullptr;
@@ -4613,6 +4637,7 @@ struct Native11Present {
     {
         if (!observed) return;
         const bool accepted = accepted_picture(flags, result, parameters);
+        measure_scale_picture(witness, accepted);
         na::native11::ObservePresentResult(chain, receipt.ordinal, accepted);
         if (accepted) na::native_d3d11::NoteGamePresent();
         na::referee::gpu::PresentResult(chain, receipt.ordinal, accepted);
@@ -4678,7 +4703,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         Native11Present frame(sc, flags, served);
         const uint64_t tp = qpc_us();
         HRESULT hr;
-        if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
+        if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.witness); na::on12::AfterPresenterFrame(sc); }
         else hr = g_orig_present(sc, sync, flags);
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr);
@@ -4736,7 +4761,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         Native11Present frame(sc, flags, served);
         const uint64_t tp = qpc_us();
         HRESULT hr;
-        if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
+        if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.witness); na::on12::AfterPresenterFrame(sc); }
         else hr = g_orig_present1(sc, sync, flags, pp);
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr, pp);
@@ -4954,6 +4979,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
             return DXGI_ERROR_INVALID_CALL;
         }
         const auto result = g_orig_resize(sc, count, w, h, fmt, flags);
+        if (SUCCEEDED(result)) na::scale::ResetTrialForChain(sc);
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
@@ -4973,6 +4999,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     // still running refuse the resize with nothing changed; the presenter's transaction closes too.
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;}
     const auto result=g_orig_resize(sc,count,w,h,fmt,flags);
+    if (SUCCEEDED(result)) na::scale::ResetTrialForChain(sc);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
     na::observe::SwapchainResized(sc,result);return result;
@@ -5000,6 +5027,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
         const auto result = g_orig_resize1(sc, count, w, h, fmt, flags, proxy ? nullptr : node_masks, proxy ? nullptr : queues);
+        if (SUCCEEDED(result)) na::scale::ResetTrialForChain(sc);
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
@@ -5015,6 +5043,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     na::present::TranslateResize(sc,&w,&h); // render-small: the real chain follows the window
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;} // DX11 bridge; same contract as ResizeBuffers
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
+    if (SUCCEEDED(result)) na::scale::ResetTrialForChain(sc);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
     na::observe::SwapchainResized(sc,result);

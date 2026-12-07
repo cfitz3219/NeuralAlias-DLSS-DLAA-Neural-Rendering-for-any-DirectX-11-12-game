@@ -1,3 +1,4 @@
+#include "host_dx12/scale/frame_trial.hpp"
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
 #include "host_dx12/fsr316/projection.hpp"
@@ -138,7 +139,6 @@ struct Session {
     bool fold_prepare_after = false;
     dlss::EvalDesc fold_prepare_desc{};
     uint64_t fold_release_view_after = 0;
-    double fold_prepare_wait_ms = 0;
     // GPU time of this route's own stages (timestamps on the effects list, read back a few frames later).
     ComPtr<ID3D12QueryHeap> gpu_queries;
     ComPtr<ID3D12Resource> gpu_readback;
@@ -908,7 +908,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // written straight into its folded motion plane.
     na::fold::Mode sampled_mode = na::fold::Mode::Off;
     ID3D12Resource* sampled_motion = nullptr;
-    if (!physical && level && level <= 3) {
+    if (!physical && level && level <= 3 && !scale::PreferFold(true, level)) {
         // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
         // cannot be had. Each reason for not asking is told, so the log and the menu can say WHY.
         if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
@@ -932,9 +932,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             else native11::PrepareWorldRaster(context, frame, level, s.optimal.render_w, s.optimal.render_h);
         }
     }
-    // Balanced exists only as a smaller 3D picture. Where that is held (not while it is being prepared), the
-    // level asked for becomes Quality, so the menu never names a level that is not on screen (Cort 2026-11-29).
-    if (level == na::fold::kLevelBalanced) {
+    // FSR keeps its existing fallback. DLSS preserves the Balanced request so the
+    // cadence trial can return to that level after measuring Fold Quality.
+    if (dlss::UsingFsr316() && level == na::fold::kLevelBalanced) {
         static uint32_t held_frames = 0;
         const auto route = native11::WorldRoute();
         held_frames = !physical && route.state == native11::WorldRouteStatus::State::Held ? held_frames + 1 : 0;
@@ -962,6 +962,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // folded picture. The folded size's working set is built on its own thread from the moment a level is
     // asked for; the level's first frame on screen records its folded picture beside the whole-picture pair.
     bool folded_ready = false;
+    bool folded_inputs_written = false;
     if (measured) j2::compute_flow::Keep(ci.width, ci.height); // the whole picture's working set stays while motion is measured
     if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
         const auto ab = na::fold::BlockFor(fold_setting);
@@ -1031,6 +1032,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             const auto fold_blk = na::fold::BlockFor(sampled_mode);
             const auto fold_pick = na::fold::Pick(sampled_mode);
             auto& fp = s.fold.PlanesFor(sampled_mode);
+            folded_inputs_written = true;
             s.fold.Dispatch(list, slot.color.Effects(), shared_depth, slot.motion.Get(), fp, fold_blk, fold_pick, (index % s.fold.Ring()) * 2 + 1, true);
             D3D12_RESOURCE_BARRIER fb[4]{};
             fb[0].Type = fb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -1367,7 +1369,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // feature is started right after an Evaluate (below) on a thread of its own; the next frame shows
         // the level, waiting here only for whatever of NVIDIA's work is left.
         bool ready = false;
-        s.fold_prepare_wait_ms = 0;
         const Mode shown_before = s.fold.hand.shown;
         const Mode target = why ? Mode::Off : (asked != Mode::Off && asked == s.fold.hand.refused ? shown_before : asked);
         if (target != shown_before) {
@@ -1396,8 +1397,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 dlss::EvalDesc want{};
                 if (target == Mode::Off) want = eval;
                 else na::fold::Pass::Describe(eval, target, kFoldView, preset, &want);
-                auto st = dlss::PreparedState(want);
-                if (st == dlss::Prepared::Making) st = dlss::WaitPrepared(want, &s.fold_prepare_wait_ms);
+                // Keep this frame on its current feature while preparation finishes.
+                const auto st = dlss::PreparedState(want);
                 {   // WHY log: how the mode being prepared stands (on each change).
                     static int last = -1;
                     const int now = int(target) * 16 + int(st) * 2 + (others ? 1 : 0);
@@ -1444,7 +1445,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
         if (step.show != Mode::Off) {
             dlss::EvalDesc fe{};
-            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok);
+            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok, folded_inputs_written);
             eval = fe;
             fold_shown = step.show;
             ++(coarse ? s.fold_coarse_frames : s.fold_fine_frames);
@@ -1559,7 +1560,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     if (fold_log_frame)
         na::eventlog::Emit("fold11", "level work at frame %llu (CPU ms on this route's thread): prepare %.2f (of it waiting for NVIDIA %.2f), shown level's DLSS %.2f; features created so far %llu",
-                           static_cast<unsigned long long>(frame.frame), fold_cpu_prepare, s.fold_prepare_wait_ms, fold_cpu_show,
+                           static_cast<unsigned long long>(frame.frame), fold_cpu_prepare, 0.0, fold_cpu_show,
                            static_cast<unsigned long long>(dlss::GetStats().features_created));
     gpu_mark(kGpuDlss);
     if (evaluated && fg::WantsInputs()) {
@@ -1928,6 +1929,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         na::eventlog::Emit("native11_world_delivery", "frame=%llu level=%u render=%ux%u output=%ux%u redirected_draws=%u scene_draws=%u proof=%llu",
             (unsigned long long)frame.frame, frame.world_level, ci.width, ci.height, out_w, out_h,
             frame.world_draws, frame.scene_draws, (unsigned long long)frame.screen_proof);
+    if (frame.delivered_scale) {
+        const auto method = frame.world_drawn_small ? scale::Method::World : fold_shown != na::fold::Mode::Off ? scale::Method::Fold : scale::Method::Native;
+        *frame.delivered_scale = {method, physical ? frame.world_level : uint32_t(fold_shown), frame.scene_stream, out_w, out_h};
+    }
     s.last_world_level = frame.world_level;
     {   // The level on screen, for the LOD bias (settings::LodBias): the world drawn small, or the Fold's level.
         const uint32_t rate = g_fold_rate.load(std::memory_order_relaxed);

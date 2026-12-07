@@ -1,3 +1,4 @@
+#include "host_dx12/scale/frame_trial.hpp"
 #include "auto_scene.hpp"
 #include "native_bindings.hpp"
 #include "scoped_transfers.hpp"
@@ -184,6 +185,7 @@ public:
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
         const auto requested = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
+        if (PreferFold(false, requested)) return 0;
         return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
     }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
@@ -408,7 +410,12 @@ public:
             }
             known=na::observe::ListNativeOperationKey(list,compute,key_members.data(),key_members.size(),stamp);
             if(!known&&(!stamp.list||(!stamp.recording&&!na::observe::ListRecording(list))))return {}; // no observed executable recording
-            if(known){const auto binding=bound.find({stamp.list,stamp.recording});
+            if(known){
+                // An independent operation neither reads nor writes the private targets.
+                // It needs no recording lease or exclusive control lock.
+                const auto native=native_ops.find(stamp.key);
+                if(native!=native_ops.end()&&native->second==NativeUse::Independent){++operations;return {};}
+                const auto binding=bound.find({stamp.list,stamp.recording});
                 if(binding!=bound.end()){const auto& run=binding->second.run;
                     if(run->epoch==epoch&&!run->aborted&&run->seeded){const auto plan=run->built->bindings.find(stamp.key);
                         if(plan!=run->built->bindings.end()){const auto seen=run->built->last_seen.find(stamp.key);if(seen!=run->built->last_seen.end())seen->second->store(epoch,std::memory_order_relaxed);
@@ -850,7 +857,7 @@ static void WorldPresent(Automatic& a) {
         else if(a.built&&a.built->ready&&!a.built->probe)
             why="The graphics device does not support the world picture probe.";
     }
-    const bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
+    const bool can_check=requested&&!PreferFold(false,requested)&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
     if(can_check&&!a.check.Looking()&&!a.check.Steady())a.check.Begin();
     if(a.check.Looking()) a.check.Drawn(Check::Frame::Reference,0,false);
     a.sample_small=can_check&&s.delivered_level!=0;

@@ -22,6 +22,7 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "host_dx12/scale/frame_trial.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"
@@ -580,6 +581,7 @@ std::atomic<uint8_t> g_camera_use{static_cast<uint8_t>(CameraUse::Required)};
 std::atomic<bool> g_eval_paused{false}, g_camera_suspended{false};
 uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
 bool g_frame_delivered = false;
+scale::ScalePicture g_frame_scale;
 std::atomic<Id> g_last_scene_input{0};
 bool g_frame_delivered_lit = false;
 constexpr uint32_t kCameraSearchBurst = 8, kCameraRetryFrames = 120;
@@ -789,7 +791,7 @@ void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
         ++x->world_run; // later reduced readers must rebuild cached copies of these native inputs
     }
     if (x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written)
-        x->world->raster.Restore(c, x->world_stencil_written, x->world_color_dirty);
+        x->world->raster.Restore(c, x->world_stencil_written, x->world_color_dirty, x->world_depth_dirty);
     x->world_stencil_written = false;
     x->world_dirty = x->world_color_dirty = x->world_depth_dirty = false;
     ++x->world_own_run;
@@ -1718,6 +1720,8 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         g_held.frame = g_frame;
     }
     SceneFrame f;
+    scale::ScalePicture scale_picture;
+    f.delivered_scale = &scale_picture;
     f.presentation_source = g_swap;
     f.frame = g_frame;
     const auto texture = [](TextureFacts& t, ID3D11Resource* r, const ResourceInfo& info, const ViewUse& view) {
@@ -2003,6 +2007,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
             }
             f.native_output = f.color;
             f.world_level = world->level;
+            f.world_drawn_small = drawn_small;
             f.world_draws = drawn_small ? x->world_draws : x->tally.would;
             const auto lower = [&](TextureFacts& facts, ID3D11Texture2D* low) {
                 D3D11_TEXTURE2D_DESC desc{};
@@ -2045,6 +2050,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     if (!ok) ++g_stats.missed;
     else if (g_frame == f.frame) {
         g_frame_delivered = true;
+        g_frame_scale = scale_picture;
         g_last_scene_input.store(f.color.resource, std::memory_order_relaxed);
         g_frame_delivered_lit = lit_proof != 0;
         if (g_screen_enabled.load(std::memory_order_relaxed)) {
@@ -3553,7 +3559,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
             dv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
         low_depth = job.raster.DepthView(dv.Flags);
         if (!low_depth) return held(WorldHold::PictureKind);
-        depth_written = !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
+        depth_written = x->depth_func && !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
         stencil_written = x->stencil_writes && !(dv.Flags & D3D11_DSV_READ_ONLY_STENCIL);
     }
     if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
@@ -4771,7 +4777,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     }
     if (receipt) *receipt = {g_frame, g_frame_delivered || g_model.SceneDrawsThisFrame() != 0, g_frame_delivered,
                              g_eval_paused.load(std::memory_order_relaxed), g_jitter_active || g_vpj_frame_draws != 0 || (g_comparison_epoch.load() && g_stats.jitter_written),
-                             g_comparison_stale_work};
+                             g_comparison_stale_work, g_frame_delivered ? g_frame_scale : scale::ScalePicture{}};
     g_comparison_stale_work = false;
     ++g_frame;
     g_exact_frame.fetch_add(1, std::memory_order_relaxed);
@@ -5405,7 +5411,7 @@ WorldRouteStatus WorldRoute()
 
 void SetScreenCheck(bool on, uint32_t discover_scale)
 {
-    g_world_level.store(on && discover_scale <= 3 ? discover_scale : 0);
+    g_world_level.store(on && discover_scale <= 3 && !scale::PreferFold(true, discover_scale) ? discover_scale : 0);
     g_discover_scale.store(on && discover_scale, std::memory_order_relaxed);
     g_screen_enabled.store(on, std::memory_order_relaxed);
 }

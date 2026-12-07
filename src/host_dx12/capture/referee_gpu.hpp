@@ -16,6 +16,7 @@
 #include <d3d12.h>
 #include <cstdint>
 #include <vector>
+#include "core/scale_trial.hpp"
 #include "core/referee_selection.hpp"
 #include "core/referee_trial.hpp"
 #include "core/referee_coverage.hpp"
@@ -53,6 +54,7 @@ struct Presentation {
     bool owns_temporal_inputs = false;
     bool presenter_owned = false; // its final copy supplies the on-screen witness
     bool jittered = false, stale_recording = false;
+    scale::TrialReceipt scale_trial;
 };
 
 // Whether this build carries the Referee's GPU checks at all. The Home menu

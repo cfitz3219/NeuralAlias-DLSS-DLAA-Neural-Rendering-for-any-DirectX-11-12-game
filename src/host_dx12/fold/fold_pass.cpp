@@ -217,13 +217,14 @@ void Pass::Dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* color, ID3D12R
 }
 
 void Pass::Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode m, uint32_t slot, bool warming,
-                  dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready)
+                  dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready, bool planes_ready)
 {
     const auto blk = BlockFor(m);
     const auto pick = Pick(m);
     auto& p = planes_[static_cast<uint32_t>(m)];
     const uint32_t table = (slot % ring_) * 2 + (warming ? 1u : 0u);
-    Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready);
+    // Measured flow may already have folded this exact colour and depth on this list.
+    if (!(planes_ready && motion_ready)) Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready);
     D3D12_RESOURCE_BARRIER b[3];
     UINT n = 0;
     for (ID3D12Resource* r : {p.color.Get(), p.depth.Get(), p.motion.Get()})

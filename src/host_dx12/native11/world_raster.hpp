@@ -18,7 +18,11 @@ public:
     ctx->ExecuteCommandList(seed_.Get(), TRUE);
   }
   void Restore(ID3D11DeviceContext *ctx, bool stencil_written,
-               bool color_written = true) const {
+               bool color_written = true, bool depth_written = true) const {
+    if (!depth_written && !stencil_written && color_written) {
+      ctx->ExecuteCommandList(restore_color_.Get(), TRUE);
+      return;
+    }
     const auto &lists = color_written ? restore_ : restore_depth_;
     ctx->ExecuteCommandList(lists[stencil_written ? 1 : 0].Get(), TRUE);
   }
@@ -45,7 +49,7 @@ private:
   Ptr<ID3D11DepthStencilView> dsv_flags_[4];
   bool dsv_flags_tried_[4]{};
   D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc_{};
-  Ptr<ID3D11CommandList> seed_, restore_[2], restore_depth_[2];
+  Ptr<ID3D11CommandList> seed_, restore_[2], restore_depth_[2], restore_color_;
 };
 
 // A companion output of the same raster draw. Transfers preserve its shader

@@ -5,6 +5,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/scale/frame_trial.hpp"
 #include <thread>
 namespace na::overlay {
 long ReadNativeBufferForTests(IDXGISwapChain*,unsigned,REFIID,void**);
@@ -51,6 +52,35 @@ int main() {
     std::printf("stage: core\n");
     REQUIRE(na::hooking::Initialize());REQUIRE(na::overlay::StartCore("OWNERSHIP",nullptr));
     na::settings::Get().nr_enabled.store(0);na::present::SetEnabled(true);
+    // Exercise both production receipt consumers with deterministic completion times.
+    // A failed real Present may be retried at the same ordinal. A duplicate successful
+    // callback must not add another frame or manufacture the requested FPS gain.
+    for (bool dx11 : {false, true}) {
+        using namespace na::scale;
+        int chain_id = 0;
+        TrialReceipt frame{};
+        frame.enabled = true;
+        uint64_t ordinal = 0, now = 1000000;
+        auto deliver = [&](uint64_t us) {
+            ++ordinal;
+            now += us;
+            if (frame.picture.scene) frame.picture.scene = 42 + ordinal % 3;
+            FinishTrialFrame(dx11, &chain_id, ordinal, frame, false, true, true, now - 1);
+            FinishTrialFrame(dx11, &chain_id, ordinal, frame, true, true, true, now);
+            FinishTrialFrame(dx11, &chain_id, ordinal, frame, true, true, true, now + 1);
+        };
+        for (int i = 0; i < 110; ++i) deliver(25000); // 40 real FPS
+        frame.requested = 1;
+        frame.picture = {Method::World, 1, 42, 1920, 1080};
+        for (int i = 0; i < 155; ++i) deliver(21000); // ~48, below 56
+        CHECK(PreferFold(dx11, 1));
+        frame.picture.method = Method::Fold;
+        for (int i = 0; i < 240; ++i) deliver(16000); // 62.5, above 56
+        CHECK(SessionFor(dx11).trial.FoldFps() > 62 && PreferFold(dx11, 1));
+        CHECK(SessionFor(dx11).trial.baseline == 40);
+        ResetTrialForChain(&chain_id);
+        CHECK(!PreferFold(dx11, 1));
+    }
     HWND window=test::CreateTestWindow(L"presenter ownership");REQUIRE(window);
     DXGI_SWAP_CHAIN_DESC1 desc{};desc.Width=320;desc.Height=180;desc.BufferCount=2;
     desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;

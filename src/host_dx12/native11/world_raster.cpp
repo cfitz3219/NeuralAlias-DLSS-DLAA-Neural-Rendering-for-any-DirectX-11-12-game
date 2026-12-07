@@ -259,8 +259,8 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   }
   // A depth-only batch must leave the game's native colour untouched.
   // Stencil is restored only when a redirected draw could have changed it.
-  for (unsigned transfer = 0; transfer < 5; ++transfer) {
-    const bool seed = transfer == 0, write_color = transfer <= 2;
+  for (unsigned transfer = 0; transfer < 6; ++transfer) {
+    const bool seed = transfer == 0, color_only = transfer == 5, write_color = transfer <= 2 || color_only;
     const bool write_stencil = stencil && (seed || transfer % 2 == 0);
     if (!stencil && transfer && transfer % 2 == 0) continue;
     ComPtr<ID3D11DeviceContext> dc;
@@ -279,7 +279,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
     }
     auto *dest = seed ? rtv_.Get() : color;
     dc->OMSetRenderTargets(write_color ? 1 : 0, write_color ? &dest : nullptr,
-                           seed ? dsv_.Get() : depth);
+                           color_only ? nullptr : seed ? dsv_.Get() : depth);
     dc->OMSetDepthStencilState(stencil && !write_stencil ? depth_only_state.Get() : zstate.Get(), 0);
     dc->RSSetState(rs.Get());
     const D3D11_VIEWPORT vp{
@@ -303,7 +303,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
         dc->Draw(3, 0);
       }
     }
-    auto &list = seed ? seed_ : (write_color ? restore_ : restore_depth_)[write_stencil ? 1 : 0];
+    auto &list = seed ? seed_ : color_only ? restore_color_ : (write_color ? restore_ : restore_depth_)[write_stencil ? 1 : 0];
     if (FAILED(dc->FinishCommandList(FALSE, &list)))
       return false;
   }

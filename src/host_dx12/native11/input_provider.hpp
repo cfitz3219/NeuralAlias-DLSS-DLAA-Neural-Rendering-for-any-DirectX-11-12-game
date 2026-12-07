@@ -19,6 +19,7 @@
 //
 // Portable header: D3D11 objects are passed as opaque pointers so CPU tests build on Linux.
 #pragma once
+#include "core/scale_trial.hpp"
 
 #include <array>
 #include <cstdint>
@@ -120,6 +121,8 @@ struct SceneFrame {
     // contains the spatial fallback if the evaluator declines this frame.
     TextureFacts native_output{};
     uint32_t world_level = 0, world_draws = 0;
+    bool world_drawn_small = false;
+    scale::ScalePicture* delivered_scale = nullptr; // written only after the current result is submitted
     uint64_t trial_ticket = 0;     // valid only in a measured, post-warmup trial window
     referee::RecoveryTool recovery_tool{};
     uint64_t recovery_configuration = 0;
@@ -225,6 +228,7 @@ struct PresentReceipt {
     bool submitted = false;
     bool evaluation_paused = false;
     bool jittered = false, stale_recording = false;
+    scale::ScalePicture scale_picture;
     bool EligibleForDlaa() const { return submitted || (scene && !evaluation_paused); }
 };
 void SetComparisonRecording(bool enabled);

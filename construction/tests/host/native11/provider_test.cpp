@@ -47,6 +47,7 @@
 #include "host_dx12/settings.hpp"
 #include "core/fold_shading.hpp"
 #include "core/referee_world_check.hpp"
+#include "host_dx12/scale/frame_trial.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/diag/release_trace.hpp"
 #include "host_dx12/native11/samplers.hpp"
@@ -4030,6 +4031,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             finite = finite && s.finite;
             if (k < 3) switch_change = (std::max)(switch_change, s.change);
             if (k >= 30) { fold_ms_sum += s.ms; fold_scene += s.scene; fold_post += s.post; fold_change += s.change; ++fold_n; }
+        }
+        {
+            auto& session = na::scale::SessionFor(true);
+            std::lock_guard<std::mutex> lock(session.mutex);
+            expect(session.chain == g.swap.Get() && session.scope.method == na::scale::Method::Fold &&
+                   session.scope.level == fold_level && session.scope.width == g.w && session.scope.height == g.h,
+                   "the accepted DX11 picture credits the folded level and full output size");
         }
         print_ours(level_name);
         expect(features_held() == 1, "on a level exactly one DLSS feature is held");

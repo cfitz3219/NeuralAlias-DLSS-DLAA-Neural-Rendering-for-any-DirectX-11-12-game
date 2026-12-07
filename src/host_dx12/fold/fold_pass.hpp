@@ -48,7 +48,7 @@ public:
     // Folds `base`'s colour, depth and motion for mode m and describes the result for DLSS in *out (view
     // view_base + m, preset from `preset`). The planes are left readable; Done hands them back.
     void Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode m, uint32_t slot, bool warming,
-                dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready = false);
+                dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready = false, bool planes_ready = false);
     void Done(ID3D12GraphicsCommandList* l, Mode m);
     Planes& PlanesFor(Mode m) { return planes_[static_cast<uint32_t>(m)]; }
     uint32_t Ring() const { return ring_; }
