@@ -213,7 +213,7 @@ int run_shape(Gpu& g, IDXGISwapChain* chain, int shape, const char* label) // 0 
 // hudfree/sheet-after-scene with full-screen layers at the start of the interface run (a vignette and a tint, then the
 // real HUD): the copy point is found on the picture. The judgement is fed here with the share of the screen really
 // separated in each frame (HudPixel over the real and HUD-free pictures, as the presenter's classification counts it).
-int run_split(Gpu& g, IDXGISwapChain* chain)
+int run_split(Gpu& g, IDXGISwapChain* chain, bool blended_scene = false)
 {
     using namespace na::fglive;
     na::native11::hud_free::Reset();
@@ -250,7 +250,13 @@ int run_split(Gpu& g, IDXGISwapChain* chain)
         ComPtr<ID3D11RenderTargetView> back_rtv;
         REQUIRE(SUCCEEDED(g.dev->CreateRenderTargetView(back.Get(), nullptr, &back_rtv)));
         pipeline(g, sheet_rtv.Get());
-        quad(g, -1, -1, 1, 1, none, 1);          // the scene's finishing pass into the one picture
+        if (blended_scene) {
+            // The sheet starts with out-of-date contents. The scene's full-coverage
+            // draw has blending enabled and alpha one, so the shape resembles a HUD sheet.
+            g.ctx->ClearRenderTargetView(sheet_rtv.Get(), none);
+            g.ctx->OMSetBlendState(g.blend.Get(), nullptr, 0xFFFFFFFF);
+        }
+        quad(g, -1, -1, 1, 1, none, 1);          // the current scene replaces the old contents
         layers();                                 // full-screen layers open the interface run
         interface_draws(g, g.blend.Get());        // the real HUD ends it
         pipeline(g, back_rtv.Get());
@@ -277,12 +283,12 @@ int run_split(Gpu& g, IDXGISwapChain* chain)
     auto st = na::native11::hud_free::GetStats();
     size_t differ = 0;
     for (size_t i = 0; i < (std::min)(expected.size(), hudfree.size()); ++i) differ += (i % 4 != 3) && expected[i] != hudfree[i];
-    std::printf("hudfree/sheet-after-scene with full-screen layers: separated at first %.1f%% of the screen, after the search %.1f%%; %u trials, copy %u draws into the run of %u; "
+    std::printf("%s with full-screen layers: separated at first %.1f%% of the screen, after the search %.1f%%; %u trials, copy %u draws into the run of %u; "
                 "held %u frames; HUD-free == scene under its layers: %zu differing bytes\n",
-                first_share * 100.0, last_share * 100.0, st.split_trials, st.split_skip, st.split_run, held, differ);
-    CHECK(st.variant == static_cast<uint32_t>(HudVariant::SheetAfterScene));
+                st.method, first_share * 100.0, last_share * 100.0, st.split_trials, st.split_skip, st.split_run, held, differ);
+    CHECK(st.variant == static_cast<uint32_t>(blended_scene ? HudVariant::SheetRedraw : HudVariant::SheetAfterScene));
     CHECK(first_share > 0.5);                              // at the run's start everything under the layers counts as interface
-    CHECK(answer == kCoverShow && st.split_state == 1 && st.split_skip == 2 && st.split_run == 8);
+    CHECK(answer == kCoverShow && st.split_state == 1 && st.split_skip == 2u + blended_scene && st.split_run == 8u + blended_scene);
     CHECK(last_share > 0.01 && last_share < 0.25);         // what is left is the real HUD
     CHECK(differ == 0 && hudfree.size() == expected.size());
     // A layout change under the settled point (everything separated again) is searched again, then dropped by the picture.
@@ -358,6 +364,7 @@ int main()
     REQUIRE(run_shape(g, chain.Get(), 1, "hudfree/sheet-redraw") == 0);
     REQUIRE(run_shape(g, chain.Get(), 2, "hudfree/sheet-after-scene") == 0);
     REQUIRE(run_split(g, chain.Get()) == 0);
+    REQUIRE(run_split(g, chain.Get(), true) == 0);
     {   // F8 on the native route: the shown picture before its first 4 draws, and the HUD-free picture, for 6 frames
         const auto cap = dir / (L"hud-free11-capture-" + suffix);
         CreateDirectoryW(cap.c_str(), nullptr);

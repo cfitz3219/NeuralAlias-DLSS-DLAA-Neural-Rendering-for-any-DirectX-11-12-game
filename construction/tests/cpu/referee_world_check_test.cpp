@@ -197,6 +197,14 @@ int main() { return test::run({
         CHECK(r.Live());
         for (int i = 0; i < 8; ++i) { r.Frame(false); for (uint32_t k = 0; k < r.Needed(); ++k) r.Frame(true); }
         CHECK(r.Needed() == WorldRehearsal::kLongest && r.Live());
+        for (uint32_t i = 0; i < WorldRehearsal::kStableLiveFrames; ++i) r.Frame(true);
+        r.Frame(false);
+        CHECK(!r.Live() && r.Needed() == WorldRehearsal::kFirst);
+        for (uint32_t i = 1; i < WorldRehearsal::kFirst; ++i) { r.Frame(true); CHECK(!r.Live()); }
+        r.Frame(true);
+        CHECK(r.Live());
+        r.Frame(false);
+        CHECK(!r.Live() && r.Needed() == WorldRehearsal::kFirst * 8);
         // A frame that is not clean while still rehearsing does not lengthen the run.
         WorldRehearsal q;
         q.Frame(true); q.Frame(false);

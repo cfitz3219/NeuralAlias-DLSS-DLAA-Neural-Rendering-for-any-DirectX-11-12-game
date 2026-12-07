@@ -303,17 +303,19 @@ struct Ctx {
     // edges): which slots, and whether the shader finds its place by pixel position. Settled once per
     // binding of shader and views (ScanWorldInputs).
     struct WorldInputUse {
-        bool scanned = false, impossible = false, by_position = true;
+        bool scanned = false, by_position = true;
         bool own_colour = false, own_depth = false; // the world's own picture is among them
-        uint8_t n = 0;
-        uint8_t slot[4] = {};
-        uint32_t w[4] = {}, h[4] = {}; // the size each takes when made small (a half-size picture stays half the small size)
+        UINT n = 0;
+        uint8_t slot[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+        UINT w[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {}, h[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+        uint64_t refused_frame = ~uint64_t{0};
         uint64_t shader = 0;
     } world_inputs;
     std::unordered_set<uint64_t> world_inputs_seen; // shaders with such reads the Referee has been asked to look at
     bool world_inputs_new = false;
     // This frame's count of the world's draws: the rehearsal and the WHY log read it at the frame's end.
     struct WorldTally {
+        const char* input_refusal = nullptr;
         uint32_t world_draws = 0, last_query_draw = 0;
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
@@ -490,7 +492,6 @@ std::atomic<bool> g_world_live{false};      // this frame the world's draws real
 std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
 std::atomic<uint8_t> g_world_frame_hold{0}; // a reason from outside the draws that holds the whole world (WorldHold)
-std::atomic<const char*> g_world_input_why{nullptr}; // the last reason a full-size input could not be made small
 
 struct WorldRouteState { // under g_mu
     referee::WorldCheck check;
@@ -3314,7 +3315,11 @@ HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* cod
 void ScanWorldInputs(ID3D11DeviceContext* c, Ctx* x, const Ctx::WorldJob& job)
 {
     auto& use = x->world_inputs;
-    use = {};
+    // Only the first n slots are live. Scanning a new binding overwrites them.
+    use.n = 0;
+    use.shader = 0;
+    use.own_depth = use.own_colour = false;
+    use.refused_frame = ~uint64_t{0};
     use.scanned = true;
     ComPtr<ID3D11PixelShader> shader;
     c->PSGetShader(&shader, nullptr, nullptr);
@@ -3346,14 +3351,12 @@ void ScanWorldInputs(ID3D11DeviceContext* c, Ctx* x, const Ctx::WorldJob& job)
                 const bool target = (desc.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)) != 0;
                 const bool drawn = desc.Usage == D3D11_USAGE_DEFAULT && (target || (part == 1 && desc.MipLevels == 1));
                 if (drawn && part) {
-                    if (use.n < 4) {
-                        use.w[use.n] = (std::max)(1u, UINT((uint64_t(desc.Width) * job.width + nw / 2) / nw));
-                        use.h[use.n] = (std::max)(1u, UINT((uint64_t(desc.Height) * job.height + nh / 2) / nh));
-                        use.slot[use.n++] = uint8_t(i);
-                        const Id id = IdOf(texture.Get());
-                        if (id == job.color) use.own_colour = true;
-                        if (id == job.depth) use.own_depth = true;
-                    } else use.impossible = true;
+                    use.w[use.n] = (std::max)(1u, UINT((uint64_t(desc.Width) * job.width + nw / 2) / nw));
+                    use.h[use.n] = (std::max)(1u, UINT((uint64_t(desc.Height) * job.height + nh / 2) / nh));
+                    use.slot[use.n++] = uint8_t(i);
+                    const Id id = IdOf(texture.Get());
+                    if (id == job.color) use.own_colour = true;
+                    if (id == job.depth) use.own_depth = true;
                 }
             }
         }
@@ -3506,31 +3509,36 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     }
     if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
     auto& use = x->world_inputs;
-    if (use.impossible) return held(WorldHold::FullSizeInput);
     const auto policy = static_cast<referee::WorldInputs>(g_world_inputs.load(std::memory_order_relaxed));
     const bool corner = use.n && (policy == referee::WorldInputs::Corner || (policy == referee::WorldInputs::ByShader && use.by_position));
+    if (corner && use.refused_frame == g_frame) return held(WorldHold::FullSizeInput);
     const bool live = g_world_live.load(std::memory_order_relaxed) && !g_world_reference.load(std::memory_order_relaxed);
     // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
     // hold this frame so far before it is read or made small. Only when it is behind: a run of such draws
     // that do not write depth brings it up to date once.
     if (live ? (use.own_depth && x->world_depth_dirty) || (use.own_colour && x->world_dirty)
              : (use.own_depth && x->would_depth_dirty) || (use.own_colour && x->would_dirty)) FinishWorld(c, x);
-    ID3D11ShaderResourceView* sources[4]{};
-    ID3D11ShaderResourceView* copies[4]{};
-    const auto release_sources = [&] { for (auto*& v : sources) if (v) { v->Release(); v = nullptr; } };
+    ID3D11ShaderResourceView* sources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    ID3D11ShaderResourceView* copies[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    const auto release_sources = [&] {
+        if (corner) for (UINT i = 0; i < use.n; ++i) if (sources[i]) sources[i]->Release();
+    };
     if (corner) {
-        for (uint8_t i = 0; i < use.n; ++i) c->PSGetShaderResources(use.slot[i], 1, &sources[i]);
-        for (uint8_t i = 0; i < use.n && !use.impossible; ++i) {
+        for (UINT i = 0; i < use.n; ++i) c->PSGetShaderResources(use.slot[i], 1, &sources[i]);
+        for (UINT i = 0; i < use.n; ++i) {
             const char* why = nullptr;
+            copies[i] = nullptr;
             if (!sources[i]) continue;
             const Id id = ResourceOfView(sources[i]);
             const uint64_t run = id == job.color || id == job.depth ? x->world_own_run : x->world_run;
             if (live) copies[i] = job.corners.Get(c, sources[i], use.w[i], use.h[i], run, g_frame, &why);
-            else if (!job.corners.Can(sources[i], use.w[i], use.h[i], g_frame, &why)) use.impossible = true;
-            if (live && !copies[i]) use.impossible = true;
-            if (use.impossible) g_world_input_why.store(why, std::memory_order_relaxed);
+            if (live ? !copies[i] : !job.corners.Can(sources[i], use.w[i], use.h[i], g_frame, &why)) {
+                x->tally.input_refusal = why;
+                use.refused_frame = g_frame;
+                release_sources();
+                return held(WorldHold::FullSizeInput);
+            }
         }
-        if (use.impossible) { release_sources(); return held(WorldHold::FullSizeInput); }
     }
     if (use.n) {
         ++x->tally.inputs;
@@ -3599,9 +3607,9 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     if (x->coarse_rate) CoarseApply(c, x, 0);
     c->OMSetRenderTargets(bound_slots, low, low_depth);
     c->RSSetViewports(1, &scaled_view);
-    if (corner) for (uint8_t i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &copies[i]);
+    if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &copies[i]);
     forward();
-    if (corner) for (uint8_t i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &sources[i]);
+    if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &sources[i]);
     release_sources();
     c->OMSetRenderTargets(bound_slots, high, depth_view.Get());
     c->RSSetViewports(1, &original);
@@ -3743,7 +3751,7 @@ void WorldRouteFrame(uint64_t ended)
         int at = 0;
         for (size_t i = 1; i < size_t(WorldHold::kCount) && at < int(sizeof holds) - 40; ++i)
             if (tally.held[i]) at += std::snprintf(holds + at, sizeof holds - at, " %s=%u", WorldHoldName(WorldHold(i)), unsigned(tally.held[i]));
-        const char* input_why = g_world_input_why.load(std::memory_order_relaxed);
+        const char* input_why = tally.input_refusal;
         na::eventlog::Emit("native11_world_route",
             "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{small_draws=%u would_be_small=%u held_draws=%u breaks=%u brought_up_to_date=%u reads_full_size=%u corner_copies=%u}"
             " held_by{%s } rehearsal=%u/%u live=%d inputs=%s looks=%u corner_fills=%llu shaders{known=%llu unknown=%llu}%s%s",

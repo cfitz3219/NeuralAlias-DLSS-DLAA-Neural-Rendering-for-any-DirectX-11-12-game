@@ -278,6 +278,35 @@ int main() { return test::run({
             CHECK(raised ? s.state == SplitSearch::State::Settled && s.skip == 2 : s.state == SplitSearch::State::Failed);
         }
     }},
+    {"a settled HUD split holds immediately when moving scenery leaks through", [] {
+        CoverJudge judge;
+        CHECK(!judge.RecheckSplit(3, 1000, 1) && !judge.clean_needed);
+        CHECK(!judge.RecheckSplit(623, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(0, 0, 0) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(3, 1000, 1) && judge.clean_needed);
+        CHECK(!judge.RecheckSplit(3, 1000, 1) && !judge.clean_needed);
+        for (int i = 0; i < 5; ++i)
+            CHECK(!judge.RecheckSplit(608, 1000, 1) && judge.clean_needed);
+        CHECK(judge.RecheckSplit(634, 1000, 1) && judge.clean_needed);
+
+        SplitSearch split;
+        split.Start(47, 1);
+        CHECK(split.HasLaterCopy());
+        split.RestartAfterLeak(.25f);
+        CHECK(split.skip == 24 && split.lo == 2);
+        while (split.state == SplitSearch::State::Trying) {
+            CHECK(split.skip > 1);
+            split.Feed(split.skip < 19 ? 608 : 3, 1000, 1);
+        }
+        CHECK(split.state == SplitSearch::State::Settled && split.skip == 19);
+        split.Start(47, 46);
+        CHECK(!split.HasLaterCopy());
+        split.RestartAfterLeak(.25f);
+        CHECK(split.Feed(0, 0, 0) == SplitSearch::Step::Fail);
+        judge.Reset();
+        judge.limit = CoverLimit(.5f, .55f);
+        CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
+    }},
     {"the copy point inside the interface run is found on the picture", [] {
         const uint64_t px = uint64_t(W) * H;
         // A game whose run starts with `layers` full-screen draws (60% of the screen) and ends with the real HUD (5%).

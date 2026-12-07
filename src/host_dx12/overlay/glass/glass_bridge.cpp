@@ -322,15 +322,20 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     const int mode = st.reflex_mode.load();
     s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
     if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
-    if (l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
-    constexpr uint64_t kEnough = 120; // about two seconds of frames before a figure is shown
     const size_t now = static_cast<size_t>(s.reflex);
-    if (l.mode_frames[now] < kEnough) { s.reflex_note = "Measuring the delay..."; return; }
     char text[160];
-    if (s.reflex != 0 && l.mode_frames[0] >= kEnough)
-        std::snprintf(text, sizeof text, "Measured delay %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
-    else std::snprintf(text, sizeof text, "Measured delay %.1f ms.", l.mode_ms[now]);
+    if (l.mode_frames[now]) {
+        if (s.reflex != 0 && l.mode_frames[0])
+            std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
+        else std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms.", l.mode_ms[now]);
+    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
+        std::snprintf(text, sizeof text, "CPU frame to Present %.1f ms. No GPU delay reading.", l.cpu_to_present_ms[now]);
+    } else if (l.timing == na::latency::Timing::Present && !l.present_frames) {
+        s.reflex_note = "Waiting for the first game frame."; return;
+    } else {
+        s.reflex_note = "No GPU delay reading from the driver."; return;
+    }
     s.reflex_note = text;
 }
 

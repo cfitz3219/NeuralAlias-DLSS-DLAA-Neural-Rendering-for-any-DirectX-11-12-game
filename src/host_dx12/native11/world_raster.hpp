@@ -92,7 +92,7 @@ private:
   };
   bool Make(ID3D11ShaderResourceView *source, UINT w, UINT h, Entry &e,
             const char **why);
-  Entry *Find(ID3D11ShaderResourceView *source, UINT w, UINT h,
+  Entry *Find(ID3D11ShaderResourceView *source, UINT w, UINT h, uint64_t frame,
               const char **why);
   std::vector<Entry> entries_;
   Ptr<ID3D11VertexShader> vs_;

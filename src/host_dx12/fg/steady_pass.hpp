@@ -2,13 +2,12 @@
 //
 // On the generated world picture, before the HUD paste: where the motion around a pixel is under
 // one display pixel AND the two real HUD-free frames agree on the local brightness pattern, the
-// generated pixel is blended toward a linear-light blend at its presentation time. The weight falls to
-// zero as either test fails, so moving edges and changing areas keep the generated picture.
-// Measured by the team on the bunker cable (capture j2-20261126-023013): broad error 32-96 px from the
-// cable down ~47 %, 0.171 ms median on an RTX 5070 Ti at 3440x1440; no effect in turns.
+// generated pixel is blended toward a linear-light blend at its presentation time. In regions with
+// motion, a separate check limits brightness excursions outside both the fixed-position and
+// motion-traced endpoints. The narrower path-only interval requires coherent motion and agreement.
 //
 // Conditions (her README): the agreement test assumes linear light. Linear FP16 pictures are read as
-// they are (her shader exactly); SDR pictures (8-bit, or 10-bit SDR) are sRGB-decoded and PQ (10-bit
+// they are; SDR pictures (8-bit, or 10-bit SDR) are sRGB-decoded and PQ (10-bit
 // HDR) pictures PQ-decoded to the same linear scale (1.0 = SDR white = 80 nits) and encoded back
 // (2026-11-26; her thresholds were measured on FP16 and still need re-measuring on SDR). The
 // two frames are consecutive and the same size; typed UAV loads must be supported for the format;
