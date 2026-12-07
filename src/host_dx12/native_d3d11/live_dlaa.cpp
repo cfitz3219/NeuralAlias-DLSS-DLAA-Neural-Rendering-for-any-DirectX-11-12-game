@@ -18,6 +18,7 @@
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "core/first_setup.hpp"
+#include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
@@ -102,6 +103,8 @@ struct Session {
     bool measured_last = false;    // the last delivered frame's motion was measured, not from a camera
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
+    na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
+    char failed_why[160] = {};
     // Draw replay (native11/draw_replay.hpp): the DX12 host's rasteriser (j2/replay_motion.hpp) on
     // this device. Each frame's positions are copied out of its slot's shared texture into one of
     // these buffers, which stays as the next frame's history; a buffer is reused once the DX12 work
@@ -467,6 +470,10 @@ void ReplayHandoffFailed(Session& s, HRESULT hr, const char* operation)
 bool FailSession(Session& s, const char* why)
 {
     s.failed = true;
+    s.retry.Fail(GetTickCount64());
+    strncpy_s(s.failed_why, why, _TRUNCATE);
+    na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=%s", why, s.retry.failures,
+                       s.retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
     return Skip(why);
 }
 } // namespace
@@ -549,7 +556,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (g_first_setup.load(std::memory_order_acquire) == 1) return Skip(kGettingReady); // its thread holds `mutex`
     std::lock_guard<std::mutex> lock(mutex);
     auto& s = State();
-    if (s.failed) return false;
+    if (s.failed) {
+        // One failed step (an image that could not be made during a size change, a list that would
+        // not close) used to end DLAA until the game was restarted. It is tried again after a wait
+        // that grows; three failures in a row and it stays off, with the reason kept on screen.
+        bool retried = false;
+        if (!s.retry.MayRun(GetTickCount64(), &retried)) return Skip(s.failed_why[0] ? s.failed_why : "DLAA stopped after a failure.");
+        s.failed = false;
+        if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.retries);
+    }
     {   // Draw replay off for a few seconds: its buffers on both devices are given back once every frame
         // that used them has retired (made again when replay is next on).
         static ULONGLONG off_since = 0;
@@ -1951,6 +1966,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     applied_sharpness.store(sharpened, std::memory_order_relaxed);
     // >= 0 means jitter is in the picture: the provider rasterised this frame's scene with the sample.
     raster_slot.store(frame.raster.applied ? (std::max)(frame.camera.vs_slot, 0) : -1, std::memory_order_relaxed);
+    s.retry.Good(); // a good stretch of delivered frames forgives an earlier failure
     delivered_at.store(GetTickCount64(), std::memory_order_relaxed);
     if (frame.raster.qualified && j2::Jitter()) ask_next_jitter();
     reason.store(measured ? "Native DX11 DLAA delivered before the scene consumer (motion measured, no camera)."

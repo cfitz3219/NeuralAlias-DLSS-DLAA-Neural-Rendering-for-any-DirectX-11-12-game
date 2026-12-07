@@ -35,6 +35,7 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/retry_ladder.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
@@ -4648,6 +4649,34 @@ void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_wri
         g.late_pso = e.producer; g.late_depth = e.with_depth; return;
     }
 }
+// A failure that can pass by itself (motion vectors that could not be built once, a list that was
+// rejected once) used to stop DLAA or upscaling until the game was restarted. Those stops are tried
+// again after a wait that grows (core/retry_ladder.hpp); three in a row and it stays stopped. Stops
+// where the game's own drawing state could not be put back are NOT tried again: staying off is the
+// safe answer there.
+std::mutex g_latch_retry_m;
+na::retry::Ladder g_latch_retry;
+bool g_latch_retryable = false;
+void note_retryable_latch(const char* what)
+{
+    std::lock_guard<std::mutex> lock(g_latch_retry_m);
+    g_latch_retry.Fail(GetTickCount64());
+    g_latch_retryable = true;
+    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
+                       g_latch_retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
+}
+// True when a retryable stop's wait is over (the caller clears the stop).
+bool retryable_latch_due()
+{
+    std::lock_guard<std::mutex> lock(g_latch_retry_m);
+    if (!g_latch_retryable) return false;
+    bool retried = false;
+    if (!g_latch_retry.MayRun(GetTickCount64(), &retried)) return false;
+    g_latch_retryable = false;
+    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.retries);
+    return true;
+}
+
 void note_late_frame()
 {
     static const char* const kMode[] = {"none", "class", "pair", "barrier", "boundary", "between", "between_entry", "known_ending"};
@@ -5822,6 +5851,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         reason("Stopped: motion vectors could not be built.");
         g.latched = true;
+        note_retryable_latch("motion vectors could not be built");
         return false;
     }
     b.push_back(uav_barrier(g.motion.Get()));
@@ -6239,6 +6269,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated) ++g.stats.dlss_failed;
+    else { std::lock_guard<std::mutex> retry_lock(g_latch_retry_m); g_latch_retry.Good(); } // a good stretch forgives an earlier stop
     if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
     if (capture_armed) {
         // Evidence capture: copied in this same list right after the evaluate, so the GPU
@@ -6452,6 +6483,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                       na::dlss::GetStats().reason);
         reason(why);
         g.latched = true;
+        note_retryable_latch("the DLAA list was rejected");
         return false;
     }
     if (!evaluated) {
@@ -9442,6 +9474,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         ++g.stats.small_failed;
         small_note("Render-small: its upscale list was rejected.");
         g.latched = true;
+        note_retryable_latch("the render-small upscale list was rejected");
         return false;
     }
     ID3D12CommandList* lists[] = {l,replay};const UINT count=replay?2u:1u;
@@ -10655,6 +10688,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
     const na::observe::HostWorkScope host; // our objects and our list are never observed as the game's
     std::unique_lock<std::mutex> lock(g.m);
+    if (g.latched && retryable_latch_due()) g.latched = false;
     if (g.latched) {
         g.stats.active = false;
         lock.unlock();

@@ -75,6 +75,7 @@ na_add_cpu_test(depth_unjitter)
 na_add_cpu_test(replay_budget)
 na_add_cpu_test(replay_movers)
 na_add_cpu_test(replay_governor)
+na_add_cpu_test(retry_ladder)
 # The referee's scoring (stage 1 of the unify plan): picture, result, motion, jitter on known pictures.
 na_add_cpu_test(referee)
 na_add_cpu_test(referee_scene_switch)
