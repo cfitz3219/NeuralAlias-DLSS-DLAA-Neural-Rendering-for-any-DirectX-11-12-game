@@ -61,7 +61,6 @@
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/native11/hud_free.hpp"
@@ -125,7 +124,6 @@ struct Slot {
     UINT64 fence_value = 0;
     na::nr::native::RecordingLease native_scale_use;
     std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
-    std::shared_ptr<na::donut::Frame> grade;
     std::shared_ptr<const PhysicalInput> physical; // Layer2 payload used by this slot's list: kept
                                                    // until the slot is reused (its fence completed)
 };
@@ -5971,19 +5969,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         static uint64_t small_seen = 0;
         if (g.stats.small_dlss != small_seen) { small_seen = g.stats.small_dlss; na::dlss::ReleaseView(kViewId); ++g.stats.dlaa_fresh_features; }
     }
-    auto grade_options=na::donut::CurrentOptions();
-    if (tool == Tool::Bloom) grade_options.bloom_amount *= .5f;
-    if(grade_options.tone||grade_options.bloom){
-        na::donut::Inputs di;di.color=e.color;di.format=typed(e.color->GetDesc().Format);di.width=rw;di.height=rh;
-        di.srgb=di.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||di.format==DXGI_FORMAT_R8G8B8A8_UNORM;di.reset=e.reset;di.stream=kViewId;
-        auto grade=na::donut::ScenePass().Prepare(g.device.Get(),g.queue.Get(),di,grade_options);
-        if(grade){if(inl){if(!na::nr::native::RetainRecording(l,grade))grade.reset();}else s.grade=grade;
-            if(grade&&grade->Record(l)) {
-                e.color=grade->Color();
-                if (grade_options.bloom && grade_options.bloom_amount > 0) recorded(Tool::Bloom);
-            }
-        }
-    }
     if (smear == 2 && smear_ones(l, rw, rh)) e.bias_current_color = g_smear.ones.Get();
     {   // smear test 4: preset L on a fresh feature, and a fresh one again afterwards (presets apply at creation)
         static bool preset_test = false;
@@ -8112,7 +8097,6 @@ struct SmallRing {
     ComPtr<ID3D12Fence> fence;
     UINT64 next = 1;
     uint32_t slot = 0;
-    std::shared_ptr<na::donut::Frame> grade[kRing];
     std::shared_ptr<void> hud_owner[kRing];
     std::shared_ptr<na::j2::native_hud::Picture> hud_picture[kRing];
     struct HudAssociation{uint64_t source=0,generation=0;} hud_association[kRing];
@@ -9226,13 +9210,6 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
-        const auto grade_options=na::donut::CurrentOptions();
-        if(grade_options.tone||grade_options.bloom){
-            na::donut::Inputs di;di.color=e.color;di.format=typed(e.color->GetDesc().Format);di.width=rw;di.height=rh;
-            di.srgb=di.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||di.format==DXGI_FORMAT_R8G8B8A8_UNORM;di.reset=e.reset;di.stream=kSmallViewId;
-            auto grade=na::donut::ScenePass().Prepare(g_small.device.Get(),queue,di,grade_options);
-            if(grade&&grade->Record(l)){g_small.grade[si]=grade;e.color=grade->Color();}
-        }
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
         if (dlss && record_nr) {
             na::nr::EvalInputs guides{};

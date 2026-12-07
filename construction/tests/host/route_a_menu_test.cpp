@@ -24,7 +24,6 @@ int main() {
     CHECK(na::mode::BuildSavedRequest(0,13,3440,1440,saved) && saved.render_w==3440 && saved.render_h==1440);
     CHECK(!na::mode::BuildSavedRequest(99,13,3440,1440,saved));
     auto& st=na::settings::Get();
-    CHECK(!st.donut_tone && !st.donut_bloom);
     st.motion_enabled=0; st.nr_paper_white=200; st.dlss_mode=4; st.fg_preset=3;
     auto ms=na::motion::GetStats();
     std::printf("motion requested=0 observed=%u\n",ms.enabled);

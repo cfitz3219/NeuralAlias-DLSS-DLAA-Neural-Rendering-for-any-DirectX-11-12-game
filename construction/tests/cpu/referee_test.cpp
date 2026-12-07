@@ -1016,7 +1016,7 @@ void TestStageRecovery()
     {
         using T = RecoveryTool;
         using S = FlickerStage;
-        check(NextTool(S::Unknown, 255) == T::None && NextTool(S::Reconstruction, Bit(T::Bloom)) == T::None &&
+        check(NextTool(S::Unknown, 255) == T::None && NextTool(S::Reconstruction, Bit(T::RetiredInput)) == T::None &&
               NextTool(S::Input, Bit(T::Sharpen)) == T::None, "unknown and wrong-stage controls are never tried");
         check(NextTool(S::Input, Bit(T::AmbientHistory)) == T::AmbientHistory &&
               NextTool(S::Reconstruction, Bit(T::CameraResidual)) == T::CameraResidual &&
@@ -1222,20 +1222,20 @@ void TestLaunchMemory()
         Memory m;
         check(m.Empty() && !m.Preferred(true, S::Input) && !m.Avoided(false, S::Input), "memory: a new record holds no hints");
         check(m.Note(true, S::Input, T::AmbientHistory, TrialOutcome::Improved, .93f) &&
-              m.Note(true, S::Input, T::Bloom, TrialOutcome::Harm) &&
+              m.Note(true, S::Input, T::RetiredInput, TrialOutcome::Harm) &&
               m.Note(false, S::Reconstruction, T::ScreenFit, TrialOutcome::Improved, .5f) &&
               m.Note(false, S::Reconstruction, T::CameraResidual, TrialOutcome::Slower),
               "memory: outcomes are recorded per API, stage and control");
-        check(!m.Note(true, S::Unknown, T::Bloom, TrialOutcome::Harm) && !m.Note(true, S::Input, T::None, TrialOutcome::Harm) &&
-              !m.Note(true, S::Input, T::Bloom, TrialOutcome::Pending), "memory: unknown stage, no control or no outcome records nothing");
-        check(m.Preferred(true, S::Input) == Bit(T::AmbientHistory) && m.Avoided(true, S::Input) == Bit(T::Bloom) &&
+        check(!m.Note(true, S::Unknown, T::RetiredInput, TrialOutcome::Harm) && !m.Note(true, S::Input, T::None, TrialOutcome::Harm) &&
+              !m.Note(true, S::Input, T::RetiredInput, TrialOutcome::Pending), "memory: unknown stage, no control or no outcome records nothing");
+        check(m.Preferred(true, S::Input) == Bit(T::AmbientHistory) && m.Avoided(true, S::Input) == Bit(T::RetiredInput) &&
               m.Preferred(false, S::Reconstruction) == Bit(T::ScreenFit) && !m.Avoided(false, S::Reconstruction) &&
               !m.Preferred(false, S::Input) && !m.Preferred(true, S::Reconstruction),
               "memory: DX11 and DX12 keep separate tables; no verdict is not harm");
         const auto text = m.Encode(game, runtime);
         Memory again;
         check(again.Decode(text, game, runtime) == Memory::Load::Loaded &&
-              again.Preferred(true, S::Input) == Bit(T::AmbientHistory) && again.Avoided(true, S::Input) == Bit(T::Bloom) &&
+              again.Preferred(true, S::Input) == Bit(T::AmbientHistory) && again.Avoided(true, S::Input) == Bit(T::RetiredInput) &&
               again.Get(true, S::Input, T::AmbientHistory)->kept == 1 &&
               std::fabs(again.Get(true, S::Input, T::AmbientHistory)->reduction - .93f) < .001f &&
               again.Get(false, S::Reconstruction, T::CameraResidual)->inconclusive == 1,
@@ -1326,20 +1326,20 @@ void TestLaunchMemory()
         }
         return r;
     };
-    const uint8_t both = Bit(T::Bloom) | Bit(T::AmbientHistory);
+    const uint8_t both = Bit(T::RetiredInput) | Bit(T::AmbientHistory);
     for (bool dx12 : {false, true}) {
-        check(first_choice(dx12, 0, 0, both).Selected() == T::Bloom && !first_choice(dx12, 0, 0, both).Hinted(),
+        check(first_choice(dx12, 0, 0, both).Selected() == T::RetiredInput && !first_choice(dx12, 0, 0, both).Hinted(),
               "memory: without hints the usual order applies");
         const auto preferred = first_choice(dx12, Bit(T::AmbientHistory), 0, both);
         check(preferred.Selected() == T::AmbientHistory && preferred.Hinted() && preferred.ToolInUse() == T::None,
               "memory: a control kept before is tried first, and still starts with the ordinary-route measurement");
-        check(first_choice(dx12, 0, Bit(T::Bloom), both).Selected() == T::AmbientHistory,
+        check(first_choice(dx12, 0, Bit(T::RetiredInput), both).Selected() == T::AmbientHistory,
               "memory: a control that only did harm before goes last");
-        check(first_choice(dx12, 0, Bit(T::Bloom), Bit(T::Bloom)).Selected() == T::Bloom,
+        check(first_choice(dx12, 0, Bit(T::RetiredInput), Bit(T::RetiredInput)).Selected() == T::RetiredInput,
               "memory: a control that did harm before is still tried when it is the only one");
-        check(first_choice(dx12, Bit(T::Sharpen), 0, both).Selected() == T::Bloom,
+        check(first_choice(dx12, Bit(T::Sharpen), 0, both).Selected() == T::RetiredInput,
               "memory: a hint for a control of another stage changes nothing");
-        check(first_choice(dx12, Bit(T::AmbientHistory), 0, Bit(T::Bloom)).Selected() == T::Bloom,
+        check(first_choice(dx12, Bit(T::AmbientHistory), 0, Bit(T::RetiredInput)).Selected() == T::RetiredInput,
               "memory: a preferred control that this frame did not use is not chosen");
     }
     {

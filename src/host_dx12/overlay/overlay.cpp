@@ -1,6 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
@@ -1078,24 +1077,16 @@ void write_status_line()
     {char usage_line[1024];const int usage_bytes=na::usage::FormatLine(usage_line,sizeof(usage_line));
      if(usage_bytes>0)WriteFile(f,usage_line,DWORD((std::min)(usage_bytes,int(sizeof(usage_line)-1))),&written,nullptr);}
     write_vram_line();
-    { // Effects and shared GPU services: enabled state, work done, errors and the last reason.
-        const auto& st = na::settings::Get();
-        const auto bs = na::donut::ScenePass().GetStats();
+    { // Shared GPU services: work done, errors and the last reason.
         const auto gs = na::gpu::GetStats();
         char fx[1024];
         const int fn = snprintf(fx, sizeof fx,
-            "effects bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
-            "gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
-            unsigned(st.donut_bloom.load()), unsigned(st.donut_bloom_amount.load()),
-            (unsigned long long)bs.recorded, (unsigned long long)bs.allocations, (unsigned long long)bs.busy, (unsigned long long)bs.bindings,
-            bs.compiling ? 1u : 0u, bs.reason,
+            "effects gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
             gs.built ? 1u : 0u, (unsigned long long)gs.textures, (unsigned long long)gs.opens, (unsigned long long)gs.submits,
             (unsigned long long)gs.collections, (unsigned long long)gs.errors, (unsigned long long)gs.dispatches,
             (unsigned long long)gs.bindings, (unsigned long long)gs.retained);
         if (fn > 0) WriteFile(f, fx, DWORD((std::min)(fn, int(sizeof fx) - 1)), &written, nullptr);
-        static std::string last_b;
         static uint64_t last_errors = 0;
-        if (last_b != bs.reason) { last_b = bs.reason; na::eventlog::Emit("bloom", "reason=\"%s\"", bs.reason); }
         static ULONGLONG last_table_tick = 0;
         static uint64_t last_table_total = ~0ull;
         if (now - last_table_tick >= 60000) { // the game's sampler table, when it grew

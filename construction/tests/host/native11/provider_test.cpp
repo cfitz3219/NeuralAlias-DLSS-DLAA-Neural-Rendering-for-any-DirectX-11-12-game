@@ -34,7 +34,6 @@
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -4982,52 +4981,28 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const auto effects_before = evaluations;
     const auto flow_before = na::j2::compute_flow::GetStats();
     na::j2::flow::SetEnabled(true);
-    na::settings::Get().donut_bloom.store(1);
-    na::settings::Get().donut_tone.store(1);
-    present_campaign(); // starts existing asynchronous shader preparation
-    na::donut::ScenePass().WaitPrepared(20000); // offline fixture only
-    for (int i = 0; i < 20; ++i) present_campaign();
+    for (int i = 0; i < 21; ++i) present_campaign();
     const auto flow_live = na::j2::compute_flow::GetStats();
-    const auto lighting_live = na::donut::ScenePass().GetStats();
-    std::printf("native effects: flow pairs=%llu submitted=%llu busy=%llu unavailable=%llu lighting=%llu\n",
+    std::printf("native effects: flow pairs=%llu submitted=%llu busy=%llu unavailable=%llu evaluations=%llu\n",
         (unsigned long long)flow_live.submitted_pairs, (unsigned long long)flow_live.submitted,
         (unsigned long long)flow_live.busy, (unsigned long long)flow_live.unavailable,
-        (unsigned long long)lighting_live.recorded);
+        (unsigned long long)(evaluations - effects_before));
     expect(flow_live.submitted >= flow_before.submitted + 20 && flow_live.submitted_pairs >= flow_before.submitted_pairs + 16,
            "native optical-flow switch submits consecutive paired frames with retired recording ownership");
-    expect(lighting_live.recorded >= 20 && evaluations == effects_before + 21,
-           "native lighting runs before real DLAA without missing frames");
-    static char route_status[2048]{};
-    na::native_d3d11::FormatStatus(route_status, sizeof route_status);
-    if (std::strstr(route_status, "dlaa_companion started=1")) {
-        // With DLSS in the companion program (NA_DLAA_COMPANION=1), the companion reads the shared
-        // scene colour, so the passes' picture has to be copied into it on every frame.
-        const char* shaded = std::strstr(route_status, "companion_shaded=");
-        std::printf("companion route: %s\n", shaded ? shaded : "(no companion_shaded in the status)");
-        expect(shaded && std::strtoull(shaded + std::strlen("companion_shaded="), nullptr, 10) >= 20,
-               "bloom reaches the picture the 64-bit companion reads");
-    }
     na::j2::flow::SetEnabled(false);
-    na::settings::Get().donut_bloom.store(0);
-    na::settings::Get().donut_tone.store(0);
     for (int i = 0; i < 4; ++i) present_campaign();
-    expect(na::j2::compute_flow::GetStats().submitted == flow_live.submitted &&
-           na::donut::ScenePass().GetStats().recorded == lighting_live.recorded,
-           "native enhancement switches stop their GPU work live");
+    expect(na::j2::compute_flow::GetStats().submitted == flow_live.submitted,
+           "the native optical-flow switch stops its GPU work live");
     auto& effect_options = na::settings::Get();
     const auto prior_camera = effect_options.j2_camera.exchange(0);
-    effect_options.donut_bloom.store(1);
     for (int i = 0; i < 3; ++i) present_campaign();
-    const auto bloom_with_no_camera = na::donut::ScenePass().GetStats().recorded;
     const auto delivered_with_no_camera = evaluations;
     for (int i = 0; i < 4; ++i) present_campaign();
     char measured_ao[4096]{};
     na::native_d3d11::FormatStatus(measured_ao, sizeof measured_ao);
-    expect(na::donut::ScenePass().GetStats().recorded == bloom_with_no_camera + 4 &&
-           evaluations == delivered_with_no_camera + 4 &&
+    expect(evaluations == delivered_with_no_camera + 4 &&
            g_seen.last.camera_known && std::strstr(measured_ao, "motion measured, no camera"),
-           "bloom runs with the camera switched off while DLAA keeps using picture-measured motion");
-    effect_options.donut_bloom.store(0);
+           "with the camera switched off DLAA keeps running on picture-measured motion");
     effect_options.j2_camera.store(prior_camera);
     auto& draw_replay = na::settings::Get().j2_draw_replay;
     draw_replay.store(1);

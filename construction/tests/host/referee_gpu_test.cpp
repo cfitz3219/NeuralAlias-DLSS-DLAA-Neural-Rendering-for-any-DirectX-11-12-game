@@ -1125,8 +1125,8 @@ int main(int argc, char** argv)
         }
     }
     {
-        // The fixture controls a pre-DLAA lighting fault. Reducing bloom leaves
-        // it visible, and taking AO from the current frame removes it. The
+        // The fixture controls a pre-DLAA lighting fault. The first input control
+        // leaves it visible, and the second removes it. The
         // selector receives only the GPU's three image stages and receipts.
         using namespace na::referee;
         using Tool = RecoveryTool;
@@ -1140,15 +1140,15 @@ int main(int argc, char** argv)
         keep.clear();
         StageRecovery recovery;
         recovery.SetScene({1, 2, rs::kW, rs::kH});
-        bool saw_bloom = false, saw_ambient = false;
+        bool saw_first = false, saw_ambient = false;
         unsigned direction = 0;
-        constexpr uint8_t available = Bit(Tool::Bloom) | Bit(Tool::AmbientHistory) | Bit(Tool::Sharpen);
+        constexpr uint8_t available = Bit(Tool::RetiredInput) | Bit(Tool::AmbientHistory) | Bit(Tool::Sharpen);
         for (unsigned i = 0; i < 42 && recovery.Comparison().Current() != RouteTrial::Phase::Kept; ++i) {
             ordinal += RouteTrial::warmup_frames + 1;
             const auto ticket = recovery.Ticket(ordinal);
             REQUIRE(ticket);
             const auto active = recovery.ToolInUse();
-            saw_bloom |= active == Tool::Bloom;
+            saw_first |= active == Tool::RetiredInput;
             saw_ambient |= active == Tool::AmbientHistory;
             const bool quiet = active == Tool::AmbientHistory;
             const bool reverse = direction++ % 2 != 0;
@@ -1169,9 +1169,9 @@ int main(int argc, char** argv)
             recovery.Add(ticket, sample, ordinal + 1, GetTickCount64());
         }
         const auto& result = recovery.Comparison();
-        std::printf("staged recovery: failed bloom=%d excluded=%u tried ambient=%d phase=%s stops %.3f/%.3f/%.3f\n",
-                    saw_bloom, recovery.Excluded(), saw_ambient, result.Name(), result.Baseline(), result.Candidate(), result.Confirmation());
-        CHECK(saw_bloom && saw_ambient && recovery.Excluded() == Bit(Tool::Bloom));
+        std::printf("staged recovery: failed first=%d excluded=%u tried ambient=%d phase=%s stops %.3f/%.3f/%.3f\n",
+                    saw_first, recovery.Excluded(), saw_ambient, result.Name(), result.Baseline(), result.Candidate(), result.Confirmation());
+        CHECK(saw_first && saw_ambient && recovery.Excluded() == Bit(Tool::RetiredInput));
         CHECK(result.Current() == RouteTrial::Phase::Kept && recovery.ToolInUse() == Tool::AmbientHistory);
     }
     Sleep(150);

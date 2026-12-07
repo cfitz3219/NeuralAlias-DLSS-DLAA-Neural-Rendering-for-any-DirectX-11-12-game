@@ -16,10 +16,10 @@ The 5 s status samples stay. These additions sit next to them in the same per-pr
 | `af` | automatic anisotropic filtering decides or changes (`decision cause=evidence\|mode ...`), or a new filtering action is asked for | mode (auto/off/force16), state (pending / game_has_af / game_lacks_af), action, distinct world samplers and how many the game already filters at 8x or more, samplers left alone by rule (comparison, minmax, point, no_mips, clamp_or_border), the world sampler that moved the decision, `why=` in words |
 | `mip_af` | the asked level becomes live | bias, af, previous, took_ms, objects done/total, static samplers changed |
 | `setting` | any persisted setting changes | name=new was=old; src=panel when changed while the panel draws |
-| `settings_all` | once at start | every persisted setting (ambient occlusion, bloom, DLSS, NR, FG, ...) |
+| `settings_all` | once at start | every persisted setting (DLSS, NR, FG, ...) |
 | `swapchain` | every swap chain change | size, format, buffers, swap effect, flags, windowed, client size, refresh |
 | `identity` | first frame | API, exe, pid, ms from process start to first frame, adapter, vendor/device id, VRAM |
-| `ao`, `bloom`, `gpu_services` | reason text or error count changes | reason / errors |
+| `gpu_services` | reason text or error count changes | reason / errors |
 | `camera_cut` | the camera history is reset | why (no_history/gap/translation/rotation/fov/origin/restart_*), value, held, from_j1; `fov` = a zoom such as a scope |
 | `virtual_screen` | the screen the game is told about changes (scale, monitor or window origin); every game move/resize of its own window; every ResizeTarget mapped back | game and physical size, scale, monitor real->virtual, origin, primary, device; `window_pos game=... physical=... clamped=`; `resize_target game= physical=` |
 | `swapchain set_fullscreen` | the game (or anyone) switches DXGI fullscreen | want, target, hr, state after, caller game/other, advertised size |
@@ -35,7 +35,7 @@ The 5 s status samples stay. These additions sit next to them in the same per-pr
 ## Periodic blocks
 
 - `event_log frame= total= dropped=` every 5 s (dropped > 0 means the queue overflowed).
-- `effects ao{...} bloom{...} gpu_services{...}` every 5 s.
+- `effects gpu_services{...}` every 5 s.
 - `af_auto` line every interval: the automatic anisotropic filtering detector's mode, decision, action and counts (same fields as the `af` decision event), followed by the `anisotropic` line (level and action in use, samplers changed). Hidden setting `[j2] anisotropic_filter`: -1 automatic (default), 0 the game's own, 16 forced; an ini edit applies live within a second (`setting af_mode=...`).
 - `sampler_table` and `sampler_row` lines, at most once a minute and only when the game created new samplers. Each distinct sampler is listed (heap, heap2, root-signature static) with filter, anisotropy, address modes, bias, LOD range, comparison and count.
 - `virtual_screen on= scale= monitor=WxH->WxH primary= rewrites{monitor display_modes metrics outputs output_modes window_moves clamped display_change resize_target}` every 5 s in render-small: how many of the game's screen-size answers were scaled (one mechanism for windowed, borderless and fullscreen).
