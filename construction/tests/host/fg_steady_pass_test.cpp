@@ -258,7 +258,7 @@ int main()
     Reference ref;
     REQUIRE(ref.Init(d.device.Get()));
     auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label,
-                   float fraction = 0.5f, bool flashes = false) -> int {
+                   float fraction = 0.5f, bool flashes = false, bool translated = false) -> int {
         auto interpolated = gen;
         const size_t flash = size_t(30 * W + 72), crossing = size_t(30 * W + 58);
         if (flashes) for (int channel = 0; channel < 3; ++channel) {
@@ -303,7 +303,17 @@ int main()
         uint32_t counted = 0;
         const bool have_count = pass.ReadChanged(5, &counted);
         std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against the shader %u\n", label, n, changed, counted, mismatches);
-        if (fraction == 0.5f) {
+        if (translated) {
+            // Red detail shifts left ten display pixels. The synthetic
+            // interpolator supplies an equally bright neutral picture.
+            // A luminance clamp alone cannot restore the moving red detail.
+            const size_t p = (20 * W + 22) * 4;
+            const float expected = .01f + .018f * (22 + 10 * fraction);
+            const float actual = pv::XMConvertHalfToFloat(a[p]);
+            const float uncorrected = pv::XMConvertHalfToFloat(interpolated[p]);
+            CHECK(std::abs(actual - expected) < .75f * std::abs(uncorrected - expected));
+            CHECK(a[p + 3] == interpolated[p + 3]);
+        } else if (fraction == 0.5f) {
             CHECK(mismatches == 0);
             if (flashes) {
                 CHECK(pv::XMConvertHalfToFloat(a[flash * 4]) < .7f);
@@ -317,7 +327,7 @@ int main()
             CHECK(std::abs(int(a[p]) - int(expected)) <= 1);
             CHECK(a[p] != b[p]);
         }
-        CHECK(changed > 200 && changed < n - 200); // both kinds of area are present
+        if (!translated) CHECK(changed > 200 && changed < n - 200); // both kinds of area are present
         if (have_count) CHECK(counted >= changed && counted <= changed + n / 10); // weight > 0 can round back to the same half value
         return 0;
     };
@@ -401,6 +411,23 @@ int main()
                     n, changed, off_by_one, off_by_more);
         CHECK(off_by_more == 0);
         CHECK(changed > 200 && changed < n - 200);
+    }
+
+    {   // A known fast translation supplies an exact moving-detail witness at all three phases.
+        for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < W; ++x) {
+            const size_t at = (size_t(y) * W + x) * 4;
+            const float a = .01f + .018f * x, b = a + .18f;
+            for (int c = 0; c < 3; ++c) {
+                older[at + c] = pv::XMConvertFloatToHalf(c == 0 ? a : .03f);
+                newer[at + c] = pv::XMConvertFloatToHalf(c == 0 ? b : .03f);
+                gen[at + c] = pv::XMConvertFloatToHalf(.2126f * (a + .09f) + .7874f * .03f);
+            }
+        }
+        const float sx = 10.f * MW / W;
+        std::vector<float> translatedMotion(size_t(MW) * MH * 2);
+        for (size_t i = 0; i < translatedMotion.size(); i += 2) translatedMotion[i] = sx;
+        for (const float phase : {1.f / 3.f, .5f, 2.f / 3.f})
+            if (run(translatedMotion, 1.f, translatedMotion, "fast translated detail", phase, false, true) != 0) return 1;
     }
 
     {   // Round-trip the actual FG surfaces, including highlights above SDR white.

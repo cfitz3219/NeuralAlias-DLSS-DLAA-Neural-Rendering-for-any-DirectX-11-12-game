@@ -150,7 +150,8 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         float lowScale=lerp(.68,.94,localChange), highScale=lerp(1.10,1.06,localChange);
         float slack=lerp(.075,.025,localChange);
         bool movingContrast=fixedDelta>.09+.12*max(0,lo);
-        if(y>0) {
+        const bool fastMotion=speed>8;
+        if(y>0 && (fastMotion || movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)) {
             // Vectors live on the newer picture. Look up the vector at the estimated
             // arrival point to account for changing displacement across a zoom or pan.
             float2 next=float2(p)-(1-fraction)*center;
@@ -179,7 +180,7 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
                 float pathError=length(oldPath-newPath)/(0.20+max(0,pathHi));
                 float agreement=1-smoothstep(.045,.16,pathError);
                 float coherence=1-smoothstep(.08,.24,spread/max(speed,2));
-                float motionDetail=.85*agreement*coherence*smoothstep(2.0,8.0,speed);
+                float motionDetail=.85*agreement*coherence*smoothstep(8.0,12.0,speed);
                 if(target!=y || motionDetail>0) {
                     float3 limited=rgb*min(target/y,2.0);
                     float3 atTime=lerp(oldPath,newPath,fraction);
