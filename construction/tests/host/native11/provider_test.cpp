@@ -37,8 +37,10 @@
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/overlay/overlay.hpp"
+#include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/preset_profile.hpp"
@@ -3281,7 +3283,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                     before_x2 = shown;
                     preparing = live.skipped_preparing;
                     na::fg::SetLiveChoice(1);
-                } else if (before_x2 && shown >= before_x2 + 24) {
+                } else if (before_x2 && shown >= before_x2 + 24 && frame >= 180) {
                     expect(live.skipped_preparing == preparing, "x3 to x2 reuses the existing allocation");
                     break;
                 }
@@ -3292,6 +3294,23 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(observations >= 12 && na::present::GetLiveStats().skipped_hud_search >= 10,
                    "the fixed-HUD route kept measuring real frames while generated pictures were withheld");
             expect(before_x2 && pr.generated_shown >= before_x2 + 24, "generation resumed and continued at x2");
+            if (na::latency::DriverReady()) {
+                const auto timing = na::latency::GetStats();
+                const auto mode = st.reflex_mode.load();
+                expect(!std::strcmp(timing.present_device, "d3d12_presenting_dx11"), "Reflex bound the DX11 proxy's presentation device");
+                expect(mode >= 0 && mode <= 2, "valid Reflex mode");
+                if (mode >= 0 && mode <= 2) {
+                    expect(timing.latency_polls && timing.cpu_to_present_frames[mode] && timing.cpu_to_present_ms[mode] > 0,
+                           "the live proxy measured completed CPU intervals and queried GPU delay");
+                    na::glass::Snapshot menu;
+                    na::glass::FillSnapshot(menu, "fixture");
+                    expect(menu.reflex_note.find(timing.mode_frames[mode] ? "Frame start to GPU finish" : "CPU frame to Present") == 0,
+                           "the live menu displays the available measurement in milliseconds");
+                    std::printf("Reflex: %s Driver result %d, GPU %.2f ms (%llu matched frames), CPU to Present %.2f ms (%llu frames)\n",
+                        menu.reflex_note.c_str(), timing.latency_result, timing.mode_ms[mode], timing.mode_frames[mode],
+                        timing.cpu_to_present_ms[mode], timing.cpu_to_present_frames[mode]);
+                }
+            }
             expect(pr.device_hr == S_OK, "no device removal");
             std::printf("HUD recovery: shown before hold %llu, coverage samples %u, shown at x2 switch %llu, final %llu\n",
                 (unsigned long long)before_hold, observations, (unsigned long long)before_x2, (unsigned long long)pr.generated_shown);

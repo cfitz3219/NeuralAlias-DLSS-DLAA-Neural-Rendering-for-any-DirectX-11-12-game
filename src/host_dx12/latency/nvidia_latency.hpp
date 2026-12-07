@@ -13,6 +13,8 @@ struct Stats {
     uint32_t available = 0, status_valid = 0, low_latency = 0;
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
+    int32_t latency_result = -1;
+    uint64_t latency_polls = 0;
     uint64_t game_mode_calls = 0, native_samples = 0;
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
@@ -32,6 +34,8 @@ struct Stats {
     float render_p95 = 0, gpu_frame_ms = 0; // driver report: frame start to GPU end (95th percentile), GPU frame time
     std::array<float, 3> mode_ms{};      // session mean of frame start to GPU end, by switch position (Off, On, On + Boost)
     std::array<uint64_t, 3> mode_frames{};
+    std::array<float, 3> cpu_to_present_ms{};
+    std::array<uint64_t, 3> cpu_to_present_frames{};
 };
 // Init thread only. Official NVAPI entry points, system driver, process lifetime. Safe to call twice.
 void Initialize();
@@ -55,6 +59,8 @@ Stats GetStats();
 struct PresentToken {
     bool timed = false;  // this Present is the game's frame and NeuralAlias times Reflex for it
     uint64_t frame = 0;  // the frame its Present closes (0: none was started, e.g. the first Present)
+    uint64_t binding_generation = 0;
+    int frame_mode = -1;
     Microsoft::WRL::ComPtr<IUnknown> device;
 };
 PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags);

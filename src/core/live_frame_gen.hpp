@@ -363,6 +363,7 @@ inline float CoverLimit(float fixed_limit, float screen_static, float margin = .
 }
 struct CoverJudge {
     uint32_t over = 0, need = 90;
+    uint32_t clean_needed = 0;
     uint64_t judged = 0, dropped = 0;
     float last_share = 0.f;
     float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
@@ -378,7 +379,18 @@ struct CoverJudge {
         over = 0; ++dropped;
         return true;
     }
-    void Reset() { over = 0; }
+    // For a split that is actively used to generate pictures, stop on the first measured leak.
+    // No new GPU result leaves the decision intact. Two clean observations clear a transient.
+    bool RecheckSplit(uint64_t interface_px, uint64_t total_px, uint32_t frames)
+    {
+        if (!total_px || !frames) return false;
+        need = 6;
+        const bool restart = Feed(interface_px, total_px, frames);
+        if (last_share > limit) clean_needed = 2;
+        else clean_needed = frames >= clean_needed ? 0 : clean_needed - frames;
+        return restart;
+    }
+    void Reset() { over = 0; clean_needed = 0; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
@@ -411,12 +423,21 @@ struct SplitSearch {
         skip = first_skip < run_draws ? first_skip : 0;
         limit = share_limit;
     }
+    void RestartAfterLeak(float share_limit)
+    {
+        const uint32_t rejected = skip;
+        Start(run, 0, share_limit);
+        lo = rejected < run ? rejected + 1 : run;
+        skip = lo + (hi - lo) / 2;
+    }
+    bool HasLaterCopy() const { return run && skip < run - 1; }
     // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
     Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
     {
         if (decided) *decided = false;
         if (state == State::Settled) return Step::Show;
         if (state == State::Failed) return Step::Fail;
+        if (lo >= run) { state = State::Failed; return Step::Fail; }
         if (!total_px || !judged) return Step::Hold;
         if (waited < settle) { waited += judged; return Step::Hold; }
         px += double(interface_px); total += double(total_px); frames += judged;
