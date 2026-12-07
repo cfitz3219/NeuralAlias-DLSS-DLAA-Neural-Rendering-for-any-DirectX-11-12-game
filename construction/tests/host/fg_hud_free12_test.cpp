@@ -99,10 +99,11 @@ std::vector<float> floats(const std::vector<uint8_t>& rgba)
 int main(int argc, char** argv)
 {
     const bool sheet_shape = argc > 1 && std::strcmp(argv[1], "--sheet") == 0;
-    const bool layers = argc > 1 && std::strcmp(argv[1], "--over-scene-layers") == 0;
+    const bool blended_scene = argc > 1 && std::strcmp(argv[1], "--blended-scene") == 0;
+    const bool layers = blended_scene || (argc > 1 && std::strcmp(argv[1], "--over-scene-layers") == 0);
     const bool over_scene = layers || (argc > 1 && std::strcmp(argv[1], "--over-scene") == 0);
-    const char* shape_name = sheet_shape ? "sheet" : layers ? "over-scene-layers" : over_scene ? "over-scene" : "snapshot";
-    const char* method_name = sheet_shape ? "hudfree/sheet-redraw" : over_scene ? "hudfree/sheet-after-scene" : "hudfree/snapshot-before-interface";
+    const char* shape_name = blended_scene ? "blended-scene" : sheet_shape ? "sheet" : layers ? "over-scene-layers" : over_scene ? "over-scene" : "snapshot";
+    const char* method_name = (sheet_shape || blended_scene) ? "hudfree/sheet-redraw" : over_scene ? "hudfree/sheet-after-scene" : "hudfree/snapshot-before-interface";
     setvbuf(stdout, nullptr, _IONBF, 0);
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("fg_hud_free12_test");
@@ -220,9 +221,15 @@ int main(int argc, char** argv)
             auto bh = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
             l->ResourceBarrier(1, &bh);
             setup(l, rtv_at(1));
-            const float glow[4] = {0.5f, 0.5f, 0.5f, 0.5f};
-            draw(l, alpha.Get(), glow, 0, nullptr); draw(l, alpha.Get(), glow, 0, &kHud[2]); // a blended effect first: an earlier copy point that must not be the one used
-            draw(l, opaque.Get(), nullptr, 1, nullptr);                                      // the picture's finishing pass into the one picture
+            if (blended_scene) {
+                const float previous[4] = {};
+                l->ClearRenderTargetView(rtv_at(1), previous, 0, nullptr);
+            } else {
+                const float glow[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+                draw(l, alpha.Get(), glow, 0, nullptr);
+                draw(l, alpha.Get(), glow, 0, &kHud[2]);
+            }
+            draw(l, blended_scene ? alpha.Get() : opaque.Get(), nullptr, 1, nullptr);        // the current scene's finishing pass
             if (layers) { draw(l, alpha.Get(), kVignette, 0, nullptr); draw(l, alpha.Get(), kTint, 0, nullptr); } // full-screen layers open the interface run
             for (int i = 0; i < 6; ++i) draw(l, alpha.Get(), kHudColor[i], 0, layers ? &kHudSmall[i] : &kHud[i]); // the interface over it, in the same picture
             auto br = test::Transition(sheet.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -284,7 +291,7 @@ int main(int argc, char** argv)
         std::printf("  separated at first %.1f%% of the screen, after the search %.1f%%; %u trials, copy %u draws into the run of %u; held %u frames\n",
                     first_share * 100.0, last_share * 100.0, st.split_trials, st.split_skip, st.split_run, held);
         CHECK(first_share > 0.5);
-        CHECK(answer == na::fglive::kCoverShow && st.split_state == 1 && st.split_skip == 2 && st.split_run == 8);
+        CHECK(answer == na::fglive::kCoverShow && st.split_state == 1 && st.split_skip == 2u + blended_scene && st.split_run == 8u + blended_scene);
         CHECK(last_share > 0.01 && last_share < 0.25);
     }
     if (got) {
@@ -305,12 +312,12 @@ int main(int argc, char** argv)
         CHECK(hud > 500 && wrong == 0);
         if (layers) CHECK(hud < size_t(W) * H / 4);
     }
-    {   // Judged on the picture: only the third variant is judged. A layer over most of the screen wherever the copy is
+    {   // Judged on the picture: both sheet variants are judged. A layer over most of the screen wherever the copy is
         // taken is searched through and then dropped; the next present forgets the picture.
         const uint64_t px = uint64_t(W) * H;
         uint32_t a = na::fglive::kCoverShow;
         for (int i = 0; i < 4000 && a != na::fglive::kCoverDropped; ++i) a = na::j2::LiveHudJudgeCover(px * 9 / 10, px, 1);
-        CHECK((a == na::fglive::kCoverDropped) == (over_scene && got));
+        CHECK((a == na::fglive::kCoverDropped) == ((over_scene || sheet_shape) && got));
         if (a == na::fglive::kCoverDropped) {
             na::j2::NativeTracePresent(d.queue.Get(), shown.Get(), true); // the next present forgets the picture
             const auto after = na::j2::GetLiveHudStats();

@@ -318,16 +318,22 @@ inline const char* SheetAfterSceneWhy(const Sheet& s, uint32_t min_run = 4)
     if (s.verdict != SheetVerdict::OtherWrites) return "no picture that holds both the scene and a closing run of interface draws";
     return "a copy or compute pass writes the picture in the middle of its interface draws";
 }
+inline bool UsesSheet(HudVariant variant)
+{
+    return variant == HudVariant::SheetRedraw || variant == HudVariant::SheetAfterScene;
+}
+
 template <class Ops>
-HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t shown_h, Sheet* sheet, Snapshot* snap)
+HudVariant ChooseHudVariant(const Ops& ops, uint64_t shown, uint32_t shown_w, uint32_t shown_h, Sheet* sheet, Snapshot* snap,
+                            bool allow_sheet = true)
 {
     const Sheet a = LearnSheet(ops, shown, shown_w, shown_h);
     if (sheet) *sheet = a;
-    if (a.verdict == SheetVerdict::Found) return HudVariant::SheetRedraw;
+    if (allow_sheet && a.verdict == SheetVerdict::Found) return HudVariant::SheetRedraw;
     const Snapshot b = LearnSnapshot(ops, shown);
     if (snap) *snap = b;
     if (b.verdict == SnapshotVerdict::Found) return HudVariant::Snapshot;
-    return SheetAfterSceneFits(a) ? HudVariant::SheetAfterScene : HudVariant::None;
+    return allow_sheet && SheetAfterSceneFits(a) ? HudVariant::SheetAfterScene : HudVariant::None;
 }
 
 // The start of an interface run, as the live hooks follow it draw by draw (both APIs): true when this
@@ -340,7 +346,7 @@ struct RunEdge {
 };
 constexpr uint32_t kMaxRunCopies = 8; // copies of the sheet in one frame (one recording on DX12); more is not an interface layout
 
-// The judgement on the picture for hudfree/sheet-after-scene. The shape alone cannot tell an interface from a
+// The judgement on a HUD split. The shape alone cannot tell an interface from a
 // closing run of full-screen passes (grain, a fade, a colour pass). The picture can: what is separated as
 // "interface" is every pixel where the HUD-free picture differs from the real one, and an interface leaves most of
 // the screen alone. When the separated layer covers more than half the screen for `need` judged frames in a row,
@@ -396,7 +402,7 @@ struct CoverJudge {
 // What the judgement on the picture answers for a frame's generated pictures.
 constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
 
-// Where inside the interface run the copy belongs (hudfree/sheet-after-scene). Games draw more than the HUD in
+// Where inside the interface run the copy belongs. Games draw more than the HUD in
 // that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
 // hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
