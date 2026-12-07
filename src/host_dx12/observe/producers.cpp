@@ -4330,7 +4330,10 @@ struct On<sl::list::RSSetViewports> {
                 if (n) std::copy_n(v, n, ls.raster_viewports);
             }
         });
-        if (!n || !v) return;
+        if (!n || !v) {
+            emit_op(r, NA_OP_RS_VIEWPORT, {0}, nullptr, 0, 0, n ? NA_EVF_METHOD_UNOBSERVED : 0u);
+            return;
+        }
         // Every viewport (review): 6 floats each, first one also in a[].
         constexpr UINT kMax = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
         float all[kMax * 6];
@@ -4392,7 +4395,10 @@ struct On<sl::list::ClearState> {
         s.raster_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s.restorable=true;
         s.vertex_mask=0;s.index_known=false;s.index_buffer={};s.stencil_ref=0;std::fill_n(s.blend_factor,4,0.f);
         s.game_stream_output=false;std::fill_n(s.game_so,D3D12_SO_BUFFER_SLOT_COUNT,D3D12_GPU_VIRTUAL_ADDRESS{0});s.predicate=nullptr;s.predicate_offset=0;++s.key_revision[0];++s.key_revision[1];++s.read_revision[0];++s.read_revision[1];
-    });}
+    });
+        Rec r;
+        if (begin_op(l, &r)) emit_op(r, NA_OP_RS_VIEWPORT, {0});
+    }
 };
 template <>
 struct On<sl::list::SOSetTargets> {
@@ -6532,6 +6538,9 @@ void replay_after_draw(GL* l, bool indexed, UINT count, UINT instances, UINT a2,
 }
 template <uint32_t Slot, typename Sig>
 struct ListHook;
+std::atomic<BeginSceneBlend> g_scene_blend_begin{nullptr};
+std::atomic<EndSceneBlend> g_scene_blend_end{nullptr};
+
 template <uint32_t Slot, typename R, typename... A>
 struct ListHook<Slot, R(A...)> {
     using Pfn = R(STDMETHODCALLTYPE*)(GL*, A...);
@@ -6555,6 +6564,21 @@ struct ListHook<Slot, R(A...)> {
                 struct Nest{Nest(){++t_barrier_nest;}~Nest(){--t_barrier_nest;}}nest;
                 return native_fn(forwarded_list,arguments...);
             }else return native_fn(forwarded_list,arguments...);
+        };
+        const auto draw_with_capture = [&]([[maybe_unused]] bool stable_bindings, auto... arguments)->R {
+            if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
+                if (stable_bindings && !t_host_work && scope.outermost && !scope.ambiguous) {
+                    if (const auto begin = g_scene_blend_begin.load(std::memory_order_acquire)) {
+                        const auto end = g_scene_blend_end.load(std::memory_order_relaxed);
+                        void* sample = nullptr;
+                        { const HostWorkScope own; sample = begin(l); }
+                        fn(l, arguments...);
+                        if (sample) { const HostWorkScope own; end(l, sample); }
+                        return;
+                    }
+                }
+            }
+            return fn(l, arguments...);
         };
         if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced || Slot == sl::list::Dispatch ||
                       Slot == sl::list::ExecuteIndirect || Slot == sl::list::ExecuteBundle)
@@ -6690,14 +6714,15 @@ struct ListHook<Slot, R(A...)> {
                             if (saved[i].action == ShaderAction::Replaced) { replaced = true; break; }
                         }
                         if (!replaced) {
+                            [[maybe_unused]] const bool stable = !saved[0].state && !saved[1].state;
                             if constexpr (Slot == sl::list::Dispatch) {
                                 { const CostScope c(kCostDriver); fn(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2])); }
                                 { const CostScope c(kCostRun); On<Slot>::run(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2])); }
                             } else if constexpr (Slot == sl::list::DrawInstanced) {
-                                { const CostScope c(kCostDriver); fn(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), UINT(call.args[3])); }
+                                { const CostScope c(kCostDriver); draw_with_capture(stable, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), UINT(call.args[3])); }
                                 { const CostScope c(kCostRun); On<Slot>::run(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), UINT(call.args[3])); }
                             } else {
-                                { const CostScope c(kCostDriver); fn(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), INT(call.args[3]), UINT(call.args[4])); }
+                                { const CostScope c(kCostDriver); draw_with_capture(stable, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), INT(call.args[3]), UINT(call.args[4])); }
                                 { const CostScope c(kCostRun); On<Slot>::run(l, UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), INT(call.args[3]), UINT(call.args[4])); }
                             }
                         } // A skipped native command is NOT emitted as an executed game draw/write.
@@ -6774,7 +6799,7 @@ struct ListHook<Slot, R(A...)> {
                     }
                 }
             }
-            { const CostScope c(kCostDriver); fn(l, a...); }
+            { const CostScope c(kCostDriver); draw_with_capture(true, a...); }
             if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced)
                 if (!t_host_work && scope.outermost && !scope.ambiguous) {
                     const auto args = std::forward_as_tuple(a...);
@@ -8606,6 +8631,8 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     const bool complete = ls->coverage_complete.load();
     std::lock_guard<std::mutex> bl(ls->bind_m);
     r.rt = ls->cur_rt; r.ds = ls->cur_ds; r.rt_count = ls->cur_nrt;
+    r.rt_subresource = ls->cur_rt_sub;
+    r.known_target_state = complete && ls->evidence_complete && ls->restorable && !ls->in_render_pass;
     r.query_active=ls->active_queries!=0;
     r.restorable = complete && ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known &&
                    ls->raster_viewports_known && ls->raster_scissors_known;
@@ -8629,6 +8656,7 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
         const auto* p = reinterpret_cast<const na_ev_pipeline_created*>(pipeline->second.created.data());
         if (p->pipeline_kind == NA_PIPELINE_GRAPHICS || (p->pipeline_kind == NA_PIPELINE_STREAM && p->stage_hash[NA_STAGE_CS] == 0)) {
             r.pipeline_known = true;
+            r.pixel_shader = p->stage_hash[NA_STAGE_PS];
             r.pso_rt_count = p->rt_count; r.rtv_format = p->rtv_formats[0]; r.dsv_format = p->dsv_format;
             r.samples = p->sample_count; r.blend_mask = p->blend_enable_mask;
             r.native_hud_affine=pipeline->second.native_hud_affine;
@@ -8641,6 +8669,11 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     }
     out = r;
     return true;
+}
+void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end)
+{
+    if (begin && end) g_scene_blend_end.store(end, std::memory_order_relaxed);
+    g_scene_blend_begin.store(end ? begin : nullptr, std::memory_order_release);
 }
 uint64_t ListRecording(ID3D12CommandList* list)
 {
@@ -8744,10 +8777,17 @@ bool ListHostDrawAllowed(ID3D12CommandList* list)
     ListState* ls = list ? list_state_locked(list, &id) : nullptr;
     if (!ls || !ls->recording_observed.load() || !ls->coverage_complete.load()) return false;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    return ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known &&
+    const auto owner = g_objs.find(canon(list));
+    const bool have_targets = owner != g_objs.end() && owner->second.twins &&
+                              owner->second.twins->obj[0] && owner->second.twins->obj[1];
+    const auto arguments_fit = [](const auto& args) {
+        return args.size() <= 64 && std::all_of(args.begin(), args.end(),
+            [](const auto& arg) { return arg.consts.size() <= 64; });
+    };
+    return ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known && have_targets &&
            ls->raster_viewports_known && ls->raster_scissors_known && ls->raster_topology_known &&
            ls->pso && ls->root_sig[0] && ls->nheaps && !ls->active_queries &&
-           ls->args[0].size() <= 64 && ls->args[1].size() <= 64;
+           arguments_fit(ls->args[0]) && arguments_fit(ls->args[1]);
 }
 bool ListHostCopyAllowed(ID3D12CommandList* list)
 {
@@ -9036,7 +9076,14 @@ bool RestoreBindingState(ID3D12GraphicsCommandList* l,bool compute,bool restore_
         if(expected_root&&ls->root_sig[compute]!=expected_root)cbvs=0;
         if(restore_heaps){heap_count=ls->nheaps;std::copy_n(ls->heaps,heap_count,heaps);
             for(UINT c=0;c<2;++c){if(ls->args[c].size()>64)return false;
-                for(UINT p=0;p<ls->args[c].size();++p)if(ls->args[c][p].type==1)tables[c][table_count[c]++]={p,ls->args[c][p].value};}}
+                for (UINT p = 0; p < ls->args[c].size(); ++p) {
+                    const auto& arg = ls->args[c][p];
+                    UINT slot = 0;
+                    if (arg.type == 1 && bound_heap_for_gpu_locked(*ls, arg.value, &slot))
+                        tables[c][table_count[c]++] = {p, arg.value};
+                }
+            }
+        }
         for(UINT p=0;p<64;++p)if(cbvs&(uint64_t(1)<<p)){
             if(p>=ls->args[compute].size()||ls->args[compute][p].type!=2)return false;addresses[p]=ls->args[compute][p].value;}
         if(targets||vp||sc){if(!ls->raster_tracking)return false;

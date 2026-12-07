@@ -91,6 +91,15 @@ struct Feed {
         Event(e, NA_EV_LIST_OP, data, n);
     }
     void SetPipeline(uint64_t p) { na_ev_list_op e{}; e.op = NA_OP_SET_PIPELINE; e.a[0] = p; Op(e); }
+    void Viewport(float width, float height, uint64_t count = 1) {
+        na_ev_list_op e{};
+        e.op = NA_OP_RS_VIEWPORT;
+        e.a[0] = count;
+        const float viewports[2][6] = {{0.f, 0.f, width, height, 0.f, 1.f},
+                                       {0.f, 0.f, width, height, 0.f, 1.f}};
+        std::memcpy(&e.a[2], &viewports[0][2], 2 * sizeof(float));
+        Op(e, viewports, count * sizeof(viewports[0]), sizeof(viewports[0]));
+    }
     void Targets(std::vector<uint64_t> rtvs, uint64_t dsv) {
         std::vector<na_view_ref> v;
         for (auto r : rtvs) { na_view_ref x{}; x.resource = r; x.descriptor_kind = NA_DESC_RTV; v.push_back(x); }
@@ -164,6 +173,44 @@ struct Feed {
 int main(int argc,char** argv) {
     const bool benchmark=argc>1&&!std::strcmp(argv[1],"--rank-benchmark");
     return test::run({
+        {"a screen-size inset allocation loses only with a proved larger scene viewport", [] {
+             const auto check = [](bool world, unsigned viewport_count, bool reverse, uint64_t expected) {
+                 Feed f;
+                 f.Swapchain(1920, 1080);
+                 for (uint64_t depth : {3, 4}) {
+                     f.Resource(depth, 1920, 1080, 40);
+                     f.Resource(depth + 10, 1920, 1080, 10);
+                 }
+                 f.Pipeline(10, 1, 1, 0);
+                 for (int frame = 0; frame < 5; ++frame) {
+                     f.Reset();
+                     f.SetPipeline(10);
+                     const auto scene = [&] {
+                         if (!world) return;
+                         f.Targets({13}, 3);
+                         f.Viewport(1920.f, 1080.f);
+                         for (int i = 0; i < 40; ++i) f.Draw(1000);
+                     };
+                     if (!reverse) scene();
+                     f.Targets({14}, 4);
+                     f.Viewport(480.f, 270.f);
+                     if (viewport_count != 1) f.Viewport(480.f, 270.f, viewport_count);
+                     for (int i = 0; i < 60; ++i) f.Draw(1000);
+                     if (reverse) scene();
+                     f.Execute();
+                     f.Present();
+                 }
+                 const auto rank = f.h.RankDepth(2);
+                 CHECK(!rank.empty() && rank[0].score > 0 && rank[0].resource == expected);
+                 if (world && viewport_count == 1)
+                     CHECK(rank.size() == 2 && rank[1].resource == 4 && rank[1].score == 0);
+             };
+             check(true, 1, false, 3);
+             check(true, 1, true, 3);
+             check(false, 1, false, 4);
+             check(true, 0, false, 4);
+             check(true, 2, false, 4);
+         }},
         {"direct camera rank matches sorted ranking, including ties and missing blocks", [benchmark] {
              Feed f;f.Swapchain(1920,1080);f.Resource(3,1920,1080,40);f.Resource(6,1920,1080,10);f.Pipeline(10,1,1,0);
              f.Reset();f.SetPipeline(10);f.Targets({6},3);

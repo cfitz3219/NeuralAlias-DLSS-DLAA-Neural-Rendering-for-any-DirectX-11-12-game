@@ -3,6 +3,7 @@
 #include "core/referee_coverage.hpp"
 #include "core/referee_recovery.hpp"
 
+#include <charconv>
 #include <cstdio>
 #include <sstream>
 #include <string>
@@ -33,6 +34,8 @@ public:
     // one of its choices held up or did not, under a short name, without another change of schema (the way
     // the small world is given its inputs, the kind of frames the game shows, and whatever comes next).
     static constexpr unsigned schema = 3;
+    static constexpr size_t max_encoded_bytes = 16 * 1024;
+    static constexpr uint32_t max_votes = 1000000;
     static constexpr unsigned choices = 64, choice_name = 48;
     struct Choice { std::string name; uint32_t kept = 0, harm = 0; };
     enum class Hint : uint8_t { Unknown, Preferred, Avoided };
@@ -61,7 +64,7 @@ public:
             list.push_back({name, 0, 0});
             it = list.end() - 1;
         }
-        constexpr uint32_t limit = 1000000;
+        constexpr uint32_t limit = max_votes;
         if (kept) { if (it->kept < limit) ++it->kept; }
         else if (it->harm < limit) ++it->harm;
         return true;
@@ -79,7 +82,7 @@ public:
     {
         if (cls >= kLeftClasses) return false;
         auto& e = coverage_[(dx12 ? 1u : 0u) * kLeftClasses + cls];
-        constexpr uint32_t limit = 1000000;
+        constexpr uint32_t limit = max_votes;
         if (kept) { if (e.kept < limit) ++e.kept; }
         else if (e.harm < limit) ++e.harm;
         return true;
@@ -99,7 +102,7 @@ public:
     {
         auto* e = Find(dx12, stage, tool);
         if (!e) return false;
-        constexpr uint32_t limit = 1000000;
+        constexpr uint32_t limit = max_votes;
         switch (outcome) {
         case TrialOutcome::Improved:
             if (e->kept < limit) ++e->kept;
@@ -158,7 +161,7 @@ public:
     {
         Clear();
         if (text.empty()) return Load::Missing;
-        if (text.size() > 16384) return Load::Invalid;
+        if (text.size() > max_encoded_bytes || text.back() != '\n') return Load::Invalid;
         std::istringstream in(text);
         std::string magic, stored_game, stored_runtime;
         unsigned version = 0;
@@ -174,8 +177,8 @@ public:
                 char tag = 0;
                 unsigned capi = 0, cls = 0;
                 Entry ce;
-                in >> tag >> capi >> cls >> ce.kept >> ce.harm;
-                if (!in || capi >= apis || cls >= kLeftClasses) return Load::Invalid;
+                in >> tag >> capi >> cls;
+                if (!ReadVote(in, ce.kept) || !ReadVote(in, ce.harm) || capi >= apis || cls >= kLeftClasses) return Load::Invalid;
                 auto& slot = read.coverage_[capi * kLeftClasses + cls];
                 if (slot.kept || slot.harm) return Load::Invalid;
                 slot = ce;
@@ -185,15 +188,17 @@ public:
                 char tag = 0;
                 unsigned kapi = 0;
                 Choice k;
-                in >> tag >> kapi >> k.name >> k.kept >> k.harm;
-                if (!in || kapi >= apis || !Identity(k.name) || k.name.size() > choice_name || read.choices_[kapi].size() >= choices) return Load::Invalid;
+                in >> tag >> kapi >> k.name;
+                if (!ReadVote(in, k.kept) || !ReadVote(in, k.harm) || kapi >= apis || !Identity(k.name) || k.name.size() > choice_name || read.choices_[kapi].size() >= choices) return Load::Invalid;
                 for (const auto& have : read.choices_[kapi]) if (have.name == k.name) return Load::Invalid; // a row may appear once
                 read.choices_[kapi].push_back(k);
                 continue;
             }
             in >> api;
             if (in.eof() && in.fail()) break;
-            in >> stage >> tool >> e.kept >> e.harm >> e.inconclusive >> e.reduction;
+            in >> stage >> tool;
+            if (!ReadVote(in, e.kept) || !ReadVote(in, e.harm) || !ReadVote(in, e.inconclusive)) return Load::Invalid;
+            in >> e.reduction;
             if (!in || lines >= apis * stages * tools || api >= apis || stage >= stages || tool >= tools ||
                 !(e.reduction >= -1.f && e.reduction <= 1.f)) return Load::Invalid;
             auto& slot = read.entries_[(api * stages + stage) * tools + tool];
@@ -205,6 +210,15 @@ public:
     }
 
 private:
+    static bool ReadVote(std::istream& in, uint32_t& value)
+    {
+        std::string token;
+        if (!(in >> token)) return false;
+        const char* end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end && value <= max_votes;
+    }
+
     static int ToolIndex(RecoveryTool tool)
     {
         const unsigned bit = Bit(tool);

@@ -16,7 +16,11 @@ constexpr UINT W = 16, H = 12;
 test::Device d;
 bool fail_evaluate = false;
 uint32_t releases_a=0,releases_b=0,destroys_a=0,destroys_b=0,evals_b=0;
-struct Witness { test::ComPtr<ID3D12Resource> buffer; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; };
+struct Witness {
+    test::ComPtr<ID3D12Resource> buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    unsigned reset = 0;
+};
 std::vector<Witness> witnesses;
 std::vector<std::unique_ptr<test::List>> lists;
 std::vector<test::ComPtr<ID3D12Resource>> uploads;
@@ -39,6 +43,7 @@ int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
     p->Get("DLSSNR.Depth", &depth); p->Get("DLSSNR.Color", &color); p->Get("DLSSNR.Output", &out);
     CHECK(depth && color && out);
     Witness witness;
+    p->Get("DLSSNR.Reset", &witness.reset);
     UINT64 total = 0;
     const auto desc = depth->GetDesc();
     d.device->GetCopyableFootprints(&desc, 0, 1, 0, &witness.fp, nullptr, nullptr, &total);
@@ -89,12 +94,14 @@ void Upload(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, float valu
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter); list->ResourceBarrier(1, &b);
     uploads.push_back(upload);
 }
-int Input(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion, float value) {
+int Input(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion, float value,
+          na::nr::GameFrame game_frame = {}) {
     auto list = std::make_unique<test::List>(); REQUIRE(list->Create(d.device.Get()));
     Upload(list->list.Get(), depth, value); Upload(list->list.Get(), motion, 0.f);
     na::nr::EvalInputs in{}; in.depth = depth; in.motion = motion;
     in.render_w = static_cast<uint32_t>(depth->GetDesc().Width); in.render_h = depth->GetDesc().Height;
     in.out_w = W; in.out_h = H; in.mv_scale_x = in.mv_scale_y = 1.f;
+    in.frame = game_frame;
     na::nr::OnEvaluate(list->list.Get(), in);
     REQUIRE(SUCCEEDED(list->list->Close()));
     ID3D12CommandList* submitted[] = {list->list.Get()};
@@ -136,6 +143,42 @@ int main(int argc, char** argv) {
         reinterpret_cast<void*>(Alloc), reinterpret_cast<void*>(Destroy), reinterpret_cast<void*>(Caps)};
     na::settings::Get().nr_enabled = 1; na::nr::SetRuntime(rt);
     auto present = [&](ID3D12CommandQueue* queue) { na::nr::OnPresent(queue, back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709); };
+    if (argc > 1 && std::strcmp(argv[1], "--owned-frame") == 0) {
+        using na::nr::FrameSource;
+        for (auto source : {FrameSource::Dx11, FrameSource::Dx12}) {
+            const auto show = [&](uint64_t ordinal, bool hud_free = false) {
+                na::nr::OnPresent(output.Get(), back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, {source, ordinal}, hud_free);
+                Drain(output.Get());
+            };
+            const size_t first = witnesses.size();
+            if (!first) {
+                REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .1f, {source, 39}) == 0);
+                show(39); // creation consumes a guide but does not run the model
+            }
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .2f, {source, 40}) == 0);
+            show(40);
+            CheckWitness(first, .2f);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .3f, {source, 41}) == 0);
+            show(42); // a completed older guide cannot be used
+            present(output.Get()); // even a tokenless caller cannot use owned guides
+            Drain(output.Get());
+            CHECK(witnesses.size() == first + 1);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .5f, {source, 43}) == 0);
+            show(43);
+            CheckWitness(first + 1, .5f);
+            CHECK(witnesses.size() == first + 2);
+            if (witnesses.size() == first + 2) CHECK(witnesses.back().reset == 1);
+            for (const auto ordinal : {44u, 45u, 46u, 47u}) {
+                REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .6f, {source, ordinal}) == 0);
+                show(ordinal, ordinal == 45 || ordinal == 46);
+                CheckWitness(first + ordinal - 42, .6f);
+                if (!witnesses.empty()) CHECK(witnesses.back().reset == (ordinal == 45 || ordinal == 47));
+            }
+        }
+        na::nr::Shutdown();
+        CHECK(d.device->GetDeviceRemovedReason() == S_OK);
+        return test::finish("nr_owned_frame_test");
+    }
     if(argc>1 && std::strcmp(argv[1],"--runtime-shutdown")==0) {
         REQUIRE(Input(d.queue.Get(),depth.Get(),motion.Get(),.1f)==0);Drain(d.queue.Get());present(output.Get());Drain(output.Get());
         na::nr::OnRuntimeShutdown(rt);delete last_allocated;last_allocated=nullptr; // fake core's shutdown owns its allocations

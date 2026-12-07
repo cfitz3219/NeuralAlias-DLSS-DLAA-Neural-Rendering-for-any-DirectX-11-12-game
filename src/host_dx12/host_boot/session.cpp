@@ -1,5 +1,6 @@
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include <windows.h>
 #include <atomic>
@@ -29,6 +30,7 @@ void qualify_renderer(){
     std::lock_guard<std::mutex> lock(qualification);
     if(ready.load(std::memory_order_acquire) || ending.load(std::memory_order_acquire))return;
     settings::BeginRendererSession(clean_exit_hook.load());
+    if (settings::SafeStart()) diag::crumbs::SetEnabled(true);
     settings::PublishRendererReady(); // recovery/settings precede the first NGX query
     ready.store(true,std::memory_order_release);
 }

@@ -149,6 +149,9 @@ using TableBindCallback = void (*)(ID3D12GraphicsCommandList* list, const na_obj
 void SetTableBindCallback(TableBindCallback cb);
 using EntryCallback = void (*)(ID3D12GraphicsCommandList*, const na::j2::InsertionEvent&);
 void SetEntryCallback(EntryCallback cb);
+using BeginSceneBlend = void* (*)(ID3D12GraphicsCommandList*);
+using EndSceneBlend = void (*)(ID3D12GraphicsCommandList*, void*);
+void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end);
 na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_object_id color);
 // P4-0D consumer anchor: the first actual consumer of `color` after its final write in
 // this recording (learned at submission), and the latest event as seen by a live trigger.
@@ -235,6 +238,9 @@ struct DrawInfo {
     uint64_t recording = 0;
     na_object_id rt = 0, ds = 0;
     uint32_t rt_count = 0;
+    uint32_t rt_subresource = NA_UNKNOWN_U32;
+    uint64_t pixel_shader = 0;
+    bool known_target_state = false; // observed outside render passes and unresolved transitions
     bool restorable = false, pipeline_known = false;
     bool native_hud_affine = false; // RT0 RGB representable by the black/grey HUD replay
     // RT0 colour blend for the HUD un-blend: 0 unknown, 1 blending off, 2 linear in the

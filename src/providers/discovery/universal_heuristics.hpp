@@ -161,6 +161,8 @@ public:
     std::vector<DepthCandidate> RankDepth(size_t n) const {
         const Frame& f = Scored();
         std::vector<DepthCandidate> out;
+        std::vector<size_t> compact;
+        bool observed_broad = false;
         for (const auto& kv : f.depth) {
             DepthCandidate c{};
             const auto& t = kv.second;
@@ -195,7 +197,16 @@ public:
             // prefer_vertices: vertices unless indirect draws are >= a third of draws.
             const bool by_vertices = t.indirect < t.draws / 3;
             c.score = !eligible ? 0.0 : (by_vertices ? static_cast<double>(t.vertices) : static_cast<double>(t.draws)) + 1.0;
+            if (eligible && t.compact_draws == t.draws) compact.push_back(out.size());
+            observed_broad |= eligible && t.broad_draws > 8;
             out.push_back(std::move(c));
+        }
+        if (observed_broad) {
+            for (const auto index : compact) {
+                auto& c = out[index];
+                c.score = 0;
+                c.reasons.emplace_back("Only a compact viewport with a broader observed candidate");
+            }
         }
         std::stable_sort(out.begin(), out.end(), [](const DepthCandidate& a, const DepthCandidate& b) { return a.score > b.score; });
         if (out.size() > n) out.resize(n);
@@ -412,11 +423,13 @@ private:
     struct Span {
         uint64_t first{}, last{}, draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{}, hud_draws{};
         uint64_t segment_vertices{}, best_segment_vertices{};
+        uint64_t compact_draws{}, broad_draws{};
         bool depth{}, color{}, depth_known{true};
         std::map<uint64_t, uint64_t> with_depth; // colour targets: depth resource -> draws drawn with it bound (bounded)
     };
     struct Recording {
         uint64_t generation{}, pipeline{}, last_op{};
+        float viewport_w{}, viewport_h{};
         uint64_t scene_end{}, hud_begin{};
         std::vector<na_view_ref> targets;
         std::map<uint64_t, std::pair<uint64_t, uint64_t>> root_cbv[2]; // [graphics/compute]: param -> {resource, offset}
@@ -427,6 +440,7 @@ private:
     struct DepthStat {
         uint64_t draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{};
         bool depth_known{true};
+        uint64_t compact_draws{}, broad_draws{};
         ExecutionIdentity last;
     };
     struct ColorStat {
@@ -515,6 +529,19 @@ private:
         r.last_op = e.op_index;
         switch (e.op) {
         case NA_OP_SET_PIPELINE: r.pipeline = e.a[0]; break;
+        case NA_OP_EXECUTE_BUNDLE:
+            r.viewport_w = r.viewport_h = 0.f;
+            break;
+        case NA_OP_RS_VIEWPORT: {
+            r.viewport_w = r.viewport_h = 0.f;
+            if (e.a[0] == 1 && !(e.hdr.flags & (NA_EVF_TRUNCATED | NA_EVF_METHOD_UNOBSERVED))) {
+                float extent[2]{};
+                std::memcpy(extent, &e.a[2], sizeof extent);
+                r.viewport_w = extent[0];
+                r.viewport_h = extent[1];
+            }
+            break;
+        }
         case NA_OP_SET_ROOT_SIGNATURE: {
             r.root_cbv[e.a[1] ? 1 : 0].clear(); // a new signature unbinds all
             break;
@@ -559,13 +586,14 @@ private:
             const auto ps = pipelines_.find(r.pipeline);
             const bool known = ps != pipelines_.end();
             if (!known) ++metrics_.unknown_pipelines;
-            bool has_dsv = false;
-            for (const auto& v : r.targets)
-                if (v.descriptor_kind == NA_DESC_DSV && v.resource && v.resource != NA_UNKNOWN_U64) has_dsv = true;
-            const bool depth_tested = has_dsv && (!known || ps->second.depth_enable != 0);
+            bool has_color = false;
             uint64_t bound_depth = 0; // the depth-stencil bound for this draw (written or only tested)
-            for (const auto& v : r.targets)
-                if (v.descriptor_kind == NA_DESC_DSV && v.resource && v.resource != NA_UNKNOWN_U64) bound_depth = v.resource;
+            for (const auto& v : r.targets) {
+                if (!v.resource || v.resource == NA_UNKNOWN_U64) continue;
+                if (v.descriptor_kind == NA_DESC_DSV) bound_depth = v.resource;
+                if (v.descriptor_kind == NA_DESC_RTV) has_color = true;
+            }
+            const bool depth_tested = bound_depth && (!known || ps->second.depth_enable != 0);
             // Special K / Luma: alpha-blended, depth-disabled, no depth target.
             const bool hud = known && !depth_tested && ps->second.depth_enable == 0 && ps->second.blend != 0 &&
                              ps->second.blend != NA_UNKNOWN_U32;
@@ -585,6 +613,16 @@ private:
                     if (known && (ps->second.depth_enable == 0 || ps->second.depth_write == 0)) continue; // tested but not written
                     s->depth = true;
                     s->depth_known = s->depth_known && known;
+                    if (known && r.viewport_w >= 1.f && r.viewport_h >= 1.f) {
+                        const auto info = resources_.find(v.resource);
+                        if (info != resources_.end() && info->second.width <= UINT32_MAX) {
+                            using na::presentation::RasterExtent;
+                            const auto extent = na::presentation::CompareRasterExtent(r.viewport_w, r.viewport_h,
+                                static_cast<uint32_t>(info->second.width), info->second.height);
+                            s->compact_draws += extent == RasterExtent::Compact;
+                            s->broad_draws += has_color && extent == RasterExtent::Broad;
+                        }
+                    }
                     ++s->draws;
                     ++s->segment;
                     s->vertices += verts;
@@ -647,6 +685,8 @@ private:
                     d.draws += s.draws;
                     d.indirect += s.indirect;
                     d.vertices += s.vertices;
+                    d.compact_draws += s.compact_draws;
+                    d.broad_draws += s.broad_draws;
                     d.clears += s.clears;
                     d.mid_clears += s.mid_clears;
                     d.best_segment = std::max({d.best_segment, s.best_segment, s.segment});

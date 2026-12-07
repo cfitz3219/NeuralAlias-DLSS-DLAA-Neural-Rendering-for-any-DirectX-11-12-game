@@ -4,9 +4,11 @@
 #include "core/live_frame_gen.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
 
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -83,7 +85,9 @@ struct State {
     std::atomic<bool> capturing{false};
     std::wstring cap_dir;
     uint32_t cap_frames = 0, cap_draws = 0;
-    struct Shot { ComPtr<ID3D11Texture2D> staging; uint64_t frame = 0; int kind = 0; uint32_t w = 0, h = 0; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
+    struct BlendSample { uint64_t color = 0, shader = 0; uint32_t height = 0; };
+    std::vector<BlendSample> sampled_blends;
+    struct Shot { BlendSample blend; ComPtr<ID3D11Texture2D> staging; uint64_t frame = 0; int kind = 0; uint32_t w = 0, h = 0; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; };
     std::vector<Shot> shots;
     uint64_t cap_written = 0, cap_bytes = 0;
 } g;
@@ -91,7 +95,7 @@ struct State {
 constexpr uint32_t kCaptureDraws = 4;
 
 // A staging copy of `src` (immediate context, in order). Caller holds g.m.
-void capture_copy(ID3D11DeviceContext* c, ID3D11Resource* src, int kind)
+void capture_copy(ID3D11DeviceContext* c, ID3D11Resource* src, int kind, uint64_t game_frame)
 {
     ComPtr<ID3D11Texture2D> t;
     if (!src || FAILED(src->QueryInterface(IID_PPV_ARGS(&t)))) return;
@@ -107,7 +111,7 @@ void capture_copy(ID3D11DeviceContext* c, ID3D11Resource* src, int kind)
     if (!dev || FAILED(dev->CreateTexture2D(&sd, nullptr, &shot.staging))) return;
     na::native11::OwnWorkScope own;
     c->CopySubresourceRegion(shot.staging.Get(), 0, 0, 0, 0, t.Get(), 0, nullptr);
-    shot.frame = g.frame; shot.kind = kind; shot.w = d.Width; shot.h = d.Height; shot.format = d.Format;
+    shot.frame = game_frame; shot.kind = kind; shot.w = d.Width; shot.h = d.Height; shot.format = d.Format;
     g.shots.push_back(std::move(shot));
 }
 
@@ -122,7 +126,8 @@ void capture_write(ID3D11DeviceContext* c)
             // The shared HDR picture uses a typeless texture with an FP16 view.
             const uint32_t bpp = typeless_of(s.format) == DXGI_FORMAT_R16G16B16A16_TYPELESS ? 8u : 4u;
             wchar_t name[96];
-            if (s.kind < 0) swprintf_s(name, L"\\pre-interface-%05llu-hudfree.raw", static_cast<unsigned long long>(s.frame));
+            if (s.blend.color) swprintf_s(name, L"\\scene-blend-%llu-%llu-%llu.raw", s.frame, s.blend.color, s.blend.shader);
+            else if (s.kind < 0) swprintf_s(name, L"\\pre-interface-%05llu-hudfree.raw", static_cast<unsigned long long>(s.frame));
             else swprintf_s(name, L"\\pre-interface-%05llu-before-draw%d.raw", static_cast<unsigned long long>(s.frame), s.kind);
             const std::wstring path = g.cap_dir + name;
             HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -136,10 +141,12 @@ void capture_write(ID3D11DeviceContext* c)
             }
             c->Unmap(s.staging.Get(), 0);
             char line[400];
-            const int n = snprintf(line, sizeof line, "{\"frame\": %llu, \"kind\": \"%s%d\", \"width\": %u, \"height\": %u, \"format\": %u, \"method\": \"%s\"}\r\n",
+            const int n = s.blend.color ? snprintf(line, sizeof line,
+                "{\"api\":\"DX11\",\"frame\":%llu,\"color\":%llu,\"shader\":%llu,\"width\":%u,\"height\":%u,\"format\":%u,\"band_rows\":%u}\r\n",
+                s.frame, s.blend.color, s.blend.shader, s.w, s.blend.height, unsigned(s.format), s.h / 8) : snprintf(line, sizeof line, "{\"frame\": %llu, \"kind\": \"%s%d\", \"width\": %u, \"height\": %u, \"format\": %u, \"method\": \"%s\"}\r\n",
                                    static_cast<unsigned long long>(s.frame), s.kind < 0 ? "hudfree" : "before-draw", s.kind < 0 ? 0 : s.kind, s.w, s.h,
                                    static_cast<unsigned>(s.format), g.method);
-            const std::wstring jpath = g.cap_dir + L"\\pre-interface.json";
+            const std::wstring jpath = g.cap_dir + (s.blend.color ? L"\\scene-blends.jsonl" : L"\\pre-interface.json");
             HANDLE j = CreateFileW(jpath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (j != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(j, line, DWORD(n > 0 ? n : 0), &wr, nullptr); CloseHandle(j); }
             ++g.cap_written;
@@ -278,6 +285,8 @@ void CaptureFrames(const wchar_t* dir, uint32_t frames)
 {
     if (!dir || !*dir || !frames) return;
     std::lock_guard<std::mutex> lock(g.m);
+    if (g.capturing.load(std::memory_order_relaxed)) return;
+    g.sampled_blends.clear();
     g.cap_dir = dir;
     g.cap_frames = frames > 8 ? 8 : frames;
     g.cap_draws = 0;
@@ -286,13 +295,81 @@ void CaptureFrames(const wchar_t* dir, uint32_t frames)
                        kCaptureDraws, g.cap_frames);
 }
 
+bool CapturingSceneDraws() { return g.capturing.load(std::memory_order_acquire); }
+
+void CaptureSceneDraw(ID3D11DeviceContext* c, uint64_t frame, uint64_t expected_color,
+                      uint64_t (*identity)(ID3D11DeviceChild*), void (*draw)(void*), void* user)
+{
+    State::Shot shot;
+    ComPtr<ID3D11Texture2D> target;
+    auto copy_bands = [&](UINT half) {
+        na::native11::OwnWorkScope own;
+        const UINT rows = shot.h / 8;
+        for (UINT i = 0; i < 4; ++i) {
+            const UINT y = capture::scene_blend::BandStart(shot.blend.height, rows, i);
+            const D3D11_BOX box{0, y, 0, shot.w, y + rows, 1};
+            c->CopySubresourceRegion(shot.staging.Get(), 0, 0, (half * 4 + i) * rows, 0, target.Get(), 0, &box);
+        }
+    };
+    auto prepare = [&] {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (!g.cap_frames || g.sampled_blends.size() >= capture::scene_blend::kMaxPairs) return false;
+        if (!blend_enabled(c)) return false;
+        ComPtr<ID3D11RenderTargetView> view;
+        c->OMGetRenderTargets(1, &view, nullptr);
+        D3D11_RENDER_TARGET_VIEW_DESC v{};
+        if (!view) return false;
+        view->GetDesc(&v);
+        if (v.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || v.Texture2D.MipSlice) return false;
+        ComPtr<ID3D11Resource> resource;
+        view->GetResource(&resource);
+        if (reinterpret_cast<uint64_t>(resource.Get()) != expected_color || FAILED(resource.As(&target))) return false;
+        ComPtr<ID3D11PixelShader> ps;
+        c->PSGetShader(&ps, nullptr, nullptr);
+        if (!ps) return false;
+        const uint64_t color = identity(resource.Get()), shader = identity(ps.Get());
+        if (!color || !shader) return false;
+        for (const auto& old : g.sampled_blends) if (old.color == color && old.shader == shader) return false;
+        D3D11_TEXTURE2D_DESC d{};
+        target->GetDesc(&d);
+        switch (typeless_of(v.Format)) {
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R11G11B10_FLOAT:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: break;
+        default: return false;
+        }
+        if (d.SampleDesc.Count != 1 || d.Height < 8) return false;
+        shot.blend = {color, shader, d.Height};
+        shot.w = d.Width; shot.h = capture::scene_blend::BandRows(d.Height) * 8;
+        shot.format = v.Format; shot.frame = frame;
+        d.Height = shot.h;
+        d.MipLevels = d.ArraySize = 1;
+        d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        d.BindFlags = d.MiscFlags = 0;
+        ComPtr<ID3D11Device> device;
+        c->GetDevice(&device);
+        na::native11::OwnWorkScope own;
+        if (FAILED(device->CreateTexture2D(&d, nullptr, &shot.staging))) return false;
+        g.sampled_blends.push_back(shot.blend);
+        return true;
+    };
+    const bool sample = prepare();
+    if (sample) copy_bands(0);
+    draw(user);
+    if (sample) {
+        copy_bands(1);
+        std::lock_guard<std::mutex> lock(g.m);
+        g.shots.push_back(std::move(shot));
+    }
+}
+
 void BeforeDraw(ID3D11DeviceContext* c, const DrawFacts& f, const draw_replay::DrawArgs& a, IssueDraw issue, void* user)
 {
     if (!Wanted() || !c || !f.rt0) return;
     std::lock_guard<std::mutex> lock(g.m);
     if (g.capturing.load(std::memory_order_relaxed) && g.cap_frames && f.rt0 == f.shown && g.cap_draws < kCaptureDraws) {
         ComPtr<ID3D11Resource> shown = bound_rt0(c);
-        capture_copy(c, shown.Get(), int(g.cap_draws));
+        capture_copy(c, shown.Get(), int(g.cap_draws), f.game_frame);
         ++g.cap_draws;
     }
     if (g.recording) {
@@ -442,12 +519,12 @@ na::fglive::HudVariant learn(uint64_t shown, uint32_t shown_w, uint32_t shown_h,
 }
 } // namespace
 
-void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w, uint32_t shown_h)
+void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w, uint32_t shown_h, uint64_t game_frame)
 {
     if (g.capturing.load(std::memory_order_acquire) && immediate) {
         std::lock_guard<std::mutex> lock(g.m);
         if (g.cap_frames) {
-            if (g.taken && g.picture) capture_copy(immediate, g.picture.Get(), -1);
+            if (g.learned && g.taken && !g.list_hit && g.picture) capture_copy(immediate, g.picture.Get(), -1, game_frame);
             --g.cap_frames;
             g.cap_draws = 0;
         }
@@ -618,6 +695,14 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         return kCoverShow;
     }
     g.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
+    const auto measurement = g.split.ObserveMeasurement(g.frame, total_px && frames);
+    if (measurement == SplitSearch::Measurement::Lost)
+        na::eventlog::Emit("hud_split", "api=dx11 coverage measurements stopped; showing real pictures and retaining the copy point");
+    if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
+    if (measurement == SplitSearch::Measurement::Resumed) {
+        na::eventlog::Emit("hud_split", "api=dx11 coverage measurements resumed");
+        if (g.split.state == SplitSearch::State::Settled) g.cover.clean_needed = 2;
+    }
     if (g.split.state == SplitSearch::State::Trying) {
         bool decided = false;
         const uint32_t tried = g.split.skip;
@@ -638,7 +723,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     }
     if (!g.cover.RecheckSplit(interface_px, total_px, frames))
         return g.cover.clean_needed ? kCoverHold : kCoverShow;
-    if (g.split.HasLaterCopy() && g.researches < 2) {
+    if (g.split.HasOtherCopy() && g.researches < 2) {
         ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);

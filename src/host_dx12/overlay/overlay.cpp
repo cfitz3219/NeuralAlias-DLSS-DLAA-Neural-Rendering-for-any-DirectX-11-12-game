@@ -6,6 +6,7 @@
 #include "host_dx12/host_boot/process_log.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
@@ -1014,6 +1015,7 @@ void write_status_line()
         append_status_text(status, sizeof status - 1);
     }
     if (na::on12::NativeRoute()) {
+        na::native_d3d11::ReportEffectsDeviceRemoval();
         static uint64_t previous_frames = 0;
         const uint64_t frames = na::native11::Stats().frames;
         const double fps = have_interval && frames >= previous_frames
@@ -2258,7 +2260,7 @@ void write_menu_progress(HANDLE log)
     if(pn>0)WriteFile(log,p_line,static_cast<DWORD>(pn),&pw,nullptr);
     std::unique_lock<std::mutex> lock(g_state.mutex, std::try_to_lock);
     if (!lock.owns_lock() || !g_state.device) return;
-    na::diag::ReportIfRemoved(g_state.device.Get());
+    if (na::diag::ReportIfRemoved(g_state.device.Get())) na::settings::MarkSessionFailed("crash");
     char line[400];
     int n = snprintf(line, sizeof(line), "menu_gpu draws=%llu submitted=%llu completed=%llu device_hr=0x%08lX observed_queue=0x%llX present_queue=0x%llX swapchain_queues=%u hits=%u buffer_queue=%u misses=%u\r\n",
                      static_cast<unsigned long long>(g_frames.load()),
@@ -2624,10 +2626,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (key && wp == key && !na::capture::j2::Armed()) { // J2 evidence capture, N consecutive frames
             if (GetKeyState(VK_SHIFT) & 0x8000) { if (!na::j2::SmearTestRunning()) na::j2::StartSmearTest(); } // Shift: the smear test
             else {
-                na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load());
-                // Native DX11: the shown picture before its first draws and the HUD-free picture too (stage 0 data).
-                if (na::on12::NativeRoute() && na::capture::j2::Directory() && *na::capture::j2::Directory())
-                    na::native11::hud_free::CaptureFrames(na::capture::j2::Directory(), na::settings::Get().j2_capture_frames.load());
+                const auto frames = na::settings::Get().j2_capture_frames.load();
+                if (na::capture::j2::RequestTimestamped(frames)) {
+                    const auto* directory = na::capture::j2::Directory();
+                    if (na::on12::NativeRoute()) na::native11::hud_free::CaptureFrames(directory, frames);
+                    else na::capture::scene_blend::ArmDx12(directory, frames);
+                }
             }
         }
     }
@@ -3922,7 +3926,8 @@ void capture_present_picture(ID3D12CommandQueue* queue, ID3D12Resource* frame, b
 
 // The finished frame (real back buffer on the old path, the game's proxy on
 // the presenter path): Neural Rendering, motion analysis, capture.
-void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee::gpu::Presentation receipt)
+void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee::gpu::Presentation receipt,
+                   bool already_traced = false)
 {
     if (!frame) return;
     DXGI_COLOR_SPACE_TYPE cs = static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire));
@@ -3930,11 +3935,12 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     const bool sdr = cs==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
         (cs==DXGI_COLOR_SPACE_CUSTOM && frame_format==DXGI_FORMAT_R8G8B8A8_UNORM);
     if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
-    na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
+    if (!already_traced) na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
     // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
-    na::present::NeuralRendering(queue, frame, cs);
+    const auto source = receipt.owns_temporal_inputs ? na::nr::FrameSource::Dx12 : na::nr::FrameSource::External;
+    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal});
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -4295,11 +4301,22 @@ void finish_deferred_present(IDXGISwapChain* sc, ID3D12CommandQueue* queue)
 struct PresenterFrameContext {
     bool menu_open;
     na::referee::gpu::Presentation receipt;
+    bool traced = false;
 };
+void presenter_reduced_input_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
+{
+    auto& context = *static_cast<PresenterFrameContext*>(user);
+    const auto cs = static_cast<DXGI_COLOR_SPACE_TYPE>(g_color_space.load(std::memory_order_acquire));
+    const auto format = frame->GetDesc().Format;
+    const bool sdr = cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+        (cs == DXGI_COLOR_SPACE_CUSTOM && format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    na::j2::NativeTracePresent(queue, frame, sdr, context.receipt.ordinal, context.receipt.swapchain);
+    context.traced = true;
+}
 void presenter_frame_cb(ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
 {
     const auto& context = *static_cast<const PresenterFrameContext*>(user);
-    process_frame(queue, frame, context.receipt);
+    process_frame(queue, frame, context.receipt, context.traced);
     capture_present_picture(queue, frame, context.menu_open, false, false);
 }
 void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Resource* frame, void* user)
@@ -4425,25 +4442,41 @@ void small_follow_mode()
     }
     carry_out(change);
 }
+void presenter_picture_result(na::referee::gpu::Presentation picture, bool accepted)
+{
+    if (picture.native11) {
+        na::native11::ObservePresentResult(const_cast<void*>(picture.swapchain), picture.ordinal, accepted);
+        if (accepted) na::native_d3d11::NoteGamePresent();
+    } else {
+        na::j2::NativeProbeResult(picture.swapchain, picture.ordinal, accepted);
+    }
+}
+
 HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* pp,
                           na::on12::GraphicsApi api = na::on12::GraphicsApi::Dx12,
                           na::referee::gpu::Presentation native_receipt = {})
 {
-    std::lock_guard<std::mutex> lock(g_state.mutex);
+    std::unique_lock<std::mutex> lock(g_state.mutex, std::defer_lock);
+    if (flags & DXGI_PRESENT_DO_NOT_WAIT) {
+        if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else lock.lock();
     ID3D12CommandQueue* queue = nullptr;
     ComPtr<ID3D12CommandQueue> retained_queue;
     const bool dx11 = api == na::on12::GraphicsApi::Dx11; // a DX11 proxy chain: no DX12 scene path on its frames
     if (!present_prelude(sc, queue,retained_queue, nullptr, nullptr, api)) {
-        // No queue or not initialised yet: the frame sits in a proxy; forward so
-        // the chain keeps turning (a black frame at most, at start-up).
-        return g_orig_present(sc, sync, flags);
+        // Once the game drew into an owned proxy, forwarding could show a different picture.
+        return (flags & DXGI_PRESENT_DO_NOT_WAIT) ? DXGI_ERROR_WAS_STILL_DRAWING : S_OK;
     }
     na::present::PresentArgs a;
     DXGI_SWAP_CHAIN_DESC picture_desc{};
     const HRESULT picture_desc_hr = sc->GetDesc(&picture_desc);
     if (na::j2::RenderSmall() && SUCCEEDED(picture_desc_hr))
         na::native_present::ObserveWindowMode(picture_desc.OutputWindow, picture_desc.Windowed != FALSE);
-    const auto receipt = dx11 ? native_receipt : game_frame_boundary(queue, sc); // generated frames bypass this game-facing entry
+    auto receipt = dx11 ? native_receipt : game_frame_boundary(queue, sc); // generated frames bypass this game-facing entry
+    receipt.presenter_owned = true;
+    receipt.await_result = true;
+    a.picture = receipt;
+    a.picture_result = &presenter_picture_result;
     if (!dx11) note_identity(sc, queue);
     fill_screen_tick(sc);
     if (na::j2::RenderSmall()) small_follow_mode();
@@ -4461,6 +4494,7 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     bool open = g_open.load(std::memory_order_acquire);
     a.menu_open = open || g_state.was_open; // closing frame still processes cursor restoration
     a.frame = dx11 ? nullptr : &presenter_frame_cb; // DX11: the native route handled the frame before Present
+    a.reduced_input = dx11 ? nullptr : &presenter_reduced_input_cb;
     a.menu = &presenter_menu_cb;
     // MenuFn runs on this recording thread before the owned frame copy. A
     // Home message after this snapshot is handled next frame.
@@ -4527,7 +4561,8 @@ struct Native11Present {
     bool observed = false;
     na::native11::PresentReceipt receipt{};
     na::referee::gpu::Presentation Picture(IDXGISwapChain* sc) const {
-        na::referee::gpu::Presentation p{receipt.ordinal, sc, observed && receipt.scene, observed && receipt.submitted, true};
+        na::referee::gpu::Presentation p{receipt.ordinal, observed ? sc : nullptr, observed && receipt.EligibleForDlaa(), observed && receipt.submitted, true};
+        p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
         p.stale_recording = receipt.stale_recording;
         return p;
@@ -4551,7 +4586,7 @@ struct Native11Present {
         using na::native_d3d11::PresentPicture;
         // The Referee and evaluator need the game picture. The diagnostic
         // burst separately saves the composed frame, including our own menu.
-        na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game);
+        na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::Game, menu_by_presenter);
         if (ready && !menu_by_presenter)
             menu_step(sc, queue, g_open.load(std::memory_order_acquire), nullptr, Picture(sc));
         na::native_d3d11::CapturePresent(sc, queue, receipt, PresentPicture::WithHome);
@@ -4614,7 +4649,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
         else hr = g_orig_present(sc, sync, flags);
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
-        frame.Complete(sc, flags, hr);
+        if (!served) frame.Complete(sc, flags, hr);
         return hr;
     }
     if (na::present::IsPresentThread()) return g_orig_present(sc, sync, flags); // never re-entered by design; safety
@@ -4667,7 +4702,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
         else hr = g_orig_present1(sc, sync, flags, pp);
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
-        frame.Complete(sc, flags, hr, pp);
+        if (!served) frame.Complete(sc, flags, hr, pp);
         return hr;
     }
     if (na::present::IsPresentThread()) return g_orig_present1(sc, sync, flags, pp);

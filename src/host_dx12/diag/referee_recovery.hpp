@@ -105,7 +105,7 @@ inline void LoadLocked(Store& store)
     const HANDLE file = CreateFileW(store.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file != INVALID_HANDLE_VALUE) {
-        char bytes[8193];
+        char bytes[Memory::max_encoded_bytes + 1];
         DWORD got = 0;
         if (ReadFile(file, bytes, sizeof bytes, &got, nullptr)) text.assign(bytes, got);
         CloseHandle(file);

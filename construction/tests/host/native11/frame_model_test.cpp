@@ -101,6 +101,34 @@ static std::vector<uint8_t> CameraBlock(float cx, float cz, bool column_major)
 
 int main()
 {
+    {
+        constexpr Id inset_depth = 10, inset_color = 11;
+        const auto check = [&](bool world, bool known_viewport, bool reverse, Id expected) {
+            FrameModel m;
+            Setup(m);
+            m.SetInfo(inset_depth, {1920, 1080, 0, 1, true});
+            m.SetInfo(inset_color, {1920, 1080, 0, 1, false});
+            Event scene = Draw(kColor, kDepth, 1000);
+            scene.viewport_w = 1920.f;
+            scene.viewport_h = 1080.f;
+            Event inset = Draw(inset_color, inset_depth, 1000);
+            if (known_viewport) {
+                inset.viewport_w = 480.f;
+                inset.viewport_h = 270.f;
+            }
+            std::vector<Event> frame;
+            if (world && !reverse) frame.insert(frame.end(), 40, scene);
+            frame.insert(frame.end(), 60, inset);
+            if (world && reverse) frame.insert(frame.end(), 40, scene);
+            for (int i = 0; i < 5; ++i) RunImmediate(m, frame);
+            return m.Current().depth == expected &&
+                   m.Current().color == (expected == kDepth ? kColor : inset_color);
+        };
+        expect(check(true, true, false, kDepth) && check(true, true, true, kDepth),
+               "the world wins against a busier inset in either draw order");
+        expect(check(false, true, false, inset_depth), "a lone compact scene remains eligible");
+        expect(check(true, false, false, inset_depth), "unknown viewport preserves the original geometry ranking");
+    }
     // Scene/depth/boundary selection already works without a discovered camera.
     // Keep that property while the provider's separate camera gate is removed.
     {

@@ -291,7 +291,7 @@ int main() { return test::run({
 
         SplitSearch split;
         split.Start(47, 1);
-        CHECK(split.HasLaterCopy());
+        CHECK(split.HasOtherCopy());
         split.RestartAfterLeak(.25f);
         CHECK(split.skip == 24 && split.lo == 2);
         while (split.state == SplitSearch::State::Trying) {
@@ -300,9 +300,9 @@ int main() { return test::run({
         }
         CHECK(split.state == SplitSearch::State::Settled && split.skip == 19);
         split.Start(47, 46);
-        CHECK(!split.HasLaterCopy());
+        CHECK(split.HasOtherCopy());
         split.RestartAfterLeak(.25f);
-        CHECK(split.Feed(0, 0, 0) == SplitSearch::Step::Fail);
+        CHECK(split.skip == 0 && split.Feed(0, 0, 0) == SplitSearch::Step::Hold);
         judge.Reset();
         judge.limit = CoverLimit(.5f, .55f);
         CHECK(!judge.RecheckSplit(623, 1000, 1) && !judge.clean_needed);
@@ -346,6 +346,31 @@ int main() { return test::run({
         CHECK(!c.Draw(2) && !c.Draw(2) && c.Draw(2) && !c.Draw(2));
         c.Begin();
         CHECK(c.Draw(0) && !c.Draw(0));
+    }},
+    {"HUD search checks skipped points and resumes after missing measurements", [] {
+        const auto find = [](SplitSearch& split, uint32_t valid) {
+            for (unsigned frame = 0; frame < 2000 && split.state == SplitSearch::State::Trying; ++frame)
+                split.Feed(split.skip == valid ? 1u : 100u, 100, 1);
+            CHECK(split.state == SplitSearch::State::Settled && split.skip == valid);
+        };
+        SplitSearch isolated;
+        isolated.Start(6);
+        find(isolated, 1);
+        SplitSearch reordered;
+        reordered.Start(6, 3);
+        reordered.RestartAfterLeak(.25f);
+        find(reordered, 1);
+        reordered.RestartAfterLeak(.25f);
+        CHECK(reordered.skip == 3);
+        find(reordered, 3);
+        CHECK(reordered.trials == 1);
+        using Measurement = SplitSearch::Measurement;
+        CHECK(reordered.ObserveMeasurement(100, true) == Measurement::Current);
+        CHECK(reordered.ObserveMeasurement(219, false) == Measurement::Current);
+        CHECK(reordered.ObserveMeasurement(220, false) == Measurement::Lost);
+        CHECK(reordered.ObserveMeasurement(221, false) == Measurement::Missing);
+        CHECK(reordered.ObserveMeasurement(222, true) == Measurement::Resumed);
+        CHECK(reordered.skip == 3 && reordered.state == SplitSearch::State::Settled);
     }},
     {"sheet state at the final draw: only states proven inside this recording, all agreeing", [] {
         constexpr uint32_t PSR = 0x80, NPSR_PSR = 0xC0, RT = 0x4;

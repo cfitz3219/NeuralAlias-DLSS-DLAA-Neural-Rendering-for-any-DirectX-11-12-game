@@ -584,7 +584,7 @@ bool NeedsPresentCapture(uint32_t token) { return (token & kOwnMask) != 0; }
 
 void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exec, na::referee::gpu::Presentation frame)
 {
-    na::referee::gpu::OnPresent(frame, queue, presented, exec);
+    if (!frame.presenter_owned) na::referee::gpu::OnPresent(frame, queue, presented, exec);
     std::lock_guard<std::mutex> lock(g.m);
     Slot* s = nullptr;
     for (auto& c : g.slots)

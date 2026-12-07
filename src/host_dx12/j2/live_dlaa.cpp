@@ -6,6 +6,8 @@
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "core/frame_history.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/fold_shader.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -152,6 +154,7 @@ struct PendingHistory {
     bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
     neural_alias::JitterMode jitter_history{};
     uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
+    std::array<uint64_t, 4> scene_inputs{}; // color, depth and their subresources
     bool referee_handoff = false; // this recording used a validated separate-list reader
     uint64_t referee_logical_color = 0; // physical lighting input differs from the selected scene id
     std::shared_ptr<na::observe::NativeOperation> referee_lighting_reader;
@@ -296,6 +299,7 @@ struct State {
     uint64_t depth_fed_id = 0;      // the depth the facts gathered this frame are about
     bool depth_post_scene = false;  // this frame's scene was handed over and submitted: later lists are not evidence for it
     uint64_t eval_selection_version = 0; // live selection version of the last committed evaluation
+    std::array<uint64_t, 4> last_scene_inputs{};
     // Games may draw the scene across several submissions per frame (Sniper Elite
     // Resistance). DLAA belongs after the LAST of them, before post-processing
     // reads the colour. Counted per frame; the previous frame's count is the target.
@@ -2447,6 +2451,7 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
         g_fold_delivered_frames.fetch_add(1, std::memory_order_relaxed);
@@ -5183,12 +5188,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.selection_version = na::observe::LiveSelectionVersion();
     const bool same_epoch = g.eval_selection_version && g.eval_selection_version == pending.selection_version;
     const uint64_t max_gap = same_epoch ? kMaxSameEpochGapFrames : kMaxGapFrames;
-    const bool gap_restart = g.resume_reset || (g.submitted_frame && g.frame > g.submitted_frame + max_gap);
+    pending.scene_inputs = {color_id, depth_id, csub, dsub};
+    const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch &&
+                               g.last_scene_inputs[0] && pending.scene_inputs != g.last_scene_inputs;
+    const bool gap_restart = g.resume_reset || (g.submitted_frame && g.frame > g.submitted_frame &&
+        !diagnostics::ContinuousScene(g.submitted_frame, g.frame, true, max_gap));
     // After a frame delivered with no camera the tracker's previous camera is older than the frame
     // DLSS saw last. (The frame the camera comes back on feeds the tracker, so the one after it pairs
     // with it as usual.)
     const bool tracker_stale = !no_camera && g.no_camera_last;
-    const bool tracker_restart = gap_restart || tracker_stale;
+    const bool tracker_restart = scene_changed || gap_restart || tracker_stale;
     if (tracker_restart) pending.tracker.Reset();
     na::camera::CameraTracker::Limits lim{};
     lim.max_frame_gap = max_gap;
@@ -5268,11 +5277,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         cam.jitter_px_x != 0.0 || cam.jitter_px_y != 0.0, debug_jitter);
     const bool jitter_switched = !deferred && neural_alias::JitterHistoryChanged(g.jitter_history, jitter_history);
     // Measured motion adds its own resets below for a missing pair or a measured scene cut.
-    const bool hist_reset = jitter_switched || (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
+    const bool hist_reset = scene_changed || jitter_switched ||
+        (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
     // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
     using RestartWhy = na::referee::RestartWhy;
     RestartWhy restart_why = !hist_reset ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange : resize ? RestartWhy::Size :
-                             extent_changed ? RestartWhy::Extent : g.resume_reset ? RestartWhy::Resume :
+                             extent_changed ? RestartWhy::Extent : scene_changed ? RestartWhy::SceneChanged : g.resume_reset ? RestartWhy::Resume :
                              measured ? RestartWhy::Gap : RestartWhy::SceneCut;
     pending.measured = measured;
     pending.no_camera = no_camera;
@@ -5837,7 +5847,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.frame = g.frame;
         g.def.jx = static_cast<float>(cam.jitter_px_x);
         g.def.jy = static_cast<float>(cam.jitter_px_y);
-        g.def.reset = cam.camera_cut || resize || g.resume_reset || carry;
+        g.def.reset = scene_changed || cam.camera_cut || resize || g.resume_reset || carry;
         g.def.reversed = reversed;
         g.def.w = w; g.def.h = h;
         g.def.vp_cur = cam.view_proj_current_row; g.def.vp_prev = cam.view_proj_previous_row; g.def.inv_cur = cam.inv_view_proj_current_row;
@@ -6167,6 +6177,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         nin.mv_low_res = e.mv_display_res ? 0u : 1u;
         nin.depth_inverted = e.depth_inverted ? 1u : 0u;
         nin.reset = e.reset ? 1u : 0u;
+        nin.frame = {na::nr::FrameSource::Dx12, g.frame};
         na::nr::OnEvaluate(l, nin);
     }
     {   // Cort saw a flash of colour bars at a switch to Performance (f98ae48c) and the log held nothing
@@ -8949,7 +8960,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     g_small.hud_ticket[si]=layer.route_ticket;
     if (g_small.owned) na::gpu::Collect();
     g_small.owned_recording=false;
-    if(na::gpu::Enabled()){
+    // The native submit path publishes the guide alongside this evaluation.
+    const bool record_nr = !probe_replay && na::nr::WantsInputs();
+    if (na::gpu::Enabled() && !record_nr) {
         if(!g_small.owned)g_small.owned=std::make_shared<na::gpu::Recording>();
         g_small.owned_recording=g_small.owned->Open(g_small.device.Get(),queue);
     }
@@ -9195,7 +9208,22 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             auto grade=na::donut::ScenePass().Prepare(g_small.device.Get(),queue,di,grade_options);
             if(grade&&grade->Record(l)){g_small.grade[si]=grade;e.color=grade->Color();}
         }
-        dlss = na::dlss::Evaluate(l, e);
+        dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        if (dlss && record_nr) {
+            na::nr::EvalInputs guides{};
+            guides.depth = e.depth;
+            guides.motion = e.motion;
+            guides.render_w = e.render_w;
+            guides.render_h = e.render_h;
+            guides.out_w = e.out_w;
+            guides.out_h = e.out_h;
+            guides.mv_scale_x = e.mv_scale_x;
+            guides.mv_scale_y = e.mv_scale_y;
+            guides.depth_inverted = e.depth_inverted ? 1u : 0u;
+            guides.reset = evaluation_reset ? 1u : 0u;
+            guides.frame = {na::nr::FrameSource::Dx12, d.frame};
+            na::nr::OnEvaluate(l, guides);
+        }
         if (small_shifted) { add(b, g_small.jshift.Get(), NPSR, UAV); flush(l, b); }
         // Debug view (Cort 2026-11-04: the views showed nothing in render-small, where DLSS runs
         // here and the in-frame path that drew them no longer evaluates): replace the picture with
@@ -10252,6 +10280,7 @@ void update_window(bool executed)
 
 void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receipt)
 {
+    na::capture::scene_blend::PollDx12(queue != nullptr);
     na::eventlog::TickFrame(); // every game Present: the event log's frame number
     std::lock_guard<std::mutex> lock(g.m);
     if (queue && g.queue.Get() == queue) {
@@ -10268,6 +10297,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
             o.executed = g.submitted_frame == g.frame;
             if (receipt) {
                 receipt->ordinal = g.frame;
+                receipt->owns_temporal_inputs = g.enabled.load(std::memory_order_relaxed);
                 receipt->eligible = o.scene;
                 // Upload buffers may be reused with an earlier matrix patch, even after jitter stops.
                 receipt->jittered = (g.jit.applied && g.jit.valid && g.jit.frame == g.frame) ||
@@ -11098,6 +11128,14 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (g_live_hud.cover_drop) return kCoverDropped;
     g_live_hud.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     auto& split = g_live_hud.split;
+    const auto measurement = split.ObserveMeasurement(g_live_hud.presents, total_px && frames);
+    if (measurement == SplitSearch::Measurement::Lost)
+        na::eventlog::Emit("hud_split", "api=dx12 coverage measurements stopped; showing real pictures and retaining the copy point");
+    if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
+    if (measurement == SplitSearch::Measurement::Resumed) {
+        na::eventlog::Emit("hud_split", "api=dx12 coverage measurements resumed");
+        if (split.state == SplitSearch::State::Settled) g_live_hud.cover.clean_needed = 2;
+    }
     if (split.state == SplitSearch::State::Trying) {
         bool decided = false;
         const uint32_t tried = split.skip;
@@ -11120,7 +11158,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     }
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames))
         return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
-    if (split.HasLaterCopy() && g_live_hud.researches < 2) {
+    if (split.HasOtherCopy() && g_live_hud.researches < 2) {
         ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
@@ -11288,6 +11326,7 @@ void Shutdown()
     g.frame = 1;
     g.submitted_frame = 0;
     g.eval_selection_version = 0;
+    g.last_scene_inputs = {};
     g.scene_batches_cur = g.scene_batches_target = 0;
     g.batch_hist_n = 0;
     g.inline_mode = false;

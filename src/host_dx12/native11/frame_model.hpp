@@ -131,6 +131,7 @@ struct Event {
     bool indirect = false;
     Id cb[kCbBindSlots] = {};     // Draw: constant buffers (VS 0..13, PS kPsCbBase + 0..13)
     uint16_t cb_first[kCbBindSlots] = {}, cb_count[kCbBindSlots] = {}; // in 16-byte constants
+    float viewport_w = 0.f, viewport_h = 0.f; // original single viewport, or unknown
     uint64_t viewport_sample = 0; // Draw: actual native viewport offset encoded as two floats
     bool viewport_expanded = false; // Draw: actual viewport border expansion, travels with deferred recording
     bool viewport_shader_depth = false; // Draw: shares the raster of a proved shader-readable depth layer
@@ -621,7 +622,13 @@ public:
     }
 
 private:
-    struct Cand { uint64_t draws = 0, vertices = 0, clears = 0, last_clear = 0; bool indirect = false; };
+    struct Cand {
+        uint64_t draws = 0, vertices = 0, clears = 0, last_clear = 0;
+        bool indirect = false;
+        uint64_t compact_draws = 0, broad_draws = 0;
+        float viewport_w = 0.f, viewport_h = 0.f;
+        na::presentation::RasterExtent extent = na::presentation::RasterExtent::Unknown;
+    };
     struct PairCount { uint64_t draws = 0, multi_target_draws = 0, first_draw = 0, last_draw = 0; };
     struct TargetUse { uint64_t last_draw = 0, first_read = 0, read_after = 0, last_read = 0, last_other_write = 0; }; // event order within the frame
 
@@ -651,6 +658,19 @@ private:
             ++d.draws;
             d.vertices += e.vertices;
             d.indirect = d.indirect || e.indirect;
+            if (e.depth_test && e.rt0 && e.viewport_w >= 1.f && e.viewport_h >= 1.f) {
+                if (d.viewport_w != e.viewport_w || d.viewport_h != e.viewport_h) {
+                    const auto info = info_.find(e.depth);
+                    if (info != info_.end()) {
+                        d.viewport_w = e.viewport_w;
+                        d.viewport_h = e.viewport_h;
+                        d.extent = na::presentation::CompareRasterExtent(e.viewport_w, e.viewport_h,
+                                                                       info->second.width, info->second.height);
+                    }
+                }
+                d.compact_draws += d.extent == na::presentation::RasterExtent::Compact;
+                d.broad_draws += d.extent == na::presentation::RasterExtent::Broad;
+            }
             if (e.rt0) {
                 PairCount& c = color_[{e.depth, e.rt0}];
                 ++c.draws;
@@ -766,6 +786,9 @@ private:
         }
         Id best_depth = 0;
         uint64_t best_v = 0;
+        Id noncompact_depth = 0;
+        uint64_t noncompact_vertices = 0;
+        bool observed_broad = false;
         for (const auto& kv : depth_) {
             const Cand& c = kv.second;
             if (!c.draws || (c.vertices <= 3 && !c.indirect)) continue;
@@ -773,6 +796,16 @@ private:
             if (it == info_.end() || !AspectOk(it->second)) continue;
             const uint64_t v = c.vertices ? c.vertices : c.draws; // indirect-only: rank by draws
             if (v > best_v) { best_v = v; best_depth = kv.first; }
+            observed_broad |= c.broad_draws > 8;
+            if (c.compact_draws != c.draws && v > noncompact_vertices) {
+                noncompact_vertices = v;
+                noncompact_depth = kv.first;
+            }
+        }
+        // Require more than a loading frame's worth of broad draws before demoting an inset.
+        if (observed_broad && noncompact_depth) {
+            best_depth = noncompact_depth;
+            best_v = noncompact_vertices;
         }
         Id best_color = 0;
         uint64_t best_cd = 0;

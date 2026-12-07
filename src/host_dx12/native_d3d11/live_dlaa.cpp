@@ -2,6 +2,7 @@
 #include "shared_resources.hpp"
 #include "host_dx12/fsr316/projection.hpp"
 #include "core/motion_arbiter_gpu.hpp"
+#include "core/frame_history.hpp"
 #include "core/temporal_jitter.hpp"
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
@@ -17,6 +18,8 @@
 #include <cstdlib>
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/diag/dred.hpp"
 #include "core/first_setup.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
@@ -88,7 +91,7 @@ struct Session {
     std::unique_ptr<Slot> slots[kSlots];
     camera::CameraTracker camera;
     native11::CameraPick pick;
-    uint64_t stream = 0, last_frame = 0; // the last DELIVERED frame and its input stream
+    uint64_t stream = 0, scene_stream = 0, last_frame = 0; // the last delivered input identities
     uint32_t since_restart = 0;           // frames since DLSS's history last restarted (jitter/ramp-after-restart)
     uint64_t requested_jitter_frame = 0;
     float requested_jitter_x = 0.f, requested_jitter_y = 0.f;
@@ -385,10 +388,9 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     if (!c.bytes || start >= c.size) return {};
     const size_t length = c.num_constants ? (std::min)(size_t(c.num_constants) * 16, c.size - start) : c.size - start;
     std::vector<uint8_t> bytes(c.bytes + start, c.bytes + start + length);
-    // The tracker's previous camera must be the frame before this one. A frame delivered with
-    // measured motion in between (no camera that frame) leaves the tracker a frame behind.
-    if (frame.selection_changed || frame.stream != s.stream || frame.frame != s.last_frame + 1 ||
-        frame.frame != s.camera_frame + 1) {
+    // Reprojection must start from the camera that belongs to the last delivered evaluation.
+    if (s.camera_frame != s.last_frame ||
+        !diagnostics::ContinuousScene(s.last_frame, frame.frame, frame.stream && frame.stream == s.stream)) {
         s.camera.Reset();
         s.pick = {};
     }
@@ -796,6 +798,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     auto& slot = *owned;
     auto* list = slot.list.Get();
+    diag::crumbs::OnPresent(s.device.Get()); // the native DX11 route evaluates on its own D3D12 device
     // Both interop fences retired this slot. End the old recording before
     // reusing its private descriptors, flow history and effect ownership.
     nr::native::Reset(list);
@@ -867,12 +870,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // or exactly zero when none was applied.
     in.jitter_current_px[0] = measured ? (frame.raster.applied ? frame.raster.jitter_px[0] : 0.f) : static_cast<float>(cam.jitter_px_x);
     in.jitter_current_px[1] = measured ? (frame.raster.applied ? frame.raster.jitter_px[1] : 0.f) : static_cast<float>(cam.jitter_px_y);
-    // DLSS drops its history when its last picture is not the frame before this one, or the scene's
-    // textures changed. With a camera, also on a camera cut or a changed camera buffer (as before).
-    // With measured motion a changed camera buffer is not a change of scene; the measured supplier
-    // adds its own two causes below (no pair yet, a measured scene cut).
-    bool reset_history = measured ? frame.scene_changed || frame.frame != s.last_frame + 1
-                                  : cam.camera_cut || frame.selection_changed || frame.frame != s.last_frame + 1;
+    // Compare against delivered inputs. Discovery can temporarily stop firing on the same scene.
+    // Measured motion still decides below whether the frames provide a valid motion pair.
+    const bool same_scene = measured ? frame.scene_stream && frame.scene_stream == s.scene_stream :
+                                       frame.stream && frame.stream == s.stream;
+    bool reset_history = (!measured && cam.camera_cut) ||
+                         !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene);
     if (!measured && cam.camera_cut) resets_cut.fetch_add(1, std::memory_order_relaxed);
     else if (measured ? frame.scene_changed : frame.selection_changed) resets_changed.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history) resets_gap.fetch_add(1, std::memory_order_relaxed);
@@ -1533,7 +1536,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 dlss::WarmLevels(q, p);
             }
         }
-        evaluated = dlss::Evaluate(list, eval);
+        bool actual_reset = false;
+        evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        if (evaluated) eval.reset = actual_reset;
         fold_cpu_show = now_ms() - t_show;
     }
     {   // A superseded view can retire after recording the replacement.
@@ -1602,6 +1607,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         ni.mv_low_res = 1;
         ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
         ni.reset = eval.reset ? 1u : 0u;
+        ni.frame = {nr::FrameSource::Dx11, frame.frame};
         nr::OnEvaluate(list, ni);
     }
     uint32_t capture_token = 0;
@@ -1936,6 +1942,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     s.jitter_history = jitter_history;
     if (jitter_switched) resets_jitter_switch.fetch_add(1, std::memory_order_relaxed);
     s.stream = frame.stream;
+    s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
     s.measured_last = measured;
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
@@ -1959,7 +1966,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 } // namespace
 
 void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
-                    const native11::PresentReceipt& receipt, PresentPicture picture)
+                    const native11::PresentReceipt& receipt, PresentPicture picture, bool presenter_owned)
 {
     const bool game_picture = picture == PresentPicture::Game;
     if (game_picture) {
@@ -1968,7 +1975,7 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     }
     const bool eval = game_picture && evaluation_capture_pending.exchange(false, std::memory_order_acq_rel);
     const bool burst = !game_picture && capture::Pending();
-    if (!eval && !burst && !(game_picture && settings::Get().referee_enabled.load(std::memory_order_relaxed))) return;
+    if (!eval && !burst && !(game_picture && !presenter_owned && settings::Get().referee_enabled.load(std::memory_order_relaxed))) return;
     struct PresentCopy {
         SharedTexture image;
         SharedFences fences;
@@ -1979,7 +1986,9 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     static auto* state = new std::unique_ptr<PresentCopy>;
     referee::gpu::Presentation frame{receipt.ordinal, swap, receipt.EligibleForDlaa(), receipt.submitted, true};
     frame.await_result = true;
-    const bool witness = game_picture && referee::gpu::NeedsScreen(frame);
+    frame.presenter_owned = presenter_owned;
+    const bool referee = game_picture && !presenter_owned;
+    const bool witness = referee && referee::gpu::NeedsScreen(frame);
     ComPtr<ID3D12CommandQueue> evaluation_queue;
     if (witness || eval || burst) {
         // The inputs, copies and witness reduction must use the same queue.
@@ -1994,9 +2003,9 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     auto* queue = evaluation_queue ? evaluation_queue.Get() : fallback_queue;
     const auto execute = [](ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) { q->ExecuteCommandLists(n, lists); };
     if (eval) capture::j2::OnFrameClosed(receipt.ordinal, 0);
-    const auto complete = [queue, eval, game_picture, burst, frame, execute](ID3D12Resource* image) {
+    const auto complete = [queue, eval, referee, burst, frame, execute](ID3D12Resource* image) {
         if (eval) capture::j2::OnPresent(queue, image, execute, frame);
-        else if (game_picture) referee::gpu::OnPresent(frame, queue, image, execute);
+        else if (referee) referee::gpu::OnPresent(frame, queue, image, execute);
         if (burst && image) {
             char note[256]{};
             FormatStatus(note, sizeof note);
@@ -2048,6 +2057,16 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     complete(copy->image.Effects());
     copy->fences.SignalEffects(&copy->effects_done);
 }
+void ReportEffectsDeviceRemoval()
+{
+    ComPtr<ID3D12Device> device;
+    {
+        const std::unique_lock<std::mutex> lock(mutex, std::try_to_lock);
+        if (lock.owns_lock()) device = State().device;
+    }
+    if (diag::ReportIfRemoved(device.Get())) settings::MarkSessionFailed("crash");
+}
+
 int FormatStatus(char* out, size_t capacity)
 {
     // last_ms: how long ago the last frame was delivered (-1 = never). A provider-level miss leaves
