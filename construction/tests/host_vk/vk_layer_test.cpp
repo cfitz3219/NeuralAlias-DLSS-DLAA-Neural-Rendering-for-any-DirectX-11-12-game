@@ -110,6 +110,7 @@ bool g_dynamic = false;
 // "cuts": the frame is recorded over several command buffers whose cut points, pass counts and
 // number of mid-scene reads change from frame to frame (as a job-system engine does).
 bool g_cuts = false;
+bool g_menu = false; // the Home menu test: the shown picture is a warm colour, so the menu's colours have something to follow
 Mat ViewProj(double cx, double cy, double cz, double aspect)
 {
     const double fy = 1.0 / std::tan(0.5), fx = fy / aspect, n = 0.1, f = 1000.0;
@@ -850,7 +851,8 @@ void Frame(Game& g)
     rb.pClearValues = &hc;
     vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_hud);
-    Draws(g, g.set_main, 0, 4, grey);
+    const float warm[4] = {0.80f, 0.42f, 0.16f, 1.f};
+    Draws(g, g.set_main, 0, 4, g_menu ? warm : grey);
     vkCmdEndRenderPass(g.cb);
     VKCHECK(vkEndCommandBuffer(g.cb));
 
@@ -914,6 +916,8 @@ bool Near(const float a[4], float r, float g, float b) { return std::fabs(a[0] -
 
 using GetStatsFn = int (*)(NaVkStats*);
 GetStatsFn g_get_stats = nullptr;
+using MenuTestFn = int (*)(int, int, int, char*, uint32_t);
+MenuTestFn g_menu_test = nullptr;
 NaVkStats Stats()
 {
     NaVkStats s{};
@@ -936,10 +940,170 @@ void Print(const char* when, const NaVkStats& s)
 
 } // namespace
 
+// ---------------------------------------------------------------- the in-game menu
+struct Box { int x = 0, y = 0, w = 0, h = 0, grey = -1; bool found = false; };
+Box Where(const char* name, int index = 0)
+{
+    char text[128];
+    std::snprintf(text, sizeof text, "%s", name);
+    Box b;
+    if (g_menu_test(3, index, 0, text, sizeof text) == 1) b.found = std::sscanf(text, "%d %d %d %d %d", &b.x, &b.y, &b.w, &b.h, &b.grey) == 5;
+    return b;
+}
+std::string MenuState()
+{
+    char text[256] = {};
+    g_menu_test(4, 0, 0, text, sizeof text);
+    return text;
+}
+long long StateNumber(const std::string& state, const char* key)
+{
+    const size_t at = state.find(std::string(key) + "=");
+    return at == std::string::npos ? -1 : std::atoll(state.c_str() + at + std::strlen(key) + 1);
+}
+void Settle(Game& g, int at_least = 8)
+{
+    for (int i = 0; i < 600; ++i) {
+        Frame(g);
+        if (i >= at_least && StateNumber(MenuState(), "moving") == 0) return;
+    }
+}
+void Click(Game& g, const Box& b)
+{
+    g_menu_test(1, b.x + b.w / 2, b.y + b.h / 2, nullptr, 0);
+    Frame(g);
+    Frame(g);
+    g_menu_test(2, 1, 0, nullptr, 0);
+    Frame(g);
+    g_menu_test(2, 0, 0, nullptr, 0);
+    Frame(g);
+}
+void Shot(Game& g, const std::string& path)
+{
+    std::remove(path.c_str());
+    std::string p = path;
+    g_menu_test(5, 0, 0, p.data(), static_cast<uint32_t>(p.size() + 1));
+    Frame(g);
+    std::ifstream f(path, std::ios::binary);
+    expect(f.good(), "a picture of the menu frame was saved");
+}
+
+// The Home menu on the game's picture: the DX menu's own page, DLAA only, everything else greyed out.
+int MenuRun(Game& g, const std::string& work, const std::string& log)
+{
+    expect(g_menu_test != nullptr, "the layer has the menu's test door");
+    if (!g_menu_test) return 1;
+    for (int i = 0; i < 30; ++i) Frame(g);
+    NaVkStats s = Stats();
+    Print("before the menu", s);
+    expect(s.delivered >= 15, "DLAA (copy test) is on the picture before the menu opens");
+    float tone[4];
+    Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
+    expect(Near(tone, 0.f, 0.25f, 1.f), "the tonemap read sees the processed scene");
+
+    g_menu_test(0, 1, 0, nullptr, 0); // what the Home key does
+    Settle(g, 30);
+    std::string st = MenuState();
+    std::printf("menu: %s\n", st.c_str());
+    expect(StateNumber(st, "open") == 1 && StateNumber(st, "started") == 1 && StateNumber(st, "frames") >= 20, "the menu opens and is drawn on the game's picture");
+    expect(StateNumber(st, "draws") >= 20 && StateNumber(st, "failures") == 0, "the menu's page is drawn in full, with no drawing failure");
+    expect(StateNumber(st, "frost") == 1, "the glass is frosted: the game's picture is read and blurred behind it");
+    expect(StateNumber(st, "tint") == 1, "the menu's colours follow the game's picture");
+    expect(StateNumber(st, "skipped") == 0, "no menu frame was skipped");
+    s = Stats();
+    expect(s.missed == 0 && s.contradictions == 0, "the menu's own drawing is not mistaken for the game's");
+
+    const Box power = Where(".sw", 0), neural = Where(".sw", 1), dlaa = Where("#seg", 1), quality = Where("#seg", 2), balanced = Where("#seg", 3),
+              performance = Where("#seg", 4), sharp = Where("#sharp"), fg_off = Where("#fgseg", 1), fg_x2 = Where("#fgseg", 2), fg_x3 = Where("#fgseg", 3),
+              loupe = Where(".more", 0), split = Where(".more", 1), more = Where(".more", 2), close = Where(".closebtn");
+    std::printf("menu: power %d,%d %dx%d; DLAA %d,%d %dx%d; More %d,%d %dx%d\n", power.x, power.y, power.w, power.h, dlaa.x, dlaa.y, dlaa.w, dlaa.h, more.x,
+                more.y, more.w, more.h);
+    expect(power.found && power.grey == 0 && power.w > 10 && power.y > static_cast<int>(g.h) / 2, "the power switch is there, live, in the strip at the bottom");
+    expect(dlaa.found && dlaa.grey == 0, "DLAA is live");
+    expect(quality.grey == 1 && balanced.grey == 1 && performance.grey == 1, "Quality, Balanced and Performance are greyed out");
+    expect(sharp.grey == 1, "NeuralAlias Sharpening is greyed out");
+    expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
+    expect(neural.grey == 1, "Neural Rendering is greyed out");
+    expect(loupe.grey == 1 && split.grey == 1, "Loupe and Split screen are greyed out");
+    expect(more.found && more.grey == 0 && close.found && close.grey == 0, "More and Close Menu are live");
+    Shot(g, work + "/menu-strip.ppm");
+
+    // The power switch: DLAA off and on again, live.
+    Click(g, power);
+    uint64_t delivered = Stats().delivered, off = Stats().user_off;
+    for (int i = 0; i < 20; ++i) Frame(g);
+    s = Stats();
+    std::printf("menu: switched off: delivered %llu -> %llu, found-but-off %llu -> %llu\n", (unsigned long long)delivered, (unsigned long long)s.delivered,
+                (unsigned long long)off, (unsigned long long)s.user_off);
+    expect(s.delivered <= delivered + 3 && s.user_off >= off + 15, "the power switch turns DLAA off at once, with no restart");
+    Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
+    expect(Near(tone, 1.f, 0.25f, 0.f), "switched off, the game's picture is its own again");
+    expect(s.missed == 0, "the DLSS spot stays found while switched off");
+    Settle(g);
+    Shot(g, work + "/menu-off.ppm");
+    delivered = s.delivered;
+    Click(g, Where(".sw", 0));
+    for (int i = 0; i < 20; ++i) Frame(g);
+    s = Stats();
+    expect(s.delivered >= delivered + 15, "the power switch turns DLAA back on at once");
+    Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
+    expect(Near(tone, 0.f, 0.25f, 1.f), "and the processed scene is back");
+    expect(s.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get, across off and on");
+
+    // A greyed-out control does nothing: Quality stays unpicked.
+    Click(g, quality);
+    Settle(g);
+    expect(Where("#seg", 1).grey == 0 && Stats().delivered > s.delivered, "pressing a greyed-out level changes nothing");
+
+    // More: the two cards above the strip.
+    Click(g, more);
+    Settle(g, 30);
+    const Box dlss_model = Where("#dmseg", 1), fsr = Where("#upseg", 2), reflex = Where("#rfseg", 2), lod = Where("#lodbox"), close2 = Where(".closebtn");
+    expect(dlss_model.found && dlss_model.grey == 1 && fsr.grey == 1 && reflex.grey == 1 && lod.grey == 1, "under More: DLSS Model, FSR 3.1, Reflex and LOD Bias are greyed out");
+    expect(close2.found && close2.grey == 0 && close2.y < power.y, "Close Menu is on its card above the strip");
+    Shot(g, work + "/menu-more.ppm");
+    Click(g, close2);
+    for (int i = 0; i < 5; ++i) Frame(g);
+    st = MenuState();
+    std::printf("menu: %s\n", st.c_str());
+    expect(StateNumber(st, "open") == 0, "Close Menu closes it");
+    expect(StateNumber(st, "skipped") <= 2, "hardly any menu frame was skipped");
+
+    // Open again, then a resize with the menu open: a new swap chain, the menu carries on.
+    g_menu_test(0, 1, 0, nullptr, 0);
+    Settle(g, 10);
+    FreeSized(g);
+    g.w = 1920;
+    g.h = 1080;
+    MakeSized(g);
+    Settle(g, 10);
+    st = MenuState();
+    expect(StateNumber(st, "open") == 1 && StateNumber(st, "failures") == 0, "the menu carries on over a resize");
+    Shot(g, work + "/menu-1080p.ppm");
+    g_menu_test(0, 0, 0, nullptr, 0);
+    for (int i = 0; i < 5; ++i) Frame(g);
+
+    vkDeviceWaitIdle(g.v.dev);
+    std::string text;
+    {
+        std::ifstream lf(log);
+        std::stringstream ss;
+        ss << lf.rdbuf();
+        text = ss.str();
+    }
+    expect(text.find("menu: opened") != std::string::npos && text.find("menu: started") != std::string::npos &&
+               text.find("menu: the person switched DLAA off") != std::string::npos && text.find("menu: while open:") != std::string::npos,
+           "the log says when the menu opened, started, what was switched, and what it drew");
+    vkDestroyDevice(g.v.dev, nullptr);
+    if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
+    else std::printf("PASS: the Home menu on a synthetic Vulkan game\n");
+    return g_failed ? 1 : 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc < 4) {
-        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts\n");
+        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu\n");
         return 2;
     }
     const std::string layer_dir = argv[1], work = argv[2], mode = argv[3];
@@ -947,7 +1111,7 @@ int main(int argc, char** argv)
     g_cuts = mode == "cuts";
     g_dynamic = mode == "dynamic";                          // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion || g_cuts;
+    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu";
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
@@ -962,15 +1126,20 @@ int main(int argc, char** argv)
     SetEnv("NEURALALIAS_VK_INI", ini);
 
     Game g;
+    g_menu = mode == "menu";
+    if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
     if (!Init(g)) return 77;
 #if defined(_WIN32)
     HMODULE m = GetModuleHandleA("NeuralAliasVulkan.dll");
     g_get_stats = m ? reinterpret_cast<GetStatsFn>(GetProcAddress(m, "NeuralAliasVk_GetStats")) : nullptr;
+    g_menu_test = m ? reinterpret_cast<MenuTestFn>(GetProcAddress(m, "NeuralAliasVk_MenuTest")) : nullptr;
 #else
     void* m = dlopen((layer_dir + "/libNeuralAliasVulkan.so").c_str(), RTLD_NOW | RTLD_NOLOAD);
     g_get_stats = m ? reinterpret_cast<GetStatsFn>(dlsym(m, "NeuralAliasVk_GetStats")) : nullptr;
+    g_menu_test = m ? reinterpret_cast<MenuTestFn>(dlsym(m, "NeuralAliasVk_MenuTest")) : nullptr;
 #endif
     expect(g_get_stats != nullptr, "the layer is loaded into the game");
+    if (mode == "menu") return MenuRun(g, work, log);
 
     // A mip-mapped sampler made after the device: biased when jitter is on.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};

@@ -14,15 +14,19 @@ Brought onto `main` from the November draft and made to build against today's sh
 frame model. It is a separate file that no DX11/DX12 package loads, and it stays passive
 unless a game's ini turns it on.
 
-- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (six modes).
+- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (seven modes).
 - First real game (a 64-bit Vulkan game on an RTX card): scene, depth and camera found, real
   DLSS delivered, but about 1 frame in 16 got none (seen as flicker). Cause: the point was
   recognised by its position in its command buffer, and that game cuts its command buffers
   in different places every frame. The point is now recognised by what uses the picture
-  next (`cuts` test). Not yet seen in a game with this change.
+  next (`cuts` test). Seen in that game: 5 frames without DLSS in 12,400, all at scene changes.
+- The Home menu (see "The Home menu"): the DX11/DX12 menu's own page on the game's Vulkan
+  picture. DLAA's power switch is live; every other control is shown greyed out. Proven in
+  the `menu` test; the Windows mouse/keyboard part has not run in a game yet.
 - Not there yet, so NOT at parity with DX11/DX12: Quality/Balanced/Performance, Frame
-  Generation, FSR 3.1, Neural Rendering, the Home menu, the Referee, optical-flow motion
-  (camera motion from depth only), live settings (the ini is read at start-up).
+  Generation, FSR 3.1, Neural Rendering, sharpening, the Loupe, the Debug menu, the Referee,
+  optical-flow motion (camera motion from depth only), saved settings (the ini is read at
+  start-up; the menu's power switch is live but not saved).
 - 64-bit games only.
 
 ## Why DLSS runs inside the game here
@@ -115,6 +119,39 @@ the scene colour in that frame: its command buffer, what used the picture next, 
 which keys knew it. `point:` lines say which key is in use, each change of key, how
 often each key was right lately, and each second match that was left alone.
 
+## The Home menu
+
+`src/host_vk/menu`. One menu for every API: the page (`src/host_dx12/overlay/glass/menu.rml`),
+its behaviour (`glass_view`), the Poise font and the rule that colours follow the game are the
+DX menu's own files, unchanged. Written for Vulkan:
+
+- `glass_vk_renderer`: the DX menu's drawing part, call for call, in Vulkan (same shader maths
+  in `menu/shaders`, frosted glass from the game's picture, HDR10 / scRGB / sRGB screens).
+- `vk_menu`: runs inside the layer's `vkQueuePresentKHR`, on the queue the game presents on
+  (the game holds that queue for the call). It draws onto the picture being shown with its own
+  command buffer: that draw waits for what the present was to wait for, and the present waits
+  for the draw. Four drawing slots; if none is free the menu frame is skipped and counted, the
+  game is never made to wait. The swap chain is asked for copy access for the frosted glass;
+  where the surface refuses, the swap chain is made exactly as the game asked and the glass is plain.
+- `vk_menu_input_win`: Home opens and closes (polled, so raw-input games work). While open, the
+  game's window procedure and its other input paths (raw input, key state, cursor position,
+  DirectInput, XInput) show the game no input: the DX overlay's recipe. The DLL pins itself
+  once those detours are in, because the Vulkan loader would otherwise unload it at exit.
+
+This stage shows the whole page so it reads the same as on DX11/DX12, with everything except
+DLAA greyed out: the page's own greyed look where it has one, and for the rest two classes the
+Vulkan host sets (`na`, `vkna`) with a few style lines added to the page's text at load. With
+every control on the strip at once the page's strip is too narrow, so here it is 80em instead of
+68em, and on screens narrower than that the whole menu is drawn smaller.
+
+The power switch is live: off means the DLSS spot is still found each frame but nothing is
+recorded there and no jitter goes into the camera (the picture is the game's own); on again is
+immediate, with DLSS's history reset. Not saved between runs. Mip bias on samplers the game
+already made stays while off.
+
+Log: `menu:` lines (swap chain and whether its picture can be read, opened/closed and how,
+start time, what was switched, frames drawn and skipped while open, why a frame was not drawn).
+
 ## Tests
 
 `vk_layer_synthetic_game_*` runs on Linux CI on Mesa lavapipe, a CPU Vulkan driver.
@@ -137,6 +174,11 @@ processed picture.
   number of passes and the number of mid-scene reads change every frame, and the
   picture is used a second time in the same way after the point. DLSS must run in
   every frame, once, at the point. (With the position key alone: 12 of 40 frames.)
+- `menu`: at 2580x1080 the menu is opened on the game's picture; checks it is drawn in full
+  with frosted glass and colours that follow the picture, which controls are live and which
+  greyed out, the power switch off and on (the game's own picture, then the processed one),
+  a greyed-out level doing nothing, More and Close Menu, and a resize with the menu open.
+  Saves pictures (`menu-*.ppm`) beside the log.
 
 With `NA_VK_TEST_VALIDATION=1` the test also runs the Khronos validation layer,
 synchronization checks included, *below* our layer, so it checks the commands we
@@ -147,8 +189,9 @@ on an RTX GPU yet.
 
 ## Not done yet (honest list)
 
-- Not run in a real game yet, and DLSS itself (NGX Vulkan) not yet run on an RTX GPU.
-- Render-small upscaling (Quality/Balanced/Performance), RCAS and the in-game menu.
+- Render-small upscaling (Quality/Balanced/Performance) and RCAS.
+- The menu's Windows input part has not run in a game. The menu's power switch is not saved.
+  No menu when the game presents on a queue that cannot draw (logged).
 - DLSS's reset on a camera cut lands one frame late, because DLSS is recorded
   before the frame's camera is known (the camera motion itself is not late).
 - No jitter for cameras in push constants or `vkCmdUpdateBuffer`. Those are found,

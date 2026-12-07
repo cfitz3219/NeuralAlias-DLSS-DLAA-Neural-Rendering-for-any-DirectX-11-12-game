@@ -77,19 +77,24 @@ Launcher "01-UNINSTALL-$tag-Vulkan.cmd" 'UNINSTALL' 'Rollback' ''
 Launcher "02-INSTALL-$tag-Vulkan.cmd" 'INSTALL' 'Install' " -GameExe `"$exe`" -Jitter"
 Launcher "03-RESULTS-$tag-Vulkan.cmd" 'RESULTS' 'Results' ''
 @"
-NeuralAlias Vulkan - $GameName - first Vulkan test
+NeuralAlias Vulkan - $GameName
 Build: $Commit
 
-What this run answers: does the Vulkan layer find the scene in a real game and
-deliver DLAA? Nothing else is in this build: no Home menu, no Quality/Balanced/
-Performance, no Frame Generation. There is nothing to press in the game.
+What is in this build: DLAA, and the Home menu (the same menu as DirectX 11/12).
+In the menu only DLAA works: its On/Off switch is live. Everything else is shown
+greyed out on purpose (Quality/Balanced/Performance, sharpening, Frame Generation,
+Neural Rendering, Loupe, and the rest under More).
+
+What this run answers: does the Home menu open over the game with the Home key,
+look like the DirectX one, take the mouse without the game reacting, and does its
+On/Off switch turn DLAA off and on while you play?
 
 1. Close the game. Run 02-INSTALL-$tag-Vulkan.cmd.
    If a DirectX NeuralAlias build is installed in the same game folder, it is set
    aside and comes back when you uninstall.
 2. In the game's settings turn Anti-Aliasing OFF.
-3. Run 00-PLAY-$tag-Vulkan.cmd. Play a minute or two in a level.
-   If DLAA is working, edges are smooth with the game's Anti-Aliasing off.
+3. Run 00-PLAY-$tag-Vulkan.cmd. In a level, press Home. Try the On/Off switch,
+   More, and Close Menu (or Home again, or Escape).
 4. Quit the game. Run 03-RESULTS-$tag-Vulkan.cmd. It saves the logs and a short
    summary in Documents\NA-vulkan-results-<time>.
 5. Run 01-UNINSTALL-$tag-Vulkan.cmd to put everything back.

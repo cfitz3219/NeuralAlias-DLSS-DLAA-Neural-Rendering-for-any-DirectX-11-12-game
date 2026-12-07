@@ -32,6 +32,7 @@
 #include "core/temporal_jitter.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/frame_model.hpp"
+#include "host_vk/menu/vk_menu.hpp"
 #include "host_vk/vk_dlss.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -287,7 +288,7 @@ bool IsFloatFormat(VkFormat f)
     X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport)            \
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdPipelineBarrier) X(CmdCopyImage)  \
     X(CmdBlitImage) X(CmdResolveImage) X(CmdCopyImageToBuffer) X(CmdClearDepthStencilImage) X(CmdCopyBuffer)         \
-    X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle)
+    X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle) X(GetDeviceQueue)
 
 // Newer core functions, each with the extension name that also provides it.
 #define NA_VK_DEVICE_FNS_ALIASED(X)                                                                                  \
@@ -323,6 +324,8 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
     PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr; // null without the surface extension
     bool active = false;
 };
 
@@ -336,7 +339,21 @@ struct DeviceData {
     VkPhysicalDeviceMemoryProperties mem{};
     VkPhysicalDeviceProperties props{};
     std::unique_ptr<Host> host;
+    // For the menu, which draws on the queue the game presents on: which family each queue is of,
+    // and whether that family can draw.
+    PFN_vkGetDeviceQueue2 GetDeviceQueue2 = nullptr;
+    std::mutex queues_mu;
+    std::unordered_map<void*, uint32_t> queue_family;
+    std::vector<VkQueueFamilyProperties> families;
 };
+
+// The person's DLAA switch (the menu's power switch). Live: no restart, nothing saved yet.
+std::atomic<bool> g_user_on{true};
+// What the menu's status word says: 0 nothing yet, 1 preparing, 2 DLAA is on the picture, 3 failed to start.
+std::atomic<int> g_menu_picture{0};
+// The window behind each surface (Windows: a HWND), so the menu can take the mouse and keys.
+std::mutex g_surfaces_mu;
+std::unordered_map<uint64_t, void*> g_surface_window;
 
 // Looked up on every device call, from every thread: a per-thread one-entry
 // cache (checked against an epoch that changes whenever a table changes) so the
@@ -621,6 +638,7 @@ struct Slot {
     uint64_t frame = 0;
     double jx = 0, jy = 0; // injected jitter, render pixels (+Y down); 0 when not injected
     bool jittered = false, y_down = true;
+    bool off = false; // the person switched DLAA off: the spot was found, nothing was recorded there
     uint32_t w = 0, h = 0;
 };
 
@@ -766,6 +784,7 @@ struct Host {
     // DLSS
     na::vk::VkDlss dlss;
     bool dlss_tried = false, dlss_ok = false;
+    uint64_t menu_delivered = 0, menu_delivered_frame = 0; // for the menu's status word
     // log
     char last_logged_reason[192] = {};
     Selection logged_sel;
@@ -1343,7 +1362,12 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     slot.y_down = h.scene_y_down;
     // Jitter only when it can really be written into the scene's camera: DLSS must
     // never be told a jitter the picture does not have.
-    const bool jitter = Cfg().jitter && h.camera_known && CameraWritable(h);
+    // Switched off in the menu: the spot is still found and counted the same way (so switching
+    // back on is immediate), but no jitter goes into the camera and nothing is recorded here: the
+    // game's picture is its own, bit for bit.
+    const bool off = !g_user_on.load(std::memory_order_relaxed);
+    slot.off = off;
+    const bool jitter = !off && Cfg().jitter && h.camera_known && CameraWritable(h);
     if (jitter) {
         const auto js = neural_alias::temporal_jitter(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
         slot.jx = js.x_pixels;
@@ -1361,6 +1385,17 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     h.pending.push_back(si);
     if (h.pending.size() > kSlots / 2) h.pending.pop_front();
+
+    if (off) {
+        h.reset_pending = true; // DLSS's history is stale when it comes back on
+        RecEvent e;
+        e.t = RecEvent::Insert;
+        e.a = si;
+        cs.ev.push_back(e);
+        ++cs.inserts;
+        h.insert_frame = h.frame;
+        return true;
+    }
 
     // ---- commands
     const VkImageAspectFlags daspect = VK_IMAGE_ASPECT_DEPTH_BIT | (depth_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
@@ -1826,7 +1861,8 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                     p.flags = 2u | (slot.y_down ? 1u : 0u);
                     if (h.tracker_reset || f.camera_cut) h.reset_pending = true; // DLSS's reset is recorded with the next insertion
                     h.tracker_reset = false;
-                    ++h.stats.delivered;
+                    if (slot.off) ++h.stats.user_off;
+                    else ++h.stats.delivered;
                     h.stats.jitter_x = p.jitter[0];
                     h.stats.jitter_y = p.jitter[1];
                     h.stats.reason[0] = 0;
@@ -2018,6 +2054,10 @@ void OnPresent(DeviceData& dd)
     h.stats.missed = ms.missed;
     h.stats.contradictions = ms.contradictions;
     h.stats.tag_not_unique = ms.tag_not_unique;
+    // The menu's status word.
+    if (h.stats.delivered != h.menu_delivered) { h.menu_delivered = h.stats.delivered; h.menu_delivered_frame = h.frame; }
+    const bool fresh = h.menu_delivered && h.frame - h.menu_delivered_frame < 120;
+    g_menu_picture.store(fresh ? 2 : (h.dlss_tried && !h.dlss_ok && !Cfg().copy_test) ? 3 : 1, std::memory_order_relaxed);
     LogFrame(h);
 }
 
@@ -2533,7 +2573,25 @@ VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSetWithTemplate_h(VkDevice device, Vk
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSwapchainKHR* out)
 {
     NA_DEV(device);
-    const VkResult r = dd->d.CreateSwapchainKHR(device, ci, a, out);
+    // The menu's frosted glass reads the picture the game presents: ask for copy access where the
+    // surface allows it. Refused (or not allowed): the swap chain is made exactly as the game asked
+    // and the menu uses plain glass.
+    VkSwapchainCreateInfoKHR made = *ci;
+    bool readable = (ci->imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    if (!readable && dd->inst && dd->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR) {
+        VkSurfaceCapabilitiesKHR caps{};
+        if (dd->inst->GetPhysicalDeviceSurfaceCapabilitiesKHR(dd->phys, ci->surface, &caps) == VK_SUCCESS &&
+            (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            made.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            readable = true;
+        }
+    }
+    VkResult r = dd->d.CreateSwapchainKHR(device, &made, a, out);
+    if (r != VK_SUCCESS && made.imageUsage != ci->imageUsage) {
+        made = *ci;
+        readable = false;
+        r = dd->d.CreateSwapchainKHR(device, &made, a, out);
+    }
     if (r != VK_SUCCESS) return r;
     {
         std::unique_lock<std::shared_mutex> l(g_tables_mu);
@@ -2571,8 +2629,68 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwa
         Log("swapchain: %ux%u format %d", h->swap_w, h->swap_h, static_cast<int>(ci->imageFormat));
         TryInitDlss(*h);
     }
+    if (HostOf(dd)) {
+        void* window = nullptr;
+        {
+            std::lock_guard<std::mutex> l(g_surfaces_mu);
+            auto it = g_surface_window.find(H(ci->surface));
+            if (it != g_surface_window.end()) window = it->second;
+        }
+        na::vkmenu::SwapchainCreated(device, *out, made, readable, window);
+    }
     return r;
 }
+
+VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR_h(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* a)
+{
+    NA_DEV(device);
+    if (swapchain) na::vkmenu::SwapchainDestroyed(device, swapchain); // the menu's own views of its pictures go first
+    dd->d.DestroySwapchainKHR(device, swapchain, a);
+}
+
+VKAPI_ATTR void VKAPI_CALL GetDeviceQueue_h(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue)
+{
+    NA_DEV(device);
+    dd->d.GetDeviceQueue(device, family, index, queue);
+    if (queue && *queue) {
+        std::lock_guard<std::mutex> l(dd->queues_mu);
+        dd->queue_family[*queue] = family;
+    }
+}
+VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2_h(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* queue)
+{
+    NA_DEV(device);
+    dd->GetDeviceQueue2(device, info, queue);
+    if (info && queue && *queue) {
+        std::lock_guard<std::mutex> l(dd->queues_mu);
+        dd->queue_family[*queue] = info->queueFamilyIndex;
+    }
+}
+
+#if defined(_WIN32)
+// The game's window, for the menu's mouse and keys. Declared here so <vulkan/vulkan_win32.h> (and
+// with it all of windows.h's Vulkan types) is not needed.
+struct NaWin32SurfaceCreateInfo {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    HINSTANCE hinstance;
+    HWND hwnd;
+};
+using NaCreateWin32Surface = VkResult(VKAPI_PTR*)(VkInstance, const NaWin32SurfaceCreateInfo*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL CreateWin32SurfaceKHR_h(VkInstance instance, const NaWin32SurfaceCreateInfo* ci, const VkAllocationCallbacks* a, VkSurfaceKHR* out)
+{
+    InstanceData* inst = InstanceOf(instance);
+    auto next = inst ? reinterpret_cast<NaCreateWin32Surface>(inst->gipa(instance, "vkCreateWin32SurfaceKHR")) : nullptr;
+    if (!next) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = next(instance, ci, a, out);
+    if (r == VK_SUCCESS && ci && out) {
+        std::lock_guard<std::mutex> l(g_surfaces_mu);
+        g_surface_window[H(*out)] = ci->hwnd;
+    }
+    return r;
+}
+#endif
 
 // ================================================================ hooks: command buffers
 VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers_h(VkDevice device, const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* out)
@@ -3124,6 +3242,26 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR_h(VkQueue q, const VkPresentInfoK
 {
     DeviceData* dd = DeviceOf(q);
     OnPresent(*dd);
+    if (HostOf(dd) && pi) {
+        // The menu draws onto the picture being shown, on this queue, which the game holds for this call.
+        uint32_t family = ~0u;
+        bool draws = false;
+        {
+            std::lock_guard<std::mutex> l(dd->queues_mu);
+            auto it = dd->queue_family.find(q);
+            if (it != dd->queue_family.end()) {
+                family = it->second;
+                draws = family < dd->families.size() && (dd->families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT);
+            }
+        }
+        VkSemaphore menu_done = VK_NULL_HANDLE;
+        if (family != ~0u && na::vkmenu::Present(dd->device, q, family, draws, *pi, &menu_done)) {
+            VkPresentInfoKHR with_menu = *pi;
+            with_menu.waitSemaphoreCount = 1;
+            with_menu.pWaitSemaphores = &menu_done;
+            return dd->d.QueuePresentKHR(q, &with_menu);
+        }
+    }
     return dd->d.QueuePresentKHR(q, pi);
 }
 
@@ -3173,6 +3311,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance_h(const VkInstanceCreateInfo* ci, 
     inst->GetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(gipa(*out, "vkGetPhysicalDeviceFormatProperties"));
     inst->GetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(*out, "vkGetPhysicalDeviceProperties"));
     inst->EnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(*out, "vkEnumerateDeviceExtensionProperties"));
+    inst->GetPhysicalDeviceQueueFamilyProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(gipa(*out, "vkGetPhysicalDeviceQueueFamilyProperties"));
+    inst->GetPhysicalDeviceSurfaceCapabilitiesKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(gipa(*out, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     if (active) {
         OpenLog();
         Log("NeuralAlias Vulkan layer: on (%s), pid %u, jitter=%d mip_bias=%.2f preset=%u copy_test=%u, DLSS %s", Cfg().ini_path.u8string().c_str(), Pid(),
@@ -3206,6 +3348,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO))
         chain = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(chain->pNext));
     if (!chain || !inst) return VK_ERROR_INITIALIZATION_FAILED;
+    // The loader's callback for command buffers a layer makes itself (the menu's).
+    PFN_vkSetDeviceLoaderData set_loader_data = nullptr;
+    for (auto* c = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(ci->pNext)); c; c = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(c->pNext)))
+        if (c->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && c->function == VK_LOADER_DATA_CALLBACK) set_loader_data = c->u.pfnSetDeviceLoaderData;
     PFN_vkGetInstanceProcAddr gipa = chain->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     PFN_vkGetDeviceProcAddr gdpa = chain->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
@@ -3257,8 +3403,30 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         dd->d.CmdDrawIndexedIndirectCount = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCount>(gdpa(*out, "vkCmdDrawIndexedIndirectCountAMD"));
     if (inst->GetPhysicalDeviceMemoryProperties) inst->GetPhysicalDeviceMemoryProperties(phys, &dd->mem);
     if (inst->GetPhysicalDeviceProperties) inst->GetPhysicalDeviceProperties(phys, &dd->props);
+    dd->GetDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(gdpa(*out, "vkGetDeviceQueue2"));
+    if (inst->GetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t n = 0;
+        inst->GetPhysicalDeviceQueueFamilyProperties(phys, &n, nullptr);
+        dd->families.resize(n);
+        inst->GetPhysicalDeviceQueueFamilyProperties(phys, &n, dd->families.data());
+        dd->families.resize(n);
+    }
     if (inst->active) {
         Log("device: %s created%s", dd->props.deviceName, keep.empty() ? "" : " (with the extensions DLSS needs)");
+        na::vkmenu::Services sv;
+        sv.log = [](const char* line) { Log("%s", line); };
+        sv.dlaa_on = [] { return g_user_on.load(std::memory_order_relaxed); };
+        sv.set_dlaa_on = [](bool on) { g_user_on.store(on, std::memory_order_relaxed); };
+        sv.picture = [] { return g_menu_picture.load(std::memory_order_relaxed); };
+        sv.lod_bias = Cfg().jitter ? Cfg().mip_bias : 0.f;
+        sv.dlss_preset = Cfg().preset;
+        na::vkmenu::Configure(sv);
+        na::vkmenu::Api api;
+        const VkDevice made_device = *out;
+        api.Load(made_device, [&](const char* name) { return gdpa(made_device, name); });
+        api.memory = dd->mem;
+        api.set_loader_data = set_loader_data;
+        na::vkmenu::DeviceCreated(api);
     }
     std::unique_lock<std::shared_mutex> l(g_tables_mu);
     g_devices[Key(*out)] = std::move(dd);
@@ -3277,6 +3445,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         g_devices.erase(it);
         g_tables_epoch.fetch_add(1, std::memory_order_release);
     }
+    na::vkmenu::DeviceDestroyed(device);
     if (Host* h = dd->host.get()) {
         dd->d.DeviceWaitIdle(device);
         std::lock_guard<std::mutex> l(h->mu);
@@ -3338,7 +3507,7 @@ const Hook kDeviceHooks[] = {
     NA_HOOK(CmdCopyImageToBuffer), NA_HOOK(CmdCopyImageToBuffer2), NA_HOOK_ALT("vkCmdCopyImageToBuffer2KHR", CmdCopyImageToBuffer2),
     NA_HOOK(CmdClearDepthStencilImage), NA_HOOK(CmdCopyBuffer), NA_HOOK(CmdCopyBuffer2), NA_HOOK_ALT("vkCmdCopyBuffer2KHR", CmdCopyBuffer2),
     NA_HOOK(CmdUpdateBuffer), NA_HOOK(CmdExecuteCommands), NA_HOOK(QueueSubmit), NA_HOOK(QueueSubmit2), NA_HOOK_ALT("vkQueueSubmit2KHR", QueueSubmit2),
-    NA_HOOK(QueuePresentKHR),
+    NA_HOOK(QueuePresentKHR), NA_HOOK(DestroySwapchainKHR), NA_HOOK(GetDeviceQueue), NA_HOOK(GetDeviceQueue2),
 };
 #undef NA_HOOK
 #undef NA_HOOK_ALT
@@ -3374,6 +3543,10 @@ NA_VK_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL NaVk_GetInstanceProcAddr(V
     if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&NaVk_GetDeviceProcAddr);
     InstanceData* inst = instance ? InstanceOf(instance) : nullptr;
     if (!inst) return nullptr;
+#if defined(_WIN32)
+    if (inst->active && std::strcmp(name, "vkCreateWin32SurfaceKHR") == 0 && inst->gipa(instance, name))
+        return reinterpret_cast<PFN_vkVoidFunction>(&CreateWin32SurfaceKHR_h);
+#endif
     if (inst->active)
         if (PFN_vkVoidFunction h = FindDeviceHook(name)) {
             // Device functions asked for through the instance: ours, if the driver has them.
@@ -3425,4 +3598,9 @@ NA_VK_EXPORT int NeuralAliasVk_GetStats(NaVkStats* out)
     out->active = Cfg().enabled;
     std::snprintf(out->log_path, sizeof(out->log_path), "%s", g_log_path_utf8.c_str());
     return 1;
+}
+
+NA_VK_EXPORT int NeuralAliasVk_MenuTest(int what, int a, int b, char* text, uint32_t text_size)
+{
+    return na::vkmenu::Test(what, a, b, text, text_size);
 }

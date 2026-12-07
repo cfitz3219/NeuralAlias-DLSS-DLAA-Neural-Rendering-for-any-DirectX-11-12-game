@@ -26,8 +26,42 @@ set(NA_VK_DLSS_SRC src/host_vk/vk_dlss_stub.cpp)
 if(WIN32 AND NA_HAVE_NGX_LIB)
   set(NA_VK_DLSS_SRC src/host_vk/vk_dlss_ngx.cpp)
 endif()
-add_library(NeuralAliasVulkan MODULE src/host_vk/vk_layer.cpp ${NA_VK_DLSS_SRC})
-target_link_libraries(NeuralAliasVulkan PRIVATE abundance_options na_vulkan_headers ${CMAKE_DL_LIBS})
+# The glass Home menu on Vulkan (src/host_vk/menu): the DX11/DX12 menu's own document and view
+# (src/host_dx12/overlay/glass: menu.rml, glass_view) with a Vulkan drawing part. RmlUi + FreeType
+# as pinned in cmake/rmlui.cmake (already included on Windows for the DX menu).
+if(NOT TARGET rmlui_core)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON) # they end up inside the layer's shared library
+  include(cmake/rmlui.cmake)
+endif()
+set(NA_VK_MENU_PLATFORM_SRC src/host_vk/menu/vk_menu_input_none.cpp)
+if(WIN32)
+  set(NA_VK_MENU_PLATFORM_SRC src/host_vk/menu/vk_menu_input_win.cpp)
+endif()
+add_library(host_vk_menu STATIC
+  src/host_dx12/overlay/glass/glass_view.cpp
+  src/host_vk/menu/glass_vk_renderer.cpp
+  src/host_vk/menu/vk_menu.cpp
+  ${NA_VK_MENU_PLATFORM_SRC})
+get_target_property(NA_VK_RMLUI_INCLUDES rmlui_core INTERFACE_INCLUDE_DIRECTORIES)
+target_include_directories(host_vk_menu SYSTEM PRIVATE ${NA_VK_RMLUI_INCLUDES}) # their headers are not held to our warnings
+target_link_libraries(host_vk_menu PUBLIC abundance_options na_vulkan_headers PRIVATE RmlUi::Core)
+set_target_properties(host_vk_menu PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+if(WIN32)
+  target_link_libraries(host_vk_menu PRIVATE minhook)
+endif()
+if(MSVC)
+  target_compile_definitions(host_vk_menu PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# On Windows the fonts and the menu document travel inside the DLL (the same resource file as the
+# DX DLL: src/host_dx12/overlay/poise.rc.in); elsewhere (tests) they are read from the source tree.
+set(NA_VK_RESOURCES "")
+if(WIN32)
+  set(NA_VK_RESOURCES "${NA_UI_RESOURCES}")
+endif()
+add_library(NeuralAliasVulkan MODULE src/host_vk/vk_layer.cpp ${NA_VK_DLSS_SRC} ${NA_VK_RESOURCES})
+target_link_libraries(NeuralAliasVulkan PRIVATE abundance_options na_vulkan_headers host_vk_menu ${CMAKE_DL_LIBS})
+target_compile_definitions(host_vk_menu PRIVATE NA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 set_target_properties(NeuralAliasVulkan PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(NOT WIN32)
   find_package(Threads REQUIRED)

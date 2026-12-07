@@ -1,0 +1,48 @@
+// The glass Home menu inside a Vulkan game: the DX11/DX12 menu's own document and behaviour
+// (src/host_dx12/overlay/glass: menu.rml, glass_view, glass_model) drawn by glass_vk_renderer
+// onto the picture the game presents. No RmlUi types here, so vk_layer.cpp stays plain Vulkan.
+//
+// Everything runs inside the layer's vkQueuePresentKHR, on the game's presenting thread, where
+// the game itself guarantees nobody else uses that queue. The menu never waits for the GPU while
+// the game plays: if no drawing slot is free a menu frame is skipped (and counted).
+//
+// This stage: DLAA only. The power switch is live; every other control is shown greyed out.
+#pragma once
+
+#include "vk_api.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace na::vkmenu {
+
+// What the layer gives the menu. All are called on the presenting thread.
+struct Services {
+    void (*log)(const char* line) = nullptr; // one line, no line ending
+    bool (*dlaa_on)() = nullptr;             // the person's switch
+    void (*set_dlaa_on)(bool on) = nullptr;
+    int (*picture)() = nullptr;              // 0 nothing yet, 1 preparing, 2 DLAA is on the picture, 3 failed to start
+    float lod_bias = 0;                      // what the layer adds to the game's textures (shown, not changeable here)
+    uint32_t dlss_preset = 12;
+};
+void Configure(const Services& services);
+
+void DeviceCreated(const Api& api);
+void DeviceDestroyed(VkDevice device); // the device is idle
+
+// `made` is what the swap chain was created with (after the layer's own changes). `readable`:
+// its pictures can be copied from (frosted glass); otherwise the menu uses plain glass.
+void SwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& made, bool readable, void* window);
+void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
+
+// Inside vkQueuePresentKHR, before the call goes down. True: the menu was drawn onto the first
+// swap chain's picture, and the present must wait on `*wait` INSTEAD of the game's semaphores.
+bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_draws, const VkPresentInfoKHR& present, VkSemaphore* wait);
+
+// Tests (NeuralAliasVk_MenuTest): 0 open/close (a), 1 pointer to (a, b) in picture pixels,
+// 2 left button (a), 3 where is the element named in `text` ("#id", with a > 0 its a-th choice; or ".class",
+// the a-th one counted from 0; answer written to `text`: "x y w h grey"), 4 state written to `text`, 5 save the next menu frame as the PPM
+// file named in `text`. Returns 1 when done.
+int Test(int what, int a, int b, char* text, size_t text_size);
+
+} // namespace na::vkmenu
