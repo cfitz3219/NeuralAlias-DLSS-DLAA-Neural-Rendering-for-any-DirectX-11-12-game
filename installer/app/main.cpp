@@ -20,6 +20,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <propkey.h>
+#include <propvarutil.h>
 
 #include "WebView2.h"
 
@@ -50,6 +52,7 @@ using namespace na::installer;
 namespace {
 
 const wchar_t* const kClass = L"NeuralAliasInstallerWindow";
+constexpr wchar_t kAppId[] = L"NeuralAlias.DesktopInstaller";
 const wchar_t* const kHost = L"neuralalias.example"; // the page's make-believe address; it never leaves this PC
 const UINT WM_APP_JSON = WM_APP + 1;
 const int kBaseW = 1440, kBaseH = 884; // the window the design was drawn for, before screen scaling
@@ -859,21 +862,69 @@ void copy_tree(const fs::path& from, const fs::path& to)
     }
 }
 
+void set_taskbar_identity(HWND hwnd, const std::wstring& exe)
+{
+    IPropertyStore* properties = nullptr;
+    if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&properties)))) return;
+    auto set = [&](REFPROPERTYKEY key, const std::wstring& text) {
+        PROPVARIANT value{};
+        HRESULT hr = InitPropVariantFromString(text.c_str(), &value);
+        if (SUCCEEDED(hr)) hr = properties->SetValue(key, value);
+        PropVariantClear(&value);
+        return hr;
+    };
+    if (FAILED(set(PKEY_AppUserModel_RelaunchCommand, L"\"" + exe + L"\"")) ||
+        FAILED(set(PKEY_AppUserModel_RelaunchDisplayNameResource, L"@" + exe + L",-100")) ||
+        FAILED(set(PKEY_AppUserModel_RelaunchIconResource, exe + L",-1")) ||
+        FAILED(set(PKEY_AppUserModel_ID, kAppId)) || FAILED(properties->Commit()))
+        note("Windows could not register the installer's taskbar identity");
+    properties->Release();
+}
+
+bool take_over_package(HANDLE once, const fs::path& self)
+{
+    HWND other = FindWindowW(kClass, nullptr);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(other, &pid);
+    wchar_t path[32768];
+    DWORD length = ARRAYSIZE(path);
+    HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr;
+    const bool known = process && QueryFullProcessImageNameW(process, 0, path, &length);
+    if (process) CloseHandle(process);
+    std::error_code ec;
+    if (known && fs::equivalent(self, path, ec)) {
+        ShowWindow(other, SW_RESTORE);
+        SetForegroundWindow(other);
+        return false;
+    }
+    // Previous releases share this mutex. Their WM_CLOSE handler refuses an active install.
+    if (known) {
+        DWORD_PTR ignored = 0;
+        SendMessageTimeoutW(other, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &ignored);
+    }
+    DWORD wait = WaitForSingleObject(once, 2000);
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) return true;
+    MessageBoxW(nullptr, L"Another NeuralAlias installer is open. Let any installation finish, close that window, then open this package again.",
+                L"NeuralAlias", MB_OK | MB_ICONINFORMATION);
+    return false;
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
 {
+    wchar_t self[MAX_PATH * 4] = {};
+    GetModuleFileNameW(nullptr, self, ARRAYSIZE(self));
     HANDLE once = CreateMutexW(nullptr, TRUE, L"NeuralAliasInstallerOneAtATime");
-    if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND other = FindWindowW(kClass, nullptr)) { ShowWindow(other, SW_RESTORE); SetForegroundWindow(other); }
-        return 0; // one window at a time: the copy already open comes to the front
+    if (!once) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS && !take_over_package(once, self)) {
+        CloseHandle(once);
+        return 0;
     }
     SetUnhandledExceptionFilter(on_crash);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    wchar_t self[MAX_PATH * 4] = {};
-    GetModuleFileNameW(nullptr, self, MAX_PATH * 4 - 1);
+    SetCurrentProcessExplicitAppUserModelID(kAppId);
     g_exe_dir = fs::path(self).parent_path();
     g_data = known_folder(FOLDERID_LocalAppData) / "NeuralAlias";
     g_state = g_data / "installer";
@@ -924,6 +975,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     g_hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClass, L"NeuralAlias", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
                              mi.rcWork.left + (work_w - w) / 2, mi.rcWork.top + (work_h - h) / 2, w, h, nullptr, nullptr, instance, nullptr);
     if (!g_hwnd) return 1;
+    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
+    set_taskbar_identity(g_hwnd, self);
     const DWORD round = 2; // rounded corners and the system shadow on a frameless window (Windows 11)
     DwmSetWindowAttribute(g_hwnd, 33, &round, sizeof round);
     const BOOL dark = TRUE;
