@@ -99,4 +99,29 @@ int main() { return test::run({
         Run(g, 1, 60, 20);
         CHECK(g.On());
     }},
+    {"flow short but nothing moves by itself: each stop in a row waits twice as long, and a mover resets the wait", [] {
+        Governor g;
+        Run(g, 3, 90, 20);
+        CHECK(g.On());
+        for (int i = 0; i < 10; ++i) g.Step(90, 20, 0);
+        CHECK(!g.On() && g.Reason() == Why::NothingMoves && g.RestLeft() == 60 && g.NextStillRest() == 120);
+        Run(g, 60, 90, 20); // the wait; the picture is looked at afresh afterwards
+        Run(g, 3, 90, 20);
+        CHECK(g.On());
+        for (int i = 0; i < 10; ++i) g.Step(90, 20, 0);
+        CHECK(!g.On() && g.RestLeft() == 120 && g.StillStops() == 2);
+        Run(g, 120, 90, 20);
+        Run(g, 3, 90, 20);
+        CHECK(g.On());
+        g.Step(90, 20, 3); // something moves by itself now
+        CHECK(g.NextStillRest() == 60);
+        Governor h; // the wait never passes the longest rest
+        for (int round = 0; round < 8; ++round) {
+            for (int i = 0; i < 2000 && !h.On(); ++i) h.Step(90, 20);
+            CHECK(h.On());
+            for (int i = 0; i < 10; ++i) h.Step(90, 20, 0);
+            CHECK(!h.On() && h.RestLeft() <= 480);
+        }
+        CHECK(h.RestLeft() == 480);
+    }},
 }); }

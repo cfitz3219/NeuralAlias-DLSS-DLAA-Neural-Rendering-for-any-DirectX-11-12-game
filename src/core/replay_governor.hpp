@@ -12,7 +12,10 @@
 //   - it stops when the frame rate is at or under the floor for two seconds. After that it rests, and
 //     each such stop makes the rest longer, so a scene replay cannot afford is not tried over and over;
 //   - it stops when replay itself has found nothing moving by itself for ten seconds (a still scene under
-//     a moving camera is already described by the screen's motion), and looks again after a minute;
+//     a moving camera is already described by the screen's motion), and looks again after a minute.
+//     Each such stop in a row doubles that wait (up to the longest rest), so a scene whose flow is short
+//     but where nothing moves by itself (fog, water) is not switched on and off once a minute for ever.
+//     The wait returns to a minute as soon as replay finds something moving by itself;
 //   - a second without a flow measurement counts as "flow is not enough" (there is nothing else to
 //     describe things that move by themselves).
 #include <cstdint>
@@ -79,6 +82,7 @@ public:
             low_run_ = fps <= p_.fps_floor ? low_run_ + 1 : 0;
             const bool unmeasured_scout = quiet && movers < 0;
             still_run_ = movers == 0 || unmeasured_scout ? still_run_ + 1 : 0;
+            if (movers > 0) still_rest_ = 0; // something moves by itself here: the next still stop waits the first wait again
             if (low_run_ >= p_.fps_seconds) {
                 on_ = false; why_ = Why::FpsLow;
                 rest_left_ = rest_ ? rest_ : p_.first_rest;
@@ -89,7 +93,10 @@ public:
                 rest_ = 0; // replay ran without costing the floor: the next frame-rate stop rests the first rest again
             } else if (still_run_ >= p_.still_seconds) {
                 on_ = false; why_ = unmeasured_scout ? Why::ScoutInconclusive : Why::NothingMoves;
-                low_run_ = 0; rest_left_ = p_.still_rest;
+                low_run_ = 0;
+                rest_left_ = still_rest_ ? still_rest_ : p_.still_rest;
+                still_rest_ = rest_left_ * 2 > p_.longest_rest ? p_.longest_rest : rest_left_ * 2;
+                ++still_stops_;
             }
             if (!on_) still_run_ = 0;
         } else if (rest_left_) {
@@ -109,6 +116,8 @@ public:
     uint32_t RestLeft() const { return rest_left_; }
     uint32_t NextRest() const { return rest_ ? rest_ : p_.first_rest; }
     uint32_t FpsStops() const { return fps_stops_; }
+    uint32_t StillStops() const { return still_stops_; }
+    uint32_t NextStillRest() const { return still_rest_ ? still_rest_ : p_.still_rest; }
 
 private:
     Params p_;
@@ -116,6 +125,7 @@ private:
     bool on_ = false;
     Why why_ = Why::Starting;
     uint32_t short_run_ = 0, enough_run_ = 0, low_run_ = 0, still_run_ = 0, rest_left_ = 0, rest_ = 0, fps_stops_ = 0;
+    uint32_t still_rest_ = 0, still_stops_ = 0;
 };
 
 // DX11 may present through DX12. Count time on the active game presenter.
