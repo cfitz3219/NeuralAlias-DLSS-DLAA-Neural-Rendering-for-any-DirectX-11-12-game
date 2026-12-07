@@ -9,6 +9,10 @@
 
 #include <vulkan/vulkan.h>
 
+#if defined(_WIN32)
+#include <share.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -110,7 +114,7 @@ inline FILE* Open(const std::filesystem::path& p, const char* mode)
 {
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::strlen(mode));
-    return _wfopen(p.wstring().c_str(), wide_mode.c_str());
+    return _wfsopen(p.wstring().c_str(), wide_mode.c_str(), _SH_DENYWR);
 #else
     return std::fopen(p.string().c_str(), mode);
 #endif
