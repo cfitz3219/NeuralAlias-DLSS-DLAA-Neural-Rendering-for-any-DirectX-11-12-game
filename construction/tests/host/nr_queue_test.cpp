@@ -16,7 +16,12 @@ constexpr UINT W = 16, H = 12;
 test::Device d;
 bool fail_evaluate = false;
 uint32_t releases_a=0,releases_b=0,destroys_a=0,destroys_b=0,evals_b=0;
-struct Witness { unsigned reset = 0; test::ComPtr<ID3D12Resource> buffer; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; };
+struct Readback { test::ComPtr<ID3D12Resource> buffer; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; };
+struct Witness {
+    unsigned reset = 0;
+    float scale_x = 0, scale_y = 0;
+    Readback depth, motion;
+};
 std::vector<Witness> witnesses;
 std::vector<std::unique_ptr<test::List>> lists;
 std::vector<test::ComPtr<ID3D12Resource>> uploads;
@@ -31,6 +36,22 @@ int32_t __cdecl Create(void*, uint32_t feature, void*, void** out) {
 }
 int32_t __cdecl Release(void*) { ++releases_a; return NVSDK_NGX_Result_Success; }
 int32_t __cdecl ReleaseB(void*) { ++releases_b; return NVSDK_NGX_Result_Success; }
+Readback ReadGuide(ID3D12GraphicsCommandList* list, ID3D12Resource* resource) {
+    Readback result;
+    UINT64 total = 0;
+    const auto desc = resource->GetDesc();
+    d.device->GetCopyableFootprints(&desc, 0, 1, 0, &result.fp, nullptr, nullptr, &total);
+    result.buffer = test::CreateBuffer(d.device.Get(), total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto barrier = test::Transition(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = resource; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.pResource = result.buffer.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = result.fp;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    return result;
+}
 int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
     if (fail_evaluate) return static_cast<int32_t>(NVSDK_NGX_Result_Fail);
     auto* p = static_cast<const test::FakeParams*>(params);
@@ -40,22 +61,20 @@ int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
     CHECK(depth && color && out);
     Witness witness;
     p->Get("DLSSNR.Reset", &witness.reset);
-    UINT64 total = 0;
-    const auto desc = depth->GetDesc();
-    d.device->GetCopyableFootprints(&desc, 0, 1, 0, &witness.fp, nullptr, nullptr, &total);
-    witness.buffer = test::CreateBuffer(d.device.Get(), total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    witness.depth = ReadGuide(l, depth);
+    ID3D12Resource* motion = nullptr;
+    p->Get("DLSSNR.MVec", &motion);
+    p->Get("DLSSNR.MVecScaleX", &witness.scale_x);
+    p->Get("DLSSNR.MVecScaleY", &witness.scale_y);
+    if (motion && motion->GetDesc().Format == DXGI_FORMAT_R32G32_FLOAT)
+        witness.motion = ReadGuide(l, motion);
     D3D12_RESOURCE_BARRIER b[] = {
-        test::Transition(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         test::Transition(color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
         test::Transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)};
-    l->ResourceBarrier(3, b);
-    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
-    src.pResource = depth; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dst.pResource = witness.buffer.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = witness.fp;
-    l->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    l->ResourceBarrier(2, b);
     l->CopyResource(out, color); // a deterministic stand-in for the NR model
     for (auto& barrier : b) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    l->ResourceBarrier(3, b);
+    l->ResourceBarrier(2, b);
     witnesses.push_back(std::move(witness));
     return NVSDK_NGX_Result_Success;
 }
@@ -79,6 +98,12 @@ void Upload(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, float valu
         const auto encoded = static_cast<uint16_t>(std::lround(value * 65535.f));
         for (UINT y = 0; y < desc.Height; ++y) for (UINT x = 0; x < desc.Width; ++x)
             std::memcpy(static_cast<char*>(data) + y * fp.Footprint.RowPitch + x * sizeof(encoded), &encoded, sizeof(encoded));
+    }
+    if (desc.Format == DXGI_FORMAT_R32G32_FLOAT) {
+        for (UINT y = 0; y < desc.Height; ++y) for (UINT x = 0; x < desc.Width; ++x) {
+            const float vector[] = {static_cast<float>(x), -static_cast<float>(y)};
+            std::memcpy(static_cast<char*>(data) + y * fp.Footprint.RowPitch + x * sizeof(vector), vector, sizeof(vector));
+        }
     }
     upload->Unmap(0, nullptr);
     auto b = test::Transition(texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -107,7 +132,7 @@ int Input(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* moti
 }
 void CheckWitness(size_t index, float value) {
     CHECK(index < witnesses.size()); if (index >= witnesses.size()) return;
-    auto& w = witnesses[index]; void* data = nullptr;
+    auto& w = witnesses[index].depth; void* data = nullptr;
     CHECK(SUCCEEDED(w.buffer->Map(0, nullptr, &data)));
     bool good = true;
     for (UINT y = 0; y < w.fp.Footprint.Height; ++y) for (UINT x = 0; x < w.fp.Footprint.Width; ++x) {
@@ -139,6 +164,46 @@ int main(int argc, char** argv) {
         reinterpret_cast<void*>(Alloc), reinterpret_cast<void*>(Destroy), reinterpret_cast<void*>(Caps)};
     na::settings::Get().nr_enabled = 1; na::nr::SetRuntime(rt);
     auto present = [&](ID3D12CommandQueue* queue) { na::nr::OnPresent(queue, back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709); };
+    if (argc > 1 && std::strcmp(argv[1], "--display-motion") == 0) {
+        auto vectors = test::CreateTexture(d.device.Get(), W + 3, H + 2, DXGI_FORMAT_R32G32_FLOAT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE);
+        REQUIRE(vectors);
+        for (UINT i = 0; i < 3; ++i) {
+            test::List list;
+            REQUIRE(list.Create(d.device.Get()));
+            Upload(list.list.Get(), depth.Get(), .75f);
+            Upload(list.list.Get(), vectors.Get(), 0.f);
+            na::nr::EvalInputs in{};
+            in.depth = depth.Get(); in.motion = vectors.Get();
+            in.render_w = W / 2; in.render_h = H / 2; in.out_w = W; in.out_h = H;
+            in.depth_base_x = 2; in.depth_base_y = 1;
+            in.mv_low_res = 0; in.mv_base_x = i == 2 ? 4 : 3; in.mv_base_y = 2;
+            in.mv_scale_x = -3.5f; in.mv_scale_y = 2.25f;
+            na::nr::OnEvaluate(list.list.Get(), in);
+            REQUIRE(SUCCEEDED(list.list->Close()));
+            ID3D12CommandList* submitted[] = {list.list.Get()};
+            na::nr::Execute(output.Get(), 1, submitted, Forward);
+            present(output.Get()); Drain(output.Get());
+        }
+        REQUIRE(witnesses.size() == 1 && na::nr::GetStats().inputs_seen == 2);
+        CheckWitness(0, .75f);
+        const auto& w = witnesses.front();
+        CHECK(w.scale_x == -3.5f && w.scale_y == 2.25f);
+        REQUIRE(w.motion.buffer && w.motion.fp.Footprint.Width >= W && w.motion.fp.Footprint.Height >= H);
+        void* data = nullptr;
+        REQUIRE(SUCCEEDED(w.motion.buffer->Map(0, nullptr, &data)));
+        bool exact = true;
+        for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+            float vector[2];
+            std::memcpy(vector, static_cast<char*>(data) + y * w.motion.fp.Footprint.RowPitch + x * sizeof(vector), sizeof(vector));
+            exact &= vector[0] == static_cast<float>(x + 3) && vector[1] == -static_cast<float>(y + 2);
+        }
+        w.motion.buffer->Unmap(0, nullptr);
+        CHECK(exact);
+        na::nr::Shutdown();
+        REQUIRE(d.device->GetDeviceRemovedReason() == S_OK);
+        return test::finish("nr_display_motion_test");
+    }
     if (argc > 1 && std::strcmp(argv[1], "--game-frame") == 0) {
         using na::nr::FrameSource;
         auto show = [&](FrameSource source, uint64_t ordinal, bool hud_free = false) {
@@ -415,6 +480,8 @@ int main(int argc, char** argv) {
     auto small_motion = test::CreateTexture(d.device.Get(), W / 2, H / 2, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE);
     REQUIRE(Input(alternate.Get(), small_depth.Get(), small_motion.Get(), .3f) == 0); Drain(alternate.Get()); present(output.Get());
     Drain(alternate.Get()); Drain(output.Get()); CheckWitness(6, .3f);
+    REQUIRE(witnesses.size() == 7);
+    CHECK(witnesses[6].scale_x == 2.f && witnesses[6].scale_y == 2.f);
 
     // Even failure recovery must defer the pass until producer completion.
     fail_evaluate = true;

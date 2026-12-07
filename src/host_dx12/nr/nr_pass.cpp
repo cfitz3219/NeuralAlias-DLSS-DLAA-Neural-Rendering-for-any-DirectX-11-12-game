@@ -510,14 +510,15 @@ bool evaluate_locked(const Look& look)
     bool scaled = g.in_w != g.width || g.in_h != g.height;
     p->Set("DLSSNR.Color", g.color_in.Get());
     p->Set("DLSSNR.Depth", scaled ? g.depth_up.Get() : g.depth_copy.Get());
-    p->Set("DLSSNR.MVec", scaled ? g.motion_up.Get() : g.motion_copy.Get());
+    const bool scale_motion = scaled && g.last_in.mv_low_res;
+    p->Set("DLSSNR.MVec", scale_motion ? g.motion_up.Get() : g.motion_copy.Get());
     p->Set("DLSSNR.Output", g.nr_out.Get());
     p->Set("DLSSNR.Reset", g.reset_pending || g.last_in.reset ? 1u : 0u);
     p->Set("DLSSNR.DepthInverted", g.last_in.depth_inverted);
-    // Motion values are in normalised units; the scale carries pixels. When
-    // upsampled to display size the scale grows by the same ratio.
-    float sx = scaled ? static_cast<float>(g.width) / static_cast<float>(g.in_w) : 1.f;
-    float sy = scaled ? static_cast<float>(g.height) / static_cast<float>(g.in_h) : 1.f;
+    // NGX motion scale converts stored values into pixels of the motion grid.
+    // Convert render-grid pixels to display pixels only when resizing that grid.
+    float sx = scale_motion ? static_cast<float>(g.width) / static_cast<float>(g.in_w) : 1.f;
+    float sy = scale_motion ? static_cast<float>(g.height) / static_cast<float>(g.in_h) : 1.f;
     p->Set("DLSSNR.MVecScaleX", g.last_in.mv_scale_x * sx);
     p->Set("DLSSNR.MVecScaleY", g.last_in.mv_scale_y * sy);
     for (const char* k : {"Color", "Depth", "MVec", "Output"}) {
@@ -667,16 +668,15 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         latch(buf);
         return;
     }
-    // the team audit #4.1/#4.2: only the rendered region (subrect) is used, so
-    // padded allocations and dynamic resolution work. Motion vectors must be
-    // render-sized (MVLowRes) for the region to match the depth region.
+    // Depth and motion can have different grids and subrect origins.
     const uint32_t rw = in.render_w, rh = in.render_h;
+    const uint32_t mw = in.mv_low_res ? rw : in.out_w, mh = in.mv_low_res ? rh : in.out_h;
     const uint32_t dbx = in.depth_base_x == 0xFFFFFFFFu ? 0 : in.depth_base_x, dby = in.depth_base_y == 0xFFFFFFFFu ? 0 : in.depth_base_y;
     const uint32_t mbx = in.mv_base_x == 0xFFFFFFFFu ? 0 : in.mv_base_x, mby = in.mv_base_y == 0xFFFFFFFFu ? 0 : in.mv_base_y;
     const auto fits = [](const D3D12_RESOURCE_DESC& d, uint64_t bx, uint64_t by, uint64_t w, uint64_t h) {
         return w && h && bx + w <= d.Width && by + h <= d.Height;
     };
-    if (!rw || !rh || rw == 0xFFFFFFFFu || rh == 0xFFFFFFFFu || !in.mv_low_res || !fits(dd, dbx, dby, rw, rh) || !fits(md, mbx, mby, rw, rh)) {
+    if (!rw || !rh || rw == 0xFFFFFFFFu || rh == 0xFFFFFFFFu || !fits(dd, dbx, dby, rw, rh) || !fits(md, mbx, mby, mw, mh)) {
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -768,7 +768,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     }
     src.pResource = in.motion;
     dst.pResource = recording_motion.Get();
-    const D3D12_BOX mbox{mbx, mby, 0, mbx + rw, mby + rh, 1};
+    const D3D12_BOX mbox{mbx, mby, 0, mbx + mw, mby + mh, 1};
     list->CopyTextureRegion(&dst, 0, 0, 0, &src, &mbox);
     D3D12_RESOURCE_BARRIER post[4] = {
         transition(in.motion, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
@@ -948,13 +948,14 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     }
     D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
-    if (g.last_in.frame.source != FrameSource::External) {
-        if (g.last_in.out_w != w || g.last_in.out_h != h) {
-            g.reset_pending = true;
-            g.skipped.fetch_add(1);
-            set_reason("Neural Rendering is waiting for inputs matching the displayed size.");
-            return;
-        }
+    const bool owned_frame = g.last_in.frame.source != FrameSource::External;
+    if ((owned_frame || !g.last_in.mv_low_res) && (g.last_in.out_w != w || g.last_in.out_h != h)) {
+        g.reset_pending = true;
+        g.skipped.fetch_add(1);
+        set_reason("Neural Rendering is waiting for inputs matching the displayed size.");
+        return;
+    }
+    if (owned_frame) {
         if (g.last_evaluated_frame.source != game_frame.source ||
             game_frame.ordinal != g.last_evaluated_frame.ordinal + 1) g.reset_pending = true;
     }
@@ -993,9 +994,15 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     // feature. Replacing them requires the LAST submission, not just this slot.
     const bool work_changes = !g.color_in || g.width != w || g.height != h || g.hdr.load() != (hdr ? 1u : 0u) ||
         g.hdr_mode_used != shader_mode || g.feat_format != bb.Format || (g.feature && g.feat_model != st.nr_model.load());
-    const bool scaled_changes = scaled && (!g.depth_up || g.depth_up->GetDesc().Width != w || g.depth_up->GetDesc().Height != h ||
-        !g.motion_up || g.motion_up->GetDesc().Format != g.motion_format);
-    if ((work_changes || scaled_changes) && completed < g.fence_next - 1) {
+    const bool scale_motion = scaled && g.last_in.mv_low_res;
+    const auto needs_buffer = [&](ID3D12Resource* resource, DXGI_FORMAT format) {
+        if (!resource) return true;
+        const auto desc = resource->GetDesc();
+        return desc.Width != w || desc.Height != h || desc.Format != format;
+    };
+    const bool create_depth = scaled && needs_buffer(g.depth_up.Get(), DXGI_FORMAT_R32_FLOAT);
+    const bool create_motion = scale_motion && needs_buffer(g.motion_up.Get(), g.motion_format);
+    if ((work_changes || create_depth || create_motion) && completed < g.fence_next - 1) {
         g.reset_pending = true; g.active.store(0); g.skipped.fetch_add(1);
         set_reason("Neural Rendering is waiting for its previous picture size to finish.");
         return; // nonblocking: retry a later frame, keep every old resource alive
@@ -1024,14 +1031,12 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.hdr.store(hdr ? 1u : 0u, std::memory_order_release);
         g.hdr_mode_used = shader_mode;
     }
-    if (scaled && (!g.depth_up || g.depth_up->GetDesc().Width != w || g.depth_up->GetDesc().Height != h ||
-                   !g.motion_up || g.motion_up->GetDesc().Format != g.motion_format)) {
-        if (!uav_store_supported(DXGI_FORMAT_R32_FLOAT) || !uav_store_supported(g.motion_format) ||
-            !create_texture(w, h, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.depth_up) ||
-            !create_texture(w, h, g.motion_format, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion_up)) {
-            latch("Neural Rendering could not prepare the scaled-mode buffers on this graphics card.");
-            return;
-        }
+    if ((create_depth && (!uav_store_supported(DXGI_FORMAT_R32_FLOAT) ||
+         !create_texture(w, h, DXGI_FORMAT_R32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.depth_up))) ||
+        (create_motion && (!uav_store_supported(g.motion_format) ||
+         !create_texture(w, h, g.motion_format, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion_up)))) {
+        latch("Neural Rendering could not prepare the scaled-mode buffers on this graphics card.");
+        return;
     }
 
     f.depth = g.depth_copy;
@@ -1059,30 +1064,26 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
         uint32_t slot = g.frame_index * 16;
         Constants c{static_cast<float>(look.paper_white), w, h, shader_mode, g.in_w, g.in_h};
+        D3D12_RESOURCE_BARRIER restore_guides[2]{};
+        UINT guide_count = 0;
         if (scaled) {
-            // Phase 4: render-size depth/MV -> display size (nearest / bilinear).
-            write_srv(slot + 8, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
-            write_srv(slot + 9, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
-            write_srv(slot + 10, g.depth_copy.Get(), DXGI_FORMAT_R32_FLOAT);
-            write_uav(slot + 11, g.depth_up.Get(), DXGI_FORMAT_R32_FLOAT);
-            write_srv(slot + 12, g.motion_copy.Get(), g.motion_format);
-            write_srv(slot + 13, g.motion_copy.Get(), g.motion_format);
-            write_srv(slot + 14, g.motion_copy.Get(), g.motion_format);
-            write_uav(slot + 15, g.motion_up.Get(), g.motion_format);
             g.list->SetDescriptorHeaps(1, heaps);
             g.list->SetComputeRootSignature(g.root.Get());
             g.list->SetComputeRoot32BitConstants(1, kConstants, &c, 0);
-            g.list->SetPipelineState(g.pso_up_depth.Get());
-            g.list->SetComputeRootDescriptorTable(0, table_gpu(slot + 8));
-            g.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-            g.list->SetPipelineState(g.pso_up_motion.Get());
-            g.list->SetComputeRootDescriptorTable(0, table_gpu(slot + 12));
-            g.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-            D3D12_RESOURCE_BARRIER bu[4] = {
-                uav_barrier(g.depth_up.Get()), uav_barrier(g.motion_up.Get()),
-                transition(g.depth_up.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(g.motion_up.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-            g.list->ResourceBarrier(4, bu);
+            const auto upsample = [&](UINT table, ID3D12Resource* input, ID3D12Resource* output,
+                                      DXGI_FORMAT format, ID3D12PipelineState* shader) {
+                for (UINT i = 0; i < 3; ++i) write_srv(table + i, input, format);
+                write_uav(table + 3, output, format);
+                g.list->SetPipelineState(shader);
+                g.list->SetComputeRootDescriptorTable(0, table_gpu(table));
+                g.list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+                auto ready = transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                g.list->ResourceBarrier(1, &ready);
+                restore_guides[guide_count++] = transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            };
+            upsample(slot + 8, g.depth_copy.Get(), g.depth_up.Get(), DXGI_FORMAT_R32_FLOAT, g.pso_up_depth.Get());
+            if (scale_motion)
+                upsample(slot + 12, g.motion_copy.Get(), g.motion_up.Get(), g.motion_format, g.pso_up_motion.Get());
         }
         if (hdr) {
             // Pass 1: PQ back buffer -> SDR working image.
@@ -1119,12 +1120,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         if (!evaluate_locked(look)) {
             // Leave the back buffer presentable and give up this frame.
             g.reset_pending = true;
-            if (scaled) {
-                D3D12_RESOURCE_BARRIER restore[2] = {
-                    transition(g.depth_up.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    transition(g.motion_up.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-                g.list->ResourceBarrier(2, restore);
-            }
+            if (guide_count) g.list->ResourceBarrier(guide_count, restore_guides);
             D3D12_RESOURCE_BARRIER back = transition(backbuffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT);
             g.list->ResourceBarrier(1, &back);
             if (!(g.owned_recording ? g.owned->Close() : SUCCEEDED(g.list->Close()))) { latch("Neural Rendering could not restore its command buffer."); return; }
@@ -1133,12 +1129,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         }
         D3D12_RESOURCE_BARRIER nr_done = uav_barrier(g.nr_out.Get());
         g.list->ResourceBarrier(1, &nr_done);
-        if (scaled) {
-            D3D12_RESOURCE_BARRIER back_up[2] = {
-                transition(g.depth_up.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(g.motion_up.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-            g.list->ResourceBarrier(2, back_up);
-        }
+        if (guide_count) g.list->ResourceBarrier(guide_count, restore_guides);
         if (hdr) {
             // Pass 2: ratio on the original HDR -> PQ, then copy into the back buffer.
             D3D12_RESOURCE_BARRIER b3[1] = {
