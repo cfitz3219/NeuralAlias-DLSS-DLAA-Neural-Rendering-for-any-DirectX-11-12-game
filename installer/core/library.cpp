@@ -522,8 +522,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     else if ((f.dx12 && !build.dx12) || (!f.dx12 && !build.dx11))
         reason("block", "This build of NeuralAlias has no program for this kind of game.", "");
     else if (!f.anticheat.empty())
-        reason("cav", "This game has anti-cheat. Switch it off before you play.",
-               "This game includes anti-cheat. Where the game lets you switch it off, switch it off first. Do not use NeuralAlias in online games protected by anti-cheat.");
+        reason("cav", "Anti-cheat may flag NeuralAlias and put your account at risk.",
+               "Check the publisher's rules on graphics add-ons. Select Install only if you accept the risk of account restrictions.");
     else if (!known.note.empty())
         reason("cav", known.note, "");
     else if (known.verdict != "ok")
