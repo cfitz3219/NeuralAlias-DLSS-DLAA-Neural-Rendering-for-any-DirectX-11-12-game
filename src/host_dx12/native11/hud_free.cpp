@@ -659,13 +659,13 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         if (step == SplitSearch::Step::Show) { g.known_skip = g.split.skip; g.known_run = g.split.run; g.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g.cover.Feed(interface_px, total_px, frames)) return kCoverShow;
-    if (++g.researches <= 2) { // the layout changed under a settled split: look again before giving up
+    if (!g.cover.RecheckSplit(interface_px, total_px, frames))
+        return g.cover.clean_needed ? kCoverHold : kCoverShow;
+    if (g.split.HasLaterCopy() && g.researches < 2) {
+        ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
-        const uint32_t again = g.researches;
-        g.split.Start(g.split.run, 0, na::fglive::CoverLimit(.25f, screen_static));
-        g.researches = again;
+        g.split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
         return kCoverHold;
     }
     char what[160];

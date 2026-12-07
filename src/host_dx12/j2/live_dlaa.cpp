@@ -11119,11 +11119,13 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         if (step == SplitSearch::Step::Show) { g_live_hud.known_skip = split.skip; g_live_hud.known_run = split.run; g_live_hud.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g_live_hud.cover.Feed(interface_px, total_px, frames)) return kCoverShow;
-    if (++g_live_hud.researches <= 2) { // the layout changed under a settled split: look again before giving up
+    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames))
+        return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
+    if (split.HasLaterCopy() && g_live_hud.researches < 2) {
+        ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
-        split.Start(split.run, 0, na::fglive::CoverLimit(.25f, screen_static));
+        split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         return kCoverHold;
     }
