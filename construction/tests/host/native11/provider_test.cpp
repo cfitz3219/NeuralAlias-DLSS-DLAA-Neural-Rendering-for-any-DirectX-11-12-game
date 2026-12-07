@@ -2572,8 +2572,14 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
                "both fully lit surfaces reach one continuous DLAA history");
         expect(fixed.displayed_readers == 28, "the identical shader drawing into the undisplayed decoy never steers DLAA");
         expect(fixed.changed > 100 && fixed.reached*100 >= fixed.changed*98, "displayed reflection matches real NGX output on differentiated pixels");
-        expect(new_delta < 1 && new_delta < old_delta*.25, "stationary reflection stops alternating when the physical buffers swap");
-        expect(std::abs(new_delta - pinned.movement/pinned.comparisons) < .25, "swapping and pinned surfaces have the same residual flicker within a quarter of a display level");
+        // The stationary, single-buffer control includes the model's own temporal variation.
+        // Measure the extra variation caused by buffer rotation against that same runtime.
+        const double pinned_delta = pinned.movement / pinned.comparisons;
+        const double old_excess = old_delta - pinned_delta;
+        const double remaining_excess = new_delta - pinned_delta;
+        expect(old_excess > 1 && remaining_excess < 1 && remaining_excess < old_excess * .25,
+               "stationary reflection stops alternating when the physical buffers swap");
+        expect(std::abs(remaining_excess) < .25, "swapping and pinned surfaces have the same residual flicker within a quarter of a display level");
         // Measure the response using this model/runtime on a single physical
         // owner. Different NVIDIA runtimes can render the same change with
         // different contrast, even when both deliver the correct result.
