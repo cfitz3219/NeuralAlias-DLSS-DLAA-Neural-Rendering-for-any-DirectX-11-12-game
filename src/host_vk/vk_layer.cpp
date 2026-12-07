@@ -1378,7 +1378,7 @@ void OnRead(CbState& cs, VkImage img, VkImageLayout layout, uint32_t kind)
     tag = NonZero(cs.secondary ? (tag | kSecondaryTag) : (tag & ~kSecondaryTag));
     ReadNote note;
     note.tag = tag;
-    note.image = H(reinterpret_cast<uint64_t>(img));
+    note.image = H(img);
     note.reads = cs.color_reads;
     note.passes = cs.passes;
     note.kind = static_cast<uint8_t>(kind);
