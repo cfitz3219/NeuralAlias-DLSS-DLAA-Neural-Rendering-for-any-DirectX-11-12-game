@@ -21,6 +21,7 @@
 #include "game_frag_spv.h"
 #include "game_vert_spv.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -571,7 +572,8 @@ bool Init(Game& g)
 
 void Draws(Game& g, VkDescriptorSet set, uint32_t first, uint32_t count, const float color[4])
 {
-    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, color);
+    const float squares[4] = {color[0], color[1], color[2], 2.f}; // menu test: edges for the sharpening check
+    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, g_menu ? squares : color);
     for (uint32_t i = first; i < first + count; ++i) {
         const uint32_t off = 256 * i;
         vkCmdBindDescriptorSets(g.rec, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pl, 0, 1, &set, 1, &off);
@@ -978,6 +980,28 @@ void Click(Game& g, const Box& b)
     g_menu_test(2, 0, 0, nullptr, 0);
     Frame(g);
 }
+void ClickAt(Game& g, int x, int y)
+{
+    Box b;
+    b.x = x;
+    b.y = y;
+    Click(g, b);
+}
+// The scene as the tonemap read saw it, over one whole jitter cycle (16 frames): one number per
+// frame, sorted, so two cycles can be compared whatever frame each started on.
+std::vector<uint64_t> SceneCycle(Game& g)
+{
+    std::vector<uint64_t> out;
+    for (int i = 0; i < 16; ++i) {
+        Frame(g);
+        uint64_t hash = 1469598103934665603ull;
+        const size_t bytes = size_t(g.w) * g.h * 8;
+        for (size_t k = 0; k < bytes; ++k) hash = (hash ^ g.tone_rb.ptr[k]) * 1099511628211ull;
+        out.push_back(hash);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
 void Shot(Game& g, const std::string& path)
 {
     std::remove(path.c_str());
@@ -1021,7 +1045,7 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(power.found && power.grey == 0 && power.w > 10 && power.y > static_cast<int>(g.h) / 2, "the power switch is there, live, in the strip at the bottom");
     expect(dlaa.found && dlaa.grey == 0, "DLAA is live");
     expect(quality.grey == 1 && balanced.grey == 1 && performance.grey == 1, "Quality, Balanced and Performance are greyed out");
-    expect(sharp.grey == 1, "NeuralAlias Sharpening is greyed out");
+    expect(sharp.found && sharp.grey == 0, "NeuralAlias Sharpening is live");
     expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
     expect(neural.grey == 1, "Neural Rendering is greyed out");
     expect(!Where(".more", 1).found, "Loupe and Split screen are not in the menu until Ctrl+Delete+Home");
@@ -1051,6 +1075,47 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(Near(tone, 0.f, 0.25f, 1.f), "and the processed scene is back");
     expect(s.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get, across off and on");
 
+    // NeuralAlias Sharpening: the slider works while the game plays, as on DX11/DX12.
+    {
+        s = Stats();
+        expect(s.sharpness == 67 && s.sharpened >= 20, "sharpening starts at 67, the DX default, and runs on the DLAA picture");
+        ClickAt(g, sharp.x + 2, sharp.y + sharp.h / 2);
+        Settle(g);
+        s = Stats();
+        const uint64_t before = s.sharpened;
+        expect(s.sharpness == 0, "the slider's left end is 0");
+        const std::vector<uint64_t> at0 = SceneCycle(g);
+        expect(Stats().sharpened == before, "at 0 nothing is sharpened");
+        ClickAt(g, sharp.x + sharp.w - 12, sharp.y + sharp.h / 2);
+        Settle(g);
+        std::printf("menu: slider box %d,%d %dx%d; after the right-end click: %u\n", sharp.x, sharp.y, sharp.w, sharp.h, Stats().sharpness);
+        expect(Stats().sharpness == 100, "the slider's right end is 100");
+        const std::vector<uint64_t> at100 = SceneCycle(g);
+        expect(Stats().sharpened >= before + 16, "at 100 every frame is sharpened");
+        {
+            std::vector<uint64_t> colours;
+            for (size_t k = 0; k < size_t(g.w) * g.h; ++k) {
+                uint64_t v;
+                std::memcpy(&v, g.tone_rb.ptr + k * 8, 8);
+                if (std::find(colours.begin(), colours.end(), v) == colours.end() && colours.size() < 64) colours.push_back(v);
+            }
+            std::printf("menu: the scene holds %zu different colours at sharpening 100\n", colours.size());
+        }
+        expect(at0 != at100, "the picture at 100 differs from the picture at 0");
+        Shot(g, work + "/menu-sharp100.ppm");
+        ClickAt(g, sharp.x + 2, sharp.y + sharp.h / 2);
+        Settle(g);
+        expect(SceneCycle(g) == at0, "back at 0 the picture is exactly what it was at 0 before");
+        ClickAt(g, sharp.x + (sharp.w * 67) / 100, sharp.y + sharp.h / 2);
+        Settle(g);
+        std::printf("menu: sharpening back near the default: %u\n", Stats().sharpness);
+        std::ifstream cf(work + "/choices-menu.ini");
+        std::stringstream cs;
+        cs << cf.rdbuf();
+        expect(cs.str().find("sharpness=") != std::string::npos, "letting go of the slider saves the choice for the next run");
+        s = Stats();
+    }
+
     // Ctrl+Delete+Home: Loupe and Split screen appear (greyed out here), and go away again.
     g_menu_test(6, 0, 0, nullptr, 0);
     Settle(g);
@@ -1075,7 +1140,19 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     Click(g, more);
     Settle(g, 30);
     const Box dlss_model = Where("#dmseg", 1), fsr = Where("#upseg", 2), reflex = Where("#rfseg", 2), lod = Where("#lodbox"), close2 = Where(".closebtn");
-    expect(dlss_model.found && dlss_model.grey == 1 && fsr.grey == 1 && reflex.grey == 1 && lod.grey == 1, "under More: DLSS Model, FSR 3.1, Reflex and LOD Bias are greyed out");
+    expect(dlss_model.found && dlss_model.grey == 0, "under More: DLSS Model is live");
+    expect(fsr.grey == 1 && reflex.grey == 1 && lod.grey == 1, "under More: FSR 3.1, Reflex and LOD Bias are greyed out");
+    Click(g, Where("#dmseg", 3));
+    Settle(g);
+    {
+        std::ifstream cf(work + "/choices-menu.ini");
+        std::stringstream cs;
+        cs << cf.rdbuf();
+        std::printf("menu: saved choices:\n%s", cs.str().c_str());
+        expect(cs.str().find("dlss_model=1") != std::string::npos, "picking a DLSS model saves it");
+    }
+    Click(g, Where("#dmseg", 1));
+    Settle(g);
     expect(close2.found && close2.grey == 0 && close2.y < power.y, "Close Menu is on its card above the strip");
     Shot(g, work + "/menu-more.ppm");
     Click(g, close2);
@@ -1140,6 +1217,11 @@ int main(int argc, char** argv)
     }
     SetEnv("VK_ADD_LAYER_PATH", layer_dir);
     SetEnv("NEURALALIAS_VK_INI", ini);
+    {
+        const std::string choices = work + "/choices-" + mode + ".ini";
+        std::remove(choices.c_str());
+        SetEnv("NEURALALIAS_VK_CHOICES", choices);
+    }
 
     Game g;
     g_menu = mode == "menu";

@@ -6,6 +6,7 @@ set -e
 cd "$(dirname "$0")/../../src/host_vk/shaders"
 glslangValidator -V --target-env vulkan1.0 --vn kCameraMotionSpv -o camera_motion_spv.h camera_motion.comp
 glslangValidator -V --target-env vulkan1.0 --vn kCopyTestSpv -o copy_test_spv.h copy_test.comp
+glslangValidator -V --target-env vulkan1.0 --vn kSharpenSpv -o sharpen_spv.h sharpen.comp
 cd ../../../construction/tests/host_vk/shaders
 glslangValidator -V --target-env vulkan1.0 --vn kGameVertSpv -o game_vert_spv.h game.vert
 glslangValidator -V --target-env vulkan1.0 --vn kGameFragSpv -o game_frag_spv.h game.frag

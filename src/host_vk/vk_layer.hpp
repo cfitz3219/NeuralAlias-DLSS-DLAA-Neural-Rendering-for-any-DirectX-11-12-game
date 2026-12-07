@@ -46,6 +46,8 @@ struct NaVkStats {
     char reason[192];
     char log_path[260];
     uint64_t user_off;             // frames where the DLSS spot was found while the person had DLAA switched off (nothing recorded)
+    uint64_t sharpened;            // frames NeuralAlias Sharpening was recorded on
+    uint32_t sharpness;            // the slider, 0..100, as the last frame used it
 };
 
 // Copies the current stats; returns 1 when `out->size` matched.

@@ -433,14 +433,8 @@ void GreySegment(Rml::ElementDocument* d, const char* id)
 // rows the document makes and removes by itself come back without the classes.
 void GreyOut(Rml::ElementDocument* d)
 {
-    GreySegment(d, "dmseg"); // DLSS Model
     GreySegment(d, "fmseg"); // Frame Gen Model
     GreySegment(d, "nmseg"); // Neural Rendering model
-    if (Rml::Element* slider = d->GetElementById("sharp")) // NeuralAlias Sharpening: caption, slider and number
-        if (Rml::Element* line = slider->GetParentNode())
-            if (Rml::Element* box = line->GetParentNode()) {
-                if (!box->IsClassSet("vkna")) box->SetClass("vkna", true);
-            }
     Rml::ElementList found;
     d->GetElementsByClassName(found, "more"); // Loupe, Split screen ("More" itself stays)
     for (Rml::Element* e : found)
@@ -464,9 +458,10 @@ void FillSnapshot(State& s)
     n.level = 0;
     n.native_dlss = false;
     n.sharpness_offered = true;
-    n.sharpness = 0; // nothing is sharpened on Vulkan yet
+    n.sharpness = s.services.sharpness ? s.services.sharpness() : 0;
     n.dlss_model_offered = true;
-    n.dlss_model = s.services.dlss_preset == 12 ? 255 : static_cast<int>(s.services.dlss_preset);
+    n.dlss_model = s.services.dlss_model ? s.services.dlss_model() : 255;
+    n.jitter_r2 = s.services.jitter_r2 ? s.services.jitter_r2() : true;
     n.fg_offered = true;
     n.fg_can = false;
     n.fg_count = 0;
@@ -491,6 +486,27 @@ void ActEnabled(bool on)
     State& s = S();
     if (s.services.set_dlaa_on) s.services.set_dlaa_on(on);
     Say(s, "menu: the person switched DLAA %s", on ? "on" : "off");
+}
+void ActSharpness(int percent)
+{
+    State& s = S();
+    if (s.services.set_sharpness) s.services.set_sharpness(percent);
+}
+// A drag ended: the DX menu saves here, and so does this one.
+void ActCommit()
+{
+    State& s = S();
+    if (s.services.save) s.services.save();
+    Say(s, "menu: NeuralAlias Sharpening set to %d", s.services.sharpness ? s.services.sharpness() : 0);
+}
+// As the DX menu (glass_bridge.cpp, SetDlssModel): stored, saved, and DLSS is made again with it on the next frame.
+void ActDlssModel(int model)
+{
+    State& s = S();
+    const int v = model >= 10 && model <= 13 ? model : 255;
+    if (s.services.set_dlss_model) s.services.set_dlss_model(v);
+    if (s.services.save) s.services.save();
+    Say(s, "menu: DLSS Model set to %s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA)");
 }
 void SetOpen(State& s, bool open, const char* how);
 void ActClose() { SetOpen(S(), false, "Close Menu / Escape"); }
@@ -532,6 +548,9 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     na::glass::Actions actions{};
     actions.set_enabled = &ActEnabled;
     actions.close = &ActClose;
+    actions.set_sharpness = &ActSharpness;
+    actions.commit = &ActCommit;
+    actions.set_dlss_model = &ActDlssModel;
 
     if (s.just_opened) {
         // Whatever was held when the menu opened belongs to the game, not to the menu.

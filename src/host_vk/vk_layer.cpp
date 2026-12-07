@@ -39,6 +39,8 @@
 #include <cstdint>
 #include "host_vk/shaders/camera_motion_spv.h"
 #include "host_vk/shaders/copy_test_spv.h"
+#include "host_vk/shaders/sharpen_spv.h"
+#include "host_dx12/settings.hpp" // the sharpening slider's strength mapping, shared with DX11/DX12
 
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
@@ -238,6 +240,90 @@ void Log(const char* fmt, ...)
     va_end(ap);
     std::fputc('\n', g_log);
     std::fflush(g_log);
+}
+
+// ================================================================ the person's choices
+// What the Home menu changes. Every one is read where it is used, every frame: no restart for any
+// of them. They are kept per game program in a small file of the layer's own (never the ini the
+// installer wrote), and read back when the game starts.
+std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
+std::atomic<uint32_t> g_dlss_model{255}; // DLSS Model: 255 Automatic, 12 L, 13 M, 11 K, 10 J (as DX: j2_preset)
+std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
+std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
+std::atomic<int> g_lod_total_x100{0};    // LOD Bias as a total, in hundredths below zero (158 = -1.58); set from the ini at start
+
+// "Automatic" is L for DLAA and Quality, M below (DX: na::j2::PresetFor). Vulkan runs DLAA only.
+uint32_t DlssPresetNow()
+{
+    const uint32_t m = g_dlss_model.load(std::memory_order_relaxed);
+    return m >= 10 && m <= 13 ? m : 12u;
+}
+neural_alias::JitterSample JitterNow(uint32_t phase, uint32_t period)
+{
+    return g_jitter_r2.load(std::memory_order_relaxed) ? neural_alias::temporal_jitter_r2(phase, period) : neural_alias::temporal_jitter(phase, period);
+}
+
+std::filesystem::path ExePath()
+{
+#if defined(_WIN32)
+    wchar_t p[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    return std::filesystem::path(p);
+#else
+    std::error_code ec;
+    return std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
+}
+std::filesystem::path ChoicesPath()
+{
+    if (const std::string e = Env("NEURALALIAS_VK_CHOICES"); !e.empty()) return std::filesystem::u8path(e);
+    return StateDir() / "settings" / (ExePath().stem().u8string() + ".ini");
+}
+void LoadChoices()
+{
+    g_dlss_model.store(Cfg().preset == 12 ? 255u : Cfg().preset);
+    g_lod_total_x100.store(Cfg().jitter ? static_cast<int>(-Cfg().mip_bias * 100.f + 0.5f) : 0);
+    const std::filesystem::path path = ChoicesPath();
+    std::ifstream in(path);
+    if (!in) {
+        Log("choices: none saved yet for this game (%s); the menu starts from the defaults", path.u8string().c_str());
+        return;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = Trim(line.substr(0, eq));
+        const int v = std::atoi(line.c_str() + eq + 1);
+        if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
+        else if (k == "dlss_model") g_dlss_model.store(v >= 10 && v <= 13 ? static_cast<uint32_t>(v) : 255u);
+        else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
+        else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
+        else if (k == "lod_total_x100" && Cfg().jitter) g_lod_total_x100.store(std::clamp(v, 0, 300));
+    }
+    Log("choices: read from %s: sharpening %u, DLSS model %u, jitter %s, Reflex %d, LOD total -%.2f", path.u8string().c_str(), g_sharpness.load(),
+        g_dlss_model.load(), g_jitter_r2.load() ? "R2" : "Halton", g_reflex.load(), g_lod_total_x100.load() / 100.0);
+}
+// The menu's "commit": written whole to a new file, then put in place of the old one.
+void SaveChoices()
+{
+    const std::filesystem::path path = ChoicesPath();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::filesystem::path fresh = path;
+    fresh += ".new";
+    {
+        std::ofstream out(fresh, std::ios::trunc);
+        out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
+            << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
+            << g_reflex.load() << "\nlod_total_x100=" << g_lod_total_x100.load() << "\n";
+        if (!out) {
+            Log("choices: could not write %s; the choice holds for this run only", fresh.u8string().c_str());
+            return;
+        }
+    }
+    std::filesystem::rename(fresh, path, ec);
+    if (ec) Log("choices: could not put %s in place (%s); the choice holds for this run only", path.u8string().c_str(), ec.message().c_str());
 }
 
 // ================================================================ ids
@@ -763,6 +849,13 @@ struct Host {
     VkDescriptorSetLayout motion_dsl = VK_NULL_HANDLE, copy_dsl = VK_NULL_HANDLE;
     VkPipelineLayout motion_pl = VK_NULL_HANDLE, copy_pl = VK_NULL_HANDLE;
     VkPipeline motion_pipe = VK_NULL_HANDLE, copy_pipe = VK_NULL_HANDLE;
+    // NeuralAlias Sharpening. Its own switch: if it cannot be made, DLAA goes on without it and the log says why.
+    VkShaderModule sharp_sm = VK_NULL_HANDLE;
+    VkDescriptorSetLayout sharp_dsl = VK_NULL_HANDLE;
+    VkPipelineLayout sharp_pl = VK_NULL_HANDLE;
+    VkPipeline sharp_pipe = VK_NULL_HANDLE;
+    bool sharp_ok = false;
+    uint32_t sharp_logged = ~0u;
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkBuffer ring = VK_NULL_HANDLE;
@@ -772,18 +865,19 @@ struct Host {
     // per size/format
     uint32_t res_w = 0, res_h = 0;
     VkFormat res_color_format = VK_FORMAT_UNDEFINED;
-    OwnImage input, motion, output;
+    OwnImage input, motion, output, sharp;
     VkDescriptorSet copy_set = VK_NULL_HANDLE;
-    struct DepthSet { VkImageView view = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; };
+    struct DepthSet { VkImageView view = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE, sharp_set = VK_NULL_HANDLE; };
     std::unordered_map<uint64_t, DepthSet> depth_sets;
     bool resources_ok = false;
     // Resources of an old size: command buffers recorded (or still running) with
     // them may exist, so they are freed some frames later, never in place.
-    struct Retired { OwnImage input, motion, output; VkDescriptorSet copy_set = VK_NULL_HANDLE; std::vector<DepthSet> depth; uint64_t free_at = 0; };
+    struct Retired { OwnImage input, motion, output, sharp; VkDescriptorSet copy_set = VK_NULL_HANDLE; std::vector<DepthSet> depth; uint64_t free_at = 0; };
     std::vector<Retired> retired;
     // DLSS
     na::vk::VkDlss dlss;
     bool dlss_tried = false, dlss_ok = false;
+    uint32_t preset_used = 0;
     uint64_t menu_delivered = 0, menu_delivered_frame = 0; // for the menu's status word
     // log
     char last_logged_reason[192] = {};
@@ -925,15 +1019,39 @@ bool InitResources(Host& h)
         if (d.CreateSampler(dev, &ci, nullptr, &h.sampler) != VK_SUCCESS) return false;
     }
     {
-        VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64},
-                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64},
+        VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256},
+                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128},
                                          {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 64}};
         VkDescriptorPoolCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        ci.maxSets = 64;
+        ci.maxSets = 128;
         ci.poolSizeCount = 3;
         ci.pPoolSizes = sizes;
         if (d.CreateDescriptorPool(dev, &ci, nullptr, &h.pool) != VK_SUCCESS) return false;
+    }
+    {
+        // NeuralAlias Sharpening: the picture after DLSS, the scene depth, and the sharpened picture.
+        VkDescriptorSetLayoutBinding b[3] = {
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 3;
+        li.pBindings = b;
+        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48};
+        VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pi.setLayoutCount = 1;
+        pi.pSetLayouts = &h.sharp_dsl;
+        pi.pushConstantRangeCount = 1;
+        pi.pPushConstantRanges = &pc;
+        const char* why = nullptr;
+        if (dd.props.limits.maxPushConstantsSize < 48) why = "this GPU takes fewer than 48 bytes of push constants";
+        else if (!module(kSharpenSpv, sizeof(kSharpenSpv), &h.sharp_sm)) why = "its shader was refused";
+        else if (d.CreateDescriptorSetLayout(dev, &li, nullptr, &h.sharp_dsl) != VK_SUCCESS || d.CreatePipelineLayout(dev, &pi, nullptr, &h.sharp_pl) != VK_SUCCESS)
+            why = "its layouts could not be made";
+        else if (!pipeline(h.sharp_sm, h.sharp_pl, &h.sharp_pipe)) why = "its compute pipeline could not be made";
+        h.sharp_ok = !why;
+        if (why) Log("sharpening: off for this run, %s. DLAA is not affected.", why);
     }
     {
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -967,12 +1085,14 @@ void FreeRetired(Host& h, Host::Retired& r)
     DeviceData& dd = *h.dev;
     for (auto& ds : r.depth) {
         if (ds.set) dd.d.FreeDescriptorSets(dd.device, h.pool, 1, &ds.set);
+        if (ds.sharp_set) dd.d.FreeDescriptorSets(dd.device, h.pool, 1, &ds.sharp_set);
         if (ds.view) dd.d.DestroyImageView(dd.device, ds.view, nullptr);
     }
     if (r.copy_set) dd.d.FreeDescriptorSets(dd.device, h.pool, 1, &r.copy_set);
     FreeImage(dd, &r.input);
     FreeImage(dd, &r.motion);
     FreeImage(dd, &r.output);
+    FreeImage(dd, &r.sharp);
 }
 
 // Frees retired resources whose time has come (all of them when `all`, only once the device is idle).
@@ -995,13 +1115,14 @@ void FreeSizedResources(Host& h)
     r.input = h.input;
     r.motion = h.motion;
     r.output = h.output;
+    r.sharp = h.sharp;
     r.copy_set = h.copy_set;
     for (auto& kv : h.depth_sets) r.depth.push_back(kv.second);
     r.free_at = h.frame + kRetireFrames;
     if (r.input.image || r.motion.image || r.output.image || r.copy_set || !r.depth.empty()) h.retired.push_back(std::move(r));
     h.depth_sets.clear();
     h.copy_set = VK_NULL_HANDLE;
-    h.input = h.motion = h.output = OwnImage{};
+    h.input = h.motion = h.output = h.sharp = OwnImage{};
     h.resources_ok = false;
     h.res_w = h.res_h = 0;
     h.res_color_format = VK_FORMAT_UNDEFINED;
@@ -1032,6 +1153,10 @@ bool EnsureSizedResources(Host& h, uint32_t w, uint32_t hgt, VkFormat color_form
         FreeSizedResources(h);
         h.SetReason("Could not create the layer's images for this size.");
         return false;
+    }
+    if (h.sharp_ok && !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, rw, &h.sharp)) {
+        h.sharp = OwnImage{};
+        Log("sharpening: no room for its picture at %ux%u; this size goes unsharpened. DLAA is not affected.", w, hgt);
     }
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = h.pool;
@@ -1084,6 +1209,17 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
     w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds.set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mout, nullptr, nullptr};
     w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds.set, 2, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &ub, nullptr};
     dd.d.UpdateDescriptorSets(dd.device, 3, w, 0, nullptr);
+    if (h.sharp_ok && h.sharp.image) {
+        ai.pSetLayouts = &h.sharp_dsl;
+        if (dd.d.AllocateDescriptorSets(dd.device, &ai, &ds.sharp_set) == VK_SUCCESS) {
+            VkDescriptorImageInfo cin{h.sampler, h.output.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkDescriptorImageInfo sout{VK_NULL_HANDLE, h.sharp.view, VK_IMAGE_LAYOUT_GENERAL};
+            w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds.sharp_set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cin, nullptr, nullptr};
+            w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds.sharp_set, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &din, nullptr, nullptr};
+            w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds.sharp_set, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sout, nullptr, nullptr};
+            dd.d.UpdateDescriptorSets(dd.device, 3, w, 0, nullptr);
+        } else ds.sharp_set = VK_NULL_HANDLE;
+    }
     h.depth_sets[H(depth)] = ds;
     return ds.set;
 }
@@ -1192,7 +1328,7 @@ Slot NextSlot(Host& h, bool y_down)
     s.w = sel.color_info.width;
     s.h = sel.color_info.height;
     s.y_down = y_down;
-    const auto js = neural_alias::temporal_jitter(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
+    const auto js = JitterNow(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
     s.jx = js.x_pixels;
     s.jy = js.y_pixels;
     s.jittered = true;
@@ -1369,7 +1505,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     slot.off = off;
     const bool jitter = !off && Cfg().jitter && h.camera_known && CameraWritable(h);
     if (jitter) {
-        const auto js = neural_alias::temporal_jitter(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
+        const auto js = JitterNow(static_cast<uint32_t>(h.insert_counter), Cfg().jitter_phases);
         slot.jx = js.x_pixels;
         slot.jy = js.y_pixels;
         slot.jittered = true;
@@ -1436,7 +1572,12 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         rec.render_w = rec.output_w = w;
         rec.render_h = rec.output_h = hh;
         rec.mode = static_cast<uint32_t>(na::bridge::Mode::DLAA);
-        rec.preset = Cfg().preset;
+        rec.preset = DlssPresetNow();
+        if (h.preset_used != rec.preset) { // a new model starts without the old one's history
+            if (h.preset_used) Log("dlss: model changed to preset %u; DLSS is made again with it on this frame, no restart", rec.preset);
+            h.preset_used = rec.preset;
+            h.reset_pending = true;
+        }
         rec.jitter_x = static_cast<float>(slot.jx);
         rec.jitter_y = static_cast<float>(slot.jy);
         rec.flags = na::bridge::kCameraMotion | na::bridge::kAutoExposure;
@@ -1456,18 +1597,61 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     h.reset_pending = false;
 
+    // NeuralAlias Sharpening, on the picture DLSS made: the DX11/DX12 pass with the same numbers
+    // (live_dlaa.cpp, sharpen_dispatch). The slider is read here, every frame: no restart.
+    VkImage result = h.output.image;
+    const uint32_t percent = (std::min)(g_sharpness.load(std::memory_order_relaxed), 100u);
+    const uint32_t strength = na::settings::SharpenStrength(percent);
+    const VkDescriptorSet sharp_set = h.depth_sets[H(depth)].sharp_set;
+    const bool sharpen = ok && strength && h.sharp_ok && h.sharp.image && sharp_set && Cfg().copy_test != 3; // 3: a test reads raw motion values
+    if (h.sharp_logged != percent) {
+        h.sharp_logged = percent;
+        Log("sharpening: slider %u (strength %u of %u)%s", percent, strength, na::settings::kMaxSharpenStrength,
+            sharpen ? "" : !strength ? ": nothing is sharpened at 0" : !ok ? ": waits for DLSS" : ": cannot run here (see the earlier sharpening line)");
+    }
+    if (sharpen) {
+        const uint32_t pcnt = (std::min)(strength, na::settings::kMaxSharpenStrength);
+        const float halo_opening = pcnt > 100 ? static_cast<float>(pcnt - 100) / 100.0f : 0.0f;
+        const float color_strength = static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
+        const auto detail_strength = na::settings::ClarityDetailStrength(pcnt);
+        const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
+        const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
+        const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxSharpenStrength;
+        // The picture goes back into the game's own format: a format that holds 0..1 keeps the pass inside it.
+        const bool unorm = !IsFloatFormat(cfmt);
+        float max_output = 65504.0f; // the sharpened picture is RGBA16F
+        if (cfmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) max_output = 64512.0f;
+        uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, w, hh, 0, unorm ? 1u : 0u, 0, 0};
+        std::memcpy(&constants[0], &max_output, sizeof(max_output));
+        std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
+        std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
+        std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
+        std::memcpy(&constants[11], &wide_strength, sizeof(wide_strength));
+        Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+        Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
+        Flush(d, cs.cb, &bs);
+        d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.sharp_pipe);
+        d.CmdBindDescriptorSets(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.sharp_pl, 0, 1, &sharp_set, 0, nullptr);
+        d.CmdPushConstants(cs.cb, h.sharp_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
+        d.CmdDispatch(cs.cb, (w + 15) / 16, (hh + 15) / 16, 1);
+        result = h.sharp.image;
+        ++h.stats.sharpened;
+    }
+    h.stats.sharpness = percent;
+
     // Write back (only when DLSS recorded), then restore the game's layouts.
-    Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    if (!sharpen) Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    else Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
     if (ok) {
         if (cfmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
-            d.CmdCopyImage(cs.cb, h.output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            d.CmdCopyImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
         } else {
             VkImageBlit bl{};
             bl.srcSubresource = bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             bl.srcOffsets[1] = bl.dstOffsets[1] = {static_cast<int32_t>(w), static_cast<int32_t>(hh), 1};
-            d.CmdBlitImage(cs.cb, h.output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+            d.CmdBlitImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                            VK_FILTER_NEAREST);
         }
     } else {
@@ -3320,6 +3504,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance_h(const VkInstanceCreateInfo* ci, 
         Log("NeuralAlias Vulkan layer: on (%s), pid %u, jitter=%d mip_bias=%.2f preset=%u copy_test=%u, DLSS %s", Cfg().ini_path.u8string().c_str(), Pid(),
             Cfg().jitter ? 1 : 0, Cfg().mip_bias, Cfg().preset, Cfg().copy_test, na::vk::VkDlss::BuiltWithDlss() ? "built in" : "not in this build");
         if (!keep.empty()) Log("instance: added %zu extension(s) DLSS needs", keep.size());
+        static std::once_flag choices;
+        std::call_once(choices, LoadChoices);
     }
     std::unique_lock<std::shared_mutex> l(g_tables_mu);
     g_instances[Key(*out)] = std::move(inst);
@@ -3418,8 +3604,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         sv.dlaa_on = [] { return g_user_on.load(std::memory_order_relaxed); };
         sv.set_dlaa_on = [](bool on) { g_user_on.store(on, std::memory_order_relaxed); };
         sv.picture = [] { return g_menu_picture.load(std::memory_order_relaxed); };
+        sv.sharpness = [] { return static_cast<int>(g_sharpness.load(std::memory_order_relaxed)); };
+        sv.set_sharpness = [](int percent) { g_sharpness.store(static_cast<uint32_t>(std::clamp(percent, 0, 100)), std::memory_order_relaxed); };
+        sv.save = &SaveChoices;
+        sv.dlss_model = [] { return static_cast<int>(g_dlss_model.load(std::memory_order_relaxed)); };
+        sv.set_dlss_model = [](int model) { g_dlss_model.store(model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : 255u, std::memory_order_relaxed); };
+        sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };
+        sv.set_jitter_r2 = [](bool r2) { g_jitter_r2.store(r2 ? 1u : 0u, std::memory_order_relaxed); };
         sv.lod_bias = Cfg().jitter ? Cfg().mip_bias : 0.f;
-        sv.dlss_preset = Cfg().preset;
         na::vkmenu::Configure(sv);
         na::vkmenu::Api api;
         const VkDevice made_device = *out;
@@ -3459,6 +3651,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         if (h->sampler) d.DestroySampler(device, h->sampler, nullptr);
         if (h->motion_pipe) d.DestroyPipeline(device, h->motion_pipe, nullptr);
         if (h->copy_pipe) d.DestroyPipeline(device, h->copy_pipe, nullptr);
+        if (h->sharp_pipe) d.DestroyPipeline(device, h->sharp_pipe, nullptr);
+        if (h->sharp_pl) d.DestroyPipelineLayout(device, h->sharp_pl, nullptr);
+        if (h->sharp_dsl) d.DestroyDescriptorSetLayout(device, h->sharp_dsl, nullptr);
+        if (h->sharp_sm) d.DestroyShaderModule(device, h->sharp_sm, nullptr);
         if (h->motion_pl) d.DestroyPipelineLayout(device, h->motion_pl, nullptr);
         if (h->copy_pl) d.DestroyPipelineLayout(device, h->copy_pl, nullptr);
         if (h->motion_dsl) d.DestroyDescriptorSetLayout(device, h->motion_dsl, nullptr);

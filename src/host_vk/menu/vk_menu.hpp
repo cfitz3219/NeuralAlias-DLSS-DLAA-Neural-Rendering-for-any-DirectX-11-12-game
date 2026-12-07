@@ -22,8 +22,14 @@ struct Services {
     bool (*dlaa_on)() = nullptr;             // the person's switch
     void (*set_dlaa_on)(bool on) = nullptr;
     int (*picture)() = nullptr;              // 0 nothing yet, 1 preparing, 2 DLAA is on the picture, 3 failed to start
+    int (*sharpness)() = nullptr;            // NeuralAlias Sharpening, 0..100
+    void (*set_sharpness)(int percent) = nullptr; // live, while the slider is dragged
+    void (*save)() = nullptr;                // a choice was made (or a drag ended): keep it for the next run
     float lod_bias = 0;                      // what the layer adds to the game's textures (shown, not changeable here)
-    uint32_t dlss_preset = 12;
+    int (*dlss_model)() = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
+    void (*set_dlss_model)(int model) = nullptr;
+    bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
+    void (*set_jitter_r2)(bool r2) = nullptr;
 };
 void Configure(const Services& services);
 
