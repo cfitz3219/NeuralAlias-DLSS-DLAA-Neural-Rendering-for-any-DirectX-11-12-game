@@ -39,6 +39,7 @@ struct Game
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> pixel[2];
     UINT64 nativeInvocations = 0;
+    double nativeRasterUs = 0;
 };
 
 int BorderTaps(ID3D11Device* device, ID3D11DeviceContext* context)
@@ -130,7 +131,7 @@ int CreateGame(ID3D11Device *dev, Game &g)
 }
 
 int DrawWorld(ID3D11Device *dev, ID3D11DeviceContext *ctx, const Game &g, UINT frame, UINT w, UINT h,
-              ID3D11RenderTargetView *target, ID3D11DepthStencilView *z, UINT64 &calls)
+              ID3D11RenderTargetView *target, ID3D11DepthStencilView *z, UINT64 &calls, double &rasterUs)
 {
     const D3D11_VIEWPORT full{0, 0, float(outW), float(outH), 0, 1}, reduced{0, 0, float(w), float(h), 0, 1};
     ctx->OMSetRenderTargets(1, g.target.GetAddressOf(), g.depthView.Get());
@@ -144,9 +145,18 @@ int DrawWorld(ID3D11Device *dev, ID3D11DeviceContext *ctx, const Game &g, UINT f
     D3D11_QUERY_DESC desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
     ComPtr<ID3D11Query> query;
     REQUIRE(SUCCEEDED(dev->CreateQuery(&desc, &query)));
+    const D3D11_QUERY_DESC stamp{D3D11_QUERY_TIMESTAMP, 0}, frequency{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    ComPtr<ID3D11Query> begin, end, clock;
+    REQUIRE(SUCCEEDED(dev->CreateQuery(&stamp, &begin)));
+    REQUIRE(SUCCEEDED(dev->CreateQuery(&stamp, &end)));
+    REQUIRE(SUCCEEDED(dev->CreateQuery(&frequency, &clock)));
+    ctx->Begin(clock.Get());
+    ctx->End(begin.Get());
     ctx->Begin(query.Get());
     ctx->Draw(3, 0);
     ctx->End(query.Get());
+    ctx->End(end.Get());
+    ctx->End(clock.Get());
     ctx->OMSetRenderTargets(1, g.target.GetAddressOf(), g.depthView.Get());
     ctx->RSSetViewports(1, &full);
     ctx->Flush();
@@ -158,6 +168,15 @@ int DrawWorld(ID3D11Device *dev, ID3D11DeviceContext *ctx, const Game &g, UINT f
     REQUIRE(hr == S_OK);
     calls = stats.PSInvocations;
     REQUIRE(calls >= UINT64(w) * h);
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT timing{};
+    do { hr = ctx->GetData(clock.Get(), &timing, sizeof(timing), 0); if (hr == S_FALSE) Sleep(1); }
+    while (hr == S_FALSE && GetTickCount64() < deadline);
+    UINT64 start = 0, stop = 0;
+    rasterUs = 0;
+    if (hr == S_OK && !timing.Disjoint && timing.Frequency &&
+        ctx->GetData(begin.Get(), &start, sizeof(start), 0) == S_OK &&
+        ctx->GetData(end.Get(), &stop, sizeof(stop), 0) == S_OK && stop >= start)
+        rasterUs = 1000000.0 * double(stop - start) / double(timing.Frequency);
     return 0;
 }
 
@@ -282,7 +301,10 @@ int Exercise(test::Device &d, ID3D11Device *native, ID3D11DeviceContext *ctx, co
     for (UINT frame = 0; frame < 2; ++frame)
     {
         UINT64 calls = 0;
-        REQUIRE(DrawWorld(native, ctx, game, frame, w, h, worldTarget.Get(), worldDepthView.Get(), calls) == 0);
+        double rasterUs = 0;
+        REQUIRE(DrawWorld(native, ctx, game, frame, w, h, worldTarget.Get(), worldDepthView.Get(), calls, rasterUs) == 0);
+        std::printf("Raster GPU time %.1f us at %ux%u (native control %.1f us)\n",
+                    rasterUs, w, h, game.nativeRasterUs);
         const double observed = double(calls) / game.nativeInvocations;
         const double expected = double(w) * h / (double(outW) * outH);
         REQUIRE(std::abs(observed - expected) < 0.02);
@@ -418,7 +440,7 @@ int wmain(int argc, wchar_t **argv)
     Game game;
     REQUIRE(CreateGame(native.Get(), game) == 0);
     REQUIRE(DrawWorld(native.Get(), ctx.Get(), game, 0, outW, outH, game.target.Get(), game.depthView.Get(),
-                      game.nativeInvocations) == 0);
+                      game.nativeInvocations, game.nativeRasterUs) == 0);
     std::printf("Native world baseline: %llu PS invocations\n",
                 static_cast<unsigned long long>(game.nativeInvocations));
     for (const auto mode : {na::dlss::Quality::MaxQuality, na::dlss::Quality::Balanced,
