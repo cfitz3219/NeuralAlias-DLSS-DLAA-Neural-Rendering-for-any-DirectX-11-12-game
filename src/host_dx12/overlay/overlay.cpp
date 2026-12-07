@@ -760,6 +760,8 @@ void remove_input_hooks()
 inline BOOL real_get_cursor_pos(LPPOINT p) { return g_orig_get_cursor_pos ? g_orig_get_cursor_pos(p) : GetCursorPos(p); }
 inline HCURSOR real_set_cursor(HCURSOR c) { return g_orig_set_cursor ? g_orig_set_cursor(c) : SetCursor(c); }
 inline SHORT real_get_async_key_state(int vk) { return g_orig_get_async_key_state ? g_orig_get_async_key_state(vk) : GetAsyncKeyState(vk); }
+// The open menu makes keys read as not pressed for the game; our own key combinations read the real state.
+inline SHORT real_get_key_state(int vk) { return g_orig_get_key_state ? g_orig_get_key_state(vk) : GetKeyState(vk); }
 inline UINT real_get_raw_input_data(HRAWINPUT h, UINT cmd, LPVOID d, PUINT s, UINT hs)
 {
     return g_orig_get_raw_input_data ? g_orig_get_raw_input_data(h, cmd, d, s, hs) : GetRawInputData(h, cmd, d, s, hs);
@@ -2597,7 +2599,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     na::latency::pcl::Message(msg, wp);
     if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))
-        && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_DELETE) & 0x8000)) {
+        && (real_get_key_state(VK_CONTROL) & 0x8000) && (real_get_key_state(VK_DELETE) & 0x8000)) {
         // Ctrl+Delete held, Home pressed: show or put away the picture tools. The menu stays as it is.
         const bool revealed = !g_lens_revealed.load(std::memory_order_relaxed);
         g_lens_revealed.store(revealed, std::memory_order_release);
