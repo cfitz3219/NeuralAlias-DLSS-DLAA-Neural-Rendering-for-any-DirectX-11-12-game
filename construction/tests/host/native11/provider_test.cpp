@@ -5009,8 +5009,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     }
     expect(evaluations == delivered_with_no_camera + 4,
            "with the camera switched off DLAA delivers every frame");
-    expect(g_seen.last.camera_known,
-           "with the camera switched off the scene still reports the camera it found");
+    // The provider does not look for a camera at all while the setting is off (CameraUse::Off,
+    // provider.cpp): the frame is handed over without one. The older form of this check expected a
+    // camera here and has failed since that rule came in.
+    expect(!g_seen.last.camera_known,
+           "with the camera switched off no camera is searched for or handed over");
     expect(std::strstr(measured_ao, "motion measured, no camera") != nullptr,
            "with the camera switched off the status says motion is measured from the picture");
     effect_options.j2_camera.store(prior_camera);
