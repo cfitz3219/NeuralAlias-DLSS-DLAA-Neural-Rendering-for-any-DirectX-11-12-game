@@ -154,8 +154,9 @@ struct Shot {
 struct State {
     std::mutex mu;
     Services services{};
-    Api api{};
+    Api api{};               // the device the menu is for: the one that presents
     bool have_api = false;
+    std::vector<Api> devices; // every live device the layer is on
     std::vector<Target> targets;
 
     // The running menu (made on first use, for one queue family and one picture format).
@@ -673,16 +674,15 @@ void DeviceCreated(const Api& api)
 {
     State& s = S();
     std::lock_guard<std::mutex> l(s.mu);
-    if (s.have_api) return; // the first device is the one the menu is for until it goes away
-    s.api = api;
-    s.have_api = true;
-    s.start_failed = false;
+    s.devices.push_back(api);
 }
 
 void DeviceDestroyed(VkDevice device)
 {
     State& s = S();
     std::lock_guard<std::mutex> l(s.mu);
+    for (size_t i = 0; i < s.devices.size(); ++i)
+        if (s.devices[i].device == device) { s.devices.erase(s.devices.begin() + static_cast<std::ptrdiff_t>(i)); break; }
     if (!s.have_api || s.api.device != device) return;
     if (s.open) SetOpen(s, false, "the game closed its device");
     Stop(s);
@@ -696,6 +696,11 @@ void SwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, const VkSwapcha
 {
     State& s = S();
     std::lock_guard<std::mutex> l(s.mu);
+    if (!s.have_api) {
+        // The menu belongs to the device that makes a swap chain (a game may make others first).
+        for (const Api& a : s.devices)
+            if (a.device == device) { s.api = a; s.have_api = true; s.start_failed = false; }
+    }
     if (!s.have_api || s.api.device != device) return;
     Target t;
     t.device = device;
@@ -748,6 +753,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     for (Target& t : s.targets)
         if (t.swapchain == present.pSwapchains[0]) target = &t;
     if (!target) { Why(s, "the picture being shown belongs to a swap chain the layer did not see being made"); return false; }
+    if (queue_family == ~0u) { Why(s, "the queue the game presents on was fetched in a way the layer did not see"); return false; }
     if (!queue_draws) { Why(s, "the queue the game presents on cannot draw"); return false; }
     if (!s.api.Complete()) { Why(s, "this device lacks a Vulkan function the menu needs"); return false; }
 

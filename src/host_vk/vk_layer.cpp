@@ -3255,7 +3255,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR_h(VkQueue q, const VkPresentInfoK
             }
         }
         VkSemaphore menu_done = VK_NULL_HANDLE;
-        if (family != ~0u && na::vkmenu::Present(dd->device, q, family, draws, *pi, &menu_done)) {
+        if (na::vkmenu::Present(dd->device, q, family, draws, *pi, &menu_done)) {
             VkPresentInfoKHR with_menu = *pi;
             with_menu.waitSemaphoreCount = 1;
             with_menu.pWaitSemaphores = &menu_done;

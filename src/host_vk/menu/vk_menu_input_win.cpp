@@ -414,7 +414,8 @@ void Poll(bool menu_open, Frame& out)
     if (!hwnd || !IsWindow(hwnd)) return;
     out.have_window = true;
     t_own_read = true;
-    const bool focused = GetForegroundWindow() == hwnd;
+    // The picture's window may sit inside the game's top window: the one in front is its root.
+    const bool focused = GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT);
     // Home opens and closes; only while the game is the window in front.
     const bool home = focused && (RealAsync(VK_HOME) & 0x8000) != 0;
     out.toggle = home && !g_home_was_down;

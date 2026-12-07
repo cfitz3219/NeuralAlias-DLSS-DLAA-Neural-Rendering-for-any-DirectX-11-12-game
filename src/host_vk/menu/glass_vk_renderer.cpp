@@ -969,7 +969,9 @@ Rml::TextureHandle Renderer::LoadTexture(Rml::Vector2i& texture_dimensions, cons
     std::vector<uint8_t> rgba;
     int width = 0, height = 0;
     if (!na::glass::GenerateImage(source.c_str(), rgba, width, height)) {
-        Rml::Log::Message(Rml::Log::LT_WARNING, "The menu asked for a picture this build does not make: '%s'.", source.c_str());
+        char name[96]; // copied out: one GCC version reads a null string into a "%s" given c_str() here
+        name[source.copy(name, sizeof name - 1)] = 0;
+        Rml::Log::Message(Rml::Log::LT_WARNING, "The menu asked for a picture this build does not make: '%s'.", name);
         return {};
     }
     texture_dimensions = {width, height};
