@@ -20,6 +20,7 @@ The 5 s status samples stay. These additions sit next to them in the same per-pr
 | `swapchain` | every swap chain change | size, format, buffers, swap effect, flags, windowed, client size, refresh |
 | `identity` | first frame | API, exe, pid, ms from process start to first frame, adapter, vendor/device id, VRAM |
 | `gpu_services` | reason text or error count changes | reason / errors |
+| `stall` | a game thread was held inside NeuralAlias for 250 ms or more (`state=returned`), or has not come back after 2 s (`state=still_inside`, written by another thread) | where (present/submit), how long, the named step that took the time |
 | `camera_cut` | the camera history is reset | why (no_history/gap/translation/rotation/fov/origin/restart_*), value, held, from_j1; `fov` = a zoom such as a scope |
 | `virtual_screen` | the screen the game is told about changes (scale, monitor or window origin); every game move/resize of its own window; every ResizeTarget mapped back | game and physical size, scale, monitor real->virtual, origin, primary, device; `window_pos game=... physical=... clamped=`; `resize_target game= physical=` |
 | `swapchain set_fullscreen` | the game (or anyone) switches DXGI fullscreen | want, target, hr, state after, caller game/other, advertised size |

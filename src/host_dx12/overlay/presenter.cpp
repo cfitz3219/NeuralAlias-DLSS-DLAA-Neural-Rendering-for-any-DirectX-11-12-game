@@ -29,6 +29,7 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 
@@ -451,6 +452,7 @@ bool wait_fence_until(ID3D12Fence* f, HANDLE event, UINT64 value, DWORD timeout_
     if (done >= value) return true;
     if (!timeout_ms || !event) return false;
     const ULONGLONG until = GetTickCount64() + timeout_ms;
+    const na::stall::Step stall("presenter: waiting for the GPU to finish earlier pictures");
     if (FAILED(f->SetEventOnCompletion(value, event))) return false;
     for (;;) {
         done = f->GetCompletedValue();
@@ -2150,6 +2152,7 @@ HRESULT Present(const PresentArgs& a)
         QueryPerformanceCounter(&b0);
         bool slot_free;
         {
+            const na::stall::Step stall("presenter: waiting for a free picture slot");
             std::unique_lock<std::mutex> jl(c->jm);
             slot_free = c->jcv.wait_for(jl, std::chrono::milliseconds(nonblocking ? 0 : 1000),
                                          [&] { return !s.owned.load(std::memory_order_acquire); });
@@ -2743,7 +2746,10 @@ HRESULT Present(const PresentArgs& a)
         std::unique_lock<std::mutex> jl(c->jm);
         LARGE_INTEGER b0, b1;
         QueryPerformanceCounter(&b0);
-        c->jcv.wait_for(jl, std::chrono::milliseconds(1000), [&] { return c->job_w - c->job_r < kJobs; });
+        {
+            const na::stall::Step stall("presenter: waiting for room in the list of pictures to show");
+            c->jcv.wait_for(jl, std::chrono::milliseconds(1000), [&] { return c->job_w - c->job_r < kJobs; });
+        }
         QueryPerformanceCounter(&b1);
         c->last_blocked_ms += 1000.f * static_cast<float>(b1.QuadPart - b0.QuadPart) / static_cast<float>(c->qpc.QuadPart);
         if (c->job_w - c->job_r >= kJobs) {

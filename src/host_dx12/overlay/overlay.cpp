@@ -88,6 +88,7 @@
 #include <ctime>
 #include "host_dx12/settings.hpp"
 #include "core/anisotropic_auto.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -1001,6 +1002,13 @@ void write_fglive_line()
 void write_status_line()
 {
     na::settings::PollHiddenSettings(); // hidden ini keys stay live (at most one check a second)
+    {   // Stall watch: this thread is not the game's presenting thread, so it can see a Present
+        // that has not returned for two seconds and say which step it is in. Once per freeze.
+        na::stall::Report frozen;
+        while (na::stall::Peek(frozen))
+            na::eventlog::Emit("stall", "state=still_inside where=%s held_ms=%llu step=\"%s\" step_ms=%llu why=\"the call has not returned to the game; this is the step it is in\"",
+                               frozen.where, static_cast<unsigned long long>(frozen.total_ms), frozen.slowest, static_cast<unsigned long long>(frozen.slowest_ms));
+    }
     if (!g_status_log[0]) return;
     ULONGLONG now = GetTickCount64();
     flush_events(); // timed transitions, written as soon as the discovery thread runs
@@ -4624,6 +4632,19 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
 // NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the markers go around the
 // game's Present and the driver's wait runs right after it returns, once everything below has finished
 // (the object lives for the whole hook). The presenter's own presents are not the game's frames.
+// Stall watch (core/stall_watch.hpp): a Present or a command submission that held a game thread
+// for a quarter of a second or more is written to the log with the step that took the time.
+// It only observes.
+struct StallFrame {
+    explicit StallFrame(const char* where) { na::stall::Enter(where); }
+    ~StallFrame()
+    {
+        na::stall::Report r;
+        if (na::stall::Leave(r))
+            na::eventlog::Emit("stall", "state=returned where=%s held_ms=%llu slowest_step=\"%s\" step_ms=%llu why=\"a game thread was held inside NeuralAlias; the named step took the largest share\"",
+                               r.where, static_cast<unsigned long long>(r.total_ms), r.slowest, static_cast<unsigned long long>(r.slowest_ms));
+    }
+};
 struct ReflexFrame {
     bool counted = false;
     na::latency::PresentToken token;
@@ -4640,6 +4661,7 @@ struct ReflexFrame {
 
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present(sc, sync, flags);
@@ -4680,9 +4702,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     const uint64_t t0 = qpc_us();
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
+    na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    work_step.End();
     const uint64_t t1 = qpc_us();
+    na::stall::Step show_step("the game's own present call (driver and display)");
     const HRESULT result = g_orig_present(sc, sync, flags);
+    show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result);
     finish_deferred_present(sc, after_present.Get());
@@ -4696,6 +4722,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
 HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* pp)
 {
+    StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present1(sc, sync, flags, pp);
@@ -4732,9 +4759,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     const bool menu_open = g_open.load(std::memory_order_acquire);
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
+    na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    work_step.End();
     const uint64_t t1 = qpc_us();
+    na::stall::Step show_step("the game's own present call (driver and display)");
     const HRESULT result = g_orig_present1(sc, sync, flags, pp);
+    show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result, pp);
     finish_deferred_present(sc, after_present.Get());
@@ -5027,6 +5058,7 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
     struct TraceExecute { ID3D12CommandQueue* q; ~TraceExecute(){na::nr::trace::Record("execute_end",q);} } trace_execute{q};
     na::nr::trace::Record("execute_begin",q,n && lists?lists[0]:nullptr,n);
     if(na::present::OwnsQueue(q)) { g_orig_execute(q,n,lists); return; }
+    StallFrame stall_frame("submit");
     if (q == g_texture_queue.load(std::memory_order_acquire)) {
         na::nr::Execute(q, n, lists, ForwardWithFgInputs);
         return;
