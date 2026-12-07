@@ -263,6 +263,19 @@ int main(int argc, char** argv)
     s = na::overlay::GetStats();
     CHECK(s.open == 1);
     CHECK(s.frames_rendered > closed_rendered);
+    {   // The Loupe and Split screen stay out of the menu until Ctrl+Delete+Home; the same keys put them away.
+        CHECK(s.picture_tools == 0);
+        BYTE held[256]{}; held[VK_CONTROL] = 0x80; held[VK_DELETE] = 0x80;
+        REQUIRE(SetKeyboardState(held));
+        SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 1); frame();
+        CHECK(na::overlay::GetStats().picture_tools == 1);
+        CHECK(na::overlay::GetStats().open == 1); // the key combination leaves the menu as it is
+        SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 1); frame();
+        CHECK(na::overlay::GetStats().picture_tools == 0);
+        CHECK(na::overlay::GetStats().open == 1);
+        BYTE none[256]{};
+        REQUIRE(SetKeyboardState(none));
+    }
 
     HCURSOR waiting=LoadCursorW(nullptr,IDC_WAIT),arrow=LoadCursorW(nullptr,IDC_ARROW);
     REQUIRE(waiting && arrow);SetCursor(waiting);CHECK(GetCursor()==arrow);
