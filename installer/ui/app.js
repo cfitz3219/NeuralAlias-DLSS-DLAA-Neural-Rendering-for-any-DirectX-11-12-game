@@ -287,14 +287,58 @@
   }
 
   /* ---------- colour from the cover; the chosen game's art, frosted, behind the glass ---------- */
-  var hueNow=null;
+  var artwork=$("artbd"), backdropLayer=null, requestedCover=null, coverRequest=0, requestedHue=null;
+  var reducePaletteMotion=matchMedia("(prefers-reduced-motion: reduce)");
+  function fadeArtwork(layer,opacity){
+    var from=Number(getComputedStyle(layer).opacity);
+    layer.getAnimations().forEach(function(animation){animation.cancel()});
+    layer.style.opacity=opacity;
+    if(reducePaletteMotion.matches||from===opacity){
+      if(opacity===0)layer.remove();
+      return;
+    }
+    var fade=layer.animate({opacity:[from,opacity]},{duration:700,easing:"ease"});
+    if(opacity===0)fade.onfinish=function(){layer.remove()};
+  }
+  function setBackdrop(cover){
+    cover=cover||"";
+    if(cover===requestedCover)return;
+    requestedCover=cover;
+    var request=++coverRequest;
+    function reveal(next){
+      if(request!==coverRequest)return;
+      if(backdropLayer)fadeArtwork(backdropLayer,0);
+      backdropLayer=next;
+      if(next){
+        artwork.appendChild(next);
+        fadeArtwork(next,1);
+      }
+    }
+    if(!cover){reveal(null);return}
+    var image=new Image();
+    image.alt="";
+    image.src=cover;
+    image.decode().then(function(){reveal(image)},function(){reveal(null)});
+  }
+  function setPalette(hue){
+    if(hue===requestedHue)return;
+    var current=Number(getComputedStyle(win).getPropertyValue("--ah"));
+    // During quick navigation, take the short path from the colour already on screen.
+    var delta=((hue-current)%360+540)%360-180;
+    win.style.setProperty("--ah",current+delta);
+    requestedHue=hue;
+  }
   function paint(){
     var g=G[target];if(!g)return;
-    var ab=$("artbd");if(ab)ab.style.backgroundImage=g.cover?"url(\""+g.cover+"\")":"none";
-    hueNow=hueNow==null?g.tint:hueNow+((g.tint-hueNow)%360+540)%360-180; /* the short way round the colour wheel */
-    win.style.setProperty("--ah",hueNow);
+    setBackdrop(g.cover);
+    setPalette(g.tint);
     var hl=$("azhl"),b=azBtn[key(g).charAt(0)];
-    var lb=[].slice.call(document.querySelectorAll(".az button"));var ci=lb.findIndex(function(b){return b.getAttribute("aria-current")==="true"});lb.forEach(function(b,i){var s=1+Math.max(0,1.05-Math.abs(i-ci)*0.38);b.style.transform="scale("+s.toFixed(2)+")";b.style.margin="0 "+((s-1)*9).toFixed(1)+"px"});
+    var lb=Object.values(azBtn),ci=lb.indexOf(b);
+    lb.forEach(function(button,i){
+      var bump=Math.max(0,1.05-Math.abs(i-ci)*0.38)*0.5;
+      button.style.transform="scale("+(1+bump)+")";
+      button.style.margin="0 "+(bump*9).toFixed(1)+"px";
+    });
     [].forEach.call(document.querySelectorAll(".card"),function(c,i){var im=c.querySelector(".face img");var d=Math.abs(i-target);if(im)im.style.filter=d?"blur("+(d*0.9)+"px)":""});
     if(b){hl.style.left=(az.offsetLeft+b.offsetLeft)+"px";hl.style.top=(az.offsetTop+b.offsetTop)+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px";hl.style.opacity="1"}else hl.style.opacity="0";
   }

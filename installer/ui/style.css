@@ -269,7 +269,8 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .mini .fillimg{clip-path:inset(100% 0 0 0)}
 .mini .fline{position:absolute;left:0;right:0;top:100%;height:2px;background:linear-gradient(90deg,transparent,#fff 18%,#fff 82%,transparent);box-shadow:0 0 18px 3px hsla(var(--ah),90%,72%,.9)}
 #view-inst .pbar{display:none}
-.artbd{position:absolute;inset:-90px;background-size:cover;background-position:center 28%;filter:blur(60px) saturate(1.9) brightness(.6);transform:scale(1.12)}
+.artbd{position:absolute;inset:-90px;isolation:isolate;filter:blur(60px) saturate(1.9) brightness(.6);transform:scale(1.12)}
+.artbd img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 28%;opacity:0;mix-blend-mode:plus-lighter}
 .arttint{position:absolute;inset:0;background:hsl(var(--ah) 70% 30%);mix-blend-mode:soft-light;opacity:.75}
 .bd::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse 80% 75% at 50% 46%,transparent 0%,hsla(var(--ah),50%,4%,.55) 100%),linear-gradient(180deg,hsla(var(--ah),50%,4%,.6) 0%,transparent 16%,transparent 78%,hsla(var(--ah),50%,4%,.72) 100%)}
 .bd canvas{position:relative;opacity:.16}
