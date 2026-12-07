@@ -22,10 +22,12 @@ pv::HALF fh(float v) { return pv::XMConvertFloatToHalf(v); }
 void check_coverage(const na::fg::HudPaste& paste, const std::vector<float>& real,
                     const std::vector<float>& hudfree, uint32_t encoding)
 {
+    std::vector<float> restored(real.size(), -1.f);
+    na::fglive::PasteHud(real.data(), hudfree.data(), restored.data(), W, H, encoding);
     uint32_t expected = 0, actual = 0;
     for (uint32_t y = 0; y < 32; ++y) for (uint32_t x = 0; x < 32; ++x) {
         const size_t pixel = ((2 * y + 1) * H / 64) * W + (2 * x + 1) * W / 64;
-        expected += na::fglive::HudPixel(&real[pixel * 3], &hudfree[pixel * 3], encoding);
+        expected += restored[pixel * 3] != -1.f;
     }
     CHECK(expected > 0 && paste.ReadCoverage(actual) && actual == expected);
 }

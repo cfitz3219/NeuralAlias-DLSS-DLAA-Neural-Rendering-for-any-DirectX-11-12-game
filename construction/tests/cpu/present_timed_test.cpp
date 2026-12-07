@@ -69,12 +69,36 @@ int main()
             CHECK(f.Start() == 2);
             CHECK(f.Present() == 2);
         }},
+        {"CPU time to Present measures the same open frame and switch position", [] {
+            PresentFrames f;
+            float ms = 0;
+            CHECK(!f.CpuTimeToPresent(1000, 1, ms));
+            f.Start(1000, 1);
+            CHECK(!f.CpuTimeToPresent(900, 1, ms));
+            CHECK(!f.CpuTimeToPresent(8000, 0, ms));
+            CHECK(f.CpuTimeToPresent(8500, 1, ms));
+            NEAR(ms, 7.5, 1e-5);
+            f.Present();
+            CHECK(!f.CpuTimeToPresent(9500, 1, ms));
+            f.Start(11000, 0);
+            f.Reset();
+            CHECK(!f.CpuTimeToPresent(12000, 0, ms));
+        }},
         {"frame IDs keep rising across a change of chain or device", [] {
             PresentFrames f;
             f.Start(); f.Present(); f.Start();
             f.Reset();
             CHECK(f.Present() == 0);
             CHECK(f.Start() == 3);
+        }},
+        {"a late GPU report keeps its real frame's mode and rejects unrelated IDs", [] {
+            CompletedModes completed;
+            completed.Record(35, 0);
+            completed.Record(36, 2);
+            CHECK(completed.Find(35) == 0 && completed.Find(36) == 2);
+            CHECK(completed.Find(37) == -1 && completed.Find(0) == -1);
+            completed.Record(291, 1);
+            CHECK(completed.Find(35) == -1 && completed.Find(291) == 1);
         }},
         {"delay is kept per switch position so Off and On compare in one run", [] {
             ModeLatency m;

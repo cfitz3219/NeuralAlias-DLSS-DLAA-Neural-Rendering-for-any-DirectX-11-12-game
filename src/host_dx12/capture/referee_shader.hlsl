@@ -17,7 +17,7 @@ cbuffer C : register(b0) {
     float sx, sy, djx, djy;        // DLSS's motion scale; jitter now minus jitter before (pixels)
     uint4 tileCells[2];
 };
-static const uint kThumbW = 128, kThumbH = 72, kTaps = 4, kTile = 32, kGridW = 96, kGridH = 54, kValues = 9;
+static const uint kThumbW = 128, kThumbH = 72, kTaps = 4, kTile = 32, kGridW = 96, kGridH = 54, kValues = 11;
 static const float2 kTileAt[8] = { float2(.22,.30), float2(.42,.26), float2(.62,.30), float2(.80,.34),
                                    float2(.20,.66), float2(.38,.72), float2(.60,.70), float2(.78,.64) };
 float load_luma(uint which, int2 p, uint ww, uint hh) {
@@ -151,13 +151,47 @@ void raster_field(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     }
 }
 
-float log_at(uint which, float2 q) {
+float log_at_floor(uint which, float2 q, float floor_luma) {
     const float2 f = q - .5;
     const int2 i0 = int2(floor(f));
     const float2 a = f - float2(i0);
-    const float v00 = load_log(which, i0, w, h), v10 = load_log(which, i0 + int2(1, 0), w, h);
-    const float v01 = load_log(which, i0 + int2(0, 1), w, h), v11 = load_log(which, i0 + int2(1, 1), w, h);
+    const float v00 = log2(load_luma(which, i0, w, h)+floor_luma);
+    const float v10 = log2(load_luma(which, i0 + int2(1, 0), w, h)+floor_luma);
+    const float v01 = log2(load_luma(which, i0 + int2(0, 1), w, h)+floor_luma);
+    const float v11 = log2(load_luma(which, i0 + int2(1, 1), w, h)+floor_luma);
     return lerp(lerp(v00, v10, a.x), lerp(v01, v11, a.x), a.y);
+}
+float log_at(uint which, float2 q) { return log_at_floor(which, q, 0); }
+float history_at(uint which, float2 q) { return log_at_floor(which, q, .08); }
+
+uint2 transient_history(float2 center, float2 motion) {
+    // points uses the existing tile constants to pass the two absolute jitter offsets.
+    if (!pad0 || dot(motion,motion) >= .36) return 0;
+    const float4 jitter = asfloat(tileCells[0]);
+    const float2 before = center + motion + jitter.xy, now = center + jitter.zw;
+    const float2 edge = float2(w,h)-3.5;
+    if (any(before < 3.5) || any(now < 3.5) || any(before > edge) || any(now > edge)) return 0;
+    const float2 axes[4] = {float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
+    uint2 result = 0;
+    [loop] for (uint i=0; i<9; ++i) {
+        const float2 tap = float2(i%3,i/3)-1;
+        const float previous = history_at(0,before+tap);
+        float current = history_at(1,now+tap);
+        [branch] if (previous-current > .231) {
+            uint stable = 0;
+            [unroll] for (uint a=0; a<4; ++a) {
+                current = max(current,history_at(1,now+tap+axes[a]));
+                stable += abs(history_at(1,now+tap+2*axes[a])-history_at(0,before+tap+2*axes[a])) < .094;
+            }
+            const float departed = previous-current;
+            if (stable >= 2 && departed > .231) {
+                ++result.x;
+                const float retained = history_at(2,center+tap)-current;
+                result.y += retained > .072 && retained > .11*departed;
+            }
+        }
+    }
+    return result;
 }
 
 bool patch_visible(float2 q) {
@@ -204,4 +238,7 @@ void points(uint3 id : SV_DispatchThreadID) {
     [unroll] for (uint i = 0; i < 9; ++i)
         if (mask & (1u << i)) structure += abs(delta[i] - sum * inv_support);
     store(at + 8, support >= 5 ? structure * inv_support : -1);
+    const uint2 history = transient_history(centre, v);
+    store(at + 9, history.x);
+    store(at + 10, history.y);
 }

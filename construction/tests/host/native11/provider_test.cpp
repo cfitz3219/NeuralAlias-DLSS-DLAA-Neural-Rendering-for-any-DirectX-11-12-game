@@ -30,14 +30,17 @@
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/native_d3d11/live_dlaa.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
+#include "host_dx12/native11/world_raster.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/effects/donut.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/overlay/overlay.hpp"
+#include "host_dx12/overlay/glass/glass_bridge.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/fg/preset_profile.hpp"
@@ -150,6 +153,12 @@ SidePixel ps_side(SideVertex i) {
 }
 Texture2D<float4> native_lighting : register(t5);
 float4 ps_world_lighting(float4 p : SV_Position) : SV_Target { return native_lighting.Load(int3(p.xy,0)); }
+Texture2D<float4> other_lights[4] : register(t16);
+float4 ps_world_five_lights(float4 p : SV_Position) : SV_Target {
+    float4 lit = ps_world_lighting(p);
+    [unroll] for (uint i = 0; i < 4; ++i) lit += other_lights[i].Load(int3(p.xy,0));
+    return lit * .2;
+}
 float4 ps_scene_variant(float4 p : SV_Position) : SV_Target { return float4(0.3, 0.6, 0.25, 1.0); }
 float4 ps_tonemap(float4 p : SV_Position) : SV_Target { return scene.Load(int3(int2(p.xy), 0)); }
 float4 ps_letterbox(float4 p : SV_Position) : SV_Target { return scene.Load(int3(int2(p.xy) - int2(0,2), 0)); }
@@ -221,7 +230,10 @@ float4 ps_world_mrt_consumer(LitVertex v) : SV_Target {
 float4 ps_world_surface_read(LitVertex v) : SV_Target {
     uint w, h;
     native_lighting.GetDimensions(w, h);
-    float4 c = native_lighting.Load(int3(uint2(v.surface * float2(w, h)), 0));
+    int3 at = int3(uint2(v.surface * float2(w, h)), 0);
+    float4 c = native_lighting.Load(at);
+    [unroll] for (uint i = 0; i < 4; ++i) c += other_lights[i].Load(at);
+    c *= .2;
     return float4(c.rgb + frac(v.p.x * .5) * .004, 1);
 }
 // Shades by the number of the pixel: wrong at any smaller size, whatever picture it is given.
@@ -1889,6 +1901,30 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         check_native_strip = false;
         game.referee_test_query = true;
 
+        // Old scene views can be replaced under pressure, but a draw can still use any
+        // copy it borrowed this frame. A failed replacement must preserve the old set.
+        {
+            na::native11::CornerCopies cache;
+            D3D11_TEXTURE2D_DESC input_desc{};
+            input_desc.Width = input_desc.Height = 32;
+            input_desc.MipLevels = input_desc.ArraySize = input_desc.SampleDesc.Count = 1;
+            input_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            input_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11ShaderResourceView> inputs[9];
+            for (auto& view : inputs) {
+                ComPtr<ID3D11Texture2D> texture;
+                if (FAILED(game.device->CreateTexture2D(&input_desc, nullptr, &texture)) ||
+                    FAILED(game.device->CreateShaderResourceView(texture.Get(), nullptr, &view))) return 1;
+            }
+            for (int i = 0; i < 8; ++i)
+                expect(cache.Can(inputs[i].Get(), 16, 16, 10, nullptr), "first scene fits in the input cache");
+            expect(!cache.Can(inputs[8].Get(), 16, 16, 10, nullptr), "all eight borrowed views survive this frame");
+            auto* first = cache.Get(game.ctx.Get(), inputs[0].Get(), 16, 16, 1, 11, nullptr);
+            expect(first && !cache.Can(inputs[8].Get(), 16, 16, 11, nullptr), "the previous frame stays resident for one more frame");
+            expect(cache.Can(inputs[8].Get(), 16, 16, 12, nullptr), "a new scene can claim an idle view immediately after the grace frame");
+            expect(cache.Get(game.ctx.Get(), inputs[0].Get(), 16, 16, 1, 12, nullptr) == first && cache.fills == 1,
+                   "the active view and its recorded fill survive eviction");
+        }
         // World draws that read a full-size picture of the frame (water, soft edges, screen-space shading).
         D3D11_TEXTURE2D_DESC map_desc{};
         game.color->GetDesc(&map_desc);
@@ -1906,7 +1942,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         };
         const auto vs_map_code = Compile("vs_lightmap", "vs_5_0");
         if (!vs_map_code || FAILED(game.device->CreateVertexShader(vs_map_code->GetBufferPointer(), vs_map_code->GetBufferSize(), nullptr, &vs_map)) ||
-            !make_ps("ps_world_uv", ps_map) || !make_ps("ps_world_lighting", by_position) ||
+            !make_ps("ps_world_uv", ps_map) || !make_ps("ps_world_five_lights", by_position) ||
             !make_ps("ps_world_surface_read", by_surface) || !make_ps("ps_world_pixel_number", by_pixel_number) ||
             FAILED(game.device->CreateTexture2D(&map_desc, nullptr, &lightmap)) ||
             FAILED(game.device->CreateRenderTargetView(lightmap.Get(), nullptr, &lightmap_rtv)) ||
@@ -1929,6 +1965,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         expect(small_pictures(1, 180, 4) == 4, "Quality re-enters before a new kind of world draw appears");
 
         // 1. Read by pixel position: the draw is given the picture made small in the corner of a full-size copy.
+        ID3D11ShaderResourceView* aliases[4]{light.Get(), light.Get(), light.Get(), light.Get()};
+        game.ctx->PSSetShaderResources(16, 4, aliases);
         auto before_route = na::native11::WorldRoute();
         std::swap(game.ps_scene_main, by_position);
         unsigned right = 0;
@@ -1960,6 +1998,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                "the Referee saw the wrong picture, changed how the draw is given its input, and the smaller picture is right");
         expect(wrong_small >= 1 && wrong_small <= 8, "the wrong picture was really drawn, and only for the Referee's few looks");
         std::swap(game.ps_scene_main, by_surface);
+        ID3D11ShaderResourceView* empty_lights[4]{};
+        game.ctx->PSSetShaderResources(16, 4, empty_lights);
 
         // 3. Shaded by the number of the pixel: wrong whatever it is given. The world keeps its full size.
         before_route = route;
@@ -3244,7 +3284,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                     before_x2 = shown;
                     preparing = live.skipped_preparing;
                     na::fg::SetLiveChoice(1);
-                } else if (before_x2 && shown >= before_x2 + 24) {
+                } else if (before_x2 && shown >= before_x2 + 24 && frame >= 180) {
                     expect(live.skipped_preparing == preparing, "x3 to x2 reuses the existing allocation");
                     break;
                 }
@@ -3255,6 +3295,23 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             expect(observations >= 12 && na::present::GetLiveStats().skipped_hud_search >= 10,
                    "the fixed-HUD route kept measuring real frames while generated pictures were withheld");
             expect(before_x2 && pr.generated_shown >= before_x2 + 24, "generation resumed and continued at x2");
+            if (na::latency::DriverReady()) {
+                const auto timing = na::latency::GetStats();
+                const auto mode = st.reflex_mode.load();
+                expect(!std::strcmp(timing.present_device, "d3d12_presenting_dx11"), "Reflex bound the DX11 proxy's presentation device");
+                expect(mode >= 0 && mode <= 2, "valid Reflex mode");
+                if (mode >= 0 && mode <= 2) {
+                    expect(timing.latency_polls && timing.cpu_to_present_frames[mode] && timing.cpu_to_present_ms[mode] > 0,
+                           "the live proxy measured completed CPU intervals and queried GPU delay");
+                    na::glass::Snapshot menu;
+                    na::glass::FillSnapshot(menu, "fixture");
+                    expect(menu.reflex_note.find(timing.mode_frames[mode] ? "Frame start to GPU finish" : "CPU frame to Present") == 0,
+                           "the live menu displays the available measurement in milliseconds");
+                    std::printf("Reflex: %s Driver result %d, GPU %.2f ms (%llu matched frames), CPU to Present %.2f ms (%llu frames)\n",
+                        menu.reflex_note.c_str(), timing.latency_result, timing.mode_ms[mode], timing.mode_frames[mode],
+                        timing.cpu_to_present_ms[mode], timing.cpu_to_present_frames[mode]);
+                }
+            }
             expect(pr.device_hr == S_OK, "no device removal");
             std::printf("HUD recovery: shown before hold %llu, coverage samples %u, shown at x2 switch %llu, final %llu\n",
                 (unsigned long long)before_hold, observations, (unsigned long long)before_x2, (unsigned long long)pr.generated_shown);

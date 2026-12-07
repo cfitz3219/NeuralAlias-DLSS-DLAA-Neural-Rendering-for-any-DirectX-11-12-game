@@ -49,7 +49,12 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
     [unroll] for (uint y = 0; y < 2; ++y)
         [unroll] for (uint x = 0; x < 2; ++x) {
             uint2 cell = tid.xy * 2 + uint2(x, y);
-            count += hud_at((2 * cell + 1) * uint2(w, h) / 64);
+            int2 p = (2 * cell + 1) * uint2(w, h) / 64;
+            uint restore = 0;
+            [unroll] for (int dy = -1; dy <= 1; ++dy)
+                [unroll] for (int dx = -1; dx <= 1; ++dx)
+                    restore |= hud_at(p + int2(dx, dy));
+            count += restore; // the paste restores the same one-pixel neighbourhood
         }
     if (count) InterlockedAdd(hits, count);
     GroupMemoryBarrierWithGroupSync();

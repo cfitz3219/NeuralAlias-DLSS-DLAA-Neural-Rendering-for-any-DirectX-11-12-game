@@ -85,6 +85,7 @@ inline std::vector<float> Expected(const na::referee::Image& prev, const na::ref
     SampleTiles(screen, d.data() + BlockOffset(kTileScreen));
     MotionInputs in;
     in.current = &input; in.previous = &prev; in.motion = &motion;
+    in.evaluated = &output;
     in.motion_w = kW; in.motion_h = kH;
     in.jitter_now[0] = kJitterNow[0]; in.jitter_now[1] = kJitterNow[1];
     in.jitter_before[0] = kJitterBefore[0]; in.jitter_before[1] = kJitterBefore[1];

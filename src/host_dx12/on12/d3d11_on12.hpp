@@ -150,6 +150,7 @@ bool NativeProxyOn(); // [present] dx11_proxy=1 was read at start
 // the native menu draws on it). AddRef'ed, or null.
 ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device);
 bool NativeProxy(IDXGISwapChain* chain);
+ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain); // AddRef'ed, or null
 // After the presenter submitted its frame for a proxy chain (it read the HUD-free picture and the game's
 // frame on our queue): the game's next D3D11 writes wait for that on the GPU (shared fences).
 void AfterPresenterFrame(IDXGISwapChain* chain);

@@ -129,6 +129,8 @@ na_host_test(camera_fit_gpu_test SOURCES camera_fit_gpu_test.cpp LIBS core_gpu d
 na_host_test(j2_flow_shaders_compile_test SOURCES j2_flow_shaders_compile_test.cpp LIBS d3dcompiler)
 # The referee on the card end to end (not labelled gpu: it runs on WARP in CI).
 na_host_test(referee_gpu_test SOURCES referee_gpu_test.cpp LIBS host_capture host_settings d3dcompiler dxgi)
+add_test(NAME host_referee_transient_history_test COMMAND referee_gpu_test --transient-history)
+set_tests_properties(host_referee_transient_history_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS host)
 add_test(NAME host_referee_jitter_gpu_test COMMAND referee_gpu_test --jitter)
 add_test(NAME host_referee_local_jitter_gpu_test COMMAND referee_gpu_test --local-jitter)
 add_test(NAME host_referee_quarter_jitter_gpu_test COMMAND referee_gpu_test --quarter)
@@ -308,7 +310,8 @@ if(NA_HAVE_NGX_SDK)
   set_tests_properties(host_fg_hud_free12_sheet_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   add_test(NAME host_fg_hud_free12_over_scene_test COMMAND fg_hud_free12_test --over-scene)
   add_test(NAME host_fg_hud_free12_over_scene_layers_test COMMAND fg_hud_free12_test --over-scene-layers)
-  set_tests_properties(host_fg_hud_free12_over_scene_layers_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
+  add_test(NAME host_fg_hud_free12_blended_scene_test COMMAND fg_hud_free12_test --blended-scene)
+  set_tests_properties(host_fg_hud_free12_over_scene_layers_test host_fg_hud_free12_blended_scene_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   set_tests_properties(host_fg_hud_free12_over_scene_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   # The same host with no scene camera: never looked for, lost mid-play, required (fake runtime, WARP-capable).
   na_host_test(j2_no_camera_test SOURCES j2_no_camera_test.cpp LIBS host_dx12 dxgi d3dcompiler)
