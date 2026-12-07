@@ -143,12 +143,14 @@ Write-Host "Installed for $gameExe (jitter=$([int][bool]$Jitter), copy_test=$([i
 if ($parked.Count) { Write-Host "The DirectX NeuralAlias install in that folder was set aside; Rollback puts it back." }
 # A layer Windows cannot load makes Vulkan start-up fail for EVERY Vulkan program of this user.
 # So prove Vulkan still starts with the layer registered, and undo the install if it does not.
+# vulkaninfo runs through cmd, which merges its error text: merged by Windows PowerShell 5.1
+# itself under ErrorActionPreference 'Stop', the loader's first stderr line would end the script.
 $vkinfo = Join-Path $env:SystemRoot 'System32\vulkaninfo.exe'
 if (Test-Path -LiteralPath $vkinfo) {
     $env:VK_LOADER_DEBUG = 'error'
-    $with = (& $vkinfo --summary 2>&1 | Out-String); $withCode = $LASTEXITCODE
+    $with = (& $env:ComSpec /d /c "`"$vkinfo`" --summary 2>&1" | Out-String); $withCode = $LASTEXITCODE
     $env:DISABLE_NEURALALIAS_VK = '1'
-    $null = (& $vkinfo --summary 2>&1 | Out-String); $withoutCode = $LASTEXITCODE
+    $null = (& $env:ComSpec /d /c "`"$vkinfo`" --summary 2>&1" | Out-String); $withoutCode = $LASTEXITCODE
     Remove-Item Env:DISABLE_NEURALALIAS_VK, Env:VK_LOADER_DEBUG -ErrorAction SilentlyContinue
     $bad = ($withCode -ne 0 -and $withoutCode -eq 0) -or ($with -match 'NeuralAliasVulkan' -and $with -match 'Failed to open dynamic library')
     if ($bad) {

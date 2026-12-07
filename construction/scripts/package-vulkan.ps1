@@ -31,11 +31,13 @@ $lib = (Get-Content -Raw -LiteralPath $json | ConvertFrom-Json).layer.library_pa
 if ($lib -match '/') { throw "NeuralAliasVulkan.json has library_path '$lib' with a forward slash. Not packaging it." }
 # Prove it on this PC without registering anything: one Vulkan start-up with the layer added
 # through an environment variable of this process only.
+# vulkaninfo runs through cmd, which merges its error text: merged by Windows PowerShell 5.1
+# itself under ErrorActionPreference 'Stop', the loader's first stderr line would end the script.
 $vkinfo = Join-Path $env:SystemRoot 'System32\vulkaninfo.exe'
 if (-not (Test-Path -LiteralPath $vkinfo)) { throw 'vulkaninfo.exe not found: cannot prove the layer loads. Not packaging it.' }
 $env:VK_ADD_IMPLICIT_LAYER_PATH = (Resolve-Path -LiteralPath $BuildDir).Path
 $env:VK_LOADER_DEBUG = 'error,warn,layer'
-$probe = (& $vkinfo --summary 2>&1 | Out-String); $probeCode = $LASTEXITCODE
+$probe = (& $env:ComSpec /d /c "`"$vkinfo`" --summary 2>&1" | Out-String); $probeCode = $LASTEXITCODE
 Remove-Item Env:VK_ADD_IMPLICIT_LAYER_PATH, Env:VK_LOADER_DEBUG -ErrorAction SilentlyContinue
 $ours = @($probe -split "`r?`n" | Where-Object { $_ -match 'NeuralAlias' })
 Write-Host "Load check: vulkaninfo exit $probeCode; loader lines naming the layer:"
