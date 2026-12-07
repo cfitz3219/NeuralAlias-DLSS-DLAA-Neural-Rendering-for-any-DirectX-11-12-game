@@ -35,7 +35,7 @@ div { display: block; }
 #bar {
 	position: relative;
 	width: 88vw;
-	max-width: 68em;
+	max-width: 82em; /* every control at once fits (glass_model.hpp, FitScale, keeps it so on narrower screens) */
 	margin: 0 auto;
 	transform: translateY(9em);
 	opacity: 0;
@@ -97,7 +97,8 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 	padding: 1.05em 1.1em;
 }
 .row > div { margin-right: 0.8em; }
-.row > div.more { margin-right: 0; }
+.row > div.more { flex: 0 0 auto; } /* the buttons at the end never squeeze or wrap */
+.row > div:last-child { margin-right: 0; }
 
 /* each control arrives a little after the one before it */
 .stg { opacity: 0; transform: translateY(0.9em); transition: opacity transform 0.55s cubic-out; }
@@ -279,7 +280,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 /* ---- More: two cards that tip up into place ---- */
 #sheet {
 	position: relative;
-	width: 88vw; max-width: 68em; margin: 0 auto 1em auto;
+	width: 88vw; max-width: 82em; margin: 0 auto 1em auto;
 	perspective: 60em;
 	pointer-events: none;
 }

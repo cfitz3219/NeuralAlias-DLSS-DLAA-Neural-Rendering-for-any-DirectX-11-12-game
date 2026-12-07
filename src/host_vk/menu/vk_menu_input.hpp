@@ -11,6 +11,7 @@ namespace na::vkmenu::input {
 struct Frame {
     bool have_window = false;
     bool toggle = false;      // the Home key went down since the last Poll
+    bool reveal = false;      // Home went down with Ctrl and Delete held: show or put away Loupe and Split screen
     bool have_mouse = false;
     float mouse_x = 0, mouse_y = 0;   // the window's client pixels
     float client_w = 0, client_h = 0;

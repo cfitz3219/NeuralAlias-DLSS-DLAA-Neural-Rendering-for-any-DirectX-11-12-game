@@ -42,7 +42,6 @@ enum PadBit : uint32_t { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, 
 constexpr int kPoiseLight = 110, kPoiseRegular = 111, kPoiseMedium = 112, kSharpeningWordmark = 114, kMenuDocument = 120;
 constexpr uint32_t kSlots = 4;
 constexpr float kMenuScale = 1.25f; // the DX menu's default [overlay] scale (na_style.hpp)
-constexpr float kStripPixels = 80.0f * 24.86f; // the strip's full width (80em, kExtraStyle) at scale 1; the document's em is 24.86 pixels there
 
 double Seconds()
 {
@@ -116,11 +115,6 @@ const char kExtraStyle[] =
     ".vkna input.range { pointer-events: none; tab-index: none; nav: none; }\n"
     "#bar.open .more.vkna { opacity: 0.4; }\n"
     "#bar.open .c.vkna { opacity: 0.4; }\n"
-    // With every control on the strip at once (which this stage shows, greyed out) the document's
-    // 68em strip is too narrow: its last buttons squeeze and overlap. Wider, cards included
-    // (kStripEm; Present makes the whole menu smaller where the screen is narrower than that).
-    "#bar, #sheet { max-width: 80em; }\n"
-    ".row > div.more { flex: 0 0 auto; }\n"
     "</style>\n";
 
 struct Slot {
@@ -174,6 +168,7 @@ struct State {
 
     // Open or closed, and what the menu last saw of the mouse and controller.
     bool open = false, just_opened = false;
+    bool tools_revealed = false; // Loupe and Split screen: out of the menu until Ctrl+Delete+Home (as on DX)
     void* window = nullptr;
     bool buttons[3] = {};
     uint32_t pad = 0, keys_down = 0;
@@ -488,7 +483,7 @@ void FillSnapshot(State& s)
     n.lod_can = false;
     n.reflex_offered = false;
     n.reflex = 0;
-    n.loupe_available = true;
+    n.loupe_available = s.tools_revealed;
 }
 
 void ActEnabled(bool on)
@@ -747,6 +742,10 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     input::Frame in{};
     input::Poll(s.open, in);
     if (in.toggle) SetOpen(s, !s.open, "Home key");
+    if (in.reveal) {
+        s.tools_revealed = !s.tools_revealed;
+        Say(s, "menu: Ctrl+Delete+Home: Loupe and Split screen %s", s.tools_revealed ? "shown" : "put away");
+    }
     if (!s.open) return false;
     if (!present.swapchainCount || !wait) return false;
     Target* target = nullptr;
@@ -804,9 +803,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     const float w = static_cast<float>(target->w), h = static_cast<float>(target->h);
     // Designed on a 1080-line screen; the same rule as the DX menu (overlay.cpp, glass_frame_locked).
     float scale = (kMenuScale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
-    // The strip takes 88% of the width at most. Where its full width does not fit (16:9 screens),
-    // the whole menu is drawn that much smaller instead of letting its buttons overlap.
-    if (const float room = 0.88f * w, need = kStripPixels * scale; room < need) scale *= room / need;
+    scale = na::glass::FitScale(scale, w); // the DX menu's rule: smaller where the full strip does not fit
     Update(s, in, target->readable, w, h, scale);
     if (!s.open) return false; // closed by this frame's click or key
 
@@ -893,10 +890,11 @@ int Test(int what, int a, int b, char* text, size_t text_size)
         else if (text[0] == '.') {
             Rml::ElementList found;
             d->GetElementsByClassName(found, text + 1);
-            const size_t index = static_cast<size_t>(a < 0 ? 0 : a);
-            if (index < found.size()) e = found[index];
+            int seen = 0; // only what is shown counts: the page keeps rows it hides
+            for (Rml::Element* f : found)
+                if (f->IsVisible(true) && seen++ == (a < 0 ? 0 : a)) { e = f; break; }
         }
-        if (!e) return 0;
+        if (!e || !e->IsVisible(true)) return 0;
         const Rml::Vector2f at = e->GetAbsoluteOffset(Rml::BoxArea::Border), size = e->GetBox().GetSize(Rml::BoxArea::Border);
         bool grey = false;
         for (Rml::Element* p = e; p && !grey; p = p->GetParentNode()) grey = p->IsClassSet("na") || p->IsClassSet("vkna");
@@ -916,6 +914,9 @@ int Test(int what, int a, int b, char* text, size_t text_size)
     case 5:
         if (!text) return 0;
         s.shot_path = text;
+        return 1;
+    case 6: // what Ctrl+Delete+Home does
+        s.tools_revealed = !s.tools_revealed;
         return 1;
     default: return 0;
     }

@@ -42,7 +42,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
 // Tests (NeuralAliasVk_MenuTest): 0 open/close (a), 1 pointer to (a, b) in picture pixels,
 // 2 left button (a), 3 where is the element named in `text` ("#id", with a > 0 its a-th choice; or ".class",
 // the a-th one counted from 0; answer written to `text`: "x y w h grey"), 4 state written to `text`, 5 save the next menu frame as the PPM
-// file named in `text`. Returns 1 when done.
+// file named in `text`, 6 what Ctrl+Delete+Home does. Returns 1 when done.
 int Test(int what, int a, int b, char* text, size_t text_size);
 
 } // namespace na::vkmenu

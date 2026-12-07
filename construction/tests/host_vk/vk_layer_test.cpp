@@ -1015,7 +1015,7 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
 
     const Box power = Where(".sw", 0), neural = Where(".sw", 1), dlaa = Where("#seg", 1), quality = Where("#seg", 2), balanced = Where("#seg", 3),
               performance = Where("#seg", 4), sharp = Where("#sharp"), fg_off = Where("#fgseg", 1), fg_x2 = Where("#fgseg", 2), fg_x3 = Where("#fgseg", 3),
-              loupe = Where(".more", 0), split = Where(".more", 1), more = Where(".more", 2), close = Where(".closebtn");
+              more = Where(".more", 0), close = Where(".closebtn");
     std::printf("menu: power %d,%d %dx%d; DLAA %d,%d %dx%d; More %d,%d %dx%d\n", power.x, power.y, power.w, power.h, dlaa.x, dlaa.y, dlaa.w, dlaa.h, more.x,
                 more.y, more.w, more.h);
     expect(power.found && power.grey == 0 && power.w > 10 && power.y > static_cast<int>(g.h) / 2, "the power switch is there, live, in the strip at the bottom");
@@ -1024,7 +1024,8 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(sharp.grey == 1, "NeuralAlias Sharpening is greyed out");
     expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
     expect(neural.grey == 1, "Neural Rendering is greyed out");
-    expect(loupe.grey == 1 && split.grey == 1, "Loupe and Split screen are greyed out");
+    expect(!Where(".more", 1).found, "Loupe and Split screen are not in the menu until Ctrl+Delete+Home");
+    expect(more.x + more.w <= Where("#bar").x + Where("#bar").w, "the last button sits inside the strip");
     expect(more.found && more.grey == 0 && close.found && close.grey == 0, "More and Close Menu are live");
     Shot(g, work + "/menu-strip.ppm");
 
@@ -1049,6 +1050,21 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
     expect(Near(tone, 0.f, 0.25f, 1.f), "and the processed scene is back");
     expect(s.jitter_mismatch == 0, "DLSS is never told a jitter the scene did not get, across off and on");
+
+    // Ctrl+Delete+Home: Loupe and Split screen appear (greyed out here), and go away again.
+    g_menu_test(6, 0, 0, nullptr, 0);
+    Settle(g);
+    {
+        const Box loupe = Where(".more", 0), split = Where(".more", 1), more3 = Where(".more", 2), bar = Where("#bar");
+        expect(loupe.found && loupe.grey == 1 && split.found && split.grey == 1 && more3.found && more3.grey == 0,
+               "Ctrl+Delete+Home shows Loupe and Split screen, greyed out, beside More");
+        expect(loupe.x + loupe.w < split.x && split.x + split.w < more3.x && more3.x + more3.w <= bar.x + bar.w && split.h == more3.h,
+               "with every control showing, the buttons neither touch nor wrap, and stay inside the strip");
+        Shot(g, work + "/menu-tools.ppm");
+    }
+    g_menu_test(6, 0, 0, nullptr, 0);
+    Settle(g);
+    expect(!Where(".more", 1).found, "Ctrl+Delete+Home again puts them away");
 
     // A greyed-out control does nothing: Quality stays unpicked.
     Click(g, quality);

@@ -418,7 +418,10 @@ void Poll(bool menu_open, Frame& out)
     const bool focused = GetForegroundWindow() == GetAncestor(hwnd, GA_ROOT);
     // Home opens and closes; only while the game is the window in front.
     const bool home = focused && (RealAsync(VK_HOME) & 0x8000) != 0;
-    out.toggle = home && !g_home_was_down;
+    // Ctrl+Delete held, Home pressed: the picture tools' buttons (as on DX); the menu stays as it is.
+    const bool with_keys = home && (RealAsync(VK_CONTROL) & 0x8000) != 0 && (RealAsync(VK_DELETE) & 0x8000) != 0;
+    out.reveal = home && !g_home_was_down && with_keys;
+    out.toggle = home && !g_home_was_down && !with_keys;
     g_home_was_down = home;
     if (menu_open) {
         const bool escape = focused && (RealAsync(VK_ESCAPE) & 0x8000) != 0;
