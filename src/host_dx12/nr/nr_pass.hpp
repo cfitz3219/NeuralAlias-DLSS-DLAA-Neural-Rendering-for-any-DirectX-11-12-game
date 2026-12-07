@@ -49,6 +49,7 @@ struct EvalInputs {
     uint32_t depth_base_x = 0xFFFFFFFFu, depth_base_y = 0xFFFFFFFFu;
     uint32_t mv_base_x = 0xFFFFFFFFu, mv_base_y = 0xFFFFFFFFu;
     uint32_t mv_low_res = 1;
+    bool mv_jittered = false;
     GameFrame frame{};
 };
 

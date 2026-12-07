@@ -29,13 +29,16 @@ namespace na::ngx::confirm {
 // scale must be present, finite and non-zero on both axes. std::isfinite
 // rejects +inf, -inf and NaN alike. A NEGATIVE finite scale is a legitimate
 // coordinate convention and passes.
+inline bool MotionScaleCoherent(float x, float y, float missing = 1e38f)
+{
+    return x != missing && y != missing && std::isfinite(x) && std::isfinite(y) && x != 0.f && y != 0.f;
+}
 inline bool ScalarInputsCoherent(float jitter_x, float jitter_y, float mv_scale_x, float mv_scale_y, float missing = 1e38f)
 {
     auto present_finite = [missing](float v) { return v != missing && std::isfinite(v); };
     return present_finite(jitter_x) && present_finite(jitter_y) &&
            std::fabs(jitter_x) <= 1.0f && std::fabs(jitter_y) <= 1.0f &&
-           present_finite(mv_scale_x) && present_finite(mv_scale_y) &&
-           mv_scale_x != 0.f && mv_scale_y != 0.f;
+           MotionScaleCoherent(mv_scale_x, mv_scale_y, missing);
 }
 
 // A68 (the A67 review, 2): subrect coverage in 64-bit on both axes, so a

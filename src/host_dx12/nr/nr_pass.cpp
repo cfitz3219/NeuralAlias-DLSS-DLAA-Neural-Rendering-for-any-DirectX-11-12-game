@@ -3,6 +3,7 @@
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/ngx_observe/size_confirm.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
@@ -629,6 +630,7 @@ void RecordGameInputs(ID3D12GraphicsCommandList* list, const dlss::EvalDesc& e, 
     in.mv_scale_x = e.mv_scale_x;
     in.mv_scale_y = e.mv_scale_y;
     in.mv_low_res = !e.mv_display_res;
+    in.mv_jittered = e.mv_jittered;
     in.depth_inverted = e.depth_inverted;
     in.reset = e.reset;
     in.frame = frame;
@@ -640,6 +642,11 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!list || !in.depth || !in.motion) return;
     std::lock_guard<std::mutex> lock(g.m);
     if (!WantsInputs()) return;
+    // NR has no parameter for the projection-jitter component of a motion vector.
+    if (in.mv_jittered || !na::ngx::confirm::MotionScaleCoherent(in.mv_scale_x, in.mv_scale_y)) {
+        g.skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     ComPtr<ID3D12Device> dev;
     if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev)))) return;
     if (!ensure_device_locked(dev.Get())) {

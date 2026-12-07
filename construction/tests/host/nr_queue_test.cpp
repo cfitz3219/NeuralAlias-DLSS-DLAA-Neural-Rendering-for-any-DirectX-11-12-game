@@ -9,6 +9,7 @@
 #include <d3d12sdklayers.h>
 #include <cmath>
 #include <memory>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -168,7 +169,9 @@ int main(int argc, char** argv) {
         auto vectors = test::CreateTexture(d.device.Get(), W + 3, H + 2, DXGI_FORMAT_R32G32_FLOAT,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE);
         REQUIRE(vectors);
-        for (UINT i = 0; i < 3; ++i) {
+        // Create and evaluate once, then reject an out-of-bounds region, jittered
+        // vectors, zero scale, an unread NGX parameter and a non-finite scale.
+        for (UINT i = 0; i < 7; ++i) {
             test::List list;
             REQUIRE(list.Create(d.device.Get()));
             Upload(list.list.Get(), depth.Get(), .75f);
@@ -179,6 +182,10 @@ int main(int argc, char** argv) {
             in.depth_base_x = 2; in.depth_base_y = 1;
             in.mv_low_res = 0; in.mv_base_x = i == 2 ? 4 : 3; in.mv_base_y = 2;
             in.mv_scale_x = -3.5f; in.mv_scale_y = 2.25f;
+            in.mv_jittered = i == 3;
+            if (i == 4) in.mv_scale_y = 0.f;
+            if (i == 5) in.mv_scale_y = 1e38f;
+            if (i == 6) in.mv_scale_y = std::numeric_limits<float>::quiet_NaN();
             na::nr::OnEvaluate(list.list.Get(), in);
             REQUIRE(SUCCEEDED(list.list->Close()));
             ID3D12CommandList* submitted[] = {list.list.Get()};
