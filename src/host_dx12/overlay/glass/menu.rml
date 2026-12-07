@@ -42,6 +42,7 @@ div { display: block; }
 	transition: transform 1s exponential-out, opacity 0.45s cubic-out;
 }
 #bar.open { transform: translateY(0em); opacity: 1; }
+#bar > .glass, #bar > .frost, #bar > .sheen, #bar .spotwrap { border-radius: 2.75em; }
 /* Opening always starts from the closed look. While "snap" is set, taking "open" away moves nothing:
    without it the bar would glide down for a moment and turn round (Cort saw it jerk and bounce), and
    cards left open last time would show while they faded out. */
@@ -51,7 +52,7 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 	position: absolute;
 	left: -1.6em; right: -1.6em; top: -0.9em; bottom: -2.4em;
 	decorator: ninepatch(soft, soft-inner, 2.88em);
-	image-color: #000000A0;
+	image-color: #00000070;
 }
 .glass {
 	position: absolute;
@@ -72,7 +73,10 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 	decorator: shader(frost);
 }
 body.frosted .frost { display: block; }
-body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588 100%); border-top-color: #FFFFFF55; }
+body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A 9%, #FFFFFF00 30%), linear-gradient(180deg, #2E3D3860 0%, #141C1A78 55%, #080C0B92 100%);
+	border: 1dp #FFFFFF26; border-top-color: #FFFFFFA0; border-bottom-color: #FFFFFF14; }
+/* a faint glow of the game's colour under the bar, as light passing through the glass */
+.rimglow { position: absolute; left: 5%; right: 5%; bottom: -1.3em; height: 2.8em; decorator: ninepatch(soft, soft-inner, 1.4em); image-color: #9BDBB52C; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -94,7 +98,7 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 	position: relative;
 	display: flex;
 	align-items: center;
-	padding: 1.05em 1.1em;
+	padding: 1.05em 1.1em 1.05em 1.5em;
 }
 .row > div { margin-right: 0.8em; }
 .row > div.more { margin-right: 0; }
@@ -122,15 +126,16 @@ body.frosted .glass { decorator: linear-gradient(180deg, #33423E66 0%, #10171588
 .c { flex: 0 0 auto; }
 .grow { flex: 1 1 9em; min-width: 8.8em; }
 /* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
-.cap.two { display: block; line-height: 1.15em; }
-.cap { display: flex; justify-content: space-between; color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; margin-bottom: 0.4em; }
+.cap.two { display: block; line-height: 1.35em; }
+.cap { display: flex; justify-content: space-between; color: #A9B4AD; font-size: 0.6em; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; line-height: 1.3em; margin-bottom: 0.75em; }
+.sharpening-caption { font-size: 0.85em; margin-bottom: 0.4em; letter-spacing: 0em; text-transform: none; }
 .cap .rw { color: #B7CF97; font-effect: glow(0.4em #B7CF9770); margin-left: 1em; }
 
 /* level selector: the highlight is one element that glides between the choices */
-.seg { position: relative; display: flex; padding: 0.28em; border-radius: 0.85em; background-color: #00000058; }
+.seg { position: relative; display: flex; padding: 0.28em; border-radius: 1.35em; background-color: #00000058; }
 .seg .hl {
 	position: absolute; left: 0; top: 0; width: 0; height: 0;
-	border-radius: 0.6em;
+	border-radius: 1.1em;
 	decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%);
 	transition: left width 0.45s back-out;
 }
@@ -162,36 +167,36 @@ input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 /* Opacity does not multiply down from the hidden sheet: dimmed only while More is open, or the slider shows through a closed More. */
 #sheet.open .rowl.na input.range { opacity: 0.35; }
 .rowl.na { color: #62675F; }
-.card h4.second { margin-top: 1.1em; }
+.card h4.second { margin-top: 1.5em; }
 /* one small button in the card's corner closes the menu (Cort, 2026-12-01: less clutter than a row of its own) */
 .card .body { position: relative; }
-.closebtn { position: absolute; right: 2.1em; top: 0.75em; padding-top: 0.2em; padding-bottom: 0.2em; padding: 0.3em 0.8em; border-radius: 0.6em; font-size: 0.8em; color: #DFF5E6; background-color: #FFFFFF14; }
-.closebtn:hover { background-color: #FFFFFF26; }
+.closebtn { position: absolute; right: 1.3em; top: 0.55em; padding: 0.35em 0.9em; border-radius: 1em; font-size: 0.72em; letter-spacing: 0.14em; text-transform: uppercase; color: #B8C2BB; border: 1dp #FFFFFF2A; }
+.closebtn:hover { background-color: #FFFFFF14; color: #F2F2EA; }
 .nr-paper { width: 12em; }
 .sharpening-value.wide { width: 4.6em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
-input.range slidertrack { height: 0.45em; border-top: 0.52em #00000000; border-bottom: 0.53em #00000000; background-color: #00000066; }
+input.range slidertrack { height: 0.14em; border-top: 0.68em #00000000; border-bottom: 0.68em #00000000; background-color: #FFFFFF30; }
 /* the lit line runs on to the middle of the knob (the padding), so it ends under the white circle and no
    dark corners show between its round end and the circle (Cort, 2026-12-01) */
-input.range sliderprogress { height: 0.45em; padding-right: 0.6em; border-radius: 0.3em; decorator: horizontal-gradient(#6F9B82 #CFE3AE); }
+input.range sliderprogress { height: 0.14em; padding-right: 0.5em; border-radius: 0.07em; decorator: horizontal-gradient(#9BDBB5 #E6F4CC); }
 /* round knobs are a smooth-edged picture, not a shape cut from triangles (Cort saw the stair-steps) */
-input.range sliderbar { width: 1.2em; height: 1.2em; margin-top: 0.14em; decorator: image(na-dot); image-color: #F4F5EC; }
+input.range sliderbar { width: 1.0em; height: 1.0em; margin-top: 0.25em; decorator: image(na-dot); image-color: #FFFFFF; }
 input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 
 /* switch */
-.sw { position: relative; width: 3.1em; height: 1.75em; border-radius: 0.9em; background-color: #00000066; transition: background-color 0.3s cubic-out; }
-.sw .knob { position: absolute; left: 0.2em; top: 0.2em; width: 1.35em; height: 1.35em; decorator: image(na-dot); image-color: #F2F2EA; transition: left 0.35s back-out; }
+.sw { position: relative; width: 3.1em; height: 1.75em; border-radius: 0.9em; background-color: #00000050; border: 1dp #FFFFFF14; border-top-color: #00000060; transition: background-color 0.3s cubic-out; }
+.sw .knob { position: absolute; left: 0.24em; top: 0.22em; width: 1.2em; height: 1.2em; decorator: image(na-dot); image-color: #F2F2EA; transition: left 0.35s back-out; }
 .sw.on { decorator: linear-gradient(180deg, #86B095 0%, #5F8A70 100%); }
-.sw.on .knob { left: 1.55em; }
+.sw.on .knob { left: 1.6em; }
 /* Opacity does not multiply down the tree here: a child that sets its own replaces what its hidden parent
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
    dimmed button would show through a hidden card (Cort saw "Capture", "Off", "Start" floating). */
 #bar.open .sw.na { opacity: 0.4; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
-.seg.small { padding: 0.22em; border-radius: 0.7em; }
+.seg.small { padding: 0.22em; border-radius: 1.1em; }
 .seg.small .opt { padding: 0.3em 0.6em; }
-.seg.small .hl { border-radius: 0.5em; }
+.seg.small .hl { border-radius: 0.9em; }
 /* the card's bar takes the focus only while More is open, like the card's buttons */
 #sheet .opt { tab-index: none; nav: none; }
 #sheet.open #main .opt { tab-index: auto; nav: auto; }
@@ -200,9 +205,9 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .pw { flex: 0 0 auto; text-align: center; }
 .row > div.pw { margin-right: 0.9em; }
 .sw.big { width: 3.9em; height: 2.15em; border-radius: 1.08em; }
-.sw.big .knob { left: 0.22em; top: 0.22em; width: 1.7em; height: 1.7em; }
-.sw.big.on .knob { left: 1.98em; }
-.pwl { color: #B8C2BB; font-size: 0.8em; letter-spacing: 0.1em; line-height: 1.3em; margin-top: 0.3em; }
+.sw.big .knob { left: 0.26em; top: 0.24em; width: 1.55em; height: 1.55em; }
+.sw.big.on .knob { left: 2.02em; }
+.pwl { color: #A9B4AD; font-size: 0.6em; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; line-height: 1.3em; margin-top: 0.55em; }
 /* LOD Bias: the total as a number, and a slider to set any total */
 /* LOD Bias: the total as a number. Pressing the number opens a short list of totals above it;
    choosing one sets it and the list goes away (Cort, 2026-12-01: no slider). */
@@ -264,9 +269,18 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 /* the floating highlight: one white outline, no glow behind it (Cort 2026-12-01), that glides to whatever control
    the pointer is over (glass_view PlaceHover) */
 #hov { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; z-index: 8;
-	border: 2dp #F4F5EC; border-radius: 0.85em;
+	border: 1dp #FFFFFFA0; border-radius: 1.3em;
+	decorator: linear-gradient(180deg, #FFFFFF22 0%, #FFFFFF0A 100%);
 	transition: left top width height 0.28s back-out, opacity 0.2s cubic-out; }
 #hov.show { opacity: 1; }
+/* light on the glass under the pointer: a soft pool and a brighter top edge, placed with the hover outline */
+.spotwrap { position: absolute; left: 0; right: 0; top: 0; bottom: 0; }
+#spot { position: absolute; left: 0; top: -3.2em; width: 16em; height: 12.6em; opacity: 0; pointer-events: none;
+	decorator: radial-gradient(ellipse closest-side at 50% 50%, #FFFFFF3C 0%, #FFFFFF14 50%, #FFFFFF00 100%);
+	transition: left 0.28s back-out, opacity 0.25s cubic-out; }
+#spotedge { position: absolute; left: 0; top: 0; width: 16em; height: 2dp; opacity: 0; pointer-events: none;
+	decorator: linear-gradient(90deg, #FFFFFF00 0%, #FFFFFFE0 50%, #FFFFFF00 100%); transition: left 0.28s back-out, opacity 0.25s cubic-out; }
+#bar.lit #spot, #bar.lit #spotedge { opacity: 1; }
 #hov.jump { transition: opacity 0.2s cubic-out; }
 
 /* drawn only when the game hides the system pointer while the menu is open */
@@ -307,8 +321,9 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 .card .glass { border-radius: 1.2em; }
 .card .frost { border-radius: 1.2em; }
 .card .body { position: relative; padding: 1.1em 1.3em; }
-.card h4 { display: block; font-weight: 500; font-size: 0.82em; letter-spacing: 0.12em; color: #B8C2BB; margin-bottom: 0.5em; }
-.rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.38em 0; }
+.card h4 { display: block; font-weight: 500; font-size: 0.7em; letter-spacing: 0.2em; color: #9FAAA3; padding-bottom: 0.7em; margin-bottom: 0.2em; border-bottom: 1dp #FFFFFF1C; }
+.rowl { display: flex; align-items: center; justify-content: space-between; padding: 0.42em 0; border-bottom: 1dp #FFFFFF10; }
+.rowl:last-child { border-bottom: 1dp #FFFFFF00; }
 .rowl .val { padding: 0.35em 0.85em; }
 </style>
 </head>
@@ -428,7 +443,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 		<div class="val" data-if="loupe_ready" data-class-na="loupe_saving" data-event-click="loupe(1)">Snapshot</div>
 	</div>
 	<div id="bar">
-		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/>
+		<div class="shadow"/><div class="rimglow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
 		<div class="row">
 			<div class="pw stg d0">
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
