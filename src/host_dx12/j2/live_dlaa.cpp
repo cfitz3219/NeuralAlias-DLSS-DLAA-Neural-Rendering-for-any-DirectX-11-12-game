@@ -645,7 +645,7 @@ struct LiveHud {
     uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
     uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
     uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
-    uint64_t learn_after = 0;      // presents: a failed learning is tried again after this many
+    na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint64_t presents = 0, attempts_at_present = 0, copies_at_present = 0;
     uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents (relearn after 120)
     uint32_t learned = 0, run = 0;
@@ -664,7 +664,7 @@ struct LiveHud {
     // The judgement on a sheet (LiveHudJudgeCover), and until when that variant stays dropped.
     na::fglive::CoverJudge cover;
     na::fglive::CoverJudge watch;    // observation only for a direct backbuffer snapshot
-    uint64_t cover_barred_until = 0; // presents
+    na::fglive::PresentPause cover_barred_until;
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
     uint32_t known_skip = 0, known_run = 0, researches = 0;
@@ -986,8 +986,8 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_hud.variant = 0;
         g_live_hud.refused = false;
-        g_live_hud.cover_barred_until = g_live_hud.presents + 1800;
-        g_live_hud.learn_after = g_live_hud.presents + 600;
+        g_live_hud.cover_barred_until.Set(g_live_hud.presents, 1800, GetTickCount64());
+        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64());
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
                  double(g_live_hud.cover.last_share) * 100.0);
         snprintf(g_live_hud.method, sizeof g_live_hud.method, "none: HUD not separable, real frames only");
@@ -1011,7 +1011,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_snapshot_k.store(-1, std::memory_order_release);
         g_live_hud.refused = false;
-        g_live_hud.learn_after = g_live_hud.presents; // at once
+        g_live_hud.learn_after.Clear(g_live_hud.presents); // at once
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "The HUD sheet is being learned again (the frame's shape changed).");
         return true;
     }
@@ -9623,7 +9623,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         bool live_learn = false;
         if (!reduced && !native && frame && live_fg_on() && !live_variant_active()) {
             std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
-            live_learn = g_live_hud.presents >= g_live_hud.learn_after;
+            live_learn = g_live_hud.learn_after.Over(g_live_hud.presents, GetTickCount64());
         }
         if (!reduced && !native && frame && !g_record_stage && ((!g_record_done && na::capture::j2::Armed()) || live_learn) &&
             !g_screen_discovery_installed.load(std::memory_order_acquire)) { InstallScreenDiscovery(); g_record_owns_hooks = true; }
@@ -9762,7 +9762,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 if(live_fg_on()){
                     na::fglive::Sheet learned;na::fglive::Snapshot snap;
                     bool allow_sheet;
-                    { std::lock_guard<std::mutex> hud_lock(g_live_hud.m); allow_sheet = g_live_hud.presents >= g_live_hud.cover_barred_until; }
+                    { std::lock_guard<std::mutex> hud_lock(g_live_hud.m); allow_sheet = g_live_hud.cover_barred_until.Over(g_live_hud.presents, GetTickCount64()); }
                     const auto variant=na::fglive::ChooseHudVariant(g_trace.frame,shown,shown_size.ow,shown_size.oh,&learned,&snap,allow_sheet);
                     bool late=variant==na::fglive::HudVariant::SheetAfterScene; // the sheet also carries the scene
                     const char* late_why=nullptr;
@@ -9818,7 +9818,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     if(!live_found){
                         const size_t n=strlen(g_live_hud.verdict);
                         if(n+1<sizeof g_live_hud.verdict){g_live_hud.verdict[n]=')';g_live_hud.verdict[n+1]=0;}
-                        g_live_hud.learn_after=g_live_hud.presents+600; // look again in about ten seconds
+                        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64()); // look again in about ten seconds
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"none: HUD not separable, real frames only");
                     }else{
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;

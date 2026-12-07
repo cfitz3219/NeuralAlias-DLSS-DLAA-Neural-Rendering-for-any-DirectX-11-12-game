@@ -477,4 +477,15 @@ int main() { return test::run({
         for (uint32_t st : {kModelStateNone, kModelStateChanging, kModelStateApplied, kModelStateRefused})
             CHECK(NextModelState(st, true, 900, 500) == st);
     }},
+    {"a pause counted in presents is never longer than it is at 60 pictures a second", [] {
+        PresentPause p;
+        CHECK(p.Over(0, 1000)); // nothing set: no pause
+        p.Set(100, 1800, 50000);
+        CHECK(!p.Over(101, 50001));
+        CHECK(p.Over(1900, 50001));          // the count ended it (a fast game)
+        CHECK(!p.Over(100 + 1199, 50000 + 29999)); // 40 a second: just under 30 s, 1,199 presents
+        CHECK(p.Over(100 + 1200, 50000 + 30000));  // 40 a second: the time ended it at 30 s, not at 45
+        p.Clear(700);
+        CHECK(!p.Over(699, 999999) && p.Over(700, 0)); // "at once from this present" keeps its meaning
+    }},
 }); }

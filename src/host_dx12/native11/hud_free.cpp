@@ -45,7 +45,8 @@ struct State {
     // Learning
     bool recording = false;            // this frame's draws are recorded
     std::vector<Op> ops;
-    uint64_t frame = 0, learn_after = 0;
+    uint64_t frame = 0;
+    na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint32_t learned = 0;
     na::fglive::HudVariant variant = na::fglive::HudVariant::None;
     uint64_t sheet = 0;
@@ -60,7 +61,7 @@ struct State {
     bool pre_over = false;             //   more starts than kMaxRunCopies: no picture this frame
     na::fglive::CoverJudge cover;      //   the judgement on the picture (JudgeCover)
     na::fglive::CoverJudge watch;      // observation only for a direct backbuffer snapshot
-    uint64_t cover_barred_until = 0;   //   frame until which the variant is not taken again after the judgement dropped it
+    na::fglive::PresentPause cover_barred_until;   //   frame until which the variant is not taken again after the judgement dropped it
     na::fglive::SplitSearch split;     //   where inside the interface run the copy belongs (found on the picture)
     na::fglive::StreakCopy streak;     //   the run being drawn now
     uint32_t known_skip = 0, known_run = 0, researches = 0; // the split found before (tried first after a relearn)
@@ -417,7 +418,7 @@ na::fglive::HudVariant learn(uint64_t shown, uint32_t shown_w, uint32_t shown_h,
         return false;
     };
     auto v = na::fglive::ChooseHudVariant(plain, shown, shown_w, shown_h, sheet, snap,
-                                        g.frame >= g.cover_barred_until);
+                                        g.cover_barred_until.Over(g.frame, GetTickCount64()));
     *deferred = false;
     if (v == na::fglive::HudVariant::SheetRedraw) {
         *deferred = list_writes(0, at[sheet->final_op], sheet->sheet);
@@ -475,11 +476,11 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         na::fglive::Snapshot snap;
         bool deferred = false;
         g.variant = learn(shown, shown_w, shown_h, &sheet, &snap, &deferred);
-        const bool barred = g.variant == na::fglive::HudVariant::None && g.frame < g.cover_barred_until &&
+        const bool barred = g.variant == na::fglive::HudVariant::None && !g.cover_barred_until.Over(g.frame, GetTickCount64()) &&
             (sheet.verdict == na::fglive::SheetVerdict::Found || na::fglive::SheetAfterSceneFits(sheet));
         if (deferred) {
             snprintf(g.verdict, sizeof g.verdict, "%s", kDeferredVerdict);
-            g.learn_after = g.frame + 600;
+            g.learn_after.Set(g.frame, 600, GetTickCount64());
         } else if (na::fglive::UsesSheet(g.variant)) {
             g.sheet = sheet.sheet;
             g.final_k = 0;
@@ -501,14 +502,14 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         } else if (barred) {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
                      "looked for again later", double(g.cover.last_share) * 100.0);
-            g.learn_after = g.frame + 600;
+            g.learn_after.Set(g.frame, 600, GetTickCount64());
         } else if (g.variant == na::fglive::HudVariant::Snapshot) {
             g.snap_k = snap.draws_before;
             snprintf(g.verdict, sizeof g.verdict, "%s (sheet: %s)", na::fglive::SnapshotWhy(snap.verdict), na::fglive::SheetWhy(sheet.verdict));
         } else {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: the HUD could not be separated (sheet: %s; interface on the shown picture: %s; over the scene: %s)",
                      na::fglive::SheetWhy(sheet.verdict), na::fglive::SnapshotWhy(snap.verdict), na::fglive::SheetAfterSceneWhy(sheet));
-            g.learn_after = g.frame + 600;
+            g.learn_after.Set(g.frame, 600, GetTickCount64());
         }
         g.learned = g.variant != na::fglive::HudVariant::None ? 1u : 0u;
         snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
@@ -540,7 +541,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
                 g.learned = 0;
                 g.variant = na::fglive::HudVariant::None;
                 g.sheet_res.Reset();
-                g.learn_after = g.frame;
+                g.learn_after.Clear(g.frame);
                 snprintf(g.verdict, sizeof g.verdict, "The HUD is being learned again (the frame's shape changed).");
                 na::eventlog::Emit("hud_free11", "relearning (%llu): no HUD-free picture for 120 frames", static_cast<unsigned long long>(g.relearns));
             }
@@ -550,7 +551,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
     g.pre_copies = 0;
     g.edge.Reset();
-    if (!g.learned && g.frame >= g.learn_after) { g.recording = true; g.ops.clear(); }
+    if (!g.learned && g.learn_after.Over(g.frame, GetTickCount64())) { g.recording = true; g.ops.clear(); }
 }
 
 ID3D11Texture2D* Picture(const char** why)
@@ -590,8 +591,8 @@ void drop_by_picture(const char* what)
     g.learned = 0;
     g.variant = na::fglive::HudVariant::None;
     g.sheet_res.Reset();
-    g.cover_barred_until = g.frame + 1800; // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
-    g.learn_after = g.frame + 600;
+    g.cover_barred_until.Set(g.frame, 1800, GetTickCount64()); // not taken again for a while: a full-screen map or pause screen ends, a wrong reading does not
+    g.learn_after.Set(g.frame, 600, GetTickCount64());
     snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
              "looked for again later", double(g.cover.last_share > g.split.last_share ? g.cover.last_share : g.split.last_share) * 100.0);
     snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
@@ -695,8 +696,8 @@ void Reset()
     std::lock_guard<std::mutex> lock(g.m);
     g.recording = false; g.ops.clear(); g.learned = 0; g.variant = na::fglive::HudVariant::None;
     g.picture.Reset(); g.pre.Reset(); g.save.Reset(); g.picture_rtv.Reset(); g.sheet_res.Reset(); g.shared_picture.reset();
-    g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after = g.frame;
-    g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until = 0;
+    g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
+    g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
     g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0;
 }
 
