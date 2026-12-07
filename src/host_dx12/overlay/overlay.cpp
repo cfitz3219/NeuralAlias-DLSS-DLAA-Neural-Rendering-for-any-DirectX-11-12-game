@@ -2935,6 +2935,25 @@ void discard_menu_init_locked()
 bool ensure_init_locked(IDXGISwapChain* sc)
 {
     if (g_state.imgui_ready) {
+        // A replacement chain may belong to a NEW graphics device (the game rebuilt it after a driver
+        // reset, or a launcher handed over to the game) or to another window. The menu's lists, heaps
+        // and textures belong to the old device and its input hook to the old window: drawing with
+        // them on the new chain removed the device. Compare both; on a change everything of the menu
+        // is discarded and made again below, as at the first start.
+        ComPtr<ID3D12Device> now_device;
+        DXGI_SWAP_CHAIN_DESC now_desc{};
+        const bool device_changed = SUCCEEDED(swapchain_d3d12_device(sc, now_device)) && now_device && now_device.Get() != g_state.device.Get();
+        const bool window_changed = SUCCEEDED(sc->GetDesc(&now_desc)) && now_desc.OutputWindow && g_state.hwnd && now_desc.OutputWindow != g_state.hwnd;
+        if (device_changed || window_changed) {
+            const bool old_lost = g_state.device && FAILED(g_state.device->GetDeviceRemovedReason());
+            if (!old_lost && !menu_draws_complete()) return false; // its own draws still run on the old device: next frame; never wait in Present
+            na::eventlog::Emit("overlay", "the game's chain now belongs to another %s%s%s: the menu is rebuilt for it (old device %s)",
+                               device_changed ? "device" : "", device_changed && window_changed ? " and " : "", window_changed ? "window" : "",
+                               old_lost ? "lost" : "alive");
+            discard_menu_init_locked();
+        }
+    }
+    if (g_state.imgui_ready) {
         // A78: a replacement chain for the same window (on_chain_gone cleared
         // the slot) must be adopted here; the early return never did, so
         // resizes and later chain deaths went unnoticed and the buffer
