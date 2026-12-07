@@ -916,6 +916,20 @@ void write_vram_line()
     vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), "\r\n");
     append_status_text(vram_line, (std::min)(vn, int(sizeof(vram_line) - 1)));
 }
+int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
+{
+    const int sw = na::settings::Get().reflex_mode.load();
+    const int slot = sw >= 0 && sw <= 2 ? sw : 0;
+    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu valid=%llu cpu_to_present_ms=%.2f cpu_frames=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
+                  na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
+                  static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
+                  static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
+                  latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms, latency.latency_result, latency.latency_polls, latency.native_samples,
+                  latency.cpu_to_present_ms[slot], latency.cpu_to_present_frames[slot],
+                  latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
+                  latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),
+                  na::settings::Get().fg_enabled.load() != 0 ? 1u : 0u, latency.timing_why);
+}
 void write_fglive_line()
 {
     if (!na::present::LiveFrameGeneration()) return;
@@ -1013,6 +1027,9 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
+        char reflex[900];
+        const int count = format_reflex_line(reflex, sizeof reflex, na::latency::GetStats());
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
         write_vram_line();
         return;
@@ -1663,19 +1680,8 @@ void write_status_line()
     char lm[900];
     int ln = snprintf(lm, sizeof(lm), "latency request=%d available=%u confirmed=%u game_sleep=%u native_n=%llu native_ms=%.2f set=%d query=%d foreground=%u vrr=%u cpl_vsync=%u iflip=%u sync=%u flags=0x%X ready_ms=%.2f ready_p95=%.2f real_age_ms=%.2f real_age_p95=%.2f interval_ms=%.2f interval_p95=%.2f present_ms=%.2f backlog=%u\r\n", na::settings::Get().reflex_mode.load(), latency.available, latency.low_latency, latency.game_sleep, static_cast<unsigned long long>(latency.native_samples), latency.native_render_ms, latency.set_result, latency.query_result, latency.foreground, latency.fullscreen_vrr, latency.vsync_override, latency.independent_flip, pr.requested_sync, pr.requested_flags, pr.ready_age.mean, pr.ready_age.p95, pr.real_age.mean, pr.real_age.p95, pr.submit_interval.mean, pr.submit_interval.p95, pr.present_call.mean, pr.backlog);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    {   // Reflex for every game: who times it and why, then the driver's measured delay by switch position
-        // (frame start to the graphics card finishing it; the mouse and the screen are not included).
-        const int sw = na::settings::Get().reflex_mode.load();
-        ln = snprintf(lm, sizeof(lm), "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
-                      na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
-                      static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
-                      static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
-                      latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms,
-                      latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
-                      latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),
-                      na::settings::Get().fg_enabled.load() != 0 ? 1u : 0u, latency.timing_why);
-        if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
-    }
+    ln = format_reflex_line(lm, sizeof lm, latency);
+    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = snprintf(lm, sizeof(lm), "reflex_observers sleep=%u marker=%u dropped=%llu (incoming calls, not engine-placement qualification)\r\n", latency.sleep_observer, latency.marker_observer, static_cast<unsigned long long>(latency.audit_dropped));
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     for (uint32_t kind = 0; kind < na::latency::NativeAudit::Slots; ++kind) {

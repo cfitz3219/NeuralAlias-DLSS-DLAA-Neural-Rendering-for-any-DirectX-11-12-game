@@ -1,7 +1,7 @@
 // The HUD-free picture on the native DX11 route: the same three variants as on DX12 (j2/live_dlaa.cpp),
 // learned the same way (core/live_frame_gen.hpp ChooseHudVariant) from one recorded frame:
 //  - hudfree/sheet-redraw, a separate HUD sheet composited by one final draw into the shown picture: at the sheet's
-//    first draw of the frame its contents are copied (pre-HUD); at the final draw the sheet's contents
+//    learned point in the run its contents are copied (pre-HUD); at the final draw the sheet's contents
 //    are swapped for that copy, the same draw is issued once more into our picture, and the game's
 //    render targets and sheet are put back before the game's own draw runs.
 //  - hudfree/snapshot-before-interface, the interface drawn straight onto the shown picture: right before its first interface draw
@@ -71,7 +71,7 @@ ID3D12Resource* EffectsPicture(const char** why);
 // staging copies a frame or more later (never waiting on the GPU). While capturing, learning runs too.
 void CaptureFrames(const wchar_t* dir, uint32_t frames);
 
-// The judgement on the picture for hudfree/sheet-after-scene (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by
+// The judgement on both sheet variants (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by
 // the presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers what to do
 // with this frame's generated pictures (na::fglive::kCover*): show them; hold them back while the copy point inside
 // the interface run is still being searched for; or the variant was dropped just now.

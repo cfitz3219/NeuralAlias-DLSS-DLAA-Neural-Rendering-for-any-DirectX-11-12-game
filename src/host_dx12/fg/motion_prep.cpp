@@ -18,7 +18,7 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= w || id.y >= h) return;
     float2 v = motion_in[id.xy];
-    if (v.x == 0 && v.y == 0) {
+    if (!all(isfinite(v)) || all(v == 0)) {
         // nearest known vectors on a 9x9 grid, 4 pixels apart (16 render pixels each way), nearest ring first
         float2 sum = 0; float n = 0;
         [loop] for (int r = 1; r <= 4 && n == 0; ++r) {
@@ -27,11 +27,11 @@ void main(uint3 id : SV_DispatchThreadID)
                     if (max(abs(dx), abs(dy)) != r) continue;
                     int2 q = clamp(int2(id.xy) + int2(dx, dy) * 4, int2(0, 0), int2(w - 1, h - 1));
                     float2 u = motion_in[q];
-                    if (u.x != 0 || u.y != 0) { sum += u; n += 1; }
+                    if (all(isfinite(u)) && any(u != 0)) { sum += u; n += 1; }
                 }
             }
         }
-        if (n > 0) v = sum / n;
+        v = n > 0 ? sum / n : float2(0, 0);
     }
     filled[id.xy] = v;
     for_fg[id.xy] = length(v * scale) < deadzone ? float2(0, 0) : v;

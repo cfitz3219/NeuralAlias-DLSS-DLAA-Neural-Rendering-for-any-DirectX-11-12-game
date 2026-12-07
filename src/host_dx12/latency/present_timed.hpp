@@ -81,10 +81,32 @@ struct ChainBinding {
 struct PresentFrames {
     uint64_t frame = 0; // the newest frame started
     bool open = false;  // its start markers were sent; its Present has not begun yet
-    uint64_t Start() { open = true; return ++frame; }
+    uint64_t wake_us = 0;
+    int wake_mode = -1;
+    uint64_t Start(uint64_t now_us = 0, int mode = -1)
+    {
+        wake_us = now_us; wake_mode = mode; open = true;
+        return ++frame;
+    }
+    bool CpuTimeToPresent(uint64_t now_us, int mode, float& ms) const
+    {
+        return open && mode >= 0 && mode == wake_mode && NativeDuration(wake_us, now_us, ms);
+    }
     // The frame this Present closes, or 0 when no frame was started (the first Present, or after Reset).
     uint64_t Present() { if (!open) return 0; open = false; return frame; }
     void Reset() { open = false; }
+};
+
+// NVAPI returns a window of old frame IDs, including after a mode change. Only credit our
+// completed frame to the position it actually ran under. A reused slot rejects the older ID.
+struct CompletedModes {
+    struct Entry { uint64_t id = 0; int mode = -1; };
+    std::array<Entry, 256> frames{};
+    void Record(uint64_t id, int mode) { if (id) frames[id % frames.size()] = {id, mode}; }
+    int Find(uint64_t id) const {
+        const auto& slot = frames[id % frames.size()];
+        return id && slot.id == id ? slot.mode : -1;
+    }
 };
 
 // Measured delay by switch position across the whole session, so one run compares Off with On

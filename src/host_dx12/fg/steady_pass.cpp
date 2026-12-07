@@ -53,6 +53,7 @@ float3 encodePq(float3 c) {
 Texture2D<float4> older : register(t0);
 Texture2D<float4> newer : register(t1);
 Texture2D<float2> motion : register(t2);
+SamplerState bilinear : register(s0);
 RWTexture2D<float4> generated : register(u0);
 RWByteAddressBuffer touched : register(u1);
 cbuffer Frame : register(b0) { uint width, height; float2 mvScale; uint countAt; float fraction; };
@@ -63,6 +64,23 @@ groupshared float v5[24*24];
 groupshared float h9[24*16];
 float proxyLuma(float3 color) {
     return dot(sign(color)*pow(abs(color),1.0/2.2), float3(.2126,.7152,.0722));
+}
+float luminance(float3 color) {
+#if NA_PICTURE == 1
+    return dot(color,float3(.2627,.6780,.0593));
+#else
+    return dot(color,float3(.2126,.7152,.0722));
+#endif
+}
+float sampleLuma(Texture2D<float4> picture, float2 pos, int2 edge) {
+#if NA_PICTURE == 2
+    return luminance(picture.SampleLevel(bilinear,(pos+.5)/float2(edge+1),0).rgb);
+#else
+    int2 a=int2(floor(pos)), b=min(a+1,edge);
+    float2 f=frac(pos);
+    return lerp(lerp(luminance(DECODE(picture[a].rgb)),luminance(DECODE(picture[int2(b.x,a.y)].rgb)),f.x),
+                lerp(luminance(DECODE(picture[int2(a.x,b.y)].rgb)),luminance(DECODE(picture[b].rgb)),f.x),f.y);
+#endif
 }
 [numthreads(16,16,1)]
 void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupIndex) {
@@ -104,11 +122,13 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
     uint2 at=min(p*mSize/size,mSize-1);
     float2 scale=float2(size)/float2(mSize);
     // Include adjacent motion so a thin moving object can veto the still-background rule.
-    float speed=0;
+    float2 center=motion[at]*mvScale*scale;
+    float speed=0, spread=0;
     [unroll] for(int yy=-1;yy<=1;yy++) {
         [unroll] for(int xx=-1;xx<=1;xx++) {
             float2 v=motion[clamp(int2(at)+int2(xx,yy),int2(0,0),int2(mSize)-1)]*mvScale*scale;
             speed=max(speed,all(isfinite(v))?length(v):1e6);
+            spread=max(spread,length(v-center));
         }
     }
     float weight=saturate((.85-speed)/.55)*saturate((2.3-disagreement)/1.4);
@@ -117,6 +137,44 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         float3 atTime=lerp(DECODE(older[p].rgb),DECODE(newer[p].rgb),fraction);
         generated[p]=float4(ENCODE(lerp(DECODE(g.rgb),atTime,weight)),g.a);
         InterlockedAdd(changed,1);
+    } else if(speed>=.85 && speed<min(width,height)*.25 && spread<1.5+.12*speed) {
+        // Keep moving detail from flashing outside both real pictures. A branch can
+        // legitimately cross this pixel between frames: check its measured path too.
+        float4 g=generated[p];
+        float3 rgb=DECODE(g.rgb);
+        float y=luminance(rgb), a=luminance(DECODE(older[p].rgb)), b=luminance(DECODE(newer[p].rgb));
+        float lo=min(a,b),hi=max(a,b), fixedDelta=hi-lo;
+        // In an otherwise steady neighbourhood only intervene for large isolated flashes.
+        float localChange=smoothstep(2.3,4.6,disagreement)*smoothstep(.03,.09,fixedDelta/(1+max(0,lo)));
+        float lowScale=lerp(.68,.94,localChange), highScale=lerp(1.10,1.06,localChange);
+        float slack=lerp(.075,.025,localChange);
+        bool movingContrast=fixedDelta>.09+.12*max(0,lo);
+        if(y>0 && (movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)) {
+            // Vectors live on the newer picture. Look up the vector at the estimated
+            // arrival point to account for changing displacement across a zoom or pan.
+            float2 next=float2(p)-(1-fraction)*center;
+            float2 v=motion.SampleLevel(bilinear,(next+.5)/float2(size),0)*mvScale*scale;
+            float2 prev=float2(p)+fraction*v;
+            next=float2(p)-(1-fraction)*v;
+            bool consistent=length(v-center)<3+.35*speed;
+            if(consistent && all(prev>=0) && all(next>=0) && all(prev<=edge) && all(next<=edge)) {
+                a=sampleLuma(older,prev,edge); b=sampleLuma(newer,next,edge);
+                float pathLo=min(a,b),pathHi=max(a,b);
+                float lower=lowScale*min(lo,pathLo)-slack,upper=highScale*max(hi,pathHi)+slack;
+                // The narrower moving interval is evidence only if the two real
+                // samples on that path agree better than the samples at a fixed pixel.
+                if(movingContrast) {
+                    float trust=saturate(1-2*(pathHi-pathLo)/fixedDelta);
+                    lower=lerp(lower,.97*pathLo-.035,trust);
+                    upper=lerp(upper,1.03*pathHi+.035,trust);
+                }
+                float target=clamp(y,lower,max(0,upper));
+                if(target!=y) {
+                    generated[p]=float4(ENCODE(rgb*min(target/y,2.0)),g.a);
+                    InterlockedAdd(changed,1);
+                }
+            }
+        }
     }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -154,7 +212,12 @@ bool SteadyPass::Init(ID3D12Device* device, DXGI_FORMAT format, char* reason, si
     p[0].DescriptorTable = {2, ranges};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     p[1].Constants = {0, 0, 6};
-    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxAnisotropy = 1;
+    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))

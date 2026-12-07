@@ -15,6 +15,7 @@
 
 #include <DirectXPackedVector.h>
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -256,7 +257,14 @@ int main()
     REQUIRE(pass.Init(d.device.Get(), fmt, why, sizeof why));
     Reference ref;
     REQUIRE(ref.Init(d.device.Get()));
-    auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label, float fraction = 0.5f) -> int {
+    auto run = [&](const std::vector<float>& prod_motion, float scale, const std::vector<float>& ref_motion, const char* label,
+                   float fraction = 0.5f, bool flashes = false) -> int {
+        auto interpolated = gen;
+        const size_t flash = size_t(30 * W + 72), crossing = size_t(30 * W + 58);
+        if (flashes) for (int channel = 0; channel < 3; ++channel) {
+            interpolated[flash * 4 + channel] = pv::XMConvertFloatToHalf(4.f);
+            interpolated[crossing * 4 + channel] = pv::XMConvertFloatToHalf(2.5f);
+        }
         test::List l;
         REQUIRE(l.Create(d.device.Get()));
         std::vector<ComPtr<ID3D12Resource>> keep;
@@ -269,8 +277,8 @@ int main()
         const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         upload(d, l, t_old.Get(), older.data(), W * 8, H, srv, keep);
         upload(d, l, t_new.Get(), newer.data(), W * 8, H, srv, keep);
-        upload(d, l, g_prod.Get(), gen.data(), W * 8, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
-        upload(d, l, g_ref.Get(), gen.data(), W * 8, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
+        upload(d, l, g_prod.Get(), interpolated.data(), W * 8, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
+        upload(d, l, g_ref.Get(), interpolated.data(), W * 8, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, keep);
         upload(d, l, m_prod.Get(), prod_motion.data(), MW * 8, MH, srv, keep);
         upload(d, l, m_ref.Get(), ref_motion.data(), MW * 8, MH, srv, keep);
         REQUIRE(pass.Record(l.list.Get(), g_prod.Get(), t_old.Get(), t_new.Get(), m_prod.Get(), W, H, scale, scale, 5, na::fg::SteadyPass::kLinear, fraction));
@@ -287,8 +295,8 @@ int main()
         for (size_t i = 0; i < n; ++i) {
             bool diff = false;
             for (int c = 0; c < 4; ++c) {
-                if (a[i * 4 + c] != b[i * 4 + c]) ++mismatches;
-                if (a[i * 4 + c] != gen[i * 4 + c]) diff = true;
+                if (!(flashes && i == flash && c < 3) && a[i * 4 + c] != b[i * 4 + c]) ++mismatches;
+                if (a[i * 4 + c] != interpolated[i * 4 + c]) diff = true;
             }
             if (diff) ++changed;
         }
@@ -297,6 +305,10 @@ int main()
         std::printf("%s: pixels %zu, changed %u, counted %u, mismatches against the shader %u\n", label, n, changed, counted, mismatches);
         if (fraction == 0.5f) {
             CHECK(mismatches == 0);
+            if (flashes) {
+                CHECK(pv::XMConvertHalfToFloat(a[flash * 4]) < .7f);
+                CHECK(a[crossing * 4] == interpolated[crossing * 4]); // the moving bright line at x=60
+            }
         } else {
             // A stationary sample with changing brightness must occupy its own x3 time.
             const size_t p = leaf;
@@ -311,6 +323,7 @@ int main()
     };
     if (run(motion, 1.f, motion, "mv_scale 1") != 0) return 1;
     if (run(motion, 0.5f, halved, "mv_scale 0.5") != 0) return 1;
+    if (run(motion, 1.f, motion, "moving highlight and crossing line", .5f, true) != 0) return 1;
 
     if (run(motion, 1.f, motion, "x3 first", 1.f / 3.f) != 0) return 1;
     if (run(motion, 1.f, motion, "x3 second", 2.f / 3.f) != 0) return 1;
@@ -449,6 +462,9 @@ int main()
         std::vector<ComPtr<ID3D12Resource>> keep;
         auto t_in = test::CreateTexture(d.device.Get(), PW, PH, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
         REQUIRE(t_in);
+        at(m, 14, 10)[0] = NAN;      // a good neighbour supplies this missing measurement
+        at(m, 18, 10)[1] = INFINITY; // invalid neighbours must never poison the fill
+        at(m, 0, 20)[0] = NAN;       // no finite measurement within reach
         upload(d, l, t_in.Get(), m.data(), PW * 8, PH, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, keep);
         na::fg::MotionPrep prep;
         REQUIRE(prep.Record(l.list.Get(), d.device.Get(), t_in.Get(), 2.f, 2.f, 1.f, 0));
@@ -460,6 +476,8 @@ int main()
         d.queue->ExecuteCommandLists(1, lists);
         d.WaitIdle();
         auto filled = rows_of<float>(rf.Get(), ff, PW * 2, PH), for_fg = rows_of<float>(rg.Get(), fg, PW * 2, PH);
+        CHECK(std::all_of(filled.begin(), filled.end(), [](float v){ return std::isfinite(v); }));
+        CHECK(std::all_of(for_fg.begin(), for_fg.end(), [](float v){ return std::isfinite(v); }));
         CHECK(at(filled, 10, 10)[0] == 4.f);                 // known: unchanged
         CHECK(at(filled, 14, 10)[0] == 4.f);                 // 4 px away on the grid: filled
         CHECK(at(filled, 26, 10)[0] == 4.f);                 // 16 px away: filled (the farthest ring)

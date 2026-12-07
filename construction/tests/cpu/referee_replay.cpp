@@ -1,6 +1,7 @@
 #include "core/referee_selection.hpp"
 #include <array>
 #include <cstdio>
+#include <cstring>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -55,8 +56,9 @@ void SampleDisplay(const Image& screen, uint32_t w, uint32_t h, const TileLocati
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    const bool inspect_history = argc == 2 && std::strcmp(argv[1], "--transient-history") == 0;
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 2;
 #endif
@@ -102,6 +104,7 @@ int main()
         bool tiles = screen && width == display[0] && height == display[1];
         const uint32_t layouts = screen ? PaddedLayouts(width, height, display[0], display[1]) : 0;
         const float* registered = nullptr;
+        Image evaluated;
         if (screen) {
             Image comparison{width, height, std::vector<float>(count)};
             SampleThumb(current, values.data() + BlockOffset(kThumbInput));
@@ -109,6 +112,7 @@ int main()
             if (!Read(comparison.v.data(), count)) return 2;
             SampleThumb(comparison, values.data() + BlockOffset(kThumbOutput));
             SampleTiles(comparison, values.data() + BlockOffset(kTileOutput), active_tiles);
+            if (inspect_history && tiles) evaluated = std::move(comparison);
             comparison.w = display[0];
             comparison.h = display[1];
             comparison.v.resize(size_t(display[0]) * display[1]);
@@ -139,7 +143,13 @@ int main()
             if (pair) {
                 MotionInputs input{&current, &previous, &motion, width, height, temporal[2], temporal[3],
                                    {temporal[0], temporal[1]}, {prior_jitter[0], prior_jitter[1]}};
+                if (evaluated.w) input.evaluated = &evaluated;
                 SamplePoints(input, values.data() + BlockOffset(kPoints));
+                if (input.evaluated) {
+                    const auto history = ScoreTransientHistory(values.data() + BlockOffset(kPoints));
+                    std::printf("frame=%llu departed=%u retained=%u evidence=%d\n",
+                                static_cast<unsigned long long>(ordinal), history.departed, history.retained, history.Present());
+                }
             }
         }
         const auto score = Score({values.data(), screen, tiles, pair, std::hypot(dx, dy), registered});

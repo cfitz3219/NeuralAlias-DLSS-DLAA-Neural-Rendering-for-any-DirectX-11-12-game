@@ -135,6 +135,10 @@ struct State {
     std::atomic<bool> restarts_stale{false}; // the Referee was switched off: the account starts again
     bool kind_seeded = false;
     std::atomic<bool> kind_screen_stale{false};
+    const void* history_screen = nullptr;
+    shadow::Context history_scene;
+    uint64_t history_last_pair = 0, history_logged_at = 0;
+    unsigned history_consecutive = 0;
     struct JitterControl {
         const void* source = nullptr;
         shadow::Context scene;
@@ -513,6 +517,9 @@ void copy(ID3D12GraphicsCommandList* l, Img which, ID3D12Resource* src, D3D12_RE
 
 void forget_kind_screen_locked()
 {
+    g.history_screen = nullptr;
+    g.history_consecutive = 0;
+    g.history_last_pair = g.history_logged_at = 0;
     g.kind.ForgetScreen();
     g.kind_screen = nullptr;
     na::referee::belief::ClearInterface();
@@ -659,6 +666,29 @@ void collect_sample()
         }
         if (g.done_screen) g.kind_screen = g.swapchain;
         score = na::referee::Score(observations);
+        if (g.done_screen && g.done_pair && g.preview_exact && !g.invalidated) {
+            const auto history = ScoreTransientHistory(samples + BlockOffset(kPoints));
+            const auto now = GetTickCount64();
+            const bool same = g.history_screen == g.swapchain && g.history_scene.SameTemporalSequence(g.captured_context);
+            if (!same || now - g.history_last_pair > 6500) {
+                g.history_consecutive = 0;
+                g.history_logged_at = 0;
+            }
+            g.history_screen = g.swapchain;
+            g.history_scene = g.captured_context;
+            g.history_last_pair = now;
+            if (history.Present()) {
+                g.history_consecutive = (std::min)(g.history_consecutive + 1, 3u);
+                if (g.history_consecutive == 3 && (!g.history_logged_at || now - g.history_logged_at >= 15000)) {
+                    g.history_logged_at = now;
+                    na::eventlog::Emit("referee_transient_history",
+                                       "frame=%llu departed=%u retained=%u why=\"Old highlights remain after the current scene lost them. Check for a separate effects pass before choosing a reconstruction point.\"",
+                                       static_cast<unsigned long long>(g.main_ordinal), history.departed, history.retained);
+                }
+            } else {
+                g.history_consecutive = 0;
+            }
+        }
         if (!g.kind_seeded) {
             g.kind_seeded = true;
             const uint32_t remembered = na::referee::memory::RememberedKind();
@@ -1321,6 +1351,11 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
         k.sx = g.mv_scale[0]; k.sy = g.mv_scale[1];
         k.djx = g.main_jitter[0] - g.pre_jitter[0];
         k.djy = g.main_jitter[1] - g.pre_jitter[1];
+        // Native-grid input and output use the same sample locations. A
+        // rescaled output needs its own comparison footprint.
+        k.pad0 = aligned ? 1u : 0u;
+        std::memcpy(k.locations.cell, g.pre_jitter, sizeof g.pre_jitter);
+        std::memcpy(k.locations.cell + 2, g.main_jitter, sizeof g.main_jitter);
         run(g.points.Get(), k, (kGridW + 7) / 8, (kGridH + 5) / 6);
     }
     D3D12_RESOURCE_BARRIER after[2]{};

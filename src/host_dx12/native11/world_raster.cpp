@@ -542,24 +542,35 @@ bool CornerCopies::Make(ID3D11ShaderResourceView *source, UINT w, UINT h,
 }
 
 CornerCopies::Entry *CornerCopies::Find(ID3D11ShaderResourceView *source,
-                                        UINT w, UINT h, const char **why) {
+                                        UINT w, UINT h, uint64_t frame, const char **why) {
   if (!source || !w || !h) return nullptr;
   for (auto &e : entries_)
     if (e.source.Get() == source && e.w == w && e.h == h) return &e;
   constexpr size_t kMost = 8;
+  Entry *retired = nullptr;
   if (entries_.size() >= kMost) {
-    if (why) *why = "the world reads more full-size pictures than can be made small";
-    return nullptr;
+    auto oldest = std::min_element(entries_.begin(), entries_.end(),
+                                   [](const Entry &a, const Entry &b) { return a.used < b.used; });
+    // Protect this frame's borrowed views and the preceding frame's working set.
+    if (oldest->used >= frame || frame - oldest->used < 2) {
+      if (why) *why = "all small input copies are in use this frame or the previous frame";
+      return nullptr;
+    }
+    retired = &*oldest;
   }
   Entry e;
   if (!Make(source, w, h, e, why)) return nullptr;
+  if (retired) {
+    *retired = std::move(e);
+    return retired;
+  }
   entries_.push_back(std::move(e));
   return &entries_.back();
 }
 
 bool CornerCopies::Can(ID3D11ShaderResourceView *source, UINT small_w,
                        UINT small_h, uint64_t frame, const char **why) {
-  Entry *found = Find(source, small_w, small_h, why);
+  Entry *found = Find(source, small_w, small_h, frame, why);
   if (found) found->used = frame;
   return found != nullptr;
 }
@@ -569,7 +580,7 @@ ID3D11ShaderResourceView *CornerCopies::Get(ID3D11DeviceContext *ctx,
                                             UINT small_w, UINT small_h,
                                             uint64_t run, uint64_t frame,
                                             const char **why) {
-  Entry *found = ctx ? Find(source, small_w, small_h, why) : nullptr;
+  Entry *found = ctx ? Find(source, small_w, small_h, frame, why) : nullptr;
   if (!found) return nullptr;
   if (found->run != run) {
     // The game's own state comes back with the list's end.
