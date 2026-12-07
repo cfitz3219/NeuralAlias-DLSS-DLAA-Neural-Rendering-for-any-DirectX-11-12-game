@@ -4330,7 +4330,10 @@ struct On<sl::list::RSSetViewports> {
                 if (n) std::copy_n(v, n, ls.raster_viewports);
             }
         });
-        if (!n || !v) return;
+        if (!n || !v) {
+            emit_op(r, NA_OP_RS_VIEWPORT, {0}, nullptr, 0, 0, n ? NA_EVF_METHOD_UNOBSERVED : 0u);
+            return;
+        }
         // Every viewport (review): 6 floats each, first one also in a[].
         constexpr UINT kMax = D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
         float all[kMax * 6];
@@ -4392,7 +4395,10 @@ struct On<sl::list::ClearState> {
         s.raster_topology=D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;s.restorable=true;
         s.vertex_mask=0;s.index_known=false;s.index_buffer={};s.stencil_ref=0;std::fill_n(s.blend_factor,4,0.f);
         s.game_stream_output=false;std::fill_n(s.game_so,D3D12_SO_BUFFER_SLOT_COUNT,D3D12_GPU_VIRTUAL_ADDRESS{0});s.predicate=nullptr;s.predicate_offset=0;++s.key_revision[0];++s.key_revision[1];++s.read_revision[0];++s.read_revision[1];
-    });}
+    });
+        Rec r;
+        if (begin_op(l, &r)) emit_op(r, NA_OP_RS_VIEWPORT, {0});
+    }
 };
 template <>
 struct On<sl::list::SOSetTargets> {
