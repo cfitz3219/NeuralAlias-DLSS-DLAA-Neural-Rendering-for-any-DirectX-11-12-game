@@ -1337,7 +1337,7 @@ int DepthReadFixture(Game& g, bool debug_layer)
 // The reduced world can also go through another texture before presentation.
 int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_world = false, bool test_native_motion_return = false)
 {
-    (void)test_native_motion_return; // read only in builds with the native DLAA checks
+    (void)test_native_motion_return; // read only in the build with the DLAA fixtures
     D3D11_TEXTURE2D_DESC d{};
     game.color->GetDesc(&d);
     if (scaled) {

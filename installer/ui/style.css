@@ -30,13 +30,12 @@ textarea,input{user-select:text;-webkit-user-select:text}
 /* the backdrop: one glow in the game's colour and fine contour lines */
 .bd{position:absolute;inset:0;z-index:0;pointer-events:none;
   background:radial-gradient(ellipse 54% 62% at 34% 46%,var(--bg0) 0%,transparent 74%),radial-gradient(ellipse 50% 60% at 96% 104%,hsla(var(--ah),60%,4%,.7) 0%,transparent 70%),linear-gradient(165deg,var(--bg1) 0%,var(--bg2) 100%)}
-.bd svg{position:absolute;inset:0;width:100%;height:100%;color:var(--accent-hi);opacity:.24;
-  -webkit-mask-image:radial-gradient(ellipse 46% 56% at 32% 56%,#000 30%,transparent 100%);mask-image:radial-gradient(ellipse 46% 56% at 32% 56%,#000 30%,transparent 100%)}
+.bd canvas{display:block;width:100%;height:100%;opacity:.305}
 .win > .bar,.win > .views,.win > .foot{position:relative;z-index:1}
 
 /* title bar: moves the window; its buttons stay buttons */
 .bar{flex:none;display:flex;align-items:center;justify-content:space-between;height:46px;padding-left:34px;border-bottom:1px solid var(--hair);-webkit-app-region:drag;app-region:drag}
-.brand{font:300 italic 23px/1 var(--display);letter-spacing:.02em}
+.brand{font:600 23px/1 var(--display);letter-spacing:.02em}
 .wctl{display:flex;align-self:stretch;padding-right:13px;-webkit-app-region:no-drag;app-region:no-drag}
 .wctl button{width:55px;border:0;background:transparent;display:grid;place-items:center;cursor:pointer;color:var(--ink);transition:background .15s}
 .wctl button:hover{background:rgba(255,255,255,.1)}

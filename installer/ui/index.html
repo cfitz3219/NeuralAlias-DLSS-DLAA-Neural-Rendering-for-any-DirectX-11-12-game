@@ -8,7 +8,7 @@
 </head>
 <body>
 <div class="win" id="win">
-  <div class="bd" id="bd" aria-hidden="true"></div>
+  <div class="bd" aria-hidden="true"><canvas id="waves"></canvas></div>
   <div class="bar">
     <span class="brand">NeuralAlias</span>
     <div class="wctl">
@@ -124,13 +124,14 @@
       <h3 id="pop-h">Before you start</h3>
       <ol>
         <li><span class="n">1</span><div><b>Turn off all anti-aliasing in the game's own settings.</b></div></li>
-        <li><span class="n">2</span><div><b>Games that require anti-cheat are not supported.</b></div></li>
+        <li><span class="n">2</span><div><b>Anti-cheat may flag graphics add-ons. Install only if you accept the risk to your account.</b></div></li>
         <li id="note-driver"><span class="n">3</span><div><b>Install the latest driver for your graphics card.</b></div></li>
       </ol>
       <div class="pbtns"><button type="button" id="pop-never">Don't Show Me Again</button><button type="button" class="ok" id="pop-ok">OK</button></div>
     </div>
   </div>
 </div>
+<script src="waves.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -295,22 +295,6 @@
     var hl=$("azhl"),b=azBtn[key(g).charAt(0)];
     if(b){hl.style.left=(az.offsetLeft+b.offsetLeft)+"px";hl.style.top=(az.offsetTop+b.offsetTop)+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px";hl.style.opacity="1"}else hl.style.opacity="0";
   }
-  /* fine contour lines behind everything, drawn once; their colour follows the game through currentColor */
-  (function(){
-    var W=1440,H=884,out='<svg viewBox="0 0 '+W+' '+H+'" preserveAspectRatio="xMidYMid slice" fill="none" stroke="currentColor" stroke-width="1">';
-    function bundle(n,f){
-      for(var k=0;k<n;k++){
-        var d="";
-        for(var x=-40;x<=1480;x+=20)d+=(x===-40?"M":"L")+x+" "+f(x,k).toFixed(1);
-        out+='<path d="'+d+'"/>';
-      }
-    }
-    /* one ribbon arching over the carousel, one sweeping under it, one thin drift across the floor */
-    bundle(20,function(x,k){var t=x/900;return 520-(300-k*9)*Math.pow(Math.sin(Math.PI*Math.min(1,Math.max(0,t))),1.25)+k*4+26*Math.sin(t*7+k*0.16)});
-    bundle(18,function(x,k){var t=x/920;return 585+(190-k*7)*Math.pow(Math.sin(Math.PI*Math.min(1,Math.max(0,t))),1.1)-k*3+22*Math.sin(t*6.2+1.4+k*0.14)});
-    bundle(9,function(x,k){var t=x/1000;return 690+k*8+40*Math.sin(t*5.1+k*0.2)});
-    $("bd").innerHTML=out+"</svg>";
-  })();
   function openWin(){win.classList.remove("opening");void win.offsetWidth;win.classList.add("opening")}
 
   /* ---------- first-open notes ---------- */

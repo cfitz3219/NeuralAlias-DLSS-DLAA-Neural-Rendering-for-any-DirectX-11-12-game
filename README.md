@@ -46,7 +46,7 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 ## Before you play
 
 - **Turn off the game's own anti-aliasing.** NeuralAlias replaces it and cannot run on top of it.
-- **Skip online games that use anti-cheat.** Games that require anti-cheat are not supported. Where a game lets you play with its anti-cheat switched off, switch it off first.
+- **Check the game's anti-cheat policy.** Anti-cheat may flag graphics add-ons. Using NeuralAlias could lead to account restrictions. Install only if you accept that risk.
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
 
