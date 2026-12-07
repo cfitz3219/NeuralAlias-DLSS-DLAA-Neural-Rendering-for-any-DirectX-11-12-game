@@ -259,6 +259,10 @@ public:
     const Selection& Current() const { return sel_; }
     const Stats& GetStats() const { return stats_; }
     uint32_t SceneDrawsThisFrame() const { return scene_draws_; }
+    // Reads of the scene colour so far this frame, and which of them (1-based) is at this moment
+    // the first read after the last scene draw (0 = none): the host can tell which read is the point.
+    uint32_t ColorReadsThisFrame() const { return color_reads_; }
+    uint32_t PointReadThisFrame() const { return first_read_after_scene_pending_; }
     uint64_t FrameEventCount() const { return events_; }
     // The scene was seen to be drawn through material layers (kept until the scene depth changes).
     bool Layered() const { return wide_; }

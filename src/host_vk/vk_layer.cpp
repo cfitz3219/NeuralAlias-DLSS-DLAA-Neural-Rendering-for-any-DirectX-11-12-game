@@ -150,7 +150,7 @@ struct Config {
     bool enabled = false;
     bool jitter = false;        // inject sub-pixel camera jitter (and mip bias)
     float mip_bias = -1.f;      // added to new mip-mapped samplers when jitter is on
-    uint32_t jitter_phases = 8;
+    uint32_t jitter_phases = 16; // DLAA: a 16-sample cycle
     uint32_t preset = 12;       // DLSS preset L for DLAA, same as DX11
     uint32_t copy_test = 0;     // 1: copy instead of DLSS; tests: 2 swaps red and blue, 3 shows the motion vectors
     std::filesystem::path log_path;
@@ -190,7 +190,7 @@ Config LoadConfig()
         if (k == "enabled") c.enabled = num(0) != 0;
         else if (k == "jitter") c.jitter = num(0) != 0;
         else if (k == "mip_bias") c.mip_bias = static_cast<float>(num(-1));
-        else if (k == "jitter_phases") c.jitter_phases = static_cast<uint32_t>(std::clamp(num(8), 2.0, 64.0));
+        else if (k == "jitter_phases") c.jitter_phases = static_cast<uint32_t>(std::clamp(num(16), 2.0, 64.0));
         else if (k == "preset") c.preset = static_cast<uint32_t>(std::clamp(num(12), 0.0, 20.0));
         else if (k == "copy_test") c.copy_test = static_cast<uint32_t>(std::clamp(num(0), 0.0, 3.0));
         else if (k == "log" && !v.empty()) c.log_path = std::filesystem::u8path(v);
@@ -287,7 +287,7 @@ bool IsFloatFormat(VkFormat f)
     X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport)            \
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdPipelineBarrier) X(CmdCopyImage)  \
     X(CmdBlitImage) X(CmdResolveImage) X(CmdCopyImageToBuffer) X(CmdClearDepthStencilImage) X(CmdCopyBuffer)         \
-    X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(QueueSubmit) X(DeviceWaitIdle)
+    X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle)
 
 // Newer core functions, each with the extension name that also provides it.
 #define NA_VK_DEVICE_FNS_ALIASED(X)                                                                                  \
@@ -456,10 +456,10 @@ constexpr int kMaxSets = 8;
 constexpr uint64_t kSecondaryTag = 1ull << 63;
 
 struct RecEvent {
-    enum T : uint8_t { Model, Insert, BufCopy, BufUpdate, Exec, Push } t = Model;
+    enum T : uint8_t { Model, Insert, BufCopy, BufUpdate, Exec, Push, Read } t = Model;
     bool y_down = false;          // Model Draw: positive viewport height
     Event ev;                     // Model
-    uint32_t a = 0, b = 0;        // Insert: slot; BufUpdate/Push: blob offset, size
+    uint32_t a = 0, b = 0;        // Insert: slot; BufUpdate/Push: blob offset, size; Read: index into read_notes
     VkBuffer src = VK_NULL_HANDLE, dst = VK_NULL_HANDLE;
     VkDeviceSize so = 0, dof = 0, size = 0;
     VkCommandBuffer sec = VK_NULL_HANDLE; // Exec
@@ -474,12 +474,32 @@ struct SetBind {
 
 // One read of the selected scene colour as it was recorded, kept so a frame that got no DLSS can
 // say what differed from the frame the point was learned in (the log says why, not just that).
+//
+// The DLSS point is one of these reads. A command buffer is recorded before anyone knows where
+// it will sit in the frame, so the read has to be recognised from what is around it. Several
+// ways of recognising it ("keys") are computed for every read; the host watches which of them
+// names the point, and only the point, frame after frame, and uses that one (PointChooser).
+constexpr int kKeyTypes = 6;
+constexpr const char* kKeyNames[kKeyTypes] = {
+    "its position in its command list",             // counts of reads and passes before it: breaks when list cuts move
+    "the exact thing that uses the picture next",   // next pass (render pass + framebuffer), copy target, or compute pipeline
+    "the kind of thing that uses the picture next", // the same, by the target's size/format instead of its handle
+    "the pass before it and the exact thing after it",
+    "the last pipeline drawn before it and the kind of thing after it",
+    "the pass and the last pipeline before it and the exact thing after it",
+};
+// Keys 2 to 5 also carry "the first read since the scene was last drawn in this list", which
+// tells the point from a later, otherwise identical use of the picture.
 struct ReadNote {
-    uint64_t tag = 0, image = 0;
+    uint64_t keys[kKeyTypes] = {};
+    uint64_t image = 0, user_id = 0;
+    Id cls = 0;
     uint32_t reads = 0, passes = 0, cb = 0;
     uint8_t kind = 0; // 1 barrier, 2 end of render pass, 3 copy/blit/resolve
-    bool after_scene = false, same_image = false, in_pass = false, secondary = false, had_insert = false, inserted = false;
+    uint8_t user = 0; // what used the picture next: see kUser*
+    bool after_scene = false, same_image = false, first_since_scene = false, secondary = false, had_insert = false, inserted = false;
 };
+enum : uint8_t { kUserPass = 1, kUserCopy = 2, kUserCompute = 3, kUserSecondary = 4, kUserListEnd = 5 };
 
 struct CbState {
     DeviceData* dev = nullptr;
@@ -495,8 +515,15 @@ struct CbState {
     std::vector<uint8_t> blob;
     bool in_pass = false;
     uint32_t passes = 0, color_reads = 0, scene_draws = 0, inserts = 0;
+    uint32_t reads_since_scene = 0; // reads of the scene colour since the last scene draw in this command buffer
     VkRenderPass rp = VK_NULL_HANDLE;
     uint32_t subpass = 0;
+    // Reads of the scene colour waiting for the thing that uses the picture (it completes their keys).
+    struct PendingRead { VkImage img = VK_NULL_HANDLE; VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED; ReadNote note; };
+    std::vector<PendingRead> pending_reads;
+    uint64_t prev_pass = 0;                     // the last pass that ended in this command buffer
+    VkPipeline last_draw_pipe = VK_NULL_HANDLE; // the pipeline of the last draw in this command buffer
+    VkFramebuffer fb = VK_NULL_HANDLE;
     std::vector<VkImageView> fb_views;
     Id rt_cls = 0, depth_cls = 0;
     VkImage rt_img = VK_NULL_HANDLE, depth_img = VK_NULL_HANDLE;
@@ -519,7 +546,11 @@ struct CbState {
         read_notes.clear();
         blob.clear();
         in_pass = false;
-        passes = color_reads = scene_draws = inserts = 0;
+        passes = color_reads = scene_draws = inserts = reads_since_scene = 0;
+        pending_reads.clear();
+        prev_pass = 0;
+        last_draw_pipe = VK_NULL_HANDLE;
+        fb = VK_NULL_HANDLE;
         rp = VK_NULL_HANDLE;
         subpass = 0;
         fb_views.clear();
@@ -600,6 +631,76 @@ struct OwnImage {
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
 
+// Chooses how the DLSS point is recognised. Every frame the model says which read was the point
+// (the first read of the scene colour after the last scene draw); for each key type the chooser
+// checks whether last frame's key would have named exactly that read, and keeps the type that
+// keeps being right. Under h.mu.
+struct PointChooser {
+    // Per type: the point's key from the last frame. 0 = unusable (the point was not the first read with that key).
+    uint64_t learned[kKeyTypes] = {};
+    uint64_t point[kKeyTypes] = {};
+    bool first[kKeyTypes] = {}; // the point was the first read of the frame with that key
+    bool point_set = false, point_ok = false;
+    std::unordered_map<uint64_t, uint32_t> counts;
+    float score[kKeyTypes] = {};
+    bool hit[kKeyTypes] = {};
+    uint64_t frames = 0, switches = 0;
+    int chosen = 1;
+
+    uint64_t Published() const { return learned[chosen]; }
+    void Forget()
+    {
+        for (int t = 0; t < kKeyTypes; ++t) { learned[t] = 0; score[t] = 0.f; }
+        frames = 0;
+    }
+    void Read(const ReadNote& n, bool is_point)
+    {
+        for (int t = 0; t < kKeyTypes; ++t) {
+            const uint32_t c = ++counts[n.keys[t]];
+            if (is_point) first[t] = c == 1;
+        }
+        if (!is_point) return;
+        std::memcpy(point, n.keys, sizeof(point));
+        point_set = true;
+        point_ok = !n.secondary && n.same_image;
+    }
+    // `have_point`: the frame ended with a read after its last scene draw. Returns true when the type changed.
+    //
+    // A key is right in a frame when last frame's key names this frame's point and no earlier
+    // read: DLSS is recorded at the first match and only once per frame, so a look-alike later
+    // in the frame does no harm. A key that names the point alone counts for more (a look-alike
+    // could be recorded first by another thread).
+    bool EndFrame(bool have_point)
+    {
+        const bool have = have_point && point_set;
+        uint64_t next[kKeyTypes] = {};
+        for (int t = 0; t < kKeyTypes; ++t) {
+            const bool usable = have && point_ok && first[t];
+            hit[t] = usable && learned[t] == point[t];
+            const float worth = !hit[t] ? 0.f : counts[point[t]] == 1 ? 1.f : 0.6f;
+            if (have) score[t] = score[t] * 0.9f + worth * 0.1f;
+            next[t] = usable ? point[t] : 0;
+        }
+        const int before = chosen;
+        if (have) {
+            ++frames;
+            // Keys by handle first: they cannot be confused with a look-alike; position last.
+            static const int order[kKeyTypes] = {1, 2, 3, 4, 5, 0};
+            int best = -1;
+            for (int t : order)
+                if (next[t] && (best < 0 || score[t] > score[best] + 1e-4f)) best = t;
+            const bool chosen_failed = !next[chosen] || (frames > 1 && !hit[chosen]);
+            if (best >= 0 && best != chosen && (chosen_failed ? score[best] >= score[chosen] || !next[chosen] : score[best] > score[chosen] + 0.2f))
+                chosen = best;
+            std::memcpy(learned, next, sizeof(learned));
+        }
+        counts.clear();
+        point_set = false;
+        if (chosen != before) ++switches;
+        return chosen != before;
+    }
+};
+
 struct Host {
     DeviceData* dev = nullptr;
     std::mutex mu;
@@ -630,6 +731,9 @@ struct Host {
     // The selection, readable without h.mu (vkBeginCommandBuffer runs on every recording thread).
     std::atomic<Id> pub_color{0}, pub_depth{0};
     std::atomic<uint64_t> pub_tag{0};
+    PointChooser point;
+    uint64_t insert_frame = ~0ull;   // the frame DLSS was last recorded in (never twice in one frame)
+    uint64_t extra_points = 0;       // recordings refused because the frame already had one
     // Why-log: this frame's and the previous frame's reads of the scene colour, in GPU order.
     std::vector<ReadNote> frame_reads, prev_reads;
     uint32_t frame_cbs = 0;
@@ -685,7 +789,7 @@ void Publish(Host& h)
     const Selection& s = h.model.Current();
     h.pub_color.store(s.color, std::memory_order_relaxed);
     h.pub_depth.store(s.depth, std::memory_order_relaxed);
-    h.pub_tag.store(h.model.LearnedTag(), std::memory_order_release);
+    h.pub_tag.store(s.valid() ? h.point.Published() : 0, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------- memory helpers
@@ -1182,6 +1286,12 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     Host& h = *hp;
     const DeviceDispatch& d = dd.d;
     std::lock_guard<std::mutex> l(h.mu);
+    if (h.insert_frame == h.frame) { // a second command list matched in the same frame: DLSS runs once per frame
+        if (++h.extra_points <= 5 || h.extra_points % 600 == 0)
+            Log("point: a second place in frame %llu matched the DLSS point and was left alone (%llu times)", static_cast<unsigned long long>(h.frame + 1),
+                static_cast<unsigned long long>(h.extra_points));
+        return false;
+    }
     ++h.stats.recorded_inserts;
     const Selection sel = h.model.Current();
     VkImage depth = cs.last_scene_depth ? cs.last_scene_depth : h.last_scene_depth.load();
@@ -1348,6 +1458,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     e.a = si;
     cs.ev.push_back(e);
     ++cs.inserts;
+    h.insert_frame = h.frame;
     (void)sel;
     return true;
 }
@@ -1362,8 +1473,10 @@ void AddModel(CbState& cs, const Event& e, bool y_down = false)
     cs.ev.push_back(r);
 }
 
-// The game is about to read `img` (a barrier, end of a render pass, or a copy source).
-// `layout`: its layout at this point. `kind` tells the read sites apart in the tag.
+// The game made `img` readable (a barrier, or the end of a render pass) or reads it now (a copy).
+// `layout`: its layout from here until it is used. The read waits in the command buffer for the
+// thing that uses the picture (ResolveReads): that is what tells one read from another when
+// the command lists are cut in different places every frame, and DLSS is recorded there.
 void OnRead(CbState& cs, VkImage img, VkImageLayout layout, uint32_t kind)
 {
     Id cls = 0;
@@ -1372,32 +1485,84 @@ void OnRead(CbState& cs, VkImage img, VkImageLayout layout, uint32_t kind)
         if (const ImageInfo* ii = ImageOf(img)) cls = ii->cls;
     }
     if (!cls || cls != cs.sel_color) return; // only the selected scene colour's reads matter
+    for (auto& p : cs.pending_reads)
+        if (p.img == img) { p.layout = layout; return; } // still the same read: nothing has used the picture yet
     Host* h = HostOf(cs.dev);
     const VkImage scene = cs.last_scene_color ? cs.last_scene_color : (h ? h->last_scene_color.load() : VK_NULL_HANDLE);
-    uint64_t tag = Mix(Mix(Mix(Mix(0x51ab, cs.color_reads), cs.passes), cs.scene_draws ? 1 : 0), Mix(kind, img == scene ? 1 : 0));
-    tag = NonZero(cs.secondary ? (tag | kSecondaryTag) : (tag & ~kSecondaryTag));
-    ReadNote note;
-    note.tag = tag;
-    note.image = H(img);
-    note.reads = cs.color_reads;
-    note.passes = cs.passes;
-    note.kind = static_cast<uint8_t>(kind);
-    note.after_scene = cs.scene_draws != 0;
-    note.same_image = img == scene;
-    note.in_pass = cs.in_pass;
-    note.secondary = cs.secondary;
-    note.had_insert = cs.inserts != 0;
+    CbState::PendingRead p;
+    p.img = img;
+    p.layout = layout;
+    p.note.image = H(img);
+    p.note.cls = cls;
+    p.note.reads = cs.color_reads;
+    p.note.passes = cs.passes;
+    p.note.kind = static_cast<uint8_t>(kind);
+    p.note.after_scene = cs.scene_draws != 0;
+    p.note.same_image = img == scene;
+    p.note.secondary = cs.secondary;
+    p.note.first_since_scene = cs.reads_since_scene == 0;
+    ++cs.reads_since_scene;
     ++cs.color_reads;
-    if (!cs.secondary && !cs.in_pass && !cs.inserts && cs.learned_tag && tag == cs.learned_tag && img == scene && h) {
-        RecordInsert(cs, img, layout);
-        note.inserted = true;
+    cs.pending_reads.push_back(p);
+}
+
+// The picture's layout changed while a read of it waits (no use in between).
+void OnLayoutChange(CbState& cs, VkImage img, VkImageLayout layout)
+{
+    for (auto& p : cs.pending_reads)
+        if (p.img == img) p.layout = layout;
+}
+
+// Something uses what was made readable: a pass begins, a copy, a compute dispatch, secondary
+// command buffers, or the command buffer ends. Called BEFORE the game's command goes down, so
+// DLSS recorded here runs before the use. `exact`: the user by handle; `sort`: the user by kind.
+void ResolveReads(CbState& cs, uint8_t user, uint64_t exact, uint64_t sort)
+{
+    if (cs.pending_reads.empty()) return;
+    std::vector<CbState::PendingRead> reads;
+    reads.swap(cs.pending_reads);
+    Host* h = HostOf(cs.dev);
+    for (auto& p : reads) {
+        ReadNote& n = p.note;
+        n.user = user;
+        n.user_id = exact;
+        const uint64_t base = Mix(Mix(n.kind, n.same_image ? 1 : 0), n.secondary ? 1 : 0);
+        const uint64_t next_exact = Mix(user, exact), next_sort = Mix(user, sort), first = n.first_since_scene ? 1 : 0;
+        const uint64_t body[kKeyTypes] = {
+            Mix(Mix(n.reads, n.passes), n.after_scene ? 1 : 0),
+            next_exact,
+            Mix(next_sort, first),
+            Mix(Mix(next_exact, cs.prev_pass), first),
+            Mix(Mix(next_sort, H(cs.last_draw_pipe)), first),
+            Mix(Mix(Mix(next_exact, cs.prev_pass), H(cs.last_draw_pipe)), first),
+        };
+        for (int t = 0; t < kKeyTypes; ++t) n.keys[t] = NonZero(Mix(Mix(0x51ab + t, base), body[t]));
+        n.had_insert = cs.inserts != 0;
+        bool match = false;
+        for (int t = 0; t < kKeyTypes && cs.learned_tag; ++t) match = match || n.keys[t] == cs.learned_tag;
+        if (match && !cs.secondary && !cs.inserts && n.same_image && h) n.inserted = RecordInsert(cs, p.img, p.layout);
+        RecEvent e;
+        e.t = RecEvent::Read;
+        e.a = static_cast<uint32_t>(cs.read_notes.size());
+        cs.read_notes.push_back(n);
+        cs.ev.push_back(e);
     }
-    if (cs.read_notes.size() < 64) cs.read_notes.push_back(note);
-    Event e;
-    e.kind = Kind::Read;
-    e.resource = cls;
-    e.tag = tag;
-    AddModel(cs, e);
+}
+
+// A copy, blit or resolve out of `img` into `dst`: the use of a waiting read, or a read of its own.
+void OnCopyRead(CbState& cs, VkImage img, VkImageLayout layout, uint64_t dst, bool dst_is_image)
+{
+    if (cs.pending_reads.empty() && !cs.sel_color) return;
+    Id dst_cls = 0;
+    if (dst_is_image) {
+        std::shared_lock<std::shared_mutex> l(g_obj_mu);
+        auto it = g_images.find(dst);
+        if (it != g_images.end()) dst_cls = it->second->cls;
+    }
+    bool waiting = false;
+    for (const auto& p : cs.pending_reads) waiting = waiting || p.img == img;
+    if (!waiting) OnRead(cs, img, layout, 3);
+    ResolveReads(cs, kUserCopy, dst, dst_is_image ? dst_cls : 1);
 }
 
 bool IsReadLayout(VkImageLayout l)
@@ -1450,6 +1615,7 @@ void BeginPassCommon(CbState& cs, VkRenderPass rp, VkFramebuffer fb, const void*
     cs.in_pass = true;
     ++cs.passes;
     cs.rp = rp;
+    cs.fb = fb;
     cs.subpass = 0;
     cs.fb_views.clear();
     cs.pass_finals.clear();
@@ -1478,6 +1644,7 @@ void BeginPassCommon(CbState& cs, VkRenderPass rp, VkFramebuffer fb, const void*
         }
     }
     LoadSubpass(cs);
+    ResolveReads(cs, kUserPass, Mix(H(rp), H(fb)), Mix(H(rp), cs.rt_cls ? cs.rt_cls : cs.depth_cls));
     for (const auto& c : clears) {
         if (c.second != VK_ATTACHMENT_LOAD_OP_CLEAR) continue;
         std::shared_lock<std::shared_mutex> l(g_obj_mu);
@@ -1505,7 +1672,9 @@ void EndPassCommon(CbState& cs)
                 if (ImageInfo* ii = img ? ImageOf(img) : nullptr) ii->layout.store(pt->second.atts[i].final_layout);
             }
     }
+    cs.prev_pass = NonZero(Mix(H(cs.rp), H(cs.fb)));
     cs.rp = VK_NULL_HANDLE;
+    cs.fb = VK_NULL_HANDLE;
     cs.rt_cls = cs.depth_cls = 0;
     cs.rt_img = cs.depth_img = VK_NULL_HANDLE;
     for (const auto& f : finals)
@@ -1521,6 +1690,7 @@ void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
     e.depth_test = e.depth != 0;
     e.vertices = vertices;
     e.indirect = indirect;
+    cs.last_draw_pipe = cs.gfx_pipe;
     int k = 0;
     e.cb[k++] = cs.push_id;
     for (int s = 0; s < kMaxSets && k < na::native11::kCbSlots; ++s)
@@ -1530,6 +1700,7 @@ void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
         }
     if (cs.sel_color && e.rt0 == cs.sel_color && e.depth == cs.sel_depth) {
         ++cs.scene_draws;
+        cs.reads_since_scene = 0;
         cs.last_scene_color = cs.rt_img;
         cs.last_scene_depth = cs.depth_img;
         if (Host* h = HostOf(cs.dev)) {
@@ -1544,13 +1715,24 @@ void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
 void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_guard) // under h.mu
 {
     if (depth_guard > 2) return;
-    ++h.frame_cbs;
-    for (ReadNote n : cs.read_notes) {
-        n.cb = h.frame_cbs;
-        if (h.frame_reads.size() < 48) h.frame_reads.push_back(n);
-    }
+    const uint32_t list = ++h.frame_cbs;
     for (const RecEvent& r : cs.ev) {
         switch (r.t) {
+        case RecEvent::Read: {
+            if (r.a >= cs.read_notes.size()) break;
+            ReadNote n = cs.read_notes[r.a];
+            n.cb = list;
+            if (h.frame_reads.size() < 48) h.frame_reads.push_back(n);
+            Event e;
+            e.kind = Kind::Read;
+            e.resource = n.cls;
+            e.tag = n.keys[h.point.chosen];
+            const uint32_t before = h.model.ColorReadsThisFrame();
+            h.model.Feed(e);
+            const uint32_t now = h.model.ColorReadsThisFrame();
+            if (now != before) h.point.Read(n, h.model.PointReadThisFrame() == now);
+            break;
+        }
         case RecEvent::Model: {
             Event e = r.ev;
             if (e.kind == Kind::Draw && e.rt0 == kInherit) { e.rt0 = inherit_rt; e.depth = inherit_depth; }
@@ -1690,9 +1872,9 @@ void LogFrame(Host& h)
     const uint64_t f = h.frame;
     if (!(f <= 600 ? f % 60 == 0 : f % 600 == 0)) return;
     const auto& s = h.model.GetStats();
-    Log("frame %llu: draws %u, scene draws %u, colour reads %u, learned tag %s; inserted %llu, delivered %llu, refused %llu, "
+    Log("frame %llu: draws %u, scene draws %u, colour reads %u, point key %d %s; inserted %llu, delivered %llu, refused %llu, "
         "no camera %llu, failed %llu, missed %llu, contradictions %llu, not unique %llu, camera share %.2f, jitter writes %llu, jitter mismatch %llu",
-        static_cast<unsigned long long>(f), s.last_draws, s.last_scene_draws, s.last_reads, h.model.LearnedTag() ? "yes" : "no",
+        static_cast<unsigned long long>(f), s.last_draws, s.last_scene_draws, s.last_reads, h.point.chosen, h.point.Published() ? "armed" : "not armed",
         static_cast<unsigned long long>(h.stats.recorded_inserts), static_cast<unsigned long long>(h.stats.delivered),
         static_cast<unsigned long long>(h.stats.refused), static_cast<unsigned long long>(h.stats.no_camera),
         static_cast<unsigned long long>(h.stats.failed), static_cast<unsigned long long>(s.missed),
@@ -1700,21 +1882,38 @@ void LogFrame(Host& h)
         static_cast<unsigned long long>(h.stats.jitter_writes), static_cast<unsigned long long>(h.stats.jitter_mismatch));
 }
 
-// One line per read: where it sat and what the layer saw there.
-void LogReads(const char* title, const std::vector<ReadNote>& reads, uint64_t learned)
+const char* UserName(uint8_t u)
+{
+    switch (u) {
+    case kUserPass: return "a pass";
+    case kUserCopy: return "a copy";
+    case kUserCompute: return "a compute step";
+    case kUserSecondary: return "secondary lists";
+    case kUserListEnd: return "nothing in this list (the list ends)";
+    }
+    return "?";
+}
+
+// One line per read: where it sat, what used the picture next, and which keys knew it.
+void LogReads(const char* title, const std::vector<ReadNote>& reads, const uint64_t* learned)
 {
     Log("  %s: %zu read(s) of the scene colour", title, reads.size());
-    for (const ReadNote& n : reads)
-        Log("    list %u: read #%u after %u pass(es), %s, %s the scene draws, image %llx%s%s%s%s%s%s", n.cb, n.reads, n.passes,
-            n.kind == 1 ? "barrier" : n.kind == 2 ? "end of pass" : "copy", n.after_scene ? "after" : "before",
-            static_cast<unsigned long long>(n.image), n.same_image ? "" : " (NOT the image the scene was drawn into)",
-            n.in_pass ? " (inside a pass)" : "", n.secondary ? " (secondary list)" : "", n.had_insert ? " (list already had DLSS)" : "",
-            n.inserted ? "  <- DLSS WENT HERE" : "", learned && n.tag == learned ? "  <- key matches the learned point" : "");
+    for (const ReadNote& n : reads) {
+        char known[kKeyTypes + 1] = "------";
+        for (int t = 0; t < kKeyTypes; ++t)
+            if (learned[t] && n.keys[t] == learned[t]) known[t] = static_cast<char>('0' + t);
+        Log("    list %u: read #%u after %u pass(es), %s, %s the scene draws, image %llx, used next by %s %llx, keys that know it [%s]%s%s%s%s%s", n.cb,
+            n.reads, n.passes, n.kind == 1 ? "barrier" : n.kind == 2 ? "end of pass" : "copy", n.after_scene ? "after" : "before",
+            static_cast<unsigned long long>(n.image), UserName(n.user), static_cast<unsigned long long>(n.user_id & 0xffffffffull), known,
+            n.same_image ? "" : " (NOT the image the scene was drawn into)", n.first_since_scene ? " (first since the scene in its list)" : "", n.secondary ? " (secondary list)" : "",
+            n.had_insert ? " (list already had DLSS)" : "", n.inserted ? "  <- DLSS WENT HERE" : "");
+    }
 }
 
 // Under h.mu, once per frame after the model closed it. Says WHY a frame got no DLSS, or more
 // than one, by showing this frame's reads beside the frame the point was learned in.
-void LogWhy(Host& h, uint64_t missed_before, uint64_t learned)
+// `learned`: the keys the frame was recorded with (before this frame's learning).
+void LogWhy(Host& h, uint64_t missed_before, const uint64_t* learned, int used_type, bool had_point)
 {
     const auto& ms = h.model.GetStats();
     const uint64_t inserts = h.stats.recorded_inserts - h.logged_inserts;
@@ -1724,8 +1923,13 @@ void LogWhy(Host& h, uint64_t missed_before, uint64_t learned)
         if (h.miss_frames.size() < 64) h.miss_frames.push_back(h.frame);
         ++h.why_misses;
         if (h.why_misses <= 24 || h.why_misses % 100 == 0) {
-            Log("why: frame %llu got no DLSS (miss %llu). Model: %s Lists this frame %u.", static_cast<unsigned long long>(h.frame),
-                static_cast<unsigned long long>(h.why_misses), ms.last_miss && *ms.last_miss ? ms.last_miss : "(no reason given)", h.frame_cbs);
+            const char* cause = !learned[used_type] ? "last frame an earlier read had the same key as the point, so nothing was armed"
+                                : !had_point        ? "this frame had no read of the scene colour after its last scene draw"
+                                : h.point.hit[used_type] ? "the key named the right read, but DLSS could not be recorded there (see the skip line)"
+                                                         : "the key in use did not name this frame's point";
+            Log("why: frame %llu got no DLSS (miss %llu): %s. Key in use: %d (%s). Model: %s Lists this frame %u.",
+                static_cast<unsigned long long>(h.frame), static_cast<unsigned long long>(h.why_misses), cause, used_type, kKeyNames[used_type],
+                ms.last_miss && *ms.last_miss ? ms.last_miss : "(no reason given)", h.frame_cbs);
             LogReads("frame the point was learned in", h.prev_reads, learned);
             LogReads("this frame", h.frame_reads, learned);
         }
@@ -1738,11 +1942,17 @@ void LogWhy(Host& h, uint64_t missed_before, uint64_t learned)
             LogReads("this frame", h.frame_reads, learned);
         }
     }
-    if (h.frame % 600 == 0 && !h.miss_frames.empty()) {
-        std::string list;
-        for (uint64_t f : h.miss_frames) { list += list.empty() ? "" : " "; list += std::to_string(f); }
-        Log("why: frames with no DLSS since the last summary: %s", list.c_str());
-        h.miss_frames.clear();
+    if (h.frame % 600 == 0) {
+        if (!h.miss_frames.empty()) {
+            std::string list;
+            for (uint64_t f : h.miss_frames) { list += list.empty() ? "" : " "; list += std::to_string(f); }
+            Log("why: frames with no DLSS since the last summary: %s", list.c_str());
+            h.miss_frames.clear();
+        }
+        Log("point: recognised by key %d (%s); how often each key was right lately: 0=%.0f%% 1=%.0f%% 2=%.0f%% 3=%.0f%% 4=%.0f%% 5=%.0f%%; changes of key %llu, "
+            "second places left alone %llu",
+            h.point.chosen, kKeyNames[h.point.chosen], h.point.score[0] * 100, h.point.score[1] * 100, h.point.score[2] * 100, h.point.score[3] * 100,
+            h.point.score[4] * 100, h.point.score[5] * 100, static_cast<unsigned long long>(h.point.switches), static_cast<unsigned long long>(h.extra_points));
     }
     h.prev_reads.swap(h.frame_reads);
     h.frame_reads.clear();
@@ -1757,11 +1967,20 @@ void OnPresent(DeviceData& dd)
     std::lock_guard<std::mutex> l(h.mu);
     ++h.frame;
     const uint64_t missed_before = h.model.GetStats().missed;
-    const uint64_t tag_before = h.model.LearnedTag();
+    uint64_t keys_before[kKeyTypes];
+    std::memcpy(keys_before, h.point.learned, sizeof(keys_before));
+    const int type_before = h.point.chosen;
+    const bool had_point = h.model.PointReadThisFrame() != 0;
     h.model.EndFrame();
-    LogWhy(h, missed_before, tag_before);
+    const bool changed = h.point.EndFrame(had_point);
+    LogWhy(h, missed_before, keys_before, type_before, had_point);
+    if (changed)
+        Log("point: from frame %llu the DLSS spot is recognised by key %d (%s) instead of key %d; right lately: 0=%.0f%% 1=%.0f%% 2=%.0f%% 3=%.0f%% 4=%.0f%% 5=%.0f%%",
+            static_cast<unsigned long long>(h.frame + 1), h.point.chosen, kKeyNames[h.point.chosen], type_before, h.point.score[0] * 100,
+            h.point.score[1] * 100, h.point.score[2] * 100, h.point.score[3] * 100, h.point.score[4] * 100, h.point.score[5] * 100);
     const Selection& s = h.model.Current();
     if (s.depth != h.logged_sel.depth || s.color != h.logged_sel.color) {
+        h.point.Forget();
         if (s.valid())
             Log("selection: scene colour %ux%u format %u, depth %ux%u format %u", s.color_info.width, s.color_info.height,
                 s.color_info.format, s.depth_info.width, s.depth_info.height, s.depth_info.format);
@@ -2454,6 +2673,26 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer_h(VkCommandBuffer cb, const Vk
     return cs->dev->d.BeginCommandBuffer(cb, bi);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer_h(VkCommandBuffer cb)
+{
+    CbState* cs = Cb(cb);
+    // A read nothing in this command buffer used: the user is in a later one, DLSS can still go here.
+    if (cs) ResolveReads(*cs, kUserListEnd, 0, 0);
+    return (cs ? cs->dev : DeviceOf(cb))->d.EndCommandBuffer(cb);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatch_h(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z)
+{
+    CbState* cs = Cb(cb);
+    if (cs) ResolveReads(*cs, kUserCompute, H(cs->comp_pipe), H(cs->comp_pipe));
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdDispatch(cb, x, y, z);
+}
+VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect_h(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o)
+{
+    CbState* cs = Cb(cb);
+    if (cs) ResolveReads(*cs, kUserCompute, H(cs->comp_pipe), H(cs->comp_pipe));
+    (cs ? cs->dev : DeviceOf(cb))->d.CmdDispatchIndirect(cb, b, o);
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass_h(VkCommandBuffer cb, const VkRenderPassBeginInfo* bi, VkSubpassContents c)
 {
     CbState* cs = Cb(cb);
@@ -2497,6 +2736,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRendering_h(VkCommandBuffer cb, const VkRende
         cs->in_pass = true;
         ++cs->passes;
         cs->rp = VK_NULL_HANDLE;
+        cs->fb = VK_NULL_HANDLE;
         cs->fb_views.clear();
         cs->pass_finals.clear();
         cs->rt_cls = cs->depth_cls = 0;
@@ -2516,6 +2756,11 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRendering_h(VkCommandBuffer cb, const VkRende
                     if (ri->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) clear_cls = ii->cls;
                 }
             }
+        }
+        {
+            const bool has_color = ri->colorAttachmentCount && ri->pColorAttachments && ri->pColorAttachments[0].imageView;
+            const uint64_t view = has_color ? H(ri->pColorAttachments[0].imageView) : ri->pDepthAttachment ? H(ri->pDepthAttachment->imageView) : 0;
+            ResolveReads(*cs, kUserPass, Mix(0, view), Mix(0, cs->rt_cls ? cs->rt_cls : cs->depth_cls));
         }
         if (clear_cls) {
             Event e;
@@ -2692,7 +2937,8 @@ template <class B> void BarrierImages(CbState& cs, uint32_t n, const B* bs, bool
     for (uint32_t i = 0; i < n; ++i) {
         const VkAccessFlags2 src = bs[i].srcAccessMask, dst = bs[i].dstAccessMask;
         (void)sync2;
-        if (!cs.in_pass && BarrierIsRead(bs[i].oldLayout, bs[i].newLayout, src, dst)) OnRead(cs, bs[i].image, bs[i].oldLayout, 1);
+        if (!cs.in_pass && BarrierIsRead(bs[i].oldLayout, bs[i].newLayout, src, dst)) OnRead(cs, bs[i].image, bs[i].newLayout, 1);
+        else if (bs[i].oldLayout != bs[i].newLayout && !cs.pending_reads.empty()) OnLayoutChange(cs, bs[i].image, bs[i].newLayout);
     }
     for (uint32_t i = 0; i < n; ++i)
         if (bs[i].oldLayout != bs[i].newLayout) SetLayout(bs[i].image, bs[i].newLayout);
@@ -2715,51 +2961,51 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2_h(VkCommandBuffer cb, const VkDep
 VKAPI_ATTR void VKAPI_CALL CmdCopyImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageCopy* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, s, sl, 3);
+    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImage(cb, s, sl, d, dl, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImage2_h(VkCommandBuffer cb, const VkCopyImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, i->srcImage, i->srcImageLayout, 3);
+    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBlitImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n, const VkImageBlit* r,
                                           VkFilter f)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, s, sl, 3);
+    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBlitImage(cb, s, sl, d, dl, n, r, f);
 }
 VKAPI_ATTR void VKAPI_CALL CmdBlitImage2_h(VkCommandBuffer cb, const VkBlitImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, i->srcImage, i->srcImageLayout, 3);
+    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdBlitImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdResolveImage_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage d, VkImageLayout dl, uint32_t n,
                                              const VkImageResolve* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, s, sl, 3);
+    if (cs) OnCopyRead(*cs, s, sl, H(d), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdResolveImage(cb, s, sl, d, dl, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdResolveImage2_h(VkCommandBuffer cb, const VkResolveImageInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, i->srcImage, i->srcImageLayout, 3);
+    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstImage), true);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdResolveImage2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImageToBuffer_h(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkBuffer d, uint32_t n, const VkBufferImageCopy* r)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, s, sl, 3);
+    if (cs) OnCopyRead(*cs, s, sl, H(d), false);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImageToBuffer(cb, s, sl, d, n, r);
 }
 VKAPI_ATTR void VKAPI_CALL CmdCopyImageToBuffer2_h(VkCommandBuffer cb, const VkCopyImageToBufferInfo2* i)
 {
     CbState* cs = Cb(cb);
-    if (cs) OnRead(*cs, i->srcImage, i->srcImageLayout, 3);
+    if (cs) OnCopyRead(*cs, i->srcImage, i->srcImageLayout, H(i->dstBuffer), false);
     (cs ? cs->dev : DeviceOf(cb))->d.CmdCopyImageToBuffer2(cb, i);
 }
 VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage_h(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue* v, uint32_t n,
@@ -2833,6 +3079,7 @@ VKAPI_ATTR void VKAPI_CALL CmdUpdateBuffer_h(VkCommandBuffer cb, VkBuffer d, VkD
 VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer* secs)
 {
     CbState* cs = Cb(cb);
+    if (cs && !cs->in_pass) ResolveReads(*cs, kUserSecondary, 0, 0);
     if (cs)
         for (uint32_t i = 0; i < n; ++i) {
             RecEvent e;
@@ -2846,6 +3093,7 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
                 cs->last_scene_color = cs->rt_img;
                 cs->last_scene_depth = cs->depth_img;
                 ++cs->scene_draws;
+                cs->reads_since_scene = 0;
             }
         }
     (cs ? cs->dev : DeviceOf(cb))->d.CmdExecuteCommands(cb, n, secs);
@@ -3075,7 +3323,7 @@ const Hook kDeviceHooks[] = {
     NA_HOOK_ALT("vkDestroyDescriptorUpdateTemplateKHR", DestroyDescriptorUpdateTemplate), NA_HOOK(UpdateDescriptorSetWithTemplate),
     NA_HOOK_ALT("vkUpdateDescriptorSetWithTemplateKHR", UpdateDescriptorSetWithTemplate), NA_HOOK(CreateSwapchainKHR),
     NA_HOOK(AllocateCommandBuffers), NA_HOOK(FreeCommandBuffers), NA_HOOK(DestroyCommandPool), NA_HOOK(ResetCommandPool),
-    NA_HOOK(ResetCommandBuffer), NA_HOOK(BeginCommandBuffer), NA_HOOK(CmdBeginRenderPass), NA_HOOK(CmdBeginRenderPass2),
+    NA_HOOK(ResetCommandBuffer), NA_HOOK(BeginCommandBuffer), NA_HOOK(EndCommandBuffer), NA_HOOK(CmdDispatch), NA_HOOK(CmdDispatchIndirect), NA_HOOK(CmdBeginRenderPass), NA_HOOK(CmdBeginRenderPass2),
     NA_HOOK_ALT("vkCmdBeginRenderPass2KHR", CmdBeginRenderPass2), NA_HOOK(CmdNextSubpass), NA_HOOK(CmdNextSubpass2),
     NA_HOOK_ALT("vkCmdNextSubpass2KHR", CmdNextSubpass2), NA_HOOK(CmdEndRenderPass), NA_HOOK(CmdEndRenderPass2),
     NA_HOOK_ALT("vkCmdEndRenderPass2KHR", CmdEndRenderPass2), NA_HOOK(CmdBeginRendering), NA_HOOK_ALT("vkCmdBeginRenderingKHR", CmdBeginRendering),

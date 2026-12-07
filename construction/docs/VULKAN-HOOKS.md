@@ -14,8 +14,12 @@ Brought onto `main` from the November draft and made to build against today's sh
 frame model. It is a separate file that no DX11/DX12 package loads, and it stays passive
 unless a game's ini turns it on.
 
-- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (five modes).
-- Not proven: any real game, real DLSS on an RTX card (the NGX Vulkan code is compile-checked only).
+- Proven: the synthetic Vulkan game passes under the layer on a CPU Vulkan driver (six modes).
+- First real game (a 64-bit Vulkan game on an RTX card): scene, depth and camera found, real
+  DLSS delivered, but about 1 frame in 16 got none (seen as flicker). Cause: the point was
+  recognised by its position in its command buffer, and that game cuts its command buffers
+  in different places every frame. The point is now recognised by what uses the picture
+  next (`cuts` test). Not yet seen in a game with this change.
 - Not there yet, so NOT at parity with DX11/DX12: Quality/Balanced/Performance, Frame
   Generation, FSR 3.1, Neural Rendering, the Home menu, the Referee, optical-flow motion
   (camera motion from depth only), live settings (the ini is read at start-up).
@@ -67,7 +71,7 @@ log=             ; default %LOCALAPPDATA%\NeuralAlias\vulkan\NeuralAliasVulkan-<
 | Scene depth / colour | Same as DX11 (ReShade's depth rule, then the colour drawn most with it), on the kinds. | `frame_model.hpp` |
 | Camera | The vertex-stage uniform buffer, or the vertex push constants, bound for the most scene draws. Per-object blocks are left out, same as DX11. Their bytes are read at `vkQueueSubmit`, from the game's mapped memory or from the staging buffer it copied in. | `CameraNow` |
 | A "read" | What Vulkan makes a game say before it reads a colour target: a barrier that makes colour writes visible to reads, a render pass that ends with the image in a read layout, or a copy, blit or resolve from it. | `OnRead` |
-| DLSS point | The first read of the scene colour after its last scene draw, learned each frame as a *tag*: where that read sits in its command buffer (how many reads and passes came before it, whether scene draws did, and what kind of read it is). In the next frame, DLSS is recorded right before the read with that tag. A tag that names two reads is not used (counted as "not unique"). | `frame_model.hpp` tags |
+| DLSS point | The first read of the scene colour after its last scene draw. A command buffer is recorded before anyone knows where it sits in the frame, so the read is recognised from what is around it. Six *keys* are computed for every read (key 0: its position in its command buffer; keys 1 to 5: what uses the picture next, by handle or by kind, alone or with the pass and pipeline before it). Each frame the host checks which keys named the point and no earlier read, and uses the one that keeps being right. DLSS is recorded right before the thing that uses the picture (the next pass, copy or compute step, or the end of the command buffer), at the first match, once per frame at most. | `PointChooser`, `ResolveReads` |
 | Recording DLSS | Copy the colour out. Build camera motion from depth (`shaders/camera_motion.comp`, the Vulkan twin of the arbiter's tier 2). Run DLSS. Write the result back. Put the colour and depth back in the layouts they were in, and rebind the game's compute pipeline, sets and push constants. | `RecordInsert` |
 | At submit | Command buffers are replayed into the model in GPU order, the same way as DX11 deferred lists. The camera-motion matrix is composed in double, exactly as for DX11, and written into this frame's slot before the GPU runs it. | `Replay` |
 | Clip space | Both kinds are handled: Vulkan's own (+Y down, positive viewport) and D3D-style (negative viewport height). Motion vectors and jitter are checked in both. | `y_down` |
@@ -101,10 +105,15 @@ lavapipe, 1 and 4 threads, about 300 ns down to about 200 ns per call).
 One file per run. It records the device, the swap chain, the selection, where the
 camera was found, the layer's own resources, every skip reason (logged once each
 time it changes), and a summary line every 60 frames for the first 600 frames,
-then every 600 frames. The summary has: draws, scene draws, colour reads, whether
-a point is learned, then inserted, delivered, refused, no-camera, failed, missed,
+then every 600 frames. The summary has: draws, scene draws, colour reads, the key
+in use and whether it is armed, then inserted, delivered, refused, no-camera, failed, missed,
 contradictions, not-unique, camera share, jitter writes and jitter mismatch (should
 stay 0).
+
+`why:` lines say why a frame got no DLSS (or was about to get two), with every read of
+the scene colour in that frame: its command buffer, what used the picture next, and
+which keys knew it. `point:` lines say which key is in use, each change of key, how
+often each key was right lately, and each second match that was left alone.
 
 ## Tests
 
@@ -124,6 +133,10 @@ processed picture.
 - `flip`: the same with a D3D-style projection and a negative viewport.
 - `dynamic`: Vulkan 1.3 dynamic rendering, with half the scene drawn from a
   secondary command buffer.
+- `cuts`: the frame is spread over one to nine command buffers; the cut points, the
+  number of passes and the number of mid-scene reads change every frame, and the
+  picture is used a second time in the same way after the point. DLSS must run in
+  every frame, once, at the point. (With the position key alone: 12 of 40 frames.)
 
 With `NA_VK_TEST_VALIDATION=1` the test also runs the Khronos validation layer,
 synchronization checks included, *below* our layer, so it checks the commands we

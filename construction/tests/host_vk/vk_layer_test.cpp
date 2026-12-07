@@ -107,6 +107,9 @@ bool g_flip = false;
 // `dynamic`: Vulkan 1.3 dynamic rendering (no render passes), and the second
 // half of the scene drawn from a secondary command buffer.
 bool g_dynamic = false;
+// "cuts": the frame is recorded over several command buffers whose cut points, pass counts and
+// number of mid-scene reads change from frame to frame (as a job-system engine does).
+bool g_cuts = false;
 Mat ViewProj(double cx, double cy, double cz, double aspect)
 {
     const double fy = 1.0 / std::tan(0.5), fx = fy / aspect, n = 0.1, f = 1000.0;
@@ -226,7 +229,7 @@ struct Game {
     std::vector<VkImageView> swap_views;
     VkFormat swap_format = VK_FORMAT_B8G8R8A8_UNORM;
     Img color, depth, shadow;
-    Buf cam, shadow_cam, obj, refr_rb, tone_rb;
+    Buf cam, shadow_cam, obj, refr_rb, tone_rb, refr2_rb;
     VkRenderPass rp_clear = VK_NULL_HANDLE, rp_load = VK_NULL_HANDLE, rp_shadow = VK_NULL_HANDLE, rp_hud = VK_NULL_HANDLE;
     VkFramebuffer fb_scene = VK_NULL_HANDLE, fb_shadow = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> fb_hud;
@@ -237,6 +240,9 @@ struct Game {
     VkDescriptorSet set_main = VK_NULL_HANDLE, set_shadow = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE, sec = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> lists;  // cuts: this frame's command buffers, in GPU order (cb = the one being filled)
+    std::vector<VkCommandBuffer> spare;  // cuts: command buffers to take the next one from
+    uint32_t cut_bits = 0;
     VkCommandBuffer rec = VK_NULL_HANDLE; // the one being recorded
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore acquire = VK_NULL_HANDLE, done = VK_NULL_HANDLE;
@@ -352,6 +358,7 @@ void MakeSized(Game& g)
     g.depth = MakeImage(g.v, g.w, g.h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
     g.refr_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     g.tone_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    g.refr2_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     VkImageView att[2] = {g.color.view, g.depth.view};
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fi.renderPass = g.rp_clear;
@@ -416,7 +423,7 @@ void FreeSized(Game& g)
     vkDestroyFramebuffer(g.v.dev, g.fb_scene, nullptr);
     FreeImage(g.v, g.color);
     FreeImage(g.v, g.depth);
-    for (Buf* b : {&g.refr_rb, &g.tone_rb}) {
+    for (Buf* b : {&g.refr_rb, &g.tone_rb, &g.refr2_rb}) {
         vkDestroyBuffer(g.v.dev, b->buf, nullptr);
         vkFreeMemory(g.v.dev, b->mem, nullptr);
         *b = Buf{};
@@ -661,6 +668,32 @@ void DynamicScene(Game& g, const float red[4], const float grey[4])
     vkCmdEndRendering(g.cb);
 }
 
+// cuts: closes the command buffer being filled and goes on in a new one, when this frame's bit says so.
+void Cut(Game& g, uint32_t bit)
+{
+    if (!g_cuts || !(g.cut_bits & (1u << bit))) return;
+    VKCHECK(vkEndCommandBuffer(g.cb));
+    g.lists.push_back(g.cb);
+    if (g.spare.size() <= g.lists.size()) {
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = g.cpool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer n;
+        VKCHECK(vkAllocateCommandBuffers(g.v.dev, &ai, &n));
+        g.spare.push_back(n);
+    }
+    g.cb = g.spare[g.lists.size()];
+    VKCHECK(vkResetCommandBuffer(g.cb, 0));
+    VkCommandBufferBeginInfo nb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    nb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VKCHECK(vkBeginCommandBuffer(g.cb, &nb));
+    g.rec = g.cb;
+    // A new command buffer starts with nothing bound.
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_scene);
+    Viewport(g, g.w, g.h);
+}
+
 // One frame. Returns false if the swap chain could not be used.
 void Frame(Game& g)
 {
@@ -686,6 +719,16 @@ void Frame(Game& g)
 
     uint32_t img = 0;
     VKCHECK(vkAcquireNextImageKHR(g.v.dev, g.swap, UINT64_MAX, g.acquire, VK_NULL_HANDLE, &img));
+    // cuts: a different pattern every frame (cut points, extra passes, number of mid-scene reads).
+    uint32_t rnd = uint32_t(g.frame) * 2654435761u;
+    rnd ^= rnd >> 15;
+    g.cut_bits = rnd & 0xff;
+    const uint32_t extra_passes = g_cuts ? (rnd >> 8) % 3 : 0, mid_reads = g_cuts ? 1 + (rnd >> 11) % 3 : 0;
+    if (g_cuts) {
+        if (g.spare.empty()) g.spare.push_back(g.cb);
+        g.lists.clear();
+        g.cb = g.spare[0];
+    }
     VKCHECK(vkResetCommandBuffer(g.cb, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -710,6 +753,11 @@ void Frame(Game& g)
     Viewport(g, 512, 512);
     Draws(g, g.set_shadow, 0, 30, grey);
     vkCmdEndRenderPass(g.cb);
+    for (uint32_t i = 0; i < extra_passes; ++i) { // cuts: passes that come and go (more shadow maps some frames)
+        vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(g.cb);
+    }
+    Cut(g, 0);
 
     // Scene pass A.
     VkClearValue cv[2]{};
@@ -725,6 +773,7 @@ void Frame(Game& g)
     Viewport(g, g.w, g.h);
     Draws(g, g.set_main, 0, kObjects / 2, red);
     vkCmdEndRenderPass(g.cb);
+    Cut(g, 1);
 
     // Mid-scene read (refraction copy): must NOT get the processed picture.
     {
@@ -733,15 +782,41 @@ void Frame(Game& g)
         mc.imageExtent = {g.w, g.h, 1};
         MidSceneCopy(g, mc);
     }
+    Cut(g, 2);
 
     // Scene pass B.
     rb.renderPass = g.rp_load;
+    uint32_t drawn = kObjects / 2;
+    const uint32_t in_b = g_cuts ? 12 : kObjects / 2;
     vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_scene);
     Viewport(g, g.w, g.h);
-    Draws(g, g.set_main, kObjects / 2, kObjects / 2, red);
+    Draws(g, g.set_main, drawn, in_b, red);
+    drawn += in_b;
     vkCmdEndRenderPass(g.cb);
+    // cuts: the scene colour is read by a pass, then the scene goes on (1 to 3 times, as water or glass do).
+    for (uint32_t i = 0; i < mid_reads; ++i) {
+        if (i == 1) Cut(g, 3);
+        ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        VkRenderPassBeginInfo sb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        sb.renderPass = g.rp_shadow;
+        sb.framebuffer = g.fb_shadow;
+        sb.renderArea = {{0, 0}, {512, 512}};
+        sb.clearValueCount = 1;
+        sb.pClearValues = &cd;
+        vkCmdBeginRenderPass(g.cb, &sb, VK_SUBPASS_CONTENTS_INLINE); // stands for the pass that samples the colour
+        vkCmdEndRenderPass(g.cb);
+        ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        const uint32_t n = i + 1 == mid_reads ? kObjects - drawn : 2;
+        vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        Draws(g, g.set_main, drawn, n, red);
+        drawn += n;
+        vkCmdEndRenderPass(g.cb);
     }
+    }
+    Cut(g, 4);
     VkBufferImageCopy bc{};
     bc.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     bc.imageExtent = {g.w, g.h, 1};
@@ -752,6 +827,19 @@ void Frame(Game& g)
     ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     vkCmdCopyImageToBuffer(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.tone_rb.buf, 1, &bc);
+    Cut(g, 5);
+    if (g_cuts) {
+        // The same use of the picture a second time (same kind of read, same target): only the
+        // first one, right after the scene, is the DLSS point.
+        ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        vkCmdCopyImageToBuffer(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.tone_rb.buf, 1, &bc);
+    }
+    if (g_cuts) vkCmdCopyImageToBuffer(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.refr2_rb.buf, 1, &bc); // a later read
+    Cut(g, 6);
+    if (g_cuts && (g.cut_bits & 0x80)) Cut(g, 5); // some frames: one more list
 
     // HUD on the swap chain.
     VkClearValue hc{};
@@ -773,6 +861,11 @@ void Frame(Game& g)
     si.pWaitDstStageMask = &wait;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &g.cb;
+    if (g_cuts) {
+        g.lists.push_back(g.cb);
+        si.commandBufferCount = uint32_t(g.lists.size());
+        si.pCommandBuffers = g.lists.data();
+    }
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &g.done;
     VKCHECK(vkQueueSubmit(g.v.q, 1, &si, g.fence));
@@ -846,14 +939,15 @@ void Print(const char* when, const NaVkStats& s)
 int main(int argc, char** argv)
 {
     if (argc < 4) {
-        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic\n");
+        std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts\n");
         return 2;
     }
     const std::string layer_dir = argv[1], work = argv[2], mode = argv[3];
     g_flip = mode == "flip";
+    g_cuts = mode == "cuts";
     g_dynamic = mode == "dynamic";                          // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion;
+    const bool jitter = mode == "jitter" || motion || g_cuts;
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
@@ -934,8 +1028,15 @@ int main(int argc, char** argv)
     expect(s.camera && s.camera_offset == 64, "the camera is found in the vertex uniform buffer at byte 64");
     expect(s.y_down == (g_flip ? 0u : 1u), g_flip ? "the flipped viewport (D3D-style +Y up) is seen" : "the Vulkan clip space (+Y down) is seen from the viewport");
     expect(s.delivered >= 25, "DLSS (copy test) ran at the learned point in most frames");
+    if (g_cuts) {
+        std::printf("cuts: %llu of 40 frames delivered, %llu missed, %llu DLSS recordings\n", (unsigned long long)s.delivered, (unsigned long long)s.missed,
+                    (unsigned long long)s.recorded_inserts);
+        expect(s.delivered >= 36 && s.missed == 0, "with moving list cuts, DLSS still runs in every frame once the point is learned");
+        expect(s.recorded_inserts == s.delivered, "and never more than once in a frame");
+    }
     expect(s.motion_dispatches >= s.delivered, "camera motion was built for every delivered frame");
-    expect(s.contradictions == 0 && s.tag_not_unique == 0, "no scene draw after DLSS, and the point is unique");
+    // cuts: the frame has a look-alike of the point on purpose, so the point's key is not unique there.
+    expect(s.contradictions == 0 && (g_cuts || s.tag_not_unique == 0), "no scene draw after DLSS, and the point is unique");
     expect(s.last_draws == 30 + kObjects + 4 && s.last_scene_draws == kObjects, "draws counted once each (74 per frame, 40 of them scene)");
     float tone[4], refr[4];
     Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
@@ -977,6 +1078,7 @@ int main(int argc, char** argv)
     Print("after resize", s);
     expect(s.selected && s.color_w == 400 && s.color_h == 225, "after a resize the new 400x225 scene colour is selected");
     expect(s.delivered >= before + 10, "and DLSS runs again at the new size");
+    if (g_cuts) expect(s.delivered >= before + 16 && s.recorded_inserts == s.delivered, "with moving list cuts, every frame after the resize settles gets DLSS once");
     Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, tone);
     if (!motion) expect(Near(tone, 0.f, 0.25f, 1.f), "the tonemap read sees the processed scene after the resize");
 
