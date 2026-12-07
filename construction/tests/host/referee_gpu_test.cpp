@@ -529,6 +529,48 @@ int main(int argc, char** argv)
     test::List l;
     REQUIRE(l.Create(d.device.Get()));
 
+    if (argc > 1 && std::strcmp(argv[1], "--transient-history") == 0) {
+        using namespace na::referee;
+        Image current{rs::kW, rs::kH, std::vector<float>(rs::kW * rs::kH, .12f)};
+        Image prev = current, trailed = current;
+        for (unsigned x = 15; x + 3 < rs::kW - 8; x += 14)
+            for (unsigned y = 8; y < rs::kH - 8; ++y)
+                for (unsigned i = x; i < x + 3; ++i) {
+                    prev.v[y * rs::kW + i] = .9f;
+                    trailed.v[y * rs::kW + i] = .39f;
+                }
+        const std::vector<float> stopped(size_t(rs::kW) * rs::kH * 2, 0.f);
+        std::vector<ComPtr<ID3D12Resource>> staging;
+        const auto previous = Picture(d, l, prev, NPSR, D3D12_RESOURCE_FLAG_NONE, staging);
+        const auto input = Picture(d, l, current, NPSR, D3D12_RESOURCE_FLAG_NONE, staging);
+        const auto with_history = Picture(d, l, trailed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, staging);
+        const auto without_history = Picture(d, l, current, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, staging);
+        const auto motion = MotionTexture(d, l, stopped, staging);
+        const auto screen = ScreenTexture(d, l, rs::ScreenBytes(trailed), staging);
+        REQUIRE(previous && input && with_history && without_history && motion && screen);
+        Run(d, l);
+        staging.clear();
+        uint64_t ordinal = 0;
+        const uint32_t offset = BlockOffset(kPoints);
+        for (const bool holds_history : {true, false}) {
+            rg::LastSample got;
+            REQUIRE(TakeSample(d, l, ordinal, {previous.Get(), input.Get(),
+                                               holds_history ? with_history.Get() : without_history.Get(),
+                                               motion.Get(), screen.Get()}, got));
+            REQUIRE(got.pair && got.data.size() == kResultFloats);
+            const auto actual = ScoreTransientHistory(got.data.data() + offset);
+            const auto cpu = rs::Expected(prev, current, holds_history ? trailed : current, rs::ScreenImage(rs::ScreenBytes(trailed)), stopped);
+            const auto expected = ScoreTransientHistory(cpu.data() + offset);
+            CHECK(actual.departed == expected.departed && actual.retained == expected.retained);
+            CHECK(actual.departed >= 16);
+            CHECK(actual.Present() == holds_history);
+            std::printf("Transient history, retained input %d: departed=%u retained=%u\n",
+                        holds_history, actual.departed, actual.retained);
+            Sleep(150);
+        }
+        CHECK(na::background::Stop(3000));
+        return test::finish("referee_transient_history");
+    }
     if (argc == 3 && std::strcmp(argv[1], "--capture-field") == 0) {
         REQUIRE(ReplayField(argv[2],d,l)==0);
         CHECK(na::background::Stop(3000));

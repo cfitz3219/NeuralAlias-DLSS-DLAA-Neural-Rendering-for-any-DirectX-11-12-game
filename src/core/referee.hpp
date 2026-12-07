@@ -38,7 +38,7 @@ constexpr uint32_t kThumbW = 128, kThumbH = 72;  // picture cells (whole image, 
 constexpr uint32_t kThumbTaps = 4;               // taps per cell side
 constexpr uint32_t kTiles = 8, kTile = 32;       // result tiles, full resolution
 constexpr uint32_t kGridW = 96, kGridH = 54;     // motion points
-constexpr uint32_t kPointValues = 9;             // per motion point, see Point
+constexpr uint32_t kPointValues = 11;            // per motion point, see Point
 constexpr float kLumaFloor = 1e-4f;              // log2(luma + floor): black is not minus infinity
 constexpr float kNearBlackLog = -8.f;            // log2 luminance under about 1/250 of white: near black
 
@@ -71,8 +71,11 @@ constexpr uint32_t kResultFloats = BlockOffset(kPoints) + kPointFloats;
 //   twice:   p + 2v - (j_now - j_before)    (a vector half too short would be right here)
 // plus the patch's own contrast (mean absolute step to the right and below, previous image) and
 // the vector's length in pixels. A value below zero marks a point that could not be measured.
-enum PointValue : uint32_t { kStill, kVector, kFollows, kReverse, kHalf, kTwice, kContrast, kLength, kStillStructure };
-static_assert(kStillStructure + 1 == kPointValues);
+enum PointValue : uint32_t {
+    kStill, kVector, kFollows, kReverse, kHalf, kTwice, kContrast, kLength, kStillStructure,
+    kDepartedHighlights, kRetainedHighlights
+};
+static_assert(kRetainedHighlights + 1 == kPointValues);
 
 // ---------------------------------------------------------------------------------------------
 // The processor reference of the card's sampling (tests, captures). An image is linear luminance,
@@ -88,13 +91,14 @@ struct Image {
 };
 inline float LogLuma(float l) { return std::log2((std::max)(l, 0.f) + kLumaFloor); }
 // Bilinear in log luminance, pixel-centre coordinates (x = 0.5 is the middle of column 0).
-inline float LogAt(const Image& im, float x, float y)
+inline float LogAt(const Image& im, float x, float y, float floor = kLumaFloor)
 {
     const float fx = x - .5f, fy = y - .5f;
     const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
     const float ax = fx - float(x0), ay = fy - float(y0);
-    const float a = LogLuma(im.At(x0, y0)), b = LogLuma(im.At(x0 + 1, y0));
-    const float c = LogLuma(im.At(x0, y0 + 1)), d = LogLuma(im.At(x0 + 1, y0 + 1));
+    const auto log = [&](int sx, int sy) { return std::log2((std::max)(im.At(sx, sy), 0.f) + floor); };
+    const float a = log(x0, y0), b = log(x0 + 1, y0);
+    const float c = log(x0, y0 + 1), d = log(x0 + 1, y0 + 1);
     return (a * (1 - ax) + b * ax) * (1 - ay) + (c * (1 - ax) + d * ax) * ay;
 }
 
@@ -151,7 +155,62 @@ struct MotionInputs {
     uint32_t motion_w = 0, motion_h = 0;
     float scale_x = 1, scale_y = 1;   // DLSS's motion scale: pixels = vector * scale
     float jitter_now[2]{}, jitter_before[2]{}; // pixels, as DLSS was told
+    const Image* evaluated = nullptr; // optional output on the same pixel grid
 };
+
+struct TransientHistory {
+    uint32_t departed = 0, retained = 0;
+    bool Present() const { return departed >= 16 && retained >= 6 && retained * 8 >= departed; }
+};
+inline TransientHistory ScoreTransientHistory(const float* points)
+{
+    TransientHistory result;
+    for (uint32_t i = 0; i < kGridW * kGridH; ++i) {
+        const float* p = points + i * kPointValues;
+        if (p[kDepartedHighlights] < 0) continue;
+        result.departed += static_cast<uint32_t>(p[kDepartedHighlights]);
+        result.retained += static_cast<uint32_t>(p[kRetainedHighlights]);
+    }
+    return result;
+}
+
+// The surrounding current colour bounds normal detail and sample jitter.
+// An isolated bright change with stable neighbours can have the wrong
+// history even though the supplied motion is correct for the background.
+inline TransientHistory SampleTransientHistory(const MotionInputs& in, float x, float y, float vx, float vy)
+{
+    TransientHistory result;
+    if (!in.evaluated || vx * vx + vy * vy >= .36f ||
+        in.evaluated->w != in.current->w || in.evaluated->h != in.current->h) return result;
+    const auto at = [](const Image& im, float px, float py) { return LogAt(im, px, py, .0801f); };
+    const float px = x + vx + in.jitter_before[0], py = y + vy + in.jitter_before[1];
+    const float cx = x + in.jitter_now[0], cy = y + in.jitter_now[1];
+    // Need all nine samples and the surrounding support in the original footprint.
+    const auto inside = [&](float sx, float sy) {
+        return sx >= 3.5f && sy >= 3.5f && sx <= float(in.current->w) - 3.5f && sy <= float(in.current->h) - 3.5f;
+    };
+    if (!inside(cx, cy) || !inside(px, py)) return result;
+    constexpr int axes[4][2] = {{-1,0},{1,0},{0,-1},{0,1}};
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const float dx = float(i), dy = float(j);
+        const float previous = at(*in.previous, px+dx, py+dy);
+        float current = at(*in.current, cx+dx, cy+dy);
+        if (previous-current <= .231f) continue;
+        unsigned stable = 0;
+        for (const auto& axis : axes) {
+            const float ax = float(axis[0]), ay = float(axis[1]);
+            current = (std::max)(current, at(*in.current, cx+dx+ax, cy+dy+ay));
+            stable += std::fabs(at(*in.current, cx+dx+2*ax, cy+dy+2*ay) -
+                               at(*in.previous, px+dx+2*ax, py+dy+2*ay)) < .094f;
+        }
+        const float departed = previous-current;
+        if (stable < 2 || departed <= .231f) continue;
+        ++result.departed;
+        const float retained = at(*in.evaluated, x+dx, y+dy)-current;
+        if (retained > .072f && retained > .11f*departed) ++result.retained;
+    }
+    return result;
+}
 inline void SamplePoints(const MotionInputs& in, float* out)
 {
     const Image& c = *in.current;
@@ -202,6 +261,9 @@ inline void SamplePoints(const MotionInputs& in, float* out)
             o[kStillStructure] = support >= 5 ? structure * inv_support : -1.f;
             o[kContrast] = contrast / 9.f;
             o[kLength] = std::sqrt(vx * vx + vy * vy);
+            const auto history = SampleTransientHistory(in, x, y, vx, vy);
+            o[kDepartedHighlights] = static_cast<float>(history.departed);
+            o[kRetainedHighlights] = static_cast<float>(history.retained);
         }
 }
 
