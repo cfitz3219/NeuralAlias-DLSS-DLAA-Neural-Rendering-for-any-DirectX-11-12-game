@@ -6,6 +6,11 @@ namespace {
 FrameObservation observation(uint64_t id, uint64_t time) { return {id, time, 640, 360, 1, 2, 3, true, true}; }
 }
 int main() { return test::run({
+    {"retain history only for matching inputs within the gap limit", [] {
+        CHECK(ContinuousScene(8, 9, true) && ContinuousScene(8, 12, true));
+        CHECK(!ContinuousScene(8, 13, true) && !ContinuousScene(8, 9, false));
+        CHECK(!ContinuousScene(0, 1, true) && !ContinuousScene(8, 8, true) && !ContinuousScene(8, 7, true));
+    }},
     {"first frame and continuous generation", [] {
         FrameHistory h; auto a = h.observe(observation(10, 100));
         CHECK(a.usable && a.reset && a.generation == 1 && a.reason == ResetReason::first_frame);

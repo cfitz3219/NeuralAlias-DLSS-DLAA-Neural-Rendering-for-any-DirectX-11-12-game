@@ -20,7 +20,7 @@ namespace na::diag {
 std::string EnableDred(bool page_faults, bool breadcrumbs, const wchar_t* log_dir);
 // Anyone who sees the device removed: writes the report once per process (cheap no-op after
 // that, and when the device is fine). Never throws, never blocks on the GPU.
-void ReportIfRemoved(ID3D12Device* device);
+bool ReportIfRemoved(ID3D12Device* device); // true when this call detected a new removal
 // The breadcrumb/page-fault text for a removed device (empty when not removed); for tests.
 std::string DescribeRemoval(ID3D12Device* device);
 bool DredReported();

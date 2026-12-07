@@ -72,7 +72,8 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 // state. Runs the pass on `queue` if enabled and healthy; otherwise returns
 // immediately. `color_space` is the swap chain's last SetColorSpace1 value
 // (DXGI_COLOR_SPACE_CUSTOM when never set).
-void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space, GameFrame frame = {});
+void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space,
+               GameFrame frame = {}, bool hud_free = false);
 
 struct Stats {
     uint32_t runtime_present;   // entry points supplied

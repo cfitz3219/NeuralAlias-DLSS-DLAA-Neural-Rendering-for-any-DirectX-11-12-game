@@ -22,14 +22,16 @@ public:
     // Comparable only on this queue. Zero means not submitted/forwarding/failed
     // or a different queue. Survives retirement of the resource-owning record.
     uint64_t SubmissionOrder(ID3D12CommandQueue* consumer) const;
+    // Game-frame counter for a retired recording submitted exactly once.
+    uint64_t SingleSubmissionFrame() const;
     explicit operator bool() const { return !!retired_; }
 private:
     std::weak_ptr<void> record_;
     std::shared_ptr<const std::atomic<bool>> retired_,completed_;
     std::shared_ptr<const SubmissionPosition> position_;
-    friend RecordingLease RetainRecording(ID3D12GraphicsCommandList*,std::shared_ptr<void>);
+    friend RecordingLease RetainRecording(ID3D12GraphicsCommandList*,std::shared_ptr<void>,bool);
 };
-RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload);
+RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload, bool tag_game_frame = false);
 // Scoped only around the original native FG evaluate. GPU ownership remains
 // with its recorded Packet; the caller's parameter object is restored on return.
 class InputOverride {

@@ -6,6 +6,8 @@
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "core/frame_history.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/fold_shader.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -152,6 +154,7 @@ struct PendingHistory {
     bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
     neural_alias::JitterMode jitter_history{};
     uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
+    std::array<uint64_t, 4> scene_inputs{}; // color, depth and their subresources
     bool referee_handoff = false; // this recording used a validated separate-list reader
     uint64_t referee_logical_color = 0; // physical lighting input differs from the selected scene id
     std::shared_ptr<na::observe::NativeOperation> referee_lighting_reader;
@@ -296,6 +299,7 @@ struct State {
     uint64_t depth_fed_id = 0;      // the depth the facts gathered this frame are about
     bool depth_post_scene = false;  // this frame's scene was handed over and submitted: later lists are not evidence for it
     uint64_t eval_selection_version = 0; // live selection version of the last committed evaluation
+    std::array<uint64_t, 4> last_scene_inputs{};
     // Games may draw the scene across several submissions per frame (Sniper Elite
     // Resistance). DLAA belongs after the LAST of them, before post-processing
     // reads the colour. Counted per frame; the previous frame's count is the target.
@@ -2447,6 +2451,7 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
         g_fold_delivered_frames.fetch_add(1, std::memory_order_relaxed);
@@ -5183,12 +5188,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     pending.selection_version = na::observe::LiveSelectionVersion();
     const bool same_epoch = g.eval_selection_version && g.eval_selection_version == pending.selection_version;
     const uint64_t max_gap = same_epoch ? kMaxSameEpochGapFrames : kMaxGapFrames;
-    const bool gap_restart = g.resume_reset || (g.submitted_frame && g.frame > g.submitted_frame + max_gap);
+    pending.scene_inputs = {color_id, depth_id, csub, dsub};
+    const bool scene_changed = g.eval_selection_version && pending.selection_version && !same_epoch &&
+                               g.last_scene_inputs[0] && pending.scene_inputs != g.last_scene_inputs;
+    const bool gap_restart = g.resume_reset || (g.submitted_frame && g.frame > g.submitted_frame &&
+        !diagnostics::ContinuousScene(g.submitted_frame, g.frame, true, max_gap));
     // After a frame delivered with no camera the tracker's previous camera is older than the frame
     // DLSS saw last. (The frame the camera comes back on feeds the tracker, so the one after it pairs
     // with it as usual.)
     const bool tracker_stale = !no_camera && g.no_camera_last;
-    const bool tracker_restart = gap_restart || tracker_stale;
+    const bool tracker_restart = scene_changed || gap_restart || tracker_stale;
     if (tracker_restart) pending.tracker.Reset();
     na::camera::CameraTracker::Limits lim{};
     lim.max_frame_gap = max_gap;
@@ -5268,11 +5277,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         cam.jitter_px_x != 0.0 || cam.jitter_px_y != 0.0, debug_jitter);
     const bool jitter_switched = !deferred && neural_alias::JitterHistoryChanged(g.jitter_history, jitter_history);
     // Measured motion adds its own resets below for a missing pair or a measured scene cut.
-    const bool hist_reset = jitter_switched || (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
+    const bool hist_reset = scene_changed || jitter_switched ||
+        (measured ? (gap_restart || resize) : (cam.camera_cut || resize || g.resume_reset));
     // Why this frame restarts DLSS's history, for the Referee's account (core/referee_restarts.hpp, part 11).
     using RestartWhy = na::referee::RestartWhy;
     RestartWhy restart_why = !hist_reset ? RestartWhy::Unsaid : jitter_switched ? RestartWhy::JitterChange : resize ? RestartWhy::Size :
-                             extent_changed ? RestartWhy::Extent : g.resume_reset ? RestartWhy::Resume :
+                             extent_changed ? RestartWhy::Extent : scene_changed ? RestartWhy::SceneChanged : g.resume_reset ? RestartWhy::Resume :
                              measured ? RestartWhy::Gap : RestartWhy::SceneCut;
     pending.measured = measured;
     pending.no_camera = no_camera;
@@ -5837,7 +5847,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.frame = g.frame;
         g.def.jx = static_cast<float>(cam.jitter_px_x);
         g.def.jy = static_cast<float>(cam.jitter_px_y);
-        g.def.reset = cam.camera_cut || resize || g.resume_reset || carry;
+        g.def.reset = scene_changed || cam.camera_cut || resize || g.resume_reset || carry;
         g.def.reversed = reversed;
         g.def.w = w; g.def.h = h;
         g.def.vp_cur = cam.view_proj_current_row; g.def.vp_prev = cam.view_proj_previous_row; g.def.inv_cur = cam.inv_view_proj_current_row;
@@ -10270,6 +10280,7 @@ void update_window(bool executed)
 
 void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receipt)
 {
+    na::capture::scene_blend::PollDx12(queue != nullptr);
     na::eventlog::TickFrame(); // every game Present: the event log's frame number
     std::lock_guard<std::mutex> lock(g.m);
     if (queue && g.queue.Get() == queue) {
@@ -11315,6 +11326,7 @@ void Shutdown()
     g.frame = 1;
     g.submitted_frame = 0;
     g.eval_selection_version = 0;
+    g.last_scene_inputs = {};
     g.scene_batches_cur = g.scene_batches_target = 0;
     g.batch_hist_n = 0;
     g.inline_mode = false;

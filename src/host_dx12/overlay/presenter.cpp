@@ -1636,7 +1636,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     const uint64_t before = na::nr::Evaluates();
-    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame); // PRESENT and COMMON are the same state
+    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame, true); // same state, with verified HUD separation
     if (na::nr::Evaluates() == before) {
         // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
         // a missed frame between processed ones shows as a flicker.

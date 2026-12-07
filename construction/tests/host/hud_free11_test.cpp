@@ -24,6 +24,7 @@
 #include <d3dcompiler.h>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -369,11 +370,30 @@ int main()
         const auto cap = dir / (L"hud-free11-capture-" + suffix);
         CreateDirectoryW(cap.c_str(), nullptr);
         na::native11::hud_free::CaptureFrames(cap.c_str(), 6);
+        // The two sets of sampled rows must straddle this exact blend, on the same frame.
+        ComPtr<ID3D11Texture2D> target;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = W; desc.Height = H; desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; desc.SampleDesc.Count = 1; desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        REQUIRE(SUCCEEDED(g.dev->CreateTexture2D(&desc, nullptr, &target)));
+        REQUIRE(SUCCEEDED(g.dev->CreateRenderTargetView(target.Get(), nullptr, &rtv)));
+        pipeline(g, rtv.Get());
+        const float black[4] = {0, 0, 0, 1};
+        g.ctx->ClearRenderTargetView(rtv.Get(), black);
+        g.ctx->OMSetBlendState(g.blend.Get(), nullptr, ~0u);
+        auto draw = [](void* user) {
+            const float red[4] = {1, 0, 0, .5f};
+            quad(*static_cast<Gpu*>(user), -1, -1, 1, 1, red, 0);
+        };
+        na::native11::hud_free::CaptureSceneDraw(g.ctx.Get(), 170, reinterpret_cast<uint64_t>(target.Get()),
+            [](ID3D11DeviceChild*) -> uint64_t { return 7; }, draw, &g);
         for (int i = 0; i < 2; ++i) REQUIRE(run_shape(g, chain.Get(), 1, "hudfree/sheet-redraw (capturing)") == 0);
         for (int i = 0; i < 4; ++i) chain->Present(0, 0); // later presents write the staging copies
         size_t raws = 0, before = 0, hudfree = 0;
         for (const auto& e : std::filesystem::directory_iterator(cap)) {
             const auto n = e.path().filename().wstring();
+            if (n.find(L"scene-blend-") == 0) continue;
             if (e.path().extension() == L".raw") {
                 ++raws;
                 if (n.find(L"before-draw") != std::wstring::npos) ++before;
@@ -384,6 +404,18 @@ int main()
         std::printf("F8 capture: %zu pictures (%zu before a draw, %zu HUD-free), json %s\n", raws, before, hudfree,
                     std::filesystem::exists(cap / L"pre-interface.json") ? "written" : "missing");
         CHECK(before >= 2 && hudfree >= 1 && std::filesystem::exists(cap / L"pre-interface.json"));
+        const auto blend_path = cap / L"scene-blend-170-7-7.raw";
+        REQUIRE(std::filesystem::exists(blend_path));
+        CHECK(std::filesystem::exists(cap / L"scene-blends.jsonl"));
+        std::ifstream blend_file(blend_path, std::ios::binary);
+        std::vector<unsigned char> bands(W * 4 * 8 * 8);
+        REQUIRE(blend_file.read(reinterpret_cast<char*>(bands.data()), bands.size()));
+        for (size_t i = 0; i < bands.size() / 2; i += 4) {
+            if (bands[i] != 0 || bands[i + bands.size() / 2] < 127 || bands[i + bands.size() / 2] > 128) {
+                CHECK(false); break;
+            }
+        }
+        blend_file.close();
         for (const auto& e : std::filesystem::directory_iterator(cap)) { std::error_code ec; std::filesystem::remove(e.path(), ec); }
         RemoveDirectoryW(cap.c_str());
     }

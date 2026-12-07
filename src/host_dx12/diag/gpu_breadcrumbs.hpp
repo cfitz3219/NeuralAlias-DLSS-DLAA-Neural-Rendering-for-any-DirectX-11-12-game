@@ -6,8 +6,9 @@
 // report shows which of our passes the GPU had started and which it had finished.
 // Our own DX12 backend (the four breadcrumbs callbacks of AMD's DX12 backend, adapted) so
 // no FidelityFX runtime DLL is needed.
-//   [diagnostics] gpu_breadcrumbs=0   off by default (two GPU writes per marked pass);
-//                                     switchable live on the DLSS debug page.
+//   [diagnostics] gpu_breadcrumbs=0   off on clean starts (two GPU writes per marked pass).
+// The existing renderer recovery journal arms them on an unexpected restart.
+// The DLSS debug page can also switch them live.
 // The trail is appended to the DRED report (diag/dred.hpp) when the device is removed.
 // Nothing here changes rendering.
 #include <string>

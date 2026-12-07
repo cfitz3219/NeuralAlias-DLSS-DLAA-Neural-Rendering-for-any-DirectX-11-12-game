@@ -6,6 +6,7 @@
 #include "host_dx12/host_boot/process_log.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
@@ -1014,6 +1015,7 @@ void write_status_line()
         append_status_text(status, sizeof status - 1);
     }
     if (na::on12::NativeRoute()) {
+        na::native_d3d11::ReportEffectsDeviceRemoval();
         static uint64_t previous_frames = 0;
         const uint64_t frames = na::native11::Stats().frames;
         const double fps = have_interval && frames >= previous_frames
@@ -2258,7 +2260,7 @@ void write_menu_progress(HANDLE log)
     if(pn>0)WriteFile(log,p_line,static_cast<DWORD>(pn),&pw,nullptr);
     std::unique_lock<std::mutex> lock(g_state.mutex, std::try_to_lock);
     if (!lock.owns_lock() || !g_state.device) return;
-    na::diag::ReportIfRemoved(g_state.device.Get());
+    if (na::diag::ReportIfRemoved(g_state.device.Get())) na::settings::MarkSessionFailed("crash");
     char line[400];
     int n = snprintf(line, sizeof(line), "menu_gpu draws=%llu submitted=%llu completed=%llu device_hr=0x%08lX observed_queue=0x%llX present_queue=0x%llX swapchain_queues=%u hits=%u buffer_queue=%u misses=%u\r\n",
                      static_cast<unsigned long long>(g_frames.load()),
@@ -2624,10 +2626,12 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (key && wp == key && !na::capture::j2::Armed()) { // J2 evidence capture, N consecutive frames
             if (GetKeyState(VK_SHIFT) & 0x8000) { if (!na::j2::SmearTestRunning()) na::j2::StartSmearTest(); } // Shift: the smear test
             else {
-                na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load());
-                // Native DX11: the shown picture before its first draws and the HUD-free picture too (stage 0 data).
-                if (na::on12::NativeRoute() && na::capture::j2::Directory() && *na::capture::j2::Directory())
-                    na::native11::hud_free::CaptureFrames(na::capture::j2::Directory(), na::settings::Get().j2_capture_frames.load());
+                const auto frames = na::settings::Get().j2_capture_frames.load();
+                if (na::capture::j2::RequestTimestamped(frames)) {
+                    const auto* directory = na::capture::j2::Directory();
+                    if (na::on12::NativeRoute()) na::native11::hud_free::CaptureFrames(directory, frames);
+                    else na::capture::scene_blend::ArmDx12(directory, frames);
+                }
             }
         }
     }

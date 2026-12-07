@@ -150,11 +150,11 @@ std::string DescribeRemoval(ID3D12Device* device)
     return s;
 }
 
-void ReportIfRemoved(ID3D12Device* device)
+bool ReportIfRemoved(ID3D12Device* device)
 {
-    if (!device || g_reported.load(std::memory_order_relaxed)) return;
-    if (device->GetDeviceRemovedReason() == S_OK) return;
-    if (g_reported.exchange(true)) return;
+    if (!device || g_reported.load(std::memory_order_relaxed)) return false;
+    if (device->GetDeviceRemovedReason() == S_OK) return false;
+    if (g_reported.exchange(true)) return false;
     const HRESULT removed = device->GetDeviceRemovedReason();
     na::eventlog::Emit("device_removed", "hr=0x%08lX", static_cast<unsigned long>(removed));
     std::string text;
@@ -179,10 +179,11 @@ void ReportIfRemoved(ID3D12Device* device)
         else swprintf_s(path, L"NeuralAlias-dred-%lu.txt", GetCurrentProcessId());
     }
     HANDLE f = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
+    if (f == INVALID_HANDLE_VALUE) return true;
     DWORD written = 0;
     WriteFile(f, text.data(), DWORD(text.size()), &written, nullptr);
     CloseHandle(f);
+    return true;
 }
 
 bool DredReported() { return g_reported.load(); }

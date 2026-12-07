@@ -100,6 +100,7 @@ struct State {
     bool signal_failed = false, reset_pending = true;
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
     GameFrame last_evaluated_frame{};
+    bool last_hud_free = false;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso_hdr_to_sdr, pso_sdr_to_hdr, pso_up_depth, pso_up_motion;
     ComPtr<ID3D12DescriptorHeap> heap; // shader-visible, 4 tables x 4 slots x ring
@@ -831,7 +832,8 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
 }
 
-void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space, GameFrame game_frame)
+void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space,
+               GameFrame game_frame, bool hud_free)
 {
     native::Maintain();
     if(queue){ComPtr<ID3D12Device> device;if(SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && slconsumer::OwnsDevice(device.Get()))return;}
@@ -920,6 +922,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     g.inputs_fresh = g.input_value > g.last_consumed_input;
     const uint64_t signature = look.Signature();
     if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
+    if (owned && g.last_hud_free != hud_free) g.reset_pending = true;
     g.setting_signature = signature;
     ComPtr<ID3D12Device> dev;
     if (FAILED(backbuffer->GetDevice(IID_PPV_ARGS(&dev))) || !ensure_device_locked(dev.Get())) {
@@ -1161,6 +1164,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         set_reason("Neural Rendering is starting.");
     } else {
         g.last_evaluated_frame = game_frame;
+        g.last_hud_free = hud_free;
         g.active.store(1, std::memory_order_release);
         char why[96];
         snprintf(why, sizeof(why), "Neural Rendering is active%s%s%s.", hdr ? " (" : "", hdr ? (shader_mode == 2 ? "HDR picture, scRGB" : "HDR picture") : "",
@@ -1278,6 +1282,7 @@ void clear_device_locked()
     g.input_value = 0;
     g.last_consumed_input = 0;
     g.last_evaluated_frame = {};
+    g.last_hud_free = false;
     g.cross_queue_waits = 0;
     g.depth_up.Reset();
     g.motion_up.Reset();

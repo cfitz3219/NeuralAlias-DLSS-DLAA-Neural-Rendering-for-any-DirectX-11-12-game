@@ -1,6 +1,7 @@
 // O3: same-executable child processes; no game/GPU/profile access.
 #include "test_support.hpp"
 #include "host_dx12/host_boot/session.hpp"
+#include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include <filesystem>
@@ -40,6 +41,7 @@ int child(const wchar_t* mode,const wchar_t* ini,const wchar_t* prefix,const wch
     if(!wcscmp(mode,L"freeze")||helper)na::settings::MarkSessionFailed("freeze");
     auto put=[&](const wchar_t* key,unsigned value){wchar_t text[32]{};swprintf_s(text,L"%u",value);WritePrivateProfileStringW(L"result",key,text,result);};
     put(L"primary",na::settings::CanPersist());put(L"safe",na::settings::SafeStart());put(L"effects",na::settings::EffectsReady());
+    put(L"breadcrumbs",na::diag::crumbs::Enabled());
     put(L"nr",na::settings::Get().nr_enabled.load());put(L"model",na::settings::Get().nr_model.load());put(L"mode",na::settings::Get().dlss_mode.load());put(L"saved",na::settings::LastSaveResult());
     SetEvent(ready);WaitForSingleObject(stop,15000);ExitProcess(0);
 }
@@ -66,7 +68,11 @@ int wmain(int argc,wchar_t** argv){
     {Child a,b;REQUIRE(spawn(a,L"owner"));REQUIRE(spawn(b,L"owner"));a.Start();b.Start();REQUIRE(a.Ready()&&b.Ready());CHECK(a.Get(L"primary")+b.Get(L"primary")==1);CHECK(!a.Get(L"safe")&&!b.Get(L"safe"));a.End();b.End();CHECK(count()==0);}
     {Child a;REQUIRE(spawn(a,L"edit-before"));WritePrivateProfileStringW(L"nr",L"model",L"0",user.c_str());a.Start();REQUIRE(a.Ready());CHECK(a.Get(L"model")==0&&a.Get(L"mode")==4);CHECK(stored(L"nr",L"model")==0&&stored(L"dlss",L"mode")==4);a.End();}
     WritePrivateProfileStringW(L"nr",L"model",L"1",user.c_str());
-    {Child dead;REQUIRE(spawn(dead,L"owner"));dead.Start();REQUIRE(dead.Ready());dead.Kill();CHECK(fs::exists(marker(dead)));Child recovered;REQUIRE(spawn(recovered,L"owner"));recovered.Start();REQUIRE(recovered.Ready());CHECK(recovered.Get(L"safe")==1&&recovered.Get(L"nr")==0&&stored(L"nr",L"enabled")==1);recovered.End();CHECK(count()==0);}
+    {Child dead;REQUIRE(spawn(dead,L"owner"));dead.Start();REQUIRE(dead.Ready());CHECK(dead.Get(L"breadcrumbs")==0);
+        dead.Kill();CHECK(fs::exists(marker(dead)));Child recovered;REQUIRE(spawn(recovered,L"owner"));recovered.Start();REQUIRE(recovered.Ready());
+        CHECK(recovered.Get(L"safe")==1&&recovered.Get(L"nr")==0&&stored(L"nr",L"enabled")==1);
+        CHECK(recovered.Get(L"breadcrumbs")==1);recovered.End();CHECK(count()==0);
+        Child clean;REQUIRE(spawn(clean,L"owner"));clean.Start();REQUIRE(clean.Ready());CHECK(clean.Get(L"breadcrumbs")==0);clean.End();}
     {Child frozen;REQUIRE(spawn(frozen,L"freeze"));frozen.Start();REQUIRE(frozen.Ready());frozen.End();CHECK(fs::exists(marker(frozen)));Child recovered;REQUIRE(spawn(recovered,L"explicit-off"));recovered.Start();REQUIRE(recovered.Ready());CHECK(recovered.Get(L"safe")==1&&stored(L"nr",L"enabled")==0);recovered.End();}
     WritePrivateProfileStringW(L"nr",L"enabled",L"1",user.c_str());
     {Child reused;REQUIRE(spawn(reused,L"owner"));HANDLE f=CreateFileW(marker(reused).c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);REQUIRE(f!=INVALID_HANDLE_VALUE);CloseHandle(f);reused.Start();REQUIRE(reused.Ready());CHECK(reused.Get(L"safe")==1);reused.End();}

@@ -2,11 +2,14 @@
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/nr/queue_trace.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include <atomic>
 namespace na::nr::native {
 struct SubmissionPosition {
     std::atomic<uintptr_t> queue{0};
     std::atomic<uint64_t> order{0};
+    std::atomic<uint64_t> frame{0};
+    std::atomic<bool> tag_game_frame{false};
 };
 namespace {std::atomic<SubmissionPrepareCallback> submission_prepare{nullptr};}
 void SetSubmissionPrepareCallback(SubmissionPrepareCallback callback){submission_prepare.store(callback,std::memory_order_release);}
@@ -413,13 +416,14 @@ Status GetStatus(){
     if(lock.owns_lock()){published_status=status;published_status.submitted=submissions.load();}
     return published_status;
 }
-RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload) {
+RecordingLease RetainRecording(ID3D12GraphicsCommandList* list,std::shared_ptr<void> payload, bool tag_game_frame) {
     RecordingLease lease;
     if(!list || !payload)return lease;
     ComPtr<ID3D12Device> device;
     if(FAILED(list->GetDevice(IID_PPV_ARGS(&device))))return lease;
     std::lock_guard<std::mutex> lock(mutex);Collect();
     auto* r=Track(list,device.Get());if(!r)return lease;
+    if (tag_game_frame) r->position->tag_game_frame.store(true, std::memory_order_release);
     if(std::find(r->retained.begin(),r->retained.end(),payload)==r->retained.end())r->retained.push_back(std::move(payload));
     for(const auto& entry:recordings)if(entry.get()==r){lease.record_=entry;lease.retired_=r->retired;lease.completed_=r->completed;lease.position_=r->position;break;}
     return lease;
@@ -457,6 +461,10 @@ uint64_t RecordingLease::SubmissionOrder(ID3D12CommandQueue* consumer) const {
     const auto order=position_->order.load(std::memory_order_acquire);
     if(position_->queue.load(std::memory_order_acquire)!=reinterpret_cast<uintptr_t>(consumer) || !Ready(consumer))return 0;
     return order;
+}
+uint64_t RecordingLease::SingleSubmissionFrame() const {
+    return Retired() && position_ && completed_->load(std::memory_order_acquire)
+        ? position_->frame.load(std::memory_order_acquire) : 0;
 }
 void TraceGpuProgress(){
     std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);
@@ -674,6 +682,9 @@ Submission::~Submission() {
         if(FAILED(queue_->Signal(r.fence.Get(),++r.value)))r.failed.store(true);
         else {
             r.position->queue.store(reinterpret_cast<uintptr_t>(queue_),std::memory_order_relaxed);
+            if (r.position->tag_game_frame.load(std::memory_order_acquire))
+                r.position->frame.store(r.value.load() == 1 ? na::eventlog::Frame() + 1 : 0,
+                                        std::memory_order_relaxed);
             r.position->order.store(base+ordinals_[i],std::memory_order_release);
             if(!r.packets.empty())submissions.fetch_add(1);
         }
@@ -693,12 +704,13 @@ bool RecordFrame(ID3D12GraphicsCommandList*,const void*,const void*,const FgCont
 void Release(const void*,const void*){} void Prepare(ID3D12GraphicsCommandList*){} void Maintain(){}
 void RetireBackbuffer(ID3D12Resource*){}
 std::shared_ptr<const std::atomic<bool>> TrackUse(ID3D12GraphicsCommandList*){return {};}
-RecordingLease RetainRecording(ID3D12GraphicsCommandList*,std::shared_ptr<void>){return {};}
+RecordingLease RetainRecording(ID3D12GraphicsCommandList*,std::shared_ptr<void>,bool){return {};}
 bool RecordingLease::Ready(ID3D12CommandQueue*)const{return false;}
 bool RecordingLease::Retired()const{return false;}
 bool RecordingLease::Completed()const{return false;}
 bool RecordingLease::SameRecording(const RecordingLease&)const{return false;}
 uint64_t RecordingLease::SubmissionOrder(ID3D12CommandQueue*)const{return 0;}
+uint64_t RecordingLease::SingleSubmissionFrame()const{return 0;}
 void TraceGpuProgress(){}
 void PrepareDevice(ID3D12Device*){}
 void MarkSwapchainBuffer(ID3D12Resource*){}

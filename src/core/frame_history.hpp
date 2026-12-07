@@ -2,6 +2,12 @@
 #include <cstdint>
 
 namespace diagnostics {
+// A short discovery gap can retain history only for the same proved inputs.
+constexpr bool ContinuousScene(uint64_t previous, uint64_t current, bool same_scene, uint64_t limit = 4)
+{
+    return same_scene && previous && current > previous && current - previous <= limit;
+}
+
 enum class ResetReason { none, first_frame, missing_inputs, disabled, discontinuity,
     layout_change, display_reset, adapter_transition, manual };
 inline const char* reset_name(ResetReason reason) {

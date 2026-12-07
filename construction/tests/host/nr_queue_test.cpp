@@ -146,8 +146,8 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--owned-frame") == 0) {
         using na::nr::FrameSource;
         for (auto source : {FrameSource::Dx11, FrameSource::Dx12}) {
-            const auto show = [&](uint64_t ordinal) {
-                na::nr::OnPresent(output.Get(), back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, {source, ordinal});
+            const auto show = [&](uint64_t ordinal, bool hud_free = false) {
+                na::nr::OnPresent(output.Get(), back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, {source, ordinal}, hud_free);
                 Drain(output.Get());
             };
             const size_t first = witnesses.size();
@@ -168,6 +168,12 @@ int main(int argc, char** argv) {
             CheckWitness(first + 1, .5f);
             CHECK(witnesses.size() == first + 2);
             if (witnesses.size() == first + 2) CHECK(witnesses.back().reset == 1);
+            for (const auto ordinal : {44u, 45u, 46u, 47u}) {
+                REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .6f, {source, ordinal}) == 0);
+                show(ordinal, ordinal == 45 || ordinal == 46);
+                CheckWitness(first + ordinal - 42, .6f);
+                if (!witnesses.empty()) CHECK(witnesses.back().reset == (ordinal == 45 || ordinal == 47));
+            }
         }
         na::nr::Shutdown();
         CHECK(d.device->GetDeviceRemovedReason() == S_OK);
