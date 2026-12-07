@@ -489,6 +489,13 @@ int main(int argc, char** argv)
     // generated picture can be compared with; the motion of a pair is the sum of its two saved planes.
     char step_env[8] = {};
     const uint32_t step = GetEnvironmentVariableA("NA_FG_STEP", step_env, sizeof step_env) && step_env[0] == '2' ? 2u : 1u;
+    // Optional receipt regression. Reject an intentionally wrong scene ordinal,
+    // then require the next matched scene to generate with the same queue and resources.
+    char receipt_env[8]{};
+    GetEnvironmentVariableA("NA_FG_RECEIPT_TEST", receipt_env, sizeof receipt_env);
+    const auto source = std::strcmp(receipt_env, "dx11") == 0 ? na::fg::SceneSource::Dx11
+        : std::strcmp(receipt_env, "dx12") == 0 ? na::fg::SceneSource::Dx12 : na::fg::SceneSource::None;
+    if (source != na::fg::SceneSource::None && (cam_name != "free" || last < first + 3 * step)) return 2;
     for (uint32_t j = first; j <= last; j += step) {
         Meta m;
         if (!ReadMeta(cap, j, &m)) { Log("cannot read meta %u", j); return 1; }
@@ -551,6 +558,7 @@ int main(int argc, char** argv)
         in.camera = cam;
         in.camera_valid = hud_mode != 5; // the zero variant is passed as valid on purpose (tool only)
         in.camera_free = hud_mode == 5 || cam_name == "free";  // live T2: the module's own Route B camera-free path
+        in.scene_source = source;
         in.depth = depth.tex.Get();
         in.motion = motion.tex.Get();
         in.render_w = iw; in.render_h = ih; in.out_w = W; in.out_h = H;
@@ -649,6 +657,9 @@ int main(int argc, char** argv)
         }
         na::fg::FrameInfo f{};
         f.engine_frame = m.ordinal;
+        f.scene_source = source;
+        const bool stale = source != na::fg::SceneSource::None && j == first + 2 * step;
+        f.scene_frame = m.ordinal + (stale ? 1 : 0);
         f.color = color.tex.Get();
         f.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         f.width = W; f.height = H;
@@ -661,6 +672,17 @@ int main(int argc, char** argv)
         ID3D12Resource* op[kOut] = {outs[0].Get(), outs[1].Get()};
         lb.list->EndQuery(qh.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         const uint32_t n = na::fg::Generate(lb.list.Get(), d.device.Get(), f, op, mult - 1 < kOut ? mult - 1 : kOut);
+        if (stale) {
+            if (n != 0 || !std::strstr(na::fg::GetStats().reason, "motion belongs to a different picture")) {
+                Log("FAIL: stale scene receipt was not rejected");
+                return 1;
+            }
+            Log("%s: stale scene receipt rejected", receipt_env);
+        }
+        if (source != na::fg::SceneSource::None && j == first + 3 * step) {
+            if (n != mult - 1) { Log("FAIL: matched scene did not resume generation"); return 1; }
+            Log("%s: matched scene resumed generation", receipt_env);
+        }
         // NVIDIA's feature is made beside the caller (frame_gen.cpp). This tool replays a fixed list of frames with no
         // clock, so it waits here: as before, exactly the frame that asked for a new feature goes without a picture.
         na::fg::WaitIdle(30000);

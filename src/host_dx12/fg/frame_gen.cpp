@@ -927,7 +927,13 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         return 0;
     }
     g.inputs_fresh = 0;
-    if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
+    if (g.last_in.camera_free && f.scene_source != SceneSource::None &&
+        (g.last_in.scene_source != f.scene_source || g.last_in.engine_frame != f.scene_frame)) {
+        g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
+        set_reason("Frame Generation is paused: the scene motion belongs to a different picture.");
+        return 0;
+    }
+    if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) {
         g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
         set_reason("Frame Generation is paused: camera and displayed frame do not match.");
         return 0;

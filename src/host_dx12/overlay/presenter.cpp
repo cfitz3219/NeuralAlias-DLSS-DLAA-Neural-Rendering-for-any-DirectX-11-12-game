@@ -2561,6 +2561,10 @@ HRESULT Present(const PresentArgs& a)
     if (want_fg) {
         fg::FrameInfo fi;
         fi.engine_frame=engine_frame;
+        if (a.picture.owns_temporal_inputs) {
+            fi.scene_frame = a.picture.ordinal;
+            fi.scene_source = a.picture.native11 ? fg::SceneSource::Dx11 : fg::SceneSource::Dx12;
+        }
         fi.color = gen_color;
         fi.format = c->desc.BufferDesc.Format;
         fi.width = c->desc.BufferDesc.Width;

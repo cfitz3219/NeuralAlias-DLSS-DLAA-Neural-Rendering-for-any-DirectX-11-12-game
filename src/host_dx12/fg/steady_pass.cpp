@@ -72,14 +72,14 @@ float luminance(float3 color) {
     return dot(color,float3(.2126,.7152,.0722));
 #endif
 }
-float sampleLuma(Texture2D<float4> picture, float2 pos, int2 edge) {
+float3 sampleLinear(Texture2D<float4> picture, float2 pos, int2 edge) {
 #if NA_PICTURE == 2
-    return luminance(picture.SampleLevel(bilinear,(pos+.5)/float2(edge+1),0).rgb);
+    return picture.SampleLevel(bilinear,(pos+.5)/float2(edge+1),0).rgb;
 #else
     int2 a=int2(floor(pos)), b=min(a+1,edge);
     float2 f=frac(pos);
-    return lerp(lerp(luminance(DECODE(picture[a].rgb)),luminance(DECODE(picture[int2(b.x,a.y)].rgb)),f.x),
-                lerp(luminance(DECODE(picture[int2(a.x,b.y)].rgb)),luminance(DECODE(picture[b].rgb)),f.x),f.y);
+    return lerp(lerp(DECODE(picture[a].rgb),DECODE(picture[int2(b.x,a.y)].rgb),f.x),
+                lerp(DECODE(picture[int2(a.x,b.y)].rgb),DECODE(picture[b].rgb),f.x),f.y);
 #endif
 }
 [numthreads(16,16,1)]
@@ -142,14 +142,15 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
         // legitimately cross this pixel between frames: check its measured path too.
         float4 g=generated[p];
         float3 rgb=DECODE(g.rgb);
-        float y=luminance(rgb), a=luminance(DECODE(older[p].rgb)), b=luminance(DECODE(newer[p].rgb));
+        float3 fixedOld=DECODE(older[p].rgb), fixedNew=DECODE(newer[p].rgb);
+        float y=luminance(rgb), a=luminance(fixedOld), b=luminance(fixedNew);
         float lo=min(a,b),hi=max(a,b), fixedDelta=hi-lo;
         // In an otherwise steady neighbourhood only intervene for large isolated flashes.
         float localChange=smoothstep(2.3,4.6,disagreement)*smoothstep(.03,.09,fixedDelta/(1+max(0,lo)));
         float lowScale=lerp(.68,.94,localChange), highScale=lerp(1.10,1.06,localChange);
         float slack=lerp(.075,.025,localChange);
         bool movingContrast=fixedDelta>.09+.12*max(0,lo);
-        if(y>0 && (movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)) {
+        if(y>0) {
             // Vectors live on the newer picture. Look up the vector at the estimated
             // arrival point to account for changing displacement across a zoom or pan.
             float2 next=float2(p)-(1-fraction)*center;
@@ -158,7 +159,8 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
             next=float2(p)-(1-fraction)*v;
             bool consistent=length(v-center)<3+.35*speed;
             if(consistent && all(prev>=0) && all(next>=0) && all(prev<=edge) && all(next<=edge)) {
-                a=sampleLuma(older,prev,edge); b=sampleLuma(newer,next,edge);
+                float3 oldPath=sampleLinear(older,prev,edge), newPath=sampleLinear(newer,next,edge);
+                a=luminance(oldPath); b=luminance(newPath);
                 float pathLo=min(a,b),pathHi=max(a,b);
                 float lower=lowScale*min(lo,pathLo)-slack,upper=highScale*max(hi,pathHi)+slack;
                 // The narrower moving interval is evidence only if the two real
@@ -168,9 +170,20 @@ void main(uint3 tile:SV_GroupID, uint3 tid:SV_GroupThreadID, uint lane:SV_GroupI
                     lower=lerp(lower,.97*pathLo-.035,trust);
                     upper=lerp(upper,1.03*pathHi+.035,trust);
                 }
-                float target=clamp(y,lower,max(0,upper));
-                if(target!=y) {
-                    generated[p]=float4(ENCODE(rgb*min(target/y,2.0)),g.a);
+                float target=(movingContrast || y<lowScale*lo-slack || y>highScale*hi+slack)
+                    ? clamp(y,lower,max(0,upper)) : y;
+                // The two real pictures can recover a moving detail that the interpolator blurred.
+                // Require agreement at the two ends of the motion path, in all channels,
+                // so a disocclusion or translucent layer can keep the interpolator's result.
+                // Large pans can still supply a coherent path when fixed-pixel colors disagree.
+                float pathError=length(oldPath-newPath)/(0.20+max(0,pathHi));
+                float agreement=1-smoothstep(.045,.16,pathError);
+                float coherence=1-smoothstep(.08,.24,spread/max(speed,2));
+                float motionDetail=.85*agreement*coherence*smoothstep(2.0,8.0,speed);
+                if(target!=y || motionDetail>0) {
+                    float3 limited=rgb*min(target/y,2.0);
+                    float3 atTime=lerp(oldPath,newPath,fraction);
+                    generated[p]=float4(ENCODE(lerp(limited,atTime,motionDetail)),g.a);
                     InterlockedAdd(changed,1);
                 }
             }

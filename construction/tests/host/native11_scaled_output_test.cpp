@@ -5,6 +5,7 @@
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
 #include "host_dx12/native11/screen_check.hpp"
+#include "host_dx12/native11/world_raster.hpp"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,50 @@ struct Game
     ComPtr<ID3D11PixelShader> pixel[2];
     UINT64 nativeInvocations = 0;
 };
+
+int BorderTaps(ID3D11Device* device, ID3D11DeviceContext* context)
+{
+    constexpr UINT extent = 96, render = 56;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = extent;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<uint32_t> pixels(extent * extent, 0xff110000);
+    for (UINT y = 0; y < extent; ++y) pixels[y * extent + extent - 1] = 0xff007fff;
+    for (UINT x = 0; x < extent; ++x) pixels[(extent - 1) * extent + x] = 0xffffff00;
+    pixels.back() = 0xffe169a4;
+    const D3D11_SUBRESOURCE_DATA data{pixels.data(), extent * 4, 0};
+    ComPtr<ID3D11Texture2D> source, staging;
+    ComPtr<ID3D11ShaderResourceView> view;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&desc, &data, &source)));
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(source.Get(), nullptr, &view)));
+    na::native11::CornerCopies copies;
+    const char* why = nullptr;
+    auto* sampled = copies.Get(context, view.Get(), render, render, 1, 1, &why);
+    REQUIRE(sampled != nullptr);
+    ComPtr<ID3D11Resource> result;
+    sampled->GetResource(&result);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &staging)));
+    context->CopyResource(staging.Get(), result.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    REQUIRE(SUCCEEDED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+    const auto load = [&](UINT x, UINT y) {
+        const auto* row = static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch;
+        return reinterpret_cast<const uint32_t*>(row)[x];
+    };
+    const bool right = load(render+11, 10) == pixels[extent-1];
+    const bool bottom = load(10, render+11) == pixels[(extent-1)*extent];
+    const bool corner = load(extent-1, extent-1) == pixels.back();
+    context->Unmap(staging.Get(), 0);
+    REQUIRE(right && bottom && corner);
+    std::puts("Position-addressed reads past the reduced rectangle see the current right and bottom edge.");
+    return 0;
+}
 
 int DepthTarget(ID3D11Device *dev, UINT w, UINT h, ComPtr<ID3D11Texture2D> &depth, ComPtr<ID3D11DepthStencilView> &view)
 {
@@ -366,6 +411,7 @@ int wmain(int argc, wchar_t **argv)
     ComPtr<ID3D11DeviceContext> ctx;
     REQUIRE(SUCCEEDED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0,
                                         D3D11_SDK_VERSION, &native, nullptr, &ctx)));
+    REQUIRE(BorderTaps(native.Get(), ctx.Get()) == 0);
     const wchar_t *cache = argc > 1 ? argv[1] : L".";
     CreateDirectoryW(cache, nullptr);
     REQUIRE(na::dlss::InitOwn(d.device.Get(), cache));

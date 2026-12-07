@@ -421,7 +421,9 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 Texture2D<float4> source : register(t0);
 cbuffer Corner : register(b0) { float2 extent; float2 spare; };
 // Position p of the corner shows what the same place of the whole picture shows.
-// A few pixels beyond the corner repeat its edge for filtered reads.
+// The rest of the native-sized view repeats the nearest edge. A shader can
+// address past the reduced rectangle using offsets or filtered taps, so no
+// sample in the substituted view may read uninitialized or earlier pixels.
 float4 corner(float4 p : SV_Position) : SV_Target {
     uint w, h; source.GetDimensions(w, h);
     float2 at = min(p.xy, extent - 0.5) / extent;
@@ -523,8 +525,7 @@ bool CornerCopies::Make(ID3D11ShaderResourceView *source, UINT w, UINT h,
   auto *rtv = target.Get();
   dc->OMSetRenderTargets(1, &rtv, nullptr);
   dc->RSSetState(rs_.Get());
-  const D3D11_VIEWPORT vp{0, 0, float((std::min)(w + 4, d.Width)),
-                          float((std::min)(h + 4, d.Height)), 0, 1};
+  const D3D11_VIEWPORT vp{0, 0, float(d.Width), float(d.Height), 0, 1};
   dc->RSSetViewports(1, &vp);
   dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   dc->VSSetShader(vs_.Get(), nullptr, 0);

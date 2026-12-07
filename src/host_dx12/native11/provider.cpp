@@ -817,6 +817,57 @@ void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture 
     }
 }
 
+bool WorldHasOutputUavs(ID3D11DeviceContext* c, Ctx& x)
+{
+    if (!x.world_uavs.has_value()) {
+        ComPtr<ID3D11Device> device;
+        c->GetDevice(&device);
+        const UINT slots = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1
+            ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
+        ID3D11UnorderedAccessView* views[D3D11_1_UAV_SLOT_COUNT]{};
+        c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, slots, views);
+        x.world_uavs = false;
+        for (UINT i = 0; i < slots; ++i) if (views[i]) {
+            x.world_uavs = true;
+            views[i]->Release();
+        }
+    }
+    return *x.world_uavs;
+}
+
+Id ResourceOfView(ID3D11View* v);
+
+bool IndependentWorldDraw(ID3D11DeviceContext* c, Ctx& x)
+{
+    // A native pass may access the pending images even when its first RTV is
+    // unrelated. Admit only a known single-target, no-UAV draw, and check the
+    // actually bound views in every graphics stage.
+    if (x.rt_count > 1 || WorldHasOutputUavs(c, x)) return false;
+    const auto aliases = [&](Id id) {
+        if (!id) return false;
+        if (id == x.world->color || id == x.world->depth) return true;
+        for (const auto& attachment : x.world->attachments)
+            if (attachment->resource == id) return true;
+        return false;
+    };
+    if (aliases(x.rt0) || aliases(x.depth)) return false;
+    const auto reads_world = [&](auto get) {
+        ID3D11ShaderResourceView* views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+        (c->*get)(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
+        bool reads = false;
+        for (auto* view : views) if (view) {
+            if (!reads) reads = aliases(ResourceOfView(view));
+            view->Release();
+        }
+        return reads;
+    };
+    return !reads_world(&ID3D11DeviceContext::VSGetShaderResources)
+        && !reads_world(&ID3D11DeviceContext::PSGetShaderResources)
+        && !reads_world(&ID3D11DeviceContext::GSGetShaderResources)
+        && !reads_world(&ID3D11DeviceContext::HSGetShaderResources)
+        && !reads_world(&ID3D11DeviceContext::DSGetShaderResources);
+}
+
 void SetReason(const char* r)
 {
     std::snprintf(g_reason, sizeof g_reason, "%s", r);
@@ -3444,15 +3495,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     if (x->tally.world_draws <= job.after_query_draw) return held(WorldHold::Interleaved);
     if (x->world_given_up_frame == g_frame) return held(WorldHold::Interleaved);
     Inside own;
-    if (!x->world_uavs.has_value()) {
-        ComPtr<ID3D11Device> device; c->GetDevice(&device);
-        const UINT slots = device->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_1 ? D3D11_1_UAV_SLOT_COUNT : D3D11_PS_CS_UAV_REGISTER_COUNT;
-        ID3D11UnorderedAccessView* views[D3D11_1_UAV_SLOT_COUNT]{};
-        c->OMGetRenderTargetsAndUnorderedAccessViews(0, nullptr, nullptr, 0, slots, views);
-        x->world_uavs = false;
-        for (UINT i = 0; i < slots; ++i) if (views[i]) { x->world_uavs = true; views[i]->Release(); }
-    }
-    if (*x->world_uavs) return held(WorldHold::Uavs);
+    if (WorldHasOutputUavs(c, *x)) return held(WorldHold::Uavs);
     ComPtr<ID3D11Predicate> pred; BOOL value;
     c->GetPredication(&pred, &value);
     if (pred) return held(WorldHold::Predicated);
@@ -3793,7 +3836,9 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
             const bool counted = drawn == WorldDraw::Would;
             const bool depth_ahead = counted && (state->would_depth_dirty || state->would_depth_write);
             if (counted) state->would_dirty = state->would_depth_dirty = false;
-            FinishWorld(c, state);
+            const bool unrelated = drawn == WorldDraw::NotWorld &&
+                (state->world_dirty || state->would_dirty) && IndependentWorldDraw(c, *state);
+            if (!unrelated) FinishWorld(c, state);
             // A native pixel shader can write the world through a UAV with another RTV (or none).
             if (!counted && state->world_uavs.value_or(true) && state->rt0 != state->world->color && WritesWorldUav(c, state, false))
                 TouchWorld(c, state, state->world->color, true, false);
@@ -4173,7 +4218,8 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
 void STDMETHODCALLTYPE OMSetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv)
 {
     Ctx* x = Get(c);
-    FinishWorld(c, x);
+    // Binding views doesn't consume pixels. A draw, copy, read or query
+    // publishes the reduced writes if its actual bindings need them.
     if (x) { x->world_uavs.reset(); TrackTargets(x, n, rtvs, dsv); }
     O(c, x).om_rt(c, n, rtvs, dsv);
 }

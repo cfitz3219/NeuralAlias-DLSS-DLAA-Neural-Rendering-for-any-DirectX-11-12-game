@@ -219,6 +219,12 @@ na::observe::ShaderScope BindingHook::Before(ID3D12GraphicsCommandList* list, na
             // scaling the offset by the native/reduced ratio is a mismatch.
             D3D12_VIEWPORT shifted[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
             std::copy(p->viewports_.begin(),p->viewports_.end(),shifted);
+            if(p->viewports_.size()==1 && shifted[0].TopLeftX==0 && shifted[0].TopLeftY==0 &&
+               shifted[0].Width==float(s.render_extent.width) && shifted[0].Height==float(s.render_extent.height)){
+                // Match the full-target viewport's edge support in render pixels.
+                shifted[0].TopLeftX-=.5f;shifted[0].TopLeftY-=.5f;
+                shifted[0].Width+=1.f;shifted[0].Height+=1.f;
+            }
             for(size_t i=0;i<p->viewports_.size();++i){shifted[i].TopLeftX+=x;shifted[i].TopLeftY+=y;}
             list->RSSetViewports(static_cast<UINT>(p->viewports_.size()),shifted);
             na::observe::PreserveAppliedViewportJitter(list,native.viewport_jitter);

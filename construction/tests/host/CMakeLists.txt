@@ -584,7 +584,7 @@ if(TARGET host_native11)
     PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   if(NA_HAVE_NGX_LIB AND NA_DLSS_DLL)
     na_host_test(native11_scaled_output_test SOURCES native11_scaled_output_test.cpp
-      LIBS host_native_d3d11_shared host_dlss d3dcompiler ARGS "${CMAKE_CURRENT_BINARY_DIR}/native11-scaled-output" LABELS "gpu;nvidia")
+      LIBS host_native_d3d11_shared host_native11 host_dlss d3dcompiler ARGS "${CMAKE_CURRENT_BINARY_DIR}/native11-scaled-output" LABELS "gpu;nvidia")
     add_custom_command(TARGET native11_scaled_output_test POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
       "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:native11_scaled_output_test>")
     na_host_test(native11_dlaa_test SOURCES native11/provider_test.cpp LIBS host_dx12 LABELS "gpu;nvidia")

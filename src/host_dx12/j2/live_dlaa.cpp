@@ -6160,6 +6160,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // all-zero camera of the offline proof) and a reset on our confirmed scene cut.
         na::fg::EvalInputs fin{};
         fin.engine_frame = g.frame;
+        fin.scene_source = na::fg::SceneSource::Dx12;
         fin.depth = e.depth;
         fin.motion = e.motion;
         fin.render_w = e.render_w;

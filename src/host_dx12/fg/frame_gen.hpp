@@ -44,8 +44,11 @@ bool HasRuntime();
 
 // Seen at the DLSS evaluate (render-size depth/motion, DLSS conventions:
 // motion value * mv_scale = render pixels; jitter in render pixels).
+enum class SceneSource : uint8_t { None, Dx11, Dx12 };
+
 struct EvalInputs {
     uint64_t engine_frame = 0;
+    SceneSource scene_source = SceneSource::None;
     Camera camera{};
     bool camera_valid = false;
     ID3D12Resource* depth = nullptr;   // NPSR at call time; plane 0 copied
@@ -100,6 +103,8 @@ void Execute(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*, ExecuteFn);
 // One real frame, as the presenter sees it.
 struct FrameInfo {
     uint64_t engine_frame = 0; // exact game submit record when available
+    uint64_t scene_frame = 0;  // ordinal owned by the added-upscaler route
+    SceneSource scene_source = SceneSource::None;
     ID3D12Resource* color = nullptr;   // NeuralAlias copy of the finished frame, NON_PIXEL_SHADER_RESOURCE
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     uint32_t width = 0, height = 0;

@@ -1568,6 +1568,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // camera is given (the proven camera-free configuration); the motion is prepared by the module.
         fg::EvalInputs fi;
         fi.engine_frame = frame.frame;
+        fi.scene_source = fg::SceneSource::Dx11;
         fi.depth = eval.depth; // a folded level's planes when one is on screen (as on the DX12 route)
         fi.motion = eval.motion;
         fi.render_w = eval.render_w;

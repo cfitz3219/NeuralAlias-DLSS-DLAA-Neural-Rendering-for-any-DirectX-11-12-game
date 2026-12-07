@@ -138,7 +138,8 @@ struct SelectionContext {
     std::deque<uint64_t> expiry_queue;
     std::deque<uint64_t> pending;
     std::unordered_set<uint64_t> queued;
-    std::unordered_set<uint64_t> native_ops;
+    enum class NativeUse : uint8_t { Independent, SceneReader };
+    std::unordered_map<uint64_t, NativeUse> native_ops;
     uint64_t group_revision=1,worker_revision=0,failed_group_revision=0,last_novel_epoch=0;
     int worker_mode=-1,failed_group_mode=-1;
     bool worker_optimal=false,failed_group_optimal=false;
@@ -298,7 +299,7 @@ public:
     bool member(uint64_t id,ID3D12Resource* resource,Role role){
         if(!id||!resource||members.count(id))return false;
         const auto d=resource->GetDesc();if(d.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||d.MipLevels!=1||d.DepthOrArraySize!=1||d.SampleDesc.Count!=1)return false;
-        MemberSeed value;value.id=id;value.resource=resource;value.role=role;members.emplace(id,std::move(value));key_members.insert(std::lower_bound(key_members.begin(),key_members.end(),id),id);++model;++group_revision;work_pending.store(true);return true;
+        MemberSeed value;value.id=id;value.resource=resource;value.role=role;members.emplace(id,std::move(value));key_members.insert(std::lower_bound(key_members.begin(),key_members.end(),id),id);native_ops.clear();++model;++group_revision;work_pending.store(true);return true;
     }
     void dependency(uint64_t id){
         std::vector<uint64_t> chain;
@@ -423,7 +424,12 @@ public:
         if(known){
             ControlLock lock(mutex,cost);if(!selected(c,d))return {};
             auto run=run_for(list);
-            if(native_ops.count(stamp.key)){++operations;if(run&&!checkpoint(list,run))abort(list,run,"A native consumer could not restore its current scene.");return {};}
+            if(const auto found=native_ops.find(stamp.key);found!=native_ops.end()){
+                ++operations;
+                if(found->second==NativeUse::SceneReader&&run&&!checkpoint(list,run))
+                    abort(list,run,"A native consumer could not restore its current scene.");
+                return {};
+            }
             const auto latest=prepared?prepared:built;
             if(latest&&latest->group_revision==group_revision&&latest->failed.count(stamp.key)){++operations;return {};}
             if(run&&!run->aborted){const auto plan=run->built->bindings.find(stamp.key);
@@ -449,11 +455,19 @@ public:
         for(const auto& v:op.descriptors)if(v.used){reads_depth|=v.view.kind==NA_DESC_SRV&&v.view.resource==d;
             if(v.view.kind==NA_DESC_UAV&&v.resource){const bool buffer=v.resource->GetDesc().Dimension==D3D12_RESOURCE_DIMENSION_BUFFER;buffer_outputs&=buffer;has_buffer_output|=buffer;}}
         scene|=op.compute&&reads_depth&&buffer_outputs&&has_buffer_output;
-        if(!scene){bool native_scene_write=false;for(const auto& v:op.descriptors)native_scene_write|=v.used&&v.view.kind==NA_DESC_UAV&&members.count(v.view.resource)!=0;
+        if(!scene){
+            bool native_scene_write=false;
+            bool reads_scene=op.heap_indexing||!op.reflection_complete||members.count(op.depth.view.resource)!=0;
+            for(const auto& v:op.descriptors)if(v.used){
+                const bool touches=members.count(v.view.resource)!=0||members.count(v.view.counter)!=0;
+                reads_scene|=touches;
+                native_scene_write|=touches&&v.view.kind==NA_DESC_UAV;
+            }
             // A native writer must keep invalidating reduced provenance on
             // subsequent frames, not become a cached read-only consumer.
-            if(known&&!native_scene_write&&native_ops.size()<4096)native_ops.insert(stamp.key);
-            if(run&&!checkpoint(list,run))abort(list,run,"A native consumer could not restore its current scene.");
+            if(known&&!native_scene_write&&native_ops.size()<4096)
+                native_ops.emplace(stamp.key,reads_scene?NativeUse::SceneReader:NativeUse::Independent);
+            if(reads_scene&&run&&!checkpoint(list,run))abort(list,run,"A native consumer could not restore its current scene.");
             if(run&&native_scene_write)abort(list,run,"A native compute pass changes the scene; using its complete native picture.");return {};}
         ComPtr<ID3D12Resource> native_color,native_depth;
         if(members.count(c))native_color=members.at(c).resource;else native_color.Attach(na::observe::AcquireResource(c));
