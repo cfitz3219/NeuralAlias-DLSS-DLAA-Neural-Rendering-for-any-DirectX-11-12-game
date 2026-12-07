@@ -4811,6 +4811,11 @@ void on_chain_gone(IDXGISwapChain* sc)
     // chain can reuse them or rebuild them through ensure_buffers_locked.
     g_state.swapchain = nullptr;
     g_state.last_present.QuadPart = 0;
+    // The colour space belongs to the chain that was just destroyed. A game that leaves HDR by
+    // making a new chain, without calling SetColorSpace1 again, was still read as HDR10 (wrong menu
+    // brightness, wrong colour handling in Frame Generation and Neural Rendering). The next chain
+    // starts as "not said"; its own SetColorSpace1 sets it again.
+    g_color_space.store(DXGI_COLOR_SPACE_CUSTOM, std::memory_order_release);
 }
 // IUnknown::Release on the game's swap chain. The count the ORIGINAL returns
 // tells who is left: 0 = destroyed (we held nothing); HeldReferences(sc) = only

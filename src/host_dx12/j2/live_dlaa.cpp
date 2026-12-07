@@ -4888,6 +4888,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         dest.Reset();
         rw = ow = w; rh = oh = h;
         ++g.stats.upscale_refused;
+        // The log says WHY, once per change of reason (this runs every frame while it holds).
+        if (std::strncmp(g.stats.upscale_note, why, sizeof g.stats.upscale_note - 1) != 0)
+            na::eventlog::Emit("j2_upscale", "refused: %s (scene %ux%u; the picture stays at full size)", why, w, h);
         std::snprintf(g.stats.upscale_note, sizeof g.stats.upscale_note, "%s", why);
     };
     if (phys) { // Layer2: the destination and extent come from the same snapshot
