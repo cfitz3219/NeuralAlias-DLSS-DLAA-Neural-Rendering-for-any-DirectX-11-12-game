@@ -21,12 +21,12 @@ unless a game's ini turns it on.
   in different places every frame. The point is now recognised by what uses the picture
   next (`cuts` test). Seen in that game: 5 frames without DLSS in 12,400, all at scene changes.
 - The Home menu (see "The Home menu"): the DX11/DX12 menu's own page on the game's Vulkan
-  picture. DLAA's power switch is live; every other control is shown greyed out. Proven in
-  the `menu` test; the Windows mouse/keyboard part has not run in a game yet.
+  picture. Live: DLAA's power switch, NeuralAlias Sharpening, DLSS Model, NVIDIA Reflex, the
+  Debug menu (captures, jitter pattern, NVIDIA's DLSS indicator). Proven in the `menu` test;
+  the Windows mouse/keyboard part and Reflex have not run in a game yet.
 - Not there yet, so NOT at parity with DX11/DX12: Quality/Balanced/Performance, Frame
-  Generation, FSR 3.1, Neural Rendering, sharpening, the Loupe, the Debug menu, the Referee,
-  optical-flow motion (camera motion from depth only), saved settings (the ini is read at
-  start-up; the menu's power switch is live but not saved).
+  Generation, FSR 3.1, Neural Rendering, picking the LOD Bias live, the Loupe and Split screen,
+  the Referee, optical-flow motion (camera motion from depth only).
 - 64-bit games only.
 
 ## Why DLSS runs inside the game here
@@ -138,15 +138,45 @@ DX menu's own files, unchanged. Written for Vulkan:
   DirectInput, XInput) show the game no input: the DX overlay's recipe. The DLL pins itself
   once those detours are in, because the Vulkan loader would otherwise unload it at exit.
 
-This stage shows the whole page so it reads the same as on DX11/DX12, with everything except
-DLAA greyed out: the page's own greyed look where it has one, and for the rest two classes the
-Vulkan host sets (`na`, `vkna`) with a few style lines added to the page's text at load. With
-every control on the strip at once the page's strip is too narrow, so here it is 80em instead of
-68em, and on screens narrower than that the whole menu is drawn smaller.
+The whole page is shown so it reads the same as on DX11/DX12. What Vulkan cannot do yet is
+greyed out: the page's own greyed look where it has one, and for the rest two classes the
+Vulkan host sets (`na`, `vkna`) with a few style lines added to the page's text at load. The
+strip is 82em for every API (`menu.rml`), and on screens narrower than that the whole menu is
+drawn smaller (`na::glass::FitScale`, used by the DX overlay and by Vulkan). Ctrl+Delete+Home
+shows and puts away Loupe and Split screen, as on DX (greyed out here).
+
+Live on Vulkan, each read where it is used every frame, so nothing needs a restart:
+
+- **NeuralAlias Sharpening**: `shaders/sharpen.comp` is the DX pass
+  (`host_dx12/j2/sharpen_edge_shader.inc`) line for line, with the same twelve numbers from the
+  same slider mapping (`settings::SharpenStrength`, `ClarityDetailStrength`). It runs on the
+  picture DLSS made, inside the same insertion, before the picture goes back to the game.
+  Default 67. If its pipeline cannot be made, DLAA goes on without it and the log says why.
+- **DLSS Model**: Automatic (L for DLAA), L, M, K, J. DLSS is made again with the model on the
+  next frame, with its history reset.
+- **NVIDIA Reflex** (Off / On / On + Boost): `VK_NV_low_latency2`, the DX design
+  (`host_dx12/latency/present_timed.hpp`). The layer adds the extension and timeline
+  semaphores to the device and makes the swap chain for low latency; if the device or swap
+  chain cannot be made that way they are made the game's way and Reflex is greyed out with the
+  reason. Markers go around the game's Present and the driver's wait runs right after it,
+  never longer than 0.1 s. A game with its own Reflex keeps its timing; only its mode is set.
+  The note shows the driver's measured delay per switch position. Cannot run on lavapipe: only
+  a run on an NVIDIA card proves it.
+- **Debug menu**: "DLAA frames, in and out" (8), "40 frames as shown" and "Debug folder for a
+  report" save under `%LOCALAPPDATA%\NeuralAlias\captures\<time>-vulkan-<kind>` (.bmp to look
+  at, .raw for float pictures, `meta.txt`); a background thread writes the files; the five
+  newest Vulkan capture folders are kept. Jitter pattern (R2, the default, or Halton) and
+  NVIDIA's DLSS indicator work as on DX. The view, the smear test and GPU breadcrumbs are
+  greyed out (the first two as on DX11; breadcrumbs are a Direct3D 12 tool).
+- **LOD Bias** shows the total but cannot be picked: a Vulkan sampler cannot be changed once
+  made, so a live change means re-writing every texture binding of the running game. Its own step.
+
+Choices are kept per game program in `%LOCALAPPDATA%\NeuralAlias\vulkan\settings\<exe>.ini`
+(never the ini the installer wrote) and read back at start. The power switch is not kept.
 
 The power switch is live: off means the DLSS spot is still found each frame but nothing is
 recorded there and no jitter goes into the camera (the picture is the game's own); on again is
-immediate, with DLSS's history reset. Not saved between runs. Mip bias on samplers the game
+immediate, with DLSS's history reset. Mip bias on samplers the game
 already made stays while off.
 
 Log: `menu:` lines (swap chain and whether its picture can be read, opened/closed and how,

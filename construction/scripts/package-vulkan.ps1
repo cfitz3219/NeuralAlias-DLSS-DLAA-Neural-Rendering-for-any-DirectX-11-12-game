@@ -81,20 +81,24 @@ NeuralAlias Vulkan - $GameName
 Build: $Commit
 
 What is in this build: DLAA, and the Home menu (the same menu as DirectX 11/12).
-In the menu only DLAA works: its On/Off switch is live. Everything else is shown
-greyed out on purpose (Quality/Balanced/Performance, sharpening, Frame Generation,
-Neural Rendering, Loupe, and the rest under More).
+Working in the menu: the On/Off switch, NeuralAlias Sharpening, and under More:
+DLSS Model, NVIDIA Reflex and the Debug menu (the three captures, jitter pattern,
+NVIDIA DLSS indicator). Shown greyed out on purpose until built for Vulkan:
+Quality/Balanced/Performance, Frame Generation, Neural Rendering, FSR 3.1,
+LOD Bias (shows its number, cannot be picked yet), Loupe and Split screen
+(Ctrl+Delete+Home shows and hides them).
 
 What this run answers: does the Home menu open over the game with the Home key,
-look like the DirectX one, take the mouse without the game reacting, and does its
-On/Off switch turn DLAA off and on while you play?
+look like the DirectX one, take the mouse without the game reacting, and do the
+On/Off switch and the Sharpening slider change the picture while you play?
 
 1. Close the game. Run 02-INSTALL-$tag-Vulkan.cmd.
    If a DirectX NeuralAlias build is installed in the same game folder, it is set
    aside and comes back when you uninstall.
 2. In the game's settings turn Anti-Aliasing OFF.
 3. Run 00-PLAY-$tag-Vulkan.cmd. In a level, press Home. Try the On/Off switch,
-   More, and Close Menu (or Home again, or Escape).
+   drag Sharpening to 0 and to 100, then More: DLSS Model, Reflex, Debug menu,
+   and Close Menu (or Home again, or Escape).
 4. Quit the game. Run 03-RESULTS-$tag-Vulkan.cmd. It saves the logs and a short
    summary in Documents\NA-vulkan-results-<time>.
 5. Run 01-UNINSTALL-$tag-Vulkan.cmd to put everything back.

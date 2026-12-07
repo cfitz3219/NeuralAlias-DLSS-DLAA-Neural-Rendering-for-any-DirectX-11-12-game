@@ -22,6 +22,9 @@
 #include "game_vert_spv.h"
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <thread>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -1162,6 +1165,79 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(StateNumber(st, "open") == 0, "Close Menu closes it");
     expect(StateNumber(st, "skipped") <= 2, "hardly any menu frame was skipped");
 
+    // The Debug menu: the buttons in the page's order are 0 "Debug menu", 1-3 the captures,
+    // 4 view, 5 smear test, 6 breadcrumbs, 7 jitter pattern, 8 NVIDIA's indicator.
+    {
+        namespace fs = std::filesystem;
+        const fs::path captures = fs::path(work) / "state" / "NeuralAlias" / "captures";
+        const auto folder = [&](const char* kind) {
+            fs::path found;
+            std::error_code ec;
+            for (const auto& e : fs::directory_iterator(captures, ec))
+                if (e.path().filename().string().find(kind) != std::string::npos) found = e.path();
+            return found;
+        };
+        const auto wait_for = [&](const fs::path& file, int frames) {
+            for (int i = 0; i < frames && !fs::exists(file); ++i) Frame(g);
+            for (int i = 0; i < 100 && !(fs::exists(file) && fs::file_size(file) > 1000); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            return fs::exists(file) && fs::file_size(file) > 1000;
+        };
+        const auto open_debug = [&] {
+            g_menu_test(0, 1, 0, nullptr, 0);
+            Settle(g, 10);
+            Click(g, Where(".more", 0));
+            Settle(g, 30);
+            Click(g, Where(".val", 0));
+            Settle(g, 30);
+        };
+        open_debug();
+        const Box capture_dlaa = Where(".val", 1), capture_shown = Where(".val", 2), record = Where(".val", 3), view = Where(".val", 4), smear = Where(".val", 5),
+                  crumbs = Where(".val", 6), pattern = Where(".val", 7);
+        expect(capture_dlaa.grey == 0 && capture_shown.grey == 0 && record.grey == 0 && pattern.grey == 0, "Debug menu: the three captures and the jitter pattern are live");
+        expect(view.grey == 1 && smear.grey == 1 && crumbs.grey == 1, "Debug menu: the DX-only tools are greyed out");
+        Shot(g, work + "/menu-debug.ppm");
+        Click(g, pattern);
+        Settle(g);
+        {
+            std::ifstream cf(work + "/choices-menu.ini");
+            std::stringstream cs;
+            cs << cf.rdbuf();
+            expect(cs.str().find("jitter_r2=0") != std::string::npos, "the jitter pattern button switches R2 to Halton and saves it");
+        }
+        const uint64_t before = Stats().delivered;
+        for (int i = 0; i < 20; ++i) Frame(g);
+        expect(Stats().delivered >= before + 15 && Stats().jitter_mismatch == 0, "DLAA carries on with the other pattern, the jitter still matching");
+        Click(g, pattern);
+        Settle(g);
+
+        // Record: a folder for a report; the menu stays.
+        Click(g, record);
+        const fs::path report = folder("-vulkan-report");
+        expect(StateNumber(MenuState(), "open") == 1, "Record leaves the menu open");
+        expect(!report.empty() && wait_for(report / "shown-003.bmp", 60) && wait_for(report / "dlaa-003-out.bmp", 60) && fs::exists(report / "dlaa-003-in.raw") &&
+                   fs::exists(report / "status-log.txt") && fs::exists(report / "debug-note.txt") && fs::exists(report / "meta.txt"),
+               "Record saves 3 shown pictures, 3 DLAA frames in and out, the log and a note");
+
+        // 40 frames as shown: the menu goes, the pictures start 3 seconds later.
+        Click(g, capture_shown);
+        for (int i = 0; i < 3; ++i) Frame(g);
+        expect(StateNumber(MenuState(), "open") == 0, "the capture button takes the menu out of view");
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        const fs::path shown = folder("-vulkan-shown");
+        expect(!shown.empty() && wait_for(shown / "shown-040.bmp", 200), "40 frames as shown are saved, with the menu closed");
+        expect(Stats().missed == 0, "capturing does not disturb the DLSS spot");
+
+        // DLAA frames, in and out.
+        open_debug();
+        Click(g, Where(".val", 1));
+        for (int i = 0; i < 3; ++i) Frame(g);
+        expect(StateNumber(MenuState(), "open") == 0, "the DLAA capture button takes the menu out of view too");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+        const fs::path dlaa_dir = folder("-vulkan-dlaa");
+        expect(!dlaa_dir.empty() && wait_for(dlaa_dir / "dlaa-008-out.bmp", 120) && fs::exists(dlaa_dir / "dlaa-008-in.raw"), "8 DLAA frames, in and out, are saved");
+        std::printf("menu: captures under %s\n", captures.string().c_str());
+    }
+
     // Open again, then a resize with the menu open: a new swap chain, the menu carries on.
     g_menu_test(0, 1, 0, nullptr, 0);
     Settle(g, 10);
@@ -1221,6 +1297,9 @@ int main(int argc, char** argv)
         const std::string choices = work + "/choices-" + mode + ".ini";
         std::remove(choices.c_str());
         SetEnv("NEURALALIAS_VK_CHOICES", choices);
+        std::error_code ec;
+        std::filesystem::remove_all(work + "/state", ec);
+        SetEnv("XDG_STATE_HOME", work + "/state"); // the layer's captures and state go here, not into the home folder
     }
 
     Game g;

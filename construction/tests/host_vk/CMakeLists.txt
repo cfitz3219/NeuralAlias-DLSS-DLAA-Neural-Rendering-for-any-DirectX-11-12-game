@@ -17,5 +17,5 @@ add_dependencies(vk_layer_test NeuralAliasVulkan)
 foreach(mode plain jitter motion flip dynamic cuts menu)
   add_test(NAME vk_layer_synthetic_game_${mode}
            COMMAND vk_layer_test "$<TARGET_FILE_DIR:NeuralAliasVulkan>" "${CMAKE_CURRENT_BINARY_DIR}" ${mode})
-  set_tests_properties(vk_layer_synthetic_game_${mode} PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77 LABELS "host")
+  set_tests_properties(vk_layer_synthetic_game_${mode} PROPERTIES TIMEOUT 480 SKIP_RETURN_CODE 77 LABELS "host")
 endforeach()

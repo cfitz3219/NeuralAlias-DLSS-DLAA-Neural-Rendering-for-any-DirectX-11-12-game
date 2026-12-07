@@ -1,5 +1,7 @@
 #include "vk_menu.hpp"
 
+#include "host_vk/vk_capture_writer.hpp"
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers" // Vulkan structs: {sType} then fields by name
 #endif
@@ -117,11 +119,22 @@ const char kExtraStyle[] =
     "#bar.open .c.vkna { opacity: 0.4; }\n"
     "</style>\n";
 
+struct Shot {
+    std::string path;           // tests: a PPM, written at once
+    std::filesystem::path stem; // a capture: handed to the background writer once the copy has left the GPU
+    std::string meta;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+
 struct Slot {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore done = VK_NULL_HANDLE;
     bool used = false; // submitted at least once: the fence says whether that draw has finished
+    Shot capture;      // a captured picture still on its way through the GPU
 };
 
 struct Target {
@@ -137,16 +150,13 @@ struct Target {
     std::vector<VkFramebuffer> framebuffers; // made with the running renderer's pass; empty when it is not running
 };
 
-struct Shot {
-    std::string path;
-    VkBuffer buffer = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint32_t w = 0, h = 0;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-};
-
 struct State {
-    std::mutex mu;
+    // "40 frames as shown" and the report folder's pictures (the Debug menu).
+    uint32_t capture_left = 0, capture_asked = 0, capture_taken = 0, capture_dropped = 0;
+    double capture_at = 0; // not before this time, so the menu has gone from the pictures
+    std::filesystem::path capture_dir;
+    std::string capture_prefix;
+    std::recursive_mutex mu; // the layer's services are called under it and may call back in (captures)
     Services services{};
     Api api{};               // the device the menu is for: the one that presents
     bool have_api = false;
@@ -236,10 +246,12 @@ void WaitForDraws(State& s)
         if (slot.used && slot.fence) s.api.WaitForFences(s.api.device, 1, &slot.fence, VK_TRUE, 2000000000ull);
 }
 
+void Harvest(State& s, Slot& slot);
 void Stop(State& s)
 {
     if (!s.started && !s.rml_started && !s.renderer) return;
     WaitForDraws(s);
+    for (Slot& slot : s.slots) Harvest(s, slot); // captured pictures still held are saved, not lost
     if (s.view) s.view->Destroy();
     if (s.rml_started) Rml::Shutdown(); // gives every texture and geometry back through the renderer
     s.rml_started = false;
@@ -439,10 +451,6 @@ void GreyOut(Rml::ElementDocument* d)
     d->GetElementsByClassName(found, "more"); // Loupe, Split screen ("More" itself stays)
     for (Rml::Element* e : found)
         if (e->GetAttribute<Rml::String>("data-event-click", "").rfind("loupe", 0) == 0) SetGrey(e);
-    found.clear();
-    d->GetElementsByClassName(found, "val"); // Debug menu
-    for (Rml::Element* e : found)
-        if (e->GetAttribute<Rml::String>("data-event-click", "") == "toggle_debug") SetGrey(e);
 }
 
 void FillSnapshot(State& s)
@@ -474,10 +482,10 @@ void FillSnapshot(State& s)
     n.upscaler = 0;
     n.dlss_offered = true;
     n.fsr_offered = false;
-    n.lod_x100 = static_cast<int>(-s.services.lod_bias * 100.0f + 0.5f);
     n.lod_can = false;
     n.reflex_offered = false;
     n.reflex = 0;
+    if (s.services.fill) s.services.fill(n);
     n.loupe_available = s.tools_revealed;
 }
 
@@ -507,6 +515,17 @@ void ActDlssModel(int model)
     if (s.services.set_dlss_model) s.services.set_dlss_model(v);
     if (s.services.save) s.services.save();
     Say(s, "menu: DLSS Model set to %s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA)");
+}
+void ActReflex(int mode)
+{
+    State& s = S();
+    if (s.services.set_reflex) s.services.set_reflex(mode);
+}
+void ActClose();
+void ActDebug(int id)
+{
+    State& s = S();
+    if (s.services.debug && s.services.debug(id) == 1) ActClose();
 }
 void SetOpen(State& s, bool open, const char* how);
 void ActClose() { SetOpen(S(), false, "Close Menu / Escape"); }
@@ -551,6 +570,8 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     actions.set_sharpness = &ActSharpness;
     actions.commit = &ActCommit;
     actions.set_dlss_model = &ActDlssModel;
+    actions.set_reflex = &ActReflex;
+    actions.debug = &ActDebug;
 
     if (s.just_opened) {
         // Whatever was held when the menu opened belongs to the game, not to the menu.
@@ -675,26 +696,75 @@ void ShotEnd(State& s, Shot& shot, VkFence fence)
     shot = Shot{};
 }
 
+// A captured picture whose copy has left the GPU: its bytes go to the background writer.
+void Harvest(State& s, Slot& slot)
+{
+    Shot& shot = slot.capture;
+    if (!shot.buffer) return;
+    const Api& vk = s.api;
+    void* mapped = nullptr;
+    if (vk.MapMemory(vk.device, shot.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+        na::vkcapture::Job job;
+        job.stem = shot.stem;
+        job.w = shot.w;
+        job.h = shot.h;
+        job.format = shot.format;
+        job.meta = shot.meta;
+        const size_t bytes = static_cast<size_t>(shot.w) * shot.h * na::vkcapture::BytesPerPixel(shot.format);
+        job.bytes.assign(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + bytes);
+        vk.UnmapMemory(vk.device, shot.memory);
+        na::vkcapture::Writer::Get().Add(std::move(job));
+    } else ++s.capture_dropped;
+    vk.DestroyBuffer(vk.device, shot.buffer, nullptr);
+    vk.FreeMemory(vk.device, shot.memory, nullptr);
+    shot = Shot{};
+}
+
 } // namespace
+
+void CaptureShown(uint32_t frames, uint32_t delay_ms, const char* folder_utf8, const char* prefix)
+{
+    State& s = S();
+    std::lock_guard<std::recursive_mutex> l(s.mu);
+    s.capture_left = s.capture_asked = frames;
+    s.capture_taken = s.capture_dropped = 0;
+    s.capture_at = Seconds() + delay_ms / 1000.0;
+    s.capture_dir = std::filesystem::u8path(folder_utf8 ? folder_utf8 : "");
+    s.capture_prefix = prefix ? prefix : "shown";
+}
+
+ShownState CaptureShownState()
+{
+    State& s = S();
+    std::lock_guard<std::recursive_mutex> l(s.mu);
+    ShownState out;
+    out.asked = s.capture_asked;
+    out.taken = s.capture_taken;
+    out.dropped = s.capture_dropped;
+    out.left = s.capture_left;
+    const double wait = s.capture_at - Seconds();
+    out.wait_ms = s.capture_left && wait > 0 ? static_cast<uint32_t>(wait * 1000.0) : 0;
+    return out;
+}
 
 void Configure(const Services& services)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     s.services = services;
 }
 
 void DeviceCreated(const Api& api)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     s.devices.push_back(api);
 }
 
 void DeviceDestroyed(VkDevice device)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     for (size_t i = 0; i < s.devices.size(); ++i)
         if (s.devices[i].device == device) { s.devices.erase(s.devices.begin() + static_cast<std::ptrdiff_t>(i)); break; }
     if (!s.have_api || s.api.device != device) return;
@@ -709,7 +779,7 @@ void DeviceDestroyed(VkDevice device)
 void SwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& made, bool readable, void* window)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     if (!s.have_api) {
         // The menu belongs to the device that makes a swap chain (a game may make others first).
         for (const Api& a : s.devices)
@@ -738,7 +808,7 @@ void SwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, const VkSwapcha
 void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     if (!s.have_api || s.api.device != device) return;
     for (size_t i = 0; i < s.targets.size(); ++i) {
         if (s.targets[i].swapchain != swapchain) continue;
@@ -754,7 +824,7 @@ void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
 bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_draws, const VkPresentInfoKHR& present, VkSemaphore* wait)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     if (!s.have_api || s.api.device != device) return false;
     ++s.presents;
 
@@ -765,7 +835,16 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
         s.tools_revealed = !s.tools_revealed;
         Say(s, "menu: Ctrl+Delete+Home: Loupe and Split screen %s", s.tools_revealed ? "shown" : "put away");
     }
-    if (!s.open) return false;
+    // A capture goes on with the menu closed: the same steps, with nothing drawn.
+    const bool capturing = s.capture_left && Seconds() >= s.capture_at;
+    if (s.capture_left && Seconds() > s.capture_at + 30.0) { // nothing could be captured for half a minute: given up, and said
+        Say(s, "menu: capture given up with %u of %u pictures taken (%s)", s.capture_taken, s.capture_asked, s.last_why.empty() ? "no free drawing slot" : s.last_why.c_str());
+        s.capture_left = 0;
+    }
+    if (s.started)
+        for (uint32_t i = 0; i < kSlots; ++i)
+            if (s.slots[i].capture.buffer && s.api.GetFenceStatus(s.api.device, s.slots[i].fence) == VK_SUCCESS) Harvest(s, s.slots[i]);
+    if (!s.open && !capturing) return false;
     if (!present.swapchainCount || !wait) return false;
     Target* target = nullptr;
     for (Target& t : s.targets)
@@ -823,8 +902,9 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     // Designed on a 1080-line screen; the same rule as the DX menu (overlay.cpp, glass_frame_locked).
     float scale = (kMenuScale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
     scale = na::glass::FitScale(scale, w); // the DX menu's rule: smaller where the full strip does not fit
-    Update(s, in, target->readable, w, h, scale);
-    if (!s.open) return false; // closed by this frame's click or key
+    if (s.open) Update(s, in, target->readable, w, h, scale);
+    if (!s.open && !capturing) return false; // closed by this frame's click or key
+    const bool draw = s.open;
 
     const VkImage image = target->images[image_index];
     vk.ResetCommandBuffer(slot.cb, 0);
@@ -834,8 +914,8 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     Barrier(vk, slot.cb, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     s.renderer->Collect(all_complete);
     s.renderer->SetScreen(ScreenOf(*target), 200.0f);
-    const bool drawn = s.renderer->Begin(slot.cb, static_cast<uint32_t>(free_slot), s.layout_w, s.layout_h, target->w, target->h,
-                                         target->framebuffers[image_index], target->readable ? image : VK_NULL_HANDLE);
+    const bool drawn = draw && s.renderer->Begin(slot.cb, static_cast<uint32_t>(free_slot), s.layout_w, s.layout_h, target->w, target->h,
+                                                 target->framebuffers[image_index], target->readable ? image : VK_NULL_HANDLE);
     if (drawn) {
         s.context->Render();
         s.renderer->End();
@@ -845,6 +925,20 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
         shot.path = s.shot_path;
         s.shot_path.clear();
         if (!ShotBegin(s, *target, slot.cb, image, shot)) shot = Shot{};
+    }
+    Shot capture;
+    if (capturing && !shot.buffer) {
+        if (!target->readable || !na::vkcapture::BytesPerPixel(target->format)) {
+            Say(s, "menu: capture not possible: %s", target->readable ? "the picture's format is not one the capture can save" : "this game's shown pictures cannot be copied");
+            s.capture_left = 0;
+        } else if (ShotBegin(s, *target, slot.cb, image, capture)) {
+            char name[64];
+            std::snprintf(name, sizeof name, "%s-%03u", s.capture_prefix.c_str(), s.capture_taken + 1);
+            capture.stem = s.capture_dir / name;
+            char meta[160];
+            std::snprintf(meta, sizeof meta, "The picture as shown, present %llu, screen %u (0 SDR, 1 HDR10, 2 scRGB, 3 sRGB format)", static_cast<unsigned long long>(s.presents), ScreenOf(*target));
+            capture.meta = meta;
+        } else ++s.capture_dropped;
     }
     Barrier(vk, slot.cb, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vk.EndCommandBuffer(slot.cb);
@@ -864,15 +958,21 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
         // Nothing was handed to the GPU: the present goes down exactly as the game asked.
         slot.used = false;
         if (shot.buffer) { vk.DestroyBuffer(vk.device, shot.buffer, nullptr); vk.FreeMemory(vk.device, shot.memory, nullptr); }
+        if (capture.buffer) { vk.DestroyBuffer(vk.device, capture.buffer, nullptr); vk.FreeMemory(vk.device, capture.memory, nullptr); }
         Why(s, "the menu's drawing could not be handed to the GPU");
         return false;
     }
     slot.used = true;
     if (shot.buffer) ShotEnd(s, shot, slot.fence);
+    if (capture.buffer) {
+        slot.capture = std::move(capture);
+        ++s.capture_taken;
+        if (--s.capture_left == 0) Say(s, "menu: capture: %u pictures taken as shown, saving to %s", s.capture_taken, s.capture_dir.u8string().c_str());
+    }
     if (drawn) {
         ++s.frames;
         s.last_why.clear();
-    } else {
+    } else if (draw) {
         Why(s, "the drawing part refused this frame");
     }
     *wait = slot.done;
@@ -882,7 +982,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
 int Test(int what, int a, int b, char* text, size_t text_size)
 {
     State& s = S();
-    std::lock_guard<std::mutex> l(s.mu);
+    std::lock_guard<std::recursive_mutex> l(s.mu);
     switch (what) {
     case 0:
         s.test_input = true;

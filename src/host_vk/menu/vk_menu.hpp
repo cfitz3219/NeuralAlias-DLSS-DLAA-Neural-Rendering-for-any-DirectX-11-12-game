@@ -6,10 +6,14 @@
 // the game itself guarantees nobody else uses that queue. The menu never waits for the GPU while
 // the game plays: if no drawing slot is free a menu frame is skipped (and counted).
 //
-// This stage: DLAA only. The power switch is live; every other control is shown greyed out.
+// This stage: DLAA only. Live: the power switch, NeuralAlias Sharpening, DLSS Model, NVIDIA Reflex
+// and the Debug menu. Shown greyed out until built for Vulkan: the levels, Frame Generation,
+// Neural Rendering, FSR 3.1, LOD Bias, Loupe and Split screen.
 #pragma once
 
 #include "vk_api.hpp"
+
+#include "host_dx12/overlay/glass/glass_model.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -25,7 +29,9 @@ struct Services {
     int (*sharpness)() = nullptr;            // NeuralAlias Sharpening, 0..100
     void (*set_sharpness)(int percent) = nullptr; // live, while the slider is dragged
     void (*save)() = nullptr;                // a choice was made (or a drag ended): keep it for the next run
-    float lod_bias = 0;                      // what the layer adds to the game's textures (shown, not changeable here)
+    void (*fill)(na::glass::Snapshot& snapshot) = nullptr; // Reflex, LOD Bias and the Debug menu's rows
+    void (*set_reflex)(int mode) = nullptr;  // 0 Off, 1 On, 2 On + Boost
+    int (*debug)(int id) = nullptr;          // a Debug menu button; 1: take the menu out of view
     int (*dlss_model)() = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
     void (*set_dlss_model)(int model) = nullptr;
     bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
@@ -44,6 +50,12 @@ void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
 // Inside vkQueuePresentKHR, before the call goes down. True: the menu was drawn onto the first
 // swap chain's picture, and the present must wait on `*wait` INSTEAD of the game's semaphores.
 bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_draws, const VkPresentInfoKHR& present, VkSemaphore* wait);
+
+// The Debug menu's "40 frames as shown": the next `frames` pictures the game shows, starting
+// `delay_ms` from now (so the menu has gone), saved as <folder>/<prefix>-001 ... by a background thread.
+void CaptureShown(uint32_t frames, uint32_t delay_ms, const char* folder_utf8, const char* prefix);
+struct ShownState { uint32_t asked = 0, taken = 0, dropped = 0, left = 0, wait_ms = 0; };
+ShownState CaptureShownState();
 
 // Tests (NeuralAliasVk_MenuTest): 0 open/close (a), 1 pointer to (a, b) in picture pixels,
 // 2 left button (a), 3 where is the element named in `text` ("#id", with a > 0 its a-th choice; or ".class",

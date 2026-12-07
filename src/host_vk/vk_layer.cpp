@@ -32,11 +32,15 @@
 #include "core/temporal_jitter.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/frame_model.hpp"
+#include "host_dx12/overlay/glass/glass_model.hpp"
 #include "host_vk/menu/vk_menu.hpp"
+#include "host_vk/vk_capture_writer.hpp"
 #include "host_vk/vk_dlss.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include "host_vk/shaders/camera_motion_spv.h"
 #include "host_vk/shaders/copy_test_spv.h"
 #include "host_vk/shaders/sharpen_spv.h"
@@ -68,6 +72,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <shellapi.h>
 #include <share.h>
 #else
 #include <dlfcn.h>
@@ -246,6 +251,7 @@ void Log(const char* fmt, ...)
 // What the Home menu changes. Every one is read where it is used, every frame: no restart for any
 // of them. They are kept per game program in a small file of the layer's own (never the ini the
 // installer wrote), and read back when the game starts.
+std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
 std::atomic<uint32_t> g_dlss_model{255}; // DLSS Model: 255 Automatic, 12 L, 13 M, 11 K, 10 J (as DX: j2_preset)
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
@@ -324,6 +330,102 @@ void SaveChoices()
     }
     std::filesystem::rename(fresh, path, ec);
     if (ec) Log("choices: could not put %s in place (%s); the choice holds for this run only", path.u8string().c_str(), ec.message().c_str());
+}
+
+// ================================================================ the Debug menu's captures
+// The DX menu's three capture buttons. Pictures go under LocalAppData\NeuralAlias\captures, one
+// folder per capture; the five newest Vulkan folders are kept and older ones removed.
+constexpr uint32_t kCaptureDlaaFrames = 8;
+double NowSeconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+struct CaptureShared {
+    std::mutex mu;
+    std::filesystem::path dir;
+    uint32_t dlaa_left = 0, dlaa_asked = 0, dlaa_recorded = 0, dlaa_pending = 0;
+    double dlaa_at = 0;
+    std::string refused; // why the last capture could not run
+    bool any = false;
+};
+CaptureShared g_capture;
+struct CaptureState { bool dlaa_busy = false, shown_busy = false; std::string note; };
+
+CaptureState CaptureNow()
+{
+    CaptureState out;
+    const na::vkmenu::ShownState shown = na::vkmenu::CaptureShownState();
+    const auto& writer = na::vkcapture::Writer::Get();
+    std::lock_guard<std::mutex> l(g_capture.mu);
+    out.dlaa_busy = g_capture.dlaa_left != 0 || g_capture.dlaa_pending != 0;
+    out.shown_busy = shown.left != 0;
+    char text[220];
+    if (!g_capture.refused.empty()) std::snprintf(text, sizeof text, "%s", g_capture.refused.c_str());
+    else if (shown.wait_ms) std::snprintf(text, sizeof text, "Capturing in %u s.", (shown.wait_ms + 999) / 1000);
+    else if (shown.asked && (shown.left || !g_capture.dlaa_asked))
+        std::snprintf(text, sizeof text, "Shown frames: %u of %u taken, %u saved, %u errors.", shown.taken, shown.asked, writer.Written(), shown.dropped + writer.Errors());
+    else if (g_capture.dlaa_asked)
+        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u saved, %u errors.", g_capture.dlaa_recorded, g_capture.dlaa_asked, writer.Written(), writer.Errors());
+    else std::snprintf(text, sizeof text, "Saved under LocalAppData\\NeuralAlias\\captures.");
+    out.note = text;
+    return out;
+}
+
+// kind 1: DLAA frames in and out; 2: 40 frames as shown; 3: a folder for a report (3 of each, the log, a note).
+bool CaptureStart(int kind)
+{
+    const std::filesystem::path root = StateDir().parent_path() / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    // Older Vulkan capture folders make room: the five newest stay.
+    {
+        std::vector<std::filesystem::path> mine;
+        for (const auto& e : std::filesystem::directory_iterator(root, ec))
+            if (e.is_directory(ec) && e.path().filename().u8string().find("-vulkan-") != std::string::npos) mine.push_back(e.path());
+        std::sort(mine.begin(), mine.end()); // the names begin with the date and time
+        for (size_t i = 0; i + 4 < mine.size(); ++i) {
+            std::filesystem::remove_all(mine[i], ec);
+            Log("capture: removed the old capture folder %s", mine[i].u8string().c_str());
+        }
+    }
+    char stamp[64];
+    const std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+    const std::filesystem::path dir = root / (std::string(stamp) + "-vulkan-" + (kind == 1 ? "dlaa" : kind == 2 ? "shown" : "report"));
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        std::lock_guard<std::mutex> l(g_capture.mu);
+        g_capture.refused = "The capture folder could not be made.";
+        Log("capture: could not make %s (%s)", dir.u8string().c_str(), ec.message().c_str());
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> l(g_capture.mu);
+        g_capture.dir = dir;
+        g_capture.refused.clear();
+        g_capture.dlaa_asked = g_capture.dlaa_recorded = 0;
+        if (kind == 1 || kind == 3) {
+            g_capture.dlaa_left = g_capture.dlaa_asked = kind == 1 ? kCaptureDlaaFrames : 3;
+            g_capture.dlaa_at = NowSeconds() + (kind == 1 ? 1.5 : 0.0); // starts once the menu has gone
+        }
+    }
+    if (kind == 2) na::vkmenu::CaptureShown(40, 3000, dir.u8string().c_str(), "shown");
+    if (kind == 3) {
+        na::vkmenu::CaptureShown(3, 0, dir.u8string().c_str(), "shown");
+        std::filesystem::copy_file(std::filesystem::u8path(g_log_path_utf8), dir / "status-log.txt", std::filesystem::copy_options::overwrite_existing, ec);
+        if (FILE* f = na::vkcapture::Open(dir / "debug-note.txt", "wb")) {
+            std::fprintf(f, "NeuralAlias on Vulkan, report folder.\nSharpening %u, DLSS model %u, jitter %s, Reflex %d, DLAA switch %s.\n"
+                            "shown-00N: the next 3 pictures as shown. dlaa-00N-in / -out: what DLAA was given and what it made, next 3 frames.\n"
+                            "status-log.txt: the layer's log up to the moment Record was pressed.\n",
+                         g_sharpness.load(), g_dlss_model.load(), g_jitter_r2.load() ? "R2" : "Halton", g_reflex.load(), g_user_on.load() ? "on" : "off");
+            std::fclose(f);
+        }
+    }
+    Log("capture: %s started, folder %s", kind == 1 ? "DLAA frames in and out" : kind == 2 ? "40 frames as shown" : "report folder", dir.u8string().c_str());
+    return true;
 }
 
 // ================================================================ ids
@@ -416,8 +518,43 @@ struct InstanceData {
 };
 
 struct Host;
+// NVIDIA Reflex on Vulkan (VK_NV_low_latency2), as on DX11/DX12 (src/host_dx12/latency/present_timed.hpp):
+// a game with its own Reflex keeps its timing and NeuralAlias only sets its mode; every other game
+// is timed at its Present: markers around the Present, the driver's sleep right after it, where
+// the game's next frame begins. Under `mu`, except the two flags.
+struct Reflex {
+    std::mutex mu;
+#ifdef VK_NV_low_latency2
+    PFN_vkSetLatencySleepModeNV set_mode = nullptr;
+    PFN_vkLatencySleepNV sleep = nullptr;
+    PFN_vkSetLatencyMarkerNV marker = nullptr;
+    PFN_vkGetLatencyTimingsNV timings = nullptr;
+    VkLatencySleepModeInfoNV game_mode{};
+#endif
+    PFN_vkWaitSemaphores wait = nullptr;
+    bool extension = false;       // VK_NV_low_latency2 is enabled on the device
+    bool by_game = false;         // ... because the game asked for it itself
+    bool timeline = false;        // timeline semaphores are enabled (the driver's sleep signals one)
+    std::atomic<bool> game_calls{false}; // the game called the driver's sleep or set a mode itself: its own Reflex
+    bool have_game_mode = false;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    uint64_t value = 0;
+    std::unordered_map<uint64_t, bool> chains; // swap chains made for low latency -> made so by the game
+    VkSwapchainKHR chain = VK_NULL_HANDLE;     // the one being timed
+    int applied = -1;             // the mode last given to the driver for `chain`
+    uint64_t frame = 0;           // the newest frame started (ids only ever increase)
+    bool open = false;            // its start markers were sent
+    uint64_t presents = 0, sleeps = 0, sleep_errors = 0, late = 0, last_report = 0;
+    uint64_t mode_frames[3] = {0, 0, 0};
+    double mode_sum_ms[3] = {0, 0, 0};
+    int timing = 0;               // 0 none, 1 the game's own, 2 NeuralAlias at Present
+    std::string why = "Waiting for the game's first picture.";
+    std::string logged;
+};
+
 struct DeviceData {
     VkDevice device = VK_NULL_HANDLE;
+    Reflex reflex;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     InstanceData* inst = nullptr;
     PFN_vkGetDeviceProcAddr gdpa = nullptr; // next layer's
@@ -433,8 +570,6 @@ struct DeviceData {
     std::vector<VkQueueFamilyProperties> families;
 };
 
-// The person's DLAA switch (the menu's power switch). Live: no restart, nothing saved yet.
-std::atomic<bool> g_user_on{true};
 // What the menu's status word says: 0 nothing yet, 1 preparing, 2 DLAA is on the picture, 3 failed to start.
 std::atomic<int> g_menu_picture{0};
 // The window behind each surface (Windows: a HWND), so the menu can take the mouse and keys.
@@ -878,6 +1013,11 @@ struct Host {
     na::vk::VkDlss dlss;
     bool dlss_tried = false, dlss_ok = false;
     uint32_t preset_used = 0;
+    // Debug menu: DLAA frames being captured, copied out of the game's command buffer; saved once
+    // that command buffer has certainly run (the same wait as for retired pictures).
+    struct Captured { VkBuffer in = VK_NULL_HANDLE, out = VK_NULL_HANDLE; VkDeviceMemory in_mem = VK_NULL_HANDLE, out_mem = VK_NULL_HANDLE;
+                      uint32_t w = 0, h = 0; VkFormat in_format = VK_FORMAT_UNDEFINED; uint64_t ready_at = 0; std::filesystem::path stem; std::string meta; };
+    std::vector<Captured> captured;
     uint64_t menu_delivered = 0, menu_delivered_frame = 0; // for the menu's status word
     // log
     char last_logged_reason[192] = {};
@@ -1147,7 +1287,7 @@ bool EnsureSizedResources(Host& h, uint32_t w, uint32_t hgt, VkFormat color_form
         return false;
     }
     const VkImageUsageFlags rw = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!MakeImage(dd, w, hgt, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &h.input) ||
+    if (!MakeImage(dd, w, hgt, color_format, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &h.input) ||
         !MakeImage(dd, w, hgt, VK_FORMAT_R32G32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.motion) ||
         !MakeImage(dd, w, hgt, VK_FORMAT_R16G16B16A16_SFLOAT, rw, &h.output)) {
         FreeSizedResources(h);
@@ -1222,6 +1362,108 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
     }
     h.depth_sets[H(depth)] = ds;
     return ds.set;
+}
+
+// ---------------------------------------------------------------- Debug menu: DLAA frames, in and out
+void Barrier(const DeviceDispatch& d, VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to,
+             std::vector<VkImageMemoryBarrier>* out);
+void Flush(const DeviceDispatch& d, VkCommandBuffer cb, std::vector<VkImageMemoryBarrier>* bs);
+bool MakeHostBuffer(DeviceData& dd, VkDeviceSize size, VkBuffer* buf, VkDeviceMemory* mem)
+{
+    const DeviceDispatch& d = dd.d;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (d.CreateBuffer(dd.device, &ci, nullptr, buf) != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    d.GetBufferMemoryRequirements(dd.device, *buf, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = FindMemoryType(dd, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex == ~0u || d.AllocateMemory(dd.device, &ai, nullptr, mem) != VK_SUCCESS || d.BindBufferMemory(dd.device, *buf, *mem, 0) != VK_SUCCESS) {
+        d.DestroyBuffer(dd.device, *buf, nullptr);
+        if (*mem) d.FreeMemory(dd.device, *mem, nullptr);
+        *buf = VK_NULL_HANDLE;
+        *mem = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+// Inside the insertion, after DLSS and sharpening: `input` holds what DLAA was given, `result`
+// (in transfer-source layout) what goes back to the game. Under h.mu.
+void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t w, uint32_t hh, VkFormat cfmt, VkImage result, double jx, double jy, uint32_t sharpness)
+{
+    std::lock_guard<std::mutex> l(g_capture.mu);
+    if (!g_capture.dlaa_left || NowSeconds() < g_capture.dlaa_at) return;
+    DeviceData& dd = *h.dev;
+    const DeviceDispatch& d = dd.d;
+    const uint32_t in_bpp = na::vkcapture::BytesPerPixel(cfmt);
+    Host::Captured c;
+    if (!in_bpp || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * in_bpp, &c.in, &c.in_mem) || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * 8, &c.out, &c.out_mem)) {
+        if (c.in) { d.DestroyBuffer(dd.device, c.in, nullptr); d.FreeMemory(dd.device, c.in_mem, nullptr); }
+        g_capture.refused = in_bpp ? "Not enough memory for the capture." : "The scene's picture format is not one the capture can save.";
+        g_capture.dlaa_left = 0;
+        Log("capture: DLAA frames stopped: %s (format %d, %ux%u)", g_capture.refused.c_str(), static_cast<int>(cfmt), w, hh);
+        return;
+    }
+    std::vector<VkImageMemoryBarrier> bs;
+    Barrier(d, cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
+    Flush(d, cb, &bs);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {w, hh, 1};
+    d.CmdCopyImageToBuffer(cb, h.input.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.in, 1, &region);
+    d.CmdCopyImageToBuffer(cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, c.out, 1, &region);
+    Barrier(d, cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
+    Flush(d, cb, &bs);
+    c.w = w;
+    c.h = hh;
+    c.in_format = cfmt;
+    c.ready_at = h.frame + kRetireFrames;
+    char name[48], meta[200];
+    std::snprintf(name, sizeof name, "dlaa-%03u", ++g_capture.dlaa_recorded);
+    c.stem = g_capture.dir / name;
+    std::snprintf(meta, sizeof meta, "frame %llu, jitter %.4f %.4f pixels, sharpening %u, DLSS preset %u", static_cast<unsigned long long>(h.frame + 1), jx, jy, sharpness, DlssPresetNow());
+    c.meta = meta;
+    h.captured.push_back(std::move(c));
+    --g_capture.dlaa_left;
+    ++g_capture.dlaa_pending;
+}
+
+// Captured frames whose command buffer has certainly run go to the background writer. Under h.mu.
+void SaveCaptured(Host& h, bool all)
+{
+    DeviceData& dd = *h.dev;
+    const DeviceDispatch& d = dd.d;
+    for (auto it = h.captured.begin(); it != h.captured.end();) {
+        if (!all && h.frame < it->ready_at) { ++it; continue; }
+        const struct { VkDeviceMemory mem; VkFormat format; const char* tail; const char* what; } parts[2] = {
+            {it->in_mem, it->in_format, "-in", "What DLAA was given"}, {it->out_mem, VK_FORMAT_R16G16B16A16_SFLOAT, "-out", "What went back to the game (after sharpening)"}};
+        for (const auto& part : parts) {
+            void* mapped = nullptr;
+            if (d.MapMemory(dd.device, part.mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) continue;
+            na::vkcapture::Job job;
+            job.stem = it->stem;
+            job.stem += part.tail;
+            job.w = it->w;
+            job.h = it->h;
+            job.format = part.format;
+            job.meta = std::string(part.what) + "; " + it->meta;
+            const size_t bytes = static_cast<size_t>(it->w) * it->h * na::vkcapture::BytesPerPixel(part.format);
+            job.bytes.assign(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + bytes);
+            d.UnmapMemory(dd.device, part.mem);
+            na::vkcapture::Writer::Get().Add(std::move(job));
+        }
+        d.DestroyBuffer(dd.device, it->in, nullptr);
+        d.FreeMemory(dd.device, it->in_mem, nullptr);
+        d.DestroyBuffer(dd.device, it->out, nullptr);
+        d.FreeMemory(dd.device, it->out_mem, nullptr);
+        it = h.captured.erase(it);
+        std::lock_guard<std::mutex> l(g_capture.mu);
+        if (g_capture.dlaa_pending) --g_capture.dlaa_pending;
+        if (!g_capture.dlaa_pending && !g_capture.dlaa_left) Log("capture: DLAA frames handed to the writer, folder %s", g_capture.dir.u8string().c_str());
+    }
 }
 
 // ---------------------------------------------------------------- camera bytes
@@ -1644,6 +1886,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     else Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
+    if (ok) CaptureDlaa(h, cs.cb, w, hh, cfmt, result, slot.jx, slot.jy, sharpen ? percent : 0);
     if (ok) {
         if (cfmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             d.CmdCopyImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -2223,6 +2466,7 @@ void OnPresent(DeviceData& dd)
     h.update_bytes.clear();
     h.jitter_tried_this_frame = h.jitter_written_this_frame = false;
     ReleaseRetired(h, false);
+    if (!h.captured.empty()) SaveCaptured(h, false);
     Publish(h);
     h.stats.frames = h.frame;
     h.stats.selected = s.valid();
@@ -2754,6 +2998,197 @@ VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSetWithTemplate_h(VkDevice device, Vk
     dd->d.UpdateDescriptorSetWithTemplate(device, set, t, data);
 }
 
+// ================================================================ NVIDIA Reflex
+#ifdef VK_NV_low_latency2
+// Who times Reflex and why, in the DX menu's words; logged whenever it changes. Under rx.mu.
+void ReflexChoose(Reflex& rx)
+{
+    if (!rx.extension) { rx.timing = 0; rx.why = "Needs an NVIDIA graphics card and driver with Reflex; the driver's low-latency functions did not answer."; }
+    else if (rx.game_calls.load()) { rx.timing = 1; rx.why = "The game has its own Reflex; NeuralAlias only sets its mode."; }
+    else if (rx.by_game) { rx.timing = 0; rx.why = "The game prepared its own Reflex but has not used it yet."; }
+    else if (!rx.timeline || !rx.wait || !rx.sem) { rx.timing = 0; rx.why = "This game's Vulkan set-up has no timeline semaphores, which the driver's wait needs."; }
+    else if (!rx.chain) { rx.timing = 0; rx.why = "Waiting for the game's first picture."; }
+    else { rx.timing = 2; rx.why = "Timed by NeuralAlias at the game's Present."; }
+    if (rx.logged != rx.why) {
+        rx.logged = rx.why;
+        Log("reflex: timing=%s. %s", rx.timing == 1 ? "game" : rx.timing == 2 ? "neuralalias_present" : "none", rx.why.c_str());
+    }
+}
+
+void ReflexMark(DeviceData& dd, VkSwapchainKHR chain, uint64_t frame, VkLatencyMarkerNV what)
+{
+    VkSetLatencyMarkerInfoNV m{VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
+    m.presentID = frame;
+    m.marker = what;
+    dd.reflex.marker(dd.device, chain, &m);
+}
+
+// The switch, given to the driver when it or the swap chain changed. Under rx.mu.
+void ReflexApply(DeviceData& dd, VkSwapchainKHR chain)
+{
+    Reflex& rx = dd.reflex;
+    const int mode = std::clamp(g_reflex.load(std::memory_order_relaxed), 0, 2);
+    if (rx.applied == mode || !rx.set_mode || !chain) return;
+    if (rx.timing == 1 && !rx.have_game_mode) return; // the game's own call brings its frame limit; the mode goes in there
+    VkLatencySleepModeInfoNV info{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+    if (rx.timing == 1) info.minimumIntervalUs = rx.game_mode.minimumIntervalUs;
+    info.lowLatencyMode = mode > 0 ? VK_TRUE : VK_FALSE;
+    info.lowLatencyBoost = mode == 2 ? VK_TRUE : VK_FALSE;
+    const VkResult r = rx.set_mode(dd.device, chain, &info);
+    Log("reflex: switch %s given to the driver (result %d)", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost", static_cast<int>(r));
+    rx.applied = mode; // a refusal is logged once, not retried every frame
+}
+
+// Before the game's Present goes down. Returns the swap chain being timed (or null).
+VkSwapchainKHR ReflexPresentBegin(DeviceData& dd, const VkPresentInfoKHR& pi)
+{
+    Reflex& rx = dd.reflex;
+    if (!rx.extension) return VK_NULL_HANDLE;
+    std::lock_guard<std::mutex> l(rx.mu);
+    VkSwapchainKHR chain = VK_NULL_HANDLE;
+    bool game_made = false;
+    for (uint32_t i = 0; i < pi.swapchainCount && !chain; ++i) {
+        auto it = rx.chains.find(H(pi.pSwapchains[i]));
+        if (it != rx.chains.end()) { chain = pi.pSwapchains[i]; game_made = it->second; }
+    }
+    if (chain != rx.chain) {
+        rx.chain = chain;
+        rx.applied = -1;
+        rx.open = false;
+    }
+    (void)game_made;
+    ReflexChoose(rx);
+    if (!chain || !rx.timing) return VK_NULL_HANDLE;
+    ReflexApply(dd, chain);
+    ++rx.presents;
+    if (rx.timing != 2) return VK_NULL_HANDLE; // the game marks its own frames
+    if (rx.open) {
+        ReflexMark(dd, chain, rx.frame, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
+        ReflexMark(dd, chain, rx.frame, VK_LATENCY_MARKER_PRESENT_START_NV);
+    }
+    return chain;
+}
+
+// Right after the game's Present returned: the game's next frame begins now. With Reflex on, the
+// driver holds the game's thread here until the graphics card is about to need that frame. With
+// Reflex off the wait ends at once (the driver keeps measuring, so Off can be compared with On).
+void ReflexPresentEnd(DeviceData& dd, VkSwapchainKHR chain)
+{
+    if (!chain) return;
+    Reflex& rx = dd.reflex;
+    std::unique_lock<std::mutex> l(rx.mu);
+    if (rx.timing != 2 || chain != rx.chain) return;
+    if (rx.open) ReflexMark(dd, chain, rx.frame, VK_LATENCY_MARKER_PRESENT_END_NV);
+    rx.open = false;
+    VkLatencySleepInfoNV si{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+    si.signalSemaphore = rx.sem;
+    si.value = ++rx.value;
+    const VkSemaphore sem = rx.sem;
+    const uint64_t value = rx.value;
+    const VkResult asked = rx.sleep(dd.device, chain, &si);
+    ++rx.sleeps;
+    l.unlock(); // the wait itself is not held under the lock
+    VkResult waited = VK_SUCCESS;
+    if (asked == VK_SUCCESS) {
+        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wi.semaphoreCount = 1;
+        wi.pSemaphores = &sem;
+        wi.pValues = &value;
+        waited = rx.wait(dd.device, &wi, 100000000ull); // never longer than a tenth of a second, whatever the driver does
+    }
+    l.lock();
+    if (asked != VK_SUCCESS || waited != VK_SUCCESS) {
+        if (waited == VK_TIMEOUT) ++rx.late;
+        if (++rx.sleep_errors <= 3) Log("reflex: the driver's wait did not finish normally (asked %d, waited %d); the game carries on", static_cast<int>(asked), static_cast<int>(waited));
+    }
+    if (chain != rx.chain) return;
+    rx.open = true;
+    const uint64_t next = ++rx.frame;
+    // NeuralAlias cannot see where the game's simulation ends inside its frame: the whole frame up to
+    // its Present is reported as render submission, as on DX.
+    ReflexMark(dd, chain, next, VK_LATENCY_MARKER_SIMULATION_START_NV);
+    ReflexMark(dd, chain, next, VK_LATENCY_MARKER_SIMULATION_END_NV);
+    ReflexMark(dd, chain, next, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+    // What the driver measured: a frame's start to the graphics card finishing it, kept by switch position.
+    if (rx.timings && rx.presents % 30 == 0) {
+        VkLatencyTimingsFrameReportNV reports[64];
+        for (auto& r : reports) r = VkLatencyTimingsFrameReportNV{VK_STRUCTURE_TYPE_LATENCY_TIMINGS_FRAME_REPORT_NV};
+        VkGetLatencyMarkerInfoNV gi{VK_STRUCTURE_TYPE_GET_LATENCY_MARKER_INFO_NV};
+        gi.timingCount = 64;
+        gi.pTimings = reports;
+        rx.timings(dd.device, chain, &gi);
+        const int mode = std::clamp(rx.applied, 0, 2);
+        uint64_t newest = rx.last_report;
+        for (uint32_t i = 0; i < gi.timingCount && i < 64; ++i) {
+            const auto& r = reports[i];
+            if (r.presentID <= rx.last_report || r.gpuRenderEndTimeUs <= r.simStartTimeUs || !r.simStartTimeUs) continue;
+            const double ms = static_cast<double>(r.gpuRenderEndTimeUs - r.simStartTimeUs) / 1000.0;
+            if (ms > 1000.0) continue;
+            ++rx.mode_frames[mode];
+            rx.mode_sum_ms[mode] += ms;
+            newest = (std::max)(newest, r.presentID);
+        }
+        rx.last_report = newest;
+        if (rx.presents % 1800 == 0)
+            Log("reflex: measured delay Off %.1f ms (%llu frames), On %.1f ms (%llu), On + Boost %.1f ms (%llu); waits %llu, late %llu", rx.mode_frames[0] ? rx.mode_sum_ms[0] / rx.mode_frames[0] : 0.0,
+                static_cast<unsigned long long>(rx.mode_frames[0]), rx.mode_frames[1] ? rx.mode_sum_ms[1] / rx.mode_frames[1] : 0.0,
+                static_cast<unsigned long long>(rx.mode_frames[1]), rx.mode_frames[2] ? rx.mode_sum_ms[2] / rx.mode_frames[2] : 0.0,
+                static_cast<unsigned long long>(rx.mode_frames[2]), static_cast<unsigned long long>(rx.sleeps), static_cast<unsigned long long>(rx.late));
+    }
+}
+
+// The game's own Reflex: its timing is kept, the menu's switch goes into the mode it sets.
+VKAPI_ATTR VkResult VKAPI_CALL SetLatencySleepModeNV_h(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepModeInfoNV* info)
+{
+    NA_DEV(device);
+    Reflex& rx = dd->reflex;
+    if (!rx.set_mode) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (!info) return rx.set_mode(device, swapchain, info);
+    VkLatencySleepModeInfoNV mine = *info;
+    {
+        std::lock_guard<std::mutex> l(rx.mu);
+        rx.game_calls.store(true);
+        rx.game_mode = *info;
+        rx.have_game_mode = true;
+        const int mode = std::clamp(g_reflex.load(std::memory_order_relaxed), 0, 2);
+        mine.lowLatencyMode = mode > 0 ? VK_TRUE : VK_FALSE;
+        mine.lowLatencyBoost = mode == 2 ? VK_TRUE : VK_FALSE;
+        rx.applied = mode;
+    }
+    return rx.set_mode(device, swapchain, &mine);
+}
+VKAPI_ATTR VkResult VKAPI_CALL LatencySleepNV_h(VkDevice device, VkSwapchainKHR swapchain, const VkLatencySleepInfoNV* info)
+{
+    NA_DEV(device);
+    if (!dd->reflex.sleep) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    dd->reflex.game_calls.store(true);
+    return dd->reflex.sleep(device, swapchain, info);
+}
+
+// What the menu shows (DX: FillReflex in glass_bridge.cpp, the same words).
+void ReflexFill(DeviceData& dd, na::glass::Snapshot& n)
+{
+    Reflex& rx = dd.reflex;
+    std::lock_guard<std::mutex> l(rx.mu);
+    n.reflex_offered = rx.extension;
+    n.reflex = std::clamp(g_reflex.load(std::memory_order_relaxed), 0, 2);
+    if (!n.reflex_offered) { n.reflex_note = "Needs an NVIDIA graphics card."; return; }
+    if (rx.timing != 2) { n.reflex_note = rx.why; return; }
+    constexpr uint64_t kEnough = 120; // about two seconds of frames before a figure is shown
+    const int now = n.reflex;
+    if (rx.mode_frames[now] < kEnough) { n.reflex_note = "Measuring the delay..."; return; }
+    char text[160];
+    if (now != 0 && rx.mode_frames[0] >= kEnough)
+        std::snprintf(text, sizeof text, "Measured delay %.1f ms (Off: %.1f ms).", rx.mode_sum_ms[now] / rx.mode_frames[now], rx.mode_sum_ms[0] / rx.mode_frames[0]);
+    else std::snprintf(text, sizeof text, "Measured delay %.1f ms.", rx.mode_sum_ms[now] / rx.mode_frames[now]);
+    n.reflex_note = text;
+}
+#else
+VkSwapchainKHR ReflexPresentBegin(DeviceData&, const VkPresentInfoKHR&) { return VK_NULL_HANDLE; }
+void ReflexPresentEnd(DeviceData&, VkSwapchainKHR) {}
+void ReflexFill(DeviceData&, na::glass::Snapshot& n) { n.reflex_offered = false; n.reflex_note = "Needs an NVIDIA graphics card."; }
+#endif
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* a, VkSwapchainKHR* out)
 {
     NA_DEV(device);
@@ -2770,13 +3205,38 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwa
             readable = true;
         }
     }
+    // Reflex: the swap chain is made for low latency, unless the game already asked for that itself.
+    bool latency_by_game = false, latency_by_layer = false;
+#ifdef VK_NV_low_latency2
+    VkSwapchainLatencyCreateInfoNV latency{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
+    if (dd->reflex.extension) {
+        for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
+            if (p->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV) latency_by_game = reinterpret_cast<const VkSwapchainLatencyCreateInfoNV*>(p)->latencyModeEnable != VK_FALSE;
+        if (!latency_by_game && !dd->reflex.by_game) {
+            latency.latencyModeEnable = VK_TRUE;
+            latency.pNext = made.pNext;
+            made.pNext = &latency;
+            latency_by_layer = true;
+        }
+    }
+#endif
     VkResult r = dd->d.CreateSwapchainKHR(device, &made, a, out);
+    if (r != VK_SUCCESS && latency_by_layer) {
+        Log("reflex: the swap chain could not be made for low latency (result %d); made the game's way, Reflex stays off", static_cast<int>(r));
+        made.pNext = ci->pNext;
+        latency_by_layer = false;
+        r = dd->d.CreateSwapchainKHR(device, &made, a, out);
+    }
     if (r != VK_SUCCESS && made.imageUsage != ci->imageUsage) {
         made = *ci;
         readable = false;
         r = dd->d.CreateSwapchainKHR(device, &made, a, out);
     }
     if (r != VK_SUCCESS) return r;
+    if (latency_by_game || latency_by_layer) {
+        std::lock_guard<std::mutex> rl(dd->reflex.mu);
+        dd->reflex.chains[H(*out)] = latency_by_game;
+    }
     {
         std::unique_lock<std::shared_mutex> l(g_tables_mu);
         if (!dd->host) {
@@ -2829,6 +3289,11 @@ VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR_h(VkDevice device, VkSwapchainKHR
 {
     NA_DEV(device);
     if (swapchain) na::vkmenu::SwapchainDestroyed(device, swapchain); // the menu's own views of its pictures go first
+    {
+        std::lock_guard<std::mutex> rl(dd->reflex.mu);
+        dd->reflex.chains.erase(H(swapchain));
+        if (dd->reflex.chain == swapchain) { dd->reflex.chain = VK_NULL_HANDLE; dd->reflex.open = false; dd->reflex.applied = -1; }
+    }
     dd->d.DestroySwapchainKHR(device, swapchain, a);
 }
 
@@ -3439,12 +3904,16 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR_h(VkQueue q, const VkPresentInfoK
             }
         }
         VkSemaphore menu_done = VK_NULL_HANDLE;
-        if (na::vkmenu::Present(dd->device, q, family, draws, *pi, &menu_done)) {
-            VkPresentInfoKHR with_menu = *pi;
+        const bool menu = na::vkmenu::Present(dd->device, q, family, draws, *pi, &menu_done);
+        VkPresentInfoKHR with_menu = *pi;
+        if (menu) {
             with_menu.waitSemaphoreCount = 1;
             with_menu.pWaitSemaphores = &menu_done;
-            return dd->d.QueuePresentKHR(q, &with_menu);
         }
+        const VkSwapchainKHR timed = ReflexPresentBegin(*dd, *pi);
+        const VkResult r = dd->d.QueuePresentKHR(q, menu ? &with_menu : pi);
+        ReflexPresentEnd(*dd, timed);
+        return r;
     }
     return dd->d.QueuePresentKHR(q, pi);
 }
@@ -3527,6 +3996,109 @@ VKAPI_ATTR void VKAPI_CALL DestroyInstance_h(VkInstance instance, const VkAlloca
     inst->DestroyInstance(instance, a);
 }
 
+// ================================================================ what the menu's More cards show and do
+// The Debug menu's rows, the DX menu's own (glass_bridge.cpp, FillDebug), in the same order and words.
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter };
+
+// NVIDIA's own on-screen DLSS indicator: one value in the registry, read here, set through an
+// elevated reg.exe (Windows asks first), exactly as the DX menu does it (overlay/dlss_debug.cpp).
+#if defined(_WIN32)
+constexpr const wchar_t* kNgxKey = L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore";
+bool IndicatorOn(bool* known)
+{
+    static std::mutex mu;
+    static ULONGLONG read_at = 0;
+    static bool on = false, is_known = false;
+    std::lock_guard<std::mutex> l(mu);
+    const ULONGLONG now = GetTickCount64();
+    if (!read_at || now - read_at > 2000) {
+        read_at = now;
+        on = is_known = false;
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kNgxKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+            DWORD v = 0, cb = sizeof v, type = 0;
+            is_known = true; // the key exists; without the value the indicator is off
+            if (RegQueryValueExW(k, L"ShowDlssIndicator", nullptr, &type, reinterpret_cast<BYTE*>(&v), &cb) == ERROR_SUCCESS && type == REG_DWORD) on = v != 0;
+            RegCloseKey(k);
+        }
+    }
+    if (known) *known = is_known;
+    return on;
+}
+void SetIndicator(bool on)
+{
+    wchar_t args[512];
+    if (on) swprintf_s(args, L"add \"HKLM\\%s\" /v ShowDlssIndicator /t REG_DWORD /d 1024 /f", kNgxKey);
+    else swprintf_s(args, L"delete \"HKLM\\%s\" /v ShowDlssIndicator /f", kNgxKey);
+    const HINSTANCE r = ShellExecuteW(nullptr, L"runas", L"reg.exe", args, nullptr, SW_HIDE);
+    Log("debug: NVIDIA DLSS indicator asked %s (Windows asks for permission first; started: %s)", on ? "on" : "off", reinterpret_cast<INT_PTR>(r) > 32 ? "yes" : "no");
+}
+constexpr bool kIndicatorHere = true;
+#else
+bool IndicatorOn(bool* known) { if (known) *known = false; return false; }
+void SetIndicator(bool) {}
+constexpr bool kIndicatorHere = false;
+#endif
+
+DeviceData* GameDevice()
+{
+    std::shared_lock<std::shared_mutex> l(g_tables_mu);
+    for (auto& kv : g_devices)
+        if (kv.second->host) return kv.second.get();
+    return nullptr;
+}
+
+void MenuFill(na::glass::Snapshot& n)
+{
+    using na::glass::DebugItem;
+    DeviceData* dd = GameDevice();
+    if (dd) ReflexFill(*dd, n);
+    // LOD Bias: shown as the total, as on DX. It cannot be picked on Vulkan yet: a Vulkan game's
+    // samplers cannot be changed once made, so a live change means re-writing every texture
+    // binding of the running game; that is a step of its own.
+    n.lod_x100 = g_lod_total_x100.load(std::memory_order_relaxed);
+    n.lod_can = false;
+    const bool on = g_user_on.load(std::memory_order_relaxed);
+    const CaptureState cap = CaptureNow();
+    char text[200];
+    std::snprintf(text, sizeof text, "Capture %u", kCaptureDlaaFrames);
+    n.debug_capture = {
+        {kDbgCaptureDlaa, "DLAA frames, in and out", text, cap.dlaa_busy, on && !cap.dlaa_busy && !cap.shown_busy},
+        {kDbgCapturePresents, "40 frames as shown", "Capture", cap.shown_busy, !cap.shown_busy && !cap.dlaa_busy},
+        {kDbgRecord, "Debug folder for a report", "Record", false, !cap.shown_busy && !cap.dlaa_busy},
+    };
+    bool known = false;
+    const bool indicator = IndicatorOn(&known) && known;
+    n.debug_diagnose = {
+        {kDbgView, "Show what DLAA is given", "Off", false, false},     // as on DX11: not on this route
+        {kDbgSmear, "Smear test, about 20 s", "Start", false, false},   // as on DX11: not on this route
+        {kDbgCrumbs, "GPU breadcrumbs for crashes", "Off", false, false}, // a Direct3D 12 tool; Vulkan has none yet
+        {kDbgJitter, "Jitter pattern", g_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton", false, true},
+        {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, kIndicatorHere},
+    };
+    n.debug_note = cap.note;
+}
+
+// A Debug menu button. Returns 1 when the menu should go out of view (both capture buttons, as on DX).
+int MenuDebug(int id)
+{
+    int close = 0;
+    switch (id) {
+    case kDbgCaptureDlaa: close = CaptureStart(1) ? 1 : 0; break;
+    case kDbgCapturePresents: close = CaptureStart(2) ? 1 : 0; break;
+    case kDbgRecord: CaptureStart(3); break;
+    case kDbgJitter:
+        g_jitter_r2.store(g_jitter_r2.load() ? 0u : 1u);
+        SaveChoices();
+        Log("menu: jitter pattern set to %s (live)", g_jitter_r2.load() ? "R2" : "Halton");
+        break;
+    case kDbgIndicator: { bool known = false; SetIndicator(!(IndicatorOn(&known) && known)); break; }
+    default: return 0;
+    }
+    Log("menu: debug button %d", id);
+    return close;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDeviceCreateInfo* ci, const VkAllocationCallbacks* a, VkDevice* out)
 {
     InstanceData* inst = InstanceOf(phys);
@@ -3566,7 +4138,56 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     VkDeviceCreateInfo c = *ci;
     c.enabledExtensionCount = static_cast<uint32_t>(exts.size());
     c.ppEnabledExtensionNames = exts.data();
-    VkResult r = create(phys, &c, a, out);
+
+    // NVIDIA Reflex: the driver's low-latency extension, and the timeline semaphores its wait signals.
+    // Tried first with them; if the device cannot be made that way it is made without, and Reflex is
+    // greyed out with the reason. A game that asks for the extension itself is left exactly as it asked.
+    bool reflex_ext = false, reflex_by_game = false, reflex_timeline = false;
+    VkResult r = VK_ERROR_INITIALIZATION_FAILED;
+    bool made = false;
+#ifdef VK_NV_low_latency2
+    if (inst->active && inst->EnumerateDeviceExtensionProperties) {
+        uint32_t cnt = 0;
+        std::vector<VkExtensionProperties> have;
+        if (inst->EnumerateDeviceExtensionProperties(phys, nullptr, &cnt, nullptr) == VK_SUCCESS) {
+            have.resize(cnt);
+            inst->EnumerateDeviceExtensionProperties(phys, nullptr, &cnt, have.data());
+            have.resize(cnt);
+        }
+        const auto has = [&](const char* name) { for (const auto& hx : have) if (!std::strcmp(hx.extensionName, name)) return true; return false; };
+        const auto listed = [&](const char* name) { for (const char* e : exts) if (!std::strcmp(e, name)) return true; return false; };
+        // What the game enabled of timeline semaphores, in whichever of the two structures it used.
+        VkBool32* game_timeline = nullptr;
+        bool has_12 = false;
+        for (auto* p = static_cast<VkBaseOutStructure*>(const_cast<void*>(ci->pNext)); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) { has_12 = true; game_timeline = &reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(p)->timelineSemaphore; }
+            else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) game_timeline = &reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(p)->timelineSemaphore;
+        }
+        if (listed(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
+            reflex_ext = reflex_by_game = true;
+            reflex_timeline = game_timeline && *game_timeline;
+        } else if (has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+            std::vector<const char*> with = exts;
+            with.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+            if (!listed(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) with.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            VkDeviceCreateInfo cr = c;
+            cr.enabledExtensionCount = static_cast<uint32_t>(with.size());
+            cr.ppEnabledExtensionNames = with.data();
+            VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+            timeline.timelineSemaphore = VK_TRUE;
+            const VkBool32 game_had = game_timeline ? *game_timeline : VK_FALSE;
+            if (game_timeline) *game_timeline = VK_TRUE; // put back right after the call
+            else if (!has_12) { timeline.pNext = const_cast<void*>(cr.pNext); cr.pNext = &timeline; }
+            r = create(phys, &cr, a, out);
+            if (game_timeline) *game_timeline = game_had;
+            if (r == VK_SUCCESS) {
+                made = true;
+                reflex_ext = reflex_timeline = true;
+            } else Log("reflex: the device could not be made with the driver's low-latency extension (result %d); made without it, Reflex is greyed out", static_cast<int>(r));
+        }
+    }
+#endif
+    if (!made) r = create(phys, &c, a, out);
     if (r != VK_SUCCESS && !keep.empty()) { keep.clear(); r = create(phys, ci, a, out); }
     if (r != VK_SUCCESS) return r;
 
@@ -3575,6 +4196,33 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     dd->phys = phys;
     dd->inst = inst;
     dd->gdpa = gdpa;
+    dd->reflex.extension = reflex_ext;
+    dd->reflex.by_game = reflex_by_game;
+    dd->reflex.timeline = reflex_timeline;
+#ifdef VK_NV_low_latency2
+    if (reflex_ext) {
+        Reflex& rx = dd->reflex;
+        rx.set_mode = reinterpret_cast<PFN_vkSetLatencySleepModeNV>(gdpa(*out, "vkSetLatencySleepModeNV"));
+        rx.sleep = reinterpret_cast<PFN_vkLatencySleepNV>(gdpa(*out, "vkLatencySleepNV"));
+        rx.marker = reinterpret_cast<PFN_vkSetLatencyMarkerNV>(gdpa(*out, "vkSetLatencyMarkerNV"));
+        rx.timings = reinterpret_cast<PFN_vkGetLatencyTimingsNV>(gdpa(*out, "vkGetLatencyTimingsNV"));
+        rx.wait = reinterpret_cast<PFN_vkWaitSemaphores>(gdpa(*out, "vkWaitSemaphoresKHR"));
+        if (!rx.wait) rx.wait = reinterpret_cast<PFN_vkWaitSemaphores>(gdpa(*out, "vkWaitSemaphores"));
+        const auto make_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(gdpa(*out, "vkCreateSemaphore"));
+        if (!rx.set_mode || !rx.sleep || !rx.marker) {
+            rx.extension = false;
+            Log("reflex: the driver's low-latency functions did not answer; Reflex is greyed out");
+        } else if (!reflex_by_game && reflex_timeline && rx.wait && make_semaphore) {
+            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            sci.pNext = &type;
+            if (make_semaphore(*out, &sci, nullptr, &rx.sem) != VK_SUCCESS) rx.sem = VK_NULL_HANDLE;
+        }
+        Log("reflex: the driver's low-latency extension is on%s; switch %s", reflex_by_game ? " (the game asked for it itself)" : " (added by NeuralAlias)",
+            g_reflex.load() == 0 ? "Off" : g_reflex.load() == 1 ? "On" : "On + Boost");
+    } else if (inst->active) Log("reflex: this graphics card's driver does not offer the low-latency extension; Reflex is greyed out");
+#endif
 #define NA_LOAD(n) dd->d.n = reinterpret_cast<PFN_vk##n>(gdpa(*out, "vk" #n));
 #define NA_LOAD2(n, alt)                                                                  \
     dd->d.n = reinterpret_cast<PFN_vk##n>(gdpa(*out, "vk" #n));                          \
@@ -3607,11 +4255,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         sv.sharpness = [] { return static_cast<int>(g_sharpness.load(std::memory_order_relaxed)); };
         sv.set_sharpness = [](int percent) { g_sharpness.store(static_cast<uint32_t>(std::clamp(percent, 0, 100)), std::memory_order_relaxed); };
         sv.save = &SaveChoices;
+        sv.fill = &MenuFill;
+        sv.debug = &MenuDebug;
+        sv.set_reflex = [](int mode) {
+            if (mode < 0 || mode > 2) return;
+            g_reflex.store(mode, std::memory_order_relaxed); // the next Present gives it to the driver: no restart
+            SaveChoices();
+            Log("menu: NVIDIA Reflex set to %s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
+        };
         sv.dlss_model = [] { return static_cast<int>(g_dlss_model.load(std::memory_order_relaxed)); };
         sv.set_dlss_model = [](int model) { g_dlss_model.store(model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : 255u, std::memory_order_relaxed); };
         sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };
         sv.set_jitter_r2 = [](bool r2) { g_jitter_r2.store(r2 ? 1u : 0u, std::memory_order_relaxed); };
-        sv.lod_bias = Cfg().jitter ? Cfg().mip_bias : 0.f;
         na::vkmenu::Configure(sv);
         na::vkmenu::Api api;
         const VkDevice made_device = *out;
@@ -3638,10 +4293,15 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         g_tables_epoch.fetch_add(1, std::memory_order_release);
     }
     na::vkmenu::DeviceDestroyed(device);
+    if (dd->reflex.sem) {
+        if (const auto destroy = reinterpret_cast<PFN_vkDestroySemaphore>(dd->gdpa(device, "vkDestroySemaphore"))) destroy(device, dd->reflex.sem, nullptr);
+        dd->reflex.sem = VK_NULL_HANDLE;
+    }
     if (Host* h = dd->host.get()) {
         dd->d.DeviceWaitIdle(device);
         std::lock_guard<std::mutex> l(h->mu);
         h->dlss.Shutdown();
+        SaveCaptured(*h, true);
         FreeSizedResources(*h);
         ReleaseRetired(*h, true); // the device is idle
         const DeviceDispatch& d = dd->d;
@@ -3704,6 +4364,9 @@ const Hook kDeviceHooks[] = {
     NA_HOOK(CmdClearDepthStencilImage), NA_HOOK(CmdCopyBuffer), NA_HOOK(CmdCopyBuffer2), NA_HOOK_ALT("vkCmdCopyBuffer2KHR", CmdCopyBuffer2),
     NA_HOOK(CmdUpdateBuffer), NA_HOOK(CmdExecuteCommands), NA_HOOK(QueueSubmit), NA_HOOK(QueueSubmit2), NA_HOOK_ALT("vkQueueSubmit2KHR", QueueSubmit2),
     NA_HOOK(QueuePresentKHR), NA_HOOK(DestroySwapchainKHR), NA_HOOK(GetDeviceQueue), NA_HOOK(GetDeviceQueue2),
+#ifdef VK_NV_low_latency2
+    NA_HOOK(SetLatencySleepModeNV), NA_HOOK(LatencySleepNV),
+#endif
 };
 #undef NA_HOOK
 #undef NA_HOOK_ALT
