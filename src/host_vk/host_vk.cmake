@@ -51,17 +51,27 @@ endif()
 # The layer's manifest beside it. Registered as an implicit layer by
 # construction/scripts/deploy-vulkan.ps1; tests enable it by name through VK_LAYER_PATH.
 if(WIN32)
-  set(NA_VK_LIB "./NeuralAliasVulkan.dll")
+  # Backslash on Windows: the loader hands this text to LoadLibrary as it is, and "./x.dll" is
+  # refused (error 87). A layer that fails to load makes vkCreateInstance fail for EVERY Vulkan
+  # program of this user, so this line matters far beyond our own game.
+  set(NA_VK_LIB ".\\\\NeuralAliasVulkan.dll")
 else()
   set(NA_VK_LIB "./libNeuralAliasVulkan.so")
 endif()
+# library_arch: a loader of the other bitness skips the layer instead of trying to load it.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  set(NA_VK_ARCH "64")
+else()
+  set(NA_VK_ARCH "32")
+endif()
 file(GENERATE OUTPUT "$<TARGET_FILE_DIR:NeuralAliasVulkan>/NeuralAliasVulkan.json" CONTENT
 "{
-  \"file_format_version\": \"1.2.0\",
+  \"file_format_version\": \"1.2.1\",
   \"layer\": {
     \"name\": \"VK_LAYER_NEURALALIAS_host\",
     \"type\": \"GLOBAL\",
     \"library_path\": \"${NA_VK_LIB}\",
+    \"library_arch\": \"${NA_VK_ARCH}\",
     \"api_version\": \"1.3.275\",
     \"implementation_version\": \"1\",
     \"description\": \"NeuralAlias: DLSS for Vulkan games. Does nothing unless NeuralAliasHost.ini beside the game has [vulkan] enabled=1.\",

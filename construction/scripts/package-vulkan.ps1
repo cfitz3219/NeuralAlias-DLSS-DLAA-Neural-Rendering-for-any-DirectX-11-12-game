@@ -25,6 +25,25 @@ $bytes = [IO.File]::ReadAllBytes($dll)
 $text = [Text.Encoding]::ASCII.GetString($bytes)
 if ($text -match 'built without the NVIDIA NGX library' -or $text -notmatch 'The NVIDIA DLSS runtime did not start') { throw 'This NeuralAliasVulkan.dll was built without the DLSS library (stand-in only). Not packaging it.' }
 
+# The manifest's library_path goes to LoadLibrary as written: a forward slash is refused, and a
+# layer that cannot load breaks Vulkan start-up for every program once it is registered.
+$lib = (Get-Content -Raw -LiteralPath $json | ConvertFrom-Json).layer.library_path
+if ($lib -match '/') { throw "NeuralAliasVulkan.json has library_path '$lib' with a forward slash. Not packaging it." }
+# Prove it on this PC without registering anything: one Vulkan start-up with the layer added
+# through an environment variable of this process only.
+$vkinfo = Join-Path $env:SystemRoot 'System32\vulkaninfo.exe'
+if (-not (Test-Path -LiteralPath $vkinfo)) { throw 'vulkaninfo.exe not found: cannot prove the layer loads. Not packaging it.' }
+$env:VK_ADD_IMPLICIT_LAYER_PATH = (Resolve-Path -LiteralPath $BuildDir).Path
+$env:VK_LOADER_DEBUG = 'error,warn,layer'
+$probe = (& $vkinfo --summary 2>&1 | Out-String); $probeCode = $LASTEXITCODE
+Remove-Item Env:VK_ADD_IMPLICIT_LAYER_PATH, Env:VK_LOADER_DEBUG -ErrorAction SilentlyContinue
+$ours = @($probe -split "`r?`n" | Where-Object { $_ -match 'NeuralAlias' })
+Write-Host "Load check: vulkaninfo exit $probeCode; loader lines naming the layer:"
+$ours | Select-Object -First 12 | ForEach-Object { Write-Host "  $_" }
+if ($probeCode -ne 0) { throw 'Vulkan did not start with the layer added. Not packaging it.' }
+if ($ours.Count -eq 0) { throw 'The loader never mentioned the layer, so the check proved nothing. Not packaging it.' }
+if ($ours | Where-Object { $_ -match 'Failed to open|failed to load|error' }) { throw 'The loader reported a problem with the layer. Not packaging it.' }
+
 New-Item -ItemType Directory -Path $Out | Out-Null
 Copy-Item -LiteralPath $dll, $json, $DlssDll -Destination $Out
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'deploy-vulkan.ps1') -Destination $Out

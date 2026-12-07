@@ -141,3 +141,21 @@ $commit = if (Test-Path (Join-Path $PackageRoot 'commit.txt')) { (Get-Content -R
     ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
 Write-Host "Installed for $gameExe (jitter=$([int][bool]$Jitter), copy_test=$([int][bool]$CopyTest)). Build $commit. Play for a minute, quit, then run Results."
 if ($parked.Count) { Write-Host "The DirectX NeuralAlias install in that folder was set aside; Rollback puts it back." }
+# A layer Windows cannot load makes Vulkan start-up fail for EVERY Vulkan program of this user.
+# So prove Vulkan still starts with the layer registered, and undo the install if it does not.
+$vkinfo = Join-Path $env:SystemRoot 'System32\vulkaninfo.exe'
+if (Test-Path -LiteralPath $vkinfo) {
+    $env:VK_LOADER_DEBUG = 'error'
+    $with = (& $vkinfo --summary 2>&1 | Out-String); $withCode = $LASTEXITCODE
+    $env:DISABLE_NEURALALIAS_VK = '1'
+    $null = (& $vkinfo --summary 2>&1 | Out-String); $withoutCode = $LASTEXITCODE
+    Remove-Item Env:DISABLE_NEURALALIAS_VK, Env:VK_LOADER_DEBUG -ErrorAction SilentlyContinue
+    $bad = ($withCode -ne 0 -and $withoutCode -eq 0) -or ($with -match 'NeuralAliasVulkan' -and $with -match 'Failed to open dynamic library')
+    if ($bad) {
+        $why = @($with -split "`r?`n" | Where-Object { $_ -match 'NeuralAlias|ERROR' } | Select-Object -First 4) -join ' | '
+        & $PSCommandPath -Action Rollback -PackageRoot $PackageRoot
+        throw "Vulkan did not start with the NeuralAlias layer registered, so the install was undone and nothing is left behind. Reason: $why"
+    }
+    if ($withCode -ne 0) { Write-Warning 'Vulkan does not start on this PC even without NeuralAlias (vulkaninfo failed both ways). The install was kept.' }
+    else { Write-Host 'Checked: Vulkan still starts with the layer registered.' }
+} else { Write-Warning 'vulkaninfo.exe not found, so the Vulkan start-up check was skipped.' }
