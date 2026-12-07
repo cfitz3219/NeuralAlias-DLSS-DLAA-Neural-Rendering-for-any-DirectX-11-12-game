@@ -160,7 +160,8 @@ struct MotionInputs {
 
 struct TransientHistory {
     uint32_t departed = 0, retained = 0;
-    bool Present() const { return departed >= 16 && retained >= 6 && retained * 8 >= departed; }
+    // Small fractions alone can come from residual subpixel alignment error.
+    bool Present() const { return departed >= 16 && retained >= 6 && retained * 5 >= departed; }
 };
 inline TransientHistory ScoreTransientHistory(const float* points)
 {
