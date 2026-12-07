@@ -6,7 +6,7 @@
     "steam:3515100": { "verdict": "hide" },
     "steam:920490":  { "verdict": "hide" }
   },
-  "anticheat_names": ["easyanticheat", "battleye", "xigncode", "punkbuster", "nprotect", "gameguard", "equ8", "anticheatexpert"],
+  "anticheat_names": ["easyanticheat", "battleye", "xigncode", "punkbuster", "nprotect", "gameguard", "equ8", "anticheatexpert", "ricochet"],
   "addon_names": ["ReShade", "Special K", "SpecialK", "ENBSeries", "dgVoodoo", "DXVK", "OptiScaler", "Lossless Scaling", "RenoDX"],
   "min_nvidia_driver": ""
 }
