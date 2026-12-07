@@ -518,6 +518,19 @@ void View::PlaceHover()
         break;
     }
     const bool was_shown = hover_target_ != nullptr;
+    // Light on the bar's glass under the pointer: centred on the hovered control, only for controls on the bar.
+    Rml::Element* bar = document_->GetElementById("bar");
+    Rml::Element* spot = document_->GetElementById("spot");
+    Rml::Element* edge = document_->GetElementById("spotedge");
+    bool on_bar = false;
+    for (Rml::Element* e = target; e; e = e->GetParentNode()) if (e == bar) { on_bar = true; break; }
+    if (bar) bar->SetClass("lit", on_bar);
+    if (on_bar && spot && edge) {
+        const float cx = target->GetAbsoluteOffset(Rml::BoxArea::Border).x - bar->GetAbsoluteOffset(Rml::BoxArea::Border).x + target->GetOffsetWidth() * 0.5f;
+        const float half = spot->GetOffsetWidth() * 0.5f;
+        spot->SetProperty(Rml::PropertyId::Left, Rml::Property(cx - half, Rml::Unit::PX));
+        edge->SetProperty(Rml::PropertyId::Left, Rml::Property(cx - half, Rml::Unit::PX));
+    }
     if (!target) {
         if (was_shown) ring->SetClass("show", false);
         hover_target_ = nullptr;
@@ -535,7 +548,7 @@ void View::PlaceHover()
     };
     // Appearing: it is put where the pointer is at once and fades in; from then on it glides.
     ring->SetClass("jump", !was_shown);
-    place(ring, box[0], box[1], box[2] - 4.0f, box[3] - 4.0f); // the 2-pixel line is drawn outside this size
+    place(ring, box[0], box[1], box[2] - 2.0f, box[3] - 2.0f); // the 1-pixel line is drawn outside this size
     ring->SetClass("show", true);
     hover_target_ = target;
     for (int i = 0; i < 4; ++i) hover_box_[i] = box[i];

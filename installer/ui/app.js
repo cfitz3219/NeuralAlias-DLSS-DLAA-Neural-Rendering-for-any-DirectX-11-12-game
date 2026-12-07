@@ -223,11 +223,11 @@
   function steps(list,at,bad){
     $("steps").innerHTML=list.map(function(x,i){var st=bad===i?"bad":i<at?"done":i===at?"now":"";return'<li class="'+st+'"><i>'+(st==="bad"?XS:CHK)+'</i>'+esc(x)+'</li>'}).join("");
   }
-  function bar(p){var fill=$("pfill"),aa=$("aa");fill.style.width=p+"%";aa.style.setProperty("--p",p+"%")}
+  function bar(p){var fill=$("pfill");fill.style.width=p+"%";var f=$("mini").querySelector(".fillimg");if(f)f.style.clipPath="inset("+(100-p)+"% 0 0 0)";var ln=$("mini").querySelector(".fline");if(ln)ln.style.top=(100-p)+"%"}
   function extrasOff(){$("inote").hidden=true;$("retry").hidden=true;$("report").hidden=true}
   function begin(g,kind,chosen){
     var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed");if(kind==="uninstall")box.classList.add("out");extrasOff();
-    $("mini").innerHTML=art(g);
+    $("mini").innerHTML='<div class="grey">'+art(g)+'</div><div class="fillimg">'+art(g)+'</div><div class="fline"></div>';
     var what=(chosen||[]).map(function(k){return NAMES[k]}).join(" and ");
     $("inst-h").textContent=kind==="uninstall"?"Removing NeuralAlias from "+g.n:"Adding "+what+" to "+g.n;
     $("inst-note").textContent="";$("back").disabled=true;
@@ -290,9 +290,12 @@
   var hueNow=null;
   function paint(){
     var g=G[target];if(!g)return;
+    var ab=$("artbd");if(ab)ab.style.backgroundImage=g.cover?"url(\""+g.cover+"\")":"none";
     hueNow=hueNow==null?g.tint:hueNow+((g.tint-hueNow)%360+540)%360-180; /* the short way round the colour wheel */
     win.style.setProperty("--ah",hueNow);
     var hl=$("azhl"),b=azBtn[key(g).charAt(0)];
+    var lb=[].slice.call(document.querySelectorAll(".az button"));var ci=lb.findIndex(function(b){return b.getAttribute("aria-current")==="true"});lb.forEach(function(b,i){var s=1+Math.max(0,1.05-Math.abs(i-ci)*0.38);b.style.transform="scale("+s.toFixed(2)+")";b.style.margin="0 "+((s-1)*9).toFixed(1)+"px"});
+    [].forEach.call(document.querySelectorAll(".card"),function(c,i){var im=c.querySelector(".face img");var d=Math.abs(i-target);if(im)im.style.filter=d?"blur("+(d*0.9)+"px)":""});
     if(b){hl.style.left=(az.offsetLeft+b.offsetLeft)+"px";hl.style.top=(az.offsetTop+b.offsetTop)+"px";hl.style.width=b.offsetWidth+"px";hl.style.height=b.offsetHeight+"px";hl.style.opacity="1"}else hl.style.opacity="0";
   }
   function openWin(){win.classList.remove("opening");void win.offsetWidth;win.classList.add("opening")}
