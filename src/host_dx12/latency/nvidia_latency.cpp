@@ -302,7 +302,9 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
-    if (!chain || (flags & DXGI_PRESENT_TEST) || !ready.load(std::memory_order_acquire)) return token;
+    // Reflex's Present-end sleep is a CPU wait, even if DXGI itself returns immediately.
+    if (!chain || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT)) ||
+        !ready.load(std::memory_order_acquire)) return token;
     TimingFacts facts;
     facts.driver = set_mode && native_sleep && native_marker;
     facts.game_calls = external_owner.load(std::memory_order_acquire);

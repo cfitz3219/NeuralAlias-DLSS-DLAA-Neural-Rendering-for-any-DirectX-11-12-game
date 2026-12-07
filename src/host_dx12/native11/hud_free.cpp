@@ -618,6 +618,14 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         return kCoverShow;
     }
     g.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
+    const auto measurement = g.split.ObserveMeasurement(g.frame, total_px && frames);
+    if (measurement == SplitSearch::Measurement::Lost)
+        na::eventlog::Emit("hud_split", "api=dx11 coverage measurements stopped; showing real pictures and retaining the copy point");
+    if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
+    if (measurement == SplitSearch::Measurement::Resumed) {
+        na::eventlog::Emit("hud_split", "api=dx11 coverage measurements resumed");
+        if (g.split.state == SplitSearch::State::Settled) g.cover.clean_needed = 2;
+    }
     if (g.split.state == SplitSearch::State::Trying) {
         bool decided = false;
         const uint32_t tried = g.split.skip;
@@ -638,7 +646,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     }
     if (!g.cover.RecheckSplit(interface_px, total_px, frames))
         return g.cover.clean_needed ? kCoverHold : kCoverShow;
-    if (g.split.HasLaterCopy() && g.researches < 2) {
+    if (g.split.HasOtherCopy() && g.researches < 2) {
         ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);

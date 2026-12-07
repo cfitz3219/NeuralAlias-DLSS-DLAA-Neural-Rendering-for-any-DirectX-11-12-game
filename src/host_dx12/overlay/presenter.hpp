@@ -29,6 +29,9 @@
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
 
+#include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
+
 namespace na::present {
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
@@ -167,7 +170,8 @@ void SetHudCoverJudge(HudCoverFn fn);
 // and icons are never processed; Frame Generation then gets the processed HUD-free picture, which keeps its
 // interface mask exact (x2 and x3 work unchanged). Without a HUD-free picture the whole picture is processed
 // and NrScope() says why. Never waits on the GPU except when its small allocator ring is still busy.
-void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE color_space);
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE color_space,
+                     na::nr::GameFrame game_frame = {});
 // What Neural Rendering last worked on, in plain words ("" before its first frame). Thread-safe copy.
 void NrScope(char* out, size_t capacity);
 // Tests only: the HUD-free picture NeuralRendering holds for Frame Generation this frame (the processed one
@@ -219,6 +223,8 @@ struct LiveStats {
 };
 LiveStats GetLiveStats();
 
+using PictureResultFn = void (*)(na::referee::gpu::Presentation, bool accepted);
+
 struct PresentArgs {
     IDXGISwapChain* sc = nullptr;
     UINT sync = 0;
@@ -229,8 +235,11 @@ struct PresentArgs {
     DXGI_COLOR_SPACE_TYPE color_space = DXGI_COLOR_SPACE_CUSTOM; // the chain's last SetColorSpace1 value (CUSTOM: never set)
     bool menu_open = false;
     FrameFn frame = nullptr;
+    FrameFn reduced_input = nullptr; // trace the render-size picture before running effects on the finished output
     MenuFn menu = nullptr;
     void* user = nullptr;
+    na::referee::gpu::Presentation picture;
+    PictureResultFn picture_result = nullptr;
 };
 // The game's Present in proxy mode (caller checked Proxied(sc)).
 HRESULT Present(const PresentArgs& a);

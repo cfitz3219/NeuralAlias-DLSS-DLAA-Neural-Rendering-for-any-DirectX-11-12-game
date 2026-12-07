@@ -260,6 +260,8 @@ if(NA_HAVE_NGX_SDK)
   na_host_test(ngx_params_test SOURCES ngx_params_test.cpp LIBS host_dx12)
   na_host_test(ngx_optimal_test SOURCES ngx_optimal_test.cpp LIBS host_dx12)
   na_host_test(nr_queue_test SOURCES nr_queue_test.cpp LIBS host_dx12)
+  add_test(NAME host_nr_owned_frame_test COMMAND nr_queue_test --owned-frame)
+  set_tests_properties(host_nr_owned_frame_test PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 LABELS host)
   # Neural Rendering on the HUD-free picture: interface put back exactly, whole picture without one, with FG on.
   na_host_test(nr_hudfree_split_test SOURCES nr_hudfree_split_test.cpp LIBS host_dx12)
   na_host_test(nr_native_fg_test SOURCES nr_native_fg_test.cpp LIBS host_dx12 d3dcompiler)

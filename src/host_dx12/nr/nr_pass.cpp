@@ -99,6 +99,7 @@ struct State {
     UINT64 fence_next = 1;
     bool signal_failed = false, reset_pending = true;
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
+    GameFrame last_evaluated_frame{};
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso_hdr_to_sdr, pso_sdr_to_hdr, pso_up_depth, pso_up_motion;
     ComPtr<ID3D12DescriptorHeap> heap; // shader-visible, 4 tables x 4 slots x ring
@@ -830,7 +831,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
 }
 
-void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space)
+void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space, GameFrame game_frame)
 {
     native::Maintain();
     if(queue){ComPtr<ID3D12Device> device;if(SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && slconsumer::OwnsDevice(device.Get()))return;}
@@ -887,7 +888,12 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     // Queue::Wait here would put that release behind our own wait and deadlock.
     // Keep the snapshot pending and return so the game can make progress.
     PendingInputs* completed_input = nullptr;
+    const bool owned = game_frame.source != FrameSource::External;
+    const D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
     for (auto& p : g.pending) {
+        if (p.in.frame.source != game_frame.source ||
+            (owned && (!game_frame.ordinal || p.in.frame.ordinal != game_frame.ordinal ||
+                       p.in.out_w != bb.Width || p.in.out_h != bb.Height))) continue;
         if (!p.list && p.serial > g.last_consumed_input && p.fence &&
             (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted) &&
             (!completed_input || p.serial > completed_input->serial)) completed_input = &p;
@@ -895,7 +901,9 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     if (!completed_input) {
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         if (GetTickCount64() - g.last_evaluate_tick >= 500) g.active.store(0);
-        if (!g.active.load()) set_reason("Neural Rendering is waiting for completed game inputs.");
+        if (owned) g.reset_pending = true;
+        if (!g.active.load()) set_reason(owned ? "Neural Rendering is waiting for this picture's depth and motion."
+                                              : "Neural Rendering is waiting for completed game inputs.");
         return;
     }
     if (g.output_queue && g.output_queue.Get() != queue && g.fence->GetCompletedValue() < g.fence_next - 1) {
@@ -918,7 +926,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         latch("Neural Rendering could not set up on the graphics card.");
         return;
     }
-    D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
+    if (owned && (g.last_evaluated_frame.source != game_frame.source ||
+                  g.last_evaluated_frame.ordinal + 1 != game_frame.ordinal)) g.reset_pending = true;
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
     if (w < g.in_w || h < g.in_h) {
         g.reset_pending = true;
@@ -1151,6 +1160,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.feature_pending = 0; // executes before the next frame's evaluate on the same queue
         set_reason("Neural Rendering is starting.");
     } else {
+        g.last_evaluated_frame = game_frame;
         g.active.store(1, std::memory_order_release);
         char why[96];
         snprintf(why, sizeof(why), "Neural Rendering is active%s%s%s.", hdr ? " (" : "", hdr ? (shader_mode == 2 ? "HDR picture, scRGB" : "HDR picture") : "",
@@ -1267,6 +1277,7 @@ void clear_device_locked()
     g.output_queue.Reset();
     g.input_value = 0;
     g.last_consumed_input = 0;
+    g.last_evaluated_frame = {};
     g.cross_queue_waits = 0;
     g.depth_up.Reset();
     g.motion_up.Reset();

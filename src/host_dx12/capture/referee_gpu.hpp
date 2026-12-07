@@ -50,6 +50,8 @@ struct Presentation {
     bool native11 = false;
     shadow::Context alternate;
     bool await_result = false;
+    bool owns_temporal_inputs = false;
+    bool presenter_owned = false; // its final copy supplies the on-screen witness
     bool jittered = false, stale_recording = false;
 };
 

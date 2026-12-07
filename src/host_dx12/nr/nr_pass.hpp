@@ -25,6 +25,12 @@ void OnRuntimeShutdown(const Runtime& runtime);
 void SetRuntime(const Runtime& rt);
 bool HasRuntime();
 
+enum class FrameSource { External, Dx11, Dx12 };
+struct GameFrame {
+    FrameSource source = FrameSource::External;
+    uint64_t ordinal = 0;
+};
+
 // Inputs seen at the DLSS evaluate (same meaning as capture::EvalInputs).
 struct EvalInputs {
     ID3D12Resource* depth = nullptr;   // NPSR at call time
@@ -39,6 +45,7 @@ struct EvalInputs {
     uint32_t depth_base_x = 0xFFFFFFFFu, depth_base_y = 0xFFFFFFFFu;
     uint32_t mv_base_x = 0xFFFFFFFFu, mv_base_y = 0xFFFFFFFFu;
     uint32_t mv_low_res = 1;
+    GameFrame frame{};
 };
 
 // True when the evaluate detour should read parameters and call OnEvaluate.
@@ -65,7 +72,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 // state. Runs the pass on `queue` if enabled and healthy; otherwise returns
 // immediately. `color_space` is the swap chain's last SetColorSpace1 value
 // (DXGI_COLOR_SPACE_CUSTOM when never set).
-void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space);
+void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space, GameFrame frame = {});
 
 struct Stats {
     uint32_t runtime_present;   // entry points supplied

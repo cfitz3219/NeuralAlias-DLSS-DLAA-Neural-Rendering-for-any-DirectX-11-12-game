@@ -8744,10 +8744,17 @@ bool ListHostDrawAllowed(ID3D12CommandList* list)
     ListState* ls = list ? list_state_locked(list, &id) : nullptr;
     if (!ls || !ls->recording_observed.load() || !ls->coverage_complete.load()) return false;
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    return ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known &&
+    const auto owner = g_objs.find(canon(list));
+    const bool have_targets = owner != g_objs.end() && owner->second.twins &&
+                              owner->second.twins->obj[0] && owner->second.twins->obj[1];
+    const auto arguments_fit = [](const auto& args) {
+        return args.size() <= 64 && std::all_of(args.begin(), args.end(),
+            [](const auto& arg) { return arg.consts.size() <= 64; });
+    };
+    return ls->raster_tracking && ls->restorable && !ls->in_render_pass && ls->raster_targets_known && have_targets &&
            ls->raster_viewports_known && ls->raster_scissors_known && ls->raster_topology_known &&
            ls->pso && ls->root_sig[0] && ls->nheaps && !ls->active_queries &&
-           ls->args[0].size() <= 64 && ls->args[1].size() <= 64;
+           arguments_fit(ls->args[0]) && arguments_fit(ls->args[1]);
 }
 bool ListHostCopyAllowed(ID3D12CommandList* list)
 {
@@ -9036,7 +9043,14 @@ bool RestoreBindingState(ID3D12GraphicsCommandList* l,bool compute,bool restore_
         if(expected_root&&ls->root_sig[compute]!=expected_root)cbvs=0;
         if(restore_heaps){heap_count=ls->nheaps;std::copy_n(ls->heaps,heap_count,heaps);
             for(UINT c=0;c<2;++c){if(ls->args[c].size()>64)return false;
-                for(UINT p=0;p<ls->args[c].size();++p)if(ls->args[c][p].type==1)tables[c][table_count[c]++]={p,ls->args[c][p].value};}}
+                for (UINT p = 0; p < ls->args[c].size(); ++p) {
+                    const auto& arg = ls->args[c][p];
+                    UINT slot = 0;
+                    if (arg.type == 1 && bound_heap_for_gpu_locked(*ls, arg.value, &slot))
+                        tables[c][table_count[c]++] = {p, arg.value};
+                }
+            }
+        }
         for(UINT p=0;p<64;++p)if(cbvs&(uint64_t(1)<<p)){
             if(p>=ls->args[compute].size()||ls->args[compute][p].type!=2)return false;addresses[p]=ls->args[compute][p].value;}
         if(targets||vp||sc){if(!ls->raster_tracking)return false;

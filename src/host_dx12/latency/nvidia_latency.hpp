@@ -55,7 +55,7 @@ Stats GetStats();
 // Reflex timed at the game's Present, for any DX11 or DX12 game without Reflex of its own. Both
 // Present hooks (Present and Present1, every API) call Begin before the game's Present and End after
 // it returned; End waits in the driver's Sleep when Reflex is on. Nested and test presents, and the
-// presenter's own presents, are not the game's frames and are passed over.
+// presenter's own presents are passed over. Nonblocking presents also skip this pacing sleep.
 struct PresentToken {
     bool timed = false;  // this Present is the game's frame and NeuralAlias times Reflex for it
     uint64_t frame = 0;  // the frame its Present closes (0: none was started, e.g. the first Present)

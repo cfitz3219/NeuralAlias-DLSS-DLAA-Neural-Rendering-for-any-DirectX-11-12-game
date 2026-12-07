@@ -25,6 +25,7 @@
 #include "host_dx12/fsr316/backend.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
+#include "host_dx12/j2/nis_scaler.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
@@ -211,6 +212,8 @@ struct Job {
     float frame_ms = 0;
     uint64_t frame_id = 0;
     ID3D12CommandQueue* queue = nullptr; // the chain holds a reference
+    na::referee::gpu::Presentation picture;
+    PictureResultFn picture_result = nullptr;
 };
 
 struct Chain {
@@ -257,6 +260,7 @@ struct Chain {
     HANDLE queried_latency_handle = nullptr; // diagnostics: query only, never wait/signal
     bool uav_ok = false;
     bool scaled = false;  // render-small: proxies are pw x ph, the real chain desc size
+    na::j2::NisScaler spatial_fallback;
     UINT pw = 0, ph = 0;  // proxy size (== desc size when not scaled)
     uint64_t frame_id = 0;
     LARGE_INTEGER last_arrival{}, last_shown{}, qpc{};
@@ -485,19 +489,24 @@ void release_slot(Chain& c, Slot& s, ID3D12CommandQueue* queue)
     c.jcv.notify_all();
 }
 
+HRESULT protect_proxy_reuse(Chain& c, ID3D12CommandQueue* game_queue, UINT index)
+{
+    if (!c.queues_bound || index >= c.proxy_reads.size()) return S_OK;
+    const UINT64 done = c.proxy_reads[index];
+    if (done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (done && c.presentation_fence->GetCompletedValue() < done) {
+        const HRESULT hr = game_queue->Wait(c.presentation_fence.Get(), done);
+        if (FAILED(hr)) { c.last_hr.store(hr); return hr; }
+    }
+    c.proxy_reads[index] = 0;
+    return S_OK;
+}
+
 HRESULT advance_proxy(Chain& c, ID3D12CommandQueue* game_queue)
 {
     const UINT next=(c.virtual_index+1)%static_cast<UINT>(c.proxies.size());
-    if(c.queues_bound&&next<c.proxy_reads.size()){
-        const UINT64 read_done=c.proxy_reads[next];
-        if(read_done==UINT64_MAX)return DXGI_ERROR_DEVICE_REMOVED;
-        if(read_done&&c.presentation_fence->GetCompletedValue()<read_done){
-            // Order only the next buffer's reuse. Other proxies remain available.
-            const HRESULT hr=game_queue->Wait(c.presentation_fence.Get(),read_done);
-            if(FAILED(hr)){c.last_hr.store(hr);return hr;}
-        }
-        c.proxy_reads[next]=0;
-    }
+    const HRESULT reuse = protect_proxy_reuse(c, game_queue, next);
+    if (FAILED(reuse)) return reuse;
     c.virtual_index=next;
     return S_OK;
 }
@@ -537,10 +546,11 @@ bool ensure_ready_locked(Chain& c)
     // The presenter's only reference on the chain object is `sc3` (exactly
     // one), which HeldReferences() reports so the Release detour can tell
     // "only NeuralAlias is left" apart from "the game still uses it".
-    if (!c.fence) {
+    if (!c.fence || !c.presentation_fence || !c.list_gen || !c.list_present || !c.queries || !c.query_readback || !c.fence_event) {
         if (FAILED(c.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&c.fence)))) return false;
         if(FAILED(c.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&c.presentation_fence)))) return false;
-        c.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!c.fence_event) c.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!c.fence_event) return false;
         for (Slot& s : c.slots) {
             if (FAILED(c.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.alloc_gen)))) return false;
             for (auto& a : s.alloc_present)
@@ -549,8 +559,11 @@ bool ensure_ready_locked(Chain& c)
         if (FAILED(c.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, c.slots[0].alloc_gen.Get(), nullptr, IID_PPV_ARGS(&c.list_gen))) ||
             FAILED(c.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, c.slots[0].alloc_present[0].Get(), nullptr, IID_PPV_ARGS(&c.list_present))))
             return false;
-        c.list_gen->Close();
-        c.list_present->Close();
+        if (FAILED(c.list_gen->Close()) || FAILED(c.list_present->Close())) {
+            c.list_gen.Reset();
+            c.list_present.Reset();
+            return false;
+        }
         D3D12_QUERY_HEAP_DESC qh{};
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         qh.Count = kQueriesPerSlot * kSlots;
@@ -588,7 +601,7 @@ bool ensure_ready_locked(Chain& c)
     }
     // Live Frame Generation: the per-slot textures exist only once it is switched on (prepared on
     // a background thread, see prepare_live); the Off path presents straight from the proxy.
-    if (g_live.load(std::memory_order_acquire)) {
+    if (g_live.load(std::memory_order_acquire) && !c.scaled) {
         if (!c.thread) {
             c.stop = false;
             c.thread = CreateThread(nullptr, 0, &present_thread, &c, 0, nullptr);
@@ -674,6 +687,7 @@ bool release_size_dependent_locked(Chain& c)
         c.cap.shots.clear(); c.cap.used = 0; c.cap.state = 0;
         set_live_text(g_cap_text, "Presented-picture capture stopped: the picture size changed.", sizeof g_cap_text);
     }
+    c.spatial_fallback.Reset();
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
@@ -884,8 +898,11 @@ void release_live_locked(Chain& c, const char* why_now = nullptr)
 // instead of blocking this thread, and nothing is counted as presented.
 HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex, D3D12_RESOURCE_STATES state,
                         ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false, uint64_t engine_frame = 0,
-                        UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr)
+                        UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
+                        const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
+                        const DXGI_PRESENT_PARAMETERS* pp = nullptr)
 {
+    if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
     if (idx >= c.desc.BufferCount) return DXGI_ERROR_INVALID_CALL;
     ComPtr<ID3D12Resource> bb_ref; // A71: held for this copy only, never across presents
@@ -927,23 +944,32 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     ID3D12CommandList* lists[] = {c.list_present.Get()};
     if(g_orig.execute) g_orig.execute(queue,1,lists); // private queue is not a game input producer
     else queue->ExecuteCommandLists(1, lists);
-    UINT pflags = no_wait ? (flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT)) : (flags & ~static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT));
+    const UINT pflags = flags | (no_wait ? static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT) : 0u);
+    const bool full_picture = !(pflags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE)) &&
+        (!pp || (!pp->DirtyRectsCount && !pp->pScrollRect));
+    if (picture && picture->swapchain)
+        na::referee::gpu::OnPresent(*picture, queue, full_picture ? bb : nullptr, g_orig.execute);
     g_real_present_caller.store(GetCurrentThreadId());
     LARGE_INTEGER called; QueryPerformanceCounter(&called);
     if (no_wait) na::latency::GeneratedPresent(engine_frame, false);
     else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
-    HRESULT hr = g_orig.present(c.sc, sync, pflags);
+    HRESULT hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
+    const bool accepted = hr == S_OK && full_picture;
+    if (picture && picture->swapchain) {
+        na::referee::gpu::PresentResult(picture->swapchain, picture->ordinal, accepted);
+        if (result) result(*picture, accepted);
+    }
     if (no_wait) na::latency::GeneratedPresent(engine_frame, true);
     else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     if (shot) {
         shot->hr = hr;
-        shot->presented = SUCCEEDED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING;
+        shot->presented = accepted;
         QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&shot->qpc));
         if (shot->copied && c.cap.fence) queue->Signal(c.cap.fence.Get(), ++c.cap.fence_value);
     }
     if (no_wait && hr == DXGI_ERROR_WAS_STILL_DRAWING) return hr; // queue full: not shown, not counted
     c.last_hr.store(hr);
-    if (FAILED(hr)) return hr;
+    if (!accepted) return hr;
     g_presents_real.fetch_add(1, std::memory_order_relaxed);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
@@ -1187,11 +1213,12 @@ DWORD WINAPI present_thread(LPVOID p)
                                               job.sync, job.flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
-                else { g_generated_shown.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr); }
+                else if (ghr == S_OK) { g_generated_shown.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr); }
             } else {
                 CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
-                                job.sync, job.flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
+                                job.sync, job.flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
+                                &job.picture, job.picture_result);
                 if (SUCCEEDED(rhr)) s.copied_mask |= 1u<<i;
             }
         }
@@ -1505,14 +1532,14 @@ ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state)
     return g_nr.hf.Get();
 }
 
-void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs)
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs, na::nr::GameFrame game_frame)
 {
     const na::settings::Settings& st = na::settings::Get();
     const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
     if (!queue || !frame || !provider || !na::nr::Requested(st) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
         dlss::NvidiaProductsHeld()) { // FSR 3.1 in use or DLSS <-> FSR 3.1 being switched: Neural Rendering counts as off
         g_nr.coverage_valid.store(false, std::memory_order_relaxed);
-        na::nr::OnPresent(queue, frame, cs); // off, not ready, or a game without our HUD-free picture: as before
+        na::nr::OnPresent(queue, frame, cs, game_frame); // off, not ready, or a game without our HUD-free picture: as before
         return;
     }
     NrSplit& g = g_nr;
@@ -1547,7 +1574,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
             return;
         }
         nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
-        na::nr::OnPresent(queue, frame, cs);
+        na::nr::OnPresent(queue, frame, cs, game_frame);
         ++g.n_whole;
         nr_split_log(g, false);
         return;
@@ -1609,7 +1636,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     const uint64_t before = na::nr::Evaluates();
-    na::nr::OnPresent(queue, g.n.Get(), cs); // PRESENT and COMMON are the same state
+    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame); // PRESENT and COMMON are the same state
     if (na::nr::Evaluates() == before) {
         // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
         // a missed frame between processed ones shows as a flicker.
@@ -1986,21 +2013,28 @@ HRESULT Present(const PresentArgs& a)
         std::lock_guard<std::mutex> lock(g_chains_m);
         c = find_chain(a.sc);
     }
-    if (!c || !a.queue) return g_orig.present ? g_orig.present(a.sc, a.sync, a.flags) : E_FAIL;
+    if (!c || !a.queue) return DXGI_ERROR_WAS_STILL_DRAWING;
     // Driver control/query must not run under the presenter chain lock.
     ComPtr<ID3D12Device> latency_device;
     DXGI_SWAP_CHAIN_DESC latency_desc{};
     if (SUCCEEDED(a.queue->GetDevice(IID_PPV_ARGS(&latency_device))) && SUCCEEDED(a.sc->GetDesc(&latency_desc)))
         na::latency::Update(latency_device.Get(), latency_desc.OutputWindow);
-    std::lock_guard<std::mutex> lock(c->m);
+    const bool nonblocking = (a.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
+    const bool inline_request = nonblocking || a.pp;
+    std::unique_lock<std::mutex> lock(c->m, std::defer_lock);
+    if (nonblocking) {
+        if (!lock.try_lock()) return DXGI_ERROR_WAS_STILL_DRAWING;
+    } else lock.lock();
+    if (inline_request) {
+        std::lock_guard<std::mutex> jobs(c->jm);
+        if (c->backlog) return DXGI_ERROR_WAS_STILL_DRAWING;
+    }
     g_presents_game.fetch_add(1, std::memory_order_relaxed);
     if (!c->queue) c->queue = a.queue;
     if (!ensure_ready_locked(*c)) {
-        set_reason("Presenter could not set up on the graphics card; frames pass through untouched.");
-        // Without our resources the game's picture is in a proxy nobody presents.
-        // Best effort: nothing else we can do than forward (screen stays black
-        // until the next resize succeeds).
-        return g_orig.present(a.sc, a.sync, a.flags);
+        set_reason("Presenter could not prepare the current game picture; retrying on the next frame.");
+        const HRESULT removed = c->device ? c->device->GetDeviceRemovedReason() : S_OK;
+        return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
     }
     const auto engine_frame = na::tlou1::TimingRenderFrame();
     g_requested_sync.store(a.sync); g_requested_flags.store(a.flags);
@@ -2035,8 +2069,13 @@ HRESULT Present(const PresentArgs& a)
     ID3D12Resource* src = c->proxies[source_index].Get();
     // Whatever way this Present ends, a HUD-free picture Neural Rendering took for this frame is not used by a later one.
     struct ForgetHudFree { ~ForgetHudFree() { std::lock_guard<std::mutex> l(g_nr.m); g_nr.taken = false; g_nr.frame = nullptr; g_nr.hf.Reset(); } } forget_hudfree;
-    if (a.frame) a.frame(a.queue, src, a.user); // NR / motion / capture on the finished frame
-    else if (!c->scaled) NeuralRendering(a.queue, src, a.color_space); // a DX11 proxy chain: the same Neural Rendering step as on DX12
+    if (c->scaled) {
+        if (a.reduced_input) a.reduced_input(a.queue, src, a.user);
+    } else if (a.frame) a.frame(a.queue, src, a.user);
+    else {
+        const auto source = a.picture.native11 && a.picture.owns_temporal_inputs ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::External;
+        NeuralRendering(a.queue, src, a.color_space, {source, a.picture.ordinal});
+    }
     // The menu belongs to this game's frame. Composite before copying to the
     // owned presentation slot; the worker never touches ImGui or its lifetime.
     // Render-small: the menu draws on the native picture after the upscale instead.
@@ -2052,9 +2091,10 @@ HRESULT Present(const PresentArgs& a)
         bool slot_free;
         {
             std::unique_lock<std::mutex> jl(c->jm);
-            slot_free = c->jcv.wait_for(jl, std::chrono::milliseconds(1000), [&] { return !s.owned.load(std::memory_order_acquire); });
+            slot_free = c->jcv.wait_for(jl, std::chrono::milliseconds(nonblocking ? 0 : 1000),
+                                         [&] { return !s.owned.load(std::memory_order_acquire); });
         }
-        if (slot_free) slot_free = wait_presentation(*c, s.free_fence.load(std::memory_order_acquire), 1000);
+        if (slot_free) slot_free = wait_presentation(*c, s.free_fence.load(std::memory_order_acquire), nonblocking ? 0 : 1000);
         QueryPerformanceCounter(&b1);
         c->last_blocked_ms += 1000.f * static_cast<float>(b1.QuadPart - b0.QuadPart) / static_cast<float>(c->qpc.QuadPart);
         if (!slot_free) {
@@ -2068,7 +2108,7 @@ HRESULT Present(const PresentArgs& a)
     }
     s.owned.store(true, std::memory_order_release);
     read_timing_locked(*c, s, si);
-    const bool live = g_live.load(std::memory_order_acquire);
+    const bool live = g_live.load(std::memory_order_acquire) && !c->scaled;
     if (live && s.off_timed) { // the Off path's copy that last used this slot has completed (free fence above)
         s.off_timed = false;
         UINT64 st[2]{}, freq = 0;
@@ -2204,7 +2244,7 @@ HRESULT Present(const PresentArgs& a)
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
     }
-    bool want_fg = !c->external_owner && c->uav_ok && !a.menu_open && fg_on;
+    bool want_fg = !inline_request && !c->external_owner && c->uav_ok && !a.menu_open && fg_on;
     // A73: say WHY nothing is generated right now instead of leaving the last
     // message standing (session 13: "starting" stayed on screen because the
     // menu that showed it also pauses generation).
@@ -2213,7 +2253,7 @@ HRESULT Present(const PresentArgs& a)
         else fg::NotePaused("Frame Generation is paused while this menu is open; it resumes the moment you close it (Home).");
         if (live && a.menu_open) g_skip_menu.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!c->worker_owner && !want_fg && backlog_now == 0 && !c->scaled) {
+    if ((inline_request || !c->worker_owner) && !want_fg && backlog_now == 0 && !c->scaled) {
         if (live) g_live_inline.fetch_add(1, std::memory_order_relaxed);
         // A62 fast path (nothing to generate, thread idle): present straight
         // from the game's proxy, one copy, no intermediate texture: the old
@@ -2227,14 +2267,14 @@ HRESULT Present(const PresentArgs& a)
         if(render_done==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         if(c->queues_bound) { const HRESULT whr=pq->Wait(c->fence.Get(),render_done); if(FAILED(whr)) return whr; }
         HRESULT hr = present_texture(*c, pq, src, D3D12_RESOURCE_STATE_PRESENT, s.alloc_present[0].Get(), a.sync, a.flags, false, engine_frame,
-                                     UINT_MAX, live && c->off_queries ? static_cast<int>(si) : -1);
+                                     UINT_MAX, live && c->off_queries ? static_cast<int>(si) : -1, nullptr,
+                                     &a.picture, a.picture_result, a.pp);
         if (live && c->off_queries) s.off_timed = true;
         release_slot(*c, s, pq);
         if(c->queues_bound&&source_index<c->proxy_reads.size())
             c->proxy_reads[source_index]=s.free_fence.load(std::memory_order_acquire);
-        const HRESULT reuse=advance_proxy(*c,a.queue);
-        if(FAILED(reuse)&&SUCCEEDED(hr))hr=reuse;
-        return hr;
+        const HRESULT reuse = hr == S_OK ? advance_proxy(*c, a.queue) : protect_proxy_reuse(*c, a.queue, source_index);
+        return FAILED(reuse) ? reuse : hr;
     }
     if (live) g_live_worker.fetch_add(1, std::memory_order_relaxed);
     if (const uint32_t want = g_cap_request.exchange(0, std::memory_order_acq_rel)) {
@@ -2291,20 +2331,52 @@ HRESULT Present(const PresentArgs& a)
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));
         if (upscaled) {
             g_upscaled.fetch_add(1, std::memory_order_relaxed);
+            if (a.frame) a.frame(a.queue, s.real_copy.Get(), a.user);
             if (a.menu) a.menu(a.sc, a.queue, s.real_copy.Get(), a.user);
         } else {
-            g_upscale_failed.fetch_add(1, std::memory_order_relaxed); // the slot shows its previous picture
+            g_upscale_failed.fetch_add(1, std::memory_order_relaxed);
+            want_fg = false;
         }
     }
-    // Copy the finished frame into our texture; then generate.
-    s.alloc_gen->Reset();
-    c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
-    c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot);
-    if (c->scaled) {
-        if (upscaled) {
-            D3D12_RESOURCE_BARRIER back = transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            c->list_gen->ResourceBarrier(1, &back);
+    // A failed upscale must never enqueue the previous contents of this slot.
+    const auto abandon_slot = [&](HRESULT failure) {
+        const auto render_done = signal_progress(*c, a.queue);
+        auto pq = display_queue(*c);
+        if (render_done == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+        if (c->queues_bound) {
+            const HRESULT wait = pq->Wait(c->fence.Get(), render_done);
+            if (FAILED(wait)) return wait;
         }
+        release_slot(*c, s, pq);
+        return failure;
+    };
+    HRESULT recorded = s.alloc_gen->Reset();
+    if (SUCCEEDED(recorded)) recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
+    if (FAILED(recorded)) return abandon_slot(recorded);
+    c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot);
+    if (c->scaled && upscaled) {
+        const auto back = transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        c->list_gen->ResourceBarrier(1, &back);
+    } else if (c->scaled && (c->pw != c->desc.BufferDesc.Width || c->ph != c->desc.BufferDesc.Height)) {
+        using namespace na::j2;
+        auto* out = s.real_copy.Get();
+        const auto format = c->desc.BufferDesc.Format;
+        const D3D12_RESOURCE_BARRIER read[] = {
+            transition(src, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        };
+        c->list_gen->ResourceBarrier(2, read);
+        if (!c->spatial_fallback.Dispatch(c->device.Get(), c->list_gen.Get(), src, format, c->pw, c->ph, out, format,
+                                          c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, a.hdr, 0.f, si)) {
+            recorded = c->list_gen->Close(); // unsubmitted: the real picture is still in the proxy
+            return abandon_slot(FAILED(recorded) ? recorded : DXGI_ERROR_WAS_STILL_DRAWING);
+        }
+        const D3D12_RESOURCE_BARRIER restore[] = {
+            transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT)
+        };
+        c->list_gen->ResourceBarrier(2, restore);
+        want_fg = false;
     } else {
         D3D12_RESOURCE_BARRIER pre[2] = {transition(src, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                          transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)};
@@ -2546,7 +2618,8 @@ HRESULT Present(const PresentArgs& a)
         c->list_gen->ResolveQueryData(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery, 4, c->query_readback.Get(),
                                       (si * kQueriesPerSlot + kLiveQuery) * sizeof(UINT64));
     }
-    c->list_gen->Close();
+    recorded = c->list_gen->Close();
+    if (FAILED(recorded)) return abandon_slot(recorded);
     if (live) { // this slot's HUD-free picture is the next frame's older one (only when it was made this frame)
         c->steady_prev_id = s.hudfree_used ? c->frame_id : UINT64_MAX;
         c->steady_prev_epoch = g_hud_epoch.load(std::memory_order_relaxed);
@@ -2561,6 +2634,19 @@ HRESULT Present(const PresentArgs& a)
     s.gen_fence.store(gen_value, std::memory_order_release);
     if (gen_value == UINT64_MAX) return c->last_hr.load();
     c->frame_id++;
+    if (inline_request) {
+        auto pq = display_queue(*c);
+        if (c->queues_bound) {
+            const HRESULT wait = pq->Wait(c->fence.Get(), gen_value);
+            if (FAILED(wait)) return wait;
+        }
+        const HRESULT hr = present_texture(*c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           s.alloc_present[0].Get(), a.sync, a.flags, false, engine_frame,
+                                           UINT_MAX, -1, nullptr, &a.picture, a.picture_result, a.pp);
+        release_slot(*c, s, pq);
+        if (hr != S_OK) return hr;
+        return advance_proxy(*c, a.queue);
+    }
     const HRESULT reuse=advance_proxy(*c,a.queue);
 
     // Keep one owner even for menu frames, a runtime veto, or FG being turned
@@ -2578,6 +2664,8 @@ HRESULT Present(const PresentArgs& a)
     job.frame_ms = c->frame_ms > 0 ? c->frame_ms : 16.7f;
     job.queue = a.queue;
     job.frame_id = c->frame_id - 1; // incremented above
+    job.picture = a.picture;
+    job.picture_result = a.picture_result;
     {
         std::unique_lock<std::mutex> jl(c->jm);
         LARGE_INTEGER b0, b1;
@@ -2598,7 +2686,7 @@ HRESULT Present(const PresentArgs& a)
         ++c->backlog;
     }
     c->jcv.notify_all();
-    return FAILED(reuse)?reuse:c->last_hr.load();
+    return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff
 }
 
 Stats GetStats()

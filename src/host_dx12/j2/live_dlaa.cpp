@@ -6167,6 +6167,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         nin.mv_low_res = e.mv_display_res ? 0u : 1u;
         nin.depth_inverted = e.depth_inverted ? 1u : 0u;
         nin.reset = e.reset ? 1u : 0u;
+        nin.frame = {na::nr::FrameSource::Dx12, g.frame};
         na::nr::OnEvaluate(l, nin);
     }
     {   // Cort saw a flash of colour bars at a switch to Performance (f98ae48c) and the log held nothing
@@ -8949,7 +8950,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     g_small.hud_ticket[si]=layer.route_ticket;
     if (g_small.owned) na::gpu::Collect();
     g_small.owned_recording=false;
-    if(na::gpu::Enabled()){
+    // The native submit path publishes the guide alongside this evaluation.
+    const bool record_nr = !probe_replay && na::nr::WantsInputs();
+    if (na::gpu::Enabled() && !record_nr) {
         if(!g_small.owned)g_small.owned=std::make_shared<na::gpu::Recording>();
         g_small.owned_recording=g_small.owned->Open(g_small.device.Get(),queue);
     }
@@ -9195,7 +9198,22 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             auto grade=na::donut::ScenePass().Prepare(g_small.device.Get(),queue,di,grade_options);
             if(grade&&grade->Record(l)){g_small.grade[si]=grade;e.color=grade->Color();}
         }
-        dlss = na::dlss::Evaluate(l, e);
+        dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        if (dlss && record_nr) {
+            na::nr::EvalInputs guides{};
+            guides.depth = e.depth;
+            guides.motion = e.motion;
+            guides.render_w = e.render_w;
+            guides.render_h = e.render_h;
+            guides.out_w = e.out_w;
+            guides.out_h = e.out_h;
+            guides.mv_scale_x = e.mv_scale_x;
+            guides.mv_scale_y = e.mv_scale_y;
+            guides.depth_inverted = e.depth_inverted ? 1u : 0u;
+            guides.reset = evaluation_reset ? 1u : 0u;
+            guides.frame = {na::nr::FrameSource::Dx12, d.frame};
+            na::nr::OnEvaluate(l, guides);
+        }
         if (small_shifted) { add(b, g_small.jshift.Get(), NPSR, UAV); flush(l, b); }
         // Debug view (Cort 2026-11-04: the views showed nothing in render-small, where DLSS runs
         // here and the in-frame path that drew them no longer evaluates): replace the picture with
@@ -10268,6 +10286,7 @@ void OnPresent(ID3D12CommandQueue* queue, na::referee::gpu::Presentation* receip
             o.executed = g.submitted_frame == g.frame;
             if (receipt) {
                 receipt->ordinal = g.frame;
+                receipt->owns_temporal_inputs = g.enabled.load(std::memory_order_relaxed);
                 receipt->eligible = o.scene;
                 // Upload buffers may be reused with an earlier matrix patch, even after jitter stops.
                 receipt->jittered = (g.jit.applied && g.jit.valid && g.jit.frame == g.frame) ||
@@ -11098,6 +11117,14 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (g_live_hud.cover_drop) return kCoverDropped;
     g_live_hud.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     auto& split = g_live_hud.split;
+    const auto measurement = split.ObserveMeasurement(g_live_hud.presents, total_px && frames);
+    if (measurement == SplitSearch::Measurement::Lost)
+        na::eventlog::Emit("hud_split", "api=dx12 coverage measurements stopped; showing real pictures and retaining the copy point");
+    if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
+    if (measurement == SplitSearch::Measurement::Resumed) {
+        na::eventlog::Emit("hud_split", "api=dx12 coverage measurements resumed");
+        if (split.state == SplitSearch::State::Settled) g_live_hud.cover.clean_needed = 2;
+    }
     if (split.state == SplitSearch::State::Trying) {
         bool decided = false;
         const uint32_t tried = split.skip;
@@ -11120,7 +11147,7 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     }
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames))
         return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
-    if (split.HasLaterCopy() && g_live_hud.researches < 2) {
+    if (split.HasOtherCopy() && g_live_hud.researches < 2) {
         ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);

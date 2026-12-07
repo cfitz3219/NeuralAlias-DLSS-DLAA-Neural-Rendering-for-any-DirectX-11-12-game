@@ -1602,6 +1602,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         ni.mv_low_res = 1;
         ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
         ni.reset = eval.reset ? 1u : 0u;
+        ni.frame = {nr::FrameSource::Dx11, frame.frame};
         nr::OnEvaluate(list, ni);
     }
     uint32_t capture_token = 0;
@@ -1959,7 +1960,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 } // namespace
 
 void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
-                    const native11::PresentReceipt& receipt, PresentPicture picture)
+                    const native11::PresentReceipt& receipt, PresentPicture picture, bool presenter_owned)
 {
     const bool game_picture = picture == PresentPicture::Game;
     if (game_picture) {
@@ -1968,7 +1969,7 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     }
     const bool eval = game_picture && evaluation_capture_pending.exchange(false, std::memory_order_acq_rel);
     const bool burst = !game_picture && capture::Pending();
-    if (!eval && !burst && !(game_picture && settings::Get().referee_enabled.load(std::memory_order_relaxed))) return;
+    if (!eval && !burst && !(game_picture && !presenter_owned && settings::Get().referee_enabled.load(std::memory_order_relaxed))) return;
     struct PresentCopy {
         SharedTexture image;
         SharedFences fences;
@@ -1979,7 +1980,9 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     static auto* state = new std::unique_ptr<PresentCopy>;
     referee::gpu::Presentation frame{receipt.ordinal, swap, receipt.EligibleForDlaa(), receipt.submitted, true};
     frame.await_result = true;
-    const bool witness = game_picture && referee::gpu::NeedsScreen(frame);
+    frame.presenter_owned = presenter_owned;
+    const bool referee = game_picture && !presenter_owned;
+    const bool witness = referee && referee::gpu::NeedsScreen(frame);
     ComPtr<ID3D12CommandQueue> evaluation_queue;
     if (witness || eval || burst) {
         // The inputs, copies and witness reduction must use the same queue.
@@ -1994,9 +1997,9 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     auto* queue = evaluation_queue ? evaluation_queue.Get() : fallback_queue;
     const auto execute = [](ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists) { q->ExecuteCommandLists(n, lists); };
     if (eval) capture::j2::OnFrameClosed(receipt.ordinal, 0);
-    const auto complete = [queue, eval, game_picture, burst, frame, execute](ID3D12Resource* image) {
+    const auto complete = [queue, eval, referee, burst, frame, execute](ID3D12Resource* image) {
         if (eval) capture::j2::OnPresent(queue, image, execute, frame);
-        else if (game_picture) referee::gpu::OnPresent(frame, queue, image, execute);
+        else if (referee) referee::gpu::OnPresent(frame, queue, image, execute);
         if (burst && image) {
             char note[256]{};
             FormatStatus(note, sizeof note);
