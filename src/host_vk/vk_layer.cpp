@@ -545,6 +545,8 @@ struct Reflex {
     uint64_t frame = 0;           // the newest frame started (ids only ever increase)
     bool open = false;            // its start markers were sent
     uint64_t presents = 0, sleeps = 0, sleep_errors = 0, late = 0, last_report = 0;
+    uint32_t late_in_a_row = 0;
+    bool wait_broken = false;     // the driver's wait kept running out: Reflex timing stopped for this run
     uint64_t mode_frames[3] = {0, 0, 0};
     double mode_sum_ms[3] = {0, 0, 0};
     int timing = 0;               // 0 none, 1 the game's own, 2 NeuralAlias at Present
@@ -3007,6 +3009,7 @@ void ReflexChoose(Reflex& rx)
     else if (rx.game_calls.load()) { rx.timing = 1; rx.why = "The game has its own Reflex; NeuralAlias only sets its mode."; }
     else if (rx.by_game) { rx.timing = 0; rx.why = "The game prepared its own Reflex but has not used it yet."; }
     else if (!rx.timeline || !rx.wait || !rx.sem) { rx.timing = 0; rx.why = "This game's Vulkan set-up has no timeline semaphores, which the driver's wait needs."; }
+    else if (rx.wait_broken) { rx.timing = 0; rx.why = "The driver's wait did not answer in this game, so Reflex was stopped for this run."; }
     else if (!rx.chain) { rx.timing = 0; rx.why = "Waiting for the game's first picture."; }
     else { rx.timing = 2; rx.why = "Timed by NeuralAlias at the game's Present."; }
     if (rx.logged != rx.why) {
@@ -3080,26 +3083,36 @@ void ReflexPresentEnd(DeviceData& dd, VkSwapchainKHR chain)
     if (rx.timing != 2 || chain != rx.chain) return;
     if (rx.open) ReflexMark(dd, chain, rx.frame, VK_LATENCY_MARKER_PRESENT_END_NV);
     rx.open = false;
-    VkLatencySleepInfoNV si{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
-    si.signalSemaphore = rx.sem;
-    si.value = ++rx.value;
-    const VkSemaphore sem = rx.sem;
-    const uint64_t value = rx.value;
-    const VkResult asked = rx.sleep(dd.device, chain, &si);
-    ++rx.sleeps;
-    l.unlock(); // the wait itself is not held under the lock
-    VkResult waited = VK_SUCCESS;
-    if (asked == VK_SUCCESS) {
-        VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
-        wi.semaphoreCount = 1;
-        wi.pSemaphores = &sem;
-        wi.pValues = &value;
-        waited = rx.wait(dd.device, &wi, 100000000ull); // never longer than a tenth of a second, whatever the driver does
-    }
-    l.lock();
-    if (asked != VK_SUCCESS || waited != VK_SUCCESS) {
-        if (waited == VK_TIMEOUT) ++rx.late;
-        if (++rx.sleep_errors <= 3) Log("reflex: the driver's wait did not finish normally (asked %d, waited %d); the game carries on", static_cast<int>(asked), static_cast<int>(waited));
+    // With the switch Off there is nothing to wait for: the markers alone keep the driver measuring.
+    if (rx.applied > 0) {
+        VkLatencySleepInfoNV si{VK_STRUCTURE_TYPE_LATENCY_SLEEP_INFO_NV};
+        si.signalSemaphore = rx.sem;
+        si.value = ++rx.value;
+        const VkSemaphore sem = rx.sem;
+        const uint64_t value = rx.value;
+        const VkResult asked = rx.sleep(dd.device, chain, &si);
+        ++rx.sleeps;
+        l.unlock(); // the wait itself is not held under the lock
+        VkResult waited = VK_SUCCESS;
+        if (asked == VK_SUCCESS) {
+            VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &sem;
+            wi.pValues = &value;
+            waited = rx.wait(dd.device, &wi, 100000000ull); // never longer than a tenth of a second, whatever the driver does
+        }
+        l.lock();
+        if (asked != VK_SUCCESS || waited != VK_SUCCESS) {
+            if (waited == VK_TIMEOUT) ++rx.late;
+            if (++rx.sleep_errors <= 3) Log("reflex: the driver's wait did not finish normally (asked %d, waited %d); the game carries on", static_cast<int>(asked), static_cast<int>(waited));
+            // Three in a row: this is not a slow frame, the wait does not work here. Stop, so the game is not held back.
+            if (++rx.late_in_a_row >= 3) {
+                rx.wait_broken = true;
+                rx.open = false;
+                ReflexChoose(rx);
+                return;
+            }
+        } else rx.late_in_a_row = 0;
     }
     if (chain != rx.chain) return;
     rx.open = true;
