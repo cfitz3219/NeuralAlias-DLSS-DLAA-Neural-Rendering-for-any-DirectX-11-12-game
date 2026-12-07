@@ -9,6 +9,7 @@
 @font-face{font-family:Poise;src:url(fonts/Poise-Medium.woff2) format('woff2');font-weight:500 700;font-display:block}
 
 @property --ah{syntax:'<number>';inherits:true;initial-value:356}
+@property --install-fill{syntax:'<percentage>';inherits:true;initial-value:0%}
 :root{color-scheme:dark;--display:Poise,"Jost","Century Gothic","Segoe UI",sans-serif;--body:Poise,"Jost","Segoe UI",system-ui,sans-serif}
 html,body{margin:0;height:100%;overflow:hidden;background:#12070a;user-select:none;-webkit-user-select:none}
 body{font:400 17px/1.5 var(--body);color:#f4ece6}
@@ -183,12 +184,12 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .acts.c{justify-content:center}
 #view-inst{display:grid;place-items:center}
 .inst{display:flex;gap:56px;align-items:center;justify-content:center;width:860px;max-width:92%;padding-bottom:24px}
-.mini{position:relative;width:214px;height:304px;border-radius:12px;overflow:hidden;flex:none;box-shadow:0 0 0 2px var(--accent-hi),0 0 40px var(--glow),0 24px 44px rgba(0,0,0,.55)}
+.mini{position:relative;width:214px;height:304px;border-radius:12px;overflow:hidden;flex:none;box-shadow:0 0 0 2px var(--accent-hi),0 0 40px var(--glow),0 24px 44px rgba(0,0,0,.55);transition:--install-fill 3.6s cubic-bezier(.18,.58,.37,1)}
+.inst.complete .mini{transition:--install-fill .95s cubic-bezier(.3,.32,.42,1)}
+.inst.failed .mini{transition:none}
 .mini svg{position:absolute;inset:0;width:100%;height:100%}
 .instr{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:16px}
 .instr h2{font:300 32px/1.2 var(--display);letter-spacing:.03em;margin:0}
-.pbar{height:8px;border-radius:999px;background:hsla(var(--ah),40%,4%,.6);overflow:hidden}
-.pbar i{display:block;height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent-hi));box-shadow:0 0 12px var(--glow);transition:width .9s cubic-bezier(.3,.6,.3,1)}
 .steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
 .steps li{font-size:17.5px;display:flex;gap:10px;align-items:center;color:var(--dim);transition:color .3s}
 .steps li i{width:18px;height:18px;border-radius:50%;border:1.5px solid currentColor;flex:none;display:grid;place-items:center;transition:background .3s,border-color .3s}
@@ -211,7 +212,6 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .note b{font:400 19px/1.3 var(--display);color:var(--ink)}
 .note span{font-size:16px;color:var(--muted)}
 .note.bad{background:rgba(227,158,143,.10);border-color:rgba(227,158,143,.45)}
-.inst.out .pbar i,.inst.failed .pbar i{background:var(--coral-line);box-shadow:none}
 .inst.out .steps li.done i{background:var(--coral-line)}
 .inst.out .steps li.now i{border-color:var(--coral-line)}
 .inst.out .aa,.inst.failed .aa{display:none}
@@ -260,16 +260,16 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .win.opening .stg{animation:stg .55s cubic-bezier(.33,1,.68,1) both}
 @keyframes stg{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .win.opening .s0{animation-delay:.10s}.win.opening .s1{animation-delay:.18s}.win.opening .s2{animation-delay:.26s}.win.opening .s3{animation-delay:.34s}.win.opening .s4{animation-delay:.42s}
-@media (prefers-reduced-motion:reduce){.win.opening .stg{animation:none!important}.win,.azhl,.view{transition:none!important}}
+@media (prefers-reduced-motion:reduce){.win.opening .stg{animation:none!important}.win,.azhl,.view,.mini{transition:none!important}}
 
 /* ---- refinements (Cort 2026-12-07): the cover fills as it installs; the warning is always there ---- */
 .mini .grey,.mini .fillimg{position:absolute;inset:0;width:100%;height:100%}
 .mini .grey svg,.mini .grey img,.mini .fillimg svg,.mini .fillimg img{position:absolute;inset:0;width:100%;height:100%}
 .mini .grey{filter:grayscale(1) brightness(.42) contrast(1.05)}
-.mini .fillimg{clip-path:inset(100% 0 0 0)}
-.mini .fline{position:absolute;left:0;right:0;top:100%;height:2px;background:linear-gradient(90deg,transparent,#fff 18%,#fff 82%,transparent);box-shadow:0 0 18px 3px hsla(var(--ah),90%,72%,.9)}
-#view-inst .pbar{display:none}
-.artbd{position:absolute;inset:-90px;background-size:cover;background-position:center 28%;filter:blur(60px) saturate(1.9) brightness(.6);transform:scale(1.12)}
+.mini .fillimg{clip-path:inset(calc(100% - var(--install-fill)) 0 0 0)}
+.mini .fline{position:absolute;left:0;right:0;top:calc(100% - var(--install-fill));height:2px;background:linear-gradient(90deg,transparent,#fff 18%,#fff 82%,transparent);box-shadow:0 0 18px 3px hsla(var(--ah),90%,72%,.9)}
+.artbd{position:absolute;inset:-90px;isolation:isolate;filter:blur(60px) saturate(1.9) brightness(.6);transform:scale(1.12)}
+.artbd img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:center 28%;opacity:0;mix-blend-mode:plus-lighter}
 .arttint{position:absolute;inset:0;background:hsl(var(--ah) 70% 30%);mix-blend-mode:soft-light;opacity:.75}
 .bd::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse 80% 75% at 50% 46%,transparent 0%,hsla(var(--ah),50%,4%,.55) 100%),linear-gradient(180deg,hsla(var(--ah),50%,4%,.6) 0%,transparent 16%,transparent 78%,hsla(var(--ah),50%,4%,.72) 100%)}
 .bd canvas{position:relative;opacity:.16}
