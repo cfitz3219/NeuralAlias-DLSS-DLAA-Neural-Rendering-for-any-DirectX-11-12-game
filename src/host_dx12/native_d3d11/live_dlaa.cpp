@@ -1533,7 +1533,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 dlss::WarmLevels(q, p);
             }
         }
-        evaluated = dlss::Evaluate(list, eval);
+        bool actual_reset = false;
+        evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        if (evaluated) eval.reset = actual_reset;
         fold_cpu_show = now_ms() - t_show;
     }
     {   // A superseded view can retire after recording the replacement.
@@ -1587,23 +1589,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
     }
-    if (evaluated && nr::WantsInputs()) {
-        // Neural Rendering, as on the DX12 route (API parity): this frame's depth and motion, copied on this
-        // list of our own D3D12 device and published when it is submitted (the hooked ExecuteCommandLists).
-        nr::EvalInputs ni{};
-        ni.depth = eval.depth;
-        ni.motion = eval.motion;
-        ni.render_w = eval.render_w;
-        ni.render_h = eval.render_h;
-        ni.out_w = eval.out_w;
-        ni.out_h = eval.out_h;
-        ni.mv_scale_x = eval.mv_scale_x;
-        ni.mv_scale_y = eval.mv_scale_y;
-        ni.mv_low_res = 1;
-        ni.depth_inverted = eval.depth_inverted ? 1u : 0u;
-        ni.reset = eval.reset ? 1u : 0u;
-        nr::OnEvaluate(list, ni);
-    }
+    if (evaluated && nr::WantsInputs())
+        nr::RecordGameInputs(list, eval, {nr::FrameSource::Dx11, frame.frame});
     uint32_t capture_token = 0;
     const bool capture_armed = evaluated && capture::j2::Armed();
     if (evaluated && !capture_armed && capture::j2::RefereeWanted()) {

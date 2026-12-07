@@ -462,6 +462,32 @@ struct SplitSearch {
         return Step::Hold;
     }
 };
+// A changed scene selection must persist over consecutive observations before an old
+// HUD search can be discarded. A rotating map, a missing frame, or a single bad
+// coverage sample cannot replenish the retry budget for the same scene.
+struct HudSceneSelection {
+    uint64_t stable = 0, candidate = 0;
+    unsigned consecutive = 0;
+    bool Changed(uint64_t selection)
+    {
+        if (!selection || selection == stable) {
+            candidate = 0;
+            consecutive = 0;
+            return false;
+        }
+        if (selection != candidate) {
+            candidate = selection;
+            consecutive = 0;
+        }
+        if (++consecutive < 3) return false;
+        const bool changed = stable != 0;
+        stable = selection;
+        candidate = 0;
+        consecutive = 0;
+        return changed;
+    }
+};
+
 // The copy inside a streak of interface-like draws: before the draw whose index in the streak equals `skip`.
 struct StreakCopy {
     uint32_t seen = 0;

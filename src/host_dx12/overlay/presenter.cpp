@@ -1505,14 +1505,14 @@ ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state)
     return g_nr.hf.Get();
 }
 
-void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs)
+void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLOR_SPACE_TYPE cs, na::nr::GameFrame game_frame)
 {
     const na::settings::Settings& st = na::settings::Get();
     const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
     if (!queue || !frame || !provider || !na::nr::Requested(st) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
         dlss::NvidiaProductsHeld()) { // FSR 3.1 in use or DLSS <-> FSR 3.1 being switched: Neural Rendering counts as off
         g_nr.coverage_valid.store(false, std::memory_order_relaxed);
-        na::nr::OnPresent(queue, frame, cs); // off, not ready, or a game without our HUD-free picture: as before
+        na::nr::OnPresent(queue, frame, cs, game_frame); // off, not ready, or a game without our HUD-free picture: as before
         return;
     }
     NrSplit& g = g_nr;
@@ -1547,7 +1547,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
             return;
         }
         nr_scope(g, 1, "Neural Rendering works on the whole picture, interface included", cannot);
-        na::nr::OnPresent(queue, frame, cs);
+        na::nr::OnPresent(queue, frame, cs, game_frame);
         ++g.n_whole;
         nr_split_log(g, false);
         return;
@@ -1609,7 +1609,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     if (!nr_split_submit(g, queue)) { nr_hold_split(g, "The working command buffer could not be submitted."); return; }
     const uint64_t before = na::nr::Evaluates();
-    na::nr::OnPresent(queue, g.n.Get(), cs); // PRESENT and COMMON are the same state
+    na::nr::OnPresent(queue, g.n.Get(), cs, game_frame, true); // PRESENT and COMMON are the same state
     if (na::nr::Evaluates() == before) {
         // Not this frame: the picture stays as the game drew it. Counted with Neural Rendering's own reason, because
         // a missed frame between processed ones shows as a flicker.

@@ -99,6 +99,8 @@ struct State {
     UINT64 fence_next = 1;
     bool signal_failed = false, reset_pending = true;
     uint64_t last_evaluate_tick = 0, setting_signature = 0;
+    GameFrame last_evaluated_frame{};
+    bool last_hud_free = false;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso_hdr_to_sdr, pso_sdr_to_hdr, pso_up_depth, pso_up_motion;
     ComPtr<ID3D12DescriptorHeap> heap; // shader-visible, 4 tables x 4 slots x ring
@@ -614,6 +616,24 @@ void record_depth_to_r32_locked(ID3D12GraphicsCommandList* list, ID3D12Resource*
     list->ResourceBarrier(2, done);
 }
 
+void RecordGameInputs(ID3D12GraphicsCommandList* list, const dlss::EvalDesc& e, GameFrame frame)
+{
+    EvalInputs in{};
+    in.depth = e.depth;
+    in.motion = e.motion;
+    in.render_w = e.render_w;
+    in.render_h = e.render_h;
+    in.out_w = e.out_w;
+    in.out_h = e.out_h;
+    in.mv_scale_x = e.mv_scale_x;
+    in.mv_scale_y = e.mv_scale_y;
+    in.mv_low_res = !e.mv_display_res;
+    in.depth_inverted = e.depth_inverted;
+    in.reset = e.reset;
+    in.frame = frame;
+    OnEvaluate(list, in);
+}
+
 void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
 {
     if (!list || !in.depth || !in.motion) return;
@@ -830,7 +850,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
 }
 
-void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space)
+void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space, GameFrame game_frame, bool hud_free)
 {
     native::Maintain();
     if(queue){ComPtr<ID3D12Device> device;if(SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && slconsumer::OwnsDevice(device.Get()))return;}
@@ -886,16 +906,19 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     // A native FG queue may release the producer only AFTER original Present.
     // Queue::Wait here would put that release behind our own wait and deadlock.
     // Keep the snapshot pending and return so the game can make progress.
-    PendingInputs* completed_input = nullptr;
+    PendingInputs* newest = nullptr;
     for (auto& p : g.pending) {
+        if (p.in.frame.source != game_frame.source ||
+            (game_frame.source != FrameSource::External && p.in.frame.ordinal != game_frame.ordinal)) continue;
         if (!p.list && p.serial > g.last_consumed_input && p.fence &&
-            (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted) &&
-            (!completed_input || p.serial > completed_input->serial)) completed_input = &p;
+            (!newest || p.serial > newest->serial)) newest = &p;
     }
-    if (!completed_input) {
+    if (!newest || (newest->queue.Get() != queue && newest->fence->GetCompletedValue() < newest->submitted)) {
         g.skipped.fetch_add(1, std::memory_order_relaxed);
+        if (!newest) g.missing_inputs.fetch_add(1, std::memory_order_relaxed);
         if (GetTickCount64() - g.last_evaluate_tick >= 500) g.active.store(0);
-        if (!g.active.load()) set_reason("Neural Rendering is waiting for completed game inputs.");
+        if (!g.active.load()) set_reason(newest ? "Neural Rendering is waiting for completed game inputs." :
+                                                  "Neural Rendering is waiting for the displayed frame's depth and motion.");
         return;
     }
     if (g.output_queue && g.output_queue.Get() != queue && g.fence->GetCompletedValue() < g.fence_next - 1) {
@@ -903,13 +926,14 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         set_reason("Neural Rendering is waiting for its previous picture queue.");
         return;
     }
-    g.ready = completed_input;
+    g.ready = newest;
     g.last_in = g.ready->in;
     g.depth_copy = g.ready->depth; g.motion_copy = g.ready->motion;
     g.in_w = g.ready->valid_w; g.in_h = g.ready->valid_h;
     g.motion_format = g.ready->motion->GetDesc().Format;
     g.last_consumed_input = g.ready->serial;
     g.inputs_fresh = g.input_value > g.last_consumed_input;
+    if (g.last_hud_free != hud_free) g.reset_pending = true;
     const uint64_t signature = look.Signature();
     if (signature != g.setting_signature || GetTickCount64() - g.last_evaluate_tick > 250) g.reset_pending = true;
     g.setting_signature = signature;
@@ -920,6 +944,16 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     }
     D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
     uint32_t w = static_cast<uint32_t>(bb.Width), h = bb.Height;
+    if (g.last_in.frame.source != FrameSource::External) {
+        if (g.last_in.out_w != w || g.last_in.out_h != h) {
+            g.reset_pending = true;
+            g.skipped.fetch_add(1);
+            set_reason("Neural Rendering is waiting for inputs matching the displayed size.");
+            return;
+        }
+        if (g.last_evaluated_frame.source != game_frame.source ||
+            game_frame.ordinal != g.last_evaluated_frame.ordinal + 1) g.reset_pending = true;
+    }
     if (w < g.in_w || h < g.in_h) {
         g.reset_pending = true;
         set_reason("Neural Rendering is waiting: the drawing size is larger than the screen.");
@@ -1151,6 +1185,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.feature_pending = 0; // executes before the next frame's evaluate on the same queue
         set_reason("Neural Rendering is starting.");
     } else {
+        g.last_evaluated_frame = g.last_in.frame;
+        g.last_hud_free = hud_free;
         g.active.store(1, std::memory_order_release);
         char why[96];
         snprintf(why, sizeof(why), "Neural Rendering is active%s%s%s.", hdr ? " (" : "", hdr ? (shader_mode == 2 ? "HDR picture, scRGB" : "HDR picture") : "",
@@ -1267,6 +1303,7 @@ void clear_device_locked()
     g.output_queue.Reset();
     g.input_value = 0;
     g.last_consumed_input = 0;
+    g.last_evaluated_frame = {};
     g.cross_queue_waits = 0;
     g.depth_up.Reset();
     g.motion_up.Reset();

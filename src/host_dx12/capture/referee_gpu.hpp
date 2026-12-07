@@ -51,6 +51,7 @@ struct Presentation {
     shadow::Context alternate;
     bool await_result = false;
     bool jittered = false, stale_recording = false;
+    bool owns_temporal_inputs = false;
 };
 
 // Whether this build carries the Referee's GPU checks at all. The Home menu

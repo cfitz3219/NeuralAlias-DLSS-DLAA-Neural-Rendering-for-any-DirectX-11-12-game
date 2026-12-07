@@ -16,7 +16,7 @@ constexpr UINT W = 16, H = 12;
 test::Device d;
 bool fail_evaluate = false;
 uint32_t releases_a=0,releases_b=0,destroys_a=0,destroys_b=0,evals_b=0;
-struct Witness { test::ComPtr<ID3D12Resource> buffer; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; };
+struct Witness { unsigned reset = 0; test::ComPtr<ID3D12Resource> buffer; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; };
 std::vector<Witness> witnesses;
 std::vector<std::unique_ptr<test::List>> lists;
 std::vector<test::ComPtr<ID3D12Resource>> uploads;
@@ -39,6 +39,7 @@ int32_t __cdecl Evaluate(void* list, const void*, const void* params, void*) {
     p->Get("DLSSNR.Depth", &depth); p->Get("DLSSNR.Color", &color); p->Get("DLSSNR.Output", &out);
     CHECK(depth && color && out);
     Witness witness;
+    p->Get("DLSSNR.Reset", &witness.reset);
     UINT64 total = 0;
     const auto desc = depth->GetDesc();
     d.device->GetCopyableFootprints(&desc, 0, 1, 0, &witness.fp, nullptr, nullptr, &total);
@@ -89,12 +90,14 @@ void Upload(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, float valu
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter); list->ResourceBarrier(1, &b);
     uploads.push_back(upload);
 }
-int Input(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion, float value) {
+int Input(ID3D12CommandQueue* queue, ID3D12Resource* depth, ID3D12Resource* motion, float value,
+          na::nr::GameFrame frame = {}, UINT out_width = W) {
     auto list = std::make_unique<test::List>(); REQUIRE(list->Create(d.device.Get()));
     Upload(list->list.Get(), depth, value); Upload(list->list.Get(), motion, 0.f);
     na::nr::EvalInputs in{}; in.depth = depth; in.motion = motion;
     in.render_w = static_cast<uint32_t>(depth->GetDesc().Width); in.render_h = depth->GetDesc().Height;
-    in.out_w = W; in.out_h = H; in.mv_scale_x = in.mv_scale_y = 1.f;
+    in.frame = frame;
+    in.out_w = out_width; in.out_h = H; in.mv_scale_x = in.mv_scale_y = 1.f;
     na::nr::OnEvaluate(list->list.Get(), in);
     REQUIRE(SUCCEEDED(list->list->Close()));
     ID3D12CommandList* submitted[] = {list->list.Get()};
@@ -136,6 +139,59 @@ int main(int argc, char** argv) {
         reinterpret_cast<void*>(Alloc), reinterpret_cast<void*>(Destroy), reinterpret_cast<void*>(Caps)};
     na::settings::Get().nr_enabled = 1; na::nr::SetRuntime(rt);
     auto present = [&](ID3D12CommandQueue* queue) { na::nr::OnPresent(queue, back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709); };
+    if (argc > 1 && std::strcmp(argv[1], "--game-frame") == 0) {
+        using na::nr::FrameSource;
+        auto show = [&](FrameSource source, uint64_t ordinal, bool hud_free = false) {
+            na::nr::OnPresent(output.Get(), back.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, {source, ordinal}, hud_free);
+            Drain(output.Get());
+        };
+        for (const auto source : {FrameSource::Dx11, FrameSource::Dx12}) {
+            const auto other = source == FrameSource::Dx11 ? FrameSource::Dx12 : FrameSource::Dx11;
+            const size_t first = witnesses.size();
+            if (!first) {
+                REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .1f, {source, 39}) == 0);
+                show(source, 39); // feature creation
+            }
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .2f, {source, 40}) == 0);
+            show(source, 40);
+            CheckWitness(first, .2f);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .3f, {source, 41}) == 0);
+            test::ComPtr<ID3D12Fence> gate;
+            REQUIRE(SUCCEEDED(d.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+            REQUIRE(SUCCEEDED(d.queue->Wait(gate.Get(), 1)));
+            REQUIRE(Input(d.queue.Get(), depth.Get(), motion.Get(), .4f, {source, 42}) == 0);
+            show(source, 42); // depth from 41 is ready. Motion and depth for 42 are both pending.
+            CHECK(witnesses.size() == first + 1);
+            REQUIRE(SUCCEEDED(gate->Signal(1)));
+            Drain(d.queue.Get());
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .9f) == 0); // a different producer has also submitted
+            show(other, 42);
+            show(source, 43); // even a completed copy is too late for a different picture
+            CHECK(witnesses.size() == first + 1);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .5f, {source, 43}) == 0);
+            show(source, 43);
+            CheckWitness(first + 1, .5f);
+            REQUIRE(witnesses.size() == first + 2);
+            CHECK(witnesses.back().reset == 1);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .6f, {source, 44}) == 0);
+            show(source, 44);
+            CheckWitness(first + 2, .6f);
+            REQUIRE(witnesses.size() == first + 3);
+            CHECK(witnesses.back().reset == 0);
+            REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .7f, {source, 45}, W + 2) == 0);
+            show(source, 45);
+            CHECK(witnesses.size() == first + 3);
+            for (unsigned i = 0; i < 4; ++i) {
+                REQUIRE(Input(output.Get(), depth.Get(), motion.Get(), .8f, {source, 46 + i}) == 0);
+                show(source, 46 + i, i == 1 || i == 2);
+                REQUIRE(witnesses.size() == first + 4 + i);
+                CHECK(witnesses.back().reset == (i == 2 ? 0u : 1u));
+            }
+        }
+        na::nr::Shutdown();
+        REQUIRE(d.device->GetDeviceRemovedReason() == S_OK);
+        return test::finish("nr_game_frame_test");
+    }
     if(argc>1 && std::strcmp(argv[1],"--runtime-shutdown")==0) {
         REQUIRE(Input(d.queue.Get(),depth.Get(),motion.Get(),.1f)==0);Drain(d.queue.Get());present(output.Get());Drain(output.Get());
         na::nr::OnRuntimeShutdown(rt);delete last_allocated;last_allocated=nullptr; // fake core's shutdown owns its allocations

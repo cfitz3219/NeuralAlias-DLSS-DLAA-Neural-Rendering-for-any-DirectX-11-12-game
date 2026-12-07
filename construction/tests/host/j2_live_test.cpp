@@ -1768,9 +1768,20 @@ static uint64_t seen=0;char tr[2048];uint64_t n=0;na::j2::NativeTraceResult(tr,s
         for(int i=0;i<364;++i)hud::AutomaticFrame(proxy.Get(),d.queue.Get(),W,H,W*2,H*2,true);
         CHECK(hud::AutomaticMethod()==na::j2::hud_routes::Method::Off);
         auto ordinary=test::CreateTexture(dev,W*2,H*2,DXGI_FORMAT_R8G8B8A8_UNORM,S,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);REQUIRE(ordinary);
+        const auto api = fake::MakeApi();
+        na::nr::SetRuntime({api.create_feature, api.evaluate_feature, api.release_feature, api.allocate_parameters,
+                            api.destroy_parameters, api.get_capability_parameters});
+        na::settings::Get().nr_enabled = 1;
+        REQUIRE(na::nr::WantsInputs());
+        const auto nr_before = na::nr::GetStats();
         na::j2::OnPresent(d.queue.Get());
         REQUIRE(na::j2::PresentUpscale(d.queue.Get(),proxy.Get(),W,H,ordinary.Get(),W*2,H*2,false,nullptr));d.WaitIdle();
         CHECK(fake::evals==automatic_before+1&&na::j2::Enabled());
+        const auto nr_after = na::nr::GetStats();
+        CHECK(nr_after.inputs_seen == nr_before.inputs_seen + 1);
+        CHECK(nr_after.input_submitted == nr_before.input_submitted + 1);
+        na::settings::Get().nr_enabled = 0;
+        na::nr::Shutdown();
         CHECK(hud::AutomaticMethod()==na::j2::hud_routes::Method::Off);
         std::printf("automatic HUD exhaustion: ordinary DLSS evaluated once; shadow replay evaluated zero times\n");
         hud::SetAutomatic(false);

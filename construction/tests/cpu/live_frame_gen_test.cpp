@@ -48,6 +48,20 @@ std::vector<Op> on_screen(uint32_t hud_draws)
 }
 
 int main() { return test::run({
+    {"only a sustained new scene reopens the HUD search", [] {
+        HudSceneSelection scene;
+        for (unsigned i = 0; i < 8; ++i) CHECK(!scene.Changed(11));
+        for (unsigned i = 0; i < 12; ++i) CHECK(!scene.Changed(i % 2 ? 12 : 11));
+        CHECK(!scene.Changed(12));
+        CHECK(!scene.Changed(0));
+        CHECK(!scene.Changed(12));
+        CHECK(!scene.Changed(12));
+        CHECK(scene.Changed(12));
+        for (unsigned i = 0; i < 20; ++i) CHECK(!scene.Changed(12));
+        CHECK(!scene.Changed(11));
+        CHECK(!scene.Changed(11));
+        CHECK(scene.Changed(11));
+    }},
     {"interface on the shown picture: the copy point is the draw after the composite", [] {
         const auto ops = on_screen(20);
         const Snapshot s = LearnSnapshot(ops, kShown);

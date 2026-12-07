@@ -580,6 +580,7 @@ std::atomic<uint8_t> g_camera_use{static_cast<uint8_t>(CameraUse::Required)};
 std::atomic<bool> g_eval_paused{false}, g_camera_suspended{false};
 uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
 bool g_frame_delivered = false;
+std::atomic<Id> g_last_scene_input{0}; // candidate for F8, confirmed by the captured evaluation's color identity
 bool g_frame_delivered_lit = false;
 constexpr uint32_t kCameraSearchBurst = 8, kCameraRetryFrames = 120;
 
@@ -1993,6 +1994,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     if (!ok) ++g_stats.missed;
     else if (g_frame == f.frame) {
         g_frame_delivered = true;
+        g_last_scene_input.store(f.color.resource, std::memory_order_relaxed);
         g_frame_delivered_lit = lit_proof != 0;
         if (g_screen_enabled.load(std::memory_order_relaxed)) {
             if (lit_proof) {
@@ -3796,7 +3798,12 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
             state->world->ForgetAttachmentClears();
             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
         }
-        ForwardDepthRead(c, state, false, forward);
+        if (hud_free::CapturingSceneDraws() && state && !state->deferred && !t_inside && !g_frame_delivered &&
+            state->rt0 && state->rt0 == g_last_scene_input.load(std::memory_order_relaxed)) {
+            auto issue = [&] { ForwardDepthRead(c, state, false, forward); };
+            hud_free::CaptureSceneDraw(c, g_frame, state->rt0, IncarnationOf,
+                [](void* f) { (*static_cast<decltype(issue)*>(f))(); }, &issue);
+        } else ForwardDepthRead(c, state, false, forward);
     }
     if (state && !state->deferred && state->depth_layer_target) {
         // VARIANT: jitter/stationary-source-readers: a depth-like layer drawn this frame while the sample is live by a
@@ -3859,6 +3866,7 @@ void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawAr
     if (x && x->deferred && !t_inside) NoteListDrawWrites(c, x);
     if (!hud_free::Wanted() || !x || x->deferred || t_inside) return;
     hud_free::DrawFacts f;
+    f.game_frame = g_frame;
     f.rt0 = uint64_t(x->rt0);
     f.shown = uint64_t(g_backbuffer);
     f.rt_w = x->target_width;
@@ -4671,7 +4679,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         swap->GetDesc(&hd);
         ComPtr<ID3D11DeviceContext> immediate;
         game->GetImmediateContext(&immediate);
-        hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), hd.BufferDesc.Width, hd.BufferDesc.Height);
+        hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), hd.BufferDesc.Width, hd.BufferDesc.Height,
+                            g_frame, g_frame_delivered ? g_scene_stream : 0);
     }
     const auto previous = g_model.Current();
     const bool scale_search = g_discover_scale.load(std::memory_order_relaxed);

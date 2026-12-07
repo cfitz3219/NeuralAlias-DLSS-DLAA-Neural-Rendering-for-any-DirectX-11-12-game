@@ -39,6 +39,7 @@ struct DrawFacts {
     uint64_t shown = 0;          // the swap chain's back buffer (identity)
     uint32_t rt_w = 0, rt_h = 0; // its size
     uint32_t rt_count = 0;
+    uint64_t game_frame = 0;
     bool depth = false;          // a depth buffer is bound and tested
 };
 using IssueDraw = void (*)(ID3D11DeviceContext* c, const draw_replay::DrawArgs& a, void* user);
@@ -52,7 +53,7 @@ void BeforeCopy(uint64_t dst, uint32_t w, uint32_t h);
 // list was recorded before the provider was installed, or wrote too many targets to list).
 void OnExecuteList(const uint64_t* writes, size_t count, bool known);
 // At the game's Present: ends the frame (learning, per-frame counts, relearning).
-void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w, uint32_t shown_h);
+void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w, uint32_t shown_h, uint64_t game_frame, uint64_t scene_stream);
 
 // The HUD-free picture of the frame now being presented (same size; the back buffer's format family),
 // or null with `why` in plain words. Valid until the next Present.
@@ -70,6 +71,12 @@ ID3D12Resource* EffectsPicture(const char** why);
 // line per picture: frame, kind, size, format, the learned method). The pictures are read back from
 // staging copies a frame or more later (never waiting on the GPU). While capturing, learning runs too.
 void CaptureFrames(const wchar_t* dir, uint32_t frames);
+
+// During F8, sample four narrow bands on the selected scene on both sides of one
+// real blended draw. The caller forwards the game's draw exactly once.
+bool CapturingSceneDraws();
+void CaptureSceneDraw(ID3D11DeviceContext* context, uint64_t frame, uint64_t expected_color,
+                      uint64_t (*identity)(ID3D11DeviceChild*), void (*draw)(void*), void* user);
 
 // The judgement on both sheet variants (core/live_frame_gen.hpp SplitSearch, CoverJudge), fed by
 // the presenter: `interface_px` of `total_px` were separated as interface over `frames` frames. Answers what to do

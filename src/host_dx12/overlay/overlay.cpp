@@ -3934,7 +3934,9 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
     // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
-    na::present::NeuralRendering(queue, frame, cs);
+    const auto source = !receipt.owns_temporal_inputs ? na::nr::FrameSource::External :
+        receipt.native11 ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::Dx12;
+    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal});
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -4528,6 +4530,7 @@ struct Native11Present {
     na::native11::PresentReceipt receipt{};
     na::referee::gpu::Presentation Picture(IDXGISwapChain* sc) const {
         na::referee::gpu::Presentation p{receipt.ordinal, sc, observed && receipt.scene, observed && receipt.submitted, true};
+        p.owns_temporal_inputs = observed;
         p.jittered = receipt.jittered;
         p.stale_recording = receipt.stale_recording;
         return p;
