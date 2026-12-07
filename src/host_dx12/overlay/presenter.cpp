@@ -458,7 +458,10 @@ bool wait_fence_until(ID3D12Fence* f, HANDLE event, UINT64 value, DWORD timeout_
         if (done >= value) return true;
         const ULONGLONG now = GetTickCount64();
         if (now >= until) return false;
-        WaitForSingleObject(event, static_cast<DWORD>(until - now));
+        // Short slices: the event is shared, so another waiter can take this wait's wake. The fence
+        // value is the truth and is looked at every few milliseconds whoever was woken.
+        const ULONGLONG left = until - now;
+        WaitForSingleObject(event, static_cast<DWORD>(left < 4 ? left : 4));
     }
 }
 
