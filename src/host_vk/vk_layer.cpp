@@ -472,6 +472,15 @@ struct SetBind {
     std::vector<uint32_t> dyn;
 };
 
+// One read of the selected scene colour as it was recorded, kept so a frame that got no DLSS can
+// say what differed from the frame the point was learned in (the log says why, not just that).
+struct ReadNote {
+    uint64_t tag = 0, image = 0;
+    uint32_t reads = 0, passes = 0, cb = 0;
+    uint8_t kind = 0; // 1 barrier, 2 end of render pass, 3 copy/blit/resolve
+    bool after_scene = false, same_image = false, in_pass = false, secondary = false, had_insert = false, inserted = false;
+};
+
 struct CbState {
     DeviceData* dev = nullptr;
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -482,6 +491,7 @@ struct CbState {
     uint64_t learned_tag = 0;
     // recording
     std::vector<RecEvent> ev;
+    std::vector<ReadNote> read_notes;
     std::vector<uint8_t> blob;
     bool in_pass = false;
     uint32_t passes = 0, color_reads = 0, scene_draws = 0, inserts = 0;
@@ -506,6 +516,7 @@ struct CbState {
     void Reset()
     {
         ev.clear();
+        read_notes.clear();
         blob.clear();
         in_pass = false;
         passes = color_reads = scene_draws = inserts = 0;
@@ -619,6 +630,11 @@ struct Host {
     // The selection, readable without h.mu (vkBeginCommandBuffer runs on every recording thread).
     std::atomic<Id> pub_color{0}, pub_depth{0};
     std::atomic<uint64_t> pub_tag{0};
+    // Why-log: this frame's and the previous frame's reads of the scene colour, in GPU order.
+    std::vector<ReadNote> frame_reads, prev_reads;
+    uint32_t frame_cbs = 0;
+    uint64_t logged_inserts = 0, why_misses = 0, why_multi = 0;
+    std::vector<uint64_t> miss_frames; // frame numbers of misses since the last summary line
     // resources
     bool init_tried = false, init_ok = false;
     VkShaderModule motion_sm = VK_NULL_HANDLE, copy_sm = VK_NULL_HANDLE;
@@ -1360,9 +1376,23 @@ void OnRead(CbState& cs, VkImage img, VkImageLayout layout, uint32_t kind)
     const VkImage scene = cs.last_scene_color ? cs.last_scene_color : (h ? h->last_scene_color.load() : VK_NULL_HANDLE);
     uint64_t tag = Mix(Mix(Mix(Mix(0x51ab, cs.color_reads), cs.passes), cs.scene_draws ? 1 : 0), Mix(kind, img == scene ? 1 : 0));
     tag = NonZero(cs.secondary ? (tag | kSecondaryTag) : (tag & ~kSecondaryTag));
+    ReadNote note;
+    note.tag = tag;
+    note.image = H(reinterpret_cast<uint64_t>(img));
+    note.reads = cs.color_reads;
+    note.passes = cs.passes;
+    note.kind = static_cast<uint8_t>(kind);
+    note.after_scene = cs.scene_draws != 0;
+    note.same_image = img == scene;
+    note.in_pass = cs.in_pass;
+    note.secondary = cs.secondary;
+    note.had_insert = cs.inserts != 0;
     ++cs.color_reads;
-    if (!cs.secondary && !cs.in_pass && !cs.inserts && cs.learned_tag && tag == cs.learned_tag && img == scene && h)
+    if (!cs.secondary && !cs.in_pass && !cs.inserts && cs.learned_tag && tag == cs.learned_tag && img == scene && h) {
         RecordInsert(cs, img, layout);
+        note.inserted = true;
+    }
+    if (cs.read_notes.size() < 64) cs.read_notes.push_back(note);
     Event e;
     e.kind = Kind::Read;
     e.resource = cls;
@@ -1514,6 +1544,11 @@ void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
 void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_guard) // under h.mu
 {
     if (depth_guard > 2) return;
+    ++h.frame_cbs;
+    for (ReadNote n : cs.read_notes) {
+        n.cb = h.frame_cbs;
+        if (h.frame_reads.size() < 48) h.frame_reads.push_back(n);
+    }
     for (const RecEvent& r : cs.ev) {
         switch (r.t) {
         case RecEvent::Model: {
@@ -1665,6 +1700,55 @@ void LogFrame(Host& h)
         static_cast<unsigned long long>(h.stats.jitter_writes), static_cast<unsigned long long>(h.stats.jitter_mismatch));
 }
 
+// One line per read: where it sat and what the layer saw there.
+void LogReads(const char* title, const std::vector<ReadNote>& reads, uint64_t learned)
+{
+    Log("  %s: %zu read(s) of the scene colour", title, reads.size());
+    for (const ReadNote& n : reads)
+        Log("    list %u: read #%u after %u pass(es), %s, %s the scene draws, image %llx%s%s%s%s%s%s", n.cb, n.reads, n.passes,
+            n.kind == 1 ? "barrier" : n.kind == 2 ? "end of pass" : "copy", n.after_scene ? "after" : "before",
+            static_cast<unsigned long long>(n.image), n.same_image ? "" : " (NOT the image the scene was drawn into)",
+            n.in_pass ? " (inside a pass)" : "", n.secondary ? " (secondary list)" : "", n.had_insert ? " (list already had DLSS)" : "",
+            n.inserted ? "  <- DLSS WENT HERE" : "", learned && n.tag == learned ? "  <- key matches the learned point" : "");
+}
+
+// Under h.mu, once per frame after the model closed it. Says WHY a frame got no DLSS, or more
+// than one, by showing this frame's reads beside the frame the point was learned in.
+void LogWhy(Host& h, uint64_t missed_before, uint64_t learned)
+{
+    const auto& ms = h.model.GetStats();
+    const uint64_t inserts = h.stats.recorded_inserts - h.logged_inserts;
+    h.logged_inserts = h.stats.recorded_inserts;
+    const bool missed = ms.missed != missed_before;
+    if (missed) {
+        if (h.miss_frames.size() < 64) h.miss_frames.push_back(h.frame);
+        ++h.why_misses;
+        if (h.why_misses <= 24 || h.why_misses % 100 == 0) {
+            Log("why: frame %llu got no DLSS (miss %llu). Model: %s Lists this frame %u.", static_cast<unsigned long long>(h.frame),
+                static_cast<unsigned long long>(h.why_misses), ms.last_miss && *ms.last_miss ? ms.last_miss : "(no reason given)", h.frame_cbs);
+            LogReads("frame the point was learned in", h.prev_reads, learned);
+            LogReads("this frame", h.frame_reads, learned);
+        }
+    }
+    if (inserts > 1) {
+        ++h.why_multi;
+        if (h.why_multi <= 8 || h.why_multi % 500 == 0) {
+            Log("why: frame %llu recorded DLSS %llu times (case %llu). Lists this frame %u.", static_cast<unsigned long long>(h.frame),
+                static_cast<unsigned long long>(inserts), static_cast<unsigned long long>(h.why_multi), h.frame_cbs);
+            LogReads("this frame", h.frame_reads, learned);
+        }
+    }
+    if (h.frame % 600 == 0 && !h.miss_frames.empty()) {
+        std::string list;
+        for (uint64_t f : h.miss_frames) { list += list.empty() ? "" : " "; list += std::to_string(f); }
+        Log("why: frames with no DLSS since the last summary: %s", list.c_str());
+        h.miss_frames.clear();
+    }
+    h.prev_reads.swap(h.frame_reads);
+    h.frame_reads.clear();
+    h.frame_cbs = 0;
+}
+
 void OnPresent(DeviceData& dd)
 {
     Host* hp = HostOf(&dd);
@@ -1672,7 +1756,10 @@ void OnPresent(DeviceData& dd)
     Host& h = *hp;
     std::lock_guard<std::mutex> l(h.mu);
     ++h.frame;
+    const uint64_t missed_before = h.model.GetStats().missed;
+    const uint64_t tag_before = h.model.LearnedTag();
     h.model.EndFrame();
+    LogWhy(h, missed_before, tag_before);
     const Selection& s = h.model.Current();
     if (s.depth != h.logged_sel.depth || s.color != h.logged_sel.color) {
         if (s.valid())
