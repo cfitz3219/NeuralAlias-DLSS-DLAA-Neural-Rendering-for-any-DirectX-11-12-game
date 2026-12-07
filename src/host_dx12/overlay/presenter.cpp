@@ -249,6 +249,7 @@ struct Chain {
     bool worker_owner = false; // once FG starts, real presentation stays on this worker (live: until it is off and drained)
     // Live Frame Generation: textures prepared off the game's thread; Off-path copy timing.
     std::atomic<bool> live_ready{false};
+    std::atomic<bool> live_failed{false};     // the preparation thread ended without making the textures (set as its last act)
     std::thread live_prep;
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
@@ -269,6 +270,7 @@ struct Chain {
     float render_ms = 0.f;              // A74 review: the game's own interval EXCLUDING time it spent blocked inside our Present (Frame Generation's base rate)
     float last_blocked_ms = 0.f;        // time the previous Present spent waiting on our slot ring / job queue
     bool orphaned = false;              // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
+    ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
     float display_hz = 0.f;                // x2's ceiling: the display's maximum refresh (else the reported rate)
     float min_luminance = 0.f, max_luminance = 1000.f;
@@ -437,26 +439,42 @@ bool ensure_proxies_locked(Chain& c)
     return true;
 }
 
+// Both fences share one auto-reset event. A wait that timed out leaves its registration behind, and
+// that one signals later: the next wait woke at once and reported a timeout it never waited for
+// (a dropped picture after a Frame Generation switch, a resize refused for no reason). So a wake is
+// only a hint: the fence's own value is read again until this wait's own deadline. A look with no
+// time to wait registers nothing.
+bool wait_fence_until(ID3D12Fence* f, HANDLE event, UINT64 value, DWORD timeout_ms)
+{
+    UINT64 done = f->GetCompletedValue();
+    if (done == UINT64_MAX) return false;
+    if (done >= value) return true;
+    if (!timeout_ms || !event) return false;
+    const ULONGLONG until = GetTickCount64() + timeout_ms;
+    if (FAILED(f->SetEventOnCompletion(value, event))) return false;
+    for (;;) {
+        done = f->GetCompletedValue();
+        if (done == UINT64_MAX) return false;
+        if (done >= value) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= until) return false;
+        WaitForSingleObject(event, static_cast<DWORD>(until - now));
+    }
+}
+
 // Returns true when the fence has passed `value` (false = timed out).
 bool wait_fence(Chain& c, UINT64 value, DWORD timeout_ms)
 {
     if (!c.fence || !value) return true;
-    if (value == UINT64_MAX || c.fence->GetCompletedValue() == UINT64_MAX) return false;
-    if (c.fence->GetCompletedValue() >= value) return true;
-    if (FAILED(c.fence->SetEventOnCompletion(value, c.fence_event))) return false;
-    WaitForSingleObject(c.fence_event, timeout_ms);
-    UINT64 done = c.fence->GetCompletedValue();
-    return done != UINT64_MAX && done >= value;
+    if (value == UINT64_MAX) return false;
+    return wait_fence_until(c.fence.Get(), c.fence_event, value, timeout_ms);
 }
 
 bool wait_presentation(Chain& c,UINT64 value,DWORD timeout_ms) {
     if(!value) return true;
     auto f=c.presentation_fence.Get();
-    if(!f || value==UINT64_MAX || f->GetCompletedValue()==UINT64_MAX) return false;
-    if(f->GetCompletedValue()>=value) return true;
-    if(FAILED(f->SetEventOnCompletion(value,c.fence_event))) return false;
-    WaitForSingleObject(c.fence_event,timeout_ms);
-    return f->GetCompletedValue()!=UINT64_MAX && f->GetCompletedValue()>=value;
+    if(!f || value==UINT64_MAX) return false;
+    return wait_fence_until(f, c.fence_event, value, timeout_ms);
 }
 ID3D12CommandQueue* display_queue(Chain& c) {
     return c.queues_bound ? c.presentation_queue.Get() : c.queue.Get();
@@ -796,6 +814,7 @@ void prepare_live_locked(Chain& c)
     g_live_preparing.store(1);
     ID3D12Device* device = c.device.Get();
     const bool uav = c.uav_ok;
+    c.live_failed.store(false, std::memory_order_release); // an earlier failure joined elsewhere (resize, close) must not look like this run's
     c.live_prep = std::thread([&c, device, w, h, fmt, uav, wanted] {
         bool ok = uav;
         for (Slot& s : c.slots) {
@@ -842,6 +861,7 @@ void prepare_live_locked(Chain& c)
         if (!ok) {
             set_live_text(g_prepare_text, uav ? "Frame Generation could not make its textures on the graphics card."
                                               : "Frame Generation is not possible with this picture format (no shader writes).");
+            c.live_failed.store(true, std::memory_order_release);
             return;
         }
         set_live_text(g_prepare_text, "Frame Generation textures are ready.");
@@ -1088,6 +1108,29 @@ void capture_write(Chain& c)
     }).detach();
 }
 
+// The graphics device was lost under a queued picture. The picture cannot be shown, but its slot and
+// its place in the queue are still handed back: a thread that left with them made every later Present
+// of the game wait its whole second for a slot nobody would free, and no resize or close could drain.
+// The game is told through last_hr and runs its own recovery.
+void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const char* why)
+{
+    c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED);
+    release_slot(c, s, pq);
+    uint32_t left;
+    {
+        std::lock_guard<std::mutex> lock(c.jm);
+        ++c.job_r;
+        left = --c.backlog;
+    }
+    c.jcv.notify_all();
+    static std::atomic<ULONGLONG> said_at{0};
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG before = said_at.load(std::memory_order_relaxed);
+    if (now - before >= 1000 && said_at.compare_exchange_strong(before, now))
+        na::eventlog::Emit("presenter", "a queued picture was given up: %s device_hr=0x%08X backlog=%u", why,
+                           static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0), left);
+}
+
 DWORD WINAPI present_thread(LPVOID p)
 {
     Chain& c = *static_cast<Chain*>(p);
@@ -1113,7 +1156,8 @@ DWORD WINAPI present_thread(LPVOID p)
         // Rendering does not wait for presentation. Separate fences prevent
         // an earlier value on one queue falsely completing work on the other.
         if(c.queues_bound && FAILED(pq->Wait(c.fence.Get(),s.gen_fence.load()))) {
-            c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED); return 0;
+            abandon_job(c, s, pq, "the presentation queue could not wait for the picture's rendering");
+            continue;
         }
         if (HANDLE resume = g_test_worker_resume.load(std::memory_order_acquire)) {
             if (HANDLE entered = g_test_worker_entered.load()) SetEvent(entered);
@@ -1128,8 +1172,8 @@ DWORD WINAPI present_thread(LPVOID p)
             // A timeout is not GPU completion. Keep this job and its textures
             // owned; retry without reading a readback buffer still being written.
             if (gf == UINT64_MAX || c.fence->GetCompletedValue() == UINT64_MAX) {
-                c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED);
-                return 0;
+                abandon_job(c, s, pq, "the graphics device was removed before generation finished");
+                continue;
             }
             if (gf && c.fence->GetCompletedValue() < gf) {
                 HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -1488,8 +1532,21 @@ const char* nr_split_prepare(NrSplit& g, ID3D12CommandQueue* queue, ID3D12Resour
 ID3D12GraphicsCommandList* nr_split_begin(NrSplit& g, bool may_wait = true)
 {
     const uint32_t i = g.ring;
-    if (g.fence->GetCompletedValue() < g.alloc_fence[i] &&
-        (!may_wait || FAILED(g.fence->SetEventOnCompletion(g.alloc_fence[i], nullptr)))) return nullptr;
+    if (g.fence->GetCompletedValue() < g.alloc_fence[i]) {
+        // This runs on the game's thread inside Present. The wait used to have no end (a null event
+        // blocks until the fence passes): a graphics card several frames behind stalled the game, and
+        // a stuck queue froze it. Give the list a few milliseconds; past that the caller goes on
+        // without it for this frame and says so.
+        if (!may_wait) return nullptr;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        for (;;) {
+            const UINT64 done = g.fence->GetCompletedValue();
+            if (done == UINT64_MAX) return nullptr;
+            if (done >= g.alloc_fence[i]) break;
+            if (std::chrono::steady_clock::now() >= until) return nullptr;
+            SwitchToThread();
+        }
+    }
     if (FAILED(g.alloc[i]->Reset()) || FAILED(g.list->Reset(g.alloc[i].Get(), nullptr))) return nullptr;
     g.ring = (i + 1) % NrSplit::kRing;
     return g.list.Get();
@@ -2140,6 +2197,17 @@ HRESULT Present(const PresentArgs& a)
     if (live) {
         // Route B: x2 needs its textures first; they are made off this thread while Off stays on screen.
         if (c->live_prep.joinable() && c->live_ready.load(std::memory_order_acquire)) c->live_prep.join();
+        if (c->live_prep.joinable() && c->live_failed.load(std::memory_order_acquire)) {
+            // A failed preparation used to stay "running" for ever: nothing joined it, so nothing
+            // asked again and nothing that waits for it to be gone could go on. One short lack of
+            // video memory at a click left Frame Generation off until a resize. The thread's last act
+            // was the flag, so this join does not wait. Ask again after a pause (a picture format
+            // that cannot be written by shaders will not change by itself: ask rarely).
+            c->live_prep.join();
+            c->live_failed.store(false, std::memory_order_release);
+            c->live_retry_after = GetTickCount64() + (c->uav_ok ? 5000 : 60000);
+            na::eventlog::Emit("fg_live", "texture preparation failed; asking again in %u s", c->uav_ok ? 5u : 60u);
+        }
         if (fg_on && !c->live_ready.load(std::memory_order_acquire)) {
             const ULONGLONG now_ms = GetTickCount64();
             if (!c->live_prep.joinable() && now_ms >= c->live_retry_after) {
@@ -2880,7 +2948,13 @@ void RetryOrphans()
         if (!c.orphaned || !c.sc) continue;
         std::unique_lock<std::mutex> lock(c.m, std::try_to_lock);
         if (!lock.owns_lock()) continue;
-        if (teardown_chain_locked(c, 100)) {
+        // This runs inside a game's Present. A stuck old chain must not cost every later picture a
+        // tenth of a second: look once a second, without waiting. The first look asks the old
+        // thread to stop; a later look finds it stopped.
+        const ULONGLONG now = GetTickCount64();
+        if (now < c.orphan_retry_at) continue;
+        c.orphan_retry_at = now + 1000;
+        if (teardown_chain_locked(c, 0)) {
             c.orphaned = false;
             g_chain_releases.fetch_add(1, std::memory_order_relaxed);
         }
