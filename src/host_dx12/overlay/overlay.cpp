@@ -760,6 +760,8 @@ void remove_input_hooks()
 inline BOOL real_get_cursor_pos(LPPOINT p) { return g_orig_get_cursor_pos ? g_orig_get_cursor_pos(p) : GetCursorPos(p); }
 inline HCURSOR real_set_cursor(HCURSOR c) { return g_orig_set_cursor ? g_orig_set_cursor(c) : SetCursor(c); }
 inline SHORT real_get_async_key_state(int vk) { return g_orig_get_async_key_state ? g_orig_get_async_key_state(vk) : GetAsyncKeyState(vk); }
+// The open menu makes keys read as not pressed for the game; our own key combinations read the real state.
+inline SHORT real_get_key_state(int vk) { return g_orig_get_key_state ? g_orig_get_key_state(vk) : GetKeyState(vk); }
 inline UINT real_get_raw_input_data(HRAWINPUT h, UINT cmd, LPVOID d, PUINT s, UINT hs)
 {
     return g_orig_get_raw_input_data ? g_orig_get_raw_input_data(h, cmd, d, s, hs) : GetRawInputData(h, cmd, d, s, hs);
@@ -1947,6 +1949,10 @@ InputState g_in;
 // frame slot using it, including submissions whose completion could not be signalled.
 constexpr int kLoupeToggle = 8100, kLoupeSnapshot = 8101, kLoupeRetake = 8102, kSplitToggle = 8103;
 std::atomic<bool> g_lens_allowed{true}, g_lens_enabled{false};
+// The Loupe and Split screen are picture tools for showing the program, not settings. They stay out of the
+// menu until Ctrl+Delete+Home reveals them; the same keys put them away again.
+std::atomic<bool> g_lens_revealed{false};
+bool lens_offered() { return g_lens_allowed.load() && g_lens_revealed.load(std::memory_order_acquire); }
 struct LensSession {
     enum class Stage { Idle, Before, After, Review } stage = Stage::Idle;
     std::shared_ptr<looking_glass::Pair> pair;
@@ -2011,7 +2017,7 @@ const char* lens_review_note()
 }
 void looking_glass_action(int id)
 {
-    if (!g_lens_allowed.load()) return;
+    if (!lens_offered()) return;
     if (id == kLoupeSnapshot) {
         if (g_lens.stage == LensStage::Review && (!g_lens.save || g_lens.save->load() != 1))
             g_lens.snapshot = true;
@@ -2082,7 +2088,7 @@ std::string lens_note()
 }
 void add_lens_controls(std::vector<na::glass::DebugItem>& rows, std::string& note)
 {
-    if (!g_lens_allowed.load()) return;
+    if (!lens_offered()) return;
     const bool open = g_lens.stage != LensStage::Idle;
     const bool split = open && g_lens.view.mode == looking_glass::Mode::Split;
     rows.push_back({kLoupeToggle,"Loupe",open && !split ? "Close" : "Open",open && !split,true});
@@ -2592,6 +2598,14 @@ void fill_screen_tick(IDXGISwapChain* sc)
 LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     na::latency::pcl::Message(msg, wp);
+    if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))
+        && (real_get_key_state(VK_CONTROL) & 0x8000) && (real_get_key_state(VK_DELETE) & 0x8000)) {
+        // Ctrl+Delete held, Home pressed: show or put away the picture tools. The menu stays as it is.
+        const bool revealed = !g_lens_revealed.load(std::memory_order_relaxed);
+        g_lens_revealed.store(revealed, std::memory_order_release);
+        na::eventlog::Emit("looking_glass", "revealed=%u by=ctrl_delete_home", revealed ? 1u : 0u);
+        return 0;
+    }
     if (msg == WM_KEYDOWN && wp == VK_HOME && !(lp & (1 << 30))) {
         const bool open = !g_open.load(std::memory_order_relaxed);
         g_open.store(open, std::memory_order_release);
@@ -3084,7 +3098,7 @@ void draw_preferences()
 
 void draw_details_host_rows()
 {
-    if (g_lens_allowed.load()) {
+    if (lens_offered()) {
         std::vector<na::glass::DebugItem> rows;
         std::string note;
         add_lens_controls(rows,note);
@@ -3488,7 +3502,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
     if (na::color::IsHdr(glass_screen_locked(g_state.format))) snapshot.nr_hdr = true;
     {
         na::eventlog::ScopedSource source("panel"); // settings changed by the menu are the user's
-        snapshot.loupe_available = g_lens_allowed.load();
+        snapshot.loupe_available = lens_offered();
         snapshot.loupe_open = g_lens.stage != LensStage::Idle;
         snapshot.loupe_split = snapshot.loupe_open && g_lens.view.mode == looking_glass::Mode::Split;
         snapshot.loupe_ready = g_lens.stage == LensStage::Review;
@@ -4074,7 +4088,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
 // Menu step (both paths): cursor show/restore messages, then the draw.
 void menu_step(IDXGISwapChain* sc, ID3D12CommandQueue* queue, bool open, ID3D12Resource* frame = nullptr, na::referee::gpu::Presentation receipt = {})
 {
-    if (!open && g_lens.stage != LensStage::Idle) clear_lens_pair();
+    if ((!open || !lens_offered()) && g_lens.stage != LensStage::Idle) clear_lens_pair(); // put away = closed
     if ((g_lens.stage == LensStage::Before || g_lens.stage == LensStage::After) && GetTickCount64() > g_lens.deadline) {
         if (g_lens.stage == LensStage::After) lens_failed("No fresh enhanced frames arrived. Select Loupe to retry.");
         else if (!na::on12::NativeRoute() && !na::observe::ComparisonSamplerBaselineAvailable())
@@ -5550,6 +5564,7 @@ Stats GetStats()
     s.initialized = g_initialized.load();
     s.core_ready=g_core_started.load();s.menu_enabled=g_menu_enabled.load();
     s.open = g_open.load() ? 1u : 0u;
+    s.picture_tools = lens_offered() ? 1u : 0u;
     s.have_queue = g_direct_queue.load() ? 1u : 0u;
     s.gamepad_hooked = g_gamepad_hooked.load();
     s.fps = g_fps.load();
