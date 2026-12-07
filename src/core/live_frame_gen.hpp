@@ -10,6 +10,7 @@
 //    of blended, depth-less draws ends right before the one draw into the shown buffer.
 #pragma once
 
+#include <array>
 #include <cstdio>
 #include <cmath>
 #include <cstddef>
@@ -407,9 +408,8 @@ constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
 // hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
 // The copy may instead be taken after the first `skip` draws of the run, and the picture says which skip is
-// right: the share separated as interface can only fall as skip grows, so the smallest skip whose share is at or
-// under `limit` is found by halving (about log2(run) trials). While it is searched for no generated picture is
-// shown (Hold). No skip short of the whole run fits: the run is not an interface at all (Fail).
+// right. Bisect as if coverage falls monotonically, then probe a bounded number of missed points
+// if that finds no split. During search, show the game's real picture only.
 struct SplitSearch {
     enum class State : uint8_t { Trying, Settled, Failed };
     enum class Step : uint8_t { Hold, Show, Fail };
@@ -420,6 +420,37 @@ struct SplitSearch {
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
     float last_share = 0.f;
+    // A uint32_t range takes at most 33 bisections. Leave one entry for the previously rejected point.
+    std::array<uint32_t, 35> tested{};
+    uint32_t tested_count = 0, scan = 0, extra = 0;
+    bool scanning = false;
+    static constexpr uint32_t no_copy = UINT32_MAX;
+    uint32_t last_verified = no_copy;
+    bool retrying_verified = false;
+    uint64_t last_measured = 0;
+    bool tracking_measurements = false, measurement_gap = false;
+
+    enum class Measurement { Current, Missing, Lost, Resumed };
+    Measurement ObserveMeasurement(uint64_t present, bool measured)
+    {
+        constexpr uint64_t gap_presents = 120;
+        if (!tracking_measurements || measured) {
+            tracking_measurements = true;
+            last_measured = present;
+        }
+        if (measured && measurement_gap) {
+            measurement_gap = false;
+            return Measurement::Resumed;
+        }
+        if (present >= last_measured && present - last_measured >= gap_presents && !measurement_gap) {
+            measurement_gap = true;
+            waited = frames = 0;
+            px = total = 0;
+            return Measurement::Lost;
+        }
+        return measurement_gap ? Measurement::Missing : Measurement::Current;
+    }
+
     // `share_limit`: CoverLimit(0.25, the Referee's interface share). Fixed for the whole search (the halving
     // needs one mark).
     void Start(uint32_t run_draws, uint32_t first_skip = 0, float share_limit = 0.25f)
@@ -432,18 +463,43 @@ struct SplitSearch {
     void RestartAfterLeak(float share_limit)
     {
         const uint32_t rejected = skip;
+        const uint32_t alternative = last_verified;
         Start(run, 0, share_limit);
+        last_verified = rejected;
         lo = rejected < run ? rejected + 1 : run;
-        skip = lo + (hi - lo) / 2;
+        if (rejected < run) tested[tested_count++] = rejected;
+        if (alternative < run && alternative != rejected) {
+            skip = alternative;
+            retrying_verified = true;
+        } else if (lo >= run) TryUntested();
+        else skip = lo + (hi - lo) / 2;
     }
-    bool HasLaterCopy() const { return run && skip < run - 1; }
+    bool HasOtherCopy() const { return run > 1; }
+
+    Step TryUntested()
+    {
+        scanning = true;
+        constexpr uint32_t max_extra = 12;
+        while (scan < run && extra < max_extra) {
+            const uint32_t candidate = scan++;
+            bool seen = false;
+            for (uint32_t i = 0; i < tested_count; ++i) seen |= tested[i] == candidate;
+            if (seen) continue;
+            skip = candidate;
+            ++extra;
+            return Step::Hold;
+        }
+        skip = run;
+        state = State::Failed;
+        return Step::Fail;
+    }
     // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
     Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
     {
         if (decided) *decided = false;
         if (state == State::Settled) return Step::Show;
         if (state == State::Failed) return Step::Fail;
-        if (lo >= run) { state = State::Failed; return Step::Fail; }
+        if (!scanning && !retrying_verified && lo >= run) return TryUntested();
         if (!total_px || !judged) return Step::Hold;
         if (waited < settle) { waited += judged; return Step::Hold; }
         px += double(interface_px); total += double(total_px); frames += judged;
@@ -451,12 +507,29 @@ struct SplitSearch {
         last_share = float(px / total);
         ++trials;
         if (decided) *decided = true;
-        if (last_share > limit) lo = skip + 1; else hi = skip;
         waited = frames = 0; px = total = 0;
+        if (retrying_verified) {
+            retrying_verified = false;
+            if (last_share <= limit) {
+                state = State::Settled;
+                return Step::Show;
+            }
+            // The alternate's previous win does not justify a monotonic bound in this layout.
+            tested[tested_count++] = skip;
+            return TryUntested();
+        }
+        if (scanning) {
+            if (last_share > limit) return TryUntested();
+            state = State::Settled;
+            return Step::Show;
+        }
+        tested[tested_count++] = skip;
+        if (last_share > limit) lo = skip + 1; else hi = skip;
         if (lo >= hi) {
             skip = lo;
-            state = skip >= run ? State::Failed : State::Settled;
-            return state == State::Settled ? Step::Show : Step::Fail;
+            if (skip >= run) return TryUntested();
+            state = State::Settled;
+            return Step::Show;
         }
         skip = lo + (hi - lo) / 2;
         return Step::Hold;

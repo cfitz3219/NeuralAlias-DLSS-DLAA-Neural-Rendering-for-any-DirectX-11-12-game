@@ -2530,6 +2530,10 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     e.depth_func = x->depth_read_only ? 0 : x->depth_func;
     e.vertices = vertices;
     e.indirect = indirect;
+    if (x->vp_n == 1) {
+        e.viewport_w = x->vp_w;
+        e.viewport_h = x->vp_h;
+    }
     e.viewport_sample = x->vpj_applied ? x->vpj_sample : 0;
     e.viewport_expanded = x->vpj_applied && x->vpj_expanded;
     e.viewport_shader_depth = x->vpj_shader_depth;

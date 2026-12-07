@@ -1247,6 +1247,16 @@ void TestLaunchMemory()
         auto newer = text;
         newer.replace(newer.find(" 3\n"), 3, " 2\n");
         check(again.Decode(newer, game, runtime) == Memory::Load::Stale && again.Empty(), "memory: another schema is not read");
+        const std::string header = "NA_REFEREE_MEMORY 3\n" + game + "\n" + runtime + "\n";
+        check(again.Decode(header + "k 0 world.inputs.corner -1 0\n", game, runtime) == Memory::Load::Invalid && again.Empty(),
+              "memory: a negative vote cannot become a preferred choice");
+        check(again.Decode(header + "c 0 0 1000001 0\n", game, runtime) == Memory::Load::Invalid,
+              "memory: coverage rejects votes beyond the writer's bound");
+        std::string boundary = text;
+        boundary.resize(Memory::max_encoded_bytes, '\n');
+        check(again.Decode(boundary, game, runtime) == Memory::Load::Loaded &&
+              again.Decode(boundary + "\n", game, runtime) == Memory::Load::Invalid && again.Empty(),
+              "memory: accept the decoder boundary and reject an oversized valid prefix");
         check(again.Decode("", game, runtime) == Memory::Load::Missing &&
               again.Decode(text + "9 9 9 1 1 1 0\n", game, runtime) == Memory::Load::Invalid && again.Empty() &&
               again.Decode(text + text.substr(text.rfind('\n', text.size() - 2) + 1), game, runtime) == Memory::Load::Invalid &&
