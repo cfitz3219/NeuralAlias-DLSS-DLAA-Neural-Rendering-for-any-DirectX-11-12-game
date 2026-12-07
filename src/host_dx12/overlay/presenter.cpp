@@ -2324,6 +2324,7 @@ HRESULT Present(const PresentArgs& a)
 
     // Render-small: the upscaler turns the render-size picture into the native slot texture on
     // the game's queue (its own list, executed before ours), then the menu draws on it.
+    auto delivered_picture = a.picture;
     bool upscaled = false;
     if (c->scaled) {
         const UpscaleFn fn = g_upscale.load(std::memory_order_acquire);
@@ -2335,6 +2336,7 @@ HRESULT Present(const PresentArgs& a)
             if (a.menu) a.menu(a.sc, a.queue, s.real_copy.Get(), a.user);
         } else {
             g_upscale_failed.fetch_add(1, std::memory_order_relaxed);
+            delivered_picture.submitted = false; // plain fallback carries no successful reconstruction
             want_fg = false;
         }
     }
@@ -2642,7 +2644,7 @@ HRESULT Present(const PresentArgs& a)
         }
         const HRESULT hr = present_texture(*c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                            s.alloc_present[0].Get(), a.sync, a.flags, false, engine_frame,
-                                           UINT_MAX, -1, nullptr, &a.picture, a.picture_result, a.pp);
+                                           UINT_MAX, -1, nullptr, &delivered_picture, a.picture_result, a.pp);
         release_slot(*c, s, pq);
         if (hr != S_OK) return hr;
         return advance_proxy(*c, a.queue);
@@ -2664,7 +2666,7 @@ HRESULT Present(const PresentArgs& a)
     job.frame_ms = c->frame_ms > 0 ? c->frame_ms : 16.7f;
     job.queue = a.queue;
     job.frame_id = c->frame_id - 1; // incremented above
-    job.picture = a.picture;
+    job.picture = delivered_picture;
     job.picture_result = a.picture_result;
     {
         std::unique_lock<std::mutex> jl(c->jm);

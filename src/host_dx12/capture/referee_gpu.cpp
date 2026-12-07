@@ -1147,6 +1147,7 @@ void maintain()
         g.swapchain = nullptr;
         g.invalidated = false;
         g.awaiting_result = g.trace_pair = g.raster_adjacent = g.trial_adjacent = false;
+        g.stats.why[0] = 0;
         set_phase(Phase::Idle);
     }
 }
@@ -1397,12 +1398,18 @@ void watchdog()
         retire();
         g.next_at = now + every_ms();
         break;
-    case Phase::Computing:
-        if (g.awaiting_result) {
-            ++g.stats.unpaired;
-            retire();
-        }
+    case Phase::Computing: {
+        const char* why = g.awaiting_result ? "the picture's native Present did not finish" :
+            !completed(g.compute_fence.Get(), g.compute_value) ? "the GPU did not finish the diagnostic sample" :
+            "the diagnostic worker did not accept the sample";
+        ++g.stats.unpaired;
+        std::snprintf(g.stats.why, sizeof g.stats.why, "%s", why);
+        na::eventlog::Emit("referee_state", "sample expired why=\"%s\"", why);
+        // Discard the evidence while keeping the resources owned until the fences retire.
+        retire();
+        g.next_at = now + every_ms();
         break;
+    }
     default: break;
     }
 }
