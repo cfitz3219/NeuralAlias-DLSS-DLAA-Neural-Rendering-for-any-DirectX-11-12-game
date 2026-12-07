@@ -151,7 +151,12 @@ int main(int argc,char** argv) {
     REQUIRE(na::host::StartFromIni(GetModuleHandleW(nullptr),name.c_str(),"BOOT TEST"));
     // Same ordering as our DXGI proxy's exported CreateDXGIFactory entry.
     na::host::WaitForObserveInstall();
-    if (added_upscaling_off) {
+    // The factory gate is bounded (three seconds) so a game is never held by
+    // a slow start. On a cold machine the start can outlast it; the chain made
+    // below would then predate observation and nothing in this test could
+    // supply its queue. Every check stays as strict: the test only waits for
+    // the start it is about to examine.
+    if (added_upscaling_off || na::host::GetStatus().early_gate_expired) {
         // This case tests policy and exit with the real observer installed.
         // If cold WARP initialization outlasts the factory gate, its test
         // queue must still be created after observation has started.

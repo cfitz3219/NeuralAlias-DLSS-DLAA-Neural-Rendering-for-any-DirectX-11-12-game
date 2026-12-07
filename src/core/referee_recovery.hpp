@@ -8,12 +8,15 @@ namespace na::referee {
 // VARIANT: referee/stage-recovery
 // Bits describe something the recorded frame actually used. Each alternative
 // changes one contributor and keeps the user's saved options intact.
-enum class RecoveryTool : uint8_t { None = 0, Bloom = 1, AmbientHistory = 2, CameraResidual = 4, ScreenFit = 8, Sharpen = 16 };
+// The two input-stage controls belonged to effects that were removed, so no submitted frame
+// records them and they are never chosen in a game. Their bits stay so remembered records and
+// the per-bit tables keep their places, and so the chooser keeps a stage with two controls.
+enum class RecoveryTool : uint8_t { None = 0, RetiredInput = 1, AmbientHistory = 2, CameraResidual = 4, ScreenFit = 8, Sharpen = 16 };
 constexpr uint8_t Bit(RecoveryTool tool) { return static_cast<uint8_t>(tool); }
 inline const char* ToolName(RecoveryTool tool)
 {
     switch (tool) {
-    case RecoveryTool::Bloom: return "reduce_bloom";
+    case RecoveryTool::RetiredInput: return "retired_input_control";
     case RecoveryTool::AmbientHistory: return "current_frame_ambient_shading";
     case RecoveryTool::CameraResidual: return "camera_without_residual";
     case RecoveryTool::ScreenFit: return "directly_measured_motion";
@@ -27,7 +30,7 @@ inline RecoveryTool NextTool(FlickerStage stage, uint8_t available)
     const auto has = [available](T t) { return (available & Bit(t)) != 0; };
     switch (stage) {
     case FlickerStage::Input:
-        if (has(T::Bloom)) return T::Bloom;
+        if (has(T::RetiredInput)) return T::RetiredInput;
         if (has(T::AmbientHistory)) return T::AmbientHistory;
         break;
     case FlickerStage::Reconstruction:

@@ -29,12 +29,9 @@ int main() {
     na::settings::Load();
     CHECK(na::settings::SharpenStrength(s.j2_sharpness) == 100);
     CHECK(strstr(na::settings::EffectiveSummary(), "j2.flow_loosen=50(builtin)") != nullptr);
-    CHECK(s.donut_tone==0&&s.donut_bloom==0&&s.donut_bias==800&&s.donut_white==3000);
     WritePrivateProfileStringW(L"experimental",L"nvrhi",L"1",na::settings::UserIniPath());
-    s.donut_tone=1;s.donut_bloom=1;s.donut_bias=625;s.donut_curve=1;s.donut_bloom_sigma=24000;
-    CHECK(na::settings::Save());s.donut_tone=0;s.donut_bloom=0;s.donut_bias=0;s.donut_curve=0;s.donut_bloom_sigma=4000;
-    na::settings::Load();CHECK(GetPrivateProfileIntW(L"experimental",L"nvrhi",99,na::settings::UserIniPath())==99);CHECK(s.donut_tone==0&&s.donut_bloom==1&&s.donut_bias==625&&s.donut_curve==1&&s.donut_bloom_sigma==24000);
-    s.donut_tone=0;s.donut_bloom=0;CHECK(na::settings::Save());
+    CHECK(na::settings::Save());
+    na::settings::Load();CHECK(GetPrivateProfileIntW(L"experimental",L"nvrhi",99,na::settings::UserIniPath())==99);
     CHECK(s.dlss_mode==4 && s.fg_preset==3 && s.fg_profile_override==1);
     CHECK(s.follow_game_resolution==1);
     CHECK(wcsstr(na::settings::UserIniPath(),scope)!=nullptr);

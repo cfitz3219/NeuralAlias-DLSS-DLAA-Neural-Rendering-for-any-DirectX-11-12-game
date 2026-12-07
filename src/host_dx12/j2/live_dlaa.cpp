@@ -37,6 +37,7 @@
 #include "host_dx12/fg/frame_gen.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
+#include "core/retry_ladder.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
@@ -62,7 +63,6 @@
 #include "host_dx12/observe/operation_snapshot.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/scale/auto_scene.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/native11/hud_free.hpp"
@@ -126,7 +126,6 @@ struct Slot {
     UINT64 fence_value = 0;
     na::nr::native::RecordingLease native_scale_use;
     std::array<ComPtr<ID3D12Resource>, 4> native_scale_resources;
-    std::shared_ptr<na::donut::Frame> grade;
     std::shared_ptr<const PhysicalInput> physical; // Layer2 payload used by this slot's list: kept
                                                    // until the slot is reused (its fence completed)
 };
@@ -649,7 +648,7 @@ struct LiveHud {
     uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
     uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
     uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
-    uint64_t learn_after = 0;      // presents: a failed learning is tried again after this many
+    na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint64_t presents = 0, attempts_at_present = 0, copies_at_present = 0;
     uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents (relearn after 120)
     uint32_t learned = 0, run = 0;
@@ -668,7 +667,7 @@ struct LiveHud {
     // The judgement on a sheet (LiveHudJudgeCover), and until when that variant stays dropped.
     na::fglive::CoverJudge cover;
     na::fglive::CoverJudge watch;    // observation only for a direct backbuffer snapshot
-    uint64_t cover_barred_until = 0; // presents
+    na::fglive::PresentPause cover_barred_until;
     bool cover_drop = false;         // the judgement dropped the variant: the next present forgets the sheet
     na::fglive::SplitSearch split;   // where inside the interface run the copy belongs (found on the picture)
     uint32_t known_skip = 0, known_run = 0, researches = 0;
@@ -990,8 +989,8 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_hud.variant = 0;
         g_live_hud.refused = false;
-        g_live_hud.cover_barred_until = g_live_hud.presents + 1800;
-        g_live_hud.learn_after = g_live_hud.presents + 600;
+        g_live_hud.cover_barred_until.Set(g_live_hud.presents, 1800, GetTickCount64());
+        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64());
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; looked for again later",
                  double(g_live_hud.cover.last_share) * 100.0);
         snprintf(g_live_hud.method, sizeof g_live_hud.method, "none: HUD not separable, real frames only");
@@ -1015,7 +1014,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
         g_live_hud.learned = 0;
         g_live_snapshot_k.store(-1, std::memory_order_release);
         g_live_hud.refused = false;
-        g_live_hud.learn_after = g_live_hud.presents; // at once
+        g_live_hud.learn_after.Clear(g_live_hud.presents); // at once
         snprintf(g_live_hud.verdict, sizeof g_live_hud.verdict, "The HUD sheet is being learned again (the frame's shape changed).");
         return true;
     }
@@ -4653,6 +4652,34 @@ void note_late_writer(ID3D12CommandList* list, uint64_t color, uint32_t skip_wri
         g.late_pso = e.producer; g.late_depth = e.with_depth; return;
     }
 }
+// A failure that can pass by itself (motion vectors that could not be built once, a list that was
+// rejected once) used to stop DLAA or upscaling until the game was restarted. Those stops are tried
+// again after a wait that grows (core/retry_ladder.hpp); three in a row and it stays stopped. Stops
+// where the game's own drawing state could not be put back are NOT tried again: staying off is the
+// safe answer there.
+std::mutex g_latch_retry_m;
+na::retry::Ladder g_latch_retry;
+bool g_latch_retryable = false;
+void note_retryable_latch(const char* what)
+{
+    std::lock_guard<std::mutex> lock(g_latch_retry_m);
+    g_latch_retry.Fail(GetTickCount64());
+    g_latch_retryable = true;
+    na::eventlog::Emit("j2_session", "stopped what=\"%s\" failures_in_a_row=%u next=%s", what, g_latch_retry.failures,
+                       g_latch_retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
+}
+// True when a retryable stop's wait is over (the caller clears the stop).
+bool retryable_latch_due()
+{
+    std::lock_guard<std::mutex> lock(g_latch_retry_m);
+    if (!g_latch_retryable) return false;
+    bool retried = false;
+    if (!g_latch_retry.MayRun(GetTickCount64(), &retried)) return false;
+    g_latch_retryable = false;
+    na::eventlog::Emit("j2_session", "trying again after a stop (try %u)", g_latch_retry.retries);
+    return true;
+}
+
 void note_late_frame()
 {
     static const char* const kMode[] = {"none", "class", "pair", "barrier", "boundary", "between", "between_entry", "known_ending"};
@@ -4864,6 +4891,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         dest.Reset();
         rw = ow = w; rh = oh = h;
         ++g.stats.upscale_refused;
+        // The log says WHY, once per change of reason (this runs every frame while it holds).
+        if (std::strncmp(g.stats.upscale_note, why, sizeof g.stats.upscale_note - 1) != 0)
+            na::eventlog::Emit("j2_upscale", "refused: %s (scene %ux%u; the picture stays at full size)", why, w, h);
         std::snprintf(g.stats.upscale_note, sizeof g.stats.upscale_note, "%s", why);
     };
     if (phys) { // Layer2: the destination and extent come from the same snapshot
@@ -5832,6 +5862,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         reason("Stopped: motion vectors could not be built.");
         g.latched = true;
+        note_retryable_latch("motion vectors could not be built");
         return false;
     }
     b.push_back(uav_barrier(g.motion.Get()));
@@ -5947,19 +5978,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // the old one built up survives a mode change.
         static uint64_t small_seen = 0;
         if (g.stats.small_dlss != small_seen) { small_seen = g.stats.small_dlss; na::dlss::ReleaseView(kViewId); ++g.stats.dlaa_fresh_features; }
-    }
-    auto grade_options=na::donut::CurrentOptions();
-    if (tool == Tool::Bloom) grade_options.bloom_amount *= .5f;
-    if(grade_options.tone||grade_options.bloom){
-        na::donut::Inputs di;di.color=e.color;di.format=typed(e.color->GetDesc().Format);di.width=rw;di.height=rh;
-        di.srgb=di.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||di.format==DXGI_FORMAT_R8G8B8A8_UNORM;di.reset=e.reset;di.stream=kViewId;
-        auto grade=na::donut::ScenePass().Prepare(g.device.Get(),g.queue.Get(),di,grade_options);
-        if(grade){if(inl){if(!na::nr::native::RetainRecording(l,grade))grade.reset();}else s.grade=grade;
-            if(grade&&grade->Record(l)) {
-                e.color=grade->Color();
-                if (grade_options.bloom && grade_options.bloom_amount > 0) recorded(Tool::Bloom);
-            }
-        }
     }
     if (smear == 2 && smear_ones(l, rw, rh)) e.bias_current_color = g_smear.ones.Get();
     {   // smear test 4: preset L on a fresh feature, and a fresh one again afterwards (presets apply at creation)
@@ -6249,6 +6267,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated) ++g.stats.dlss_failed;
+    else { std::lock_guard<std::mutex> retry_lock(g_latch_retry_m); g_latch_retry.Good(); } // a good stretch forgives an earlier stop
     if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
     if (capture_armed) {
         // Evidence capture: copied in this same list right after the evaluate, so the GPU
@@ -6462,6 +6481,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                       na::dlss::GetStats().reason);
         reason(why);
         g.latched = true;
+        note_retryable_latch("the DLAA list was rejected");
         return false;
     }
     if (!evaluated) {
@@ -8087,7 +8107,6 @@ struct SmallRing {
     ComPtr<ID3D12Fence> fence;
     UINT64 next = 1;
     uint32_t slot = 0;
-    std::shared_ptr<na::donut::Frame> grade[kRing];
     std::shared_ptr<void> hud_owner[kRing];
     std::shared_ptr<na::j2::native_hud::Picture> hud_picture[kRing];
     struct HudAssociation{uint64_t source=0,generation=0;} hud_association[kRing];
@@ -9201,13 +9220,6 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
-        const auto grade_options=na::donut::CurrentOptions();
-        if(grade_options.tone||grade_options.bloom){
-            na::donut::Inputs di;di.color=e.color;di.format=typed(e.color->GetDesc().Format);di.width=rw;di.height=rh;
-            di.srgb=di.format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||di.format==DXGI_FORMAT_R8G8B8A8_UNORM;di.reset=e.reset;di.stream=kSmallViewId;
-            auto grade=na::donut::ScenePass().Prepare(g_small.device.Get(),queue,di,grade_options);
-            if(grade&&grade->Record(l)){g_small.grade[si]=grade;e.color=grade->Color();}
-        }
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
         if (dlss && record_nr) {
             na::nr::EvalInputs guides{};
@@ -9452,6 +9464,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         ++g.stats.small_failed;
         small_note("Render-small: its upscale list was rejected.");
         g.latched = true;
+        note_retryable_latch("the render-small upscale list was rejected");
         return false;
     }
     ID3D12CommandList* lists[] = {l,replay};const UINT count=replay?2u:1u;
@@ -9633,7 +9646,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
         bool live_learn = false;
         if (!reduced && !native && frame && live_fg_on() && !live_variant_active()) {
             std::lock_guard<std::mutex> hud_lock(g_live_hud.m);
-            live_learn = g_live_hud.presents >= g_live_hud.learn_after;
+            live_learn = g_live_hud.learn_after.Over(g_live_hud.presents, GetTickCount64());
         }
         if (!reduced && !native && frame && !g_record_stage && ((!g_record_done && na::capture::j2::Armed()) || live_learn) &&
             !g_screen_discovery_installed.load(std::memory_order_acquire)) { InstallScreenDiscovery(); g_record_owns_hooks = true; }
@@ -9772,7 +9785,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                 if(live_fg_on()){
                     na::fglive::Sheet learned;na::fglive::Snapshot snap;
                     bool allow_sheet;
-                    { std::lock_guard<std::mutex> hud_lock(g_live_hud.m); allow_sheet = g_live_hud.presents >= g_live_hud.cover_barred_until; }
+                    { std::lock_guard<std::mutex> hud_lock(g_live_hud.m); allow_sheet = g_live_hud.cover_barred_until.Over(g_live_hud.presents, GetTickCount64()); }
                     const auto variant=na::fglive::ChooseHudVariant(g_trace.frame,shown,shown_size.ow,shown_size.oh,&learned,&snap,allow_sheet);
                     bool late=variant==na::fglive::HudVariant::SheetAfterScene; // the sheet also carries the scene
                     const char* late_why=nullptr;
@@ -9828,7 +9841,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     if(!live_found){
                         const size_t n=strlen(g_live_hud.verdict);
                         if(n+1<sizeof g_live_hud.verdict){g_live_hud.verdict[n]=')';g_live_hud.verdict[n+1]=0;}
-                        g_live_hud.learn_after=g_live_hud.presents+600; // look again in about ten seconds
+                        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64()); // look again in about ten seconds
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"none: HUD not separable, real frames only");
                     }else{
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
@@ -10666,6 +10679,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
     const na::observe::HostWorkScope host; // our objects and our list are never observed as the game's
     std::unique_lock<std::mutex> lock(g.m);
+    if (g.latched && retryable_latch_due()) g.latched = false;
     if (g.latched) {
         g.stats.active = false;
         lock.unlock();

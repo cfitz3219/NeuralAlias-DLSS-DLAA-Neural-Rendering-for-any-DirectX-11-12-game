@@ -1,6 +1,5 @@
 #include "host_dx12/settings.hpp"
 #include "core/anisotropic_auto.hpp"
-#include "host_dx12/effects/donut.hpp"
 // J2 on Anno's shape (the run that crashed, 2026-10-26): the path the game takes,
 // not the convenient one.
 //   - submissions go through ExecuteBegin/End around J2, as the overlay does;
@@ -379,13 +378,6 @@ int main(int argc, char** argv)
         if (desc.VendorId != 0x10DE) { printf("SKIP: real DLAA needs NVIDIA hardware\n"); return test::kSkip; }
     }
     ID3D12Device* dev = d.device.Get();
-    bool test_donut=false;for(int i=3;i<argc;++i)test_donut|=std::strcmp(argv[i],"--donut")==0;
-    if(test_donut){
-        auto warm=test::CreateTexture(dev,64,32,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_FLAG_NONE);
-        na::donut::Inputs in;in.color=warm.Get();in.format=DXGI_FORMAT_R16G16B16A16_FLOAT;in.width=64;in.height=32;
-        na::donut::Options o;o.tone=true;o.bloom=true;na::donut::ScenePass().Prepare(dev,d.queue.Get(),in,o);
-        REQUIRE(na::donut::ScenePass().WaitPrepared(30000));na::settings::Get().donut_tone=1;na::settings::Get().donut_bloom=1;
-    }
     ID3D12CommandQueue* q = d.queue.Get();
     REQUIRE(na::observe::InstallProducers(dev, q, /*hook_queue_execute=*/false));
     // Reproduce the extra observation used by the older Sniper package while
@@ -1491,7 +1483,6 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
         } else CHECK(s1[0] == 0 && s1[1] == 0 && s1[2] == 0);      // the scene's clear (0.2,0.3,0.4) was replaced by the DLAA result
     }
     CHECK(dev->GetDeviceRemovedReason() == S_OK);
-    if(test_donut)CHECK(na::donut::ScenePass().GetStats().recorded>0);
     na::j2::SetEnabled(false);
     d.WaitIdle();
     na::j2::Shutdown();

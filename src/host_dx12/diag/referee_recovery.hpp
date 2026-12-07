@@ -31,9 +31,8 @@ inline uint64_t EvaluationConfiguration(uint32_t preset, uint32_t cf, uint32_t d
         // Twelve fixed numbers where a removed effect's settings were (its defaults), so a
         // configuration remembered by an earlier build still matches.
         0u, 100u, 2u, 500u, 1u, 1457u, 615u, 2000u, 0u, 2200u, 3300u, 850u,
-        set.donut_tone.load(), set.donut_bloom.load(), set.donut_curve.load(), set.donut_amount.load(),
-        set.donut_bias.load(), set.donut_white.load(), set.donut_speed_up.load(), set.donut_speed_down.load(),
-        set.donut_bloom_amount.load(), set.donut_bloom_sigma.load(), set.donut_bloom_threshold.load()
+        // Eleven more for the removed glow effect (its defaults), for the same reason.
+        0u, 0u, 0u, 100u, 800u, 3000u, 1000u, 500u, 100u, 16000u, 1000u
     };
     uint64_t hash = 14695981039346656037ull;
     for (const auto value : configuration) hash = (hash ^ value) * 1099511628211ull;

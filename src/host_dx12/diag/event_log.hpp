@@ -22,6 +22,12 @@ inline std::atomic<uint64_t> g_total{0};
 inline std::mutex g_mu;
 inline std::vector<std::string> g_queue;
 constexpr size_t kMaxQueued = 8192;           // ~5 s of per-frame flapping at 1000+ fps
+// Flight recorder: the newest lines are also kept here, whatever the status writer has drained or
+// the queue has dropped, so that the record written when the graphics device is removed (diag/dred.cpp)
+// carries the decisions made just before it. A crash then names what the program was doing.
+constexpr size_t kRecent = 256;
+inline std::string g_recent[kRecent];
+inline size_t g_recent_next = 0, g_recent_count = 0;
 
 // Who is acting on this thread (panel, mode commit, ini reload...); "code" otherwise.
 inline thread_local const char* t_source = nullptr;
@@ -51,8 +57,21 @@ inline void Emit(const char* category, const char* fmt, ...)
     if (m <= 0) return;
     g_total.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(g_mu);
+    g_recent[g_recent_next].assign(line, static_cast<size_t>((std::min)(m, int(sizeof line) - 1)));
+    g_recent_next = (g_recent_next + 1) % kRecent;
+    if (g_recent_count < kRecent) ++g_recent_count;
     if (g_queue.size() >= kMaxQueued) { g_dropped.fetch_add(1, std::memory_order_relaxed); return; }
     g_queue.emplace_back(line, static_cast<size_t>((std::min)(m, int(sizeof line) - 1)));
+}
+
+// The newest lines, oldest first (see kRecent).
+inline std::string Recent()
+{
+    std::string out;
+    std::lock_guard<std::mutex> lk(g_mu);
+    const size_t first = (g_recent_next + kRecent - g_recent_count) % kRecent;
+    for (size_t i = 0; i < g_recent_count; ++i) out += g_recent[(first + i) % kRecent];
+    return out;
 }
 
 // Edge detector: emits only when the value changes, so per-frame callers stay cheap.

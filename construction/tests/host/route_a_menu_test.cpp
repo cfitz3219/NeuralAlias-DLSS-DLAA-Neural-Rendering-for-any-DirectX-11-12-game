@@ -24,7 +24,6 @@ int main() {
     CHECK(na::mode::BuildSavedRequest(0,13,3440,1440,saved) && saved.render_w==3440 && saved.render_h==1440);
     CHECK(!na::mode::BuildSavedRequest(99,13,3440,1440,saved));
     auto& st=na::settings::Get();
-    CHECK(!st.donut_tone && !st.donut_bloom);
     st.motion_enabled=0; st.nr_paper_white=200; st.dlss_mode=4; st.fg_preset=3;
     auto ms=na::motion::GetStats();
     std::printf("motion requested=0 observed=%u\n",ms.enabled);
@@ -88,10 +87,11 @@ int main() {
     int experimental=0;
     for(int i=0;i<na::menu::Count();++i){
         const auto* section=na::menu::At(i);
-        if(!strcmp(section->title,"Lighting")){
+        if(!strcmp(section->title,"GPU infrastructure")){
             CHECK(na::menu::ResolvePage(*section)==na::menu::Page::Experimental);++experimental;
         }
         CHECK(strstr(section->title,"Ambient Occlusion")==nullptr);
+        CHECK(strcmp(section->title,"Lighting")!=0); // the removed glow effect's row
     }
     CHECK(experimental==1);
     // Draw the real DLAA enhancements too, including the large automatic total.
@@ -106,9 +106,10 @@ int main() {
     // Live-DLAA-only games must expose the same pages without Route A registration.
     na::menu::Clear();na::overlay::RegisterLiveDlaaMenu();int effects=0;
     for(int i=0;i<na::menu::Count();++i){const auto* section=na::menu::At(i);
-        if(!strcmp(section->title,"Lighting")||!strcmp(section->title,"GPU infrastructure")){CHECK(section->page==na::menu::Page::Experimental);++effects;}
+        if(!strcmp(section->title,"GPU infrastructure")){CHECK(section->page==na::menu::Page::Experimental);++effects;}
+        CHECK(strcmp(section->title,"Lighting")!=0);
     }
-    CHECK(effects==2);
+    CHECK(effects==1);
     na::j2::SetEnabled(false);
     {
         namespace native = na::referee::route_a;

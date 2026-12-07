@@ -1415,7 +1415,12 @@ ID3D12CommandQueue* native_present_queue(ID3D11Device* d11)
     DXGI_ADAPTER_DESC ad{};
     if (FAILED(d11->QueryInterface(IID_PPV_ARGS(&dxgi))) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&ad))) return nullptr;
     std::lock_guard<std::mutex> lk(g_npd_m);
-    if (!g_npd.queue || g_npd.luid.LowPart != ad.AdapterLuid.LowPart || g_npd.luid.HighPart != ad.AdapterLuid.HighPart) {
+    // Our own DX12 device for DX11 games was only made again when the graphics card changed. After a
+    // driver reset it is lost for good, and every later chain was given the dead queue: no Frame
+    // Generation for the rest of the session. A lost device is made again here.
+    const bool lost = g_npd.d12 && FAILED(g_npd.d12->GetDeviceRemovedReason());
+    if (lost && g_log) g_log("dx11 proxy: its own DX12 device was lost; it is made again for this chain");
+    if (!g_npd.queue || lost || g_npd.luid.LowPart != ad.AdapterLuid.LowPart || g_npd.luid.HighPart != ad.AdapterLuid.HighPart) {
         NativePresentDevice n;
         n.luid = ad.AdapterLuid;
         na::host::InternalFactoryScope internal;

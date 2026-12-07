@@ -99,10 +99,6 @@ struct Settings {
     std::atomic<int32_t> win_x{0}, win_y{0}, win_w{0}, win_h{0};
     // Neural Rendering (A30, [nr] section). Off by default; percentages 0..100.
     std::atomic<uint32_t> nr_enabled{0};
-    // Optional Donut scene grade/Bloom; disabled by default, [donut].
-    std::atomic<uint32_t> donut_tone{0},donut_bloom{0},donut_amount{100},donut_bias{800},donut_white{3000};
-    std::atomic<uint32_t> donut_speed_up{1000},donut_speed_down{500},donut_curve{0};
-    std::atomic<uint32_t> donut_bloom_amount{100},donut_bloom_sigma{16000},donut_bloom_threshold{1000};
     std::atomic<uint32_t> nr_intensity{100};
     std::atomic<uint32_t> j2_sharpness{SharpenSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch

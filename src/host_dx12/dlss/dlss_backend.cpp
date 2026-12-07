@@ -5,6 +5,7 @@
 #include "host_dx12/dlss/call_origin.hpp"
 
 #include "core/frame_contract.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 
 #include <wrl/client.h>
@@ -2252,6 +2253,7 @@ Prepared WaitPrepared(const EvalDesc& d, double* waited_ms)
     std::unique_lock<std::mutex> lock(g.m);
     const Key k = key_of(d);
     if (g.prep.state == Prepared::None || !(g.prep.key == k)) return view_has_locked(k) ? Prepared::Ready : Prepared::None;
+    const na::stall::Step stall("DLSS: waiting for NVIDIA to finish preparing the chosen level");
     g_prep_cv.wait_for(lock, std::chrono::seconds(2), [&] { return g.prep.state != Prepared::Making || !(g.prep.key == k); });
     if (waited_ms) *waited_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return g.prep.key == k ? g.prep.state : Prepared::None;

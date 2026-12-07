@@ -44,7 +44,6 @@ endif()
 na_host_test(jitter_probe_test SOURCES jitter_probe_test.cpp LIBS core_gpu dxgi LABELS gpu)
 na_host_test(background_work_test SOURCES background_work_test.cpp LIBS host_background dxgi LABELS gpu)
 na_host_test(gpu_services_test SOURCES gpu_services_test.cpp LIBS host_gpu_services dxgi d3dcompiler LABELS gpu)
-na_host_test(donut_test SOURCES donut_test.cpp LIBS host_dx12 dxgi LABELS gpu)
 na_host_test(dred_test SOURCES dred_test.cpp LIBS host_diag dxgi LABELS gpu)
 na_host_test(gpu_breadcrumbs_test SOURCES gpu_breadcrumbs_test.cpp LIBS host_diag dxgi LABELS gpu)
 na_host_test(mem_alloc_test SOURCES mem_alloc_test.cpp LIBS host_dx12 dxgi LABELS gpu)
@@ -693,7 +692,7 @@ if(TARGET host_native11)
       COMMAND ${CMAKE_COMMAND} -E copy_if_different "${NA_DLSS_DLL}" "$<TARGET_FILE_DIR:native11_dlaa_test>")
     # The same test with DLSS in the 64-bit companion program: the route every 32-bit game takes.
     # It is the only place the consumer's two-list companion path, sharpening after the companion,
-    # and ambient shading and bloom copied into the shared colour run outside a game.
+    # and a picture copied into the shared colour run outside a game.
     if(CMAKE_SIZEOF_VOID_P EQUAL 8)
       add_dependencies(native11_dlaa_test NeuralAliasDlaa64)
       add_custom_command(TARGET native11_dlaa_test POST_BUILD
@@ -829,17 +828,6 @@ na_host_test(session_ownership_test SOURCES session_ownership_test.cpp LIBS host
 add_test(NAME host_overlay_cursor_cleanup_test COMMAND overlay_bootstrap_test --cursor-cleanup)
 set_tests_properties(host_overlay_cursor_cleanup_test PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77 LABELS "host;gpu")
 
-if(NA_HAVE_DONUT)
-  add_test(NAME host_donut_between_integration COMMAND j2_anno_shape_test 1 1 --planes --donut)
-  add_test(NAME host_donut_inline_integration COMMAND j2_anno_shape_test 1 1 --inline --donut)
-  add_test(NAME host_donut_msaa_integration COMMAND j2_anno_shape_test 4 4 --planes --donut)
-  set_tests_properties(host_donut_between_integration host_donut_inline_integration host_donut_msaa_integration PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
-endif()
-
-if(NA_HAVE_NVRHI AND NA_HAVE_DONUT)
-  add_test(NAME host_donut_nvrhi_test COMMAND donut_test --nvrhi)
-  set_tests_properties(host_donut_nvrhi_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")
-endif()
 if(NA_HAVE_NVRHI AND NA_HAVE_NGX_SDK)
   add_test(NAME host_nr_nvrhi_test COMMAND nr_queue_test --nvrhi)
   set_tests_properties(host_nr_nvrhi_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS "host;gpu")

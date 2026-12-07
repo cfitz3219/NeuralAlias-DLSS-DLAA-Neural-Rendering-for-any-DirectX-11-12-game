@@ -21,12 +21,12 @@
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "core/first_setup.hpp"
+#include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/native11/camera_pick.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
@@ -76,7 +76,6 @@ struct Slot {
     ComPtr<ID3D11UnorderedAccessView> float_view;
     DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
     uint64_t native_done = 0, effects_done = 0;
-    std::shared_ptr<donut::Frame> grade;
     // Draw replay: this frame's replayed positions, packed by the game's context (native11/draw_replay.hpp Pack).
     SharedTexture positions;
     ComPtr<ID3D11UnorderedAccessView> positions_view;
@@ -105,6 +104,8 @@ struct Session {
     bool measured_last = false;    // the last delivered frame's motion was measured, not from a camera
     neural_alias::JitterMode jitter_history{}; // established by delivered DLAA history
     bool failed = false;
+    na::retry::Ladder retry;       // a failure is tried again after a wait (core/retry_ladder.hpp), not kept until restart
+    char failed_why[160] = {};
     // Draw replay (native11/draw_replay.hpp): the DX12 host's rasteriser (j2/replay_motion.hpp) on
     // this device. Each frame's positions are copied out of its slot's shared texture into one of
     // these buffers, which stays as the next frame's history; a buffer is reused once the DX12 work
@@ -174,7 +175,7 @@ std::atomic<uint32_t> last_no_pair{0};
 constexpr uint64_t kJitterGraceFrames = 8;
 std::atomic<uint64_t> delivered_size{0}, delivered_at{0};
 std::atomic<uint32_t> applied_preset{0}, applied_sharpness{0}, jitter_positions{0};
-// Frames whose bloom picture was copied into the shared colour for the companion.
+// Frames whose own picture was copied into the shared colour for the companion.
 std::atomic<uint64_t> companion_shaded{0};
 std::atomic<int> raster_slot{-1};
 std::atomic<bool> evaluation_capture_pending{false};
@@ -469,6 +470,10 @@ void ReplayHandoffFailed(Session& s, HRESULT hr, const char* operation)
 bool FailSession(Session& s, const char* why)
 {
     s.failed = true;
+    s.retry.Fail(GetTickCount64());
+    strncpy_s(s.failed_why, why, _TRUNCATE);
+    na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=%s", why, s.retry.failures,
+                       s.retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
     return Skip(why);
 }
 } // namespace
@@ -551,7 +556,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (g_first_setup.load(std::memory_order_acquire) == 1) return Skip(kGettingReady); // its thread holds `mutex`
     std::lock_guard<std::mutex> lock(mutex);
     auto& s = State();
-    if (s.failed) return false;
+    if (s.failed) {
+        // One failed step (an image that could not be made during a size change, a list that would
+        // not close) used to end DLAA until the game was restarted. It is tried again after a wait
+        // that grows; three failures in a row and it stays off, with the reason kept on screen.
+        bool retried = false;
+        if (!s.retry.MayRun(GetTickCount64(), &retried)) return Skip(s.failed_why[0] ? s.failed_why : "DLAA stopped after a failure.");
+        s.failed = false;
+        if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.retries);
+    }
     {   // Draw replay off for a few seconds: its buffers on both devices are given back once every frame
         // that used them has retired (made again when replay is next on).
         static ULONGLONG off_since = 0;
@@ -662,7 +675,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                            measured ? "measured_instead (history kept unless the pictures show a new scene)" : "reset (the camera is required)");
     }
     using Tool = referee::RecoveryTool;
-    const auto lighting = donut::CurrentOptions();
     const uint32_t preset = settings::Get().j2_preset.load();
     const bool jitter_requested = j2::Jitter();
     const neural_alias::JitterDiagnostic debug_jitter{settings::Get().j2_debug_jitter.load(std::memory_order_relaxed)};
@@ -803,7 +815,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // reusing its private descriptors, flow history and effect ownership.
     nr::native::Reset(list);
     if (slot.after) nr::native::Reset(slot.after.Get());
-    slot.grade.reset();
     if (FAILED(slot.allocator->Reset()) || FAILED(list->Reset(slot.allocator.Get(), nullptr)))
         return FailSession(s, "Could not reset the native effects list.");
     auto* shared_depth = slot.depth.Effects();
@@ -1292,9 +1303,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     gpu_mark(kGpuMotion);
     dlss::EvalDesc eval{};
     eval.color = slot.color.Effects();
-    // The optional bloom pass hands DLSS a picture of its own. On the
-    // companion route that picture is copied into the shared scene colour below, because the shared
-    // colour is the one the companion reads.
     eval.depth = shared_depth;
     eval.motion = slot.motion.Get();
     eval.output = slot.output.Effects();
@@ -1311,18 +1319,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     eval.preset = preset == 255 ? 12 : preset;
     eval.view_id = physical ? kNativeView + 0x100 + frame.world_level : kNativeView;
     eval.ordered_feature_group = kNativeView; // the folded levels' features are created in the safe order (dlss_backend)
-    if (lighting.tone || lighting.bloom) {
-        donut::Inputs gi;
-        gi.color = eval.color; gi.format = cf; gi.width = ci.width; gi.height = ci.height;
-        gi.srgb = !hdr; gi.reset = reset_history; gi.stream = kNativeView;
-        auto options = lighting;
-        if (tool == Tool::Bloom) options.bloom_amount *= .5f;
-        slot.grade = donut::ScenePass().Prepare(s.device.Get(), s.queue.Get(), gi, options);
-        if (slot.grade && slot.grade->Record(list)) {
-            eval.color = slot.grade->Color();
-            if (options.bloom && options.bloom_amount > 0) recorded(Tool::Bloom);
-        }
-    }
     // DLSS Quality / Performance (the fold, fold/fold_pass.hpp, the same as on the DX12 route). The level
     // on screen keeps running while everything a newly asked level needs is made beside it, off the frame;
     // the screen changes once it all exists (Handover). A level that cannot save the game's shading is
@@ -1957,6 +1953,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     applied_sharpness.store(sharpened, std::memory_order_relaxed);
     // >= 0 means jitter is in the picture: the provider rasterised this frame's scene with the sample.
     raster_slot.store(frame.raster.applied ? (std::max)(frame.camera.vs_slot, 0) : -1, std::memory_order_relaxed);
+    s.retry.Good(); // a good stretch of delivered frames forgives an earlier failure
     delivered_at.store(GetTickCount64(), std::memory_order_relaxed);
     if (frame.raster.qualified && j2::Jitter()) ask_next_jitter();
     reason.store(measured ? "Native DX11 DLAA delivered before the scene consumer (motion measured, no camera)."
@@ -2116,7 +2113,7 @@ int FormatStatus(char* out, size_t capacity)
         out[n++] = ' ';
         const int more = dlaa_remote::FormatStatus(out + n, capacity - static_cast<size_t>(n));
         if (more > 0) n += more;
-        // Proof that bloom reached the picture the companion reads.
+        // How often a picture other than the shared colour was copied for the companion.
         if (static_cast<size_t>(n) + 40 < capacity) {
             const int tail = std::snprintf(out + n, capacity - static_cast<size_t>(n), " companion_shaded=%llu",
                                            static_cast<unsigned long long>(companion_shaded.load(std::memory_order_relaxed)));

@@ -21,7 +21,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(donut_bloom) F(donut_amount) F(donut_bias) F(donut_white) F(donut_speed_up) F(donut_speed_down) F(donut_curve) F(donut_bloom_amount) F(donut_bloom_sigma) F(donut_bloom_threshold) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -103,17 +103,6 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    target.donut_tone.store(0); /* adaptive tone mapping removed 2026-11-06 (Cort); an old tone=1 is ignored */
-    target.donut_bloom.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom",0,ini),0u,1u));
-    target.donut_amount.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"amount",100,ini),0u,100u));
-    target.donut_bias.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"exposure",800,ini),0u,1600u));
-    target.donut_white.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"white",3000,ini),100u,20000u));
-    target.donut_speed_up.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"speed_up",1000,ini),0u,20000u));
-    target.donut_speed_down.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"speed_down",500,ini),0u,20000u));
-    target.donut_curve.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"curve",0,ini),0u,1u));
-    target.donut_bloom_amount.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_amount",100,ini),0u,1000u));
-    target.donut_bloom_sigma.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_sigma",16000,ini),4000u,64000u));
-    target.donut_bloom_threshold.store((std::clamp)(GetPrivateProfileIntW(L"donut",L"bloom_threshold",1000,ini),0u,20000u));
     target.nr_intensity.store(pct(L"intensity", 100));
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
@@ -440,18 +429,6 @@ bool SaveFromWorker()
     }
     // Backend selection is automatic; remove the obsolete user preference.
     ok &= WritePrivateProfileStringW(L"experimental",L"nvrhi",nullptr,ini)!=0;
-    const struct { const wchar_t* key; uint32_t value; } donut[] = {
-        {L"bloom",g_settings.donut_bloom.load()},
-        {L"amount",g_settings.donut_amount.load()},
-        {L"exposure",g_settings.donut_bias.load()}, /* was "bias" (absolute exposure, default -0.5 stops) until 2026-11-05 */
-        {L"white",g_settings.donut_white.load()},
-        {L"speed_up",g_settings.donut_speed_up.load()},
-        {L"speed_down",g_settings.donut_speed_down.load()},
-        {L"curve",g_settings.donut_curve.load()},
-        {L"bloom_amount",g_settings.donut_bloom_amount.load()},
-        {L"bloom_sigma",g_settings.donut_bloom_sigma.load()},
-        {L"bloom_threshold",g_settings.donut_bloom_threshold.load()}};
-    for (const auto& kv : donut) { swprintf_s(v,L"%u",kv.value);ok &= WritePrivateProfileStringW(L"donut",kv.key,v,ini)!=0; }
     struct { const wchar_t* key; uint32_t value; } motion[] = {
         {L"enabled", PersistedSwitch(2,g_settings.motion_enabled.load())}, {L"grid", g_settings.motion_grid.load()}, {L"perf", g_settings.motion_perf.load()},
         {L"downscale", g_settings.motion_downscale.load()}};

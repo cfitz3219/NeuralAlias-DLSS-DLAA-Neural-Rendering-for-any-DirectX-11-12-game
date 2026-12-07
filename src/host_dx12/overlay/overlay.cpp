@@ -1,6 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
-#include "host_dx12/effects/donut.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
@@ -90,6 +89,7 @@
 #include <ctime>
 #include "host_dx12/settings.hpp"
 #include "core/anisotropic_auto.hpp"
+#include "core/stall_watch.hpp"
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
@@ -1003,6 +1003,13 @@ void write_fglive_line()
 void write_status_line()
 {
     na::settings::PollHiddenSettings(); // hidden ini keys stay live (at most one check a second)
+    {   // Stall watch: this thread is not the game's presenting thread, so it can see a Present
+        // that has not returned for two seconds and say which step it is in. Once per freeze.
+        na::stall::Report frozen;
+        while (na::stall::Peek(frozen))
+            na::eventlog::Emit("stall", "state=still_inside where=%s held_ms=%llu step=\"%s\" step_ms=%llu why=\"the call has not returned to the game; this is the step it is in\"",
+                               frozen.where, static_cast<unsigned long long>(frozen.total_ms), frozen.slowest, static_cast<unsigned long long>(frozen.slowest_ms));
+    }
     if (!g_status_log[0]) return;
     ULONGLONG now = GetTickCount64();
     flush_events(); // timed transitions, written as soon as the discovery thread runs
@@ -1080,24 +1087,16 @@ void write_status_line()
     {char usage_line[1024];const int usage_bytes=na::usage::FormatLine(usage_line,sizeof(usage_line));
      if(usage_bytes>0)WriteFile(f,usage_line,DWORD((std::min)(usage_bytes,int(sizeof(usage_line)-1))),&written,nullptr);}
     write_vram_line();
-    { // Effects and shared GPU services: enabled state, work done, errors and the last reason.
-        const auto& st = na::settings::Get();
-        const auto bs = na::donut::ScenePass().GetStats();
+    { // Shared GPU services: work done, errors and the last reason.
         const auto gs = na::gpu::GetStats();
         char fx[1024];
         const int fn = snprintf(fx, sizeof fx,
-            "effects bloom{enabled=%u amount=%u recorded=%llu allocations=%llu busy=%llu bindings=%llu compiling=%u reason=\"%s\"} "
-            "gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
-            unsigned(st.donut_bloom.load()), unsigned(st.donut_bloom_amount.load()),
-            (unsigned long long)bs.recorded, (unsigned long long)bs.allocations, (unsigned long long)bs.busy, (unsigned long long)bs.bindings,
-            bs.compiling ? 1u : 0u, bs.reason,
+            "effects gpu_services{built=%u textures=%llu opens=%llu submits=%llu collections=%llu errors=%llu dispatches=%llu bindings=%llu retained=%llu}\r\n",
             gs.built ? 1u : 0u, (unsigned long long)gs.textures, (unsigned long long)gs.opens, (unsigned long long)gs.submits,
             (unsigned long long)gs.collections, (unsigned long long)gs.errors, (unsigned long long)gs.dispatches,
             (unsigned long long)gs.bindings, (unsigned long long)gs.retained);
         if (fn > 0) WriteFile(f, fx, DWORD((std::min)(fn, int(sizeof fx) - 1)), &written, nullptr);
-        static std::string last_b;
         static uint64_t last_errors = 0;
-        if (last_b != bs.reason) { last_b = bs.reason; na::eventlog::Emit("bloom", "reason=\"%s\"", bs.reason); }
         static ULONGLONG last_table_tick = 0;
         static uint64_t last_table_total = ~0ull;
         if (now - last_table_tick >= 60000) { // the game's sampler table, when it grew
@@ -2939,6 +2938,25 @@ void discard_menu_init_locked()
 bool ensure_init_locked(IDXGISwapChain* sc)
 {
     if (g_state.imgui_ready) {
+        // A replacement chain may belong to a NEW graphics device (the game rebuilt it after a driver
+        // reset, or a launcher handed over to the game) or to another window. The menu's lists, heaps
+        // and textures belong to the old device and its input hook to the old window: drawing with
+        // them on the new chain removed the device. Compare both; on a change everything of the menu
+        // is discarded and made again below, as at the first start.
+        ComPtr<ID3D12Device> now_device;
+        DXGI_SWAP_CHAIN_DESC now_desc{};
+        const bool device_changed = SUCCEEDED(swapchain_d3d12_device(sc, now_device)) && now_device && now_device.Get() != g_state.device.Get();
+        const bool window_changed = SUCCEEDED(sc->GetDesc(&now_desc)) && now_desc.OutputWindow && g_state.hwnd && now_desc.OutputWindow != g_state.hwnd;
+        if (device_changed || window_changed) {
+            const bool old_lost = g_state.device && FAILED(g_state.device->GetDeviceRemovedReason());
+            if (!old_lost && !menu_draws_complete()) return false; // its own draws still run on the old device: next frame; never wait in Present
+            na::eventlog::Emit("overlay", "the game's chain now belongs to another %s%s%s: the menu is rebuilt for it (old device %s)",
+                               device_changed ? "device" : "", device_changed && window_changed ? " and " : "", window_changed ? "window" : "",
+                               old_lost ? "lost" : "alive");
+            discard_menu_init_locked();
+        }
+    }
+    if (g_state.imgui_ready) {
         // A78: a replacement chain for the same window (on_chain_gone cleared
         // the slot) must be adopted here; the early return never did, so
         // resizes and later chain deaths went unnoticed and the buffer
@@ -4618,6 +4636,19 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
 // NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the markers go around the
 // game's Present and the driver's wait runs right after it returns, once everything below has finished
 // (the object lives for the whole hook). The presenter's own presents are not the game's frames.
+// Stall watch (core/stall_watch.hpp): a Present or a command submission that held a game thread
+// for a quarter of a second or more is written to the log with the step that took the time.
+// It only observes.
+struct StallFrame {
+    explicit StallFrame(const char* where) { na::stall::Enter(where); }
+    ~StallFrame()
+    {
+        na::stall::Report r;
+        if (na::stall::Leave(r))
+            na::eventlog::Emit("stall", "state=returned where=%s held_ms=%llu slowest_step=\"%s\" step_ms=%llu why=\"a game thread was held inside NeuralAlias; the named step took the largest share\"",
+                               r.where, static_cast<unsigned long long>(r.total_ms), r.slowest, static_cast<unsigned long long>(r.slowest_ms));
+    }
+};
 struct ReflexFrame {
     bool counted = false;
     na::latency::PresentToken token;
@@ -4634,6 +4665,7 @@ struct ReflexFrame {
 
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present(sc, sync, flags);
@@ -4674,9 +4706,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     const uint64_t t0 = qpc_us();
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
+    na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    work_step.End();
     const uint64_t t1 = qpc_us();
+    na::stall::Step show_step("the game's own present call (driver and display)");
     const HRESULT result = g_orig_present(sc, sync, flags);
+    show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result);
     finish_deferred_present(sc, after_present.Get());
@@ -4690,6 +4726,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
 HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* pp)
 {
+    StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present1(sc, sync, flags, pp);
@@ -4726,9 +4763,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     const bool menu_open = g_open.load(std::memory_order_acquire);
     ComPtr<ID3D12CommandQueue> after_present;
     na::referee::gpu::Presentation witness;
+    na::stall::Step work_step("NeuralAlias work before the picture is shown (menu, hand-over to the screen)");
     if (!(flags & DXGI_PRESENT_TEST) && !boundary_owns_native(sc)) on_present(sc, nullptr, &after_present, &witness);
+    work_step.End();
     const uint64_t t1 = qpc_us();
+    na::stall::Step show_step("the game's own present call (driver and display)");
     const HRESULT result = g_orig_present1(sc, sync, flags, pp);
+    show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result, pp);
     finish_deferred_present(sc, after_present.Get());
@@ -4815,6 +4856,11 @@ void on_chain_gone(IDXGISwapChain* sc)
     // chain can reuse them or rebuild them through ensure_buffers_locked.
     g_state.swapchain = nullptr;
     g_state.last_present.QuadPart = 0;
+    // The colour space belongs to the chain that was just destroyed. A game that leaves HDR by
+    // making a new chain, without calling SetColorSpace1 again, was still read as HDR10 (wrong menu
+    // brightness, wrong colour handling in Frame Generation and Neural Rendering). The next chain
+    // starts as "not said"; its own SetColorSpace1 sets it again.
+    g_color_space.store(DXGI_COLOR_SPACE_CUSTOM, std::memory_order_release);
 }
 // IUnknown::Release on the game's swap chain. The count the ORIGINAL returns
 // tells who is left: 0 = destroyed (we held nothing); HeldReferences(sc) = only
@@ -5016,6 +5062,7 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
     struct TraceExecute { ID3D12CommandQueue* q; ~TraceExecute(){na::nr::trace::Record("execute_end",q);} } trace_execute{q};
     na::nr::trace::Record("execute_begin",q,n && lists?lists[0]:nullptr,n);
     if(na::present::OwnsQueue(q)) { g_orig_execute(q,n,lists); return; }
+    StallFrame stall_frame("submit");
     if (q == g_texture_queue.load(std::memory_order_acquire)) {
         na::nr::Execute(q, n, lists, ForwardWithFgInputs);
         return;

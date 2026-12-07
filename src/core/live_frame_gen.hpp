@@ -403,6 +403,20 @@ struct CoverJudge {
 // What the judgement on the picture answers for a frame's generated pictures.
 constexpr uint32_t kCoverShow = 0, kCoverDropped = 1, kCoverHold = 2;
 
+// A pause that was counted in presents alone lasted longer the slower the game ran: 1,800 presents are
+// 30 seconds at 60 pictures a second but 45 at 40. The pause now also ends when its time is up, so it is
+// never longer than it is at 60 a second. (It can still be shorter at very high rates: the count ends it.)
+struct PresentPause {
+    uint64_t until_present = 0, until_ms = 0;
+    void Set(uint64_t present, uint64_t presents, uint64_t now_ms)
+    {
+        until_present = present + presents;
+        until_ms = now_ms + presents * 1000 / 60;
+    }
+    void Clear(uint64_t present = 0) { until_present = present; until_ms = 0; }
+    bool Over(uint64_t present, uint64_t now_ms) const { return present >= until_present || (until_ms && now_ms >= until_ms); }
+};
+
 // Where inside the interface run the copy belongs. Games draw more than the HUD in
 // that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must

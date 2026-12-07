@@ -154,7 +154,7 @@ function Get-RefereeSummary([string[]] $Lines) {
     if ($layerOrder) { $out.Add($layerOrder) }
     if ($recovery) {
         $names = @{
-            reduce_bloom = 'reduced bloom'; current_frame_ambient_shading = 'current-frame ambient shading'
+            retired_input_control = 'a retired input control'; current_frame_ambient_shading = 'current-frame ambient shading'
             camera_without_residual = 'camera motion without residual flow'
             directly_measured_motion = 'directly measured motion'; reduce_sharpening = 'reduced sharpening'
         }
