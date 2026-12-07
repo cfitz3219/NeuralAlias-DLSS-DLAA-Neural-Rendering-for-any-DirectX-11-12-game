@@ -262,11 +262,14 @@ private:
 // for a longer clean run, so a game that keeps slipping does not flip between two ways of drawing.
 class WorldRehearsal {
 public:
-    static constexpr uint32_t kFirst = 8, kLongest = 3600;
+    static constexpr uint32_t kFirst = 8, kLongest = 3600, kStableLiveFrames = 240;
     void Frame(bool clean)
     {
-        if (clean) { if (clean_ < kLongest) ++clean_; return; }
-        if (Live()) need_ = need_ >= kLongest / 8 ? kLongest : need_ * 8;
+        if (clean) { if (clean_ < kLongest + kStableLiveFrames) ++clean_; return; }
+        // Count sustained delivery after rehearsal, even when returning from the longest wait.
+        // A later isolated miss still holds this frame and requires fresh clean frames.
+        if (clean_ >= need_ + kStableLiveFrames) need_ = kFirst;
+        else if (Live()) need_ = need_ >= kLongest / 8 ? kLongest : need_ * 8;
         clean_ = 0;
     }
     bool Live() const { return clean_ >= need_; }
