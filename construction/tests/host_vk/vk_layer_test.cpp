@@ -114,6 +114,7 @@ bool g_dynamic = false;
 // "cuts": the frame is recorded over several command buffers whose cut points, pass counts and
 // number of mid-scene reads change from frame to frame (as a job-system engine does).
 bool g_cuts = false;
+bool g_sky = false;  // the shown picture is the evening sky of the DX menu's reference pictures
 bool g_menu = false; // the Home menu test: the shown picture is a warm colour, so the menu's colours have something to follow
 Mat ViewProj(double cx, double cy, double cz, double aspect)
 {
@@ -576,7 +577,7 @@ bool Init(Game& g)
 void Draws(Game& g, VkDescriptorSet set, uint32_t first, uint32_t count, const float color[4])
 {
     const float squares[4] = {color[0], color[1], color[2], 2.f}; // menu test: edges for the sharpening check
-    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, g_menu ? squares : color);
+    vkCmdPushConstants(g.rec, g.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16, color[3] > 2.5f ? color : g_menu ? squares : color);
     for (uint32_t i = first; i < first + count; ++i) {
         const uint32_t off = 256 * i;
         vkCmdBindDescriptorSets(g.rec, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pl, 0, 1, &set, 1, &off);
@@ -857,7 +858,8 @@ void Frame(Game& g)
     vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_hud);
     const float warm[4] = {0.80f, 0.42f, 0.16f, 1.f};
-    Draws(g, g.set_main, 0, 4, g_menu ? warm : grey);
+    const float sky[4] = {static_cast<float>(g.h), 0.f, 0.f, 3.f};
+    Draws(g, g.set_main, 0, 4, g_sky ? sky : g_menu ? warm : grey);
     vkCmdEndRenderPass(g.cb);
     VKCHECK(vkEndCommandBuffer(g.cb));
 
@@ -1239,8 +1241,12 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     }
 
     // Open again, then a resize with the menu open: a new swap chain, the menu carries on.
+    g_sky = true;
+    for (int i = 0; i < 5; ++i) Frame(g);
     g_menu_test(0, 1, 0, nullptr, 0);
-    Settle(g, 10);
+    Settle(g, 40);
+    Shot(g, work + "/menu-wide-sky.ppm");
+    g_sky = false;
     FreeSized(g);
     g.w = 1920;
     g.h = 1080;
@@ -1249,6 +1255,14 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     st = MenuState();
     expect(StateNumber(st, "open") == 1 && StateNumber(st, "failures") == 0, "the menu carries on over a resize");
     Shot(g, work + "/menu-1080p.ppm");
+    // The same menu over the evening sky the DX menu's reference pictures use, to lay the two side by side.
+    g_sky = true;
+    g_menu_test(0, 0, 0, nullptr, 0);
+    for (int i = 0; i < 5; ++i) Frame(g);
+    g_menu_test(0, 1, 0, nullptr, 0);
+    Settle(g, 40);
+    Shot(g, work + "/menu-1080p-sky.ppm");
+    g_sky = false;
     g_menu_test(0, 0, 0, nullptr, 0);
     for (int i = 0; i < 5; ++i) Frame(g);
 
