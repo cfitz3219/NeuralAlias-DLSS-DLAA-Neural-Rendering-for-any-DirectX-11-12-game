@@ -1,5 +1,6 @@
 #include "host_dx12/native11/proxy_views.hpp"
 #include "host_dx12/native11/textures.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 
 #include <windows.h>
@@ -18,7 +19,7 @@ enum : uint32_t { kTexture2DGetDesc = 10 };                                     
 enum : uint32_t { kCreateShaderResourceView1 = 57, kCreateUnorderedAccessView1 = 58, kCreateRenderTargetView1 = 59 }; // ID3D11Device3
 
 struct Entry { std::atomic<ID3D11Resource*> res{nullptr}; std::atomic<DXGI_FORMAT> format{DXGI_FORMAT_UNKNOWN}; };
-Entry g_entries[4];
+Entry g_entries[16]; // a chain has at most 16 buffers; a game that remakes its chain before letting the old buffers go needs room for both
 std::atomic<uint32_t> g_count{0};
 std::mutex g_install_m;
 bool g_installed = false;
@@ -109,6 +110,13 @@ void Register(ID3D11Texture2D* proxy, DXGI_FORMAT game_format)
             g_count.fetch_add(1);
             return;
         }
+    // No room: this buffer's views keep the proxy's own format. Said once, with the reason.
+    static bool said = false;
+    if (!said) {
+        said = true;
+        na::eventlog::Emit("native11_proxy_views", "full=1 slots=%u why=\"more of the game's back buffers are alive at once than there is room for; views of the extra ones are not given the game's format\"",
+                           static_cast<unsigned>(sizeof g_entries / sizeof g_entries[0]));
+    }
 }
 
 void Unregister(ID3D11Texture2D* proxy)

@@ -513,14 +513,22 @@ void mark_hot_candidate(na_object_id id) // a copy of the scene colour (any thre
 // g_heaps changes): every descriptor write/copy and many binds looked their heap up by
 // walking all heaps under the lock.
 std::vector<std::pair<uint64_t, DescHeap*>> g_heap_cpu_index;
+// The same for GPU handles (shader-visible heaps only), sorted by gpu_start: a table bind that is
+// not in one of the list's two bound heaps walked every heap as well.
+std::vector<std::pair<uint64_t, DescHeap*>> g_heap_gpu_index;
 void heap_index_rebuild()
 {
     g_heap_cpu_index.clear();
     g_heap_cpu_index.reserve(g_heaps.size());
-    for (auto& h : g_heaps) g_heap_cpu_index.emplace_back(h->cpu_start, h.get());
+    g_heap_gpu_index.clear();
+    for (auto& h : g_heaps) {
+        g_heap_cpu_index.emplace_back(h->cpu_start, h.get());
+        if (h->gpu_start) g_heap_gpu_index.emplace_back(h->gpu_start, h.get());
+    }
     // Stable: for an equal start the later (newer) heap stays last and is found first.
-    std::stable_sort(g_heap_cpu_index.begin(), g_heap_cpu_index.end(),
-                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    const auto by_start = [](const auto& a, const auto& b) { return a.first < b.first; };
+    std::stable_sort(g_heap_cpu_index.begin(), g_heap_cpu_index.end(), by_start);
+    std::stable_sort(g_heap_gpu_index.begin(), g_heap_gpu_index.end(), by_start);
 }
 std::vector<VaRange> g_va; // sorted by begin
 // g_va_maxend[i] = the largest end among g_va[0..i]: a backwards walk stops as soon as no
@@ -3996,6 +4004,20 @@ na_object_id id_or_unknown(const void* obj)
 
 DescHeap* heap_for_gpu_locked(uint64_t ptr, uint32_t* slot)
 {
+    // Fast path: the shader-visible heap with the greatest start at or below ptr.
+    auto it = std::upper_bound(g_heap_gpu_index.begin(), g_heap_gpu_index.end(), ptr,
+                               [](uint64_t v, const std::pair<uint64_t, DescHeap*>& e) { return v < e.first; });
+    if (it != g_heap_gpu_index.begin()) {
+        DescHeap* h = std::prev(it)->second;
+        if (h->increment && ptr >= h->gpu_start) {
+            const uint64_t off = ptr - h->gpu_start;
+            if (off % h->increment == 0 && off / h->increment < h->count) {
+                *slot = static_cast<uint32_t>(off / h->increment);
+                return h;
+            }
+        }
+    }
+    // Overlapping or unindexed heaps (not expected): the original full walk.
     for (auto& h : g_heaps) {
         if (!h->gpu_start || !h->increment || ptr < h->gpu_start) continue;
         const uint64_t off = ptr - h->gpu_start;

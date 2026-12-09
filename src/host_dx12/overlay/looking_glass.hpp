@@ -57,6 +57,8 @@ struct Export
 };
 
 // Copy the clean game picture before Home is drawn. A separate DX11 menu canvas supplies its backdrop.
+// Compiles the comparison's shader programs ahead of the first use, on a thread of its own. Safe to call more than once.
+void Warm();
 std::shared_ptr<Pair> Pin(ID3D12GraphicsCommandList *list, ID3D12CommandQueue *queue, ID3D12Resource *image,
                           D3D12_RESOURCE_STATES state, DXGI_FORMAT target, na::color::Encoding encoding,
                           const std::shared_ptr<Pair> &before = {});
