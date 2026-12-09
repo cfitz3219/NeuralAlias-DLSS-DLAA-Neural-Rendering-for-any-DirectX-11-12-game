@@ -31,6 +31,7 @@
 #include "core/live_frame_gen.hpp"
 #include "core/stall_watch.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 
 #include <string>
@@ -1661,6 +1662,11 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
     const bool hold = decision != na::fglive::kCoverShow;
+    {
+        // The Referee's ledger: generated pictures shown or held back by the interface judgement.
+        static int told = -1;
+        if (told != int(hold)) { told = int(hold); na::referee_ledger::StateShared(na::referee::Control::FrameGen, hold ? 0u : 1u, false); }
+    }
     // Receiving a count may move the copy point. This frame was drawn before that answer, so measure the next one.
     const bool measure = judge && !g.coverage_fence && !consumed && decision != na::fglive::kCoverDropped;
     const char* finding = "Finding where the game's interface begins.";

@@ -6,6 +6,7 @@
 #include "core/referee_kind.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/settings.hpp"
 
@@ -372,6 +373,7 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
     const bool exhausted_now = exhausted != recovery.Exhausted();
     if (exhausted_now || previous != recovery.Selected() ||
         (recovery.Busy() && phase != recovery.Comparison().Current())) {
+        na::referee_ledger::StateShared(Control::StageRecovery, uint64_t(recovery.Selected()), recovery.Busy());
         const auto& trial = recovery.Comparison();
         const float total = on_kept_route && recovery.Busy() && trial.VerifiedReduction() >= 0.f &&
             recovery.Region() == placement.RecoveryRegion() && placement.RecoveryBaseline() > 0.f

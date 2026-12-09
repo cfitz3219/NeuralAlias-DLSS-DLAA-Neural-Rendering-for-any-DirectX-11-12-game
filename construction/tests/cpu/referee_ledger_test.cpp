@@ -88,6 +88,18 @@ int main() { return test::run({
         char tiny[16];
         CHECK(l.Format(tiny, sizeof tiny) < sizeof tiny && std::strlen(tiny) < sizeof tiny); // never past the end
     }},
+    {"code both APIs share has its own lane and name", [] {
+        Ledger l;
+        l.State(Control::FrameGen, kLaneShared, 1, false, 10);
+        l.State(Control::FrameGen, kLaneShared, 0, false, 20);
+        l.State(Control::StageRecovery, kLaneShared, 2, true, 30);
+        l.State(Control::StartRetry, 1, 1, true, 40);
+        CHECK(l.Of(Control::FrameGen, kLaneShared).changes == 1 && l.Of(Control::FrameGen, 0).changes == 0);
+        char text[1024];
+        l.Format(text, sizeof text);
+        CHECK(std::strstr(text, "frame_gen.shared{changes=1"));
+        CHECK(std::strstr(text, "overlap{stage_recovery.shared+start_retry.dx12=1}"));
+    }},
     {"out-of-range controls and lanes are ignored", [] {
         Ledger l;
         l.State(Control::Count, 0, 1, true, 10);

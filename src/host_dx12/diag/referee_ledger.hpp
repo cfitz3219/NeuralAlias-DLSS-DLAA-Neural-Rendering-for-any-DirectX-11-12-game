@@ -31,7 +31,7 @@ inline void Summary(bool due, const char* line)
         eventlog::Emit("referee_ledger", "watching_only=1 calm_ms=%llu %s", static_cast<unsigned long long>(referee::Ledger::kCalmMs), line);
 }
 
-inline void State(Control control, bool dx12, uint64_t value, bool experimenting)
+inline void StateInLane(Control control, unsigned lane, uint64_t value, bool experimenting)
 {
     char line[1536];
     bool due;
@@ -39,12 +39,16 @@ inline void State(Control control, bool dx12, uint64_t value, bool experimenting
         auto& b = Get();
         std::lock_guard<std::mutex> lock(b.m);
         const uint64_t now = GetTickCount64();
-        b.ledger.State(control, dx12 ? 1u : 0u, value, experimenting, now);
+        b.ledger.State(control, lane, value, experimenting, now);
         due = b.ledger.SummaryDue(now);
         if (due) b.ledger.Format(line, sizeof line);
     }
     Summary(due, line);
 }
+
+inline void State(Control control, bool dx12, uint64_t value, bool experimenting) { StateInLane(control, dx12 ? 1u : 0u, value, experimenting); }
+// For code both APIs share that does not know which one it serves.
+inline void StateShared(Control control, uint64_t value, bool experimenting) { StateInLane(control, referee::kLaneShared, value, experimenting); }
 
 inline void Refused(Control control, bool dx12)
 {

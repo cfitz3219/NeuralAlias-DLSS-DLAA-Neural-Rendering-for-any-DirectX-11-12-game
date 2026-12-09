@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "core/first_setup.hpp"
@@ -478,6 +479,7 @@ bool FailSession(Session& s, const char* why)
 {
     s.failed = true;
     s.retry.Fail(GetTickCount64());
+    na::referee_ledger::State(na::referee::Control::StartRetry, false, 1u, false);
     strncpy_s(s.failed_why, why, _TRUNCATE);
     na::eventlog::Emit("native11_session", "failed why=\"%s\" failures_in_a_row=%u next=%s", why, s.retry.failures,
                        s.retry.GaveUp() ? "stays off (tried three times)" : "tried again after a wait");
@@ -570,6 +572,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         bool retried = false;
         if (!s.retry.MayRun(GetTickCount64(), &retried)) return Skip(s.failed_why[0] ? s.failed_why : "DLAA stopped after a failure.");
         s.failed = false;
+        na::referee_ledger::State(na::referee::Control::StartRetry, false, 0u, retried);
         if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.retries);
         // The failure was the first set-up itself (no effects device, DLSS did not start): the set-up is
         // run again from the beginning on its own thread. Before this the wait ended, the set-up was

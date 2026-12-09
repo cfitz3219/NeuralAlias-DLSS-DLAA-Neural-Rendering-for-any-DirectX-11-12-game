@@ -2977,6 +2977,10 @@ bool dlss_on()
     if (on) start_retry.Reset();
     else if (!start_retry.down) start_retry.Fail(now_ms);
     {
+        static int told = -1; // the Referee's ledger: DLSS start running or down
+        if (told != int(on)) { told = int(on); na::referee_ledger::State(na::referee::Control::StartRetry, true, on ? 0u : 1u, false); }
+    }
+    {
         static unsigned said = 0;
         const uint64_t ms = GetTickCount64() - began;
         if (said < 4 && (ms >= 20 || !on)) {

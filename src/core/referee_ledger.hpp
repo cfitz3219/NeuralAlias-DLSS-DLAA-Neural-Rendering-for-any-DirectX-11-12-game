@@ -29,17 +29,23 @@ enum class Control : uint8_t {
     HudSplit,       // where the interface is separated
     ObjectReplay,   // object motion by replay on or off
     GameMotion,     // which motion source is used
-    FrameGen,       // generated frames shown or not
+    FrameGen,       // generated frames shown or held back
+    StageRecovery,  // which repair tool the placement's stage recovery is trying
+    StartRetry,     // DLSS start: running, or down and waiting for the next try
+    Anisotropic,    // automatic anisotropic filtering reports
     Count
 };
 constexpr unsigned kControls = unsigned(Control::Count);
-constexpr unsigned kLanes = 2; // 0 = DirectX 11, 1 = DirectX 12
+constexpr unsigned kLanes = 3; // 0 = DirectX 11, 1 = DirectX 12, 2 = code both share that does not know which
+constexpr unsigned kLaneShared = 2;
+inline const char* LaneName(unsigned lane) { return lane == 0 ? ".dx11" : lane == 1 ? ".dx12" : ".shared"; }
 constexpr unsigned kSlots = kControls * kLanes;
 
 inline const char* ControlName(Control c)
 {
     static const char* const names[kControls] = {"jitter_amount", "still_mesh_move", "overlays", "coverage_move", "world_route",
-                                                 "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen"};
+                                                 "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen",
+                                                 "stage_recovery", "start_retry", "anisotropic"};
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
 
@@ -140,13 +146,13 @@ public:
         for (unsigned i = 0; i < kSlots; ++i)
             for (unsigned j = i + 1; j < kSlots; ++j)
                 if (pair_[i][j])
-                    add(" overlap{%s%s+%s%s=%u}", ControlName(Control(i / kLanes)), i % kLanes ? ".dx12" : ".dx11",
-                        ControlName(Control(j / kLanes)), j % kLanes ? ".dx12" : ".dx11", pair_[i][j]);
+                    add(" overlap{%s%s+%s%s=%u}", ControlName(Control(i / kLanes)), LaneName(i % kLanes),
+                        ControlName(Control(j / kLanes)), LaneName(j % kLanes), pair_[i][j]);
         for (unsigned i = 0; i < kSlots; ++i) {
             const Slot& s = slots_[i];
             if (!s.seen && !s.n.refused) continue;
             add(" %s%s{changes=%u rapid=%u during_other=%u trials=%u trial_ms=%llu refused=%u live=%d}", ControlName(Control(i / kLanes)),
-                i % kLanes ? ".dx12" : ".dx11", s.n.changes, s.n.rapid, s.n.during_other, s.n.trials,
+                LaneName(i % kLanes), s.n.changes, s.n.rapid, s.n.during_other, s.n.trials,
                 static_cast<unsigned long long>(s.n.trial_ms + (s.live && now_ > s.began_at ? now_ - s.began_at : 0)), s.n.refused,
                 s.live ? 1 : 0);
         }

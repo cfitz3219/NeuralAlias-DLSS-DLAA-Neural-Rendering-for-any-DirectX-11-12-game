@@ -4,6 +4,7 @@
 #include "core/anisotropic_auto.hpp"
 #include "core/temporal_jitter.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/observe/producers.hpp"
 
@@ -9744,7 +9745,14 @@ void af_detector_changed(uint32_t action)
     if (stage >= 1) SetSamplerAfActionPrebuild(action);
     if (stage >= 2) SetSamplerAfAction(action);
 }
-void af_detector_report(const char* line) { na::eventlog::Emit("af", "%s", line); }
+void af_detector_report(const char* line)
+{
+    static std::atomic<uint64_t> reports{0}; // each report is one decision of the detector, for the Referee's ledger
+    const uint64_t n = reports.fetch_add(1, std::memory_order_relaxed);
+    if (!n) na::referee_ledger::StateShared(na::referee::Control::Anisotropic, 0, false); // the first value seen is no change
+    na::referee_ledger::StateShared(na::referee::Control::Anisotropic, n + 1, false);
+    na::eventlog::Emit("af", "%s", line);
+}
 } // namespace
 void SetSamplerAfFollow(int stage)
 {
