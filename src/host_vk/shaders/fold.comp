@@ -1,0 +1,21 @@
+// The shaders method for Quality / Performance on Vulkan (core/fold_shading.hpp, DX: fold/fold_pass):
+// the game's scene draws were shaded once per block of pixels; one pixel of every block (the last)
+// is kept from the scene's colour and depth, which gives DLSS a smaller picture.
+// Regenerate the header: construction/scripts/gen-vk-shaders.sh
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D u_color;
+layout(set = 0, binding = 1) uniform sampler2D u_depth;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D u_kept_color;
+layout(set = 0, binding = 3, r32f) uniform writeonly image2D u_kept_depth;
+layout(push_constant) uniform PC { uvec2 size; uvec2 block; uvec2 pick; } pc;
+
+void main()
+{
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.size.x || id.y >= pc.size.y) return;
+    const ivec2 from = ivec2(id * pc.block + pc.pick);
+    imageStore(u_kept_color, ivec2(id), texelFetch(u_color, from, 0));
+    imageStore(u_kept_depth, ivec2(id), vec4(texelFetch(u_depth, from, 0).r, 0.0, 0.0, 0.0));
+}

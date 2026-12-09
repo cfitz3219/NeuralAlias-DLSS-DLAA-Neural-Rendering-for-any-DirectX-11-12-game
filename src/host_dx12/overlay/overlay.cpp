@@ -3525,7 +3525,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
     }
     // Designed on a 1080-line screen at the default menu scale; follows [overlay] scale and the
     // screen like the earlier menu (same size on screen up to 1440 lines, no larger above).
-    const float scale = (na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
+    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
     static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
     na::glass::FillSnapshot(snapshot, g_game_name);
     // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.
