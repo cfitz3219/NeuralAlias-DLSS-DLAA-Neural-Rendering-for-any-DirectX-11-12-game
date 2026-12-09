@@ -30,6 +30,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/hud_free.hpp"
@@ -172,6 +173,7 @@ struct DepthReads {
         uint32_t frame = 0;
         uint8_t good = 0;
         bool blocked = false;
+        int8_t given = -1; // the last answer this reader got (-1: none yet), for the Referee's ledger
         const char* reason = nullptr;
     };
     std::array<Reader, 24> readers{};
@@ -209,6 +211,18 @@ struct DepthReads {
         na::eventlog::Emit("depth_reads", "variant=depth-reads/twin api=dx11 frame=%u reader=%llx state=%s why=\"%s\"",
                            frame - 1, static_cast<unsigned long long>(reader.key), state, reason);
     }
+    // Tells the ledger each time a reader's answer changes between "gets the corrected depth" and "does not":
+    // the changes that reach the picture, apart from the reports in the log.
+    static bool Given(Reader& reader, bool given)
+    {
+        if (reader.given == int8_t(given)) return given;
+        const bool first = reader.given < 0;
+        reader.given = int8_t(given);
+        static std::atomic<uint64_t> flips{0};
+        if (!given) na::referee_ledger::Refused(na::referee::Control::DepthCopy, false);
+        na::referee_ledger::State(na::referee::Control::DepthCopy, false, first ? flips.load(std::memory_order_relaxed) : flips.fetch_add(1, std::memory_order_relaxed) + 1, false);
+        return given;
+    }
     bool Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth, uint64_t key, bool query)
     {
         auto it = std::find_if(readers.begin(), readers.end(), [key](const Reader& r) { return r.key == key; });
@@ -225,7 +239,7 @@ struct DepthReads {
             reader.blocked = true;
             reader.good = 0;
             Report(reader, "refused", reason);
-            return false;
+            return Given(reader, false);
         };
         if (deferred || mixed) return refuse(deferred ? "deferred game work in this frame" : "mixed or unqualified depth writes");
         if (!cleared || !seen) return refuse("waiting for a clear and viewport-jittered scene depth writes");
@@ -234,7 +248,7 @@ struct DepthReads {
             if (new_frame && reader.good < 3) ++reader.good;
             if (reader.good < 3) {
                 Report(reader, "recovering", "waiting for three usable frames from this reader");
-                return false;
+                return Given(reader, false);
             }
             reader.blocked = false;
         }
@@ -246,7 +260,7 @@ struct DepthReads {
             dirty = false;
         }
         Report(reader, "on", "current scene depth corrected");
-        return true;
+        return Given(reader, true);
     }
 };
 
@@ -523,6 +537,7 @@ struct WorldRouteState { // under g_mu
     bool frame_small = false, frame_reference = false, frame_inputs = false, live = false;
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
+    bool ledger_usable = false, ledger_looking = false; // what the Referee's ledger was last told
     uint64_t job_color = 0, job_depth = 0, job_proof = 0;
     uint32_t job_level = 0;
 } g_route;
@@ -3855,6 +3870,10 @@ void WorldRouteFrame(uint64_t ended)
     st.corner_fills = job ? job->corners.fills : 0;
     const bool usable = st.state == State::Small || st.state == State::Checking;
     const bool was_usable = r.logged_state == State::Small || r.logged_state == State::Checking;
+    if (usable != r.ledger_usable || (st.state == State::Checking) != r.ledger_looking) {
+        r.ledger_usable = usable; r.ledger_looking = st.state == State::Checking;
+        na::referee_ledger::State(na::referee::Control::WorldRoute, false, usable ? 1u : 0u, r.ledger_looking);
+    }
     const auto elapsed = ended - r.logged_frame;
     if (usable != was_usable || elapsed >= 600 ||
         ((st.state != r.logged_state || st.why != r.logged_why) && (usable || elapsed >= 60))) {

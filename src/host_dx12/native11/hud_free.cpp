@@ -1,6 +1,7 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
@@ -717,6 +718,12 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     }
     g.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     const auto measurement = g.split.ObserveMeasurement(g.frame, total_px && frames);
+    {
+        static uint64_t told = ~0ull;
+        const bool trying = g.split.state == SplitSearch::State::Trying;
+        const uint64_t now = (uint64_t(g.split.skip) << 1) | (trying ? 1u : 0u);
+        if (now != told) { told = now; na::referee_ledger::State(na::referee::Control::HudSplit, false, g.split.skip, trying); }
+    }
     if (measurement == SplitSearch::Measurement::Lost)
         na::eventlog::Emit("hud_split", "api=dx11 coverage measurements stopped; showing real pictures and retaining the copy point");
     if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;

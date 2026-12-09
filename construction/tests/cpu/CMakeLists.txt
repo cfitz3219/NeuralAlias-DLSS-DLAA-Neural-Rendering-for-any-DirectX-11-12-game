@@ -82,6 +82,8 @@ na_add_cpu_test(referee)
 na_add_cpu_test(referee_scene_switch)
 # How often DLSS's history restarts and why (core/referee_restarts.hpp).
 na_add_cpu_test(referee_restarts)
+# One clock and one record of every automatic change to the picture (core/referee_ledger.hpp), watching only.
+na_add_cpu_test(referee_ledger)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
 # What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).

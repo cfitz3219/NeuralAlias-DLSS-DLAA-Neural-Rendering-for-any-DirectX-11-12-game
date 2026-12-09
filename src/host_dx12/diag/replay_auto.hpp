@@ -9,6 +9,7 @@
 #include "core/referee_belief.hpp"
 #include "core/referee_kind.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
 #include <atomic>
@@ -88,6 +89,7 @@ inline void Frame(bool native11, int64_t (*movers)())
     const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
     const bool changed = governor.Step(fps, pct, known, sparse_interface);
     set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed);
+    referee_ledger::State(referee::Control::ObjectReplay, !native11, governor.On() ? 1u : 0u, false);
     Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2) | (uint64_t(fps > 0xFFFFu ? 0xFFFFu : fps) << 8) |
                    (uint64_t(uint32_t(pct + 1) & 0xFFu) << 24), std::memory_order_relaxed);
     if (changed)

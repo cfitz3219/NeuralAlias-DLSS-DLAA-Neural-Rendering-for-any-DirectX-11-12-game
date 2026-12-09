@@ -1,4 +1,5 @@
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -3196,6 +3197,7 @@ void update_depth_reads()
     const bool want = running && vpj_mode() && g.jitter_on;
     static bool on = false;
     if (want && !on) na::observe::SetRasterStateTracking(true);
+    if (want != on) na::referee_ledger::State(na::referee::Control::DepthCopy, true, want ? 1u : 0u, false);
     on = want;
     uint64_t depth = 0, color = 0;
     na::observe::GetLiveSelection(&depth, &color);
@@ -5695,6 +5697,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 g.game_motion.Describe(text, sizeof text);
                 na::eventlog::Emit("game_motion", "%s %s", used != g.game_motion_used ? (used >= 0 ? "use" : "none") : "first", text);
                 g.game_motion_used = used;
+                na::referee_ledger::State(na::referee::Control::GameMotion, true, uint64_t(used + 1), false);
                 if (gs.measured >= 64) g.game_motion_logged = true;
             }
         }
@@ -11045,6 +11048,12 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     g_live_hud.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     auto& split = g_live_hud.split;
     const auto measurement = split.ObserveMeasurement(g_live_hud.presents, total_px && frames);
+    {
+        static uint64_t told = ~0ull;
+        const bool trying = split.state == SplitSearch::State::Trying;
+        const uint64_t now = (uint64_t(split.skip) << 1) | (trying ? 1u : 0u);
+        if (now != told) { told = now; na::referee_ledger::State(na::referee::Control::HudSplit, true, split.skip, trying); }
+    }
     if (measurement == SplitSearch::Measurement::Lost)
         na::eventlog::Emit("hud_split", "api=dx12 coverage measurements stopped; showing real pictures and retaining the copy point");
     if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
