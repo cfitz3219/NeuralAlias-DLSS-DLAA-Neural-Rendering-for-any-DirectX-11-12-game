@@ -177,6 +177,10 @@ using ParitySignal = bool (*)(const void* swapchain, const referee::PlacementSco
 void SetParitySignal(ParitySignal seen);
 // The hosted path receives DXGI events through the overlay's existing hooks.
 void SetScreenCheck(bool on, uint32_t scale_level = 0);
+// VARIANT: world/visibility-checks-go-small (default on). The game's occlusion queries no longer hold the
+// world's draws at full size: draws inside them go small and a pixel count is given back to the game in
+// full-size pixels. Off: every raster-counting query holds the world (world/after-visibility-queries).
+void SetVisibilityChecksSmall(bool on);
 bool PrepareWorldRaster(void* context, const SceneFrame& frame, uint32_t level, uint32_t width, uint32_t height);
 // ---- The world drawn small: where it stands, and WHY it is not small when it is not ----------------
 // Why a world draw (or the whole world) kept its full size. One reason is named in the log, in RESULTS and
