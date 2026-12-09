@@ -20,6 +20,7 @@
 
 namespace na::settings {
 
+inline constexpr uint32_t kDefaultSharpenSlider = 49;
 inline constexpr uint32_t kMaxSharpenStrength = 150;
 inline constexpr uint32_t SharpenSliderFromLegacy(uint32_t old_percent) {
     return old_percent >= 75 ? 100 : (old_percent * 4 + 1) / 3;
@@ -33,9 +34,7 @@ inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false
     return reduced ? strength / 2 : strength;
 }
 
-// Both API routes already pass the effective strength, including the Referee's
-// reduced setting. Recover its nearest slider position, then map 100% to 125%
-// of the former detail drive, rounding to even when exactly halfway.
+// The existing Vulkan shader uses this curve. The new DirectX filter uses the extended curve below.
 inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
     if (strength > kMaxSharpenStrength) strength = kMaxSharpenStrength;
     const uint32_t slider = (2 * strength + 1) / 3;
@@ -47,6 +46,20 @@ inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
 static_assert(ClarityDetailStrength(0) == 0);
 static_assert(ClarityDetailStrength(SharpenStrength(75)) == 141);
 static_assert(ClarityDetailStrength(SharpenStrength(100)) == 188);
+
+// Recover the nearest dial position after the Referee's reduction and extend
+// the earlier detail curve to 130% (15/8 * 13/10 = 39/16). Round to even.
+inline constexpr uint32_t SharpenDetailStrength(uint32_t strength) {
+    if (strength > kMaxSharpenStrength) strength = kMaxSharpenStrength;
+    const uint32_t slider = (2 * strength + 1) / 3;
+    const uint32_t steps = slider * 39;
+    const uint32_t rounded_down = steps / 16, remainder = steps % 16;
+    return rounded_down + (remainder > 8 || (remainder == 8 && rounded_down % 2));
+}
+static_assert(SharpenDetailStrength(0) == 0);
+static_assert(SharpenDetailStrength(SharpenStrength(49)) == 119);
+static_assert(SharpenDetailStrength(SharpenStrength(50)) == 122);
+static_assert(SharpenDetailStrength(SharpenStrength(100)) == 244);
 
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
 inline constexpr uint32_t kObjectFlowLoosen = 50;
@@ -100,7 +113,8 @@ struct Settings {
     // Neural Rendering (A30, [nr] section). Off by default; percentages 0..100.
     std::atomic<uint32_t> nr_enabled{0};
     std::atomic<uint32_t> nr_intensity{100};
-    std::atomic<uint32_t> j2_sharpness{SharpenSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
+    std::atomic<uint32_t> j2_color_contrast{1};
+    std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.

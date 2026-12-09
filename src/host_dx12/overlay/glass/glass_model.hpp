@@ -60,7 +60,8 @@ struct Snapshot {
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
     std::string nr_note;
-    int sharpness = 67;         // 0..100
+    bool color_contrast = true;
+    int sharpness = 49;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
     int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
@@ -103,6 +104,7 @@ struct Actions {
     void (*loupe)(int action) = nullptr; // 0 Loupe on/off, 1 snapshot, 2 take a new pair, 3 Split screen on/off
     void (*set_enabled)(bool on) = nullptr;
     void (*set_level)(int index) = nullptr;
+    void (*set_color_contrast)(bool on) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3

@@ -1,4 +1,5 @@
-// Test only. Dispatch the shipping DirectX shader against the same Vulkan fixture inputs.
+// Test only. Dispatch the DirectX shader that the current Vulkan shader was ported from.
+// Keep the reference independent of subsequent changes to the DirectX sharpening filter.
 // Both outputs use RGBA16F. Readback and waiting occur only in the test executable.
 #pragma once
 #include <d3d11.h>
@@ -6,12 +7,12 @@
 #include <wrl/client.h>
 #include "host_dx12/settings.hpp"
 
-inline bool CompareDirectXSharpen(uint32_t w, uint32_t h, const void* input, const void* depth,
+inline bool CompareVulkanSharpenReference(uint32_t w, uint32_t h, const void* input, const void* depth,
                                  const void* vk_output, uint32_t percent)
 {
     using Microsoft::WRL::ComPtr;
     const char shader[] =
-#include "host_dx12/j2/sharpen_edge_shader.inc"
+#include "vulkan_sharpen_reference.inc"
     ;
     ComPtr<ID3D11Device> d;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -75,7 +76,7 @@ inline bool CompareDirectXSharpen(uint32_t w, uint32_t h, const void* input, con
         }
     }
     ctx->Unmap(staging.Get(),0);
-    std::printf("sharpen %u: %u channels, %u changed by Vulkan, %u differ from DirectX, maximum %u half-float steps, %u alpha errors\n",
+    std::printf("sharpen %u: %u channels, %u changed by Vulkan, %u differ from the reference, maximum %u half-float steps, %u alpha errors\n",
                 percent,w*h*4,changed,differing,worst,alpha_errors);
     return changed && worst <= 2 && !alpha_errors;
 }

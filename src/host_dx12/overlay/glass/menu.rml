@@ -345,6 +345,9 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
 						</div>
 					</div>
+					<div class="rowl" data-if="color_contrast_offered"><span>Color and contrast</span>
+						<div id="color-contrast" class="val" data-event-click="toggle_color_contrast">{{color_contrast ? 'On' : 'Off'}}</div>
+					</div>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
 								<div class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
@@ -483,7 +486,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 			</div>
 			<div class="more stg d4" data-class-away="!loupe_available" data-event-click="loupe(0)">{{loupe_open &amp;&amp; !loupe_split ? 'Close loupe' : 'Loupe'}}</div>
 			<div class="more stg d4" data-class-away="!loupe_available" data-event-click="loupe(3)">{{loupe_open &amp;&amp; loupe_split ? 'Close split' : 'Split screen'}}</div>
-			<div class="more stg d4" data-event-click="toggle_more">More</div>
+			<div id="more-settings" class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>
 	</div>
 </div>

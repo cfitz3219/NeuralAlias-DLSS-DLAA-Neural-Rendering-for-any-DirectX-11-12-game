@@ -24,6 +24,7 @@
 #include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
+#include "host_dx12/j2/sharpen_pipeline.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
@@ -110,6 +111,7 @@ struct Session {
     // this device. Each frame's positions are copied out of its slot's shared texture into one of
     // these buffers, which stays as the next frame's history; a buffer is reused once the DX12 work
     // that last read it has completed.
+    j2::sharpen::Pass sharpening;
     j2::replay_motion::Pass replay;
     bool replay_tried = false;
     std::atomic<HRESULT> replay_handoff_hr{S_OK};
@@ -1726,8 +1728,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (evaluated && sharpness && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
         Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
-        if (j2::RecordNativeSharpening(s.device.Get(), list, slot.output.Effects(), sharp_target.Effects(), shared_depth,
-                                 out_w, out_h, sharpness, cf, index, frame.reversed_depth, ci.width, ci.height)) {
+        if (j2::sharpen::Record(s.device.Get(), s.sharpening, list, slot.output.Effects(), sharp_target.Effects(),
+                                 out_w, out_h, sharpness, cf, index, kSlots)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = reduced ? slider / 2 : slider;

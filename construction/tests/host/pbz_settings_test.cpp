@@ -15,15 +15,18 @@ int main() {
     auto& s=na::settings::Get();
     for (unsigned old = 0; old <= 100; ++old)
         CHECK(na::settings::SharpenStrength(na::settings::SharpenSliderFromLegacy(old)) == 2 * (old > 75 ? 75 : old));
-    CHECK(na::settings::SharpenStrength(s.j2_sharpness) == 100);
+    CHECK(s.j2_sharpness == 49 && na::settings::SharpenStrength(s.j2_sharpness) == 74);
+    CHECK(s.j2_color_contrast == 1);
     WritePrivateProfileStringW(L"j2", L"sharpen", L"90", ini);
     na::settings::Load();
     CHECK(s.j2_sharpness == 100);
     s.j2_sharpness = 53;
+    s.j2_color_contrast = 0;
     CHECK(na::settings::Save());
     s.j2_sharpness = 0;
+    s.j2_color_contrast = 1;
     na::settings::Load();
-    CHECK(s.j2_sharpness == 53);
+    CHECK(s.j2_sharpness == 53 && s.j2_color_contrast == 0);
     // A rollback can edit the legacy key while the newer key remains on disk.
     WritePrivateProfileStringW(L"j2", L"sharpen", L"50", na::settings::UserIniPath());
     na::settings::Load();

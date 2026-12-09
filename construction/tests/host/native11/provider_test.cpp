@@ -4415,6 +4415,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 
     char status[512];
     // ---- phase 1: immediate context ----
+#if defined(NA_TEST_NATIVE_DLAA)
+    na::settings::Get().j2_sharpness.store(49);
+    na::settings::Get().j2_color_contrast.store(1);
+#endif
     int frame = 0;
     for (; frame < 200 && g_seen.calls < 30; ++frame) {
         Pump();
@@ -4442,9 +4446,21 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
         float result[4]{};
         const bool read_result = ReadCopy(g, result, g.color.Get());
-        expect(read_result && std::isfinite(result[0]) && std::fabs(result[0] - px[0]) < 0.06f &&
-               std::fabs(result[1] - px[1]) < 0.06f && std::fabs(result[2] - px[2]) < 0.06f,
-               "native scene contains the expected RGB after the effects writeback");
+        // Expected grade at 49 for the two flat fixture colors (packed floating point).
+        const float expected[2][3] = {{.0088f, .3169f, .6191f}, {.0253f, .9153f, 1.8053f}};
+        const float* rgb = expected[px[0] > .2f ? 1 : 0];
+        std::printf("native sharpening at 49, grade on: %.4f %.4f %.4f\n", result[0], result[1], result[2]);
+        expect(read_result && std::fabs(result[0] - rgb[0]) < .04f && std::fabs(result[1] - rgb[1]) < .04f &&
+               std::fabs(result[2] - rgb[2]) < .06f, "native scene has the reference color and contrast at 49 after writeback");
+        na::settings::Get().j2_color_contrast.store(0);
+        for (int i = 0; i < 4; ++i) {
+            Pump(); na::native11::SetNextJitter(.25f, -.25f);
+            Scene(g.ctx.Get(), g, frame++); Post(g.ctx.Get(), g, true); g.swap->Present(0, 0);
+        }
+        const bool ungraded = ReadCopy(g, px) && ReadCopy(g, result, g.color.Get());
+        expect(ungraded && std::fabs(result[0] - px[0]) < .06f && std::fabs(result[1] - px[1]) < .06f &&
+               std::fabs(result[2] - px[2]) < .06f, "turning off color and contrast restores flat RGB with native sharpening still at 49");
+        na::settings::Get().j2_color_contrast.store(1);
 #endif
     }
 

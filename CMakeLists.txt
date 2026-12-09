@@ -242,6 +242,21 @@ add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
   VERBATIM)
 add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
 
+# Compile sharpening variants and embed the fixed color lookup outside the game.
+add_executable(na_sharpen_shader_gen construction/tools/sharpen_shader_gen.cpp)
+target_link_libraries(na_sharpen_shader_gen PRIVATE abundance_options d3dcompiler)
+set(NA_SHARPEN_DIR "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
+set(NA_SHARPEN_BUILT "${NA_SHARPEN_DIR}/sharpen_programs_built.inc")
+set(NA_SHARPEN_CUBE "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_grade_cube.bin")
+add_custom_command(OUTPUT "${NA_SHARPEN_BUILT}"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${NA_SHARPEN_DIR}"
+  COMMAND na_sharpen_shader_gen "${NA_SHARPEN_BUILT}" "${NA_SHARPEN_CUBE}"
+  DEPENDS na_sharpen_shader_gen "${NA_SHARPEN_CUBE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_edge_shader.inc"
+  COMMENT "Compiling sharpening shaders and embedding the color lookup"
+  VERBATIM)
+add_custom_target(sharpen_programs_built DEPENDS "${NA_SHARPEN_BUILT}")
+
 # ---------------------------------------------------------------- host_dx12
 # The in-game host. These modules reference each other freely (overlay <->
 # ngx_observe <-> nr/fg/motion <-> latency <-> tlou1), so they form one library.
@@ -283,6 +298,7 @@ add_library(host_dx12 STATIC
   src/host_dx12/j2/game_motion.cpp
   src/host_dx12/j2/replay_motion.cpp
   src/host_dx12/j2/depth_reads.cpp
+  src/host_dx12/j2/sharpen_pipeline.cpp
   src/host_dx12/j2/nis_scaler.cpp
   src/host_dx12/j2/native_hud.cpp
   src/host_dx12/j2/hud_unblend.cpp
@@ -308,7 +324,8 @@ add_library(host_dx12 STATIC
   src/host_dx12/on12/d3d11_on12.cpp
   src/host_dx12/host_boot/session.cpp)
 target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_flow")
-add_dependencies(host_dx12 flow_programs_built)
+target_include_directories(host_dx12 PRIVATE "${NA_SHARPEN_DIR}")
+add_dependencies(host_dx12 flow_programs_built sharpen_programs_built)
 if(NA_GAME_ADAPTER_LIB)
   target_link_libraries(host_dx12 PUBLIC "${NA_GAME_ADAPTER_LIB}")
   message(STATUS "Game adapter: ${NA_GAME_ADAPTER_LIB}")

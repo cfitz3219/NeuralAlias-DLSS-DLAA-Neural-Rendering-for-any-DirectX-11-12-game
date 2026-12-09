@@ -1093,7 +1093,7 @@ void DrawLiveDlaa()
     {
         na::settings::Settings& ss = na::settings::Get();
         int sharp = static_cast<int>(ss.j2_sharpness.load());
-        BeginRow("NeuralAlias Sharpening", "Brings out edges and fine detail and adds up to 4.5% vibrance to muted colors. 0% turns it off. Drag to see more of the picture. Move away to bring the menu back.", S(220));
+        BeginRow("NeuralAlias Sharpening", "Brings out edges and fine detail. The default is 49%. At 0% both sharpening and its optional color and contrast are off. Drag to see more of the picture. Move away to bring the menu back.", S(220));
         ImGui::SetNextItemWidth(S(220));
         auto& preview = PicturePreview();
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, (std::min)(1.0f, ImGui::GetStyle().Alpha / preview.opacity));
@@ -1108,6 +1108,11 @@ void DrawLiveDlaa()
             DrawSharpnessTrack(sharp, preview.opacity < .95f);
         ImGui::PopStyleVar(2);
         EndRow();
+        bool grade = ss.j2_color_contrast.load() != 0;
+        if (ImGui::Checkbox("Color and contrast##j2", &grade)) {
+            ss.j2_color_contrast.store(grade ? 1u : 0u);
+            na::settings::Save();
+        }
     }
     if (na::j2::RenderSmall() && na::j2::native_hud::Automatic()) {
         const auto method=na::j2::native_hud::AutomaticMethod();

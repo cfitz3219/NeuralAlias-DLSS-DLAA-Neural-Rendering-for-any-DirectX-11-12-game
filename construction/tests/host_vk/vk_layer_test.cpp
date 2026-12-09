@@ -1409,6 +1409,7 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     Settle(g, 30);
     const Box dlss_model = Where("#dmseg", 1), fsr = Where("#upseg", 2), reflex = Where("#rfseg", 2), lod = Where("#lodbox"), close2 = Where(".closebtn");
     expect(dlss_model.found && dlss_model.grey == 0, "under More: DLSS Model is live");
+    expect(!Where("#color-contrast").found, "under More: Color and contrast is hidden when the renderer has no handler");
     expect(fsr.grey == 1 && reflex.found && lod.grey == 0, "under More: FSR 3.1 is unavailable and LOD Bias is live");
     if (!reflex.grey) {
         for (int mode : {0, 2, 1}) {
@@ -1800,8 +1801,8 @@ int main(int argc, char** argv)
         for (int x : {slider.x+slider.w*67/100,slider.x+slider.w-2}) {
             ClickAt(g,x,y); Settle(g);
             const auto s=Stats();
-            expect(s.sharpened && s.sharpness && CompareDirectXSharpen(g.w,g.h,input.data(),g.refr2_rb.ptr,g.tone_rb.ptr,s.sharpness),
-                   "the Vulkan slider output matches the DirectX shader on identical color and depth");
+            expect(s.sharpened && s.sharpness && CompareVulkanSharpenReference(g.w,g.h,input.data(),g.refr2_rb.ptr,g.tone_rb.ptr,s.sharpness),
+                   "the Vulkan slider output matches its reference on identical color and depth");
         }
         CloseGame(g); return g_failed ? 1 : 0;
     }

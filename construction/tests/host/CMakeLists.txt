@@ -227,6 +227,8 @@ na_host_test(overlay_test SOURCES overlay_test.cpp ${NA_UI_RESOURCES} LIBS host_
 na_host_test(looking_glass_test SOURCES looking_glass_test.cpp LIBS host_dx12 LABELS gpu)
 na_host_test(glass_menu_test SOURCES glass_menu_test.cpp ${NA_UI_RESOURCES} LIBS host_glass d3d12 dxgi
              ARGS "${CMAKE_CURRENT_BINARY_DIR}/glass-menu.ppm")
+target_link_libraries(glass_menu_test PRIVATE RmlUi::Core)
+target_include_directories(glass_menu_test SYSTEM PRIVATE ${NA_RMLUI_INCLUDES})
 na_host_test(overlay_bootstrap_test SOURCES overlay_bootstrap_test.cpp LIBS host_dx12 user32 d3d11)
 # One presenter for both APIs, stage 2: native DX11 chains presented through our D3D12 queue (Off path, bit-exact).
 na_host_test(dx11_proxy_chain_test SOURCES dx11_proxy_chain_test.cpp LIBS host_dx12 user32 d3d11 d3d12 dxgi LABELS gpu)
