@@ -66,6 +66,7 @@ public:
                VkImage backdrop);
     void End();
     void Collect(bool all_draws_complete);
+    bool UploadsComplete() { CollectUploads(false); return uploads_.empty(); }
     const RendererStats& Stats() const { return stats_; }
 
     Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices, Rml::Span<const int> indices) override;
@@ -127,8 +128,9 @@ private:
     VkPipeline pipe_texture_ = VK_NULL_HANDLE, pipe_gradient_ = VK_NULL_HANDLE, pipe_frost_ = VK_NULL_HANDLE, pipe_down_ = VK_NULL_HANDLE,
                pipe_blur_ = VK_NULL_HANDLE;
     VkCommandPool upload_pool_ = VK_NULL_HANDLE;
-    VkCommandBuffer upload_cb_ = VK_NULL_HANDLE;
-    VkFence upload_fence_ = VK_NULL_HANDLE;
+    struct Upload { VkCommandBuffer cmd{}; VkFence fence{}; VkBuffer buffer{}; VkDeviceMemory memory{}; };
+    std::vector<Upload> uploads_;
+    void CollectUploads(bool stopping);
     Frost* frost_ = nullptr;
     std::vector<Frost*> frost_released_;
     bool frost_ready_ = false;

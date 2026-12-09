@@ -8,6 +8,10 @@ camera block, DLSS point) and `host_dx12/native11/camera_pick.hpp` (ViewProjecti
 
 Nothing here knows any game. Every rule is about what the game *does*.
 
+## December 8 audit update
+
+Read the [PR 255 control-by-control audit](VULKAN-PR255-AUDIT.md) for the later Windows RTX verification, model restrictions, installer changes and remaining gaps. The dated account below describes the original branch. The current Vulkan package leaves frame generation disabled, offers K and J, defaults Auto to K, and uses an executable-specific configuration file. The 2026-12-07 model choices and readiness statements below are historical.
+
 ## State (2026-12-07)
 
 Brought onto `main` from the November draft and made to build against today's shared

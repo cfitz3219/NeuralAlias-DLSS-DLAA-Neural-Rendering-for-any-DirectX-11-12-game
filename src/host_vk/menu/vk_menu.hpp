@@ -32,8 +32,10 @@ struct Services {
     void (*fill)(na::glass::Snapshot& snapshot) = nullptr; // Reflex, LOD Bias and the Debug menu's rows
     void (*set_reflex)(int mode) = nullptr;  // 0 Off, 1 On, 2 On + Boost
     int (*debug)(int id) = nullptr;          // a Debug menu button; 1: take the menu out of view
-    int (*dlss_model)() = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
+    int (*dlss_model)() = nullptr;           // 255 Automatic, 11 K, 10 J
     void (*set_dlss_model)(int model) = nullptr;
+    int (*paper_white)() = nullptr;
+    void (*set_paper_white)(int nits) = nullptr;
     bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_level)(int index) = nullptr;  // the menu's order: 0 DLAA, 1 Quality, 2 Balanced, 3 Performance
@@ -53,6 +55,8 @@ void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
 // swap chain's picture, and the present must wait on `*wait` INSTEAD of the game's semaphores.
 bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_draws, const VkPresentInfoKHR& present, VkSemaphore* wait);
 
+// Report the downstream result before giving a capture credit as a shown picture.
+void PresentComplete(VkDevice device, VkSwapchainKHR chain, uint32_t image, VkSemaphore ready, VkResult result);
 // The Debug menu's "40 frames as shown": the next `frames` pictures the game shows, starting
 // `delay_ms` from now (so the menu has gone), saved as <folder>/<prefix>-001 ... by a background thread.
 void CaptureShown(uint32_t frames, uint32_t delay_ms, const char* folder_utf8, const char* prefix);

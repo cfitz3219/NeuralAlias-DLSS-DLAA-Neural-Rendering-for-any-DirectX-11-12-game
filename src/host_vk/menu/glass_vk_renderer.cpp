@@ -188,6 +188,7 @@ void Renderer::Destroy()
     slot_ = nullptr;
     if (!vk_) return;
     const Api& vk = *vk_;
+    CollectUploads(true);
     for (Texture* t : released_) FreeTexture(t);
     released_.clear();
     for (Frost* f : frost_released_) FreeFrost(f);
@@ -212,16 +213,13 @@ void Renderer::Destroy()
     if (dsl_constants_) vk.DestroyDescriptorSetLayout(vk.device, dsl_constants_, nullptr);
     if (sampler_wrap_) vk.DestroySampler(vk.device, sampler_wrap_, nullptr);
     if (sampler_clamp_) vk.DestroySampler(vk.device, sampler_clamp_, nullptr);
-    if (upload_fence_) vk.DestroyFence(vk.device, upload_fence_, nullptr);
-    if (upload_pool_) vk.DestroyCommandPool(vk.device, upload_pool_, nullptr); // frees upload_cb_
+    if (upload_pool_) vk.DestroyCommandPool(vk.device, upload_pool_, nullptr); // frees upload
     pass_target_ = pass_frost_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;
     pool_ = VK_NULL_HANDLE;
     dsl_texture_ = dsl_constants_ = VK_NULL_HANDLE;
     sampler_wrap_ = sampler_clamp_ = VK_NULL_HANDLE;
-    upload_fence_ = VK_NULL_HANDLE;
     upload_pool_ = VK_NULL_HANDLE;
-    upload_cb_ = VK_NULL_HANDLE;
     host_ = {};
     vk_ = nullptr;
     stats_ = {};
@@ -327,21 +325,9 @@ bool Renderer::BuildObjects(std::string& error)
     pool.pPoolSizes = sizes;
     if (vk.CreateDescriptorPool(vk.device, &pool, nullptr, &pool_) != VK_SUCCESS) { error = "the menu's descriptor pool could not be created"; return false; }
 
-    // Uploads: one command buffer of our own, run on the caller's queue and waited for.
     VkCommandPoolCreateInfo cpool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    cpool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpool.queueFamilyIndex = host_.queue_family;
-    VkCommandBufferAllocateInfo cbs{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cbs.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbs.commandBufferCount = 1;
-    VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk.CreateCommandPool(vk.device, &cpool, nullptr, &upload_pool_) != VK_SUCCESS) { error = "the menu's upload pool could not be created"; return false; }
-    cbs.commandPool = upload_pool_;
-    if (vk.AllocateCommandBuffers(vk.device, &cbs, &upload_cb_) != VK_SUCCESS || vk.set_loader_data(vk.device, upload_cb_) != VK_SUCCESS ||
-        vk.CreateFence(vk.device, &fence, nullptr, &upload_fence_) != VK_SUCCESS) {
-        error = "the menu's upload objects could not be created";
-        return false;
-    }
 
     // Passes. Target: the screen's picture is kept and drawn over. Frost: the whole picture is replaced.
     VkAttachmentDescription attachment{};
@@ -786,9 +772,25 @@ void Renderer::End()
     slot_ = nullptr;
 }
 
+void Renderer::CollectUploads(bool stopping)
+{
+    if (!vk_) return;
+    const Api& vk = *vk_;
+    for (auto it = uploads_.begin(); it != uploads_.end();) {
+        const auto r = stopping ? vk.WaitForFences(vk.device, 1, &it->fence, VK_TRUE, UINT64_MAX) : vk.GetFenceStatus(vk.device, it->fence);
+        if (r != VK_SUCCESS && r != VK_ERROR_DEVICE_LOST) { ++it; continue; }
+        vk.FreeCommandBuffers(vk.device, upload_pool_, 1, &it->cmd);
+        vk.DestroyFence(vk.device, it->fence, nullptr);
+        vk.DestroyBuffer(vk.device, it->buffer, nullptr);
+        vk.FreeMemory(vk.device, it->memory, nullptr);
+        it = uploads_.erase(it);
+    }
+}
+
 void Renderer::Collect(bool all_draws_complete)
 {
-    if (all_draws_complete) {
+    CollectUploads(false);
+    if (all_draws_complete && uploads_.empty()) {
         for (Texture* t : released_) FreeTexture(t);
         released_.clear();
         for (Frost* f : frost_released_) FreeFrost(f);
@@ -904,7 +906,11 @@ Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int hei
     auto texture = new Texture;
     VkBuffer staging = VK_NULL_HANDLE;
     VkDeviceMemory staging_memory = VK_NULL_HANDLE;
+    VkCommandBuffer upload{};
+    VkFence fence{};
     const auto done = [&](bool ok) -> Texture* {
+        if (upload) vk.FreeCommandBuffers(vk.device, upload_pool_, 1, &upload);
+        if (fence) vk.DestroyFence(vk.device, fence, nullptr);
         if (staging) vk.DestroyBuffer(vk.device, staging, nullptr);
         if (staging_memory) vk.FreeMemory(vk.device, staging_memory, nullptr);
         if (ok) return texture;
@@ -936,24 +942,29 @@ Renderer::Texture* Renderer::MakeTexture(const uint8_t* rgba, int width, int hei
 
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vk.ResetCommandBuffer(upload_cb_, 0) != VK_SUCCESS || vk.BeginCommandBuffer(upload_cb_, &begin) != VK_SUCCESS) return done(false);
-    LayoutChange(vk, upload_cb_, texture->image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkCommandBufferAllocateInfo commands{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    commands.commandPool = upload_pool_; commands.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; commands.commandBufferCount = 1;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vk.AllocateCommandBuffers(vk.device, &commands, &upload) != VK_SUCCESS ||
+        vk.set_loader_data(vk.device, upload) != VK_SUCCESS || vk.CreateFence(vk.device, &fi, nullptr, &fence) != VK_SUCCESS ||
+        vk.BeginCommandBuffer(upload, &begin) != VK_SUCCESS) return done(false);
+    LayoutChange(vk, upload, texture->image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
-    vk.CmdCopyBufferToImage(upload_cb_, staging, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-    LayoutChange(vk, upload_cb_, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (vk.EndCommandBuffer(upload_cb_) != VK_SUCCESS) return done(false);
+    vk.CmdCopyBufferToImage(upload, staging, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    LayoutChange(vk, upload, texture->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (vk.EndCommandBuffer(upload) != VK_SUCCESS) return done(false);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &upload_cb_;
-    // A small copy on its own; the wait does not depend on what the game has queued behind it for long.
-    if (vk.ResetFences(vk.device, 1, &upload_fence_) != VK_SUCCESS || vk.QueueSubmit(host_.queue, 1, &submit, upload_fence_) != VK_SUCCESS ||
-        vk.WaitForFences(vk.device, 1, &upload_fence_, VK_TRUE, 5000000000ull) != VK_SUCCESS)
-        return done(false);
+    submit.pCommandBuffers = &upload;
+    // The subsequent menu draw is submitted to this same queue. Its shader-read barrier
+    // orders texture use. Staging storage belongs to the upload until its fence signals.
+    if (vk.QueueSubmit(host_.queue, 1, &submit, fence) != VK_SUCCESS) return done(false);
+    uploads_.push_back({upload, fence, staging, staging_memory});
     ++stats_.textures;
     ++stats_.texture_uploads;
-    return done(true);
+    return texture;
 }
 
 void Renderer::FreeTexture(Texture* texture)

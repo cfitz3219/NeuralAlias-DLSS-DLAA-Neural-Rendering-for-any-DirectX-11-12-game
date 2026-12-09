@@ -51,6 +51,16 @@ struct VkDlss::Impl {
     bool initialised = false;
     NVSDK_NGX_Parameter* params = nullptr;
     NVSDK_NGX_Handle* feature = nullptr;
+    std::shared_ptr<int> lifetime;
+    struct Old { NVSDK_NGX_Handle* handle; std::weak_ptr<int> users; };
+    std::vector<Old> retired;
+    void collect(bool idle) {
+        for (auto it = retired.begin(); it != retired.end();) {
+            if (!idle && !it->users.expired()) { ++it; continue; }
+            NVSDK_NGX_VULKAN_ReleaseFeature(it->handle);
+            it = retired.erase(it);
+        }
+    }
     na::bridge::SessionLimits feature_limits{};
     uint32_t feature_mode = ~0u, feature_preset = ~0u;
     int feature_flags = -1;
@@ -116,19 +126,22 @@ const char* VkDlss::Init(VkInstance instance, VkPhysicalDevice phys, VkDevice de
 }
 
 const char* VkDlss::Evaluate(VkCommandBuffer cmd, const DlssResources& res, const na::bridge::FrameRecord& f,
-                             const na::bridge::SessionLimits& limits)
+                             const na::bridge::SessionLimits& limits, std::vector<std::shared_ptr<void>>& features)
 {
     Impl& s = *impl_;
     if (!s.initialised || !s.params) return "DLSS is not running on this device.";
     if (!cmd || !res.color.view || !res.depth.view || !res.motion.view || !res.output.view) return "DLSS was given a missing input.";
 
+    s.collect(false);
     const int flags = CreateFlagsFor(f);
     const bool same = s.feature && s.feature_limits.max_render_w == limits.max_render_w &&
                       s.feature_limits.max_render_h == limits.max_render_h && s.feature_limits.output_w == limits.output_w &&
                       s.feature_limits.output_h == limits.output_h && s.feature_mode == f.mode && s.feature_preset == f.preset &&
                       s.feature_flags == flags;
     if (!same) {
-        s.release_feature();
+        if (s.feature) s.retired.push_back({s.feature, s.lifetime});
+        s.feature = nullptr;
+        s.lifetime.reset();
         const unsigned int pr = f.preset ? f.preset : static_cast<unsigned int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
         s.params->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, pr);
         s.params->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality, pr);
@@ -146,12 +159,14 @@ const char* VkDlss::Evaluate(VkCommandBuffer cmd, const DlssResources& res, cons
         c.InEnableOutputSubrects = false;
         const NVSDK_NGX_Result r = NGX_VULKAN_CREATE_DLSS_EXT1(s.device, cmd, 1, 1, &s.feature, s.params, &c);
         if (NVSDK_NGX_FAILED(r) || !s.feature) { s.feature = nullptr; return s.fail("DLSS could not create its feature for this size and mode", r); }
+        s.lifetime = std::make_shared<int>(0);
         s.feature_limits = limits;
         s.feature_mode = f.mode;
         s.feature_preset = f.preset;
         s.feature_flags = flags;
     }
 
+    if (features.empty() || features.back() != s.lifetime) features.push_back(s.lifetime);
     NVSDK_NGX_Resource_VK color = Res(res.color, false), depth = Res(res.depth, false), motion = Res(res.motion, false),
                           output = Res(res.output, true);
     NVSDK_NGX_VK_DLSS_Eval_Params e{};
@@ -178,6 +193,7 @@ void VkDlss::Shutdown()
 {
     Impl& s = *impl_;
     s.release_feature();
+    s.collect(true);
     if (s.params) NVSDK_NGX_VULKAN_DestroyParameters(s.params);
     s.params = nullptr;
     if (s.initialised) NVSDK_NGX_VULKAN_Shutdown1(s.device);

@@ -52,7 +52,7 @@ public:
     // Records DLSS on `cmd`. The feature is (re)created when size, mode, preset or
     // flags change (its creation is recorded on `cmd` too). nullptr on success.
     const char* Evaluate(VkCommandBuffer cmd, const DlssResources& r, const na::bridge::FrameRecord& f,
-                         const na::bridge::SessionLimits& limits);
+                         const na::bridge::SessionLimits& limits, std::vector<std::shared_ptr<void>>& features);
     void Shutdown();
     bool Ready() const;
 

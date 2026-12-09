@@ -14,7 +14,7 @@ const char* VkDlss::Init(VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstan
 {
     return "This build has no DLSS (built without the NVIDIA NGX library); only copy_test=1 works.";
 }
-const char* VkDlss::Evaluate(VkCommandBuffer, const DlssResources&, const na::bridge::FrameRecord&, const na::bridge::SessionLimits&)
+const char* VkDlss::Evaluate(VkCommandBuffer, const DlssResources&, const na::bridge::FrameRecord&, const na::bridge::SessionLimits&, std::vector<std::shared_ptr<void>>&)
 {
     return "This build has no DLSS.";
 }

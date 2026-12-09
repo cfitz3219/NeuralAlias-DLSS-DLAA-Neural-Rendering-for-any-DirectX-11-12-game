@@ -38,6 +38,7 @@
 #include "host_dx12/overlay/glass/glass_model.hpp"
 #include "host_vk/menu/vk_menu.hpp"
 #include "host_vk/vk_capture_writer.hpp"
+#include "host_vk/vk_model_policy.hpp"
 #include "host_vk/vk_dlss.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -161,9 +162,9 @@ std::filesystem::path StateDir()
 struct Config {
     bool enabled = false;
     bool jitter = false;        // inject sub-pixel camera jitter (and mip bias)
-    float mip_bias = -1.f;      // added to new mip-mapped samplers when jitter is on
+    float mip_bias = -1.f;      // DLAA baseline for automatic mip bias, or zero to keep the game's samplers
     uint32_t jitter_phases = 16; // DLAA: a 16-sample cycle
-    uint32_t preset = 12;       // DLSS preset L for DLAA, same as DX11
+    uint32_t preset = 255;      // Automatic uses the qualified K preset.
     uint32_t copy_test = 0;     // 1: copy instead of DLSS; tests: 2 swaps red and blue, 3 shows the motion vectors
     bool fold_without_rate = false; // tests only: the shaders method runs on a driver that cannot shade in blocks (nothing is saved)
     std::filesystem::path log_path;
@@ -178,11 +179,17 @@ std::string Trim(const std::string& s)
     return s.substr(a, b - a);
 }
 
+std::filesystem::path ExePath();
 Config LoadConfig()
 {
     Config c;
     if (const std::string e = Env("NEURALALIAS_VK_INI"); !e.empty()) c.ini_path = std::filesystem::u8path(e);
-    else c.ini_path = ExeDir() / "NeuralAliasHost.ini";
+    else {
+        c.ini_path = ExePath();
+        c.ini_path += ".NeuralAliasVulkan.ini";
+        std::error_code ec;
+        if (!std::filesystem::exists(c.ini_path, ec)) c.ini_path = ExeDir() / "NeuralAliasHost.ini"; // previous Vulkan packages
+    }
     std::ifstream in(c.ini_path);
     if (!in) return c;
     std::string line, section;
@@ -199,13 +206,13 @@ Config LoadConfig()
         const size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         const std::string k = Trim(line.substr(0, eq)), v = Trim(line.substr(eq + 1));
-        const auto num = [&](double def) { char* end = nullptr; const double d = std::strtod(v.c_str(), &end); return end != v.c_str() ? d : def; };
+        const auto num = [&](double def) { char* end = nullptr; const double d = std::strtod(v.c_str(), &end); return end != v.c_str() && std::isfinite(d) && !*end ? d : def; };
         if (k == "enabled") c.enabled = num(0) != 0;
         else if (k == "jitter") c.jitter = num(0) != 0;
-        else if (k == "mip_bias") c.mip_bias = static_cast<float>(num(-1));
+        else if (k == "mip_bias") c.mip_bias = static_cast<float>(std::clamp(num(-1), -3.0, 0.0));
         else if (k == "jitter_phases") c.jitter_phases = static_cast<uint32_t>(std::clamp(num(16), 2.0, 64.0));
-        else if (k == "preset") c.preset = static_cast<uint32_t>(std::clamp(num(12), 0.0, 20.0));
-        else if (k == "copy_test") c.copy_test = static_cast<uint32_t>(std::clamp(num(0), 0.0, 3.0));
+        else if (k == "preset") { const double m = num(255); c.preset = m >= 10 && m <= 13 ? static_cast<uint32_t>(m) : 255u; }
+        else if (k == "copy_test") c.copy_test = static_cast<uint32_t>(std::clamp(num(0), 0.0, 4.0));
         else if (k == "fold_without_rate") c.fold_without_rate = num(0) != 0;
         else if (k == "log" && !v.empty()) c.log_path = std::filesystem::u8path(v);
     }
@@ -258,8 +265,9 @@ void Log(const char* fmt, ...)
 // of them. They are kept per game program in a small file of the layer's own (never the ini the
 // installer wrote), and read back when the game starts.
 std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
+std::atomic<int> g_paper_white{200}; // shared Glass setting, Vulkan-local persistence
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
-std::atomic<uint32_t> g_dlss_model{255}; // DLSS Model: 255 Automatic, 12 L, 13 M, 11 K, 10 J (as DX: j2_preset)
+std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
 std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
 std::atomic<int> g_lod_total_x100{0};    // LOD Bias in force, as a total, in hundredths below zero (158 = -1.58)
@@ -267,7 +275,7 @@ std::atomic<int> g_lod_pick_x100{0};     // a total picked by hand in the menu; 
 std::atomic<uint64_t> g_lod_gen{0};      // moves whenever the total in force changes
 // The level asked for in the menu and the level on the screen, numbered as on DX (settings.hpp
 // j2_fold_mode): 0 DLAA, 1 Quality, 2 Performance, 3 Balanced. Live; kept per game.
-std::atomic<uint32_t> g_level{0}, g_level_shown{0};
+std::atomic<uint32_t> g_level{0}, g_level_planned{0}, g_level_accepted{0};
 // How the level on the screen is made: 0 full size (DLAA), 1 the world drawn small, 2 the shaders.
 std::atomic<uint32_t> g_method_shown{0};
 // The shaders method (core/fold_shading.hpp) for the frame being drawn: 0 off, 1 Quality (2x1 blocks), 2 Performance (2x2).
@@ -308,18 +316,20 @@ constexpr const char* LevelName(uint32_t level) { return level == 1 ? "Quality" 
 // -2.25: settings.hpp LevelLodBiasX100) until a number is picked in the menu; a new level takes it back.
 void LodRefresh(bool settle = false);
 
-// "Automatic" is L for DLAA and Quality, M below (DX: na::j2::PresetFor).
-uint32_t DlssPresetNow(uint32_t level = 0)
+// Vulkan deliberately differs from DX for L and M. See VULKAN-PR255-AUDIT.md.
+uint32_t DlssPresetNow()
 {
     const uint32_t m = g_dlss_model.load(std::memory_order_relaxed);
-    return m >= 10 && m <= 13 ? m : (level == 2 || level == 3) ? 13u : 12u;
+    return na::vk::EffectiveModel(m);
 }
 // `settle` (once per shown picture): a new total takes force once it has held for 8 pictures, so a
 // slider being dragged does not remake the game's samplers at every step.
 void LodRefresh(bool settle)
 {
     const int pick = g_lod_pick_x100.load(std::memory_order_relaxed);
-    const int total = !Cfg().jitter || Cfg().mip_bias == 0.f ? 0 : pick > 0 ? pick : -na::settings::LevelLodBiasX100(g_level_shown.load(std::memory_order_relaxed));
+    const int level_total = -na::settings::LevelLodBiasX100(g_level_accepted.load(std::memory_order_relaxed));
+    const int baseline = static_cast<int>(std::lround(-100.f * Cfg().mip_bias));
+    const int total = !g_user_on.load(std::memory_order_relaxed) || !Cfg().jitter || !baseline ? 0 : pick > 0 ? pick : std::clamp(level_total + baseline - 100, 0, 300);
     static std::atomic<int> waiting{-1}, held{0};
     if (settle && total != g_lod_total_x100.load(std::memory_order_relaxed)) {
         if (waiting.exchange(total) != total) held.store(0);
@@ -347,7 +357,7 @@ std::filesystem::path ChoicesPath()
 }
 void LoadChoices()
 {
-    g_dlss_model.store(Cfg().preset == 12 ? 255u : Cfg().preset);
+    g_dlss_model.store(na::vk::SavedModel(Cfg().preset));
     const std::filesystem::path path = ChoicesPath();
     std::ifstream in(path);
     if (!in) {
@@ -362,7 +372,8 @@ void LoadChoices()
         const std::string k = Trim(line.substr(0, eq));
         const int v = std::atoi(line.c_str() + eq + 1);
         if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
-        else if (k == "dlss_model") g_dlss_model.store(v >= 10 && v <= 13 ? static_cast<uint32_t>(v) : 255u);
+        else if (k == "paper_white") g_paper_white.store(std::clamp(v,80,1000));
+        else if (k == "dlss_model") g_dlss_model.store(na::vk::SavedModel(v));
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
         else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
         else if (k == "lod_pick_x100") g_lod_pick_x100.store(std::clamp(v, 0, 300));
@@ -376,6 +387,8 @@ void LoadChoices()
 // The menu's "commit": written whole to a new file, then put in place of the old one.
 void SaveChoices()
 {
+    static std::mutex save_mutex;
+    std::lock_guard<std::mutex> saving(save_mutex);
     const std::filesystem::path path = ChoicesPath();
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -385,7 +398,7 @@ void SaveChoices()
         std::ofstream out(fresh, std::ios::trunc);
         out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
             << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
-            << g_reflex.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
+            << g_reflex.load() << "\npaper_white=" << g_paper_white.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
         if (!out) {
             Log("choices: could not write %s; the choice holds for this run only", fresh.u8string().c_str());
             return;
@@ -417,15 +430,16 @@ CaptureState CaptureNow()
     const na::vkmenu::ShownState shown = na::vkmenu::CaptureShownState();
     const auto& writer = na::vkcapture::Writer::Get();
     std::lock_guard<std::mutex> l(g_capture.mu);
+    const auto saved=writer.ForFolder(g_capture.dir);
     out.dlaa_busy = g_capture.dlaa_left != 0 || g_capture.dlaa_pending != 0;
     out.shown_busy = shown.left != 0;
     char text[220];
     if (!g_capture.refused.empty()) std::snprintf(text, sizeof text, "%s", g_capture.refused.c_str());
     else if (shown.wait_ms) std::snprintf(text, sizeof text, "Capturing in %u s.", (shown.wait_ms + 999) / 1000);
     else if (shown.asked && (shown.left || !g_capture.dlaa_asked))
-        std::snprintf(text, sizeof text, "Shown frames: %u of %u taken, %u saved, %u errors.", shown.taken, shown.asked, writer.Written(), shown.dropped + writer.Errors());
+        std::snprintf(text, sizeof text, "Shown frames: %u of %u taken, %u images saved, %u errors.", shown.taken, shown.asked, saved.written, shown.dropped + saved.errors);
     else if (g_capture.dlaa_asked)
-        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u saved, %u errors.", g_capture.dlaa_recorded, g_capture.dlaa_asked, writer.Written(), writer.Errors());
+        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u images saved, %u errors.", g_capture.dlaa_recorded, g_capture.dlaa_asked, saved.written, saved.errors);
     else std::snprintf(text, sizeof text, "Saved under LocalAppData\\NeuralAlias\\captures.");
     out.note = text;
     return out;
@@ -440,8 +454,13 @@ bool CaptureStart(int kind)
     // Older Vulkan capture folders make room: the five newest stay.
     {
         std::vector<std::filesystem::path> mine;
-        for (const auto& e : std::filesystem::directory_iterator(root, ec))
-            if (e.is_directory(ec) && e.path().filename().u8string().find("-vulkan-") != std::string::npos) mine.push_back(e.path());
+        for (const auto& e : std::filesystem::directory_iterator(root, ec)) {
+            if (!e.is_directory(ec) || e.is_symlink(ec) || e.path().filename().u8string().find("-vulkan-") == std::string::npos) continue;
+#if defined(_WIN32)
+            if (GetFileAttributesW(e.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+#endif
+            if (std::filesystem::is_regular_file(e.path() / ".neuralalias-vulkan-capture", ec)) mine.push_back(e.path());
+        }
         std::sort(mine.begin(), mine.end()); // the names begin with the date and time
         for (size_t i = 0; i + 4 < mine.size(); ++i) {
             std::filesystem::remove_all(mine[i], ec);
@@ -457,8 +476,10 @@ bool CaptureStart(int kind)
     localtime_r(&t, &tm);
 #endif
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
-    const std::filesystem::path dir = root / (std::string(stamp) + "-vulkan-" + (kind == 1 ? "dlaa" : kind == 2 ? "shown" : "report"));
-    std::filesystem::create_directories(dir, ec);
+    const std::string name = std::string(stamp) + "-vulkan-" + (kind == 1 ? "dlaa" : kind == 2 ? "shown" : "report");
+    std::filesystem::path dir = root / name;
+    ec.clear();
+    for (unsigned suffix = 1; !std::filesystem::create_directory(dir, ec) && !ec; ++suffix) dir = root / (name + "-" + std::to_string(suffix));
     if (ec) {
         std::lock_guard<std::mutex> l(g_capture.mu);
         g_capture.refused = "The capture folder could not be made.";
@@ -467,6 +488,7 @@ bool CaptureStart(int kind)
     }
     {
         std::lock_guard<std::mutex> l(g_capture.mu);
+        std::ofstream(dir / ".neuralalias-vulkan-capture") << "NeuralAlias Vulkan capture\n";
         g_capture.dir = dir;
         g_capture.refused.clear();
         g_capture.dlaa_asked = g_capture.dlaa_recorded = 0;
@@ -540,7 +562,7 @@ bool IsFloatFormat(VkFormat f)
     X(CmdSetScissor) X(CmdClearAttachments)                                                                          \
     X(CmdDraw) X(CmdDrawIndexed) X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdPipelineBarrier) X(CmdCopyImage)  \
     X(CmdBlitImage) X(CmdResolveImage) X(CmdCopyImageToBuffer) X(CmdClearDepthStencilImage) X(CmdCopyBuffer)         \
-    X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle) X(GetDeviceQueue)
+    X(CreateEvent) X(DestroyEvent) X(CmdSetEvent) X(GetEventStatus) X(CmdUpdateBuffer) X(CmdExecuteCommands) X(CmdDispatch) X(CmdDispatchIndirect) X(QueueSubmit) X(DeviceWaitIdle) X(GetDeviceQueue)
 
 // Newer core functions, each with the extension name that also provides it.
 #define NA_VK_DEVICE_FNS_ALIASED(X)                                                                                  \
@@ -629,6 +651,7 @@ struct DeviceData {
     VkPhysicalDeviceMemoryProperties mem{};
     VkPhysicalDeviceProperties props{};
     // Shading in blocks (VK_KHR_fragment_shading_rate, the rate set per pipeline): on for this device, or why not.
+    bool ngx_features = false;
     bool fsr = false;
     const char* fsr_why = "this graphics card's driver cannot shade in blocks";
     std::unique_ptr<Host> host;
@@ -898,7 +921,17 @@ struct World {
     bool said_live = false;
 };
 
+// An executable recording can be held or replayed long after any number of Presents.
+std::atomic<uint64_t> g_resource_epoch{1};
+uint64_t RetireEpoch() { return g_resource_epoch.fetch_add(1); }
 struct CbState {
+    std::atomic<uint64_t> resource_epoch{UINT64_MAX};
+    std::shared_ptr<int> insertion_owner;
+    std::vector<std::shared_ptr<void>> features;
+    bool simultaneous = false;
+    void UsesResources() {
+        if (resource_epoch.load(std::memory_order_relaxed) == UINT64_MAX) resource_epoch.store(g_resource_epoch.load());
+    }
     DeviceData* dev = nullptr;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -965,6 +998,9 @@ struct CbState {
 
     void Reset()
     {
+        resource_epoch.store(UINT64_MAX);
+        insertion_owner.reset();
+        features.clear();
         ev.clear();
         read_notes.clear();
         blob.clear();
@@ -1016,6 +1052,14 @@ std::mutex g_cb_mu;
 std::unordered_map<uint64_t, std::unique_ptr<CbState>> g_cbs;
 std::unordered_map<uint64_t, std::vector<uint64_t>> g_pool_cbs;
 std::atomic<uint64_t> g_cb_epoch{1};
+uint64_t OldestRecording(DeviceData& dev)
+{
+    uint64_t oldest = UINT64_MAX;
+    std::lock_guard<std::mutex> lock(g_cb_mu);
+    for (const auto& item : g_cbs)
+        if (item.second->dev == &dev) oldest = (std::min)(oldest, item.second->resource_epoch.load());
+    return oldest;
+}
 struct CbCache { VkCommandBuffer cb = VK_NULL_HANDLE; CbState* st = nullptr; uint64_t epoch = 0; };
 thread_local CbCache t_cb;
 
@@ -1058,6 +1102,9 @@ struct SlotParams { // std140, matches camera_motion.comp
 static_assert(sizeof(SlotParams) == 96, "camera motion parameter block");
 
 struct Slot {
+    std::weak_ptr<int> owner;
+    bool evaluated = false;
+    uint32_t level = 0, method = 0;
     uint64_t frame = 0;
     double jx = 0, jy = 0; // injected jitter, render pixels (+Y down); 0 when not injected
     // The shaders method: the draws carried jx, jy on the full-size grid raster_w x raster_h, and DLSS is told
@@ -1241,9 +1288,14 @@ struct Host {
     // Debug menu: DLAA frames being captured, copied out of the game's command buffer; saved once
     // that command buffer has certainly run (the same wait as for retired pictures).
     struct Captured { VkBuffer in = VK_NULL_HANDLE, out = VK_NULL_HANDLE; VkDeviceMemory in_mem = VK_NULL_HANDLE, out_mem = VK_NULL_HANDLE;
-                      uint32_t w = 0, h = 0, in_w = 0, in_h = 0; VkFormat in_format = VK_FORMAT_UNDEFINED; uint64_t ready_at = 0; std::filesystem::path stem; std::string meta; };
+                      uint32_t w = 0, h = 0, in_w = 0, in_h = 0; VkFormat in_format = VK_FORMAT_UNDEFINED; VkEvent done = VK_NULL_HANDLE; std::weak_ptr<int> owner; std::filesystem::path stem; std::string meta; };
     std::vector<Captured> captured;
-    uint64_t menu_delivered = 0, menu_delivered_frame = 0; // for the menu's status word
+    struct Submission {
+        uint64_t frame = UINT64_MAX;
+        VkQueue queue = VK_NULL_HANDLE;
+        uint32_t level = 0, method = 0, width = 0, height = 0;
+    } submitted;
+    VkSwapchainKHR primary_chain = VK_NULL_HANDLE;
     // log
     char last_logged_reason[192] = {};
     Selection logged_sel;
@@ -1468,7 +1520,7 @@ bool InitResources(Host& h)
     return true;
 }
 
-constexpr uint64_t kRetireFrames = 8; // far more frames than any game keeps in flight
+
 
 void FreeRetired(Host& h, Host::Retired& r)
 {
@@ -1489,8 +1541,10 @@ void FreeRetired(Host& h, Host::Retired& r)
 // Frees retired resources whose time has come (all of them when `all`, only once the device is idle).
 void ReleaseRetired(Host& h, bool all)
 {
+    if (h.retired.empty()) return;
+    const uint64_t oldest = all ? UINT64_MAX : OldestRecording(*h.dev);
     for (auto it = h.retired.begin(); it != h.retired.end();) {
-        if (all || h.frame >= it->free_at) {
+        if (all || oldest > it->free_at) {
             FreeRetired(h, *it);
             it = h.retired.erase(it);
         } else ++it;
@@ -1516,7 +1570,7 @@ void FreeSizedResources(Host& h)
     h.fold_sets.clear();
     r.fold_depth = h.fold_depth;
     h.fold_depth = OwnImage{};
-    r.free_at = h.frame + kRetireFrames;
+    r.free_at = RetireEpoch();
     if (r.input.image || r.motion.image || r.output.image || r.copy_set || !r.depth.empty()) h.retired.push_back(std::move(r));
     h.depth_sets.clear();
     h.copy_set = VK_NULL_HANDLE;
@@ -1546,7 +1600,7 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
         h.SetReason("The scene colour's format cannot be written back by a blit on this GPU.");
         return false;
     }
-    const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (fold && !MakeImage(dd, rw, rh, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.fold_depth)) {
         FreeSizedResources(h);
         h.SetReason("Could not create the kept-depth picture for this size.");
@@ -1583,7 +1637,7 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
     h.res_color_format = color_format;
     h.res_fold = fold;
     h.resources_ok = true;
-    Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F", rw, rh, w, hgt, static_cast<int>(color_format));
+    Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F (image handles in/motion/out %llx/%llx/%llx)", rw, rh, w, hgt, static_cast<int>(color_format), (unsigned long long)H(h.input.image), (unsigned long long)H(h.motion.image), (unsigned long long)H(h.output.image));
     return true;
 }
 
@@ -1599,7 +1653,7 @@ VkDescriptorSet DepthSetFor(Host& h, VkImage depth, VkFormat fmt)
     vi.image = depth;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = fmt;
-    vi.subresourceRange = {fmt == VK_FORMAT_R32_SFLOAT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}; // R32F: the shaders method's kept depth
+    vi.subresourceRange = {static_cast<VkImageAspectFlags>(fmt == VK_FORMAT_R32_SFLOAT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT), 0, 1, 0, 1}; // R32F: the shaders method's kept depth
     if (dd.d.CreateImageView(dd.device, &vi, nullptr, &ds.view) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = h.pool;
@@ -1705,13 +1759,14 @@ bool MakeHostBuffer(DeviceData& dd, VkDeviceSize size, VkBuffer* buf, VkDeviceMe
 
 // Inside the insertion, after DLSS and sharpening: `input` holds what DLAA was given, `result`
 // (in transfer-source layout) what goes back to the game. Under h.mu.
-void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hh, VkFormat cfmt, VkImage result, double jx, double jy,
+void CaptureDlaa(Host& h, CbState& cs, uint32_t rw, uint32_t rh, uint32_t w, uint32_t hh, VkFormat cfmt, VkImage result, double jx, double jy,
                  uint32_t sharpness, uint32_t level)
 {
     std::lock_guard<std::mutex> l(g_capture.mu);
     if (!g_capture.dlaa_left || NowSeconds() < g_capture.dlaa_at) return;
     DeviceData& dd = *h.dev;
     const DeviceDispatch& d = dd.d;
+    const auto cb = cs.cb;
     const uint32_t in_bpp = na::vkcapture::BytesPerPixel(cfmt);
     Host::Captured c;
     if (!in_bpp || !MakeHostBuffer(dd, VkDeviceSize(rw) * rh * in_bpp, &c.in, &c.in_mem) || !MakeHostBuffer(dd, VkDeviceSize(w) * hh * 8, &c.out, &c.out_mem)) {
@@ -1720,6 +1775,12 @@ void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t rw, uint32_t rh, uint32_t
         g_capture.dlaa_left = 0;
         Log("capture: DLAA frames stopped: %s (format %d, %ux%u)", g_capture.refused.c_str(), static_cast<int>(cfmt), w, hh);
         return;
+    }
+    VkEventCreateInfo info{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    if (d.CreateEvent(dd.device, &info, nullptr, &c.done) != VK_SUCCESS) {
+        d.DestroyBuffer(dd.device, c.in, nullptr); d.FreeMemory(dd.device, c.in_mem, nullptr);
+        d.DestroyBuffer(dd.device, c.out, nullptr); d.FreeMemory(dd.device, c.out_mem, nullptr);
+        g_capture.refused = "The capture could not obtain a GPU completion event."; g_capture.dlaa_left = 0; return;
     }
     std::vector<VkImageMemoryBarrier> bs;
     Barrier(d, cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
@@ -1737,12 +1798,16 @@ void CaptureDlaa(Host& h, VkCommandBuffer cb, uint32_t rw, uint32_t rh, uint32_t
     c.in_w = rw;
     c.in_h = rh;
     c.in_format = cfmt;
-    c.ready_at = h.frame + kRetireFrames;
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    d.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+    d.CmdSetEvent(cb, c.done, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    c.owner = cs.insertion_owner;
     char name[48], meta[200];
     std::snprintf(name, sizeof name, "dlaa-%03u", ++g_capture.dlaa_recorded);
     c.stem = g_capture.dir / name;
     std::snprintf(meta, sizeof meta, "frame %llu, level %s (%ux%u to %ux%u), jitter %.4f %.4f pixels, sharpening %u, DLSS preset %u",
-                  static_cast<unsigned long long>(h.frame + 1), LevelName(level), rw, rh, w, hh, jx, jy, sharpness, DlssPresetNow(level));
+                  static_cast<unsigned long long>(h.frame + 1), LevelName(level), rw, rh, w, hh, jx, jy, sharpness, DlssPresetNow());
     c.meta = meta;
     h.captured.push_back(std::move(c));
     --g_capture.dlaa_left;
@@ -1755,10 +1820,12 @@ void SaveCaptured(Host& h, bool all)
     DeviceData& dd = *h.dev;
     const DeviceDispatch& d = dd.d;
     for (auto it = h.captured.begin(); it != h.captured.end();) {
-        if (!all && h.frame < it->ready_at) { ++it; continue; }
+        if (!all && !it->owner.expired()) { ++it; continue; }
+        const bool completed = d.GetEventStatus(dd.device, it->done) == VK_EVENT_SET;
+        if (!completed) Log("capture: discarded an unexecuted recording, no files written for it");
         const struct { VkDeviceMemory mem; VkFormat format; const char* tail; const char* what; } parts[2] = {
             {it->in_mem, it->in_format, "-in", "What DLAA was given"}, {it->out_mem, VK_FORMAT_R16G16B16A16_SFLOAT, "-out", "What went back to the game (after sharpening)"}};
-        for (const auto& part : parts) {
+        if (completed) for (const auto& part : parts) {
             const bool in = part.mem == it->in_mem;
             void* mapped = nullptr;
             if (d.MapMemory(dd.device, part.mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) continue;
@@ -1774,6 +1841,7 @@ void SaveCaptured(Host& h, bool all)
             d.UnmapMemory(dd.device, part.mem);
             na::vkcapture::Writer::Get().Add(std::move(job));
         }
+        d.DestroyEvent(dd.device, it->done, nullptr);
         d.DestroyBuffer(dd.device, it->in, nullptr);
         d.FreeMemory(dd.device, it->in_mem, nullptr);
         d.DestroyBuffer(dd.device, it->out, nullptr);
@@ -1898,6 +1966,7 @@ void TryInitDlss(Host& h)
     if (h.dlss_tried || Cfg().copy_test) return;
     h.dlss_tried = true;
     DeviceData& dd = *h.dev;
+    if (!dd.ngx_features) { h.SetReason("DLSS needs buffer device addresses and shader storage writes on this device."); Log("dlss: %s", h.stats.reason); return; }
     const std::filesystem::path data = StateDir() / "ngx";
     std::error_code ec;
     std::filesystem::create_directories(data, ec);
@@ -1921,6 +1990,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     Host& h = *hp;
     const DeviceDispatch& d = dd.d;
     std::lock_guard<std::mutex> l(h.mu);
+    if (cs.simultaneous) { h.SetReason("Simultaneous command-buffer reuse cannot own one camera-motion slot."); return false; }
+    cs.UsesResources();
     if (h.insert_frame == h.frame) { // a second command list matched in the same frame: DLSS runs once per frame
         if (++h.extra_points <= 5 || h.extra_points % 600 == 0)
             Log("point: a second place in frame %llu matched the DLSS point and was left alone (%llu times)", static_cast<unsigned long long>(h.frame + 1),
@@ -2011,9 +2082,16 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
 
     // The slot: this insertion's jitter and size; its camera motion is filled at submit.
-    const uint32_t si = h.next_slot++ % kSlots;
+    uint32_t si = h.next_slot % kSlots;
+    for (uint32_t n = 0; !h.slots[si].owner.expired(); ++n) {
+        if (n + 1 == kSlots) { ++h.stats.refused; h.SetReason("All camera-motion slots belong to executable command buffers."); return false; }
+        si = (si + 1) % kSlots;
+    }
+    h.next_slot = si + 1;
+    if (!cs.insertion_owner) cs.insertion_owner = std::make_shared<int>(0);
     Slot& slot = h.slots[si];
     slot = Slot{};
+    slot.owner = cs.insertion_owner;
     slot.frame = h.frame;
     slot.w = rw;
     slot.h = rh;
@@ -2108,7 +2186,8 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     Barrier(d, cs.cb, h.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
 
-    bool ok = true;
+    bool ok = Cfg().copy_test != 4; // deterministic evaluator rejection in the off-game fixture
+    if (!ok) { ++h.stats.failed; h.SetReason("The fixture evaluator rejected this frame."); }
     if (copy_test) {
         d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.copy_pipe);
         d.CmdBindDescriptorSets(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, h.copy_pl, 0, 1, &h.copy_set, 0, nullptr);
@@ -2124,14 +2203,14 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         rec.output_h = hh;
         rec.mode = static_cast<uint32_t>(level == 1 ? na::bridge::Mode::Quality : level == 3 ? na::bridge::Mode::Balanced
                                          : level == 2 ? na::bridge::Mode::Performance : na::bridge::Mode::DLAA);
-        rec.preset = DlssPresetNow(level);
+        rec.preset = DlssPresetNow();
         if (h.last_rw != rw) { // another size: DLSS starts over (DX: a level change begins a new history)
             if (h.last_rw) Log("dlss: the picture it is given is now %ux%u (%s); a new history starts on this frame", rw, rh, LevelName(level));
             h.last_rw = rw;
             h.reset_pending = true;
         }
         if (h.preset_used != rec.preset) { // a new model starts without the old one's history
-            if (h.preset_used) Log("dlss: model changed to preset %u; DLSS is made again with it on this frame, no restart", rec.preset);
+            Log("dlss: effective Vulkan model %u (%s)", rec.preset, h.preset_used ? "model change" : "first evaluation");
             h.preset_used = rec.preset;
             h.reset_pending = true;
         }
@@ -2143,17 +2222,17 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         if (h.reset_pending) rec.flags |= na::bridge::kReset;
         na::vk::DlssResources r;
         r.color = {h.input.image, h.input.view, ifmt, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
-        r.depth = {dimg, h.depth_sets[H(dimg)].view, dfmt, rw, rh, fold ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT};
+        r.depth = {dimg, h.depth_sets[H(dimg)].view, dfmt, rw, rh, static_cast<VkImageAspectFlags>(fold ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)};
         r.motion = {h.motion.image, h.motion.view, VK_FORMAT_R32G32_SFLOAT, rw, rh, VK_IMAGE_ASPECT_COLOR_BIT};
         r.output = {h.output.image, h.output.view, VK_FORMAT_R16G16B16A16_SFLOAT, w, hh, VK_IMAGE_ASPECT_COLOR_BIT};
-        if (const char* why = h.dlss.Evaluate(cs.cb, r, rec, na::bridge::SessionLimits{rw, rh, w, hh})) {
+        if (const char* why = h.dlss.Evaluate(cs.cb, r, rec, na::bridge::SessionLimits{rw, rh, w, hh}, cs.features)) {
             ++h.stats.failed;
             h.SetReason(why);
             ok = false;
         }
     }
-    h.since_restart = h.reset_pending ? 0u : h.since_restart + 1u;
-    h.reset_pending = false;
+    h.since_restart = h.reset_pending || !ok ? 0u : h.since_restart + 1u;
+    h.reset_pending = !ok;
 
     // NeuralAlias Sharpening, on the picture DLSS made: the DX11/DX12 pass with the same numbers
     // (live_dlaa.cpp, sharpen_dispatch). The slider is read here, every frame: no restart.
@@ -2202,7 +2281,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     else Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
     Barrier(d, cs.cb, color, VK_IMAGE_ASPECT_COLOR_BIT, cread, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &bs);
     Flush(d, cs.cb, &bs);
-    if (ok) CaptureDlaa(h, cs.cb, rw, rh, w, hh, ifmt, result, slot.djx, slot.djy, sharpen ? percent : 0, level);
+    if (ok) CaptureDlaa(h, cs, rw, rh, w, hh, ifmt, result, slot.djx, slot.djy, sharpen ? percent : 0, level);
     if (ok) {
         if (cfmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
             d.CmdCopyImage(cs.cb, result, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
@@ -2216,8 +2295,7 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     } else if (fold) {
         // Nothing from DLSS: the game's full-size colour was only read, so it still holds this frame.
     } else if (!smaller) {
-        // Nothing to write: the colour goes back unchanged (copy of itself from input).
-        d.CmdCopyImage(cs.cb, h.input.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        // The original full-size colour was only read. Preserve it on evaluator failure.
     } else {
         // Nothing from DLSS: the small picture is stretched to full size, so the game still shows this frame.
         Barrier(d, cs.cb, h.input.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &bs);
@@ -2228,15 +2306,14 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     if (dlayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
         Barrier(d, cs.cb, dread, daspect, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, dlayout, &bs);
     Flush(d, cs.cb, &bs);
-    if (fold) ++h.stats.upscaled;
+    slot.evaluated = ok;
+    slot.level = level;
+    slot.method = smaller ? 1 : fold ? 2 : 0;
     (void)gdfmt;
     if (smaller) { // the game's full-size colour now holds this frame: it no longer waits for its twin
         for (auto it = cs.world_dirty.begin(); it != cs.world_dirty.end(); ++it)
             if (it->game == color) { cs.world_dirty.erase(it); break; }
-        ++h.stats.upscaled;
     }
-    h.stats.render_w = rw;
-    h.stats.render_h = rh;
 
     // The game's compute bindings and push constants, as they were.
     if (cs.comp_pipe) d.CmdBindPipeline(cs.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cs.comp_pipe);
@@ -2653,7 +2730,7 @@ Twin* TwinFor(DeviceData& dd, World& w, VkImage game, uint32_t level, uint8_t* w
     }
     if (slot) {
         World::Old o;
-        o.free_at = w.frame.load(std::memory_order_relaxed) + kRetireFrames;
+        o.free_at = RetireEpoch();
         o.twin = std::move(slot);
         w.old.push_back(std::move(o));
     }
@@ -2701,6 +2778,7 @@ bool WorldBeginPass(CbState& cs, const VkRenderPassBeginInfo* bi, bool inline_co
     World& w = h->world;
     const uint32_t live = w.live.load(std::memory_order_relaxed);
     const uint32_t level = live ? live : w.prepare.load(std::memory_order_relaxed);
+    if (level) cs.UsesResources();
     const bool world = level && !cs.secondary &&
                        ((cs.sel_depth && cs.depth_cls == cs.sel_depth) || (cs.sel_color && cs.rt_cls == cs.sel_color));
     if (!world) {
@@ -3034,7 +3112,7 @@ void OnDraw(CbState& cs, uint64_t vertices, bool indirect)
 }
 
 // ---------------------------------------------------------------- submit: replay into the model
-void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_guard) // under h.mu
+void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_guard, Host::Submission& receipt) // under h.mu
 {
     if (depth_guard > 2) return;
     const uint32_t list = ++h.frame_cbs;
@@ -3104,7 +3182,7 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                 auto it = g_cbs.find(H(r.sec));
                 if (it != g_cbs.end()) sec = it->second.get();
             }
-            if (sec) Replay(h, *sec, r.rt, r.depth, depth_guard + 1);
+            if (sec) Replay(h, *sec, r.rt, r.depth, depth_guard + 1, receipt);
             break;
         }
         case RecEvent::Jitter: { // this list's scene draws carried this sample
@@ -3157,11 +3235,10 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                     if (h.tracker_reset || f.camera_cut) h.reset_pending = true; // DLSS's reset is recorded with the next insertion
                     h.tracker_reset = false;
                     if (slot.off) ++h.stats.user_off;
-                    else ++h.stats.delivered;
+                    else if (slot.evaluated && slot.frame == h.frame) receipt = {h.frame, VK_NULL_HANDLE, slot.level, slot.method, slot.w, slot.h};
                     h.stats.jitter_x = p.jitter[0];
                     h.stats.jitter_y = p.jitter[1];
-                    h.stats.reason[0] = 0;
-                    h.last_logged_reason[0] = 0;
+                    if (slot.evaluated) { h.stats.reason[0] = 0; h.last_logged_reason[0] = 0; }
                 } else {
                     ++h.stats.no_camera;
                     h.SetReason("The camera matrix could not be inverted.");
@@ -3181,7 +3258,7 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
     }
 }
 
-void OnSubmit(DeviceData& dd, const std::vector<VkCommandBuffer>& cbs)
+void OnSubmit(DeviceData& dd, const std::vector<VkCommandBuffer>& cbs, Host::Submission& receipt)
 {
     Host* h = HostOf(&dd);
     if (!h) return;
@@ -3194,7 +3271,7 @@ void OnSubmit(DeviceData& dd, const std::vector<VkCommandBuffer>& cbs)
             auto it = g_cbs.find(H(c));
             if (it != g_cbs.end()) cs = it->second.get();
         }
-        if (cs) Replay(*h, *cs, 0, 0, 0);
+        if (cs) Replay(*h, *cs, 0, 0, 0, receipt);
     }
 }
 
@@ -3295,8 +3372,8 @@ void LogWhy(Host& h, uint64_t missed_before, const uint64_t* learned, int used_t
 // Performance 32), the same for R2 and Halton; after DLSS's history restarts the offset comes back in steps.
 void PublishJitter(Host& h)
 {
-    const uint32_t level = g_level_shown.load(std::memory_order_relaxed);
-    const uint32_t positions = na::fold::JitterCycle(level);
+    const uint32_t level = g_level_planned.load(std::memory_order_relaxed);
+    const uint32_t positions = level ? na::fold::JitterCycle(level) : Cfg().jitter_phases;
     const bool r2 = g_jitter_r2.load(std::memory_order_relaxed) != 0;
     const bool on = g_user_on.load(std::memory_order_relaxed) && Cfg().jitter && h.model.Current().valid() && h.camera.found &&
                     (h.dlss_ok || Cfg().copy_test != 0);
@@ -3334,7 +3411,7 @@ void WorldRetireAll(Host& h)
         std::unique_lock<std::shared_mutex> l(w.mu);
         for (auto& kv : w.twins) {
             World::Old o;
-            o.free_at = h.frame + kRetireFrames;
+            o.free_at = RetireEpoch();
             o.twin = std::move(kv.second);
             w.old.push_back(std::move(o));
             any = true;
@@ -3342,7 +3419,7 @@ void WorldRetireAll(Host& h)
         w.twins.clear();
         for (auto& kv : w.fbs) {
             World::Old o;
-            o.free_at = h.frame + kRetireFrames;
+            o.free_at = RetireEpoch();
             o.fb = kv.second;
             w.old.push_back(std::move(o));
         }
@@ -3355,8 +3432,10 @@ void WorldFreeOld(Host& h, bool all)
     World& w = h.world;
     DeviceData& dd = *h.dev;
     std::unique_lock<std::shared_mutex> l(w.mu);
+    if (w.old.empty()) return;
+    const uint64_t oldest = all ? UINT64_MAX : OldestRecording(*h.dev);
     for (auto it = w.old.begin(); it != w.old.end();) {
-        if (!all && h.frame < it->free_at) { ++it; continue; }
+        if (!all && oldest <= it->free_at) { ++it; continue; }
         if (it->fb) dd.d.DestroyFramebuffer(dd.device, it->fb, nullptr);
         if (it->twin) DestroyTwin(dd, *it->twin);
         it = w.old.erase(it);
@@ -3368,7 +3447,7 @@ void WorldForget(Host& h, uint64_t image, uint64_t view, uint64_t fb)
     World& w = h.world;
     std::unique_lock<std::shared_mutex> l(w.mu);
     if (w.twins.empty() && w.fbs.empty()) return;
-    const uint64_t at = h.frame + kRetireFrames;
+    const uint64_t at = RetireEpoch();
     if (image) {
         auto it = w.twins.find(image);
         if (it != w.twins.end()) {
@@ -3495,7 +3574,7 @@ void WorldPlan(Host& h)
     }
     const uint32_t fold = world_held && !fold_why ? (w.level == 2 ? 2u : 1u) : 0u;
     const uint32_t shown = w.is_live ? w.level : fold;
-    g_level_shown.store(shown, std::memory_order_relaxed);
+    g_level_planned.store(shown, std::memory_order_relaxed);
     g_method_shown.store(w.is_live ? 1u : fold ? 2u : 0u, std::memory_order_relaxed);
     if (fold) ++h.fold_frames;
     if (world_held && (h.fold_said != (fold ? "on" : fold_why) || w.said_level != w.level)) {
@@ -3511,11 +3590,10 @@ void WorldPlan(Host& h)
     }
     if (!world_held) h.fold_said = nullptr;
     // The menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 3 Upscaled Shaders, 4 it cannot be done here (see the log).
-    g_level_word.store(!w.level ? 0 : w.is_live ? 2 : fold ? 3 : world_held ? 4 : 1, std::memory_order_relaxed);
+    const bool matches = h.stats.level_shown == w.level || (w.level == 3 && h.stats.level_shown == 1 && h.stats.method_shown == 2);
+    g_level_word.store(!w.level ? 0 : matches && h.stats.method_shown == 1 ? 2 : matches && h.stats.method_shown == 2 ? 3 : world_held && !fold ? 4 : 1, std::memory_order_relaxed);
     LodRefresh(true);
     h.stats.level = g_level.load(std::memory_order_relaxed);
-    h.stats.level_shown = shown;
-    h.stats.method_shown = w.is_live ? 1u : fold ? 2u : 0u;
     h.stats.fold_draws = g_fold_draws.load(std::memory_order_relaxed);
     h.stats.world_hold = w.is_live ? 0u : w.why;
     h.stats.vpj_draws = g_vpj_draws.load(std::memory_order_relaxed);
@@ -3544,12 +3622,30 @@ void WorldPlan(Host& h)
     }
 }
 
-void OnPresent(DeviceData& dd)
+void OnPresent(DeviceData& dd, VkQueue q, const VkPresentInfoKHR& pi, VkResult result)
 {
     Host* hp = HostOf(&dd);
     if (!hp) return;
     Host& h = *hp;
     std::lock_guard<std::mutex> l(h.mu);
+    if (!h.primary_chain && pi.swapchainCount == 1) h.primary_chain = pi.pSwapchains[0];
+    // A secondary window does not retire the main window's frame or its pending receipt.
+    if (!h.primary_chain || !pi.pSwapchains || std::find(pi.pSwapchains, pi.pSwapchains + pi.swapchainCount, h.primary_chain) == pi.pSwapchains + pi.swapchainCount) return;
+    const bool primary = pi.swapchainCount == 1;
+    const auto success = [](VkResult r) { return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR; };
+    const auto receipt = h.submitted;
+    const bool fresh = primary && success(result) && (!pi.pResults || success(pi.pResults[0])) && receipt.queue == q && receipt.frame == h.frame;
+    h.submitted = {};
+    if (fresh) {
+        ++h.stats.delivered;
+        if (receipt.level) ++h.stats.upscaled;
+    }
+    h.stats.level_shown = fresh ? receipt.level : 0;
+    g_level_accepted.store(h.stats.level_shown, std::memory_order_relaxed);
+    h.stats.method_shown = fresh ? receipt.method : 0;
+    h.stats.render_w = fresh ? receipt.width : 0;
+    h.stats.render_h = fresh ? receipt.height : 0;
+    if (!success(result)) h.reset_pending = true;
     ++h.frame;
     const uint64_t missed_before = h.model.GetStats().missed;
     uint64_t keys_before[kKeyTypes];
@@ -3608,8 +3704,6 @@ void OnPresent(DeviceData& dd)
     h.stats.contradictions = ms.contradictions;
     h.stats.tag_not_unique = ms.tag_not_unique;
     // The menu's status word.
-    if (h.stats.delivered != h.menu_delivered) { h.menu_delivered = h.stats.delivered; h.menu_delivered_frame = h.frame; }
-    const bool fresh = h.menu_delivered && h.frame - h.menu_delivered_frame < 120;
     g_menu_picture.store(fresh ? 2 : (h.dlss_tried && !h.dlss_ok && !Cfg().copy_test) ? 3 : 1, std::memory_order_relaxed);
     LogFrame(h);
 }
@@ -3625,7 +3719,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage_h(VkDevice device, const VkImageCreat
     for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
         if (p->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) external = true;
     // Copy access on colour attachments and sampling on depth, so DLSS can read and write them.
-    if (!external && c.tiling == VK_IMAGE_TILING_OPTIMAL && c.imageType == VK_IMAGE_TYPE_2D) {
+    if (!external && !(c.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) && !(c.flags & VK_IMAGE_CREATE_PROTECTED_BIT) && c.tiling == VK_IMAGE_TILING_OPTIMAL && c.imageType == VK_IMAGE_TYPE_2D) {
         if ((c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && FormatHas(*dd, c.format, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
             c.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         // The shaders method reads the scene colour pixel by pixel.
@@ -3706,6 +3800,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage_h(VkDevice device, VkImage image, const 
             // buffers next to the image itself, and the game destroys the image only
             // once the GPU is done with those.
             if (ds->second.set) dd->d.FreeDescriptorSets(device, h->pool, 1, &ds->second.set);
+            if (ds->second.sharp_set) dd->d.FreeDescriptorSets(device, h->pool, 1, &ds->second.sharp_set);
             dd->d.DestroyImageView(device, ds->second.view, nullptr);
             h->depth_sets.erase(ds);
         }
@@ -3852,10 +3947,9 @@ constexpr const char* kLodLeftWhy[kLodLeftCount] = {
 struct SamplerRecord {
     VkSamplerCreateInfo ci{};
     struct Twin { int total; VkSampler sampler; };
-    std::vector<Twin> twins; // newest last; at most kLodTwins
+    std::vector<Twin> twins; // descriptors may retain these until the original sampler is destroyed
 };
-constexpr size_t kLodTwins = 6;
-constexpr uint64_t kLodRetireFrames = 600;
+
 std::shared_mutex g_smp_mu;
 std::unordered_map<uint64_t, SamplerRecord> g_samplers; // the game's texture samplers only
 struct LodOld { VkSampler sampler = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE; uint64_t free_at = 0; };
@@ -3864,7 +3958,7 @@ std::mutex g_lod_mu; // g_lod_old, g_lod_pools, g_lod_kept_layouts, and every us
 std::vector<LodOld> g_lod_old;
 std::vector<LodPool> g_lod_pools;
 std::vector<VkDescriptorSetLayout> g_lod_kept_layouts; // layouts the game let go of: kept to the end, the layer's copies are made from them
-std::atomic<uint64_t> g_frame_clock{0};
+
 std::atomic<uint64_t> g_lod_samplers{0}, g_lod_twins{0}, g_lod_swaps{0}, g_lod_copies{0}, g_lod_copy_binds{0}, g_lod_copies_live{0};
 std::atomic<uint64_t> g_lod_left[kLodLeftCount]{};
 
@@ -3923,14 +4017,6 @@ VkSampler LodSampler(DeviceData& dd, VkSampler s, int total, bool* texture = nul
     }
     g_lod_twins.fetch_add(1, std::memory_order_relaxed);
     auto& twins = it->second.twins;
-    if (twins.size() >= kLodTwins) { // the oldest goes once nothing drawn with it can still be on its way
-        LodOld o;
-        o.sampler = twins.front().sampler;
-        o.free_at = g_frame_clock.load(std::memory_order_relaxed) + kLodRetireFrames;
-        twins.erase(twins.begin());
-        std::lock_guard<std::mutex> lo(g_lod_mu);
-        g_lod_old.push_back(o);
-    }
     twins.push_back({total, twin});
     return twin;
 }
@@ -3944,7 +4030,7 @@ void LodRetireCopy(SetLod& lod)
     LodOld o;
     o.pool = lod.copy_pool;
     o.set = c;
-    o.free_at = g_frame_clock.load(std::memory_order_relaxed) + kLodRetireFrames;
+    o.free_at = RetireEpoch();
     std::lock_guard<std::mutex> l(g_lod_mu);
     g_lod_old.push_back(o);
 }
@@ -3952,12 +4038,13 @@ void LodRetireCopy(SetLod& lod)
 // Once per shown picture: what was retired long enough ago is freed. `all`: the device is going.
 void LodFreeOld(DeviceData& dd, bool all)
 {
-    const uint64_t now = g_frame_clock.fetch_add(1, std::memory_order_relaxed) + 1;
-    std::lock_guard<std::mutex> l(g_lod_mu);
+    std::unique_lock<std::mutex> l(g_lod_mu);
+    if (!all && g_lod_old.empty()) return;
+    const uint64_t oldest = all ? UINT64_MAX : OldestRecording(dd);
     size_t keep = 0;
     for (size_t i = 0; i < g_lod_old.size(); ++i) {
         const LodOld& o = g_lod_old[i];
-        if (!all && o.free_at > now) { g_lod_old[keep++] = o; continue; }
+        if (!all && o.free_at >= oldest) { g_lod_old[keep++] = o; continue; }
         if (o.sampler) dd.d.DestroySampler(dd.device, o.sampler, nullptr);
         if (o.set && !all) dd.d.FreeDescriptorSets(dd.device, o.pool, 1, &o.set);
     }
@@ -3967,6 +4054,7 @@ void LodFreeOld(DeviceData& dd, bool all)
     g_lod_pools.clear();
     for (VkDescriptorSetLayout sl : g_lod_kept_layouts) dd.d.DestroyDescriptorSetLayout(dd.device, sl, nullptr);
     g_lod_kept_layouts.clear();
+    l.unlock();
     std::unique_lock<std::shared_mutex> ls(g_smp_mu);
     for (auto& kv : g_samplers)
         for (const auto& t : kv.second.twins) dd.d.DestroySampler(dd.device, t.sampler, nullptr);
@@ -4930,9 +5018,9 @@ void ReflexFill(DeviceData& dd, na::glass::Snapshot& n)
 {
     Reflex& rx = dd.reflex;
     std::lock_guard<std::mutex> l(rx.mu);
-    n.reflex_offered = rx.extension;
+    n.reflex_offered = rx.extension && rx.timing != 0;
     n.reflex = std::clamp(g_reflex.load(std::memory_order_relaxed), 0, 2);
-    if (!n.reflex_offered) { n.reflex_note = "Needs an NVIDIA graphics card."; return; }
+    if (!rx.extension) { n.reflex_note = "Needs an NVIDIA graphics card."; return; }
     if (rx.timing != 2) { n.reflex_note = rx.why; return; }
     constexpr uint64_t kEnough = 120; // about two seconds of frames before a figure is shown
     const int now = n.reflex;
@@ -5027,11 +5115,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwa
     }
     if (Host* h = HostOf(dd)) {
         std::lock_guard<std::mutex> l(h->mu);
+        if (!h->primary_chain || ci->oldSwapchain == h->primary_chain) h->primary_chain = *out;
+        if (h->primary_chain == *out) {
         h->swap_w = ci->imageExtent.width;
         h->swap_h = ci->imageExtent.height;
         h->model.SetSwapChainSize(h->swap_w, h->swap_h);
         Log("swapchain: %ux%u format %d", h->swap_w, h->swap_h, static_cast<int>(ci->imageFormat));
         TryInitDlss(*h);
+        }
     }
     if (HostOf(dd)) {
         void* window = nullptr;
@@ -5048,6 +5139,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR_h(VkDevice device, const VkSwa
 VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR_h(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* a)
 {
     NA_DEV(device);
+    if (Host* h = HostOf(dd)) { std::lock_guard<std::mutex> lock(h->mu); if (h->primary_chain == swapchain) h->primary_chain = VK_NULL_HANDLE; }
     if (swapchain) na::vkmenu::SwapchainDestroyed(device, swapchain); // the menu's own views of its pictures go first
     {
         std::lock_guard<std::mutex> rl(dd->reflex.mu);
@@ -5152,6 +5244,8 @@ VKAPI_ATTR void VKAPI_CALL DestroyCommandPool_h(VkDevice device, VkCommandPool p
 VKAPI_ATTR VkResult VKAPI_CALL ResetCommandPool_h(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags f)
 {
     NA_DEV(device);
+    const VkResult r = dd->d.ResetCommandPool(device, pool, f);
+    if (r != VK_SUCCESS) return r;
     {
         std::lock_guard<std::mutex> l(g_cb_mu);
         auto it = g_pool_cbs.find(H(pool));
@@ -5161,19 +5255,23 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandPool_h(VkDevice device, VkCommandPool
                 if (ct != g_cbs.end()) ct->second->Reset();
             }
     }
-    return dd->d.ResetCommandPool(device, pool, f);
+    return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer_h(VkCommandBuffer cb, VkCommandBufferResetFlags f)
 {
     CbState* cs = Cb(cb);
-    if (cs) cs->Reset();
-    return cs ? cs->dev->d.ResetCommandBuffer(cb, f) : DeviceOf(cb)->d.ResetCommandBuffer(cb, f);
+    const VkResult r = (cs ? cs->dev : DeviceOf(cb))->d.ResetCommandBuffer(cb, f);
+    if (cs && r == VK_SUCCESS) cs->Reset();
+    return r;
 }
 VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer_h(VkCommandBuffer cb, const VkCommandBufferBeginInfo* bi)
 {
     CbState* cs = Cb(cb);
     if (!cs) return DeviceOf(cb)->d.BeginCommandBuffer(cb, bi);
+    const VkResult begun = cs->dev->d.BeginCommandBuffer(cb, bi);
+    if (begun != VK_SUCCESS) return begun;
     cs->Reset();
+    cs->simultaneous = (bi->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
     if (Host* h = HostOf(cs->dev)) {
         // No h.mu here: a submit replay can hold it for a while, and every recording thread begins command buffers.
         cs->learned_tag = h->pub_tag.load(std::memory_order_acquire);
@@ -5197,7 +5295,7 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer_h(VkCommandBuffer cb, const Vk
             LoadSubpass(*cs);
         }
     }
-    return cs->dev->d.BeginCommandBuffer(cb, bi);
+    return begun;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer_h(VkCommandBuffer cb)
@@ -5438,6 +5536,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets_h(VkCommandBuffer cb, VkPipelin
 {
     CbState* cs = Cb(cb);
     if (cs) {
+        cs->UsesResources();
         // Reused per thread: no heap allocation per bind once warmed up.
         thread_local std::vector<std::pair<Id, UboRef>> fresh; // candidate ids this bind produced
         thread_local std::vector<std::pair<uint64_t, uint32_t>> dyn_of; // (binding << 32 | element) -> dynamic offset
@@ -5746,7 +5845,16 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
     CbState* cs = Cb(cb);
     if (cs && !cs->in_pass) ResolveReads(*cs, kUserSecondary, 0, 0);
     if (cs && !cs->in_pass) WorldInterrupt(*cs);
-    if (cs) cs->block_rate = 0xFF; // what the lists run here leave set is not known: the next draw sets the rate again
+    if (cs) { // Vulkan invalidates primary binding and dynamic state at ExecuteCommands.
+        cs->block_rate = 0xFF;
+        cs->vp_n = cs->sc_n = 0;
+        cs->vp_ours = cs->vp_stale = cs->sc_ours = cs->sc_stale = false;
+        cs->gfx_pipe = cs->comp_pipe = VK_NULL_HANDLE;
+        for (auto& b : cs->gfx_sets) b = {};
+        for (auto& b : cs->comp_sets) b = {};
+        for (auto& ids : cs->gfx_ubo_ids) ids.clear();
+        cs->pushes.clear(); cs->last_push.clear(); cs->push_id = 0;
+    }
     if (cs)
         for (uint32_t i = 0; i < n; ++i) {
             RecEvent e;
@@ -5766,13 +5874,27 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
     (cs ? cs->dev : DeviceOf(cb))->d.CmdExecuteCommands(cb, n, secs);
 }
 
+void FinishSubmission(DeviceData& dd, VkQueue q, Host::Submission& receipt, VkResult result)
+{
+    if (receipt.frame == UINT64_MAX) return;
+    auto& h = *HostOf(&dd);
+    std::lock_guard<std::mutex> lock(h.mu);
+    if (result == VK_SUCCESS && receipt.frame == h.frame) {
+        receipt.queue = q;
+        h.submitted = receipt;
+    } else { h.submitted = {}; h.reset_pending = true; }
+}
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit_h(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f)
 {
     DeviceData* dd = DeviceOf(q);
     if (HostOf(dd)) {
         std::vector<VkCommandBuffer> cbs;
         for (uint32_t i = 0; i < n; ++i) cbs.insert(cbs.end(), s[i].pCommandBuffers, s[i].pCommandBuffers + s[i].commandBufferCount);
-        OnSubmit(*dd, cbs);
+        Host::Submission receipt;
+        OnSubmit(*dd, cbs, receipt);
+        const VkResult result = dd->d.QueueSubmit(q, n, s, f);
+        FinishSubmission(*dd, q, receipt, result);
+        return result;
     }
     return dd->d.QueueSubmit(q, n, s, f);
 }
@@ -5783,14 +5905,17 @@ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2_h(VkQueue q, uint32_t n, const VkSub
         std::vector<VkCommandBuffer> cbs;
         for (uint32_t i = 0; i < n; ++i)
             for (uint32_t k = 0; k < s[i].commandBufferInfoCount; ++k) cbs.push_back(s[i].pCommandBufferInfos[k].commandBuffer);
-        OnSubmit(*dd, cbs);
+        Host::Submission receipt;
+        OnSubmit(*dd, cbs, receipt);
+        const VkResult result = dd->d.QueueSubmit2(q, n, s, f);
+        FinishSubmission(*dd, q, receipt, result);
+        return result;
     }
     return dd->d.QueueSubmit2(q, n, s, f);
 }
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR_h(VkQueue q, const VkPresentInfoKHR* pi)
 {
     DeviceData* dd = DeviceOf(q);
-    OnPresent(*dd);
     if (HostOf(dd) && pi) {
         // The menu draws onto the picture being shown, on this queue, which the game holds for this call.
         uint32_t family = ~0u;
@@ -5812,7 +5937,10 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR_h(VkQueue q, const VkPresentInfoK
         }
         const VkSwapchainKHR timed = ReflexPresentBegin(*dd, *pi);
         const VkResult r = dd->d.QueuePresentKHR(q, menu ? &with_menu : pi);
+        if (menu) na::vkmenu::PresentComplete(dd->device, pi->pSwapchains[0], pi->pImageIndices[0], menu_done,
+            r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR ? (pi->pResults ? pi->pResults[0] : r) : r);
         ReflexPresentEnd(*dd, timed);
+        OnPresent(*dd, q, *pi, r);
         return r;
     }
     return dd->d.QueuePresentKHR(q, pi);
@@ -5831,7 +5959,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance_h(const VkInstanceCreateInfo* ci, 
     if (!create) return VK_ERROR_INITIALIZATION_FAILED;
 
     const bool active = Cfg().enabled;
-    std::vector<const char*> exts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    std::vector<const char*> exts;
+    if (ci->enabledExtensionCount) exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
     std::vector<std::string> want_i, want_d;
     if (active) na::vk::VkDlss::RequiredExtensions(&want_i, &want_d);
     std::vector<std::string> keep;
@@ -5940,24 +6069,24 @@ void SetIndicator(bool) {}
 constexpr bool kIndicatorHere = false;
 #endif
 
-DeviceData* GameDevice()
+void FillMenuReflex(na::glass::Snapshot& n)
 {
     std::shared_lock<std::shared_mutex> l(g_tables_mu);
     for (auto& kv : g_devices)
-        if (kv.second->host) return kv.second.get();
-    return nullptr;
+        if (kv.second->host) { ReflexFill(*kv.second, n); return; }
 }
 
 void MenuFill(na::glass::Snapshot& n)
 {
     using na::glass::DebugItem;
-    DeviceData* dd = GameDevice();
-    if (dd) ReflexFill(*dd, n);
+    FillMenuReflex(n);
     // The levels, as on DX. The word beside them says how the level on screen is made.
     const uint32_t asked = g_level.load(std::memory_order_relaxed);
-    n.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", !g_world_held.load(std::memory_order_relaxed)}, {"Performance", true}};
+    const bool evaluator = Cfg().copy_test || (na::vk::VkDlss::BuiltWithDlss() && g_menu_picture.load() != 3);
+    n.sharpness_offered = n.dlss_model_offered = n.dlss_offered = evaluator;
+    n.levels = {{"DLAA", evaluator}, {"Quality", evaluator}, {"Balanced", evaluator && !g_world_held.load(std::memory_order_relaxed)}, {"Performance", evaluator}};
     n.level = asked == 1 ? 1 : asked == 3 ? 2 : asked == 2 ? 3 : 0; // the menu's order: DLAA, Quality, Balanced, Performance
-    if (n.enabled && asked) {
+    if (n.enabled && asked && evaluator) {
         switch (g_level_word.load(std::memory_order_relaxed)) {
         case 2: n.status = na::glass::PictureStatus::Upscaled; break;
         case 3: n.status = na::glass::PictureStatus::UpscaledShaders; break;
@@ -5969,8 +6098,8 @@ void MenuFill(na::glass::Snapshot& n)
     // replaces it until the level is changed. Live: the game's texture bindings are given samplers
     // remade for the new total (LodSampler), no restart.
     n.lod_x100 = g_lod_total_x100.load(std::memory_order_relaxed);
-    n.lod_can = Cfg().jitter && Cfg().mip_bias != 0.f;
-    n.lod_word = n.lod_can ? "Applied" : "";
+    n.lod_can = n.enabled && evaluator && Cfg().jitter && Cfg().mip_bias != 0.f;
+    n.lod_word = !n.lod_can ? "" : !g_lod_samplers.load() ? "Waiting for samplers" : g_lod_swaps.load() ? "Ready" : "Preparing";
     const bool on = g_user_on.load(std::memory_order_relaxed);
     const CaptureState cap = CaptureNow();
     char text[200];
@@ -5986,7 +6115,7 @@ void MenuFill(na::glass::Snapshot& n)
         {kDbgView, "Show what DLAA is given", "Off", false, false},     // as on DX11: not on this route
         {kDbgSmear, "Smear test, about 20 s", "Start", false, false},   // as on DX11: not on this route
         {kDbgCrumbs, "GPU breadcrumbs for crashes", "Off", false, false}, // a Direct3D 12 tool; Vulkan has none yet
-        {kDbgJitter, "Jitter pattern", g_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton", false, true},
+        {kDbgJitter, "Jitter pattern", g_jitter_r2.load(std::memory_order_relaxed) ? "R2" : "Halton", false, Cfg().jitter && evaluator},
         {kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, kIndicatorHere},
     };
     n.debug_note = cap.note;
@@ -6020,6 +6149,7 @@ int MenuDebug(int id)
     case kDbgCapturePresents: close = CaptureStart(2) ? 1 : 0; break;
     case kDbgRecord: CaptureStart(3); break;
     case kDbgJitter:
+        if (!Cfg().jitter) return 0;
         g_jitter_r2.store(g_jitter_r2.load() ? 0u : 1u);
         SaveChoices();
         Log("menu: jitter pattern set to %s (live)", g_jitter_r2.load() ? "R2" : "Halton");
@@ -6048,7 +6178,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst->instance, "vkCreateDevice"));
     if (!create) return VK_ERROR_INITIALIZATION_FAILED;
 
-    std::vector<const char*> exts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    std::vector<const char*> exts;
+    if (ci->enabledExtensionCount) exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
     std::vector<std::string> want_i, want_d, keep;
     if (inst->active) na::vk::VkDlss::RequiredExtensions(&want_i, &want_d);
     if (!want_d.empty() && inst->EnumerateDeviceExtensionProperties) {
@@ -6118,6 +6249,57 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         c.pNext = &fsr_feature;
     }
 
+    // NGX obtains buffer addresses and emits unformatted storage writes even for a 1.1 game.
+    // Keep feature structures supplied by the application intact. Disable NGX if it
+    // cannot be used with that contract, and let the original device creation succeed.
+    bool ngx_features = false;
+    VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceBufferDeviceAddressFeaturesEXT address_ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT};
+    if (inst->active && !Cfg().copy_test && na::vk::VkDlss::BuiltWithDlss()) {
+        uint32_t count=0;
+        std::vector<VkExtensionProperties> have;
+        if (inst->EnumerateDeviceExtensionProperties && inst->EnumerateDeviceExtensionProperties(phys,nullptr,&count,nullptr)==VK_SUCCESS) {
+            have.resize(count);
+            if (inst->EnumerateDeviceExtensionProperties(phys,nullptr,&count,have.data())==VK_SUCCESS) have.resize(count); else have.clear();
+        }
+        const auto listed = [&](const char* name) { return std::any_of(exts.begin(),exts.end(),[&](const char* e){return !std::strcmp(e,name);}); };
+        const auto has = [&](const char* name) { return std::any_of(have.begin(),have.end(),[&](const auto& e){return !std::strcmp(e.extensionName,name);}); };
+        const VkBool32* game_address=nullptr;
+        const VkPhysicalDeviceFeatures* core=ci->pEnabledFeatures;
+        for (auto* p=static_cast<const VkBaseInStructure*>(ci->pNext); p; p=p->pNext) {
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) game_address=&reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) game_address=&reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT) game_address=&reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) core=&reinterpret_cast<const VkPhysicalDeviceFeatures2*>(p)->features;
+        }
+        bool writes = core && core->shaderStorageImageWriteWithoutFormat;
+        if (has("VK_KHR_format_feature_flags2")) {
+            if (!listed("VK_KHR_format_feature_flags2")) exts.push_back("VK_KHR_format_feature_flags2");
+            writes=true;
+        }
+        bool enabled = game_address && *game_address;
+        if (!game_address && writes) {
+            const bool use_ext=listed(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            const char* name=use_ext ? VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME : VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+            auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance,"vkGetPhysicalDeviceFeatures2"));
+            if (!query) query=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance,"vkGetPhysicalDeviceFeatures2KHR"));
+            if (query && has(name)) {
+                VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                supported.pNext=use_ext ? static_cast<void*>(&address_ext) : static_cast<void*>(&address);
+                query(phys,&supported);
+                enabled=use_ext ? address_ext.bufferDeviceAddress : address.bufferDeviceAddress;
+                if (enabled) {
+                    if (!listed(name)) exts.push_back(name);
+                    if (use_ext) { address_ext={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT}; address_ext.bufferDeviceAddress=VK_TRUE; address_ext.pNext=const_cast<void*>(c.pNext); c.pNext=&address_ext; }
+                    else { address={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES}; address.bufferDeviceAddress=VK_TRUE; address.pNext=const_cast<void*>(c.pNext); c.pNext=&address; }
+                }
+            }
+        }
+        ngx_features=writes && enabled;
+        c.enabledExtensionCount=static_cast<uint32_t>(exts.size());
+        c.ppEnabledExtensionNames=exts.data();
+    }
+
     // NVIDIA Reflex: the driver's low-latency extension, and the timeline semaphores its wait signals.
     // Tried first with them; if the device cannot be made that way it is made without, and Reflex is
     // greyed out with the reason. A game that asks for the extension itself is left exactly as it asked.
@@ -6136,29 +6318,28 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         const auto has = [&](const char* name) { for (const auto& hx : have) if (!std::strcmp(hx.extensionName, name)) return true; return false; };
         const auto listed = [&](const char* name) { for (const char* e : exts) if (!std::strcmp(e, name)) return true; return false; };
         // What the game enabled of timeline semaphores, in whichever of the two structures it used.
-        VkBool32* game_timeline = nullptr;
+        const VkBool32* game_timeline = nullptr;
         bool has_12 = false;
-        for (auto* p = static_cast<VkBaseOutStructure*>(const_cast<void*>(ci->pNext)); p; p = p->pNext) {
-            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) { has_12 = true; game_timeline = &reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(p)->timelineSemaphore; }
-            else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) game_timeline = &reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(p)->timelineSemaphore;
+        for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext) {
+            if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) { has_12 = true; game_timeline = &reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(p)->timelineSemaphore; }
+            else if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) game_timeline = &reinterpret_cast<const VkPhysicalDeviceTimelineSemaphoreFeatures*>(p)->timelineSemaphore;
         }
         if (listed(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
             reflex_ext = reflex_by_game = true;
             reflex_timeline = game_timeline && *game_timeline;
-        } else if (has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+        } else if ((!game_timeline || *game_timeline) && listed(VK_KHR_SWAPCHAIN_EXTENSION_NAME) && (listed("VK_KHR_present_id2") || has(VK_KHR_PRESENT_ID_EXTENSION_NAME)) &&
+                   has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
             std::vector<const char*> with = exts;
             with.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+            if (!listed(VK_KHR_PRESENT_ID_EXTENSION_NAME) && !listed("VK_KHR_present_id2")) with.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             if (!listed(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) with.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo cr = c;
             cr.enabledExtensionCount = static_cast<uint32_t>(with.size());
             cr.ppEnabledExtensionNames = with.data();
             VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
             timeline.timelineSemaphore = VK_TRUE;
-            const VkBool32 game_had = game_timeline ? *game_timeline : VK_FALSE;
-            if (game_timeline) *game_timeline = VK_TRUE; // put back right after the call
-            else if (!has_12) { timeline.pNext = const_cast<void*>(cr.pNext); cr.pNext = &timeline; }
+            if (!game_timeline && !has_12) { timeline.pNext = const_cast<void*>(cr.pNext); cr.pNext = &timeline; }
             r = create(phys, &cr, a, out);
-            if (game_timeline) *game_timeline = game_had;
             if (r == VK_SUCCESS) {
                 made = true;
                 reflex_ext = reflex_timeline = true;
@@ -6167,7 +6348,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     }
 #endif
     if (!made) r = create(phys, &c, a, out);
-    if (r != VK_SUCCESS && (!keep.empty() || fsr_added)) {
+    if (r != VK_SUCCESS && (!keep.empty() || fsr_added || c.pNext != ci->pNext || c.enabledExtensionCount != ci->enabledExtensionCount)) {
+        ngx_features = false;
         keep.clear();
         if (fsr_added) fsr_why = "the device could not be made with shading in blocks switched on";
         fsr_added = false;
@@ -6180,6 +6362,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     dd->phys = phys;
     dd->inst = inst;
     dd->gdpa = gdpa;
+    dd->ngx_features = ngx_features;
     dd->fsr = fsr_added || fsr_game;
     dd->fsr_why = fsr_why;
     dd->reflex.extension = reflex_ext;
@@ -6247,7 +6430,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         na::vkmenu::Services sv;
         sv.log = [](const char* line) { Log("%s", line); };
         sv.dlaa_on = [] { return g_user_on.load(std::memory_order_relaxed); };
-        sv.set_dlaa_on = [](bool on) { g_user_on.store(on, std::memory_order_relaxed); };
+        sv.set_dlaa_on = [](bool on) { g_user_on.store(on, std::memory_order_relaxed); LodRefresh(); };
         sv.picture = [] { return g_menu_picture.load(std::memory_order_relaxed); };
         sv.sharpness = [] { return static_cast<int>(g_sharpness.load(std::memory_order_relaxed)); };
         sv.set_sharpness = [](int percent) { g_sharpness.store(static_cast<uint32_t>(std::clamp(percent, 0, 100)), std::memory_order_relaxed); };
@@ -6260,8 +6443,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
             SaveChoices();
             Log("menu: NVIDIA Reflex set to %s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
         };
+        sv.paper_white = [] { return g_paper_white.load(); };
+        sv.set_paper_white = [](int nits) { g_paper_white.store(std::clamp(nits,80,1000)); };
         sv.dlss_model = [] { return static_cast<int>(g_dlss_model.load(std::memory_order_relaxed)); };
-        sv.set_dlss_model = [](int model) { g_dlss_model.store(model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : 255u, std::memory_order_relaxed); };
+        sv.set_dlss_model = [](int model) { if (na::vk::ModelOffered(model)) g_dlss_model.store(model, std::memory_order_relaxed); };
         sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };
         sv.set_jitter_r2 = [](bool r2) { g_jitter_r2.store(r2 ? 1u : 0u, std::memory_order_relaxed); };
         sv.set_level = [](int index) { MenuSetLevel(index); };
@@ -6307,8 +6492,9 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
         FreeSizedResources(*h);
         ReleaseRetired(*h, true); // the device is idle
         const DeviceDispatch& d = dd->d;
-        if (h->ring_mem) d.FreeMemory(device, h->ring_mem, nullptr);
+        if (h->ring_ptr) d.UnmapMemory(device, h->ring_mem);
         if (h->ring) d.DestroyBuffer(device, h->ring, nullptr);
+        if (h->ring_mem) d.FreeMemory(device, h->ring_mem, nullptr);
         if (h->pool) d.DestroyDescriptorPool(device, h->pool, nullptr);
         if (h->sampler) d.DestroySampler(device, h->sampler, nullptr);
         if (h->motion_pipe) d.DestroyPipeline(device, h->motion_pipe, nullptr);
@@ -6335,6 +6521,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice_h(VkDevice device, const VkAllocationCa
             it = it->second->dev == dd.get() ? g_cbs.erase(it) : std::next(it);
         g_cb_epoch.fetch_add(1, std::memory_order_release);
     }
+    na::vkcapture::Writer::Get().Drain();
     dd->d.DestroyDevice(device, a);
 }
 

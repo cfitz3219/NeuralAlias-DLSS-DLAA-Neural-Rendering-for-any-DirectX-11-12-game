@@ -1,4 +1,5 @@
 #include "vk_menu.hpp"
+#include "host_vk/vk_model_policy.hpp"
 
 #include "host_vk/vk_capture_writer.hpp"
 
@@ -132,8 +133,9 @@ struct Shot {
 struct Slot {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
-    VkSemaphore done = VK_NULL_HANDLE;
     bool used = false; // submitted at least once: the fence says whether that draw has finished
+    VkSemaphore capture_wait = VK_NULL_HANDLE;
+    bool capture_accepted = false;
     Shot capture;      // a captured picture still on its way through the GPU
 };
 
@@ -145,6 +147,8 @@ struct Target {
     uint32_t w = 0, h = 0;
     bool readable = false;
     void* window = nullptr;
+    bool drawable = false;
+    std::vector<VkSemaphore> present_ready; // one per swapchain image, retained across renderer restarts
     std::vector<VkImage> images;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> framebuffers; // made with the running renderer's pass; empty when it is not running
@@ -153,6 +157,7 @@ struct Target {
 struct State {
     // "40 frames as shown" and the report folder's pictures (the Debug menu).
     uint32_t capture_left = 0, capture_asked = 0, capture_taken = 0, capture_dropped = 0;
+    std::vector<VkSemaphore> uncertain_waits; // retained until device teardown after a failed present
     double capture_at = 0; // not before this time, so the menu has gone from the pictures
     std::filesystem::path capture_dir;
     std::string capture_prefix;
@@ -178,6 +183,7 @@ struct State {
 
     // Open or closed, and what the menu last saw of the mouse and controller.
     bool open = false, just_opened = false;
+    bool hdr_target = false, paper_changed = false;
     bool tools_revealed = false; // Loupe and Split screen: out of the menu until Ctrl+Delete+Home (as on DX)
     void* window = nullptr;
     bool buttons[3] = {};
@@ -223,6 +229,7 @@ void Say(State& s, const char* fmt, ...)
 // One reason per change, not one per frame.
 void Why(State& s, const char* why)
 {
+    if (s.open) { s.open = false; input::SetOpen(false); } // never hold game input for an invisible menu
     if (s.last_why == why) return;
     s.last_why = why;
     Say(s, "menu: not drawn: %s", why);
@@ -243,13 +250,13 @@ void WaitForDraws(State& s)
 {
     if (!s.started) return;
     for (Slot& slot : s.slots)
-        if (slot.used && slot.fence) s.api.WaitForFences(s.api.device, 1, &slot.fence, VK_TRUE, 2000000000ull);
+        if (slot.used && slot.fence) s.api.WaitForFences(s.api.device, 1, &slot.fence, VK_TRUE, UINT64_MAX);
 }
 
 void Harvest(State& s, Slot& slot);
 void Stop(State& s)
 {
-    if (!s.started && !s.rml_started && !s.renderer) return;
+    if (!s.started && !s.rml_started && !s.renderer && !s.pool) return;
     WaitForDraws(s);
     for (Slot& slot : s.slots) Harvest(s, slot); // captured pictures still held are saved, not lost
     if (s.view) s.view->Destroy();
@@ -266,7 +273,6 @@ void Stop(State& s)
     s.system.reset();
     for (Slot& slot : s.slots) {
         if (slot.fence) s.api.DestroyFence(s.api.device, slot.fence, nullptr);
-        if (slot.done) s.api.DestroySemaphore(s.api.device, slot.done, nullptr);
         slot = Slot{};
     }
     if (s.pool) s.api.DestroyCommandPool(s.api.device, s.pool, nullptr); // frees the command buffers too
@@ -300,9 +306,7 @@ bool Start(State& s, VkQueue queue, uint32_t family, VkFormat format, std::strin
         if (vk.set_loader_data) vk.set_loader_data(vk.device, cbs[i]);
         s.slots[i].cb = cbs[i];
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-        if (vk.CreateFence(vk.device, &fi, nullptr, &s.slots[i].fence) != VK_SUCCESS ||
-            vk.CreateSemaphore(vk.device, &si, nullptr, &s.slots[i].done) != VK_SUCCESS) {
+        if (vk.CreateFence(vk.device, &fi, nullptr, &s.slots[i].fence) != VK_SUCCESS) {
             why = "no fence or semaphore";
             return false;
         }
@@ -445,6 +449,17 @@ void GreySegment(Rml::ElementDocument* d, const char* id)
 // rows the document makes and removes by itself come back without the classes.
 void GreyOut(Rml::ElementDocument* d)
 {
+    if (auto* seg = d->GetElementById("dmseg")) {
+        for (int i=0; i<seg->GetNumChildren(); ++i) {
+            auto* e=seg->GetChild(i);
+            const auto click=e->GetAttribute<Rml::String>("data-event-click", "");
+            if (click=="set_dlss_model(12)" || click=="set_dlss_model(13)") SetGrey(e);
+        }
+        auto* label=seg->GetParentNode()->GetFirstChild();
+        if (label && !label->IsClassSet("vk-model-explained")) {
+            label->SetInnerRML("DLSS Model (Auto uses K)"); label->SetClass("vk-model-explained",true);
+        }
+    }
     GreySegment(d, "fmseg"); // Frame Gen Model
     GreySegment(d, "nmseg"); // Neural Rendering model
     Rml::ElementList found;
@@ -478,6 +493,8 @@ void FillSnapshot(State& s)
     n.nr_offered = true;
     n.nr_can = false;
     n.nr_on = false;
+    n.nr_hdr = s.hdr_target;
+    n.nr_paper_white = s.services.paper_white ? s.services.paper_white() : 200;
     n.upscaler_offered = true;
     n.upscaler = 0;
     n.dlss_offered = true;
@@ -498,38 +515,40 @@ void ActEnabled(bool on)
 void ActSharpness(int percent)
 {
     State& s = S();
-    if (s.services.set_sharpness) s.services.set_sharpness(percent);
+    if (s.snapshot.sharpness_offered && s.services.set_sharpness) s.services.set_sharpness(percent);
 }
 // A drag ended: the DX menu saves here, and so does this one.
 void ActCommit()
 {
     State& s = S();
     if (s.services.save) s.services.save();
+    if (s.paper_changed) { s.paper_changed=false; Say(s,"menu: HDR brightness set to %d nits",s.services.paper_white ? s.services.paper_white() : 200); return; }
     Say(s, "menu: NeuralAlias Sharpening set to %d", s.services.sharpness ? s.services.sharpness() : 0);
 }
 // As the DX menu (glass_bridge.cpp, SetDlssModel): stored, saved, and DLSS is made again with it on the next frame.
 void ActDlssModel(int model)
 {
     State& s = S();
-    const int v = model >= 10 && model <= 13 ? model : 255;
-    if (s.services.set_dlss_model) s.services.set_dlss_model(v);
+    if (!na::vk::ModelOffered(model)) return;
+    const int v = model;
+    if (s.snapshot.dlss_model_offered && s.services.set_dlss_model) s.services.set_dlss_model(v);
     if (s.services.save) s.services.save();
-    Say(s, "menu: DLSS Model set to %s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA)");
+    Say(s, "menu: DLSS Model set to %s", v == 11 ? "K" : v == 10 ? "J" : "Automatic (K)");
 }
 void ActReflex(int mode)
 {
     State& s = S();
-    if (s.services.set_reflex) s.services.set_reflex(mode);
+    if (s.snapshot.reflex_offered && s.services.set_reflex) s.services.set_reflex(mode);
 }
 void ActLevel(int index)
 {
     State& s = S();
-    if (s.services.set_level) s.services.set_level(index);
+    if (index >= 0 && size_t(index) < s.snapshot.levels.size() && s.snapshot.levels[index].offered && s.services.set_level) s.services.set_level(index);
 }
 void ActLod(int x100)
 {
     State& s = S();
-    if (s.services.set_lod) s.services.set_lod(x100);
+    if (s.snapshot.lod_can && s.services.set_lod) s.services.set_lod(x100);
 }
 void ActClose();
 void ActDebug(int id)
@@ -580,6 +599,10 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     actions.set_sharpness = &ActSharpness;
     actions.commit = &ActCommit;
     actions.set_dlss_model = &ActDlssModel;
+    actions.set_nr_paper_white = [](int nits) {
+        auto& state=S();
+        if (state.hdr_target && state.services.set_paper_white) { state.services.set_paper_white(nits); state.paper_changed=true; }
+    };
     actions.set_reflex = &ActReflex;
     actions.set_level = &ActLevel;
     actions.set_lod = &ActLod;
@@ -649,7 +672,9 @@ bool ShotBegin(State& s, const Target& t, VkCommandBuffer cb, VkImage image, Sho
 {
     const Api& vk = s.api;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = static_cast<VkDeviceSize>(t.w) * t.h * 4;
+    const uint32_t bytes = na::vkcapture::BytesPerPixel(t.format);
+    if (!bytes) return false;
+    bi.size = static_cast<VkDeviceSize>(t.w) * t.h * bytes;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (vk.CreateBuffer(vk.device, &bi, nullptr, &shot.buffer) != VK_SUCCESS) return false;
     VkMemoryRequirements mr{};
@@ -679,7 +704,7 @@ bool ShotBegin(State& s, const Target& t, VkCommandBuffer cb, VkImage image, Sho
 void ShotEnd(State& s, Shot& shot, VkFence fence)
 {
     const Api& vk = s.api;
-    vk.WaitForFences(vk.device, 1, &fence, VK_TRUE, 20000000000ull); // tests only
+    vk.WaitForFences(vk.device, 1, &fence, VK_TRUE, UINT64_MAX); // tests only
     void* mapped = nullptr;
     const bool bgr = shot.format == VK_FORMAT_B8G8R8A8_UNORM || shot.format == VK_FORMAT_B8G8R8A8_SRGB;
     const bool rgb = shot.format == VK_FORMAT_R8G8B8A8_UNORM || shot.format == VK_FORMAT_R8G8B8A8_SRGB;
@@ -715,7 +740,7 @@ void Harvest(State& s, Slot& slot)
     if (!shot.buffer) return;
     const Api& vk = s.api;
     void* mapped = nullptr;
-    if (vk.MapMemory(vk.device, shot.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
+    if (slot.capture_accepted && vk.MapMemory(vk.device, shot.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS) {
         na::vkcapture::Job job;
         job.stem = shot.stem;
         job.w = shot.w;
@@ -726,7 +751,8 @@ void Harvest(State& s, Slot& slot)
         job.bytes.assign(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + bytes);
         vk.UnmapMemory(vk.device, shot.memory);
         na::vkcapture::Writer::Get().Add(std::move(job));
-    } else ++s.capture_dropped;
+    } else if (slot.capture_accepted) ++s.capture_dropped;
+    slot.capture_accepted = false;
     vk.DestroyBuffer(vk.device, shot.buffer, nullptr);
     vk.FreeMemory(vk.device, shot.memory, nullptr);
     shot = Shot{};
@@ -782,6 +808,9 @@ void DeviceDestroyed(VkDevice device)
     if (!s.have_api || s.api.device != device) return;
     if (s.open) SetOpen(s, false, "the game closed its device");
     Stop(s);
+    for (Target& t : s.targets) for (auto sem : t.present_ready) if (sem) s.api.DestroySemaphore(device, sem, nullptr);
+    for (auto sem : s.uncertain_waits) if (sem) s.api.DestroySemaphore(device, sem, nullptr);
+    s.uncertain_waits.clear();
     s.targets.clear();
     s.have_api = false;
     input::SetWindow(nullptr, nullptr); // the game's window gets its own procedure back
@@ -805,6 +834,7 @@ void SwapchainCreated(VkDevice device, VkSwapchainKHR swapchain, const VkSwapcha
     t.space = made.imageColorSpace;
     t.w = made.imageExtent.width;
     t.h = made.imageExtent.height;
+    t.drawable = (made.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && !(made.flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) && made.imageArrayLayers == 1;
     t.readable = readable;
     t.window = window;
     s.targets.push_back(std::move(t));
@@ -828,6 +858,7 @@ void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain)
             WaitForDraws(s); // a menu draw may still be writing to its pictures
             FreeFramebuffers(s, s.targets[i]);
         }
+        for (auto sem : s.targets[i].present_ready) if (sem) s.api.DestroySemaphore(device, sem, nullptr);
         s.targets.erase(s.targets.begin() + static_cast<std::ptrdiff_t>(i));
         break;
     }
@@ -848,32 +879,40 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
         Say(s, "menu: Ctrl+Delete+Home: Loupe and Split screen %s", s.tools_revealed ? "shown" : "put away");
     }
     // A capture goes on with the menu closed: the same steps, with nothing drawn.
-    const bool capturing = s.capture_left && Seconds() >= s.capture_at;
+    const bool pending_capture = std::any_of(std::begin(s.slots), std::end(s.slots), [](const Slot& slot){ return slot.capture_wait != VK_NULL_HANDLE; });
+    const bool capturing = s.capture_left && !pending_capture && Seconds() >= s.capture_at;
     if (s.capture_left && Seconds() > s.capture_at + 30.0) { // nothing could be captured for half a minute: given up, and said
         Say(s, "menu: capture given up with %u of %u pictures taken (%s)", s.capture_taken, s.capture_asked, s.last_why.empty() ? "no free drawing slot" : s.last_why.c_str());
         s.capture_left = 0;
     }
     if (s.started)
         for (uint32_t i = 0; i < kSlots; ++i)
-            if (s.slots[i].capture.buffer && s.api.GetFenceStatus(s.api.device, s.slots[i].fence) == VK_SUCCESS) Harvest(s, s.slots[i]);
+            if (s.slots[i].capture.buffer && !s.slots[i].capture_wait && s.api.GetFenceStatus(s.api.device, s.slots[i].fence) == VK_SUCCESS) Harvest(s, s.slots[i]);
     if (!s.open && !capturing) return false;
-    if (!present.swapchainCount || !wait) return false;
+    if (present.swapchainCount != 1 || !wait) { Why(s, "no single drawable presentation target"); return false; }
     Target* target = nullptr;
     for (Target& t : s.targets)
         if (t.swapchain == present.pSwapchains[0]) target = &t;
     if (!target) { Why(s, "the picture being shown belongs to a swap chain the layer did not see being made"); return false; }
+    if (!target->drawable) { Why(s, "the swap chain cannot accept an unprotected single-layer colour draw"); return false; }
     if (queue_family == ~0u) { Why(s, "the queue the game presents on was fetched in a way the layer did not see"); return false; }
     if (!queue_draws) { Why(s, "the queue the game presents on cannot draw"); return false; }
     if (!s.api.Complete()) { Why(s, "this device lacks a Vulkan function the menu needs"); return false; }
 
-    if (s.started && (s.format != target->format || s.family != queue_family || s.queue != queue)) Stop(s);
+    if (s.started && (s.format != target->format || s.family != queue_family || s.queue != queue)) {
+        if (s.renderer && !s.renderer->UploadsComplete()) return false;
+        for (const auto& slot : s.slots)
+            if (slot.used && s.api.GetFenceStatus(device, slot.fence) != VK_SUCCESS) return false;
+        Stop(s);
+    }
     if (!s.started) {
-        if (s.start_failed) return false;
+        if (s.start_failed) { Why(s, "the menu renderer could not start"); return false; }
         std::string why;
         const double begin = Seconds();
         if (!Start(s, queue, queue_family, target->format, why)) {
             Stop(s);
-            s.start_failed = true; // not retried every frame; a new device starts afresh
+            s.start_failed = false; // close this attempt; pressing Home retries
+            Why(s, why.c_str());
             Say(s, "menu: could not start: %s", why.c_str());
             return false;
         }
@@ -883,13 +922,19 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     if (!EnsureFramebuffers(s, *target)) { Why(s, "the swap chain's pictures could not be prepared for drawing"); return false; }
     const uint32_t image_index = present.pImageIndices[0];
     if (image_index >= target->framebuffers.size()) return false;
+    target->present_ready.resize(target->images.size(), VK_NULL_HANDLE);
+    VkSemaphore& ready = target->present_ready[image_index];
+    if (!ready) {
+        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (s.api.CreateSemaphore(device, &info, nullptr, &ready) != VK_SUCCESS) return false;
+    }
 
     // A slot whose last draw has left the GPU. Never wait for one: the game is playing.
     const Api& vk = s.api;
     int free_slot = -1;
     bool all_complete = true;
     for (uint32_t i = 0; i < kSlots; ++i) {
-        const bool finished = !s.slots[i].used || vk.GetFenceStatus(vk.device, s.slots[i].fence) == VK_SUCCESS;
+        const bool finished = !s.slots[i].capture_wait && (!s.slots[i].used || vk.GetFenceStatus(vk.device, s.slots[i].fence) == VK_SUCCESS);
         if (finished && free_slot < 0) free_slot = static_cast<int>(i);
         all_complete = all_complete && finished;
     }
@@ -914,6 +959,8 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     // Designed on a 1080-line screen; the same rule as the DX menu (overlay.cpp, glass_frame_locked).
     float scale = (kMenuScale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
     scale = na::glass::FitScale(scale, w); // the DX menu's rule: smaller where the full strip does not fit
+    const uint32_t encoding = ScreenOf(*target);
+    s.hdr_target = encoding == 1 || encoding == 2;
     if (s.open) Update(s, in, target->readable, w, h, scale);
     if (!s.open && !capturing) return false; // closed by this frame's click or key
     const bool draw = s.open;
@@ -925,7 +972,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     if (vk.BeginCommandBuffer(slot.cb, &bi) != VK_SUCCESS) { Why(s, "the menu's command buffer could not be begun"); return false; }
     Barrier(vk, slot.cb, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     s.renderer->Collect(all_complete);
-    s.renderer->SetScreen(ScreenOf(*target), 200.0f);
+    s.renderer->SetScreen(encoding, static_cast<float>((std::min)(400, s.services.paper_white ? s.services.paper_white() : 200)));
     const bool drawn = draw && s.renderer->Begin(slot.cb, static_cast<uint32_t>(free_slot), s.layout_w, s.layout_h, target->w, target->h,
                                                  target->framebuffers[image_index], target->readable ? image : VK_NULL_HANDLE);
     if (drawn) {
@@ -964,7 +1011,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cb;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &slot.done;
+    si.pSignalSemaphores = &ready;
     vk.ResetFences(vk.device, 1, &slot.fence);
     if (vk.QueueSubmit(queue, 1, &si, slot.fence) != VK_SUCCESS) {
         // Nothing was handed to the GPU: the present goes down exactly as the game asked.
@@ -978,8 +1025,8 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     if (shot.buffer) ShotEnd(s, shot, slot.fence);
     if (capture.buffer) {
         slot.capture = std::move(capture);
-        ++s.capture_taken;
-        if (--s.capture_left == 0) Say(s, "menu: capture: %u pictures taken as shown, saving to %s", s.capture_taken, s.capture_dir.u8string().c_str());
+        slot.capture_wait = ready;
+        slot.capture_accepted = false;
     }
     if (drawn) {
         ++s.frames;
@@ -987,8 +1034,30 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     } else if (draw) {
         Why(s, "the drawing part refused this frame");
     }
-    *wait = slot.done;
+    *wait = ready;
     return true;
+}
+
+void PresentComplete(VkDevice device, VkSwapchainKHR chain, uint32_t image, VkSemaphore ready, VkResult result)
+{
+    State& s = S();
+    std::lock_guard<std::recursive_mutex> l(s.mu);
+    if (!s.have_api || s.api.device != device) return;
+    const bool accepted = result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR;
+    if (!accepted) for (auto& t : s.targets) {
+        if (t.swapchain == chain && image < t.present_ready.size() && t.present_ready[image] == ready) {
+            s.uncertain_waits.push_back(ready);
+            t.present_ready[image] = VK_NULL_HANDLE;
+        }
+    }
+    for (auto& slot : s.slots) if (slot.capture_wait == ready) {
+        slot.capture_wait = VK_NULL_HANDLE;
+        slot.capture_accepted = accepted;
+        if (!accepted) { ++s.capture_dropped; break; }
+        ++s.capture_taken;
+        if (s.capture_left && --s.capture_left == 0) Say(s, "menu: capture: %u pictures accepted for presentation", s.capture_taken);
+        break;
+    }
 }
 
 int Test(int what, int a, int b, char* text, size_t text_size)
@@ -1042,6 +1111,11 @@ int Test(int what, int a, int b, char* text, size_t text_size)
                       s.view && s.view->Animating() ? 1 : 0);
         return 1;
     }
+    case 7:
+        if (!text) return 0;
+        if (s.open && !b) SetOpen(s, false, "fixture capture");
+        CaptureShown(1, 0, text, "shown");
+        return 1;
     case 5:
         if (!text) return 0;
         s.shot_path = text;
