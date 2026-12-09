@@ -138,6 +138,7 @@ public:
     // Returns true when the action changed.
     bool SetMode(Mode m)
     {
+        ReportAfterUnlock send{this};
         uint32_t act = 0;
         OnChange cb = nullptr;
         {
@@ -158,6 +159,7 @@ public:
     // One sampler the game created, as the game described it. Returns true when the action changed.
     bool Observe(const Facts& s)
     {
+        ReportAfterUnlock send{this};
         const Kind k = Classify(s);
         uint32_t act = 0;
         OnChange cb = nullptr;
@@ -267,8 +269,29 @@ private:
         std::snprintf(report_, sizeof report_, "decision cause=%s %s last_world{filter=0x%X max_aniso=%u address=%u/%u} why=\"%s\"", cause, state,
                       s_.last_filter, s_.last_aniso, s_.last_u, s_.last_v, why);
         ++reports_;
-        if (on_report_) on_report_(report_);
+        report_due_ = true; // sent by send_report() once the lock is let go
     }
+    // The listener is called with the lock let go, like the change listener: a listener that asks this
+    // detector anything (its state, its last report) while being told would otherwise wait on the lock
+    // its own caller holds, for ever.
+    void send_report()
+    {
+        char line[sizeof report_];
+        OnReport cb = nullptr;
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            if (!report_due_) return;
+            report_due_ = false;
+            cb = on_report_;
+            std::memcpy(line, report_, sizeof line);
+        }
+        if (cb) cb(line);
+    }
+    // First in a function, so it runs after that function's lock is let go on every way out.
+    struct ReportAfterUnlock {
+        Detector* d;
+        ~ReportAfterUnlock() { d->send_report(); }
+    };
 
     mutable std::mutex mu_;
     Snapshot s_;
@@ -277,6 +300,7 @@ private:
     OnReport on_report_ = nullptr;
     char report_[640] = {};
     uint64_t reports_ = 0;
+    bool report_due_ = false;
 };
 
 // The process's one detector (both APIs feed and read it).

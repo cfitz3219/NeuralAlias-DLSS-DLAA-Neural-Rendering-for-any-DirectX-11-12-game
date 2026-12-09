@@ -896,6 +896,15 @@ void collect_sample()
                         control.dropout.Observe(pair, {g.pre_jitter[0], g.pre_jitter[1]}, {g.main_jitter[0], g.main_jitter[1]}, same_view);
                     if (pair.Any() && same_view) ++control.dropout_events;
                     if (changed) publish_jitter(index);
+                    // The jitter trial's own mesh move is judged on the same pairs (not while the dropout
+                    // judge's move is being tried: black then could not be told apart between the two).
+                    if (!control.dropout.MoveStillMeshes() &&
+                        control.trial.NoteBlack(pair.black, same_view, g.kind.Has(Trait::Dark), GetTickCount64())) {
+                        na::eventlog::Emit("referee_jitter_move", "frame=%llu path=%s put_back=1 why=\"%s\" pair{black=%u cells=%u}",
+                            static_cast<unsigned long long>(g.main_ordinal), scene.placement.path == shadow::Path::Native11 ? "native11" : "dx12",
+                            control.trial.Reason(), pair.black, pair.cells);
+                        publish_jitter(index);
+                    }
                     // The first few events of a scene are written out too, so a run that never reaches a
                     // trial still says what was seen.
                     if (changed || (pair.Any() && same_view && control.dropout_logged < 8)) {

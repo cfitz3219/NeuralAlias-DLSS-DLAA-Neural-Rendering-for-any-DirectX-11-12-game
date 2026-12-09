@@ -288,13 +288,14 @@ void release_feature_locked()
 #if defined(NA_HAVE_NGX_SDK)
 NVSDK_NGX_Parameter* P() { return static_cast<NVSDK_NGX_Parameter*>(g.params); }
 
-// NVIDIA's capability record for Frame Generation, in plain words. Caller holds g.m.
-bool capability_locked(char* why, size_t n, unsigned* max_count)
+// NVIDIA's capability record for Frame Generation, in plain words. `get_capability_parameters` is the
+// runtime's entry point, read under g.m by the caller; g.m itself is not needed here.
+bool capability(void* get_capability_parameters, char* why, size_t n, unsigned* max_count)
 {
     if (!check_folder_file(why, n)) return false;
-    if (!g.rt.get_capability_parameters) { snprintf(why, n, "Frame Generation is waiting for the DLSS connection."); return false; }
+    if (!get_capability_parameters) { snprintf(why, n, "Frame Generation is waiting for the DLSS connection."); return false; }
     void* cap = nullptr;
-    const int32_t r = reinterpret_cast<PfnAllocParams>(g.rt.get_capability_parameters)(&cap);
+    const int32_t r = reinterpret_cast<PfnAllocParams>(get_capability_parameters)(&cap);
     if (!NVSDK_NGX_SUCCEED(static_cast<NVSDK_NGX_Result>(r)) || !cap) {
         snprintf(why, n, "NVIDIA's runtime did not answer the Frame Generation question (code 0x%08X).", static_cast<unsigned>(r));
         return false;
@@ -496,7 +497,7 @@ FeatureNow ensure_feature_locked(const FrameInfo& f)
     if (g.rt.get_capability_parameters) {
         char why[112];
         unsigned mx = 0;
-        if (!capability_locked(why, sizeof why, &mx)) {
+        if (!capability(g.rt.get_capability_parameters, why, sizeof why, &mx)) {
             latch(why);
             return FeatureNow::Failed;
         }
@@ -1073,8 +1074,18 @@ bool Available(char* reason, size_t reason_size)
 {
     if (!reason || !reason_size) return false;
     reason[0] = 0;
-    std::lock_guard<std::mutex> lock(g.m);
-    if (g.latched.load(std::memory_order_acquire)) { strncpy_s(reason, reason_size, g.reason, _TRUNCATE); return false; }
+    // The menu asks this on every frame it is open. g.m is the lock the game's drawing thread takes each
+    // frame: it is held here only to read our own state, never while NVIDIA's runtime or the provider is
+    // asked (that question held the game's frame for as long as the answer took).
+    void* get_capability_parameters = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g.m);
+        if (g.latched.load(std::memory_order_acquire)) { strncpy_s(reason, reason_size, g.reason, _TRUNCATE); return false; }
+#if defined(NA_HAVE_NGX_SDK)
+        get_capability_parameters = g.rt.get_capability_parameters;
+#endif
+    }
+    (void)get_capability_parameters;
     if (dlss::UsingFsr316()) {
         const bool available = dlss::Fsr316GenerationAvailable();
         snprintf(reason, reason_size, "%s", available ? "FSR Frame Generation is available." :
@@ -1087,7 +1098,7 @@ bool Available(char* reason, size_t reason_size)
         snprintf(reason, reason_size, "Frame Generation is waiting for DLSS to start (it starts with the first DLAA frame).");
         return false;
     }
-    return capability_locked(reason, reason_size, nullptr);
+    return capability(get_capability_parameters, reason, reason_size, nullptr);
 #else
     snprintf(reason, reason_size, "This build has no NVIDIA Frame Generation support.");
     return false;

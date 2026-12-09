@@ -67,6 +67,41 @@ public:
     void NoteUnjittered(uint64_t meshes) { unjittered_meshes_ = meshes; }
     // The answer to vibration when such meshes exist: the host moves them onto the sample.
     bool MoveUnjittered() const { return move_unjittered_; }
+    // The move's own check, fed with every compared pair (the dropout judge's pair, core/referee_dropout.hpp:
+    // `black_cells` = cells exactly black on both frames). Before the move the usual amount of lasting black
+    // is learned. After it, once the change is in the picture: black that came and stayed means the move
+    // broke surfaces, so it is put back and not tried again here (the coverage trial is asked next time).
+    // Before this the move, once made, was never taken back whatever it did to the picture.
+    // Returns true when the move was just put back (the host then publishes the change).
+    bool NoteBlack(unsigned black_cells, bool same_picture, bool black_is_normal, uint64_t now)
+    {
+        if (!same_picture) return false;
+        if (!move_unjittered_) {
+            watch_black_ = watch_black_ * .9f + .1f * float(black_cells);
+            return false;
+        }
+        if (!move_judging_) {
+            move_judging_ = true;
+            move_baseline_ = watch_black_;
+            move_pairs_ = move_black_n_ = 0;
+            move_black_sum_ = 0;
+        }
+        if (++move_pairs_ <= kMoveSettle) return false;
+        move_black_sum_ += black_cells;
+        ++move_black_n_;
+        if (black_is_normal || move_black_n_ < kMoveSettle * 2) return false;
+        if (float(move_black_sum_) / float(move_black_n_) < move_baseline_ + float(kMoveBlackCells)) {
+            if (move_black_n_ >= 64) { move_black_sum_ = 0; move_black_n_ = 0; } // keeps judging on recent pairs
+            return false;
+        }
+        move_unjittered_ = false;
+        move_judging_ = false;
+        move_ruled_out_ = true;
+        Set(Phase::Cooldown, now, "surfaces turned black and stayed black after the meshes drawn off the jitter were moved onto the sample: put back");
+        deadline_ = now + 30000;
+        return true;
+    }
+    bool MoveRuledOut() const { return move_ruled_out_; }
     const char* Reason() const { return reason_; }
     float Baseline() const { return std::fabs(reference_.shift); }
     float Candidate() const { return candidate_; }
@@ -101,7 +136,7 @@ public:
         if (phase_ == Phase::Confirm && repeated) {
             // Edges that vibrate while scene meshes were drawn off the jitter are those meshes: they take the
             // frame's sample first. Otherwise the coverage trial tries the classes of draws left still.
-            if (unjittered_meshes_) {
+            if (unjittered_meshes_ && !move_ruled_out_) {
                 move_unjittered_ = true;
                 Reject(now, "the vibrating edges belong to scene meshes drawn off the jitter: those meshes take the frame's sample first (strength unchanged)");
                 return;
@@ -144,6 +179,13 @@ private:
     bool rejected_view_ = false;
     uint64_t unjittered_meshes_ = 0;
     bool move_unjittered_ = false;
+    // The move's check (NoteBlack): the same marks as the dropout judge's own take-back.
+    static constexpr unsigned kMoveSettle = 4;     // pairs before the move is in the picture
+    static constexpr unsigned kMoveBlackCells = 3; // lasting black cells, on average, above the usual amount
+    bool move_judging_ = false, move_ruled_out_ = false;
+    float watch_black_ = 0, move_baseline_ = 0;
+    unsigned move_pairs_ = 0, move_black_n_ = 0;
+    uint64_t move_black_sum_ = 0;
     bool class_trial_ = false;
     const char* reason_ = "";
 };

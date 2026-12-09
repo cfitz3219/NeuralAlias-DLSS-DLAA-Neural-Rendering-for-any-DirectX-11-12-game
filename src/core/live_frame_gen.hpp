@@ -481,7 +481,7 @@ struct SplitSearch {
         Start(run, 0, share_limit);
         last_verified = rejected;
         lo = rejected < run ? rejected + 1 : run;
-        if (rejected < run) tested[tested_count++] = rejected;
+        if (rejected < run) NoteTested(rejected);
         if (alternative < run && alternative != rejected) {
             skip = alternative;
             retrying_verified = true;
@@ -489,6 +489,12 @@ struct SplitSearch {
         else skip = lo + (hi - lo) / 2;
     }
     bool HasOtherCopy() const { return run > 1; }
+    // The list holds every point one search can try (33 halvings, the rejected point, the earlier one).
+    // The count is kept inside the list whatever a later change to the search does.
+    void NoteTested(uint32_t point)
+    {
+        if (tested_count < tested.size()) tested[tested_count++] = point;
+    }
 
     Step TryUntested()
     {
@@ -529,7 +535,7 @@ struct SplitSearch {
                 return Step::Show;
             }
             // The alternate's previous win does not justify a monotonic bound in this layout.
-            tested[tested_count++] = skip;
+            NoteTested(skip);
             return TryUntested();
         }
         if (scanning) {
@@ -537,7 +543,7 @@ struct SplitSearch {
             state = State::Settled;
             return Step::Show;
         }
-        tested[tested_count++] = skip;
+        NoteTested(skip);
         if (last_share > limit) lo = skip + 1; else hi = skip;
         if (lo >= hi) {
             skip = lo;
