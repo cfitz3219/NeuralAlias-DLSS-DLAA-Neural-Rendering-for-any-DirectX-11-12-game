@@ -233,6 +233,7 @@ public:
         }
         case Phase::Settle:
             if (Blacked(w)) return TakeBack(now_ms, w, BlackWhat(w, true), true);
+            if (!w.judged) return false; // a window with no measurement settles nothing: wait for a judged one
             phase_ = Phase::Trial;
             return true;
         case Phase::Trial: {

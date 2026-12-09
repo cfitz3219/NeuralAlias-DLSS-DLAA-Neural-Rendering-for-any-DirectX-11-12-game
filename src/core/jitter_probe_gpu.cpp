@@ -87,6 +87,7 @@ bool Probe::Record(ID3D12GraphicsCommandList* l,uint32_t slot,ID3D12Resource* cu
  const auto a=current->GetDesc(),b=previous->GetDesc();
  if(a.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension!=a.Dimension || a.Width!=key.width ||
     b.Width!=a.Width || a.Height!=key.height || b.Height!=a.Height || a.Format!=b.Format || a.SampleDesc.Count!=1)return false;
+ if(slot>=64)return false; // a frame-in-flight index, never a frame counter: the list and its GPU buffers stay bounded
  if(slots_.size()<=slot)slots_.resize(slot+1);auto& s=slots_[slot];if(!Prepare(s))return false;
  auto cpu=[&](uint32_t i){auto h=s.heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=SIZE_T(i)*stride_;return h;};
  D3D12_SHADER_RESOURCE_VIEW_DESC sv{};sv.Format=a.Format;sv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;

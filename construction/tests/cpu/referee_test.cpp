@@ -1667,6 +1667,31 @@ int main()
         meshes.Observe(edge, normal_jitter, 150);
         check(meshes.MoveUnjittered() && !meshes.ClassTrialWanted() && meshes.Amount() == normal_jitter,
               "with scene meshes left off the jitter, those meshes take the sample (strength unchanged)");
+        {   // The move is taken back when black comes and stays after it, and is not made again here.
+            JitterTrial harmed;
+            for (int i = 0; i < 20; ++i) harmed.NoteBlack(0, true, false, 50);
+            harmed.NoteUnjittered(4);
+            harmed.Observe(edge, normal_jitter, 100);
+            harmed.Observe(edge, normal_jitter, 150);
+            check(harmed.MoveUnjittered(), "the move is made");
+            bool put_back = false;
+            for (int i = 0; i < 6 && !put_back; ++i) put_back = harmed.NoteBlack(0, true, false, 200);
+            check(!put_back && harmed.MoveUnjittered(), "a picture that stays clean keeps the move");
+            JitterTrial dark = harmed;
+            for (int i = 0; i < 40 && !put_back; ++i) put_back = harmed.NoteBlack(9, true, false, 300 + i);
+            check(put_back && !harmed.MoveUnjittered() && harmed.MoveRuledOut(), "lasting black after the move puts it back");
+            harmed.Tick(300 + 40 + 30001);
+            harmed.Observe(edge, normal_jitter, 40000);
+            harmed.Observe(edge, normal_jitter, 40050);
+            check(!harmed.MoveUnjittered() && harmed.ClassTrialWanted(), "a move that was put back is not made again; the coverage trial is asked");
+            bool dark_back = false;
+            for (int i = 0; i < 40; ++i) dark_back |= dark.NoteBlack(9, true, true, 300 + i);
+            check(!dark_back && dark.MoveUnjittered(), "where black is the picture, lasting black does not undo the move");
+            JitterTrial other = dark;
+            bool other_back = false;
+            for (int i = 0; i < 40; ++i) other_back |= other.NoteBlack(9, false, false, 300 + i);
+            check(!other_back, "pairs of a different picture are not judged");
+        }
         check(VerifiedJitterAmount(50, .11f, .13f, .11f, .13f) == 50 &&
               VerifiedJitterAmount(50, .11f, .13f, 0.f, 0.f) == 0,
               "only the actual raster offset can qualify an amount");

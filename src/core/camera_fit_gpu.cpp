@@ -411,6 +411,10 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     if (!Ready() || !l || !depth || !flow || !flow_valid || !jitter_px || !width || !height) return nullptr;
     const uint32_t nbx = (width + kStep - 1) / kStep, nby = (height + kStep - 1) / kStep;
     const uint32_t samples = nbx * nby, groups = (samples + 63) / 64;
+    // A slot is a frame-in-flight index, a small number. Anything else (a frame counter handed in by
+    // mistake) would make this list, and its GPU buffers, grow without end: refused.
+    constexpr uint32_t kMaxSlots = 64;
+    if (slot >= kMaxSlots) return nullptr;
     if (slots_.size() <= slot) slots_.resize(slot + 1);
     Slot& s = slots_[slot];
     if (!prepare(s, groups)) return nullptr;
