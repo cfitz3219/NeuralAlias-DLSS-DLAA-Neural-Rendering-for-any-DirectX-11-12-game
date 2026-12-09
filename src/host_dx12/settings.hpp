@@ -34,6 +34,19 @@ inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false
     return reduced ? strength / 2 : strength;
 }
 
+// The existing Vulkan shader uses this curve. The new DirectX filter uses the extended curve below.
+inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
+    if (strength > kMaxSharpenStrength) strength = kMaxSharpenStrength;
+    const uint32_t slider = (2 * strength + 1) / 3;
+    const uint32_t steps = slider * 15;
+    const uint32_t rounded_down = steps / 8;
+    const uint32_t remainder = steps % 8;
+    return rounded_down + (remainder > 4 || (remainder == 4 && rounded_down % 2));
+}
+static_assert(ClarityDetailStrength(0) == 0);
+static_assert(ClarityDetailStrength(SharpenStrength(75)) == 141);
+static_assert(ClarityDetailStrength(SharpenStrength(100)) == 188);
+
 // Recover the nearest dial position after the Referee's reduction and extend
 // the earlier detail curve to 130% (15/8 * 13/10 = 39/16). Round to even.
 inline constexpr uint32_t SharpenDetailStrength(uint32_t strength) {
