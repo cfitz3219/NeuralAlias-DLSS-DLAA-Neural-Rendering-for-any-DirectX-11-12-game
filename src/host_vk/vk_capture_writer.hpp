@@ -147,8 +147,7 @@ inline bool WriteBmp(const Job& j)
         for (uint32_t x = 0; x < j.w; ++x, p += bpp) ToBgr8(j.format, p, &line[static_cast<size_t>(x) * 3]);
         ok = std::fwrite(line.data(), 1, row, f) == row;
     }
-    std::fclose(f);
-    return ok;
+    return std::fclose(f) == 0 && ok;
 }
 
 inline bool WriteRaw(const Job& j)
@@ -158,26 +157,34 @@ inline bool WriteRaw(const Job& j)
     FILE* f = Open(path, "wb");
     if (!f) return false;
     const bool ok = std::fwrite(j.bytes.data(), 1, j.bytes.size(), f) == j.bytes.size();
-    std::fclose(f);
-    return ok;
+    return std::fclose(f) == 0 && ok;
 }
 
 class Writer {
 public:
     static Writer& Get()
     {
-        static Writer* w = new Writer; // never destroyed: its thread may outlive static teardown
+        static Writer* w = new Writer; // device teardown joins the worker before the layer can unload
         return *w;
     }
     void Add(Job&& job)
     {
         std::lock_guard<std::mutex> l(mu_);
-        queue_.push_back(std::move(job));
         ++queued_;
+        constexpr size_t budget = 256u * 1024 * 1024;
+        if (job.bytes.size() > budget - pending_bytes_) { ++errors_; return; }
+        pending_bytes_ += job.bytes.size();
+        queue_.push_back(std::move(job));
         if (!running_) {
             running_ = true;
-            std::thread([this] { Run(); }).detach();
+            if (thread_.joinable()) thread_.join(); // previous worker finished its disk work
+            thread_ = std::thread([this] { Run(); });
         }
+    }
+    void Drain() { // called only at device teardown
+        std::unique_lock<std::mutex> l(mu_);
+        done_.wait(l,[this]{ return !running_; });
+        if (thread_.joinable()) thread_.join();
     }
     uint32_t Queued() const { return queued_.load(); }
     uint32_t Written() const { return written_.load(); }
@@ -191,23 +198,31 @@ private:
             Job job;
             {
                 std::lock_guard<std::mutex> l(mu_);
-                if (queue_.empty()) { running_ = false; return; }
+                if (queue_.empty()) { running_ = false; done_.notify_all(); return; }
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
             const bool bmp = WriteBmp(job);
-            const bool raw = (IsFloat(job.format) || !bmp) ? WriteRaw(job) : true;
+            const bool needs_raw = IsFloat(job.format) || !bmp;
+            const bool raw = needs_raw && WriteRaw(job);
+            bool meta_ok = false;
             std::filesystem::path meta = job.stem.parent_path() / "meta.txt";
             if (FILE* f = Open(meta, "ab")) {
                 std::fprintf(f, "%s: %ux%u, Vulkan format %d, %s%s. %s\n", job.stem.filename().u8string().c_str(), job.w, job.h, static_cast<int>(job.format),
-                             bmp ? ".bmp to look at" : "no .bmp for this format", (IsFloat(job.format) || !bmp) ? ", .raw holds the exact bytes" : "", job.meta.c_str());
-                std::fclose(f);
+                             bmp ? ".bmp to look at" : "no .bmp for this format", raw ? ", .raw holds the exact bytes" : needs_raw ? ", .raw write failed" : "", job.meta.c_str());
+                meta_ok = std::ferror(f) == 0;
+                if (std::fclose(f) != 0) meta_ok = false;
             }
-            if (bmp || raw) ++written_;
+            if ((needs_raw ? raw : bmp) && meta_ok) ++written_;
             else ++errors_;
+            std::lock_guard<std::mutex> l(mu_);
+            pending_bytes_ -= job.bytes.size();
         }
     }
     std::mutex mu_;
+    std::condition_variable done_;
+    std::thread thread_;
+    size_t pending_bytes_ = 0;
     std::deque<Job> queue_;
     bool running_ = false;
     std::atomic<uint32_t> queued_{0}, written_{0}, errors_{0};

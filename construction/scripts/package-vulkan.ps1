@@ -35,15 +35,25 @@ if ($lib -match '/') { throw "NeuralAliasVulkan.json has library_path '$lib' wit
 # itself under ErrorActionPreference 'Stop', the loader's first stderr line would end the script.
 $vkinfo = Join-Path $env:SystemRoot 'System32\vulkaninfo.exe'
 if (-not (Test-Path -LiteralPath $vkinfo)) { throw 'vulkaninfo.exe not found: cannot prove the layer loads. Not packaging it.' }
-$env:VK_ADD_IMPLICIT_LAYER_PATH = (Resolve-Path -LiteralPath $BuildDir).Path
-$env:VK_LOADER_DEBUG = 'error,warn,layer'
-$probe = (& $env:ComSpec /d /c "`"$vkinfo`" --summary 2>&1" | Out-String); $probeCode = $LASTEXITCODE
-Remove-Item Env:VK_ADD_IMPLICIT_LAYER_PATH, Env:VK_LOADER_DEBUG -ErrorAction SilentlyContinue
+$previousPath = $env:VK_IMPLICIT_LAYER_PATH
+$previousDebug = $env:VK_LOADER_DEBUG
+$previousDisable = $env:DISABLE_NEURALALIAS_VK
+try {
+    $env:VK_IMPLICIT_LAYER_PATH = (Resolve-Path -LiteralPath $BuildDir).Path
+    $env:VK_LOADER_DEBUG = 'error,warn,layer'
+    $env:DISABLE_NEURALALIAS_VK = $null
+    $probe = (& $env:ComSpec /d /c "`"$vkinfo`" --summary 2>&1" | Out-String); $probeCode = $LASTEXITCODE
+} finally {
+    $env:VK_IMPLICIT_LAYER_PATH = $previousPath
+    $env:VK_LOADER_DEBUG = $previousDebug
+    $env:DISABLE_NEURALALIAS_VK = $previousDisable
+}
 $ours = @($probe -split "`r?`n" | Where-Object { $_ -match 'NeuralAlias' })
 Write-Host "Load check: vulkaninfo exit $probeCode; loader lines naming the layer:"
 $ours | Select-Object -First 12 | ForEach-Object { Write-Host "  $_" }
 if ($probeCode -ne 0) { throw 'Vulkan did not start with the layer added. Not packaging it.' }
-if ($ours.Count -eq 0) { throw 'The loader never mentioned the layer, so the check proved nothing. Not packaging it.' }
+$expected = [regex]::Escape((Resolve-Path -LiteralPath $dll).Path)
+if ($probe -notmatch ('(?im)Insert instance layer "VK_LAYER_NEURALALIAS_host" \(' + $expected + '\)')) { throw 'The loader did not insert the DLL from this build folder. Not packaging it.' }
 if ($ours | Where-Object { $_ -match 'Failed to open|failed to load|error' }) { throw 'The loader reported a problem with the layer. Not packaging it.' }
 
 New-Item -ItemType Directory -Path $Out | Out-Null
@@ -95,8 +105,7 @@ does the word beside the level reach "Upscaled", does the frame rate go up clear
 against DLAA, and does the picture stay whole (no flicker, no missing parts)?
 
 1. Close the game. Run 02-INSTALL-$tag-Vulkan.cmd.
-   If a DirectX NeuralAlias build is installed in the same game folder, it is set
-   aside and comes back when you uninstall.
+   The Vulkan configuration belongs to this executable. Existing DirectX files stay in place.
 2. In the game's settings turn Anti-Aliasing OFF.
 3. Run 00-PLAY-$tag-Vulkan.cmd. In a level, press Home. Pick Quality, wait a few
    seconds, look around; then Balanced, Performance, and DLAA again. Under More,

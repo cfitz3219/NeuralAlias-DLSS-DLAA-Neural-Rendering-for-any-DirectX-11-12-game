@@ -53,6 +53,8 @@ void SwapchainDestroyed(VkDevice device, VkSwapchainKHR swapchain);
 // swap chain's picture, and the present must wait on `*wait` INSTEAD of the game's semaphores.
 bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_draws, const VkPresentInfoKHR& present, VkSemaphore* wait);
 
+// Report the downstream result before giving a capture credit as a shown picture.
+void PresentComplete(VkDevice device, VkSwapchainKHR chain, uint32_t image, VkSemaphore ready, VkResult result);
 // The Debug menu's "40 frames as shown": the next `frames` pictures the game shows, starting
 // `delay_ms` from now (so the menu has gone), saved as <folder>/<prefix>-001 ... by a background thread.
 void CaptureShown(uint32_t frames, uint32_t delay_ms, const char* folder_utf8, const char* prefix);

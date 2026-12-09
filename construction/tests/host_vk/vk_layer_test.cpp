@@ -15,6 +15,12 @@
 // Exit 77 = skipped (no Vulkan device / no headless surface).
 #include "host_vk/vk_layer.hpp"
 
+#if defined(_WIN32)
+#define VK_USE_PLATFORM_WIN32_KHR
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
@@ -37,6 +43,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include "sharpen_reference.hpp"
 #else
 #include <dlfcn.h>
 #endif
@@ -116,6 +123,7 @@ bool g_measure = false; // the scene's draws write how far each pixel was moved 
 // "cuts": the frame is recorded over several command buffers whose cut points, pass counts and
 // number of mid-scene reads change from frame to frame (as a job-system engine does).
 bool g_cuts = false;
+bool g_present_scene = false, g_hdr = false, g_parity = false;
 bool g_sky = false;  // the shown picture is the evening sky of the DX menu's reference pictures
 bool g_squares = false; // the menu test's scene is laid in squares (edges for the sharpening check)
 bool g_menu = false; // the Home menu test: the shown picture is a warm colour, so the menu's colours have something to follow
@@ -142,6 +150,9 @@ struct Vk {
     uint32_t qf = 0;
     VkPhysicalDeviceMemoryProperties mem{};
     VkSurfaceKHR surface = VK_NULL_HANDLE;
+#if defined(_WIN32)
+    HWND window = nullptr;
+#endif
 };
 
 uint32_t MemType(const Vk& v, uint32_t bits, VkMemoryPropertyFlags want)
@@ -236,6 +247,7 @@ struct Game {
     VkSwapchainKHR swap = VK_NULL_HANDLE;
     std::vector<VkImage> swap_images;
     std::vector<VkImageView> swap_views;
+    VkColorSpaceKHR swap_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkFormat swap_format = VK_FORMAT_B8G8R8A8_UNORM;
     Img color, depth, shadow;
     Buf cam, shadow_cam, obj, refr_rb, tone_rb, refr2_rb;
@@ -253,6 +265,7 @@ struct Game {
     VkDescriptorSet set_tex_once = VK_NULL_HANDLE, set_tex_fresh = VK_NULL_HANDLE, set_tex = VK_NULL_HANDLE;
     VkDescriptorUpdateTemplate tex_template = VK_NULL_HANDLE;
     VkSampler tex_sampler = VK_NULL_HANDLE;
+    VkDeviceMemory texture_memory = VK_NULL_HANDLE;
     VkImage tex_image = VK_NULL_HANDLE;
     VkImageView tex_view = VK_NULL_HANDLE;
     VkCommandPool cpool = VK_NULL_HANDLE;
@@ -262,7 +275,8 @@ struct Game {
     uint32_t cut_bits = 0;
     VkCommandBuffer rec = VK_NULL_HANDLE; // the one being recorded
     VkFence fence = VK_NULL_HANDLE;
-    VkSemaphore acquire = VK_NULL_HANDLE, done = VK_NULL_HANDLE;
+    VkSemaphore acquire = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> done;
     uint64_t frame = 0;
     Mat last_vp{}, prev_vp{};
     std::vector<uint8_t> cam_written; // what the game wrote this frame (before the layer)
@@ -372,7 +386,7 @@ void MakeSized(Game& g)
 {
     // The game asks for no copy or sampling access: the layer adds what DLSS needs.
     g.color = MakeImage(g.v, g.w, g.h, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
-    g.depth = MakeImage(g.v, g.w, g.h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    g.depth = MakeImage(g.v, g.w, g.h, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | (g_parity ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), VK_IMAGE_ASPECT_DEPTH_BIT);
     g.refr_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     g.tone_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     g.refr2_rb = MakeBuffer(g.v, VkDeviceSize(g.w) * g.h * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
@@ -387,15 +401,18 @@ void MakeSized(Game& g)
     VKCHECK(vkCreateFramebuffer(g.v.dev, &fi, nullptr, &g.fb_scene));
 
     VkSurfaceCapabilitiesKHR caps;
+#if defined(_WIN32)
+    SetWindowPos(g.v.window, nullptr, 0, 0, g.w, g.h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+#endif
     VKCHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.v.phys, g.v.surface, &caps));
     VkSwapchainCreateInfoKHR sc{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     sc.surface = g.v.surface;
     sc.minImageCount = std::max(2u, caps.minImageCount);
     sc.imageFormat = g.swap_format;
-    sc.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    sc.imageColorSpace = g.swap_space;
     sc.imageExtent = {g.w, g.h};
     sc.imageArrayLayers = 1;
-    sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    sc.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (g_present_scene ? VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     sc.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     sc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sc.presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -409,6 +426,10 @@ void MakeSized(Game& g)
     g.swap_images.resize(n);
     vkGetSwapchainImagesKHR(g.v.dev, g.swap, &n, g.swap_images.data());
     for (VkImage im : g.swap_images) {
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkSemaphore done{};
+        VKCHECK(vkCreateSemaphore(g.v.dev, &sci, nullptr, &done));
+        g.done.push_back(done);
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = im;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -435,6 +456,8 @@ void FreeSized(Game& g)
     vkDeviceWaitIdle(g.v.dev);
     for (VkFramebuffer f : g.fb_hud) vkDestroyFramebuffer(g.v.dev, f, nullptr);
     for (VkImageView v : g.swap_views) vkDestroyImageView(g.v.dev, v, nullptr);
+    for (VkSemaphore done : g.done) vkDestroySemaphore(g.v.dev, done, nullptr);
+    g.done.clear();
     g.fb_hud.clear();
     g.swap_views.clear();
     vkDestroyFramebuffer(g.v.dev, g.fb_scene, nullptr);
@@ -445,6 +468,38 @@ void FreeSized(Game& g)
         vkFreeMemory(g.v.dev, b->mem, nullptr);
         *b = Buf{};
     }
+}
+
+void CloseGame(Game& g)
+{
+    const auto d = g.v.dev;
+    FreeSized(g);
+    vkDestroySwapchainKHR(d, g.swap, nullptr);
+    vkDestroyCommandPool(d, g.cpool, nullptr);
+    vkDestroyFence(d, g.fence, nullptr);
+    vkDestroySemaphore(d, g.acquire, nullptr);
+    vkDestroyDescriptorPool(d, g.pool, nullptr);
+    vkDestroyDescriptorUpdateTemplate(d, g.tex_template, nullptr);
+    vkDestroySampler(d, g.tex_sampler, nullptr);
+    vkDestroyImageView(d, g.tex_view, nullptr);
+    vkDestroyImage(d, g.tex_image, nullptr);
+    vkFreeMemory(d, g.texture_memory, nullptr);
+    for (auto p : {g.pipe_scene, g.pipe_shadow, g.pipe_hud}) vkDestroyPipeline(d, p, nullptr);
+    vkDestroyPipelineLayout(d, g.pl, nullptr);
+    for (auto layout : {g.tex_dsl, g.dsl}) vkDestroyDescriptorSetLayout(d, layout, nullptr);
+    vkDestroyFramebuffer(d, g.fb_shadow, nullptr);
+    for (auto rp : {g.rp_shadow, g.rp_clear, g.rp_load, g.rp_hud}) vkDestroyRenderPass(d, rp, nullptr);
+    FreeImage(g.v, g.shadow);
+    for (Buf* b : {&g.cam, &g.shadow_cam, &g.obj}) {
+        vkDestroyBuffer(d, b->buf, nullptr);
+        vkFreeMemory(d, b->mem, nullptr);
+    }
+    vkDestroyDevice(d, nullptr);
+    vkDestroySurfaceKHR(g.v.inst, g.v.surface, nullptr);
+    vkDestroyInstance(g.v.inst, nullptr);
+#if defined(_WIN32)
+    DestroyWindow(g.v.window);
+#endif
 }
 
 // The test texture and its two sets (see Game).
@@ -480,6 +535,7 @@ void MakeTexture(Game& g)
     VkDeviceMemory mem;
     VKCHECK(vkAllocateMemory(g.v.dev, &ai, nullptr, &mem));
     VKCHECK(vkBindImageMemory(g.v.dev, g.tex_image, mem, 0));
+    g.texture_memory = mem;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = g.tex_image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -521,6 +577,8 @@ void MakeTexture(Game& g)
     si.pCommandBuffers = &g.cb;
     VKCHECK(vkQueueSubmit(g.v.q, 1, &si, VK_NULL_HANDLE));
     VKCHECK(vkQueueWaitIdle(g.v.q));
+    vkDestroyBuffer(g.v.dev, up.buf, nullptr);
+    vkFreeMemory(g.v.dev, up.mem, nullptr);
     // A texture sampler as games make them: trilinear, tiling, no bias of its own.
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
@@ -555,7 +613,12 @@ bool Init(Game& g)
     const char* layers[] = {"VK_LAYER_NEURALALIAS_host", "VK_LAYER_KHRONOS_validation"};
     const char* val = std::getenv("NA_VK_TEST_VALIDATION");
     const uint32_t layer_count = val && *val == '1' ? 2 : 1;
-    const char* iext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
+    const char* iext[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+#if defined(_WIN32)
+        VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME};
+#else
+        VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME};
+#endif
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "na-synthetic-vulkan-game";
     app.apiVersion = g_dynamic ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
@@ -563,7 +626,7 @@ bool Init(Game& g)
     ici.pApplicationInfo = &app;
     ici.enabledLayerCount = layer_count;
     ici.ppEnabledLayerNames = layers;
-    ici.enabledExtensionCount = 2;
+    ici.enabledExtensionCount = g_hdr ? 3 : 2;
     ici.ppEnabledExtensionNames = iext;
     const VkResult r = vkCreateInstance(&ici, nullptr, &g.v.inst);
     if (r != VK_SUCCESS) {
@@ -580,9 +643,29 @@ bool Init(Game& g)
     vkGetPhysicalDeviceProperties(g.v.phys, &props);
     std::printf("device: %s\n", props.deviceName);
     vkGetPhysicalDeviceMemoryProperties(g.v.phys, &g.v.mem);
+#if defined(_WIN32)
+    // An unshown window exercises the installed Windows Vulkan driver without a game.
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    g.v.window = CreateWindowExW(0, L"STATIC", L"NeuralAlias Vulkan fixture", WS_POPUP,
+                                 0, 0, g.w, g.h, nullptr, nullptr, instance, nullptr);
+    if (!g.v.window) return false;
+    VkWin32SurfaceCreateInfoKHR surface{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    surface.hinstance = instance;
+    surface.hwnd = g.v.window;
+    VKCHECK(vkCreateWin32SurfaceKHR(g.v.inst, &surface, nullptr, &g.v.surface));
+#else
     VkHeadlessSurfaceCreateInfoEXT hs{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
     auto create_headless = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(g.v.inst, "vkCreateHeadlessSurfaceEXT"));
     if (!create_headless || create_headless(g.v.inst, &hs, nullptr, &g.v.surface) != VK_SUCCESS) { std::printf("SKIP: no headless surface\n"); return false; }
+#endif
+    if (g_hdr) {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g.v.phys, g.v.surface, &count, nullptr);
+        std::vector<VkSurfaceFormatKHR> formats(count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(g.v.phys, g.v.surface, &count, formats.data());
+        for (auto f : formats) if (f.format == VK_FORMAT_R16G16B16A16_SFLOAT) { g.swap_format = f.format; g.swap_space = f.colorSpace; break; }
+        if (g.swap_format != VK_FORMAT_R16G16B16A16_SFLOAT) { std::puts("SKIP: no 16-bit float presentation surface"); return false; }
+    }
     float prio = 1.f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = 0;
@@ -609,7 +692,7 @@ bool Init(Game& g)
                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     g.rp_load = MakePass(g.v.dev, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, VK_ATTACHMENT_LOAD_OP_LOAD,
                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    g.rp_hud = MakePass(g.v.dev, g.swap_format, VK_FORMAT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    g.rp_hud = MakePass(g.v.dev, g.swap_format, VK_FORMAT_UNDEFINED, g_present_scene ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, g_present_scene ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 
     VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
                                          {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}};
@@ -688,7 +771,7 @@ bool Init(Game& g)
     VKCHECK(vkCreateFence(g.v.dev, &fci, nullptr, &g.fence));
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VKCHECK(vkCreateSemaphore(g.v.dev, &sci, nullptr, &g.acquire));
-    VKCHECK(vkCreateSemaphore(g.v.dev, &sci, nullptr, &g.done));
+
     MakeSized(g);
     MakeTexture(g);
     return true;
@@ -971,6 +1054,21 @@ void Frame(Game& g)
     Cut(g, 6);
     if (g_cuts && (g.cut_bits & 0x80)) Cut(g, 5); // some frames: one more list
 
+    if (g_parity) {
+        ImageBarrier(g.cb, g.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        auto region = bc; region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        vkCmdCopyImageToBuffer(g.cb, g.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.refr2_rb.buf, 1, &region);
+        ImageBarrier(g.cb, g.depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+    }
+    // The end-to-end cases present the processed scene, then draw a native HUD patch over it.
+    if (g_present_scene) {
+        ImageBarrier(g.cb, g.swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = blit.dstOffsets[1] = {static_cast<int>(g.w), static_cast<int>(g.h), 1};
+        vkCmdBlitImage(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.swap_images[img], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        ImageBarrier(g.cb, g.swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    }
     // HUD on the swap chain.
     VkClearValue hc{};
     hc.color = {{0.f, 0.f, 0.f, 1.f}};
@@ -982,11 +1080,22 @@ void Frame(Game& g)
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_hud);
     const float warm[4] = {0.80f, 0.42f, 0.16f, 1.f};
     const float sky[4] = {static_cast<float>(g.h), 0.f, 0.f, 3.f};
-    Draws(g, g.set_main, 0, 4, g_sky ? sky : g_menu ? warm : grey);
+    if (g_present_scene) {
+        VkRect2D hud{{0,0},{16,16}};
+        vkCmdSetScissor(g.cb, 0, 1, &hud);
+        VkClearAttachment marker{}; marker.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; marker.clearValue.color.float32[1] = 1; marker.clearValue.color.float32[3] = 1;
+        VkClearRect rect{hud, 0, 1};
+        vkCmdClearAttachments(g.cb, 1, &marker, 1, &rect);
+    } else Draws(g, g.set_main, 0, 4, g_sky ? sky : g_menu ? warm : grey);
     vkCmdEndRenderPass(g.cb);
+    if (g_present_scene) {
+        ImageBarrier(g.cb, g.swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        vkCmdCopyImageToBuffer(g.cb, g.swap_images[img], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.refr2_rb.buf, 1, &bc);
+        ImageBarrier(g.cb, g.swap_images[img], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0);
+    }
     VKCHECK(vkEndCommandBuffer(g.cb));
 
-    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &g.acquire;
@@ -999,11 +1108,11 @@ void Frame(Game& g)
         si.pCommandBuffers = g.lists.data();
     }
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &g.done;
+    si.pSignalSemaphores = &g.done[img];
     VKCHECK(vkQueueSubmit(g.v.q, 1, &si, g.fence));
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &g.done;
+    pi.pWaitSemaphores = &g.done[img];
     pi.swapchainCount = 1;
     pi.pSwapchains = &g.swap;
     pi.pImageIndices = &img;
@@ -1175,6 +1284,8 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(quality.grey == 0 && balanced.grey == 0 && performance.grey == 0, "Quality, Balanced and Performance are live");
     expect(sharp.found && sharp.grey == 0, "NeuralAlias Sharpening is live");
     expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
+    Click(g, fg_x2); Click(g, fg_x3); Settle(g);
+    expect(Where("#fgseg", 2).grey && Where("#fgseg", 3).grey, "clicks cannot enable either frame generation multiplier");
     expect(neural.grey == 1, "Neural Rendering is greyed out");
     expect(!Where(".more", 1).found, "Loupe and Split screen are not in the menu until Ctrl+Delete+Home");
     expect(more.x + more.w <= Where("#bar").x + Where("#bar").w, "the last button sits inside the strip");
@@ -1264,7 +1375,15 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     Settle(g, 30);
     const Box dlss_model = Where("#dmseg", 1), fsr = Where("#upseg", 2), reflex = Where("#rfseg", 2), lod = Where("#lodbox"), close2 = Where(".closebtn");
     expect(dlss_model.found && dlss_model.grey == 0, "under More: DLSS Model is live");
-    expect(fsr.grey == 1 && reflex.grey == 1 && lod.grey == 0, "under More: FSR 3.1 and Reflex are greyed out here, LOD Bias is live");
+    expect(fsr.grey == 1 && reflex.found && lod.grey == 0, "under More: FSR 3.1 is unavailable and LOD Bias is live");
+    if (!reflex.grey) {
+        for (int mode : {0, 2, 1}) {
+            Click(g, Where("#rfseg", mode + 1)); Settle(g);
+            std::ifstream choices(work + "/choices-menu.ini");
+            std::stringstream saved; saved << choices.rdbuf();
+            expect(saved.str().find("reflex=" + std::to_string(mode)) != std::string::npos, "Reflex mode is saved on a capable device");
+        }
+    }
     Click(g, Where("#dmseg", 3));
     Settle(g);
     {
@@ -1395,7 +1514,7 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     expect(text.find("menu: opened") != std::string::npos && text.find("menu: started") != std::string::npos &&
                text.find("menu: the person switched DLAA off") != std::string::npos && text.find("menu: while open:") != std::string::npos,
            "the log says when the menu opened, started, what was switched, and what it drew");
-    vkDestroyDevice(g.v.dev, nullptr);
+    CloseGame(g);
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
     else std::printf("PASS: the Home menu on a synthetic Vulkan game\n");
     return g_failed ? 1 : 0;
@@ -1557,7 +1676,7 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
         cs << cf.rdbuf();
         expect(cs.str().find(fold ? "level=1" : "level=0") != std::string::npos, "the level is saved for the next run");
     }
-    vkDestroyDevice(g.v.dev, nullptr);
+    CloseGame(g);
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
     else std::printf("PASS: Quality, Balanced and Performance on a synthetic Vulkan game (%s)\n", fold ? "shaders method" : "world drawn small");
     return g_failed ? 1 : 0;
@@ -1569,16 +1688,23 @@ int main(int argc, char** argv)
         std::printf("usage: vk_layer_test <layer dir> <work dir> plain|jitter|motion|flip|dynamic|cuts|menu|levels|fold\n");
         return 2;
     }
-    const std::string layer_dir = argv[1], work = argv[2], mode = argv[3];
+    const std::string layer_dir = argv[1], mode = argv[3];
+    const std::string work = (std::filesystem::path(argv[2]) / ("vk-test-" + mode)).string();
+    std::filesystem::create_directories(work + "/no-implicit");
+    SetEnv("VK_IMPLICIT_LAYER_PATH", work + "/no-implicit");
+    SetEnv("DISABLE_NEURALALIAS_VK", "1"); // applies only to the installed implicit layer
+    g_parity = mode == "sharpen";
+    g_hdr = mode == "hdr";
+    g_present_scene = mode == "ngx" || mode == "reject" || g_hdr;
     g_flip = mode == "flip";
     g_cuts = mode == "cuts";
     g_dynamic = mode == "dynamic" || mode == "fold";                        // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels" || mode == "fold";
+    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels" || mode == "fold" || mode == "ngx" || mode == "reject";
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
-        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (motion ? 3 : 2) << "\nlog=" << log << "\n";
+        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (mode == "ngx" ? 0 : mode == "reject" ? 4 : motion ? 3 : 2) << "\nlog=" << log << "\n";
         if (mode == "fold") f << "fold_without_rate=1\n"; // the CPU driver cannot shade in blocks; everything else of the method runs
     }
     {
@@ -1591,20 +1717,30 @@ int main(int argc, char** argv)
     {
         const std::string choices = work + "/choices-" + mode + ".ini";
         std::remove(choices.c_str());
+        if (mode == "menu") { std::ofstream seed(choices); seed << "fg_count=2\nframe_generation=1\n"; }
         SetEnv("NEURALALIAS_VK_CHOICES", choices);
         std::error_code ec;
         std::filesystem::remove_all(work + "/state", ec);
+#if defined(_WIN32)
+        SetEnv("LOCALAPPDATA", work + "/state");
+#endif
         SetEnv("XDG_STATE_HOME", work + "/state"); // the layer's captures and state go here, not into the home folder
     }
 
     Game g;
-    g_menu = mode == "menu" || mode == "levels" || mode == "fold";
-    g_squares = mode == "menu";
-    if (mode == "levels" || mode == "fold") { g.w = 1280; g.h = 720; }
+    g_menu = mode == "menu" || mode == "levels" || mode == "fold" || g_present_scene;
+    g_squares = mode == "menu" || g_parity;
+    if (mode == "levels" || mode == "fold" || g_present_scene || g_parity) { g.w = 1280; g.h = 720; }
     else if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
     if (!Init(g)) return 77;
 #if defined(_WIN32)
     HMODULE m = GetModuleHandleA("NeuralAliasVulkan.dll");
+    wchar_t loaded[32768]{};
+    if (!m || !GetModuleFileNameW(m, loaded, 32768) ||
+        !std::filesystem::equivalent(loaded, std::filesystem::path(layer_dir) / "NeuralAliasVulkan.dll")) {
+        std::puts("FAIL: Windows loaded a different Vulkan layer than the one under test");
+        return 1;
+    }
     g_get_stats = m ? reinterpret_cast<GetStatsFn>(GetProcAddress(m, "NeuralAliasVk_GetStats")) : nullptr;
     g_menu_test = m ? reinterpret_cast<MenuTestFn>(GetProcAddress(m, "NeuralAliasVk_MenuTest")) : nullptr;
 #else
@@ -1613,6 +1749,75 @@ int main(int argc, char** argv)
     g_menu_test = m ? reinterpret_cast<MenuTestFn>(dlsym(m, "NeuralAliasVk_MenuTest")) : nullptr;
 #endif
     expect(g_get_stats != nullptr, "the layer is loaded into the game");
+#if defined(_WIN32)
+    if (g_parity) {
+        for (int i=0;i<32;++i) Frame(g);
+        g_menu_test(0,1,0,nullptr,0); Settle(g,20);
+        const Box slider = Where("#sharp");
+        const int y = slider.y + slider.h/2;
+        ClickAt(g,slider.x+2,y); Settle(g);
+        expect(Stats().sharpness==0,"Vulkan sharpening is bypassed for the reference input");
+        const size_t bytes=size_t(g.w)*g.h*8;
+        std::vector<uint16_t> input(bytes/2);
+        std::memcpy(input.data(),g.tone_rb.ptr,bytes);
+        for (int x : {slider.x+slider.w*67/100,slider.x+slider.w-2}) {
+            ClickAt(g,x,y); Settle(g);
+            const auto s=Stats();
+            expect(s.sharpened && s.sharpness && CompareDirectXSharpen(g.w,g.h,input.data(),g.refr2_rb.ptr,g.tone_rb.ptr,s.sharpness),
+                   "the Vulkan slider output matches the DirectX shader on identical color and depth");
+        }
+        CloseGame(g); return g_failed ? 1 : 0;
+    }
+#endif
+    if (g_present_scene) {
+        const bool reject = mode == "reject";
+        for (int i = 0; i < 24; ++i) Frame(g);
+        expect(g_menu_test != nullptr, "actual Vulkan menu loaded");
+        g_menu_test(0, 1, 0, nullptr, 0); Settle(g, 20);
+        for (int idx : {0, 1, 2, 3, 0}) {
+            Click(g, Where("#seg", idx + 1));
+            for (int i = 0; i < 30; ++i) Frame(g);
+            const auto s = Stats(); Print("evaluator", s);
+            const unsigned level = idx == 2 ? 3u : idx == 3 ? 2u : static_cast<unsigned>(idx);
+            float pixel[4]; Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, pixel);
+            std::printf("level %u: actual %ux%u, scene %.4f %.4f %.4f, sharpen recordings %llu\n", level, s.render_w, s.render_h, pixel[0], pixel[1], pixel[2], static_cast<unsigned long long>(s.sharpened));
+            if (!g_hdr) {
+                const auto* center = g.refr2_rb.ptr + (size_t(g.h / 2) * g.w + g.w / 2) * 4;
+                const auto* hud = g.refr2_rb.ptr;
+                expect(std::abs(center[2] - int(std::lround(pixel[0] * 255))) <= 1 && std::abs(center[1] - int(std::lround(pixel[1] * 255))) <= 1 && hud[0] == 0 && hud[1] == 255 && hud[2] == 0, "presented image contains the processed scene and the intact native HUD pixel");
+            }
+            if (g_hdr) {
+                float center[4], hud[4]; Pixel(g.refr2_rb, g.w, g.w/2, g.h/2, center); Pixel(g.refr2_rb, g.w, 0, 0, hud);
+                expect(Near(center, 0.f, .25f, 1.f) && Near(hud, 0.f, 1.f, 0.f), "float swapchain carries the processed scene and native HUD");
+                std::string dest = work + "/state/hdr-shown";
+                std::filesystem::create_directories(dest);
+                g_menu_test(7, 1, 0, dest.data(), static_cast<uint32_t>(dest.size() + 1));
+                for (int i = 0; i < 100; ++i) {
+                    std::error_code ec;
+                    if (std::filesystem::file_size(dest + "/shown-001.raw",ec) == size_t(g.w)*g.h*8 && !ec) break;
+                    Frame(g);
+                }
+                std::ifstream raw(dest + "/shown-001.raw", std::ios::binary | std::ios::ate);
+                expect(raw && raw.tellg() == static_cast<std::streamoff>(size_t(g.w)*g.h*8), "captured HDR raw has every 8-byte pixel");
+                if (raw) { uint16_t p[4]{}; raw.seekg(0); raw.read(reinterpret_cast<char*>(p), sizeof p); expect(Half(p[1]) == 1.f && Half(p[0]) == 0.f, "saved HDR capture retains the native HUD"); }
+                break;
+            }
+            if (reject) expect(!s.delivered && !s.upscaled && !s.sharpened && !s.method_shown && s.failed && Near(pixel, 1.f, .25f, 0.f), "rejected evaluation preserves the current scene and earns no upscale or sharpening credit");
+            else expect(s.dlss_built && s.delivered && !s.failed && s.sharpened && s.level_shown == level && s.render_w && (idx ? s.render_w < g.w : s.render_w == g.w) && Near(pixel, 1.f, .25f, 0.f), "NVIDIA DLSS actually evaluated this level and returned the scene to the game");
+        }
+        if (mode == "ngx") {
+            Click(g, Where(".more", 0)); Settle(g, 20);
+            const int models[]{255,12,13,11,10};
+            for (int i : {1,2,3,4,0}) {
+                const auto before = Stats(); Click(g, Where("#dmseg",i+1)); Settle(g, 22);
+                std::ifstream choices(work+"/choices-ngx.ini"); std::stringstream saved; saved << choices.rdbuf();
+                const auto after=Stats();
+                expect(saved.str().find("dlss_model="+std::to_string(models[i])+"\n") != std::string::npos && after.delivered>before.delivered && after.failed==before.failed,"selected model persists and real NVIDIA evaluation continues");
+            }
+        }
+        g_menu_test(0, 0, 0, nullptr, 0); CloseGame(g);
+        return g_failed ? 1 : 0;
+    }
     if (mode == "menu") return MenuRun(g, work, log);
     if (mode == "levels" || mode == "fold") return LevelsRun(g, work, log, mode == "fold");
 
@@ -1639,7 +1844,7 @@ int main(int argc, char** argv)
             float px[4];
             const uint32_t cx = g.w / 2, cy = g.h / 2;
             // Where the tonemap read shows motion vectors (motion, flip), the mid-scene copy is measured instead.
-            Pixel(motion ? g.refr_rb : g.tone_rb, g.w, cx, cy, px);
+            Pixel(g.refr_rb, g.w, cx, cy, px); // measure the raster before sharpening or motion visualization
             if (px[0] != px[2]) continue; // not a pixel of a measuring draw (the scene's first half left it clear)
             px[0] -= 2.f; // the shader writes the distance plus 2
             px[1] -= 2.f;
@@ -1729,7 +1934,7 @@ int main(int argc, char** argv)
     expect(text.find("selection: scene colour 320x180") != std::string::npos && text.find("camera: found") != std::string::npos &&
                text.find("resources: DLSS is given 320x180 and makes 320x180") != std::string::npos && text.find("frame 60:") != std::string::npos,
            "the log has the selection, the camera, the layer's resources and a summary line");
-    vkDestroyDevice(g.v.dev, nullptr); // the rest goes with the process
+    CloseGame(g); // the rest goes with the process
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
     else std::printf("PASS: Vulkan layer on a synthetic game (%s)\n", mode.c_str());
     return g_failed ? 1 : 0;
