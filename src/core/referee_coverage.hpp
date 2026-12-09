@@ -148,6 +148,10 @@ public:
     Verdict VerdictOf(unsigned c) const { return c < kLeftClasses ? verdict_[c] : Verdict::Unknown; }
     // The jitter trial saw the same edges vibrate twice: try at the next window even with one window above.
     void Kick() { kicked_ = true; }
+    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
+    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
+    void Allow(bool may_begin) { may_begin_ = may_begin; }
+    bool HeldBack() const { return held_back_; }
     // Hints from earlier launches (core/referee_memory.hpp): classes that only did harm are tried after the rest.
     void SetAvoided(uint32_t mask) { avoided_ = mask; }
     const char* Why() const { return why_; }
@@ -162,6 +166,7 @@ public:
     // One Referee window. Returns true when the phase or the moved classes changed (the caller logs and publishes).
     bool Observe(const CoverageWindow& w, uint64_t now_ms)
     {
+        held_back_ = false;
         for (unsigned c = 0; c < kLeftClasses; ++c)
             if (verdict_[c] == Verdict::Still && now_ms >= still_until_[c]) verdict_[c] = Verdict::Unknown;
         // The black a scene shows in quiet windows (nothing on trial): what the next scene's probation compares with.
@@ -201,6 +206,7 @@ public:
             black_cells_sum_ += w.black_cells;
             black_fl_sum_ += w.black_flashes;
             if (high_ < kHighWindows && !(kicked_ && high_ >= 1)) return false;
+            if (!may_begin_) { held_back_ = true; return false; } // the evidence is kept; asked again next window
             const int c = Next(w);
             const float base = high_sum_ / float(high_);
             if (c < 0) {
@@ -316,6 +322,7 @@ private:
     }
 
     Phase phase_ = Phase::Watch;
+    bool may_begin_ = true, held_back_ = false;
     std::array<Verdict, kLeftClasses> verdict_{};
     std::array<uint64_t, kLeftClasses> still_until_{};
     int trial_ = -1, last_class_ = -1;

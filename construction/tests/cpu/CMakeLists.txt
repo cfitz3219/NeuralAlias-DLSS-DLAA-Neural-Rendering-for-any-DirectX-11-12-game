@@ -84,6 +84,8 @@ na_add_cpu_test(referee_scene_switch)
 na_add_cpu_test(referee_restarts)
 # One clock and one record of every automatic change to the picture (core/referee_ledger.hpp), watching only.
 na_add_cpu_test(referee_ledger)
+# One experiment on the picture at a time, holds and rests (core/referee_coordinator.hpp).
+na_add_cpu_test(referee_coordinator)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
 # What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).

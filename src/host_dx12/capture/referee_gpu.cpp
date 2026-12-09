@@ -252,13 +252,17 @@ void ledger_sync(unsigned index)
     const auto& c = g.jitter_controls[index];
     const bool dx12 = index == 1;
     const auto phase = c.trial.Current();
-    na::referee_ledger::State(Control::JitterAmount, dx12, c.trial.Amount(),
-        phase == JitterTrial::Phase::Confirm || phase == JitterTrial::Phase::Reduce || phase == JitterTrial::Phase::Recheck);
-    na::referee_ledger::State(Control::StillMeshMove, dx12, c.dropout.MoveStillMeshes() || c.trial.MoveUnjittered() ? 1u : 0u,
-        c.dropout.Current() == DropoutWatch::Phase::Trial);
-    na::referee_ledger::State(Control::Overlays, dx12, c.overlay.OverlaysOn() ? 1u : 0u,
-        c.overlay.Current() == OverlayWatch::Phase::TrialOff);
-    na::referee_ledger::State(Control::CoverageMove, dx12, c.coverage.MoveMask(), c.coverage.Current() != CoverageTrial::Phase::Watch);
+    // The jitter trial first: when it ends by moving the still meshes, that move's own trial begins after it.
+    // Its comparison only looks (it changes no value of its own), so it is not judged by its value.
+    na::referee_ledger::Judge(Control::JitterAmount, dx12, c.trial.Amount(),
+        phase == JitterTrial::Phase::Confirm || phase == JitterTrial::Phase::Reduce || phase == JitterTrial::Phase::Recheck,
+        c.trial.HeldBack(), false);
+    na::referee_ledger::Judge(Control::StillMeshMove, dx12, c.dropout.MoveStillMeshes() || c.trial.MoveUnjittered() ? 1u : 0u,
+        c.dropout.Current() == DropoutWatch::Phase::Trial || c.trial.MoveOnTrial(), c.dropout.HeldBack());
+    na::referee_ledger::Judge(Control::Overlays, dx12, c.overlay.OverlaysOn() ? 1u : 0u,
+        c.overlay.Current() == OverlayWatch::Phase::TrialOff, c.overlay.HeldBack());
+    na::referee_ledger::Judge(Control::CoverageMove, dx12, c.coverage.MoveMask(), c.coverage.Current() != CoverageTrial::Phase::Watch,
+        c.coverage.HeldBack());
 }
 
 void publish_jitter(unsigned index)
@@ -590,7 +594,11 @@ void emit_window(bool force)
         }
         if (control.trial.ClassTrialWanted()) { control.coverage.Kick(); control.trial.ClassTrialTaken(); }
         const uint64_t before = control.coverage.Decisions();
-        if (control.coverage.Observe(cw, now)) {
+        // One experiment at a time: the trial begins only when no other judge is in the middle of one.
+        control.coverage.Allow(na::referee_ledger::Free(na::referee::Control::CoverageMove, index == 1));
+        const bool coverage_changed = control.coverage.Observe(cw, now);
+        if (!coverage_changed && control.coverage.HeldBack()) ledger_sync(index);
+        if (coverage_changed) {
             g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
             g.coverage_trial[index].store(control.coverage.TrialClass(), std::memory_order_release);
             ledger_sync(index);
@@ -903,6 +911,7 @@ void collect_sample()
                     }
                     control.dropout_observed_at = GetTickCount64();
                     // VARIANT: jitter/scene-overlays: its guard first; the still-mesh move waits while it tries.
+                    control.overlay.Allow(na::referee_ledger::Free(na::referee::Control::Overlays, index == 1));
                     const bool overlay_changed = control.overlay.Observe(pair, same_view,
                         g.overlays_moved[index].load(std::memory_order_relaxed) != 0);
                     if (overlay_changed) {
@@ -911,10 +920,12 @@ void collect_sample()
                             control.overlay.Name(), control.overlay.Why(), pair.gone, pair.back, pair.cells, control.overlay.SameAnswers());
                         publish_jitter(index);
                     }
+                    control.dropout.Allow(na::referee_ledger::Free(na::referee::Control::StillMeshMove, index == 1));
                     const bool changed = !control.overlay.Busy() &&
                         control.dropout.Observe(pair, {g.pre_jitter[0], g.pre_jitter[1]}, {g.main_jitter[0], g.main_jitter[1]}, same_view);
                     if (pair.Any() && same_view) ++control.dropout_events;
                     if (changed) publish_jitter(index);
+                    else if (control.overlay.HeldBack() || control.dropout.HeldBack()) ledger_sync(index);
                     // The jitter trial's own mesh move is judged on the same pairs (not while the dropout
                     // judge's move is being tried: black then could not be told apart between the two).
                     if (!control.dropout.MoveStillMeshes() &&
@@ -944,6 +955,7 @@ void collect_sample()
                 }
                 bool field_measured = false;
                 const bool had_move = test.MoveUnjittered();
+                test.Allow(na::referee_ledger::Free(na::referee::Control::JitterAmount, index == 1));
                 test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
                 if (trial.delivered && !raster_field.empty() && (!test.NeedsReference() || test.Reference().field)) {
                     if (control.amount != amount || g.main_ordinal <= control.field_ordinal ||
@@ -983,6 +995,7 @@ void collect_sample()
                                       regions.detail[tile], screen.locked, trial.image}, amount, now);
                 }
                 if (!had_move && test.MoveUnjittered()) publish_jitter(index);
+                else if (test.HeldBack()) ledger_sync(index);
                 if (phase != test.Current() || before_strength != test.Amount()) {
                     // A confirmation must be independent of its first observation.
                     if (test.Current() == JitterTrial::Phase::Confirm) {

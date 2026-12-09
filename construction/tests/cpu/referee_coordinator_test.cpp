@@ -1,0 +1,164 @@
+// The Referee's coordinator (core/referee_coordinator.hpp): one experiment on the picture at a time, a hold
+// after every change, a growing rest after a take-back; and the judges that keep their evidence when told
+// "not now" (core/referee_dropout.hpp, core/referee_coverage.hpp).
+#include "test_support.hpp"
+#include "core/referee_coordinator.hpp"
+#include "core/referee_coverage.hpp"
+#include "core/referee_dropout.hpp"
+
+#include <cstring>
+
+using namespace na::referee;
+
+namespace {
+constexpr unsigned kCells = 220;
+using Answer = Coordinator::Answer;
+} // namespace
+
+int main() { return test::run({
+    {"with nothing running, anyone may begin; while one experiments, nobody else may", [] {
+        Coordinator c;
+        CHECK(c.Free(Control::StillMeshMove, 0, 1000));
+        CHECK(c.Free(Control::CoverageMove, 0, 1000)); // asking promises nothing
+        c.State(Control::StillMeshMove, 0, 0, false, 1000);
+        c.State(Control::StillMeshMove, 0, 1, true, 1100); // the dropout watch begins
+        CHECK(!c.Free(Control::CoverageMove, 0, 1200) && c.Why(Control::CoverageMove, 0, 1200) == Answer::Busy);
+        CHECK(!c.Free(Control::Overlays, 1, 1200));       // the other API too: one picture, one experiment
+        CHECK(c.Free(Control::StillMeshMove, 0, 1200));   // its own experiment may go on
+        Control who; unsigned lane;
+        CHECK(c.Holder(who, lane) && who == Control::StillMeshMove && lane == 0);
+        c.State(Control::CoverageMove, 0, 0, false, 1300, true, true); // coverage had its evidence and was held back
+        CHECK(c.Of(Control::CoverageMove, 0).asked == 1 && c.Of(Control::CoverageMove, 0).busy == 1);
+        c.State(Control::StillMeshMove, 0, 1, false, 5000); // kept: the value stayed changed
+        CHECK(c.Of(Control::StillMeshMove, 0).kept == 1 && !c.Holder(who, lane));
+        CHECK(c.Free(Control::CoverageMove, 0, 5000));
+        CHECK(c.Book().Overlaps() == 0);
+    }},
+    {"a control that changed is left alone for the hold time", [] {
+        Coordinator c;
+        c.State(Control::Overlays, 1, 1, false, 1000);
+        c.State(Control::Overlays, 1, 0, true, 2000);
+        c.State(Control::Overlays, 1, 0, false, 3000); // kept off
+        CHECK(!c.Free(Control::Overlays, 1, 3000 + 1) && c.Why(Control::Overlays, 1, 3001) == Answer::Holding);
+        CHECK(!c.Free(Control::Overlays, 1, 2000 + Coordinator::kHoldMs - 1));
+        CHECK(c.Free(Control::Overlays, 1, 2000 + Coordinator::kHoldMs));
+        CHECK(c.Free(Control::CoverageMove, 1, 3001)); // another control is not held by it
+    }},
+    {"a take-back rests the control, and the rest doubles each time in a row up to the cap", [] {
+        Coordinator c;
+        uint64_t now = 1000;
+        c.State(Control::CoverageMove, 0, 0, false, now);
+        uint64_t expected = Coordinator::kRestMs;
+        for (unsigned k = 0; k < 8; ++k) {
+            now += Coordinator::kRestMostMs + Coordinator::kHoldMs; // well past any rest and hold
+            CHECK(c.Free(Control::CoverageMove, 0, now));
+            c.State(Control::CoverageMove, 0, 4, true, now);          // a class is tried
+            c.State(Control::CoverageMove, 0, 0, false, now + 500);   // and put back
+            CHECK(c.RestUntil(Control::CoverageMove, 0) == now + 500 + expected);
+            CHECK(c.Why(Control::CoverageMove, 0, now + Coordinator::kHoldMs + 600) ==
+                  (expected > Coordinator::kHoldMs + 100 ? Answer::Resting : Answer::Go));
+            expected = expected * 2 < Coordinator::kRestMostMs ? expected * 2 : Coordinator::kRestMostMs;
+        }
+        CHECK(c.Of(Control::CoverageMove, 0).taken_back == 8);
+        now += Coordinator::kRestMostMs + Coordinator::kHoldMs;
+        c.State(Control::CoverageMove, 0, 4, true, now);
+        c.State(Control::CoverageMove, 0, 4, false, now + 500); // kept: the count of take-backs in a row starts afresh
+        CHECK(c.RestUntil(Control::CoverageMove, 0) == 0 && c.Of(Control::CoverageMove, 0).kept == 1);
+    }},
+    {"an experiment that only looks is not judged by its value", [] {
+        Coordinator c;
+        c.State(Control::JitterAmount, 1, 3, false, 1000, false);
+        c.State(Control::JitterAmount, 1, 3, true, 2000, false);
+        c.State(Control::JitterAmount, 1, 3, false, 9000, false);
+        CHECK(c.Of(Control::JitterAmount, 1).taken_back == 0 && c.RestUntil(Control::JitterAmount, 1) == 0);
+        CHECK(c.Free(Control::JitterAmount, 1, 9001));
+    }},
+    {"a decider that does not ask yet is recorded and does not hold the floor", [] {
+        Coordinator c;
+        c.State(Control::WorldRoute, 0, 1, true, 1000); // the world route's look: not under the coordinator yet
+        CHECK(c.Of(Control::WorldRoute, 0).unasked == 1);
+        CHECK(c.Free(Control::StillMeshMove, 0, 1100)); // a search stuck outside must not silence the judges
+        c.State(Control::StillMeshMove, 0, 0, false, 1100);
+        c.State(Control::StillMeshMove, 0, 1, true, 1200);
+        c.State(Control::DepthCopy, 0, 1, false, 1250);
+        c.State(Control::DepthCopy, 0, 2, false, 1300); // an outside control changes inside the judge's experiment
+        CHECK(c.Of(Control::StillMeshMove, 0).disturbed == 1);
+        CHECK(c.Book().Overlaps() == 1);                // and the ledger still names the overlap
+        char text[3072];
+        c.Format(text, sizeof text);
+        CHECK(std::strstr(text, "permit.world_route.dx11{asked=0 go=0 busy=0 holding=0 resting=0 unasked=1"));
+        CHECK(std::strstr(text, "permit.still_mesh_move.dx11{asked=1 go=1"));
+    }},
+    {"when two asking judges are somehow both running, the floor passes to the one still running", [] {
+        Coordinator c;
+        c.Free(Control::Overlays, 0, 900);
+        c.Free(Control::CoverageMove, 0, 900);
+        c.State(Control::Overlays, 0, 0, true, 1000);
+        c.State(Control::CoverageMove, 0, 4, true, 1100);
+        c.State(Control::Overlays, 0, 0, false, 1200);
+        CHECK(!c.Free(Control::StillMeshMove, 0, 1300));
+        c.State(Control::CoverageMove, 0, 4, false, 1400);
+        CHECK(c.Free(Control::StillMeshMove, 0, 1500));
+    }},
+    {"the dropout watch told \"not now\" keeps its evidence and begins when allowed", [] {
+        DropoutWatch w;
+        DropoutPair gone; gone.cells = kCells; gone.gone = 3;
+        DropoutPair back; back.cells = kCells; back.back = 3;
+        const DropoutWatch::Sample a{0.25f, 0.25f}, b{0.75f, 0.75f};
+        w.Allow(false);
+        for (unsigned i = 0; i < 8; ++i) w.Observe(i % 2 ? back : gone, a, b, true);
+        CHECK(w.Current() == DropoutWatch::Phase::Watch && w.HeldBack() && !w.MoveStillMeshes());
+        w.Allow(true);
+        w.Observe(gone, a, b, true);
+        CHECK(w.Current() == DropoutWatch::Phase::Trial && !w.HeldBack() && w.MoveStillMeshes());
+    }},
+    {"the overlay watch told \"not now\" leaves the overlays as they are", [] {
+        OverlayWatch w;
+        DropoutPair gone; gone.cells = kCells; gone.gone = 3;
+        DropoutPair back; back.cells = kCells; back.back = 3;
+        w.Allow(false);
+        for (unsigned i = 0; i < 8; ++i) w.Observe(i % 2 ? back : gone, true, true);
+        CHECK(w.Current() == OverlayWatch::Phase::On && w.OverlaysOn() && w.HeldBack());
+        w.Allow(true);
+        w.Observe(gone, true, true);
+        CHECK(w.Current() == OverlayWatch::Phase::TrialOff && !w.HeldBack());
+    }},
+    {"the coverage trial told \"not now\" moves no class and begins when allowed", [] {
+        CoverageTrial t;
+        CoverageWindow w;
+        w.judged = true;
+        w.share = CoverageTrial::kThreshold * 3;
+        w.left[unsigned(LeftClass::OwnViewport)] = 40;
+        t.Allow(false);
+        uint64_t now = 1000;
+        for (unsigned i = 0; i < 6; ++i, now += 1000) CHECK(!t.Observe(w, now));
+        CHECK(t.Current() == CoverageTrial::Phase::Watch && t.HeldBack() && t.MoveMask() == 0);
+        t.Allow(true);
+        CHECK(t.Observe(w, now));
+        CHECK(t.Current() == CoverageTrial::Phase::Settle && !t.HeldBack());
+    }},
+    {"with the coordinator between them, the dropout watch and the coverage trial never run together", [] {
+        Coordinator c;
+        DropoutWatch d;
+        CoverageTrial t;
+        DropoutPair gone; gone.cells = kCells; gone.gone = 3;
+        DropoutPair back; back.cells = kCells; back.back = 3;
+        const DropoutWatch::Sample a{0.25f, 0.25f}, b{0.75f, 0.75f};
+        CoverageWindow w;
+        w.judged = true;
+        w.share = CoverageTrial::kThreshold * 3;
+        w.left[unsigned(LeftClass::OwnViewport)] = 40;
+        uint64_t now = 1000;
+        for (unsigned i = 0; i < 40; ++i, now += 500) {
+            d.Allow(c.Free(Control::StillMeshMove, 0, now));
+            d.Observe(i % 2 ? back : gone, a, b, true);
+            c.State(Control::StillMeshMove, 0, d.MoveStillMeshes() ? 1 : 0, d.Current() == DropoutWatch::Phase::Trial, now, true, d.HeldBack());
+            t.Allow(c.Free(Control::CoverageMove, 0, now));
+            t.Observe(w, now);
+            c.State(Control::CoverageMove, 0, t.MoveMask(), t.Current() != CoverageTrial::Phase::Watch, now, true, t.HeldBack());
+        }
+        CHECK(c.Book().Overlaps() == 0 && c.Book().MostAtOnce() == 1);
+        CHECK(c.Of(Control::CoverageMove, 0).busy > 0); // it wanted to and waited
+        CHECK(c.Of(Control::StillMeshMove, 0).unasked == 0 && c.Of(Control::CoverageMove, 0).unasked == 0);
+    }},
+}); }

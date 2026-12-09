@@ -102,6 +102,12 @@ public:
         return true;
     }
     bool MoveRuledOut() const { return move_ruled_out_; }
+    // The move is still being judged against the black it could cause.
+    bool MoveOnTrial() const { return move_unjittered_ && move_black_n_ < kMoveSettle * 2; }
+    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
+    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
+    void Allow(bool may_begin) { may_begin_ = may_begin; }
+    bool HeldBack() const { return held_back_; }
     const char* Reason() const { return reason_; }
     float Baseline() const { return std::fabs(reference_.shift); }
     float Candidate() const { return candidate_; }
@@ -117,6 +123,7 @@ public:
     void Bypassed(uint64_t) {}
     void Observe(const Measurement& m, uint8_t amount, uint64_t now)
     {
+        held_back_ = false;
         if (amount != Amount() || !std::isfinite(m.detail) || !std::isfinite(m.shift) || phase_ == Phase::Cooldown) return;
         const float wobble = std::fabs(m.shift);
         if (phase_ == Phase::Observe) {
@@ -124,6 +131,7 @@ public:
             if (m.field && std::count_if(m.controls.detail.begin(), m.controls.detail.end(),
                     [](float detail) { return detail >= .02f; }) < 3) return;
             if (rejected_view_ && SameJitterPicture(reference_.image, m.image)) return;
+            if (!may_begin_) { held_back_ = true; return; }
             rejected_view_ = false;
             reference_ = m;
             candidate_ = 0;
@@ -173,6 +181,7 @@ private:
     static constexpr uint64_t comparison_ms = 18000;
     Measurement reference_;
     Phase phase_ = Phase::Observe;
+    bool may_begin_ = true, held_back_ = false;
     unsigned losses_ = 0;
     uint64_t deadline_ = 0;
     float candidate_ = 0;

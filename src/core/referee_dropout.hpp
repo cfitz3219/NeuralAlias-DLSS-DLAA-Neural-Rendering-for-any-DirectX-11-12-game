@@ -85,6 +85,10 @@ public:
     Phase Current() const { return phase_; }
     // What the host is asked to do: meshes that kept the game's viewport take the frame's sample.
     bool MoveStillMeshes() const { return phase_ == Phase::Trial || phase_ == Phase::Kept; }
+    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
+    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
+    void Allow(bool may_begin) { may_begin_ = may_begin; }
+    bool HeldBack() const { return held_back_; }
     const char* Why() const { return why_; }
     unsigned Onsets() const { return gone_; }
     unsigned Returns() const { return back_; }
@@ -109,6 +113,7 @@ public:
     bool Observe(const DropoutPair& pair, Sample before, Sample now, bool same_picture)
     {
         ++pairs_;
+        held_back_ = false;
         const Phase was = phase_;
         // Most of the picture turning black at once is the game's doing.
         const bool event = same_picture && pair.Any() && (pair.gone + pair.back) * 2 <= pair.cells && (!black_normal_ || OneSided(pair));
@@ -117,7 +122,8 @@ public:
             Forget();
             if (event) Note(pair, before, now);
             if (same_picture) { watch_black_ = watch_black_ * .9f + .1f * float(pair.black); }
-            if (gone_ >= 3 && back_ >= 2) {
+            if (gone_ >= 3 && back_ >= 2 && !may_begin_) held_back_ = true;
+            else if (gone_ >= 3 && back_ >= 2) {
                 trial_started_ = pairs_;
                 trial_pairs_ = trial_events_ = challenges_ = 0;
                 trial_black_sum_ = 0; trial_black_n_ = 0;
@@ -201,6 +207,7 @@ private:
     }
 
     Phase phase_ = Phase::Watch;
+    bool may_begin_ = true, held_back_ = false;
     const char* why_ = "watching";
     uint64_t pairs_ = 0, first_event_ = 0, retry_at_ = 0, trial_started_ = 0, recurred_at_ = 0, kept_at_ = 0;
     unsigned gone_ = 0, back_ = 0, recurred_ = 0, rule_outs_ = 0;
@@ -238,6 +245,10 @@ public:
     bool OverlaysOn() const { return phase_ == Phase::On || phase_ == Phase::RuledOut; }
     // The dropout watch looks only while this one is not trying its own answer.
     bool Busy() const { return phase_ == Phase::TrialOff; }
+    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
+    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
+    void Allow(bool may_begin) { may_begin_ = may_begin; }
+    bool HeldBack() const { return held_back_; }
     const char* Why() const { return why_; }
     const char* Name() const
     {
@@ -249,6 +260,7 @@ public:
     bool Observe(const DropoutPair& pair, bool same_picture, bool overlays_moved)
     {
         ++pairs_;
+        held_back_ = false;
         const Phase was = phase_;
         const bool event = same_picture && pair.Any() && (pair.gone + pair.back) * 2 <= pair.cells && (!black_normal_ || OneSided(pair));
         switch (phase_) {
@@ -262,12 +274,14 @@ public:
             // Persistent black while overlays are moved: an exact reader displaced off its layer can stay black on
             // every sample, so no onset or return ever shows (2026-11-26). Tried once a scene, briefly.
             if (same_picture && overlays_moved) { black_sum_ += pair.black; ++black_n_; }
-            if (gone_ >= 3 && back_ >= 2) {
+            if (!may_begin_) {
+                held_back_ = (gone_ >= 3 && back_ >= 2) || ByBlackNow();
+            } else if (gone_ >= 3 && back_ >= 2) {
                 trial_pairs_ = trial_events_ = 0;
                 trial_black_sum_ = trial_black_n_ = 0;
                 by_black_ = false;
                 Set(Phase::TrialOff, "surfaces drop to black on particular samples with the overlays moved: trying them on the game's grid");
-            } else if (!probed_ && !black_normal_ && black_n_ >= kTrialLeast && float(black_sum_) / float(black_n_) >= float(DropoutWatch::kBlackCells)) {
+            } else if (ByBlackNow()) {
                 probed_ = true;
                 baseline_black_ = float(black_sum_) / float(black_n_);
                 trial_pairs_ = trial_events_ = 0;
@@ -307,6 +321,10 @@ public:
 
 private:
     void Set(Phase p, const char* why) { phase_ = p; why_ = why; }
+    bool ByBlackNow() const
+    {
+        return !probed_ && !black_normal_ && black_n_ >= kTrialLeast && float(black_sum_) / float(black_n_) >= float(DropoutWatch::kBlackCells);
+    }
     // A trial's answer (Off or RuledOut), and how long until the scene is looked at again.
     void Answer(Phase p, const char* why)
     {
@@ -318,6 +336,7 @@ private:
         Set(p, why);
     }
     Phase phase_ = Phase::On;
+    bool may_begin_ = true, held_back_ = false;
     const char* why_ = "overlays on the frame's sample (scene content drawn without the depth test)";
     uint64_t pairs_ = 0, first_ = 0, retry_at_ = 0;
     unsigned gone_ = 0, back_ = 0, trial_pairs_ = 0, trial_events_ = 0;
