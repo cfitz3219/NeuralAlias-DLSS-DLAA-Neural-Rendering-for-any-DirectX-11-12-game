@@ -855,9 +855,9 @@ static void WorldPresent(Automatic& a) {
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
         static uint32_t told=~0u;
-        const bool small=can_check&&a.check.Steady(),looking=a.check.Looking();
-        const uint32_t now_state=(small?1u:0u)|(looking?2u:0u);
-        if(now_state!=told){told=now_state;na::referee_ledger::State(na::referee::Control::WorldRoute,true,small?1u:0u,looking);}
+        const bool drawn_small=can_check&&a.check.Steady(),looking=a.check.Looking();
+        const uint32_t now_state=(drawn_small?1u:0u)|(looking?2u:0u);
+        if(now_state!=told){told=now_state;na::referee_ledger::State(na::referee::Control::WorldRoute,true,drawn_small?1u:0u,looking);}
     }
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);
