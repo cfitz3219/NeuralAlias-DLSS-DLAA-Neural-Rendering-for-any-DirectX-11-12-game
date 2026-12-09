@@ -28,6 +28,7 @@
 #include "game_vert_spv.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -55,6 +56,14 @@
 namespace {
 
 int g_failed = 0;
+std::atomic<unsigned> g_validation_errors{0};
+VkDebugUtilsMessengerEXT g_messenger = VK_NULL_HANDLE;
+VKAPI_ATTR VkBool32 VKAPI_CALL ValidationError(VkDebugUtilsMessageSeverityFlagBitsEXT, VkDebugUtilsMessageTypeFlagsEXT,
+                                                const VkDebugUtilsMessengerCallbackDataEXT* message, void*) {
+    ++g_validation_errors;
+    std::fprintf(stderr,"Khronos error: %s\n",message->pMessage);
+    return VK_FALSE;
+}
 void expect(bool ok, const char* what)
 {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
@@ -356,7 +365,7 @@ VkPipeline MakePipeline(Game& g, VkRenderPass rp, bool depth, bool color, VkForm
     dy.dynamicStateCount = 2;
     dy.pDynamicStates = dyn;
     VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    ci.stageCount = 2;
+    ci.stageCount = color ? 2u : 1u;
     ci.pStages = st;
     ci.pVertexInputState = &vi;
     ci.pInputAssemblyState = &ia;
@@ -496,7 +505,12 @@ void CloseGame(Game& g)
     }
     vkDestroyDevice(d, nullptr);
     vkDestroySurfaceKHR(g.v.inst, g.v.surface, nullptr);
+    if (g_messenger) {
+        reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.v.inst,"vkDestroyDebugUtilsMessengerEXT"))(g.v.inst,g_messenger,nullptr);
+        g_messenger=VK_NULL_HANDLE;
+    }
     vkDestroyInstance(g.v.inst, nullptr);
+    if (const auto count=g_validation_errors.load()) { g_failed+=int(count); std::printf("FAIL: %u Khronos validation errors\n",count); }
 #if defined(_WIN32)
     DestroyWindow(g.v.window);
 #endif
@@ -613,7 +627,7 @@ bool Init(Game& g)
     const char* layers[] = {"VK_LAYER_NEURALALIAS_host", "VK_LAYER_KHRONOS_validation"};
     const char* val = std::getenv("NA_VK_TEST_VALIDATION");
     const uint32_t layer_count = val && *val == '1' ? 2 : 1;
-    const char* iext[] = {VK_KHR_SURFACE_EXTENSION_NAME,
+    std::vector<const char*> iext = {VK_KHR_SURFACE_EXTENSION_NAME,
 #if defined(_WIN32)
         VK_KHR_WIN32_SURFACE_EXTENSION_NAME, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME};
 #else
@@ -626,12 +640,26 @@ bool Init(Game& g)
     ici.pApplicationInfo = &app;
     ici.enabledLayerCount = layer_count;
     ici.ppEnabledLayerNames = layers;
-    ici.enabledExtensionCount = g_hdr ? 3 : 2;
-    ici.ppEnabledExtensionNames = iext;
+    if (!g_hdr) iext.pop_back();
+    VkDebugUtilsMessengerCreateInfoEXT debug{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    if (layer_count==2) {
+        SetEnv("VK_LAYER_VALIDATE_SYNC","1");
+        debug.messageSeverity=VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        debug.messageType=VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        debug.pfnUserCallback=ValidationError;
+        iext.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        ici.pNext=&debug;
+    }
+    ici.enabledExtensionCount = static_cast<uint32_t>(iext.size());
+    ici.ppEnabledExtensionNames = iext.data();
     const VkResult r = vkCreateInstance(&ici, nullptr, &g.v.inst);
     if (r != VK_SUCCESS) {
         std::printf("SKIP: no Vulkan instance with the layer and a headless surface (%d)\n", static_cast<int>(r));
         return false;
+    }
+    if (layer_count==2) {
+        auto create=reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g.v.inst,"vkCreateDebugUtilsMessengerEXT"));
+        if (!create || create(g.v.inst,&debug,nullptr,&g_messenger)!=VK_SUCCESS) { ++g_failed; return false; }
     }
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(g.v.inst, &n, nullptr);
@@ -1048,6 +1076,11 @@ void Frame(Game& g)
                      VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
         ImageBarrier(g.cb, g.color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferMemoryBarrier again{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        again.srcAccessMask=again.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;
+        again.srcQueueFamilyIndex=again.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        again.buffer=g.tone_rb.buf; again.size=VK_WHOLE_SIZE;
+        vkCmdPipelineBarrier(g.cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,1,&again,0,nullptr);
         vkCmdCopyImageToBuffer(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.tone_rb.buf, 1, &bc);
     }
     if (g_cuts) vkCmdCopyImageToBuffer(g.cb, g.color.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.refr2_rb.buf, 1, &bc); // a later read
@@ -1078,6 +1111,7 @@ void Frame(Game& g)
     rb.pClearValues = &hc;
     vkCmdBeginRenderPass(g.cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.pipe_hud);
+    Viewport(g, g.w, g.h); // state is undefined after secondary command buffers
     const float warm[4] = {0.80f, 0.42f, 0.16f, 1.f};
     const float sky[4] = {static_cast<float>(g.h), 0.f, 0.f, 3.f};
     if (g_present_scene) {
@@ -1384,14 +1418,15 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
             expect(saved.str().find("reflex=" + std::to_string(mode)) != std::string::npos, "Reflex mode is saved on a capable device");
         }
     }
-    Click(g, Where("#dmseg", 3));
+    expect(Where("#dmseg", 2).grey && Where("#dmseg", 3).grey, "L and M are unavailable after Vulkan validation");
+    Click(g, Where("#dmseg", 4));
     Settle(g);
     {
         std::ifstream cf(work + "/choices-menu.ini");
         std::stringstream cs;
         cs << cf.rdbuf();
         std::printf("menu: saved choices:\n%s", cs.str().c_str());
-        expect(cs.str().find("dlss_model=1") != std::string::npos, "picking a DLSS model saves it");
+        expect(cs.str().find("dlss_model=11\n") != std::string::npos, "picking a DLSS model saves it");
     }
     Click(g, Where("#dmseg", 1));
     Settle(g);
@@ -1695,16 +1730,18 @@ int main(int argc, char** argv)
     SetEnv("DISABLE_NEURALALIAS_VK", "1"); // applies only to the installed implicit layer
     g_parity = mode == "sharpen";
     g_hdr = mode == "hdr";
-    g_present_scene = mode == "ngx" || mode == "reject" || g_hdr;
+    const bool ngx = mode == "ngx" || mode == "ngx-j" || mode == "ngx-k" || mode == "ngx-l" || mode == "ngx-m";
+    g_present_scene = ngx || mode == "reject" || g_hdr;
     g_flip = mode == "flip";
     g_cuts = mode == "cuts";
     g_dynamic = mode == "dynamic" || mode == "fold";                        // motion, drawn D3D-style with a flipped viewport
     const bool motion = mode == "motion" || g_flip; // copy_test=3: the tonemap read shows the motion vectors
-    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels" || mode == "fold" || mode == "ngx" || mode == "reject";
+    const bool jitter = mode == "jitter" || motion || g_cuts || mode == "menu" || mode == "levels" || mode == "fold" || ngx || mode == "reject";
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
-        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (mode == "ngx" ? 0 : mode == "reject" ? 4 : motion ? 3 : 2) << "\nlog=" << log << "\n";
+        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (ngx ? 0 : mode == "reject" ? 4 : motion ? 3 : 2) << "\nlog=" << log << "\n";
+        if (ngx && mode.size() == 5) f << "preset=" << (mode.back()=='j' ? 10 : mode.back()=='k' ? 11 : mode.back()=='l' ? 12 : 13) << "\n";
         if (mode == "fold") f << "fold_without_rate=1\n"; // the CPU driver cannot shade in blocks; everything else of the method runs
     }
     {
@@ -1732,7 +1769,7 @@ int main(int argc, char** argv)
     g_squares = mode == "menu" || g_parity;
     if (mode == "levels" || mode == "fold" || g_present_scene || g_parity) { g.w = 1280; g.h = 720; }
     else if (g_menu) { g.w = 2580; g.h = 1080; } // the shape of a 3440x1440 screen, at the 1080 lines the menu was designed on
-    if (!Init(g)) return 77;
+    if (!Init(g)) return g_failed || g_validation_errors.load() || (std::getenv("NA_VK_TEST_VALIDATION") && *std::getenv("NA_VK_TEST_VALIDATION")=='1') ? 1 : 77;
 #if defined(_WIN32)
     HMODULE m = GetModuleHandleA("NeuralAliasVulkan.dll");
     wchar_t loaded[32768]{};
@@ -1808,11 +1845,12 @@ int main(int argc, char** argv)
         if (mode == "ngx") {
             Click(g, Where(".more", 0)); Settle(g, 20);
             const int models[]{255,12,13,11,10};
-            for (int i : {1,2,3,4,0}) {
+            expect(Where("#dmseg",2).grey && Where("#dmseg",3).grey,"L and M are visibly unavailable");
+            for (int i : {3,1,2,4,0}) {
                 const auto before = Stats(); Click(g, Where("#dmseg",i+1)); Settle(g, 22);
                 std::ifstream choices(work+"/choices-ngx.ini"); std::stringstream saved; saved << choices.rdbuf();
                 const auto after=Stats();
-                expect(saved.str().find("dlss_model="+std::to_string(models[i])+"\n") != std::string::npos && after.delivered>before.delivered && after.failed==before.failed,"selected model persists and real NVIDIA evaluation continues");
+                expect(saved.str().find("dlss_model="+std::to_string(i==1 || i==2 ? 11 : models[i])+"\n") != std::string::npos && after.delivered>before.delivered && after.failed==before.failed,"selected model persists and real NVIDIA evaluation continues");
             }
         }
         g_menu_test(0, 0, 0, nullptr, 0); CloseGame(g);

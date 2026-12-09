@@ -32,7 +32,7 @@ struct Services {
     void (*fill)(na::glass::Snapshot& snapshot) = nullptr; // Reflex, LOD Bias and the Debug menu's rows
     void (*set_reflex)(int mode) = nullptr;  // 0 Off, 1 On, 2 On + Boost
     int (*debug)(int id) = nullptr;          // a Debug menu button; 1: take the menu out of view
-    int (*dlss_model)() = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
+    int (*dlss_model)() = nullptr;           // 255 Automatic, 11 K, 10 J
     void (*set_dlss_model)(int model) = nullptr;
     bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
     void (*set_jitter_r2)(bool r2) = nullptr;

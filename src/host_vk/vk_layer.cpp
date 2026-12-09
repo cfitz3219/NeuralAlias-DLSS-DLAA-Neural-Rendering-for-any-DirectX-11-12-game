@@ -38,6 +38,7 @@
 #include "host_dx12/overlay/glass/glass_model.hpp"
 #include "host_vk/menu/vk_menu.hpp"
 #include "host_vk/vk_capture_writer.hpp"
+#include "host_vk/vk_model_policy.hpp"
 #include "host_vk/vk_dlss.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -163,7 +164,7 @@ struct Config {
     bool jitter = false;        // inject sub-pixel camera jitter (and mip bias)
     float mip_bias = -1.f;      // added to new mip-mapped samplers when jitter is on
     uint32_t jitter_phases = 16; // DLAA: a 16-sample cycle
-    uint32_t preset = 255;      // Automatic: L at DLAA/Quality, M at Balanced/Performance
+    uint32_t preset = 255;      // Automatic uses the qualified K preset.
     uint32_t copy_test = 0;     // 1: copy instead of DLSS; tests: 2 swaps red and blue, 3 shows the motion vectors
     bool fold_without_rate = false; // tests only: the shaders method runs on a driver that cannot shade in blocks (nothing is saved)
     std::filesystem::path log_path;
@@ -265,7 +266,7 @@ void Log(const char* fmt, ...)
 // installer wrote), and read back when the game starts.
 std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
-std::atomic<uint32_t> g_dlss_model{255}; // DLSS Model: 255 Automatic, 12 L, 13 M, 11 K, 10 J (as DX: j2_preset)
+std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
 std::atomic<int> g_reflex{1};            // NVIDIA Reflex: 0 Off, 1 On (default, as DX), 2 On + Boost
 std::atomic<int> g_lod_total_x100{0};    // LOD Bias in force, as a total, in hundredths below zero (158 = -1.58)
@@ -314,11 +315,11 @@ constexpr const char* LevelName(uint32_t level) { return level == 1 ? "Quality" 
 // -2.25: settings.hpp LevelLodBiasX100) until a number is picked in the menu; a new level takes it back.
 void LodRefresh(bool settle = false);
 
-// "Automatic" is L for DLAA and Quality, M below (DX: na::j2::PresetFor).
-uint32_t DlssPresetNow(uint32_t level = 0)
+// Vulkan deliberately differs from DX for L and M. See VULKAN-PR255-AUDIT.md.
+uint32_t DlssPresetNow()
 {
     const uint32_t m = g_dlss_model.load(std::memory_order_relaxed);
-    return m >= 10 && m <= 13 ? m : (level == 2 || level == 3) ? 13u : 12u;
+    return na::vk::EffectiveModel(m);
 }
 // `settle` (once per shown picture): a new total takes force once it has held for 8 pictures, so a
 // slider being dragged does not remake the game's samplers at every step.
@@ -353,7 +354,7 @@ std::filesystem::path ChoicesPath()
 }
 void LoadChoices()
 {
-    g_dlss_model.store(Cfg().preset);
+    g_dlss_model.store(na::vk::SavedModel(Cfg().preset));
     const std::filesystem::path path = ChoicesPath();
     std::ifstream in(path);
     if (!in) {
@@ -368,7 +369,7 @@ void LoadChoices()
         const std::string k = Trim(line.substr(0, eq));
         const int v = std::atoi(line.c_str() + eq + 1);
         if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
-        else if (k == "dlss_model") g_dlss_model.store(v >= 10 && v <= 13 ? static_cast<uint32_t>(v) : 255u);
+        else if (k == "dlss_model") g_dlss_model.store(na::vk::SavedModel(v));
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
         else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
         else if (k == "lod_pick_x100") g_lod_pick_x100.store(std::clamp(v, 0, 300));
@@ -645,6 +646,7 @@ struct DeviceData {
     VkPhysicalDeviceMemoryProperties mem{};
     VkPhysicalDeviceProperties props{};
     // Shading in blocks (VK_KHR_fragment_shading_rate, the rate set per pipeline): on for this device, or why not.
+    bool ngx_features = false;
     bool fsr = false;
     const char* fsr_why = "this graphics card's driver cannot shade in blocks";
     std::unique_ptr<Host> host;
@@ -1593,7 +1595,7 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
         h.SetReason("The scene colour's format cannot be written back by a blit on this GPU.");
         return false;
     }
-    const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkImageUsageFlags made = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (fold && !MakeImage(dd, rw, rh, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, &h.fold_depth)) {
         FreeSizedResources(h);
         h.SetReason("Could not create the kept-depth picture for this size.");
@@ -1630,7 +1632,7 @@ bool EnsureSizedResources(Host& h, uint32_t rw, uint32_t rh, uint32_t w, uint32_
     h.res_color_format = color_format;
     h.res_fold = fold;
     h.resources_ok = true;
-    Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F", rw, rh, w, hgt, static_cast<int>(color_format));
+    Log("resources: DLSS is given %ux%u and makes %ux%u, colour format %d, motion RG32F, output RGBA16F (image handles in/motion/out %llx/%llx/%llx)", rw, rh, w, hgt, static_cast<int>(color_format), (unsigned long long)H(h.input.image), (unsigned long long)H(h.motion.image), (unsigned long long)H(h.output.image));
     return true;
 }
 
@@ -1800,7 +1802,7 @@ void CaptureDlaa(Host& h, CbState& cs, uint32_t rw, uint32_t rh, uint32_t w, uin
     std::snprintf(name, sizeof name, "dlaa-%03u", ++g_capture.dlaa_recorded);
     c.stem = g_capture.dir / name;
     std::snprintf(meta, sizeof meta, "frame %llu, level %s (%ux%u to %ux%u), jitter %.4f %.4f pixels, sharpening %u, DLSS preset %u",
-                  static_cast<unsigned long long>(h.frame + 1), LevelName(level), rw, rh, w, hh, jx, jy, sharpness, DlssPresetNow(level));
+                  static_cast<unsigned long long>(h.frame + 1), LevelName(level), rw, rh, w, hh, jx, jy, sharpness, DlssPresetNow());
     c.meta = meta;
     h.captured.push_back(std::move(c));
     --g_capture.dlaa_left;
@@ -1959,6 +1961,7 @@ void TryInitDlss(Host& h)
     if (h.dlss_tried || Cfg().copy_test) return;
     h.dlss_tried = true;
     DeviceData& dd = *h.dev;
+    if (!dd.ngx_features) { h.SetReason("DLSS needs buffer device addresses and shader storage writes on this device."); Log("dlss: %s", h.stats.reason); return; }
     const std::filesystem::path data = StateDir() / "ngx";
     std::error_code ec;
     std::filesystem::create_directories(data, ec);
@@ -2195,14 +2198,14 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
         rec.output_h = hh;
         rec.mode = static_cast<uint32_t>(level == 1 ? na::bridge::Mode::Quality : level == 3 ? na::bridge::Mode::Balanced
                                          : level == 2 ? na::bridge::Mode::Performance : na::bridge::Mode::DLAA);
-        rec.preset = DlssPresetNow(level);
+        rec.preset = DlssPresetNow();
         if (h.last_rw != rw) { // another size: DLSS starts over (DX: a level change begins a new history)
             if (h.last_rw) Log("dlss: the picture it is given is now %ux%u (%s); a new history starts on this frame", rw, rh, LevelName(level));
             h.last_rw = rw;
             h.reset_pending = true;
         }
         if (h.preset_used != rec.preset) { // a new model starts without the old one's history
-            if (h.preset_used) Log("dlss: model changed to preset %u; DLSS is made again with it on this frame, no restart", rec.preset);
+            Log("dlss: effective Vulkan model %u (%s)", rec.preset, h.preset_used ? "model change" : "first evaluation");
             h.preset_used = rec.preset;
             h.reset_pending = true;
         }
@@ -5837,7 +5840,16 @@ VKAPI_ATTR void VKAPI_CALL CmdExecuteCommands_h(VkCommandBuffer cb, uint32_t n, 
     CbState* cs = Cb(cb);
     if (cs && !cs->in_pass) ResolveReads(*cs, kUserSecondary, 0, 0);
     if (cs && !cs->in_pass) WorldInterrupt(*cs);
-    if (cs) cs->block_rate = 0xFF; // what the lists run here leave set is not known: the next draw sets the rate again
+    if (cs) { // Vulkan invalidates primary binding and dynamic state at ExecuteCommands.
+        cs->block_rate = 0xFF;
+        cs->vp_n = cs->sc_n = 0;
+        cs->vp_ours = cs->vp_stale = cs->sc_ours = cs->sc_stale = false;
+        cs->gfx_pipe = cs->comp_pipe = VK_NULL_HANDLE;
+        for (auto& b : cs->gfx_sets) b = {};
+        for (auto& b : cs->comp_sets) b = {};
+        for (auto& ids : cs->gfx_ubo_ids) ids.clear();
+        cs->pushes.clear(); cs->last_push.clear(); cs->push_id = 0;
+    }
     if (cs)
         for (uint32_t i = 0; i < n; ++i) {
             RecEvent e;
@@ -5942,7 +5954,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance_h(const VkInstanceCreateInfo* ci, 
     if (!create) return VK_ERROR_INITIALIZATION_FAILED;
 
     const bool active = Cfg().enabled;
-    std::vector<const char*> exts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    std::vector<const char*> exts;
+    if (ci->enabledExtensionCount) exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
     std::vector<std::string> want_i, want_d;
     if (active) na::vk::VkDlss::RequiredExtensions(&want_i, &want_d);
     std::vector<std::string> keep;
@@ -6160,7 +6173,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst->instance, "vkCreateDevice"));
     if (!create) return VK_ERROR_INITIALIZATION_FAILED;
 
-    std::vector<const char*> exts(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    std::vector<const char*> exts;
+    if (ci->enabledExtensionCount) exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
     std::vector<std::string> want_i, want_d, keep;
     if (inst->active) na::vk::VkDlss::RequiredExtensions(&want_i, &want_d);
     if (!want_d.empty() && inst->EnumerateDeviceExtensionProperties) {
@@ -6230,6 +6244,57 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         c.pNext = &fsr_feature;
     }
 
+    // NGX obtains buffer addresses and emits unformatted storage writes even for a 1.1 game.
+    // Keep feature structures supplied by the application intact. Disable NGX if it
+    // cannot be used with that contract, and let the original device creation succeed.
+    bool ngx_features = false;
+    VkPhysicalDeviceBufferDeviceAddressFeatures address{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES};
+    VkPhysicalDeviceBufferDeviceAddressFeaturesEXT address_ext{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT};
+    if (inst->active && !Cfg().copy_test && na::vk::VkDlss::BuiltWithDlss()) {
+        uint32_t count=0;
+        std::vector<VkExtensionProperties> have;
+        if (inst->EnumerateDeviceExtensionProperties && inst->EnumerateDeviceExtensionProperties(phys,nullptr,&count,nullptr)==VK_SUCCESS) {
+            have.resize(count);
+            if (inst->EnumerateDeviceExtensionProperties(phys,nullptr,&count,have.data())==VK_SUCCESS) have.resize(count); else have.clear();
+        }
+        const auto listed = [&](const char* name) { return std::any_of(exts.begin(),exts.end(),[&](const char* e){return !std::strcmp(e,name);}); };
+        const auto has = [&](const char* name) { return std::any_of(have.begin(),have.end(),[&](const auto& e){return !std::strcmp(e.extensionName,name);}); };
+        const VkBool32* game_address=nullptr;
+        const VkPhysicalDeviceFeatures* core=ci->pEnabledFeatures;
+        for (auto* p=static_cast<const VkBaseInStructure*>(ci->pNext); p; p=p->pNext) {
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) game_address=&reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES) game_address=&reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeatures*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT) game_address=&reinterpret_cast<const VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*>(p)->bufferDeviceAddress;
+            if (p->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) core=&reinterpret_cast<const VkPhysicalDeviceFeatures2*>(p)->features;
+        }
+        bool writes = core && core->shaderStorageImageWriteWithoutFormat;
+        if (has("VK_KHR_format_feature_flags2")) {
+            if (!listed("VK_KHR_format_feature_flags2")) exts.push_back("VK_KHR_format_feature_flags2");
+            writes=true;
+        }
+        bool enabled = game_address && *game_address;
+        if (!game_address && writes) {
+            const bool use_ext=listed(VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            const char* name=use_ext ? VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME : VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
+            auto query=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance,"vkGetPhysicalDeviceFeatures2"));
+            if (!query) query=reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst->instance,"vkGetPhysicalDeviceFeatures2KHR"));
+            if (query && has(name)) {
+                VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                supported.pNext=use_ext ? static_cast<void*>(&address_ext) : static_cast<void*>(&address);
+                query(phys,&supported);
+                enabled=use_ext ? address_ext.bufferDeviceAddress : address.bufferDeviceAddress;
+                if (enabled) {
+                    if (!listed(name)) exts.push_back(name);
+                    if (use_ext) { address_ext={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT}; address_ext.bufferDeviceAddress=VK_TRUE; address_ext.pNext=const_cast<void*>(c.pNext); c.pNext=&address_ext; }
+                    else { address={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES}; address.bufferDeviceAddress=VK_TRUE; address.pNext=const_cast<void*>(c.pNext); c.pNext=&address; }
+                }
+            }
+        }
+        ngx_features=writes && enabled;
+        c.enabledExtensionCount=static_cast<uint32_t>(exts.size());
+        c.ppEnabledExtensionNames=exts.data();
+    }
+
     // NVIDIA Reflex: the driver's low-latency extension, and the timeline semaphores its wait signals.
     // Tried first with them; if the device cannot be made that way it is made without, and Reflex is
     // greyed out with the reason. A game that asks for the extension itself is left exactly as it asked.
@@ -6257,9 +6322,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
         if (listed(VK_NV_LOW_LATENCY_2_EXTENSION_NAME)) {
             reflex_ext = reflex_by_game = true;
             reflex_timeline = game_timeline && *game_timeline;
-        } else if ((!game_timeline || *game_timeline) && has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+        } else if ((!game_timeline || *game_timeline) && listed(VK_KHR_SWAPCHAIN_EXTENSION_NAME) && (listed("VK_KHR_present_id2") || has(VK_KHR_PRESENT_ID_EXTENSION_NAME)) &&
+                   has(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
             std::vector<const char*> with = exts;
             with.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+            if (!listed(VK_KHR_PRESENT_ID_EXTENSION_NAME) && !listed("VK_KHR_present_id2")) with.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
             if (!listed(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) with.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo cr = c;
             cr.enabledExtensionCount = static_cast<uint32_t>(with.size());
@@ -6276,7 +6343,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     }
 #endif
     if (!made) r = create(phys, &c, a, out);
-    if (r != VK_SUCCESS && (!keep.empty() || fsr_added)) {
+    if (r != VK_SUCCESS && (!keep.empty() || fsr_added || c.pNext != ci->pNext || c.enabledExtensionCount != ci->enabledExtensionCount)) {
+        ngx_features = false;
         keep.clear();
         if (fsr_added) fsr_why = "the device could not be made with shading in blocks switched on";
         fsr_added = false;
@@ -6289,6 +6357,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
     dd->phys = phys;
     dd->inst = inst;
     dd->gdpa = gdpa;
+    dd->ngx_features = ngx_features;
     dd->fsr = fsr_added || fsr_game;
     dd->fsr_why = fsr_why;
     dd->reflex.extension = reflex_ext;
@@ -6370,7 +6439,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
             Log("menu: NVIDIA Reflex set to %s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
         };
         sv.dlss_model = [] { return static_cast<int>(g_dlss_model.load(std::memory_order_relaxed)); };
-        sv.set_dlss_model = [](int model) { g_dlss_model.store(model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : 255u, std::memory_order_relaxed); };
+        sv.set_dlss_model = [](int model) { if (na::vk::ModelOffered(model)) g_dlss_model.store(model, std::memory_order_relaxed); };
         sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };
         sv.set_jitter_r2 = [](bool r2) { g_jitter_r2.store(r2 ? 1u : 0u, std::memory_order_relaxed); };
         sv.set_level = [](int index) { MenuSetLevel(index); };

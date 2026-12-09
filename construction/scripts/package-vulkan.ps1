@@ -114,6 +114,7 @@ against DLAA, and does the picture stay whole (no flicker, no missing parts)?
    summary in Documents\NA-vulkan-results-<time>.
 5. Run 01-UNINSTALL-$tag-Vulkan.cmd to put everything back.
 
-How to confirm the build: the INSTALL window and summary.txt both name $Commit.
+The INSTALL window identifies package $Commit. RESULTS uses this installation's time and executable-specific config path when collecting logs.
+Frame generation is disabled. Vulkan's DLSS Auto uses K. J is also available. Models L and M are unavailable after Vulkan validation.
 "@ | Set-Content -LiteralPath (Join-Path $Out 'READ-ME-FIRST.txt') -Encoding ASCII
 Write-Host "Package ready: $Out"

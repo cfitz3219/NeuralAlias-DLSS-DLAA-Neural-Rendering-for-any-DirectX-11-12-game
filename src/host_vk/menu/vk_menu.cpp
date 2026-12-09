@@ -1,4 +1,5 @@
 #include "vk_menu.hpp"
+#include "host_vk/vk_model_policy.hpp"
 
 #include "host_vk/vk_capture_writer.hpp"
 
@@ -447,6 +448,17 @@ void GreySegment(Rml::ElementDocument* d, const char* id)
 // rows the document makes and removes by itself come back without the classes.
 void GreyOut(Rml::ElementDocument* d)
 {
+    if (auto* seg = d->GetElementById("dmseg")) {
+        for (int i=0; i<seg->GetNumChildren(); ++i) {
+            auto* e=seg->GetChild(i);
+            const auto click=e->GetAttribute<Rml::String>("data-event-click", "");
+            if (click=="set_dlss_model(12)" || click=="set_dlss_model(13)") SetGrey(e);
+        }
+        auto* label=seg->GetParentNode()->GetFirstChild();
+        if (label && !label->IsClassSet("vk-model-explained")) {
+            label->SetInnerRML("DLSS Model (Auto uses K)"); label->SetClass("vk-model-explained",true);
+        }
+    }
     GreySegment(d, "fmseg"); // Frame Gen Model
     GreySegment(d, "nmseg"); // Neural Rendering model
     Rml::ElementList found;
@@ -513,10 +525,11 @@ void ActCommit()
 void ActDlssModel(int model)
 {
     State& s = S();
-    const int v = model >= 10 && model <= 13 ? model : 255;
+    if (!na::vk::ModelOffered(model)) return;
+    const int v = model;
     if (s.snapshot.dlss_model_offered && s.services.set_dlss_model) s.services.set_dlss_model(v);
     if (s.services.save) s.services.save();
-    Say(s, "menu: DLSS Model set to %s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (L for DLAA)");
+    Say(s, "menu: DLSS Model set to %s", v == 11 ? "K" : v == 10 ? "J" : "Automatic (K)");
 }
 void ActReflex(int mode)
 {
