@@ -224,6 +224,21 @@ float4 ps_world_mrt_consumer(LitVertex v) : SV_Target {
     return (abs(material.z - .75) < .02 && tag_mrt.Load(p) == 0x12345678u)
         ? scene : float4(1, 0, 0, 1);
 }
+// The second set of companion outputs (world/second-companion-set): the later half of the world writes
+// its material into another picture. The reader needs both pictures whole.
+Texture2D<float4> material2_mrt : register(t10);
+float4 ps_world_mrt_consumer2(LitVertex v) : SV_Target {
+    uint w, h;
+    scaled_scene.GetDimensions(w, h);
+    int3 p = int3(uint2(v.surface * float2(w, h)), 0);
+    float4 scene = scaled_scene.Load(p);
+    if (any(abs(v.surface - .5) > float2(.28,.16))) return scene;
+    float4 first = material_mrt.Load(p), second = material2_mrt.Load(p);
+    // Exactly empty is what a companion picture that was never brought back holds: said apart in blue.
+    if (!any(second)) return float4(0, 0, 1, 1);
+    return (abs(first.z - .75) < .02 && abs(second.z - .75) < .02 && tag_mrt.Load(p) == 0x12345678u)
+        ? scene : float4(1, 0, 0, 1);
+}
 // Reads a full-size picture of the frame at 0..1 of its own size; its pixel position is used for a faint
 // dither only. Given the corner copy it reads the wrong place.
 float4 ps_world_surface_read(LitVertex v) : SV_Target {
@@ -352,6 +367,9 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 
 struct Game {
     bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    bool world_mrt_second_set = false; // draws 20..39 write their material into world_material2 (targets set again mid-run)
+    ComPtr<ID3D11RenderTargetView> world_material2;
+    ComPtr<ID3D11DepthStencilState> world_second_depth;
     bool referee_switches = false;
     ComPtr<ID3D11Query> prefix_visibility;
     ComPtr<ID3D11RenderTargetView> world_material, world_tag;
@@ -664,6 +682,7 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         constexpr float empty[4]{};
         c->ClearRenderTargetView(g.world_material.Get(), empty);
         c->ClearRenderTargetView(g.world_tag.Get(), empty);
+        if (g.world_material2) c->ClearRenderTargetView(g.world_material2.Get(), empty);
     }
     c->ClearDepthStencilView(g.dsv.Get(), g.shader_depth ? D3D11_CLEAR_DEPTH : D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
     Viewport(c, g.w, g.h);
@@ -721,6 +740,13 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
             mrt[0] = nullptr;
             c->OMSetRenderTargets(4, mrt, g.dsv.Get());
         }
+        if (g.world_mrt_second_set && i == 20) {
+            // Another set of companion pictures in the same run of world draws, with nothing between the
+            // two sets but the binding itself. The depth test is off so these draws land on the first set's.
+            mrt[1] = g.world_material2.Get();
+            c->OMSetRenderTargets(4, mrt, g.dsv.Get());
+            c->OMSetDepthStencilState(g.world_second_depth.Get(), 0);
+        }
         SetObject(c, g, i);
         if (replay_mesh && i == 39) {
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -729,6 +755,7 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
         } else c->Draw(4, 0);
         if (visibility) c->End(g.prefix_visibility.Get());
     }
+    if (g.world_mrt_second_set) c->OMSetDepthStencilState(nullptr, 0);
     if (g.side_view && g.ps_side) { // the side-view fixture: one draw over the whole picture, colour and depth
         D3D11_MAPPED_SUBRESOURCE m{};
         if (SUCCEEDED(c->Map(g.obj_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -1495,8 +1522,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         strip_desc.Height = 64;
         if (FAILED(game.device->CreateTexture2D(&strip_desc, nullptr, &color_strip))) return 1;
     }
-    ComPtr<ID3D11ShaderResourceView> mrt_reads[2];
-    ComPtr<ID3D11PixelShader> mrt_consumer;
+    ComPtr<ID3D11ShaderResourceView> mrt_reads[3];
+    ComPtr<ID3D11PixelShader> mrt_consumer, mrt_consumer_one_set, mrt_consumer_two_sets;
     if (game.world_mrt) {
         D3D11_TEXTURE2D_DESC ext{};
         game.color->GetDesc(&ext);
@@ -1512,6 +1539,18 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         const auto code = Compile("ps_world_mrt_consumer", "ps_5_0");
         if (!code || FAILED(game.device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr,
                                                            &mrt_consumer))) return 1;
+        mrt_consumer_one_set = mrt_consumer;
+        ComPtr<ID3D11Texture2D> second;
+        ext.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D11_DEPTH_STENCIL_DESC always{};
+        always.DepthEnable = TRUE; always.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; always.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        const auto code2 = Compile("ps_world_mrt_consumer2", "ps_5_0");
+        if (!code2 || FAILED(game.device->CreateTexture2D(&ext, nullptr, &second)) ||
+            FAILED(game.device->CreateRenderTargetView(second.Get(), nullptr, &game.world_material2)) ||
+            FAILED(game.device->CreateShaderResourceView(second.Get(), nullptr, &mrt_reads[2])) ||
+            FAILED(game.device->CreateDepthStencilState(&always, &game.world_second_depth)) ||
+            FAILED(game.device->CreatePixelShader(code2->GetBufferPointer(), code2->GetBufferSize(), nullptr,
+                                                  &mrt_consumer_two_sets))) return 1;
     }
     // Exercise native writes after the last world draw and before the proved reader.
     enum class WorldWrite { None, ClearFloat, ClearUint, Dispatch, DispatchIndirect, Pixel, Deferred };
@@ -1619,14 +1658,14 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 Viewport(ctx, game.w, game.h);
                 ctx->PSSetShaderResources(slot, 1, &view);
                 if (mrt_consumer) {
-                    ID3D11ShaderResourceView* inputs[]{mrt_reads[0].Get(), mrt_reads[1].Get()};
-                    ctx->PSSetShaderResources(8, 2, inputs);
+                    ID3D11ShaderResourceView* inputs[]{mrt_reads[0].Get(), mrt_reads[1].Get(), mrt_reads[2].Get()};
+                    ctx->PSSetShaderResources(8, 3, inputs);
                 }
                 ctx->PSSetShader(mrt_consumer ? mrt_consumer.Get() : ps.Get(), nullptr, 0);
                 ctx->Draw(4, 0);
                 if (mrt_consumer) {
-                    ID3D11ShaderResourceView* empty[2]{};
-                    ctx->PSSetShaderResources(8, 2, empty);
+                    ID3D11ShaderResourceView* empty[3]{};
+                    ctx->PSSetShaderResources(8, 3, empty);
                 }
                 if (overwrite_post) ctx->ClearRenderTargetView(post_target.Get(), black);
                 ctx->OMSetRenderTargets(1, decoy_rtv.GetAddressOf(), nullptr);
@@ -1784,6 +1823,24 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(small_pictures(1, 180, 4) == 4,
                    "a companion-only batch can share the scene depth and reach native lighting");
             game.world_mrt_shared_depth = false;
+            // world/second-companion-set. Named question: when the game binds a second set of companion
+            // pictures in the same run of world draws, does every picture of both sets reach the reader whole?
+            // (WWII, 2026-12-08: skin exactly black at Quality on a build that no longer brought the pictures
+            // up to date at a change of targets.)
+            game.world_mrt_second_set = true;
+            mrt_consumer = mrt_consumer_two_sets;
+            for (unsigned level : {1u, 2u}) {
+                na::settings::Get().j2_fold_mode.store(level);
+                const unsigned wrong_before = wrong_small;
+                const unsigned got = small_pictures(level, 180, 4);
+                const auto route = na::native11::WorldRoute();
+                std::printf("second companion set level=%u right_pictures=%u wrong_pictures=%u small_draws=%u state=%d why=%s\n",
+                    level, got, wrong_small - wrong_before, route.small_draws, int(route.state), na::native11::WorldHoldText(route.why));
+                expect(got == 4 && wrong_small == wrong_before,
+                       "a second set of companion pictures in the same run reaches the native reader whole");
+            }
+            game.world_mrt_second_set = false;
+            mrt_consumer = mrt_consumer_one_set;
             if (game.referee_switches) {
                 enum Control { Pause, Judge, World, Sequence, Sharpen, Neural, Home, Generation, Model, Family, Count };
                 auto& settings = na::settings::Get();
