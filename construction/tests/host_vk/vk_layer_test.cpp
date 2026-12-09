@@ -1801,8 +1801,8 @@ int main(int argc, char** argv)
         for (int x : {slider.x+slider.w*67/100,slider.x+slider.w-2}) {
             ClickAt(g,x,y); Settle(g);
             const auto s=Stats();
-            expect(s.sharpened && s.sharpness && CompareDirectXSharpen(g.w,g.h,input.data(),g.refr2_rb.ptr,g.tone_rb.ptr,s.sharpness),
-                   "the Vulkan slider output matches the DirectX shader on identical color and depth");
+            expect(s.sharpened && s.sharpness && CompareVulkanSharpenReference(g.w,g.h,input.data(),g.refr2_rb.ptr,g.tone_rb.ptr,s.sharpness),
+                   "the Vulkan slider output matches its reference on identical color and depth");
         }
         CloseGame(g); return g_failed ? 1 : 0;
     }
