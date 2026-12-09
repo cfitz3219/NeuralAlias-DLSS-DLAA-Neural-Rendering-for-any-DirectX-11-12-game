@@ -702,6 +702,12 @@ std::atomic<bool> g_left_name_frame{false};
 // draw call itself excluded, which is draw_driver). Reported per timed frame in milliseconds.
 std::atomic<bool> g_time_frame{false};
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
+// draw_ours split by part (2026-12-08: one number could not say WHICH work around a draw costs the time).
+// event = everything DrawEvent does (jitter and coarse shading are inside it and also shown alone);
+// forward = passing the draw on, the game's own call included (take draw_driver off), with the screen-reader
+// check shown alone; hud = the picture without the interface; replay = Object Replay after the draw.
+std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
+    g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 struct TscScope {
     uint64_t t0;
@@ -2507,8 +2513,9 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
     Ctx* x = Get(c);
     if (!x) return nullptr;
-    VpjBeforeDraw(c, x, vertices);
-    CoarseBeforeDraw(c, x);
+    TscScope timed_event(g_tsc_part_event);
+    { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
+    { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
         if (x->sampler_policy != policy) {
@@ -3775,7 +3782,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
 {
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
-    const auto mark = CheckScreenReader(c, state);
+    TscScope timed_forward(g_tsc_part_forward);
+    const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -3867,6 +3875,7 @@ void NoteListDrawWrites(ID3D11DeviceContext* c, Ctx* x)
 
 void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
 {
+    TscScope timed(g_tsc_part_hud);
     if (x && x->deferred && !t_inside) NoteListDrawWrites(c, x);
     if (!hud_free::Wanted() || !x || x->deferred || t_inside) return;
     hud_free::DrawFacts f;
@@ -3885,6 +3894,7 @@ void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawAr
 void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
 {
     if (!x || !draw_replay::Active()) return;
+    TscScope timed(g_tsc_part_replay);
     draw_replay::DrawFacts f;
     f.frame = g_frame;
     f.deferred = x->deferred;
@@ -5750,8 +5760,11 @@ int FormatStatus(char* out, unsigned long n)
     const char* camera_work = g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
         g_camera_suspended.load(std::memory_order_relaxed) ? "backoff" : use == CameraUse::Off ? "off" : "active";
     const int more = std::snprintf(out + head + tail, n - head - tail,
+                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f}"
                                    " camera_use{mode=%s work=%s handed_without_looking=%llu handed_none_found=%llu} "
                                    "depth_direction{%s writes_less=%u writes_greater=%u equal=%u clears=%u clear=%.6g unproven_frames=%llu flips=%llu camera_disagrees=%llu}",
+                                   cpu_ms(g_tsc_part_event), cpu_ms(g_tsc_part_jitter), cpu_ms(g_tsc_part_coarse), cpu_ms(g_tsc_part_forward),
+                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_replay),
                                    use == CameraUse::Off ? "off" : use == CameraUse::Optional ? "optional" : "required", camera_work,
                                    static_cast<unsigned long long>(s.camera_off), static_cast<unsigned long long>(s.camera_absent),
                                    depth_proven == DepthCompare::NearIsLess ? "near_is_less" : depth_proven == DepthCompare::NearIsGreater ? "near_is_greater" : "unproven",
