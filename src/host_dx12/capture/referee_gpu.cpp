@@ -2,6 +2,7 @@
 #include "core/referee.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/settings.hpp"
 
 #include <windows.h>
@@ -244,6 +245,22 @@ void remember_coverage(unsigned index)
     g.coverage_carry_source[index] = control.source;
 }
 
+// The ledger's view of this path's four controls: the value in force and whether its judge is mid-trial.
+void ledger_sync(unsigned index)
+{
+    using na::referee::Control;
+    const auto& c = g.jitter_controls[index];
+    const bool dx12 = index == 1;
+    const auto phase = c.trial.Current();
+    na::referee_ledger::State(Control::JitterAmount, dx12, c.trial.Amount(),
+        phase == JitterTrial::Phase::Confirm || phase == JitterTrial::Phase::Reduce || phase == JitterTrial::Phase::Recheck);
+    na::referee_ledger::State(Control::StillMeshMove, dx12, c.dropout.MoveStillMeshes() || c.trial.MoveUnjittered() ? 1u : 0u,
+        c.dropout.Current() == DropoutWatch::Phase::Trial);
+    na::referee_ledger::State(Control::Overlays, dx12, c.overlay.OverlaysOn() ? 1u : 0u,
+        c.overlay.Current() == OverlayWatch::Phase::TrialOff);
+    na::referee_ledger::State(Control::CoverageMove, dx12, c.coverage.MoveMask(), c.coverage.Current() != CoverageTrial::Phase::Watch);
+}
+
 void publish_jitter(unsigned index)
 {
     if (g.jitter_controls[index].trial.NeedsReference()) g.jitter_active.fetch_or(1u << index, std::memory_order_release);
@@ -254,6 +271,7 @@ void publish_jitter(unsigned index)
     if (!c.overlay.OverlaysOn()) g.overlays_off.fetch_or(1u << index, std::memory_order_release);
     else g.overlays_off.fetch_and(~(1u << index), std::memory_order_release);
     g.overlay_why[index] = c.overlay.Why();
+    ledger_sync(index);
 }
 
 const char* dropout_phase(DropoutWatch::Phase phase)
@@ -575,6 +593,7 @@ void emit_window(bool force)
         if (control.coverage.Observe(cw, now)) {
             g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
             g.coverage_trial[index].store(control.coverage.TrialClass(), std::memory_order_release);
+            ledger_sync(index);
             if (control.coverage.Decisions() != before) {
                 g.coverage_last_class[index].store(control.coverage.LastClass(), std::memory_order_relaxed);
                 g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
@@ -1787,6 +1806,7 @@ void PresentResult(const void* swapchain, uint64_t ordinal, bool accepted)
     }
     ObserveDelivery(frame);
     log_coverage_if_due();
+    if (accepted) na::referee_ledger::Frame(); // the ledger's clock: one accepted real presentation
     if (swapchain != g.swapchain) return;
     if (g.phase == Phase::PreSubmitted && ordinal == g.pre_ordinal) {
         g.pre_accepted = accepted;

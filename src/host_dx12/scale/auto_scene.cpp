@@ -4,6 +4,7 @@
 #include "scene_frame.hpp"
 #include "world_probe.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
@@ -851,6 +852,13 @@ static void WorldPresent(Automatic& a) {
     if(can_check&&a.check.Steady()&&a.epoch%600==0)a.check.Begin();
     a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
     a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
+    {
+        // The Referee's ledger: is the world drawn small now, and is a look in progress.
+        static uint32_t told=~0u;
+        const bool drawn_small=can_check&&a.check.Steady(),looking=a.check.Looking();
+        const uint32_t now_state=(drawn_small?1u:0u)|(looking?2u:0u);
+        if(now_state!=told){told=now_state;na::referee_ledger::State(na::referee::Control::WorldRoute,true,drawn_small?1u:0u,looking);}
+    }
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);
     const uint64_t now=GetTickCount64();
