@@ -127,6 +127,7 @@ struct State {
     ComPtr<ID3D12PipelineState> pso_depth_r32; // C12 conversion
     uint32_t eval_slot = 0;
     EvalInputs last_in{};
+    EvaluatedInputs evaluated{};
     uint32_t have_inputs = 0;
     uint32_t inputs_fresh = 0;          // a DLSS input copy was SUBMITTED since the last Present
     // Feature.
@@ -534,6 +535,10 @@ bool evaluate_locked(const Look& look)
         latch(buf);
         return false;
     }
+    g.evaluated = {g.in_w, g.in_h, g.width, g.height,
+                   g.last_in.mv_scale_x * sx, g.last_in.mv_scale_y * sy, g.last_in.depth_inverted,
+                   g.reset_pending || g.last_in.reset ? 1u : 0u, g.hdr_mode_used,
+                   look.paper_white, g.feat_model, look.style, look.intensity};
     g.reset_pending = false;
     g.last_evaluate_tick = GetTickCount64();
     g.evaluates.fetch_add(1, std::memory_order_relaxed);
@@ -1213,6 +1218,7 @@ Stats GetStats()
         s.cross_queue_waits = g.cross_queue_waits;
         s.width = g.width;
         s.height = g.height;
+        s.evaluated = g.evaluated;
         strncpy_s(s.reason, g.reason, _TRUNCATE);
     } else {
         strncpy_s(s.reason, "Updating.", _TRUNCATE);
@@ -1310,6 +1316,7 @@ void clear_device_locked()
     g.active.store(0);
     g.latched.store(0);
     g.frame_index = 0;
+    g.evaluated = {};
     g.fence_next = 1; g.reset_pending = true; g.last_evaluate_tick = 0; g.setting_signature = 0;
     set_reason("Neural Rendering is off.");
     g.signal_failed=false;

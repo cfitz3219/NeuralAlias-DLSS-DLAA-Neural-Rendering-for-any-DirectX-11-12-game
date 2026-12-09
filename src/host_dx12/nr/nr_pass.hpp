@@ -75,7 +75,15 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
 void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR_SPACE_TYPE color_space,
                GameFrame frame = {}, bool hud_free = false);
 
+// Values passed to the last successful Present-path NR evaluation. No borrowed resources.
+struct EvaluatedInputs {
+    uint32_t guides_w, guides_h, output_w, output_h;
+    float motion_x, motion_y;
+    uint32_t inverted, reset, hdr_mode, paper_white, model, style, strength;
+};
+
 struct Stats {
+    EvaluatedInputs evaluated;
     uint32_t runtime_present;   // entry points supplied
     uint32_t active;            // feature created and passes running
     uint32_t latched_off;       // a failure turned the pass off (reason below)
