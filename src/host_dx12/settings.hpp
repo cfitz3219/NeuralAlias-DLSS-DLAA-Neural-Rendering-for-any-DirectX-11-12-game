@@ -34,20 +34,19 @@ inline constexpr uint32_t SharpenStrength(uint32_t percent, bool reduced = false
     return reduced ? strength / 2 : strength;
 }
 
-// Both API routes already pass the effective strength, including the Referee's
-// reduced setting. Recover its nearest slider position, then map 100% to 125%
-// of the former detail drive, rounding to even when exactly halfway.
-inline constexpr uint32_t ClarityDetailStrength(uint32_t strength) {
+// Recover the nearest dial position after the Referee's reduction and extend
+// the earlier detail curve to 130% (15/8 * 13/10 = 39/16). Round to even.
+inline constexpr uint32_t SharpenDetailStrength(uint32_t strength) {
     if (strength > kMaxSharpenStrength) strength = kMaxSharpenStrength;
     const uint32_t slider = (2 * strength + 1) / 3;
-    const uint32_t steps = slider * 15;
-    const uint32_t rounded_down = steps / 8;
-    const uint32_t remainder = steps % 8;
-    return rounded_down + (remainder > 4 || (remainder == 4 && rounded_down % 2));
+    const uint32_t steps = slider * 39;
+    const uint32_t rounded_down = steps / 16, remainder = steps % 16;
+    return rounded_down + (remainder > 8 || (remainder == 8 && rounded_down % 2));
 }
-static_assert(ClarityDetailStrength(0) == 0);
-static_assert(ClarityDetailStrength(SharpenStrength(75)) == 141);
-static_assert(ClarityDetailStrength(SharpenStrength(100)) == 188);
+static_assert(SharpenDetailStrength(0) == 0);
+static_assert(SharpenDetailStrength(SharpenStrength(49)) == 119);
+static_assert(SharpenDetailStrength(SharpenStrength(50)) == 122);
+static_assert(SharpenDetailStrength(SharpenStrength(100)) == 244);
 
 // Live DLAA keeps the former slider at its 50% setting for all game profiles.
 inline constexpr uint32_t kObjectFlowLoosen = 50;

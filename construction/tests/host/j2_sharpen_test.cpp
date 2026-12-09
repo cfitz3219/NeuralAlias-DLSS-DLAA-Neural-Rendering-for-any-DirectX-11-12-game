@@ -1,8 +1,8 @@
 // J2 sharpening (NeuralAlias Sharpening) on a real D3D12 device:
 //   - 0 % records nothing (the DLAA result is left exactly as it is);
-//   - 100 % raises contrast across a soft edge and in fine detail;
-//   - no halos: across a soft edge every output pixel stays inside the min/max of
-//     its 5-tap cross; single-pixel detail gains contrast (never below zero);
+//   - displayed 50 raises contrast across a soft edge and in fine detail;
+//   - at 50, soft-edge overshoot is limited relative to the local contrast;
+//     single-pixel detail gains contrast and stays nonnegative;
 //   - with the optional grade disabled, flat areas and HDR intensity are preserved;
 //   - the grade at displayed 49 matches reference swatches and keeps alpha unchanged.
 #include "test_support.hpp"
@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace {
@@ -52,8 +53,94 @@ float scene(uint32_t x, uint32_t y)
 }
 } // namespace
 
+namespace {
+namespace D3D12Replay {
+constexpr auto CopySource = D3D12_RESOURCE_STATE_COPY_SOURCE;
+constexpr auto CopyDest = D3D12_RESOURCE_STATE_COPY_DEST;
+constexpr auto Read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+constexpr auto Write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+}
+
+int replay_packed(const char* input_path, const char* out50, const char* out100)
+{
+    constexpr uint32_t width = 3440, height = 1440;
+    constexpr size_t row = width * sizeof(uint32_t);
+    std::vector<char> input(row * height);
+    {
+        std::ifstream file(input_path, std::ios::binary);
+        REQUIRE(static_cast<bool>(file.read(input.data(), input.size())));
+        REQUIRE(file.peek() == std::char_traits<char>::eof());
+    }
+    test::Device d;
+    if (!test::CreateDevice(d)) return test::SkipNoDevice("sharpening packed replay");
+    auto* device = d.device.Get();
+    constexpr auto format = DXGI_FORMAT_R11G11B10_FLOAT;
+    using namespace D3D12Replay;
+    auto in = test::CreateTexture(device, width, height, format, CopyDest, D3D12_RESOURCE_FLAG_NONE);
+    auto out = test::CreateTexture(device, width, height, format, Write, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    REQUIRE(in && out);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    const auto desc = in->GetDesc();
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    auto upload = test::CreateBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto pixels = test::CreateBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK, CopyDest);
+    REQUIRE(upload && pixels);
+    char* data = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&data))));
+    for (uint32_t y = 0; y < height; ++y)
+        std::memcpy(data + footprint.Offset + y*footprint.Footprint.RowPitch, input.data() + y*row, row);
+    upload->Unmap(0, nullptr);
+    test::List list;
+    REQUIRE(list.Create(device));
+    auto* cmd = list.list.Get();
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = upload.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; src.PlacedFootprint = footprint;
+    dst.pResource = in.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    auto barrier = test::Transition(in.Get(), CopyDest, Read);
+    cmd->ResourceBarrier(1, &barrier);
+    na::settings::Get().j2_color_contrast.store(1);
+    CHECK(!na::j2::RecordSharpeningForTests(device, cmd, in.Get(), out.Get(), width, height, 0, format));
+    REQUIRE(na::j2::RecordSharpeningForTests(device, cmd, in.Get(), out.Get(), width, height, 75, format));
+    REQUIRE(SUCCEEDED(cmd->Close()));
+    ID3D12CommandList* batches[] = {cmd};
+    d.queue->ExecuteCommandLists(1, batches);
+    d.WaitIdle();
+    REQUIRE(na::background::WaitIdle(10000)); // fixture only, so the captures exercise the LUT path
+    const char* paths[] = {out50, out100};
+    for (unsigned i = 0; i < 2; ++i) {
+        list.Reset();
+        D3D12_RESOURCE_BARRIER uav{};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = out.Get();
+        cmd->ResourceBarrier(1, &uav);
+        REQUIRE(na::j2::RecordSharpeningForTests(device, cmd, in.Get(), out.Get(), width, height, i ? 150 : 75, format));
+        barrier = test::Transition(out.Get(), Write, CopySource);
+        cmd->ResourceBarrier(1, &barrier);
+        dst.pResource = out.Get(); src.pResource = pixels.Get();
+        cmd->CopyTextureRegion(&src, 0, 0, 0, &dst, nullptr);
+        barrier = test::Transition(out.Get(), CopySource, Write);
+        cmd->ResourceBarrier(1, &barrier);
+        REQUIRE(SUCCEEDED(cmd->Close()));
+        d.queue->ExecuteCommandLists(1, batches);
+        d.WaitIdle();
+        REQUIRE(device->GetDeviceRemovedReason() == S_OK);
+        REQUIRE(SUCCEEDED(pixels->Map(0, nullptr, reinterpret_cast<void**>(&data))));
+        std::ofstream file(paths[i], std::ios::binary);
+        for (uint32_t y = 0; y < height; ++y) file.write(data + footprint.Offset + y*footprint.Footprint.RowPitch, row);
+        pixels->Unmap(0, nullptr);
+        REQUIRE(static_cast<bool>(file));
+    }
+    REQUIRE(na::background::Stop(10000));
+    return test::finish("sharpening packed replay");
+}
+
+} // namespace
+
 int main(int argc, char** argv)
 {
+    if (argc == 5 && std::strcmp(argv[1], "--packed-replay") == 0) return replay_packed(argv[2], argv[3], argv[4]);
     const bool native_dlss = argc > 1 && std::strcmp(argv[1], "--native-dlss") == 0;
     test::Device d;
     if (!test::CreateDevice(d)) return test::SkipNoDevice("j2_sharpen_test");
@@ -64,6 +151,7 @@ int main(int argc, char** argv)
         REQUIRE(na::background::Start());
     }
     na::settings::Get().j2_color_contrast.store(0); // isolate the spatial filter
+    const uint32_t middle = na::settings::SharpenStrength(50);
     const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     auto in = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
     auto out = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -125,13 +213,13 @@ int main(int argc, char** argv)
         CHECK(na::nr::states::Read(l.list.Get(), out.Get(), state));
         CHECK(state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 0));
-        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W - 1, H, 100));
-        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 100));
+        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W - 1, H, middle));
+        CHECK(!na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, middle));
         REQUIRE(na::background::WaitIdle(10000)); // fixture only
         CHECK(na::background::GetStats().completed == 1);
-        REQUIRE(na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, 100));
+        REQUIRE(na::j2::RecordGameDlssSharpening(l.list.Get(), out.Get(), W, H, middle));
     } else {
-        REQUIRE(na::j2::RecordSharpeningForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, 100, fmt));
+        REQUIRE(na::j2::RecordSharpeningForTests(dev, l.list.Get(), in.Get(), out.Get(), W, H, middle, fmt));
     }
     b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l.list->ResourceBarrier(1, &b);
@@ -184,28 +272,27 @@ int main(int argc, char** argv)
     const float detail_a = o[y * W + 44], detail_b = o[y * W + 45], hdr = o[y * W + 60];
     // Reported, not limited: sharpening at full strength does overshoot a HARD edge (it only
     // prevents clipping); that is why the slider exists.
-    std::printf("soft-edge worst overshoot %.1f %% of local contrast; hard edge x39: 0.75 -> %.4f at 100%%\n", worst * 100.0f, o[y * W + 39]);
-    std::printf("Sharpening 100%%: flat %.4f (0.25), soft edge x18 %.4f (in %.4f) x25 %.4f (in %.4f), detail %.4f/%.4f, hdr %.3f, halos %u\n", flat, e18,
+    std::printf("soft-edge worst overshoot %.1f %% of local contrast; hard edge x39: 0.75 -> %.4f at displayed 50%%\n", worst * 100.0f, o[y * W + 39]);
+    std::printf("Sharpening 50%%: flat %.4f (0.25), soft edge x18 %.4f (in %.4f) x25 %.4f (in %.4f), detail %.4f/%.4f, hdr %.3f, halos %u\n", flat, e18,
                 scene(18, y), e25, scene(25, y), detail_a, detail_b, hdr, halos);
-    CHECK(halos == 0);                                      // stays within each pixel's neighbourhood: no halos
+    CHECK(halos == 0);                                      // no large soft-edge halos at displayed 50
     CHECK(std::fabs(flat - 0.25f) < 2e-3f);                 // flat stays flat
     CHECK(e18 < scene(18, y) - 0.003f && e25 > scene(25, y) + 0.003f); // the soft edge gets steeper (crisper)
     CHECK(std::fabs(detail_a - detail_b) > std::fabs(scene(44, y) - scene(45, y)) + 0.05f); // fine detail gains contrast
     CHECK(detail_a >= 0.0f && detail_b >= 0.0f);           // ...without going negative
     CHECK(std::fabs(hdr - 4.0f) < 0.05f);                   // HDR above 1 survives
-    // Exercise the actual GPU shader across the old ceiling and the new range.
-    // Keep 100% byte-equivalent, a smooth 101% transition, stronger soft-edge
-    // contrast at 150%, flat/HDR/alpha preservation, and identical pixels above the cap.
+    // Confirm the whole dial increases detail and has a fixed maximum. Upper
+    // settings deliberately allow a stronger edge, as in the approved preview.
     const float baseContrast = o[y * W + 25] - o[y * W + 18];
     float previousContrast = baseContrast;
-    std::vector<float> maximum;
+    std::vector<float> hundred, maximum;
     // The final three passes check the complete look and its fade at low strength.
     const auto pivot = na::settings::SharpenStrength(49);
     REQUIRE(pivot == 74u);
-    for (unsigned pass = 0; pass < 11; ++pass) {
-        const uint32_t strengths[] = {100, 101, 112, 125, 150, 151, 200, 0xFFFFFFFFu, 1, pivot, 150};
+    for (unsigned pass = 0; pass < 12; ++pass) {
+        const uint32_t strengths[] = {middle, 100, 101, 112, 125, 150, 151, 200, 0xFFFFFFFFu, 1, pivot, 150};
         const uint32_t percent = strengths[pass];
-        const bool grade = pass >= 8;
+        const bool grade = pass >= 9;
         na::settings::Get().j2_color_contrast.store(grade);
         const float weight = grade ? (std::min)(float(percent) / float(pivot), 1.f) : 0.f;
         REQUIRE(SUCCEEDED(l.alloc->Reset()));
@@ -249,16 +336,17 @@ int main(int argc, char** argv)
         previousContrast = contrast;
         CHECK(std::fabs(result[y * W + 5] - 0.25f) < 0.002f);
         CHECK(std::fabs(result[y * W + 60] - 4.0f) < 0.05f);
-        if (percent == 100) CHECK(result == o);
-        if (percent == 101) for (size_t i = 0; i < result.size(); ++i) CHECK(std::fabs(result[i] - o[i]) < 0.02f);
+        if (percent == middle) CHECK(result == o);
+        if (percent == 100) hundred = result;
+        if (percent == 101) for (size_t i = 0; i < result.size(); ++i) CHECK(std::fabs(result[i] - hundred[i]) < 0.02f);
         if (percent == 150) {
-            // The former 2x ceiling delivered 0.502808 on this soft edge (RTX, RGBA16F).
-            // Distinguish an actual increase in the read-back image from a changed menu label.
-            CHECK(contrast > 0.505f);
+            // The stretched endpoint must change the read-back edge, including
+            // the darker flank. Test this separately from the mid-dial halo test.
+            CHECK(contrast > 0.570f);
             maximum = result;
         }
         if (percent > 150) CHECK(result == maximum);
-        std::printf("Sharpening %u%%: soft-edge contrast %.6f (100%% %.6f)\n", percent, contrast, baseContrast);
+        std::printf("Sharpening %u%%: soft-edge contrast %.6f (displayed 50%% %.6f)\n", percent, contrast, baseContrast);
     }
     // Bounded storage must keep bright shades distinct and preserve saturated primaries.
     const auto bounded = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -299,9 +387,7 @@ int main(int argc, char** argv)
     for (int i : {0,3,4}) CHECK(std::memcmp(mid + 4*(20*i+10), swatches[i], 4) == 0);
     for (int i = 0; i < 5; ++i) CHECK(mid[4*(20*i+10)+3] == swatches[i][3]);
     rb->Unmap(0, nullptr);
-    if (native_dlss) {
-        REQUIRE(na::background::Stop(10000));
-        na::observe::SetProcessExiting();
-    }
+    REQUIRE(na::background::Stop(10000));
+    if (native_dlss) na::observe::SetProcessExiting();
     return test::finish("j2_sharpen_test");
 }

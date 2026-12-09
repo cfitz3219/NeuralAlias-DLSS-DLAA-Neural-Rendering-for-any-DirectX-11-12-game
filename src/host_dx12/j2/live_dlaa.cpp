@@ -13,6 +13,7 @@
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/j2/camera_interloper.hpp"
 #include "host_dx12/j2/game_motion.hpp"
+#include "host_dx12/j2/sharpen_pipeline.hpp"
 #include "host_dx12/j2/late_input.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/depth_reads.hpp"
@@ -150,6 +151,7 @@ struct PendingHistory {
     na::j2::compute_flow::Ticket compute_flow_prime; // a folded level's first picture, recorded beside the whole-picture pair (folded flow)
     uint32_t depth_source=0, camera_source=0;
     uint64_t camera_age=0;
+    bool sets_j2_output = false, output_from_sharp = false;
     bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
     neural_alias::JitterMode jitter_history{};
     uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
@@ -244,6 +246,7 @@ struct State {
     ComPtr<ID3D12Resource> depth32, motion, provenance, output;
     ComPtr<ID3D12Resource> color_in; // plain copy of the scene colour's first slice / mip (DLSS input)
     ComPtr<ID3D12Resource> sharp;    // NeuralAlias Sharpening output (when sharpening is on)
+    bool output_from_sharp = false; // texture last committed as the final J2 picture
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
@@ -2450,6 +2453,7 @@ uint64_t g_last_fold_frame = ~uint64_t{0};
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
+    if (p.sets_j2_output) g.output_from_sharp = p.output_from_sharp;
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
@@ -2665,114 +2669,14 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
     return true;
 }
 
-// ---- NeuralAlias Sharpening -----------------------------------------------------
-// Runs on the reconstructed scene. Zero bypasses the pass. Both DirectX
-// routes use these constants and the same optional color treatment.
-struct SharpenPass {
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12DescriptorHeap> heap;
-    UINT inc = 0;
-    bool tried = false, ok = false;
-} g_sharpen;
-// The sharpening pass entry points serve both render paths.
-constexpr char kSharpenHlsl[] =
-#include "sharpen_edge_shader.inc"
-;
-bool sharpen_init(ID3D12Device* device, SharpenPass& pass)
+// Both DX12 routes keep disjoint descriptor slots on their shared device.
+sharpen::Pass g_sharpen;
+bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
+                      ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
+                      DXGI_FORMAT format, UINT slot)
 {
-    if (pass.tried) return pass.ok;
-    pass.tried = true;
-    D3D12_DESCRIPTOR_RANGE r[2]{};
-    r[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    r[0].NumDescriptors = 2;
-    r[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    r[1].NumDescriptors = 1;
-    r[1].OffsetInDescriptorsFromTableStart = 2;
-    D3D12_ROOT_PARAMETER p[2]{};
-    p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    p[0].DescriptorTable.NumDescriptorRanges = 2;
-    p[0].DescriptorTable.pDescriptorRanges = r;
-    p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants.Num32BitValues = 12;
-    D3D12_STATIC_SAMPLER_DESC point_clamp{};
-    point_clamp.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-    point_clamp.AddressU = point_clamp.AddressV = point_clamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    point_clamp.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    point_clamp.MaxAnisotropy = 1;
-    point_clamp.MaxLOD = D3D12_FLOAT32_MAX;
-    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &point_clamp, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    ComPtr<ID3DBlob> sig, err, code;
-    if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
-        FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root))))
-        return false;
-    const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    if (FAILED(D3DCompile(kSharpenHlsl, sizeof(kSharpenHlsl) - 1, "j2_sharpen.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0, &code, &err)))
-        return false;
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = pass.root.Get();
-    pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pass.pso)))) return false;
-    // Slots 0..kRing-1: the DLAA path; kRing..2*kRing-1: the render-small upscale ring. Each slot
-    // has one table of three descriptors (t0 in, t1 depth, u0 out).
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kRing * 2 * 3, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&pass.heap)))) return false;
-    pass.inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    pass.ok = true;
-    return true;
-}
-// NeuralAlias sharpening from `in` (readable, NON_PIXEL_SHADER_RESOURCE) into `out` (UNORDERED_ACCESS).
-// depth: optional R32_FLOAT dw x dh, NON_PIXEL_SHADER_RESOURCE (same picture, any size).
-bool sharpen_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Resource* out, uint32_t w, uint32_t h, uint32_t percent,
-                   DXGI_FORMAT fmt, UINT slot, ID3D12Resource* depth = nullptr, uint32_t dw = 0, uint32_t dh = 0, bool reversed = false, ID3D12Device* device = nullptr, SharpenPass& pass = g_sharpen)
-{
-    if (!device) device = g.device.Get();
-    if (!device || !percent || !in || !out || slot >= 2 * kRing || !sharpen_init(device, pass)) return false;
-    if (!depth || !dw || !dh) depth = nullptr;
-    const UINT base = slot * 3;
-    auto cpu = [&](UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE c = pass.heap->GetCPUDescriptorHandleForHeapStart(); c.ptr += SIZE_T(base + i) * pass.inc; return c; };
-    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
-    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    sv.Texture2D.MipLevels = 1;
-    sv.Format = fmt;
-    device->CreateShaderResourceView(in, &sv, cpu(0));
-    sv.Format = DXGI_FORMAT_R32_FLOAT;
-    device->CreateShaderResourceView(depth, &sv, cpu(1));
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-    uv.Format = fmt;
-    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device->CreateUnorderedAccessView(out, nullptr, &uv, cpu(2));
-    D3D12_GPU_DESCRIPTOR_HANDLE gh = pass.heap->GetGPUDescriptorHandleForHeapStart();
-    gh.ptr += UINT64(base) * pass.inc;
-    ID3D12DescriptorHeap* heaps[] = {pass.heap.Get()};
-    l->SetDescriptorHeaps(1, heaps);
-    l->SetComputeRootSignature(pass.root.Get());
-    l->SetPipelineState(pass.pso.Get());
-    l->SetComputeRootDescriptorTable(0, gh);
-    const uint32_t pc = (std::min)(percent, na::settings::kMaxSharpenStrength);
-    const float halo_opening = pc > 100 ? static_cast<float>(pc - 100) / 100.0f : 0.0f;
-    const float color_strength = static_cast<float>(pc) / na::settings::kMaxSharpenStrength;
-    const auto detail_strength = na::settings::ClarityDetailStrength(pc);
-    const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
-    const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f)
-                            * (1.0f + 0.30f * upper * upper);
-    const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxSharpenStrength;
-    const bool unorm = fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM ||
-                       fmt == DXGI_FORMAT_R16G16B16A16_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM;
-    float max_output = D3D12_FLOAT32_MAX;
-    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) max_output = 65504.0f;
-    if (fmt == DXGI_FORMAT_R11G11B10_FLOAT) max_output = 64512.0f;
-    uint32_t constants[12] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0,
-                              (unorm ? 1u : 0u) | (na::settings::Get().j2_color_contrast.load(std::memory_order_relaxed) ? 0u : 2u), 0, 0};
-    std::memcpy(&constants[0], &max_output, sizeof(max_output));
-    std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
-    std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
-    std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
-    std::memcpy(&constants[11], &wide_strength, sizeof(wide_strength));
-    l->SetComputeRoot32BitConstants(1, 12, constants, 0);
-    l->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
-    return true;
+    return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
+                           strength, format, slot, 2 * kRing);
 }
 
 // ---- Jitter shift (Cort 2026-11-04: "resolve the shaking from jitter") ----------
@@ -3020,7 +2924,7 @@ void fold_advance(bool running)
 // Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
 bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
 {
-    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, g.depth32.Get(), g.rw, g.rh, g.stats.depth_reversed);
+    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot);
 }
 
 bool ensure_device(ID3D12CommandQueue* q)
@@ -5136,6 +5040,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (done + 1 < g.fence_next) { ++g.stats.busy; reason("Waiting for the previous picture size to finish."); return false; }
         if (!uav_store(cf) || !uav_store(DXGI_FORMAT_R32G32_FLOAT)) { reason("This scene colour format cannot be written by DLSS here."); return false; }
         g.msaa = MsaaResolve{};
+        g.output_from_sharp = false;
         if (color_msaa || depth_compute) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT support{cf};
             if (FAILED(g.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
@@ -5425,16 +5330,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     constexpr UINT NPSR = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, SRC = D3D12_RESOURCE_STATE_COPY_SOURCE,
                    DST = D3D12_RESOURCE_STATE_COPY_DEST, UAV = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     if (repeat) { // the last DLSS result (already sharpened) back into the scene colour; no DLSS, no history change
-        add(b, g.output.Get(), UAV, SRC);
+        auto* result = g.output_from_sharp && g.sharp ? g.sharp.Get() : g.output.Get();
+        add(b, result, UAV, SRC);
         addsub(b, color.Get(), csub, sc, DST);
         flush(l, b);
         D3D12_TEXTURE_COPY_LOCATION cs{}, cdst{};
         cs.Type = cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        cs.pResource = g.output.Get();
+        cs.pResource = result;
         cdst.pResource = color.Get();
         cdst.SubresourceIndex = csub;
         l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, nullptr);
-        add(b, g.output.Get(), SRC, UAV);
+        add(b, result, SRC, UAV);
         addsub(b, color.Get(), csub, DST, sc);
         flush(l, b);
         if (!inl && FAILED(l->Close())) { reason("Could not close the repeat list."); return false; }
@@ -6403,6 +6309,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             pending.capture = na::capture::j2::RecordEvaluation(l, cp, ci);
         }
     }
+    ID3D12Resource* result = g.output.Get();
     if (evaluated) {
         const int dv = g_debug_view.load(std::memory_order_relaxed);
         if (dv >= 1 && dv <= 3) {
@@ -6410,64 +6317,59 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             flush(l, b);
             debug_record(l, dv, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
         } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
-            // Sharpening: output -> sharp, then back into output so the write-back path is unchanged.
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             flush(l, b);
             if (sharpen_record(l, pct, cf)) {
                 recorded(Tool::Sharpen);
-                b.push_back(uav_barrier(g.sharp.Get()));
-                add(b, g.sharp.Get(), UAV, SRC);
-                add(b, g.output.Get(), NPSR, DST);
-                flush(l, b);
-                l->CopyResource(g.output.Get(), g.sharp.Get());
-                add(b, g.sharp.Get(), SRC, UAV);
-                add(b, g.output.Get(), DST, UAV);
+                result = g.sharp.Get();
                 ++g.stats.sharpened_frames;
-            } else {
-                add(b, g.output.Get(), NPSR, UAV);
             }
+            add(b, g.output.Get(), NPSR, UAV);
             flush(l, b);
         }
     }
     // 5. result -> scene colour (DLAA) or the upscale destination, everything back to the game's states
     if (evaluated && upscaling) {
-        b.push_back(uav_barrier(g.output.Get()));
-        add(b, g.output.Get(), UAV, SRC);
+        b.push_back(uav_barrier(result));
+        add(b, result, UAV, SRC);
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc); // the game's scene colour is left as drawn
         addsub(b, dest.Get(), dsub_out, sdest, DST);
         flush(l, b);
         D3D12_TEXTURE_COPY_LOCATION cs{}, cdst{};
         cs.Type = cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        cs.pResource = g.output.Get();
+        cs.pResource = result;
         cdst.pResource = dest.Get();
         cdst.SubresourceIndex = dsub_out;
         const D3D12_BOX box{0, 0, 0, ow, oh, 1};
         l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, &box);
-        add(b, g.output.Get(), SRC, UAV);
+        add(b, result, SRC, UAV);
         addsub(b, dest.Get(), dsub_out, DST, sdest);
     } else if (evaluated) {
-        b.push_back(uav_barrier(g.output.Get()));
+        b.push_back(uav_barrier(result));
         const UINT output_read = color_msaa ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : SRC;
         const UINT color_write = color_msaa ? D3D12_RESOURCE_STATE_RENDER_TARGET : DST;
-        add(b, g.output.Get(), UAV, output_read);
+        add(b, result, UAV, output_read);
         addsub(b, color.Get(), csub, color_source, color_write);
         flush(l, b);
         if (color_msaa) {
-            g.msaa.WriteColor(l, g.output.Get(), color.Get(), csub / g.stats.color_mips, w, h, g.slot);
+            g.msaa.WriteColor(l, result, color.Get(), csub / g.stats.color_mips, w, h, g.slot);
         } else {
             D3D12_TEXTURE_COPY_LOCATION cs{}, cdst{};
             cs.Type = cdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            cs.pResource = g.output.Get();
+            cs.pResource = result;
             cdst.pResource = color.Get(); // back into the scene's subresource
             cdst.SubresourceIndex = csub;
             l->CopyTextureRegion(&cdst, 0, 0, 0, &cs, nullptr);
         }
-        add(b, g.output.Get(), output_read, UAV);
+        add(b, result, output_read, UAV);
         addsub(b, color.Get(), csub, color_write, sc);
     } else {
         if(!late_input)addsub(b, color.Get(), csub, color_source, sc);
     }
+    // Repeat reads the texture that this recording actually delivered, after submission.
+    pending.sets_j2_output = evaluated;
+    pending.output_from_sharp = result == g.sharp.Get();
     add(b, g.motion.Get(), NPSR, UAV);
     flush(l, b);
     const bool closed = inl ? true : SUCCEEDED(l->Close()); // the game closes its own list
@@ -9269,7 +9171,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 add(b, out, UAV, NPSR);
                 out_state = NPSR;
                 flush(l, b);
-                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, g.depth32.Get(), rw, rh, d.reversed)) {
+                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si)) {
                     b.push_back(uav_barrier(sharp));
                     cur = sharp;
                     ++g.stats.small_sharpened;
@@ -9977,21 +9879,11 @@ void SetComparisonPhase(ComparisonPhase phase)
     if (phase == ComparisonPhase::Before)
         observe::SetSceneViewportJitter(0, 0.f, 0.f);
 }
-bool RecordNativeSharpening(ID3D12Device* device, ID3D12GraphicsCommandList* list,
-                      ID3D12Resource* in, ID3D12Resource* out, ID3D12Resource* depth,
-                      uint32_t w, uint32_t h, uint32_t percent, DXGI_FORMAT format,
-                      uint32_t slot, bool reversed, uint32_t depth_w, uint32_t depth_h)
-{
-    // This route is exclusive with translated J2. Its caller serializes
-    // recording and retires a slot before replacing its descriptors.
-    static auto* pass = new SharpenPass;
-    return sharpen_dispatch(list, in, out, w, h, percent, format, slot, depth, depth_w ? depth_w : w, depth_h ? depth_h : h, reversed, device, *pass);
-}
 namespace {
 struct GameSharpening {
     ComPtr<ID3D12Device> device;
     D3D12_RESOURCE_DESC desc{};
-    SharpenPass pass;
+    sharpen::Pass pass;
     struct Slot {
         ComPtr<ID3D12Resource> scratch;
         na::nr::native::RecordingLease use;
@@ -10041,7 +9933,7 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT support{next->desc.Format};
                 if (FAILED(next->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
                     !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) return false;
-                if (!sharpen_init(next->device.Get(), next->pass)) return false;
+                if (!sharpen::Init(next->device.Get(), next->pass, static_cast<uint32_t>(next->slots.size()))) return false;
                 D3D12_HEAP_PROPERTIES heap{};
                 heap.Type = D3D12_HEAP_TYPE_DEFAULT;
                 heap.CreationNodeMask = heap.VisibleNodeMask = 1;
@@ -10066,8 +9958,8 @@ bool RecordGameDlssSharpening(ID3D12GraphicsCommandList* list, ID3D12Resource* o
         na::observe::HostWorkScope own;
         auto read = transition(output, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         list->ResourceBarrier(1, &read);
-        const bool recorded = sharpen_dispatch(list, output, slot.scratch.Get(), width, height, strength,
-                                            desc.Format, i, nullptr, 0, 0, false, device.Get(), current->pass);
+        const bool recorded = sharpen::Record(device.Get(), current->pass, list, output, slot.scratch.Get(), width,
+                                               height, strength, desc.Format, i, static_cast<uint32_t>(current->slots.size()));
         if (recorded) {
             const D3D12_RESOURCE_BARRIER copy[] = {
                 transition(output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -11327,7 +11219,8 @@ void Shutdown()
     g.game_motion = na::j2::game_motion::Feed{}; g.game_motion_ok = false; g.game_motion_logged = false; g.game_motion_used = -2;
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
-    g_sharpen = SharpenPass{};
+    g_sharpen = sharpen::Pass{};
+    g.output_from_sharp = false;
     g_jshift = JitterShift{}; // released here, not in static destruction after D3D12 has gone
     na::observe::SetSceneCoarseShading(0);
     g_fold.pass.Reset(); g_fold.frame_mode = na::fold::Mode::Off; g_fold.rate_set = 0;
