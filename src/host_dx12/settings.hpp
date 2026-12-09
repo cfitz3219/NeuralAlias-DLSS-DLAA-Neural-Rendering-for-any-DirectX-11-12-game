@@ -20,6 +20,7 @@
 
 namespace na::settings {
 
+inline constexpr uint32_t kDefaultSharpenSlider = 49;
 inline constexpr uint32_t kMaxSharpenStrength = 150;
 inline constexpr uint32_t SharpenSliderFromLegacy(uint32_t old_percent) {
     return old_percent >= 75 ? 100 : (old_percent * 4 + 1) / 3;
@@ -100,7 +101,8 @@ struct Settings {
     // Neural Rendering (A30, [nr] section). Off by default; percentages 0..100.
     std::atomic<uint32_t> nr_enabled{0};
     std::atomic<uint32_t> nr_intensity{100};
-    std::atomic<uint32_t> j2_sharpness{SharpenSliderFromLegacy(50)}; // menu 0..100 = shader strength 0..150
+    std::atomic<uint32_t> j2_color_contrast{1};
+    std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
     // Render-small HUD: 0 = the HUD goes through DLSS with the scene; 1..100 = HUD pixels are
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.

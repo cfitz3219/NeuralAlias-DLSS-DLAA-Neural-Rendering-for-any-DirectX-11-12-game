@@ -8,6 +8,7 @@
 #include "test_support.hpp"
 #include "host_dx12/overlay/glass/glass_menu.hpp"
 
+#include <RmlUi/Core.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -46,6 +47,7 @@ void Log(const char* text) { std::printf("menu log: %s\n", text); }
 
 struct Calls {
     int level = -1, levels = 0, sharpness = -1, sharpness_calls = 0, commits = 0, fg = 0, enabled = 0, closes = 0, full = 0;
+    int color_toggles = 0;
     int loupe[4]{};
     bool level_seen[4] = {};
     bool fg_seen[3] = {};
@@ -58,6 +60,7 @@ na::glass::Actions TestActions()
     na::glass::Actions a;
     a.set_level = [](int i) { g_calls.level = i; ++g_calls.levels; if (i >= 0 && i < 4) g_calls.level_seen[i] = true; g_snapshot.level = i; };
     a.set_sharpness = [](int v) { g_calls.sharpness = v; ++g_calls.sharpness_calls; g_snapshot.sharpness = v; };
+    a.set_color_contrast = [](bool on) { ++g_calls.color_toggles; g_snapshot.color_contrast = on; };
     a.commit = [] { ++g_calls.commits; };
     a.set_frame_generation = [](int n) { ++g_calls.fg; if (n >= 0 && n < 3) g_calls.fg_seen[n] = true; g_snapshot.fg_count = n; };
     a.set_frame_gen_model = [](int m) { ++g_calls.fg_models; g_snapshot.fg_model = m; };
@@ -184,6 +187,41 @@ int main(int argc, char** argv)
     for (int i = 0; i < 180; ++i) frame(in, true);
     CHECK(draw_ok);
     REQUIRE(d.device->GetDeviceRemovedReason() == S_OK);
+
+    // Use each live element's screen position so the test also checks hit testing and layout.
+    auto* document = Rml::GetContext("glass")->GetDocument(0);
+    const auto click_element = [&](const char* id) {
+        auto* element = document->GetElementById(id);
+        if (!element) return false;
+        // More's cards have a perspective transform. Query display coordinates after
+        // layout so an invisible or covered button cannot satisfy this check.
+        auto* ctx = Rml::GetContext("glass");
+        const auto inside = [&](int x, int y) {
+            for (auto* hit = ctx->GetElementAtPoint({float(x), float(y)}); hit; hit = hit->GetParentNode())
+                if (hit == element) return true;
+            return false;
+        };
+        na::glass::MenuInput click{};
+        click.have_mouse = true;
+        bool found = false;
+        for (int y = 8; !found && y < int(kH); y += 12)
+            for (int x = 8; !found && x < int(kW); x += 16)
+                if (inside(x,y) && inside(x+5,y+4)) {
+                    click.mouse_x = float(x+2); click.mouse_y = float(y+2); found = true;
+                }
+        if (!found) return false;
+        frame(click, false); click.buttons[0] = true; frame(click, false);
+        click.buttons[0] = false; frame(click, false);
+        return true;
+    };
+    const auto settle = [&] { for (int i = 0; i < 90; ++i) frame(in, i == 89); };
+    CHECK(g_snapshot.sharpness == 49 && g_snapshot.color_contrast);
+    REQUIRE(click_element("more-settings")); settle();
+    REQUIRE(click_element("color-contrast")); settle();
+    CHECK(!g_snapshot.color_contrast && g_calls.color_toggles == 1 && g_calls.sharpness_calls == 0);
+    REQUIRE(click_element("color-contrast")); settle();
+    CHECK(g_snapshot.color_contrast && g_calls.color_toggles == 2 && g_snapshot.sharpness == 49);
+    REQUIRE(click_element("more-settings")); settle();
 
     // Read the picture back.
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};

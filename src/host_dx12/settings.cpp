@@ -21,7 +21,7 @@
 // from %LOCALAPPDATA%\NeuralAlias\NeuralAliasSL.ini.
 namespace na::settings {
 namespace {
-#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
+#define NA_PERSISTED_FIELDS(F) F(enabled) F(dlss_mode) F(follow_game_resolution) F(preset) F(rr_preset) F(text_bold) F(fill_screen) F(win_x) F(win_y) F(win_w) F(win_h) F(nr_enabled) F(nr_intensity) F(nr_style) F(nr_structure) F(nr_tone) F(nr_skin) F(nr_paper_white) F(nr_hdr_mode) F(nr_model) F(motion_enabled) F(motion_grid) F(motion_perf) F(motion_downscale) F(j2_sharpness) F(j2_color_contrast) F(j2_hud_nis) F(j2_scale_mode) F(j2_preset) F(j2_mip_bias_x100) F(j2_texture_detail_x100) F(reflex_mode) F(fg_enabled) F(fg_mode) F(fg_preset) F(fg_multiplier) F(fg_target_fps) F(fg_frozen_at) F(fg_profile_override) F(native_fg_mode) F(native_fg_frames)
 Settings g_settings;
 Settings g_loaded_values;
 std::atomic<bool> g_nr_user_touched{false};
@@ -117,8 +117,11 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         else {
             const int old = static_cast<int>(GetPrivateProfileIntW(L"j2", L"sharpness", -1, ini));
             if (old >= 0) target.j2_sharpness.store(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
-            else if (!only_if_present) target.j2_sharpness.store(SharpenSliderFromLegacy(50));
+            else if (!only_if_present) target.j2_sharpness.store(kDefaultSharpenSlider);
         }
+        const int bonus = static_cast<int>(GetPrivateProfileIntW(L"j2", L"color_contrast", -1, ini));
+        if (bonus >= 0) target.j2_color_contrast.store(bonus != 0);
+        else if (!only_if_present) target.j2_color_contrast.store(1);
         const int hud = static_cast<int>(GetPrivateProfileIntW(L"j2", L"hud_nis", 50, ini));
         target.j2_hud_nis.store(static_cast<uint32_t>(hud < 0 ? 0 : (hud > 100 ? 100 : hud)));
         // Legacy flow and flow_loosen keys are ignored by this build.
@@ -436,6 +439,7 @@ bool SaveFromWorker()
         swprintf_s(v, L"%u", kv.value);
         ok &= WritePrivateProfileStringW(L"motion", kv.key, v, ini) != 0;
     }
+    ok &= WritePrivateProfileStringW(L"j2", L"color_contrast", g_settings.j2_color_contrast.load() ? L"1" : L"0", ini) != 0;
     const auto sharpness = g_settings.j2_sharpness.load();
     swprintf_s(v, L"%u", (std::min)(sharpness, 100u));
     ok &= WritePrivateProfileStringW(L"j2", L"sharpen_v2", v, ini) != 0;

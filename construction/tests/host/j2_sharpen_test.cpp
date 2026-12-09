@@ -3,14 +3,17 @@
 //   - 100 % raises contrast across a soft edge and in fine detail;
 //   - no halos: across a soft edge every output pixel stays inside the min/max of
 //     its 5-tap cross; single-pixel detail gains contrast (never below zero);
-//   - flat areas stay flat; HDR values above 1 survive (Reinhard round trip).
+//   - with the optional grade disabled, flat areas and HDR intensity are preserved;
+//   - the grade at displayed 49 matches reference swatches and keeps alpha unchanged.
 #include "test_support.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/background/work.hpp"
+#include "host_dx12/settings.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "host_dx12/observe/producers.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -60,6 +63,7 @@ int main(int argc, char** argv)
         REQUIRE(na::observe::InstallListResetTracking(dev, na::nr::OnCommandListReset, na::nr::states::Observe));
         REQUIRE(na::background::Start());
     }
+    na::settings::Get().j2_color_contrast.store(0); // isolate the spatial filter
     const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
     auto in = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
     auto out = test::CreateTexture(dev, W, H, fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -195,7 +199,15 @@ int main(int argc, char** argv)
     const float baseContrast = o[y * W + 25] - o[y * W + 18];
     float previousContrast = baseContrast;
     std::vector<float> maximum;
-    for (uint32_t percent : {100u, 101u, 112u, 125u, 150u, 151u, 200u, 0xFFFFFFFFu}) {
+    // The final three passes check the complete look and its fade at low strength.
+    const auto pivot = na::settings::SharpenStrength(49);
+    REQUIRE(pivot == 74u);
+    for (unsigned pass = 0; pass < 11; ++pass) {
+        const uint32_t strengths[] = {100, 101, 112, 125, 150, 151, 200, 0xFFFFFFFFu, 1, pivot, 150};
+        const uint32_t percent = strengths[pass];
+        const bool grade = pass >= 8;
+        na::settings::Get().j2_color_contrast.store(grade);
+        const float weight = grade ? (std::min)(float(percent) / float(pivot), 1.f) : 0.f;
         REQUIRE(SUCCEEDED(l.alloc->Reset()));
         REQUIRE(SUCCEEDED(l.list->Reset(l.alloc.Get(), nullptr)));
         b = test::Transition(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -216,16 +228,22 @@ int main(int argc, char** argv)
             std::memcpy(rgba, pixels + fp.Offset + yy * fp.Footprint.RowPitch + xx * 8, 8);
             result[yy * W + xx] = single(rgba[0]);
             if (xx == W - 1 && yy == H - 1) {
-                // A flat muted swatch isolates vibrance from both edge operations.
-                const float amount = float(percent < 150 ? percent : 150) / 150.0f;
-                const float chromaSpan = single(rgba[0]) - single(rgba[2]);
-                CHECK(std::fabs(chromaSpan - .125f * (1 + .05f * amount)) < .00038f);
+                // Flat input isolates the selected color and contrast curve from spatial detail.
+                const float base[] = {.5f, .4375f, .375f};
+                const float reference[] = {.874414f, .739762f, .605111f};
+                for (int c = 0; c < 3; ++c)
+                    CHECK(std::fabs(single(rgba[c]) - (base[c] + weight * (reference[c] - base[c]))) < .00055f);
             }
             for (int channel = 0; channel < 3; ++channel)
                 CHECK(std::isfinite(single(rgba[channel])) && single(rgba[channel]) >= 0.0f);
             CHECK(rgba[3] == half(float(xx % 8) / 8.0f));
         }
         rb->Unmap(0, nullptr);
+        if (grade) {
+            CHECK(std::fabs(result[y * W + 5] - (.25f + weight * (.417499f - .25f))) < .00055f);
+            CHECK(std::fabs(result[y * W + 60] - (4.f + weight * (4.214137f - 4.f))) < .005f);
+            continue;
+        }
         const float contrast = result[y * W + 25] - result[y * W + 18];
         CHECK(contrast >= previousContrast - 0.001f);
         previousContrast = contrast;
@@ -242,6 +260,45 @@ int main(int argc, char** argv)
         if (percent > 150) CHECK(result == maximum);
         std::printf("Sharpening %u%%: soft-edge contrast %.6f (100%% %.6f)\n", percent, contrast, baseContrast);
     }
+    // Bounded storage must keep bright shades distinct and preserve saturated primaries.
+    const auto bounded = DXGI_FORMAT_R8G8B8A8_UNORM;
+    auto bin = test::CreateTexture(dev, W, H, bounded, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+    auto bout = test::CreateTexture(dev, W, H, bounded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    REQUIRE(bin && bout);
+    const auto bd = bin->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT bf{};
+    UINT64 bytes = 0;
+    dev->GetCopyableFootprints(&bd, 0, 1, 0, &bf, nullptr, nullptr, &bytes);
+    REQUIRE(bytes <= total);
+    const uint8_t swatches[5][4] = {{0,0,0,10},{195,195,195,51},{230,230,230,93},{255,0,0,127},{255,255,255,201}};
+    uint8_t* data = nullptr;
+    REQUIRE(SUCCEEDED(up->Map(0, nullptr, reinterpret_cast<void**>(&data))));
+    for (uint32_t yy=0; yy<H; ++yy) for (uint32_t xx=0; xx<W; ++xx)
+        std::memcpy(data + bf.Offset + yy*bf.Footprint.RowPitch + 4*xx, swatches[xx/20], 4);
+    up->Unmap(0, nullptr);
+    REQUIRE(SUCCEEDED(l.alloc->Reset()));
+    REQUIRE(SUCCEEDED(l.list->Reset(l.alloc.Get(), nullptr)));
+    src.PlacedFootprint = bf; dst.pResource = bin.Get();
+    l.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    b = test::Transition(bin.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    l.list->ResourceBarrier(1, &b);
+    REQUIRE(na::j2::RecordSharpeningForTests(dev, l.list.Get(), bin.Get(), bout.Get(), W, H, pivot, bounded));
+    b = test::Transition(bout.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    l.list->ResourceBarrier(1, &b);
+    d2.PlacedFootprint = bf; s2.pResource = bout.Get();
+    l.list->CopyTextureRegion(&d2, 0, 0, 0, &s2, nullptr);
+    REQUIRE(SUCCEEDED(l.list->Close()));
+    d.queue->ExecuteCommandLists(1, lists);
+    d.WaitIdle();
+    REQUIRE(SUCCEEDED(rb->Map(0, nullptr, reinterpret_cast<void**>(&data))));
+    const uint8_t* mid = data + bf.Offset + 8*bf.Footprint.RowPitch;
+    const uint8_t* grey = mid + 4*30;
+    const uint8_t* bright = mid + 4*50;
+    CHECK(grey[0] > 195 && grey[0] < bright[0] && bright[0] > 230 && bright[0] < 255);
+    CHECK(grey[0] == grey[1] && grey[1] == grey[2] && bright[0] == bright[1] && bright[1] == bright[2]);
+    for (int i : {0,3,4}) CHECK(std::memcmp(mid + 4*(20*i+10), swatches[i], 4) == 0);
+    for (int i = 0; i < 5; ++i) CHECK(mid[4*(20*i+10)+3] == swatches[i][3]);
+    rb->Unmap(0, nullptr);
     if (native_dlss) {
         REQUIRE(na::background::Stop(10000));
         na::observe::SetProcessExiting();

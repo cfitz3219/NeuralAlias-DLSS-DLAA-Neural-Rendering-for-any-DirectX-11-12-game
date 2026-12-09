@@ -7,7 +7,7 @@ SamplerState pointClamp : register(s0);
 cbuffer Settings : register(b0) {
     float maxOutput; uint width; uint height; float haloOpening;
     uint hasDepth; uint reversedDepth; uint depthWidth; uint depthHeight;
-    float colorStrength; uint isUnorm;
+    float colorStrength; uint outputFlags; // bit 0: bounded UNORM, bit 1: color and contrast disabled
     float detailGain; float wideStrength;
 };
 
@@ -46,13 +46,50 @@ float prominence(float a, float b) {
     return max(0, min(a,b)) + min(0, max(a,b));
 }
 
+bool boundedOutput() { return (outputFlags & 1u) != 0; }
+
 float3 addVibrance(float3 rgb) {
     float y = dot(rgb,lumaWeights), high = highChannel(rgb), low = lowChannel(rgb);
     float saturation = (high-low)/max(high,1e-6);
-    float strength = .05 * colorStrength * (1 - smoothstep(.40,.85,saturation));
+    float strength = .05 * (74.0 / 150.0) * (1 - smoothstep(.40,.85,saturation));
     strength = min(strength,low/max(y-low,1e-6));
-    if (isUnorm) strength = min(strength,max(0,1-high)/max(high-y,1e-6));
+    if (boundedOutput()) strength = min(strength,max(0,1-high)/max(high-y,1e-6));
     return rgb + (rgb-y)*strength;
+}
+
+// Fixed look in the numeric RGB domain of the reconstructed scene. The pivot shapes
+// the mask only. The game keeps its own exposure and tone mapper.
+float3 colorAndContrast(float3 original) {
+    if ((outputFlags & 2u) != 0) return original;
+    float3 c = addVibrance(original);
+    float y = dot(c, lumaWeights);
+    if (y <= 0) return original;
+    const float curveScale = 2.7113187313079834;
+    float t = (curveScale*y)/(1+curveScale*y);
+    float high = highChannel(c), low = lowChannel(c), spread = high-low;
+    float sat = spread/max(high,1e-10);
+    float mask = smoothstep(.013,.13,sat)*(1-smoothstep(.60,.94,sat));
+    float shadow = smoothstep(.002,.050,t);
+    float top = 1-smoothstep(.64,.97,t);
+    float warmAxis = (c.r-c.g)/max(spread,1e-8);
+    float warm = smoothstep(-.12,.44,warmAxis)*smoothstep(-.07,.12,(c.g-c.b)/max(spread,1e-8));
+    mask *= lerp(1.,.16,warm);
+    mask *= lerp(.40,1.,smoothstep(.035,.25,sat));
+    float amount = min(1.48*mask*shadow*top,.94*low/max(y-low,1e-9));
+    if (boundedOutput()) amount = min(amount,max(0,1-high)/max(high-y,1e-9));
+    float gain = lerp(.6,1.7,smoothstep(.075,.44,t));
+    gain = lerp(gain,1.,smoothstep(.60,.98,t));
+    float3 colored = c+(c-y)*amount;
+    // A normalized surface has no above-white storage. Roll the positive gain
+    // into the remaining headroom instead of clipping bright surfaces to white.
+    if (boundedOutput() && gain > 1.) {
+        float peak = highChannel(colored), room = max(0,1-peak);
+        gain = 1. + (gain-1.)*room/max(room+peak*(gain-1.),1e-9);
+    }
+    float3 graded = max(0,colored*gain);
+    // Full at displayed 49; fade toward identity below it, including recovery.
+    const float pivotStrength = 74.0/150.0;
+    return colorStrength >= pivotStrength ? graded : lerp(original,graded,colorStrength/pivotStrength);
 }
 
 [numthreads(16,16,1)]
@@ -132,7 +169,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 coloredEdge=max(0,rgb+(shift-shiftLuma));
     // Renormalize after clipping chroma to keep the luma ceiling in force.
     float scale = wanted / max(dot(coloredEdge,lumaWeights),1e-20);
-    if (isUnorm) scale=min(scale,rcp(max(highChannel(coloredEdge),1e-6)));
-    outputFrame[p] = float4(min(addVibrance(coloredEdge * scale), maxOutput), sampleColor.a);
+    if (boundedOutput()) scale=min(scale,rcp(max(highChannel(coloredEdge),1e-6)));
+    outputFrame[p] = float4(min(colorAndContrast(coloredEdge * scale), maxOutput), sampleColor.a);
 }
 )"

@@ -2666,9 +2666,8 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 }
 
 // ---- NeuralAlias Sharpening -----------------------------------------------------
-// Runs on the DLAA result before the game's tonemap and HUD, in a Reinhard-compressed copy
-// of the HDR values (the shader works in 0..1), expanded back afterwards. 0 skips the pass.
-// The displayed slider tops out at 150 shader units (2.6x base detail gain).
+// Runs on the reconstructed scene. Zero bypasses the pass. Both DirectX
+// routes use these constants and the same optional color treatment.
 struct SharpenPass {
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pso;
@@ -2765,7 +2764,7 @@ bool sharpen_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Re
     if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) max_output = 65504.0f;
     if (fmt == DXGI_FORMAT_R11G11B10_FLOAT) max_output = 64512.0f;
     uint32_t constants[12] = {0, w, h, 0, depth ? 1u : 0u, reversed ? 1u : 0u, dw, dh, 0,
-                              unorm ? 1u : 0u, 0, 0};
+                              (unorm ? 1u : 0u) | (na::settings::Get().j2_color_contrast.load(std::memory_order_relaxed) ? 0u : 2u), 0, 0};
     std::memcpy(&constants[0], &max_output, sizeof(max_output));
     std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
     std::memcpy(&constants[8], &color_strength, sizeof(color_strength));

@@ -114,6 +114,13 @@ void SetLevel(int index)
     na::eventlog::Emit("glass_menu", "action=level value=%s", kLevelList[index].name);
 }
 
+void SetColorContrast(bool on)
+{
+    na::settings::Get().j2_color_contrast.store(on ? 1u : 0u);
+    na::settings::Save();
+    na::eventlog::Emit("glass_menu", "action=color_contrast value=%u", on ? 1u : 0u);
+}
+
 void SetSharpness(int percent)
 {
     na::settings::Get().j2_sharpness.store(static_cast<uint32_t>((std::clamp)(percent, 0, 100)));
@@ -404,9 +411,10 @@ void FillSnapshot(Snapshot& s, const char* game)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
+    s.color_contrast = st.j2_color_contrast.load() != 0;
+    s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     if (NativeDlss()) { FillNativeDlss(s, st); return; }
     s.enabled = !na::j2::Paused();
-    s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     const bool native11 = na::on12::NativeRoute();
     const uint32_t stored = st.j2_fold_mode.load();
@@ -489,6 +497,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     Actions a;
     a.set_enabled = &SetEnabled;
     a.set_level = &SetLevel;
+    a.set_color_contrast = &SetColorContrast;
     a.set_sharpness = &SetSharpness;
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
