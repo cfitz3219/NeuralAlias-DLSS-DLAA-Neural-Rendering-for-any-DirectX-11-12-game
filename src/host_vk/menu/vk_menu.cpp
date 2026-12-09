@@ -183,6 +183,7 @@ struct State {
 
     // Open or closed, and what the menu last saw of the mouse and controller.
     bool open = false, just_opened = false;
+    bool hdr_target = false, paper_changed = false;
     bool tools_revealed = false; // Loupe and Split screen: out of the menu until Ctrl+Delete+Home (as on DX)
     void* window = nullptr;
     bool buttons[3] = {};
@@ -492,6 +493,8 @@ void FillSnapshot(State& s)
     n.nr_offered = true;
     n.nr_can = false;
     n.nr_on = false;
+    n.nr_hdr = s.hdr_target;
+    n.nr_paper_white = s.services.paper_white ? s.services.paper_white() : 200;
     n.upscaler_offered = true;
     n.upscaler = 0;
     n.dlss_offered = true;
@@ -519,6 +522,7 @@ void ActCommit()
 {
     State& s = S();
     if (s.services.save) s.services.save();
+    if (s.paper_changed) { s.paper_changed=false; Say(s,"menu: HDR brightness set to %d nits",s.services.paper_white ? s.services.paper_white() : 200); return; }
     Say(s, "menu: NeuralAlias Sharpening set to %d", s.services.sharpness ? s.services.sharpness() : 0);
 }
 // As the DX menu (glass_bridge.cpp, SetDlssModel): stored, saved, and DLSS is made again with it on the next frame.
@@ -595,6 +599,10 @@ void Update(State& s, const input::Frame& in, bool frost, float layout_w, float 
     actions.set_sharpness = &ActSharpness;
     actions.commit = &ActCommit;
     actions.set_dlss_model = &ActDlssModel;
+    actions.set_nr_paper_white = [](int nits) {
+        auto& state=S();
+        if (state.hdr_target && state.services.set_paper_white) { state.services.set_paper_white(nits); state.paper_changed=true; }
+    };
     actions.set_reflex = &ActReflex;
     actions.set_level = &ActLevel;
     actions.set_lod = &ActLod;
@@ -951,6 +959,8 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     // Designed on a 1080-line screen; the same rule as the DX menu (overlay.cpp, glass_frame_locked).
     float scale = (kMenuScale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
     scale = na::glass::FitScale(scale, w); // the DX menu's rule: smaller where the full strip does not fit
+    const uint32_t encoding = ScreenOf(*target);
+    s.hdr_target = encoding == 1 || encoding == 2;
     if (s.open) Update(s, in, target->readable, w, h, scale);
     if (!s.open && !capturing) return false; // closed by this frame's click or key
     const bool draw = s.open;
@@ -962,7 +972,7 @@ bool Present(VkDevice device, VkQueue queue, uint32_t queue_family, bool queue_d
     if (vk.BeginCommandBuffer(slot.cb, &bi) != VK_SUCCESS) { Why(s, "the menu's command buffer could not be begun"); return false; }
     Barrier(vk, slot.cb, image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     s.renderer->Collect(all_complete);
-    s.renderer->SetScreen(ScreenOf(*target), 200.0f);
+    s.renderer->SetScreen(encoding, static_cast<float>((std::min)(400, s.services.paper_white ? s.services.paper_white() : 200)));
     const bool drawn = draw && s.renderer->Begin(slot.cb, static_cast<uint32_t>(free_slot), s.layout_w, s.layout_h, target->w, target->h,
                                                  target->framebuffers[image_index], target->readable ? image : VK_NULL_HANDLE);
     if (drawn) {
@@ -1103,7 +1113,7 @@ int Test(int what, int a, int b, char* text, size_t text_size)
     }
     case 7:
         if (!text) return 0;
-        if (s.open) SetOpen(s, false, "fixture capture");
+        if (s.open && !b) SetOpen(s, false, "fixture capture");
         CaptureShown(1, 0, text, "shown");
         return 1;
     case 5:

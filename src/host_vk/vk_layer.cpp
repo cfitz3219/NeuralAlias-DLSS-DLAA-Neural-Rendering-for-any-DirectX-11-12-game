@@ -265,6 +265,7 @@ void Log(const char* fmt, ...)
 // of them. They are kept per game program in a small file of the layer's own (never the ini the
 // installer wrote), and read back when the game starts.
 std::atomic<bool> g_user_on{true};       // the menu's power switch. Live; not kept between runs.
+std::atomic<int> g_paper_white{200}; // shared Glass setting, Vulkan-local persistence
 std::atomic<uint32_t> g_sharpness{67};   // NeuralAlias Sharpening, 0..100. 67 is the DX11/DX12 default.
 std::atomic<uint32_t> g_dlss_model{255}; // 255 Automatic, 11 K, 10 J. Older L/M choices are normalized on load.
 std::atomic<uint32_t> g_jitter_r2{1};    // jitter pattern: 1 R2 (default, as DX), 0 Halton
@@ -371,6 +372,7 @@ void LoadChoices()
         const std::string k = Trim(line.substr(0, eq));
         const int v = std::atoi(line.c_str() + eq + 1);
         if (k == "sharpness") g_sharpness.store(static_cast<uint32_t>(std::clamp(v, 0, 100)));
+        else if (k == "paper_white") g_paper_white.store(std::clamp(v,80,1000));
         else if (k == "dlss_model") g_dlss_model.store(na::vk::SavedModel(v));
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
         else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
@@ -396,7 +398,7 @@ void SaveChoices()
         std::ofstream out(fresh, std::ios::trunc);
         out << "; NeuralAlias on Vulkan: what was chosen in the Home menu for this game. Delete the file to go back to the defaults.\n"
             << "sharpness=" << g_sharpness.load() << "\ndlss_model=" << g_dlss_model.load() << "\njitter_r2=" << g_jitter_r2.load() << "\nreflex="
-            << g_reflex.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
+            << g_reflex.load() << "\npaper_white=" << g_paper_white.load() << "\nlod_pick_x100=" << g_lod_pick_x100.load() << "\nlevel=" << g_level.load() << "\n";
         if (!out) {
             Log("choices: could not write %s; the choice holds for this run only", fresh.u8string().c_str());
             return;
@@ -428,15 +430,16 @@ CaptureState CaptureNow()
     const na::vkmenu::ShownState shown = na::vkmenu::CaptureShownState();
     const auto& writer = na::vkcapture::Writer::Get();
     std::lock_guard<std::mutex> l(g_capture.mu);
+    const auto saved=writer.ForFolder(g_capture.dir);
     out.dlaa_busy = g_capture.dlaa_left != 0 || g_capture.dlaa_pending != 0;
     out.shown_busy = shown.left != 0;
     char text[220];
     if (!g_capture.refused.empty()) std::snprintf(text, sizeof text, "%s", g_capture.refused.c_str());
     else if (shown.wait_ms) std::snprintf(text, sizeof text, "Capturing in %u s.", (shown.wait_ms + 999) / 1000);
     else if (shown.asked && (shown.left || !g_capture.dlaa_asked))
-        std::snprintf(text, sizeof text, "Shown frames: %u of %u taken, %u saved, %u errors.", shown.taken, shown.asked, writer.Written(), shown.dropped + writer.Errors());
+        std::snprintf(text, sizeof text, "Shown frames: %u of %u taken, %u images saved, %u errors.", shown.taken, shown.asked, saved.written, shown.dropped + saved.errors);
     else if (g_capture.dlaa_asked)
-        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u saved, %u errors.", g_capture.dlaa_recorded, g_capture.dlaa_asked, writer.Written(), writer.Errors());
+        std::snprintf(text, sizeof text, "DLAA frames: %u of %u recorded, %u images saved, %u errors.", g_capture.dlaa_recorded, g_capture.dlaa_asked, saved.written, saved.errors);
     else std::snprintf(text, sizeof text, "Saved under LocalAppData\\NeuralAlias\\captures.");
     out.note = text;
     return out;
@@ -6440,6 +6443,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice_h(VkPhysicalDevice phys, const VkDev
             SaveChoices();
             Log("menu: NVIDIA Reflex set to %s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
         };
+        sv.paper_white = [] { return g_paper_white.load(); };
+        sv.set_paper_white = [](int nits) { g_paper_white.store(std::clamp(nits,80,1000)); };
         sv.dlss_model = [] { return static_cast<int>(g_dlss_model.load(std::memory_order_relaxed)); };
         sv.set_dlss_model = [](int model) { if (na::vk::ModelOffered(model)) g_dlss_model.store(model, std::memory_order_relaxed); };
         sv.jitter_r2 = [] { return g_jitter_r2.load(std::memory_order_relaxed) != 0; };

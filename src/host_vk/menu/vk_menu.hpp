@@ -34,6 +34,8 @@ struct Services {
     int (*debug)(int id) = nullptr;          // a Debug menu button; 1: take the menu out of view
     int (*dlss_model)() = nullptr;           // 255 Automatic, 11 K, 10 J
     void (*set_dlss_model)(int model) = nullptr;
+    int (*paper_white)() = nullptr;
+    void (*set_paper_white)(int nits) = nullptr;
     bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_level)(int index) = nullptr;  // the menu's order: 0 DLAA, 1 Quality, 2 Balanced, 3 Performance

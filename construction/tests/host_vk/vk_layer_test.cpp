@@ -1837,6 +1837,30 @@ int main(int argc, char** argv)
                 std::ifstream raw(dest + "/shown-001.raw", std::ios::binary | std::ios::ate);
                 expect(raw && raw.tellg() == static_cast<std::streamoff>(size_t(g.w)*g.h*8), "captured HDR raw has every 8-byte pixel");
                 if (raw) { uint16_t p[4]{}; raw.seekg(0); raw.read(reinterpret_cast<char*>(p), sizeof p); expect(Half(p[1]) == 1.f && Half(p[0]) == 0.f, "saved HDR capture retains the native HUD"); }
+                g_menu_test(0,1,0,nullptr,0); Settle(g,16);
+                Click(g,Where(".more",0)); Settle(g,20);
+                const Box paper=Where("#nrpaper");
+                expect(paper.found && !paper.grey,"HDR Brightness is active on a real scRGB target");
+                auto capture_brightness = [&](const char* name,int x,int expected) {
+                    ClickAt(g,x,paper.y+paper.h/2); Settle(g);
+                    std::ifstream choices(work+"/choices-hdr.ini"); std::stringstream prefs; prefs<<choices.rdbuf();
+                    expect(prefs.str().find("paper_white="+std::to_string(expected)+"\n")!=std::string::npos,"HDR brightness choice persists");
+                    std::string path=work+"/state/"+name;
+                    std::filesystem::create_directories(path);
+                    g_menu_test(7,1,1,path.data(),static_cast<uint32_t>(path.size()+1));
+                    const size_t size=size_t(g.w)*g.h*8;
+                    for(int frame=0;frame<120;++frame) {std::error_code ec; if(std::filesystem::file_size(path+"/shown-001.raw",ec)==size&&!ec) break; Frame(g);}
+                    std::ifstream in(path+"/shown-001.raw",std::ios::binary); std::vector<uint16_t> rgba(size/2);
+                    if(!in.read(reinterpret_cast<char*>(rgba.data()),size)) {expect(false,"exact HDR menu capture was written"); return 0u;}
+                    expect(Half(rgba[0])==0.f && Half(rgba[1])==1.f,"HDR slider leaves the game's native HUD pixel unchanged");
+                    unsigned bright=0;
+                    for(size_t i=0;i<rgba.size();i+=4) if(Half(rgba[i])>2.f && Half(rgba[i+1])>2.f && Half(rgba[i+2])>2.f) ++bright;
+                    return bright;
+                };
+                const auto low=capture_brightness("paper-low",paper.x+2,80);
+                const auto high=capture_brightness("paper-high",paper.x+paper.w-2,1000);
+                std::printf("scRGB menu pixels above 160 nits: low %u, high %u\n",low,high);
+                expect(high>low+100,"the HDR dial changes actual UI brightness on the presented image");
                 break;
             }
             if (reject) expect(!s.delivered && !s.upscaled && !s.sharpened && !s.method_shown && s.failed && Near(pixel, 1.f, .25f, 0.f), "rejected evaluation preserves the current scene and earns no upscale or sharpening credit");

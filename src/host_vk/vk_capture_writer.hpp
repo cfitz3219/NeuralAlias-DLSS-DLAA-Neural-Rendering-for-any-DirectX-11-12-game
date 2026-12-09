@@ -23,6 +23,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -167,12 +168,20 @@ public:
         static Writer* w = new Writer; // device teardown joins the worker before the layer can unload
         return *w;
     }
+    struct Counts { uint32_t queued=0, written=0, errors=0; };
+    Counts ForFolder(const std::filesystem::path& folder) const {
+        std::lock_guard<std::mutex> l(mu_); auto it=by_dir_.find(folder); return it==by_dir_.end() ? Counts{} : it->second;
+    }
     void Add(Job&& job)
     {
         std::lock_guard<std::mutex> l(mu_);
-        ++queued_;
+        const auto folder=job.stem.parent_path();
+        if (by_dir_.size()>=32 && !by_dir_.count(folder)) {
+            for(auto it=by_dir_.begin();it!=by_dir_.end();++it) if(it->second.queued==it->second.written+it->second.errors) {by_dir_.erase(it);break;}
+        }
+        auto& counts=by_dir_[folder]; ++counts.queued;
         constexpr size_t budget = 256u * 1024 * 1024;
-        if (job.bytes.size() > budget - pending_bytes_) { ++errors_; return; }
+        if (job.bytes.size() > budget - pending_bytes_) { ++counts.errors; return; }
         pending_bytes_ += job.bytes.size();
         queue_.push_back(std::move(job));
         if (!running_) {
@@ -186,10 +195,7 @@ public:
         done_.wait(l,[this]{ return !running_; });
         if (thread_.joinable()) thread_.join();
     }
-    uint32_t Queued() const { return queued_.load(); }
-    uint32_t Written() const { return written_.load(); }
-    uint32_t Errors() const { return errors_.load(); }
-    bool Busy() const { return queued_.load() != written_.load() + errors_.load(); }
+
 
 private:
     void Run()
@@ -213,19 +219,21 @@ private:
                 meta_ok = std::ferror(f) == 0;
                 if (std::fclose(f) != 0) meta_ok = false;
             }
-            if ((needs_raw ? raw : bmp) && meta_ok) ++written_;
-            else ++errors_;
             std::lock_guard<std::mutex> l(mu_);
+            auto& counts=by_dir_[job.stem.parent_path()];
+            if ((needs_raw ? raw : bmp) && meta_ok) ++counts.written;
+            else ++counts.errors;
             pending_bytes_ -= job.bytes.size();
         }
     }
-    std::mutex mu_;
+    mutable std::mutex mu_;
+    std::map<std::filesystem::path, Counts> by_dir_;
     std::condition_variable done_;
     std::thread thread_;
     size_t pending_bytes_ = 0;
     std::deque<Job> queue_;
     bool running_ = false;
-    std::atomic<uint32_t> queued_{0}, written_{0}, errors_{0};
+
 };
 
 } // namespace na::vkcapture
