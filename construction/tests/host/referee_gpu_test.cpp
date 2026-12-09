@@ -14,6 +14,7 @@
 #include "core/referee_recovery.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "core/referee_placement.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/settings.hpp"
@@ -296,14 +297,18 @@ void Report(const char* what, const na::referee::Verdicts& v)
 }
 
 
-int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, bool try_quarter = false)
+int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, bool try_quarter = false, int one_at_a_time = 0)
 {
     uint64_t ordinal = 0;
+    unsigned confirms = 0; // jitter trials that left watching (`referee_jitter_trial ... phase=confirm`)
     rg::LastSample got;
     std::vector<ComPtr<ID3D12Resource>> keep;
     {
         using namespace na::referee;
         for (const auto path : {PlacementPath::Inline, PlacementPath::Native11}) {
+            // One path a run in that mode (1: DirectX 12, 2: DirectX 11): a trial begun on the first path would
+            // still hold the floor when the second one asked.
+            if (one_at_a_time && (one_at_a_time == 2) != (path == PlacementPath::Native11)) continue;
             rg::InvalidatePresentation(&d);
             const uint64_t proof = path == PlacementPath::Native11 ? 90010 : 0;
             const auto amount = [&] { return rg::SceneJitterAmount(&d, path, 1, 2, 3, ordinal, proof); };
@@ -354,10 +359,13 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                         if (!rg::TakeTrialSample(trace.ticket, sample)) return false;
                         CHECK(sample.delivered);
                     } else CHECK(!got.local_phase.empty());
-                    for (const auto& line : na::eventlog::Drain())
+                    for (const auto& line : na::eventlog::Drain()) {
+                        if (line.find("referee_jitter_trial") != std::string::npos && line.find("phase=confirm") != std::string::npos) ++confirms;
                         if (line.find("referee_jitter_geometry") != std::string::npos ||
                             line.find("referee_jitter_trial") != std::string::npos ||
+                            line.find("referee_ledger") != std::string::npos ||
                             line.find("referee_field_comparison") != std::string::npos) std::puts(line.c_str());
+                    }
                     if (amount() != strength) return true;
                 }
                 return true;
@@ -365,6 +373,39 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
             // VARIANT: referee/no-strength-reduction: the same vibrating edges, window after window, never weaken
             // the jitter (the coverage trial answers them by moving draws left off the jitter).
             (void)try_quarter;
+            if (one_at_a_time) {
+                // The Referee's coordinator on the card (core/referee_coordinator.hpp): while another asking decider
+                // is in the middle of an experiment, the jitter trial has its evidence, is held back and says so;
+                // when that experiment ends, the same evidence lets it begin. The other decider here is the world
+                // route, which the Referee's own judges never report, so nothing but this test ends its experiment.
+                using na::referee::Control;
+                const unsigned lane = path == PlacementPath::Native11 ? 0u : 1u;
+                const auto counts = [&] {
+                    auto& book = na::referee_ledger::Get();
+                    std::lock_guard<std::mutex> lock(book.m);
+                    return book.ledger.Of(Control::JitterAmount, lane);
+                };
+                const auto before = counts();
+                na::referee_ledger::Free(Control::WorldRoute, false);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 0, false, false);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 1, true, false);
+                confirms = 0;
+                REQUIRE(window(normal_jitter));
+                const auto held = counts();
+                CHECK(confirms == 0);                 // no trial began under another's experiment
+                CHECK(held.busy > before.busy);       // and it had wanted to: the evidence was there
+                CHECK(held.go == before.go);
+                CHECK(amount() == normal_jitter);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 1, false, false); // the other experiment ends, kept
+                REQUIRE(window(normal_jitter));
+                const auto freed = counts();
+                CHECK(confirms >= 1);                 // the same vibration now begins the trial
+                CHECK(freed.go > held.go);
+                CHECK(freed.unasked == before.unasked);
+                std::printf("Referee one at a time %s: held back %u time(s) while another experiment ran, began %u time(s) after it ended\n",
+                            shadow::Name(path), held.busy - before.busy, freed.go - held.go);
+                continue;
+            }
             for (int round = 0; round < 4; ++round) {
                 REQUIRE(window(normal_jitter));
                 CHECK(amount() == normal_jitter);
@@ -575,6 +616,11 @@ int main(int argc, char** argv)
         REQUIRE(ReplayField(argv[2],d,l)==0);
         CHECK(na::background::Stop(3000));
         return test::finish("referee_gpu_capture_field");
+    }
+    if (argc > 1 && (std::strcmp(argv[1], "--one-at-a-time") == 0 || std::strcmp(argv[1], "--one-at-a-time-native11") == 0)) {
+        REQUIRE(TestAdaptiveJitter(d, l, false, false, std::strcmp(argv[1], "--one-at-a-time") == 0 ? 1 : 2) == 0);
+        CHECK(na::background::Stop(3000));
+        return test::finish("referee_one_at_a_time");
     }
     if (argc > 1 && (std::strcmp(argv[1], "--jitter") == 0 || std::strcmp(argv[1], "--local-jitter") == 0 || std::strcmp(argv[1], "--quarter") == 0)) {
         REQUIRE(TestAdaptiveJitter(d, l, std::strcmp(argv[1], "--jitter") != 0, std::strcmp(argv[1], "--quarter") == 0) == 0);

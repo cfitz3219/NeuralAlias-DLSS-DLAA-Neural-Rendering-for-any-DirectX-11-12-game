@@ -130,6 +130,10 @@ na_host_test(j2_flow_shaders_compile_test SOURCES j2_flow_shaders_compile_test.c
 na_host_test(referee_gpu_test SOURCES referee_gpu_test.cpp LIBS host_capture host_settings d3dcompiler dxgi)
 add_test(NAME host_referee_transient_history_test COMMAND referee_gpu_test --transient-history)
 set_tests_properties(host_referee_transient_history_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS host)
+# One experiment at a time (core/referee_coordinator.hpp): the jitter trial waits while another experiment runs.
+add_test(NAME host_referee_one_at_a_time_test COMMAND referee_gpu_test --one-at-a-time)
+add_test(NAME host_referee_one_at_a_time_native11_test COMMAND referee_gpu_test --one-at-a-time-native11)
+set_tests_properties(host_referee_one_at_a_time_test host_referee_one_at_a_time_native11_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS host)
 add_test(NAME host_referee_jitter_gpu_test COMMAND referee_gpu_test --jitter)
 add_test(NAME host_referee_local_jitter_gpu_test COMMAND referee_gpu_test --local-jitter)
 add_test(NAME host_referee_quarter_jitter_gpu_test COMMAND referee_gpu_test --quarter)
