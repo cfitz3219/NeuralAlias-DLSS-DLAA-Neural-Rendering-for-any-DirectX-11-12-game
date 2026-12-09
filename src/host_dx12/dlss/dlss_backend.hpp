@@ -299,6 +299,9 @@ bool ReleaseIfDeviceRemoved();
 // `device`. Each device is tried at most once (it is kept alive while
 // remembered, so a recycled pointer can never be mistaken for it).
 bool EnsureOn(ID3D12Device* device, const wchar_t* data_path);
+// EnsureOn remembers a device its start failed on and answers false for it from then on. A caller with
+// its own bounded retry rule (core/retry_ladder.hpp) calls this before each new try. A running DLSS is not touched.
+void ForgetFailedStart();
 
 // Test seams (never set in the product): replace our own NGX start-up and the
 // device-removed check.

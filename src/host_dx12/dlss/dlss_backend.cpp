@@ -2107,6 +2107,12 @@ bool device_removed(ID3D12Device* d)
 void SetInitOwnOverrideForTests(bool (*init)(ID3D12Device*, const wchar_t*)) { g_init_override.store(init); }
 void SetDeviceRemovedProbeForTests(bool (*removed)(ID3D12Device*)) { g_removed_probe.store(removed); }
 
+void ForgetFailedStart()
+{
+    std::lock_guard<std::recursive_mutex> life(g_life_m);
+    g_tried_device.Reset();
+}
+
 bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
 {
     if (!device) return false;

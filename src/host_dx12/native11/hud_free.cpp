@@ -23,10 +23,30 @@ namespace na::native11::hud_free {
 namespace {
 
 struct Out { uint64_t id; uint32_t w, h; };
+// What one operation wrote. Nearly always one picture, so the first four are kept in the operation
+// itself: while the game's interface is being learned every draw adds an operation, and a list of
+// its own for each one was a memory allocation per draw on the game's drawing thread.
+struct Outs {
+    Out few[4]{};
+    uint32_t n = 0;
+    std::vector<Out> many; // only when more than four (a deferred command list that wrote many pictures)
+    void push_back(const Out& o)
+    {
+        if (!many.empty()) { many.push_back(o); return; }
+        if (n < 4) { few[n++] = o; return; }
+        many.assign(few, few + n);
+        many.push_back(o);
+    }
+    const Out* begin() const { return many.empty() ? few : many.data(); }
+    const Out* end() const { return many.empty() ? few + n : many.data() + many.size(); }
+    size_t size() const { return many.empty() ? n : many.size(); }
+    bool empty() const { return size() == 0; }
+    const Out& operator[](size_t i) const { return begin()[i]; }
+};
 struct Op {
     bool compute = false, transfer = false, blend = false, depth = false;
     bool listed = false, unknown = false; // a deferred command list run here (out = what it wrote; unknown: not known)
-    std::vector<Out> out;
+    Outs out;
     uint64_t list = 0, recording = 0;
 };
 

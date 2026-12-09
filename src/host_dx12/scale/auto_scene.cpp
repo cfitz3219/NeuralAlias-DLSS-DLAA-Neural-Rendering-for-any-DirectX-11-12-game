@@ -113,7 +113,13 @@ struct Bound {std::shared_ptr<Run> run;na::nr::native::RecordingLease lease;
     std::vector<FrameMemberState> checkpoint_states;
     std::unordered_set<const GpuConstants*> constants;std::vector<const GpuConstants*> constant_tail;
     struct PrivateState{ID3D12Resource* resource=nullptr;D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_COMMON;};
-    std::map<std::pair<uint64_t,UINT>,PrivateState> private_states;
+    // A flat list (a scene has a few dozen members at most): a map made a heap node per member on the
+    // game's drawing thread for every recording.
+    struct PrivateEntry{std::pair<uint64_t,UINT> first;PrivateState second;};
+    std::vector<PrivateEntry> private_states;
+    PrivateState& private_state(uint64_t member,UINT sub){
+        for(auto& e:private_states)if(e.first.first==member&&e.first.second==sub)return e.second;
+        private_states.push_back({{member,sub},{}});return private_states.back().second;}
     bool batch_open=false;
     const PreparedBindings* targets_plan=nullptr,*viewports_plan=nullptr,*scissors_plan=nullptr;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0,restore_serial=0;
@@ -248,7 +254,7 @@ public:
             const UINT first=use.subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES?0:use.subresource;
             const UINT end=use.subresource==D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES?(stencil?2u:1u):first+1;
             bool unordered=false;
-            for(UINT sub=first;sub<end;++sub){auto& state=recording.private_states[{use.member,sub}];state.resource=member->reduced.Get();
+            for(UINT sub=first;sub<end;++sub){auto& state=recording.private_state(use.member,sub);state.resource=member->reduced.Get();
                 if(state.state!=use.state){D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     barrier.Transition={state.resource,sub,state.state,use.state};add(barrier);state.state=use.state;}
                 else unordered|=(use.state&D3D12_RESOURCE_STATE_UNORDERED_ACCESS)!=0;

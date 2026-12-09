@@ -212,6 +212,20 @@ bool still_same(HANDLE h, const Tracked& t)
     return identity(h, &v, &i) && v == t.volume && i == t.index;
 }
 
+// The table of tracked handles is full: entries whose handle no longer names their file (closed, or
+// the handle value reused) are let go. Emptying the whole table also dropped the settings file the
+// game had open at that moment, so its next read or save went past us.
+void drop_stale_handles()
+{
+    for (auto it = g_handles.begin(); it != g_handles.end();) {
+        if (still_same(it->first, it->second)) { ++it; continue; }
+        const HANDLE gone = it->first;
+        it = g_handles.erase(it);
+        untrack_slot(gone);
+    }
+    if (g_handles.size() > 256) g_handles.clear(); // every one of them still open: the old rule, as a bound
+}
+
 void on_open(HANDLE h, std::wstring path, DWORD access, DWORD flags)
 {
     if (h == INVALID_HANDLE_VALUE || t_inside || !candidate(path)) return;
@@ -250,7 +264,7 @@ void on_open(HANDLE h, std::wstring path, DWORD access, DWORD flags)
         for (const Identity& k : g_known) have |= k.volume == t.volume && k.index == t.index;
         if (!have && g_known.size() < 64) g_known.push_back({t.volume, t.index, t.path});
     }
-    if (g_handles.size() > 256) g_handles.clear(); // bounded: stale entries only
+    if (g_handles.size() > 256) drop_stale_handles();
     g_handles[h] = std::move(t);
     track_slot(h);
 }
@@ -444,7 +458,7 @@ bool adopt(HANDLE h, const char* why)
                   known ? " (same file as an open we saw)" : "", sync ? "" : " (asynchronous handle)");
     log_line(line);
     ++g_stats.handles_adopted;
-    if (g_handles.size() > 256) g_handles.clear();
+    if (g_handles.size() > 256) drop_stale_handles();
     g_handles[h] = std::move(t);
     track_slot(h);
     return true;
@@ -611,7 +625,13 @@ void on_view(HANDLE section, HANDLE process, PVOID* base, PSIZE_T size, ULONG pr
     }
     if (!(g_fraction > 0)) return;
     char* d = static_cast<char*>(*base);
-    const size_t n = strnlen(d, (std::min)(static_cast<size_t>(*size), static_cast<size_t>(kMaxFileBytes)));
+    // The text's length inside the view (the view is whole pages; the file ends before that). A
+    // UTF-16 file has a zero byte in almost every character, so it is measured in 16-bit units:
+    // measured in bytes it ended after one to three bytes and was never patched.
+    const size_t cap = (std::min)(static_cast<size_t>(*size), static_cast<size_t>(kMaxFileBytes));
+    const unsigned char* u = static_cast<const unsigned char*>(*base);
+    const bool wide_text = cap >= 4 && ((u[0] == 0xFF && u[1] == 0xFE) || (u[0] && !u[1] && u[2] && !u[3]));
+    const size_t n = wide_text ? wcsnlen(static_cast<const wchar_t*>(*base), cap / 2) * 2 : strnlen(d, cap);
     DWORD old = 0;
     const bool priv = n && VirtualProtect(d, n, PAGE_WRITECOPY, &old);
     std::snprintf(line, sizeof line, "view of %s: %zu bytes, view protection 0x%lx%s", utf8(sct.path).c_str(), n,
