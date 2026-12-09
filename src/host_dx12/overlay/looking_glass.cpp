@@ -2,6 +2,8 @@
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <thread>
 
 namespace na::looking_glass
 {
@@ -82,6 +84,26 @@ void Encoded(const float in[3], color::Encoding encoding, float out[3])
     }
 }
 
+// The two shader programs, compiled once for the whole run. Warm() does it on a thread of its own
+// soon after the menu exists, so the first Loupe or Split no longer compiles inside the game's Present.
+struct Compiled
+{
+    ComPtr<ID3DBlob> vs, ps;
+    bool ok = false;
+};
+const Compiled &CompiledShaders()
+{
+    static std::once_flag once;
+    static Compiled c;
+    std::call_once(once, [] {
+        c.ok = SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "vs", "vs_5_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &c.vs, nullptr)) &&
+               SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "ps", "ps_5_0",
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &c.ps, nullptr));
+    });
+    return c;
+}
+
 bool Pipeline(ID3D12Device *device, Pair &p)
 {
     D3D12_DESCRIPTOR_RANGE textures{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
@@ -98,14 +120,12 @@ bool Pipeline(ID3D12Device *device, Pair &p)
     smooth.MaxLOD = D3D12_FLOAT32_MAX;
     smooth.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC sig{2, args, 1, &smooth, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    ComPtr<ID3DBlob> root, vs, ps;
-    if (FAILED(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &root, nullptr)) ||
-        FAILED(device->CreateRootSignature(0, root->GetBufferPointer(), root->GetBufferSize(), IID_PPV_ARGS(&p.root))) ||
-        FAILED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "vs", "vs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, nullptr)) ||
-        FAILED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "ps", "ps_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, nullptr)))
+    ComPtr<ID3DBlob> root;
+    const Compiled &compiled = CompiledShaders();
+    if (!compiled.ok || FAILED(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &root, nullptr)) ||
+        FAILED(device->CreateRootSignature(0, root->GetBufferPointer(), root->GetBufferSize(), IID_PPV_ARGS(&p.root))))
         return false;
+    ID3DBlob *vs = compiled.vs.Get(), *ps = compiled.ps.Get();
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.pRootSignature = p.root.Get();
     d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -127,6 +147,12 @@ bool Pipeline(ID3D12Device *device, Pair &p)
     return SUCCEEDED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p.pipeline)));
 }
 } // namespace
+
+void Warm()
+{
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread([] { CompiledShaders(); }).detach(); });
+}
 
 bool Matches(const Pair &p, ID3D12CommandQueue *queue, UINT width, UINT height, DXGI_FORMAT format,
              na::color::Encoding encoding)

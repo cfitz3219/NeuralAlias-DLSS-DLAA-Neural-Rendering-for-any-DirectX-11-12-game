@@ -36,7 +36,9 @@ if(NOT WIN32)
     add_subdirectory(construction/tests/cpu tests/cpu)
   endif()
   add_subdirectory(installer) # the desktop installer's portable half and its test
-  message(STATUS "Non-Windows: portable core + CPU tests only (DX12 host needs Windows/MSVC x64)")
+  include(src/host_vk/host_vk.cmake)                         # Vulkan layer (portable; off unless a game's ini turns it on)
+  add_subdirectory(construction/tests/host_vk tests/host_vk) # its synthetic Vulkan game (needs a loader + driver)
+  message(STATUS "Non-Windows: portable core + CPU tests + the Vulkan layer (DX12 host needs Windows/MSVC x64)")
   return()
 endif()
 
@@ -500,6 +502,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/host/CMakeLists.txt")
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tools/CMakeLists.txt")
   add_subdirectory(construction/tools tools)       # (C5): nr_replay (local-only, needs SDK lib)
+endif()
+
+# -------------------------------------------------------------------- Vulkan layer
+# NeuralAliasVulkan.dll + manifest (construction/docs/VULKAN-HOOKS.md). A separate file that no
+# DX11/DX12 package loads; it does nothing unless a game's ini has [vulkan] enabled=1. 64-bit only.
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+  include(src/host_vk/host_vk.cmake)
+  add_subdirectory(construction/tests/host_vk tests/host_vk)
 endif()
 
 # -------------------------------------------------------------------- desktop installer

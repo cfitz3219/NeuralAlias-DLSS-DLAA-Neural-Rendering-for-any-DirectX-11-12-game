@@ -200,6 +200,15 @@ bool SharedFences::Retired(uint64_t native_value, uint64_t effects_value) const
 }
 SharedFences::~SharedFences() { if (retire_event_) CloseHandle(static_cast<HANDLE>(retire_event_)); }
 
+void SharedFences::Reset()
+{
+    context_.Reset(); queue_.Reset();
+    native11_.Reset(); effects11_.Reset(); native12_.Reset(); effects12_.Reset();
+    native_value_ = native_submitted_ = effects_value_ = 0;
+    failure_ = S_OK;
+    if (retire_event_) { CloseHandle(static_cast<HANDLE>(retire_event_)); retire_event_ = nullptr; }
+}
+
 bool SharedFences::WaitRetired(uint64_t native_value, uint64_t effects_value, uint32_t timeout_ms)
 {
     if (FAILED(failure_) || !native12_ || !effects12_ || !native_value || native_value > native_submitted_) return false;

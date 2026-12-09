@@ -2480,12 +2480,13 @@ void nudge_restore(HWND hwnd)
         g_nudge_pending.store(0, std::memory_order_release);
         return;
     }
+    const DWORD refused = GetLastError(); // SetWindowPos's own error, read before any other call replaces it
     ++g_nudge_restore_tries;
     g_nudge_retries.store(g_nudge_restore_tries, std::memory_order_relaxed);
     if (g_nudge_restore_tries >= kNudgeRestoreRetries) {
         KillTimer(hwnd, kNudgeTimer);
         char buf[96];
-        snprintf(buf, sizeof(buf), "the window refused to return to %dx%d (error %lu)", w, h, GetLastError());
+        snprintf(buf, sizeof(buf), "the window refused to return to %dx%d (error %lu)", w, h, refused);
         nudge_fail(buf);
     } // else the timer fires again
 }
@@ -3073,6 +3074,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
     // the presentation worker to an inline Home frame.
     if (!ImGui_ImplDX12_CreateDeviceObjects()) return false;
     attempt.committed=true;
+    looking_glass::Warm(); // the Loupe/Split shader programs, compiled ahead on a thread of their own
     g_state.imgui_ready = true;
     g_state.swapchain = sc;
     g_initialized.store(1, std::memory_order_release);
@@ -3523,7 +3525,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
     }
     // Designed on a 1080-line screen at the default menu scale; follows [overlay] scale and the
     // screen like the earlier menu (same size on screen up to 1440 lines, no larger above).
-    const float scale = (na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f;
+    const float scale = na::glass::FitScale((na::ui::Cfg().scale / 1.25f) * (std::min)(h, 1440.0f) / 1080.0f, w);
     static na::glass::Snapshot snapshot; // reused: its strings and list keep their storage
     na::glass::FillSnapshot(snapshot, g_game_name);
     // The HDR brightness reference also places the menu's own white, so it is live on any HDR picture.

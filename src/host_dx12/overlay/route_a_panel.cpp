@@ -361,13 +361,9 @@ void DrawPicture()
             StatusLine(2, "NVIDIA's software refused the requested mode for this size; the game's own mode is in use.");
         RowDivider();
         bool size_matches = rw && ngx.last_sr_in_w == rw && ngx.last_sr_in_h == rh;
-        static bool engine_clicked = false;
-        static bool admission_failed = false;
         static bool rebuild_clicked = false;   // generic: window nudge so the game rebuilds its DLSS
         static bool rebuild_refused = false;
         static uint32_t rebuild_attempts_at = 0;
-        static bool unreal_clicked = false;
-        static bool unreal_refused = false;
         static bool mode_clicked = false;     // one Apply across all resolution methods (mode_control)
         static bool mode_refused = false;
         // Any game upscaler counts: plain DLSS (feature 1) or Ray Reconstruction (13).
@@ -379,8 +375,7 @@ void DrawPicture()
         ImGui::BeginDisabled(!enabled || blocked || !have_upscaler || engine_busy);
         BeginRow("Apply changes", follow_game ? "Update the preset while keeping the game's resolution." : "Update the picture mode and preset together.", ButtonWidth("Apply"));
         if (Button("Apply")) {
-            admission_failed = false;
-            engine_clicked = rebuild_clicked = rebuild_refused = unreal_clicked = unreal_refused = mode_clicked = mode_refused = false;
+            rebuild_clicked = rebuild_refused = mode_clicked = mode_refused = false;
             g_apply_clicked = false;
             // Plain DLSS can take a new PRESET in place (A46). A size change, or any
             // change while the game uses Ray Reconstruction, needs the game to
@@ -439,22 +434,7 @@ void DrawPicture()
             StatusLine(ms.state == na::mode::State::Confirmed ? 1 : ms.state == na::mode::State::Trying ? 0 : 2,
                        mode_refused && ms.state != na::mode::State::Trying ? "A previous Apply is still running. Try again in a moment." : ms.reason);
         }
-        if (unreal_clicked) {
-            const na::unreal::SpStatus now = na::unreal::GetScreenPercentageStatus();
-            const int level = now.state == na::unreal::SpState::Confirmed ? 1 :
-                              now.state == na::unreal::SpState::Applying ? 0 : 2;
-            StatusLine(unreal_refused && now.state != na::unreal::SpState::Applying ? 2 : level, now.reason);
-        }
-        if (engine_clicked) {
-            auto progress = engine_apply_status();
-            if (admission_failed)
-                StatusLine(2, progress.available ? "Another change is in progress, or the selection changed. Try Apply again." : progress.reason);
-            else if (progress.choice.mode != st.dlss_mode.load() || progress.choice.preset != st.preset.load())
-                StatusLine(2, "Selection changed. Choose Apply to update the picture.");
-            else
-                StatusLine(progress.stage == na::tlou1::Stage::Confirmed ? 1 :
-                           (progress.stage == na::tlou1::Stage::Failed || progress.stage == na::tlou1::Stage::Cancelled ? 2 : 0), progress.reason);
-        } else if (ngx.reapply_pending)
+        if (ngx.reapply_pending)
             StatusLine(0, "Applying the preset at the next frame.");
         else if (g_apply_clicked && ngx.reapplies > g_apply_ok_at)
             StatusLine(1, follow_game ? "Preset request applied; the game's resolution is retained." : "Preset applied. The picture mode already matches your selection.");

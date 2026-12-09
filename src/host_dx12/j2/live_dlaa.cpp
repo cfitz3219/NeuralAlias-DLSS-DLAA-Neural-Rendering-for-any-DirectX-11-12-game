@@ -2963,7 +2963,18 @@ bool dlss_on()
     CreateDirectoryW(path, nullptr);
     const uint64_t began = GetTickCount64();
     na::dlss::SetUpscalerWanted(na::upscaler::FromStored(na::settings::Get().j2_upscaler.load())); // DLSS | FSR 3.1, this game's stored choice
+    // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
+    // 60 seconds, then it stays off. Before this the device was remembered as failed and never tried again.
+    static na::retry::Ladder start_retry; // every caller holds g.m
+    const uint64_t now_ms = GetTickCount64();
+    bool retried = false;
+    if (start_retry.down && start_retry.MayRun(now_ms, &retried) && retried) {
+        na::dlss::ForgetFailedStart();
+        na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.retries);
+    }
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
+    if (on) start_retry.Reset();
+    else if (!start_retry.down) start_retry.Fail(now_ms);
     {
         static unsigned said = 0;
         const uint64_t ms = GetTickCount64() - began;

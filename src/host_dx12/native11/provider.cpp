@@ -84,6 +84,7 @@ enum CtxSlot : uint32_t {
     kBegin = 27, kEnd = 28, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
     kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
     kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
+    kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kRSGetViewports = 95,
     kClearState = 110, kFinishCommandList = 114,
     // ID3D11DeviceContext1
     kCopyRegion1 = 115, kDiscardResource = 117, kDiscardView = 118, kSwapContextState = 131, kClearView = 132, kDiscardView1 = 133,
@@ -299,6 +300,26 @@ struct Ctx {
     UINT world_attachment_count = 0;
     uint64_t world_closed_frame = ~uint64_t{0};
     std::optional<bool> world_uavs;
+    // VARIANT: world/targets-stay-bound
+    // The small pictures stay bound from one world draw to the next (DrawWorld), so a run of the world's
+    // draws pays for the change of targets and viewport once, not twice around every draw. The game's own
+    // binding is put back (ReleaseWorldBinding) before the game, or any reader of ours, can see or use it:
+    // at every draw that does not go small, wherever the full-size pictures are brought up to date
+    // (FinishWorld), and when the bound targets or viewports are asked for.
+    struct WorldBound {
+        bool on = false;
+        bool vp_stale = false;            // the viewports were set again since ours went in: `original` is not theirs
+        bool stencil_view_writes = false; // the bound depth view lets stencil be written
+        bool depth_written = false, color_written = false;
+        UINT slots = 0, auxiliary_count = 0;
+        ComPtr<ID3D11RenderTargetView> high[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+        ComPtr<ID3D11DepthStencilView> depth;
+        ID3D11RenderTargetView* low[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        ID3D11DepthStencilView* low_depth = nullptr;
+        WorldJob::Attachment* auxiliary[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+        std::shared_ptr<WorldJob> job;    // the small pictures' owner, held while they are bound
+        D3D11_VIEWPORT original{};
+    } world_bound;
     // The full-size pictures the bound pixel shader reads (a copy of the frame for water, depth for soft
     // edges): which slots, and whether the shader finds its place by pixel position. Settled once per
     // binding of shader and views (ScanWorldInputs).
@@ -319,6 +340,7 @@ struct Ctx {
         uint32_t world_draws = 0, last_query_draw = 0;
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
+        uint32_t binds = 0;    // times the small pictures were bound in place of the game's (world/targets-stay-bound)
         uint32_t held[size_t(WorldHold::kCount)] = {};
         bool last_passed = false;
     } tally;
@@ -702,6 +724,12 @@ std::atomic<bool> g_left_name_frame{false};
 // draw call itself excluded, which is draw_driver). Reported per timed frame in milliseconds.
 std::atomic<bool> g_time_frame{false};
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
+// draw_ours split by part (2026-12-08: one number could not say WHICH work around a draw costs the time).
+// event = everything DrawEvent does (jitter and coarse shading are inside it and also shown alone);
+// forward = passing the draw on, the game's own call included (take draw_driver off), with the screen-reader
+// check shown alone; hud = the picture without the interface; replay = Object Replay after the draw.
+std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
+    g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 struct TscScope {
     uint64_t t0;
@@ -773,9 +801,25 @@ struct Inside {
 
 // The game sees its own full-size views whenever control returns to it. Materialize
 // deferred pixel writes before a consumer or a game write can observe those views.
+void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->world_bound.on) return;
+    auto& bound = x->world_bound;
+    Inside own;
+    ID3D11RenderTargetView* high[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    for (UINT i = 0; i < bound.slots; ++i) high[i] = bound.high[i].Get();
+    c->OMSetRenderTargets(bound.slots, high, bound.depth.Get());
+    // Viewports set since ours went in are the game's (or this frame's sample of them) already.
+    if (!bound.vp_stale) c->RSSetViewports(1, &bound.original);
+    for (auto& view : bound.high) view.Reset();
+    bound.depth.Reset();
+    bound.job.reset();
+    bound.on = bound.vp_stale = false;
+}
 void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
 {
     if (!x) return;
+    ReleaseWorldBinding(c, x);
     if (x->would_dirty) { // counted only: this is where the full-size pictures would be brought up to date
         x->would_dirty = x->would_depth_dirty = false;
         if (x->tally_frame == g_frame) ++x->tally.restores;
@@ -968,6 +1012,10 @@ using PFN_OMSetRTUAV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D
                                                 UINT, ID3D11UnorderedAccessView* const*, const UINT*);
 using PFN_OMSetDSS = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilState*, UINT);
 using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
+using PFN_OMGetRT = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**);
+using PFN_OMGetRTUAV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView**, ID3D11DepthStencilView**, UINT, UINT,
+                                                ID3D11UnorderedAccessView**);
+using PFN_RSGetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT*, D3D11_VIEWPORT*);
 using PFN_CopyRegion = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT,
                                                 const D3D11_BOX*);
 using PFN_CopyResource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
@@ -1005,6 +1053,9 @@ struct Originals {
     PFN_OMSetRTUAV om_rt_uav = nullptr;
     PFN_OMSetDSS om_dss = nullptr;
     PFN_RSSetViewports rs_vp = nullptr;
+    PFN_OMGetRT om_get_rt = nullptr;
+    PFN_OMGetRTUAV om_get_rt_uav = nullptr;
+    PFN_RSGetViewports rs_get_vp = nullptr;
     PFN_CopyRegion copy_region = nullptr;
     PFN_CopyResource copy_resource = nullptr;
     PFN_UpdateSub update = nullptr;
@@ -1567,6 +1618,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     if (boundary == Boundary::BeforeHud && IdOf(g_color_ref.Get()) != sel.color && immediate) {
         // A picture drawn straight onto the screen is not held between frames (see OnPresent). The
         // draw about to happen is into the picture, so the context has it bound: take it from there.
+        if (auto held = g_ctx.find(immediate); held != g_ctx.end()) ReleaseWorldBinding(immediate, held->second.get());
         Inside in;
         ComPtr<ID3D11RenderTargetView> bound;
         immediate->OMGetRenderTargets(1, &bound, nullptr);
@@ -2390,6 +2442,7 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
         for (UINT i = 0; i < n; ++i) v[i] = x->vps[i];
         g_vpj_restores.fetch_add(1, std::memory_order_relaxed);
     }
+    x->world_bound.vp_stale = true;
     O(c, x).rs_vp(c, n, v); // the original: not a change of the game's viewports
 }
 
@@ -2507,8 +2560,9 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
     Ctx* x = Get(c);
     if (!x) return nullptr;
-    VpjBeforeDraw(c, x, vertices);
-    CoarseBeforeDraw(c, x);
+    TscScope timed_event(g_tsc_part_event);
+    { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
+    { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
         if (x->sampler_policy != policy) {
@@ -3093,7 +3147,8 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
     c->PSGetShader(&shader, nullptr, nullptr);
     if (!shader) return {};
     ComPtr<ID3D11RenderTargetView> target;
-    c->OMGetRenderTargets(1, &target, nullptr);
+    if (x->world_bound.on) target = x->world_bound.high[0]; // the small pictures are bound in its place (world/targets-stay-bound)
+    else c->OMGetRenderTargets(1, &target, nullptr);
     if (!target) return {};
     D3D11_RENDER_TARGET_VIEW_DESC target_view{};
     target->GetDesc(&target_view);
@@ -3457,68 +3512,97 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     c->GetPredication(&pred, &value);
     if (pred) return held(WorldHold::Predicated);
     constexpr UINT kTargets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    auto& bound = x->world_bound;
+    const bool live_now = g_world_live.load(std::memory_order_relaxed) && !g_world_reference.load(std::memory_order_relaxed);
+    if (bound.on) {
+        // The small pictures are still bound from the draw before (world/targets-stay-bound). Whatever puts
+        // the game's own back is done before this draw relies on them: another level's pictures, or this
+        // draw reading the world's own full-size picture, which must first hold the frame so far.
+        if (bound.job != x->world) ReleaseWorldBinding(c, x);
+        else {
+            if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
+            const auto& reads = x->world_inputs;
+            if (live_now ? (reads.own_depth && x->world_depth_dirty) || (reads.own_colour && x->world_dirty)
+                         : (reads.own_depth && x->would_depth_dirty) || (reads.own_colour && x->would_dirty)) FinishWorld(c, x);
+        }
+    }
     ID3D11RenderTargetView* high[kTargets]{};
     ID3D11RenderTargetView* low[kTargets]{};
     ComPtr<ID3D11RenderTargetView> refs[kTargets];
     ComPtr<ID3D11DepthStencilView> depth_view;
-    // Read the complete OM binding so holes keep their shader output slot.
-    const UINT slots = first_color && x->rt_count == 1 ? 1 : kTargets;
-    c->OMGetRenderTargets(slots, high, &depth_view);
-    for (UINT i = 0; i < slots; ++i) refs[i].Attach(high[i]);
-
     ID3D11DepthStencilView* low_depth = nullptr;
-    bool depth_written = false, color_written = false, attachments_ready = true;
-    bool stencil_written = false;
+    bool depth_written = false, color_written = false, stencil_view_writes = false;
     UINT bound_slots = 0, auxiliary_count = 0;
     Ctx::WorldJob::Attachment* auxiliary[kTargets]{};
-    // VARIANT: world/raster-multiple-targets
-    for (UINT i = 0; i < slots; ++i) {
-        if (!high[i]) continue;
-        bound_slots = i + 1;
-        const Id resource = ResourceOfView(high[i]);
-        if (resource == job.color) {
-            D3D11_RENDER_TARGET_VIEW_DESC cv{};
-            high[i]->GetDesc(&cv);
-            if (cv.Format != job.color_format || cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
-                cv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
-            low[i] = job.raster.Target();
-            color_written = true;
-        } else {
-            if (!resource || resource == g_backbuffer) return held(WorldHold::SeveralTargets);
-            auto* target = FindWorldAttachment(job, high[i], resource, i, first_color);
-            if (!target) {
-                attachments_ready = false;
-                continue;
+    if (bound.on) {
+        // The game has not bound other targets since (its doing so puts its own back first): what was
+        // settled for this binding holds for this draw.
+        bound_slots = bound.slots;
+        for (UINT i = 0; i < bound_slots; ++i) low[i] = bound.low[i];
+        depth_view = bound.depth;
+        low_depth = bound.low_depth;
+        depth_written = bound.depth_written;
+        color_written = bound.color_written;
+        stencil_view_writes = bound.stencil_view_writes;
+        auxiliary_count = bound.auxiliary_count;
+        for (UINT i = 0; i < auxiliary_count; ++i) auxiliary[i] = bound.auxiliary[i];
+    } else {
+        // Read the complete OM binding so holes keep their shader output slot.
+        const UINT slots = first_color && x->rt_count == 1 ? 1 : kTargets;
+        c->OMGetRenderTargets(slots, high, &depth_view);
+        for (UINT i = 0; i < slots; ++i) refs[i].Attach(high[i]);
+
+        bool attachments_ready = true;
+        // VARIANT: world/raster-multiple-targets
+        for (UINT i = 0; i < slots; ++i) {
+            if (!high[i]) continue;
+            bound_slots = i + 1;
+            const Id resource = ResourceOfView(high[i]);
+            if (resource == job.color) {
+                D3D11_RENDER_TARGET_VIEW_DESC cv{};
+                high[i]->GetDesc(&cv);
+                if (cv.Format != job.color_format || cv.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+                    cv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
+                low[i] = job.raster.Target();
+                color_written = true;
+            } else {
+                if (!resource || resource == g_backbuffer) return held(WorldHold::SeveralTargets);
+                auto* target = FindWorldAttachment(job, high[i], resource, i, first_color);
+                if (!target) {
+                    attachments_ready = false;
+                    continue;
+                }
+                low[i] = target->raster.Target();
+                auxiliary[auxiliary_count++] = target;
             }
-            low[i] = target->raster.Target();
-            auxiliary[auxiliary_count++] = target;
+        }
+        if (!attachments_ready) return held(WorldHold::SeveralTargets);
+        if (auxiliary_count && !job.visible_active) {
+            const bool failed = job.visible_prepared.load(std::memory_order_acquire) && !job.visible_ready;
+            return held(failed ? WorldHold::SeveralTargets : WorldHold::Preparing);
+        }
+        if (first_color && !color_written) return held(WorldHold::PictureKind);
+        if (!bound_slots && !depth) return held(WorldHold::PictureKind);
+        if (!depth && depth_view) return held(WorldHold::SeveralTargets);
+        if (depth) {
+            D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
+            if (!depth_view) return held(WorldHold::PictureKind);
+            depth_view->GetDesc(&dv);
+            if (ResourceOfView(depth_view.Get()) != job.depth || dv.Format != job.depth_format || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ||
+                dv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
+            low_depth = job.raster.DepthView(dv.Flags);
+            if (!low_depth) return held(WorldHold::PictureKind);
+            depth_written = !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
+            stencil_view_writes = !(dv.Flags & D3D11_DSV_READ_ONLY_STENCIL);
         }
     }
-    if (!attachments_ready) return held(WorldHold::SeveralTargets);
-    if (auxiliary_count && !job.visible_active) {
-        const bool failed = job.visible_prepared.load(std::memory_order_acquire) && !job.visible_ready;
-        return held(failed ? WorldHold::SeveralTargets : WorldHold::Preparing);
-    }
-    if (first_color && !color_written) return held(WorldHold::PictureKind);
-    if (!bound_slots && !depth) return held(WorldHold::PictureKind);
-    if (!depth && depth_view) return held(WorldHold::SeveralTargets);
-    if (depth) {
-        D3D11_DEPTH_STENCIL_VIEW_DESC dv{};
-        if (!depth_view) return held(WorldHold::PictureKind);
-        depth_view->GetDesc(&dv);
-        if (ResourceOfView(depth_view.Get()) != job.depth || dv.Format != job.depth_format || dv.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ||
-            dv.Texture2D.MipSlice) return held(WorldHold::PictureKind);
-        low_depth = job.raster.DepthView(dv.Flags);
-        if (!low_depth) return held(WorldHold::PictureKind);
-        depth_written = !(dv.Flags & D3D11_DSV_READ_ONLY_DEPTH);
-        stencil_written = x->stencil_writes && !(dv.Flags & D3D11_DSV_READ_ONLY_STENCIL);
-    }
+    const bool stencil_written = x->stencil_writes && stencil_view_writes;
     if (!x->world_inputs.scanned) ScanWorldInputs(c, x, job);
     auto& use = x->world_inputs;
     const auto policy = static_cast<referee::WorldInputs>(g_world_inputs.load(std::memory_order_relaxed));
     const bool corner = use.n && (policy == referee::WorldInputs::Corner || (policy == referee::WorldInputs::ByShader && use.by_position));
     if (corner && use.refused_frame == g_frame) return held(WorldHold::FullSizeInput);
-    const bool live = g_world_live.load(std::memory_order_relaxed) && !g_world_reference.load(std::memory_order_relaxed);
+    const bool live = live_now;
     // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
     // hold this frame so far before it is read or made small. Only when it is behind: a run of such draws
     // that do not write depth brings it up to date once.
@@ -3563,8 +3647,6 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         if (x->world_inputs_seen.size() > 8192) x->world_inputs_seen.clear();
         if (x->world_inputs_seen.insert(use.shader).second) x->world_inputs_new = true;
     }
-    D3D11_VIEWPORT original{}; UINT count = 1;
-    c->RSGetViewports(&count, &original);
     D3D11_RECT rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT rect_count = 0;
     {
@@ -3600,9 +3682,6 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     x->world_stencil_written |= stencil_written;
     x->pristine_color = x->pristine_depth = false;
     const float sx = float(job.width) / job.raster.native_width, sy = float(job.height) / job.raster.native_height;
-    auto scaled_view = original;
-    scaled_view.TopLeftX *= sx; scaled_view.Width *= sx;
-    scaled_view.TopLeftY *= sy; scaled_view.Height *= sy;
     if (rect_count) {
         D3D11_RECT scaled[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
         for (UINT i = 0; i < rect_count; ++i)
@@ -3611,14 +3690,41 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         c->RSSetScissorRects(rect_count, scaled);
     }
     if (x->coarse_rate) CoarseApply(c, x, 0);
-    c->OMSetRenderTargets(bound_slots, low, low_depth);
-    c->RSSetViewports(1, &scaled_view);
+    // The viewports as they are now are the game's (with this frame's sample when it is on) whenever
+    // ours are not in: at the first draw of a run, and after they were set again during it.
+    const bool place_viewport = !bound.on || bound.vp_stale;
+    if (place_viewport) { UINT count = 1; c->RSGetViewports(&count, &bound.original); }
+    if (!bound.on) {
+        c->OMSetRenderTargets(bound_slots, low, low_depth);
+        bound.slots = bound_slots;
+        for (UINT i = 0; i < kTargets; ++i) {
+            if (i < bound_slots) bound.high[i] = refs[i];
+            else bound.high[i].Reset();
+            bound.low[i] = i < bound_slots ? low[i] : nullptr;
+        }
+        bound.depth = depth_view;
+        bound.low_depth = low_depth;
+        bound.depth_written = depth_written;
+        bound.color_written = color_written;
+        bound.stencil_view_writes = stencil_view_writes;
+        bound.auxiliary_count = auxiliary_count;
+        for (UINT i = 0; i < kTargets; ++i) bound.auxiliary[i] = i < auxiliary_count ? auxiliary[i] : nullptr;
+        bound.job = x->world;
+        bound.on = true;
+        ++x->tally.binds;
+    }
+    if (place_viewport) {
+        auto scaled_view = bound.original;
+        scaled_view.TopLeftX *= sx; scaled_view.Width *= sx;
+        scaled_view.TopLeftY *= sy; scaled_view.Height *= sy;
+        c->RSSetViewports(1, &scaled_view);
+        bound.vp_stale = false;
+    }
     if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &copies[i]);
     forward();
     if (corner) for (UINT i = 0; i < use.n; ++i) if (copies[i]) c->PSSetShaderResources(use.slot[i], 1, &sources[i]);
     release_sources();
-    c->OMSetRenderTargets(bound_slots, high, depth_view.Get());
-    c->RSSetViewports(1, &original);
+    // The small pictures and their viewport stay in for the next draw of the run (ReleaseWorldBinding).
     if (rect_count) c->RSSetScissorRects(rect_count, rects);
     x->world_frame = g_frame;
     x->world_small_frame = g_frame;
@@ -3760,13 +3866,13 @@ void WorldRouteFrame(uint64_t ended)
         const char* input_why = tally.input_refusal;
         na::eventlog::Emit("native11_world_route",
             "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{small_draws=%u would_be_small=%u held_draws=%u breaks=%u brought_up_to_date=%u reads_full_size=%u corner_copies=%u}"
-            " held_by{%s } rehearsal=%u/%u live=%d inputs=%s looks=%u corner_fills=%llu shaders{known=%llu unknown=%llu}%s%s",
+            " held_by{%s } rehearsal=%u/%u live=%d inputs=%s looks=%u corner_fills=%llu shaders{known=%llu unknown=%llu} target_changes=%u%s%s",
             st.state == State::Small ? "small" : st.state == State::Checking ? "small(referee-looking)" : st.state == State::Preparing ? "preparing" : "held",
             asked, WorldHoldText(st.why), (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames, (unsigned long long)st.held_frames,
             tally.went_small, tally.would, st.held_draws, tally.breaks, tally.restores, tally.inputs, tally.corners, holds, r.rehearsal.Clean(), r.rehearsal.Needed(), int(r.live),
             st.inputs, st.looks, (unsigned long long)st.corner_fills,
             (unsigned long long)g_ps_known.load(std::memory_order_relaxed), (unsigned long long)g_ps_unknown.load(std::memory_order_relaxed),
-            input_why ? " input_refused=" : "", input_why ? input_why : "");
+            tally.binds, input_why ? " input_refused=" : "", input_why ? input_why : "");
     }
 }
 
@@ -3775,7 +3881,8 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
 {
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
-    const auto mark = CheckScreenReader(c, state);
+    TscScope timed_forward(g_tsc_part_forward);
+    const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -3784,6 +3891,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
     const WorldDraw drawn = DrawWorld(c, state, forward);
     if (drawn != WorldDraw::Small) {
+        ReleaseWorldBinding(c, state); // this draw is the game's own: so are its targets and viewports
         if (state && state->world) {
             // A draw at full size (another picture's, one the world could not take small, a rehearsal
             // frame's): the full-size pictures are brought up to date before it, and what it writes into
@@ -3867,6 +3975,7 @@ void NoteListDrawWrites(ID3D11DeviceContext* c, Ctx* x)
 
 void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
 {
+    TscScope timed(g_tsc_part_hud);
     if (x && x->deferred && !t_inside) NoteListDrawWrites(c, x);
     if (!hud_free::Wanted() || !x || x->deferred || t_inside) return;
     hud_free::DrawFacts f;
@@ -3885,6 +3994,7 @@ void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawAr
 void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
 {
     if (!x || !draw_replay::Active()) return;
+    TscScope timed(g_tsc_part_replay);
     draw_replay::DrawFacts f;
     f.frame = g_frame;
     f.deferred = x->deferred;
@@ -4220,8 +4330,29 @@ void STDMETHODCALLTYPE RSSetViewports_d(ID3D11DeviceContext* c, UINT n, const D3
         x->vp_n = v ? (std::min)(n, UINT(D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE)) : 0u;
         for (UINT i = 0; i < x->vp_n; ++i) x->vps[i] = v[i];
         x->vpj_applied = false;
+        x->world_bound.vp_stale = true;
     }
     O(c, x).rs_vp(c, n, v);
+}
+// world/targets-stay-bound: whoever asks for the bound targets or viewports is given the game's own.
+void STDMETHODCALLTYPE OMGetRenderTargets_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView** rtvs, ID3D11DepthStencilView** dsv)
+{
+    Ctx* x = Get(c);
+    ReleaseWorldBinding(c, x);
+    O(c, x).om_get_rt(c, n, rtvs, dsv);
+}
+void STDMETHODCALLTYPE OMGetRenderTargetsAndUAVs_d(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView** rtvs, ID3D11DepthStencilView** dsv,
+                                                   UINT us, UINT un, ID3D11UnorderedAccessView** uavs)
+{
+    Ctx* x = Get(c);
+    if ((n && rtvs) || dsv) ReleaseWorldBinding(c, x); // a question about the unordered views alone is answered as it is
+    O(c, x).om_get_rt_uav(c, n, rtvs, dsv, us, un, uavs);
+}
+void STDMETHODCALLTYPE RSGetViewports_d(ID3D11DeviceContext* c, UINT* n, D3D11_VIEWPORT* v)
+{
+    Ctx* x = Get(c);
+    ReleaseWorldBinding(c, x);
+    O(c, x).rs_get_vp(c, n, v);
 }
 void InvalidateDepthWrite(Ctx* context, ID3D11Resource* resource)
 {
@@ -5169,6 +5300,9 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kOMSetRenderTargetsAndUAVs, reinterpret_cast<void*>(&OMSetRenderTargetsAndUAVs_d), reinterpret_cast<void**>(&o.om_rt_uav)},
         {kOMSetDepthStencilState, reinterpret_cast<void*>(&OMSetDepthStencilState_d), reinterpret_cast<void**>(&o.om_dss)},
         {kRSSetViewports, reinterpret_cast<void*>(&RSSetViewports_d), reinterpret_cast<void**>(&o.rs_vp)},
+        {kOMGetRenderTargets, reinterpret_cast<void*>(&OMGetRenderTargets_d), reinterpret_cast<void**>(&o.om_get_rt)},
+        {kOMGetRenderTargetsAndUAVs, reinterpret_cast<void*>(&OMGetRenderTargetsAndUAVs_d), reinterpret_cast<void**>(&o.om_get_rt_uav)},
+        {kRSGetViewports, reinterpret_cast<void*>(&RSGetViewports_d), reinterpret_cast<void**>(&o.rs_get_vp)},
         {kCopySubresourceRegion, reinterpret_cast<void*>(&CopySubresourceRegion_d), reinterpret_cast<void**>(&o.copy_region)},
         {kCopyResource, reinterpret_cast<void*>(&CopyResource_d), reinterpret_cast<void**>(&o.copy_resource)},
         {kUpdateSubresource, reinterpret_cast<void*>(&UpdateSubresource_d), reinterpret_cast<void**>(&o.update)},
@@ -5750,8 +5884,11 @@ int FormatStatus(char* out, unsigned long n)
     const char* camera_work = g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
         g_camera_suspended.load(std::memory_order_relaxed) ? "backoff" : use == CameraUse::Off ? "off" : "active";
     const int more = std::snprintf(out + head + tail, n - head - tail,
+                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f}"
                                    " camera_use{mode=%s work=%s handed_without_looking=%llu handed_none_found=%llu} "
                                    "depth_direction{%s writes_less=%u writes_greater=%u equal=%u clears=%u clear=%.6g unproven_frames=%llu flips=%llu camera_disagrees=%llu}",
+                                   cpu_ms(g_tsc_part_event), cpu_ms(g_tsc_part_jitter), cpu_ms(g_tsc_part_coarse), cpu_ms(g_tsc_part_forward),
+                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_replay),
                                    use == CameraUse::Off ? "off" : use == CameraUse::Optional ? "optional" : "required", camera_work,
                                    static_cast<unsigned long long>(s.camera_off), static_cast<unsigned long long>(s.camera_absent),
                                    depth_proven == DepthCompare::NearIsLess ? "near_is_less" : depth_proven == DepthCompare::NearIsGreater ? "near_is_greater" : "unproven",

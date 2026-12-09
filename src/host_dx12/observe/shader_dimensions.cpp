@@ -197,7 +197,11 @@ std::shared_ptr<const Inspection> inspect(const D3D12_SHADER_BYTECODE& code){
     ++inspection_stats.misses;
     inspection_stats.microseconds+=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-start).count();
     constexpr size_t budget=32*1024*1024;
-    if(inspection_stats.bytes+code.BytecodeLength>budget||inspection_cache.size()>=16384){inspection_cache.clear();inspection_stats.bytes=0;++inspection_stats.evictions;}
+    if(inspection_stats.bytes+code.BytecodeLength>budget||inspection_cache.size()>=16384){
+        // Full: half is let go, not everything (emptying it made every shader in use be inspected again at once).
+        for(auto i=inspection_cache.begin();i!=inspection_cache.end()&&(inspection_stats.bytes>budget/2||inspection_cache.size()>8192);){
+            inspection_stats.bytes-=std::min<size_t>(inspection_stats.bytes,i->second.code.size());i=inspection_cache.erase(i);}
+        ++inspection_stats.evictions;}
     inspection_stats.bytes+=code.BytecodeLength;
     inspection_cache.emplace(key,Cached{{bytes,bytes+code.BytecodeLength},result});return result;
 }
