@@ -100,9 +100,10 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
     c.Bind("native_dlss", &native_dlss_);
+    c.Bind("color_contrast_offered", &color_contrast_offered_);
     c.Bind("color_contrast", &color_contrast_);
     c.BindEventCallback("toggle_color_contrast", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (sharpness_offered_ && actions_.set_color_contrast) actions_.set_color_contrast(!color_contrast_);
+        if (color_contrast_offered_ && actions_.set_color_contrast) actions_.set_color_contrast(!color_contrast_);
     });
     c.Bind("sharpness_offered", &sharpness_offered_);
     c.Bind("dlss_model_offered", &dlss_model_offered_);
@@ -400,6 +401,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     if (Assign(level_, s.level)) dirty("level");
     if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
+    if (Assign(color_contrast_offered_, s.sharpness_offered && actions_.set_color_contrast)) dirty("color_contrast_offered");
     if (Assign(color_contrast_, s.color_contrast)) dirty("color_contrast");
     if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
     if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");

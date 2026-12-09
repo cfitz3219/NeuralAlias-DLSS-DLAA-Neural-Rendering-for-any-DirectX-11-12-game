@@ -345,7 +345,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="sharpness_offered"><span>Color and contrast</span>
+					<div class="rowl" data-if="color_contrast_offered"><span>Color and contrast</span>
 						<div id="color-contrast" class="val" data-event-click="toggle_color_contrast">{{color_contrast ? 'On' : 'Off'}}</div>
 					</div>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
