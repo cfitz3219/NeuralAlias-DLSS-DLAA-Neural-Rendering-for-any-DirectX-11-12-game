@@ -87,6 +87,7 @@ int main() { return test::run({
         char text[3072];
         c.Format(text, sizeof text);
         CHECK(std::strstr(text, "permit.world_route.dx11{asked=0 go=0 busy=0 holding=0 resting=0 unasked=1"));
+        CHECK(std::strstr(text, "unasked=1 kept=0 taken_back=0 disturbed=0 last=never_asked}")); // not "resting": it never asked
         CHECK(std::strstr(text, "permit.still_mesh_move.dx11{asked=1 go=1"));
     }},
     {"when two asking judges are somehow both running, the floor passes to the one still running", [] {

@@ -35,7 +35,7 @@ public:
     enum class Answer : uint8_t { Go, Busy, Holding, Resting, Count };
     static const char* AnswerName(Answer a)
     {
-        return a == Answer::Go ? "go" : a == Answer::Busy ? "busy" : a == Answer::Holding ? "holding" : "resting";
+        return a == Answer::Go ? "go" : a == Answer::Busy ? "busy" : a == Answer::Holding ? "holding" : a == Answer::Resting ? "resting" : "never_asked";
     }
 
     struct Counts {
