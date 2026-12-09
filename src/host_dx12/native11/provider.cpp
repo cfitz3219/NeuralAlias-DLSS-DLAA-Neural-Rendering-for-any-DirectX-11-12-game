@@ -82,7 +82,7 @@ enum CtxSlot : uint32_t {
     kVSSetConstantBuffers = 7, kPSSetShaderResources = 8, kPSSetShader = 9, kPSSetConstantBuffers = 16, kDrawIndexed = 12, kDraw = 13, kMap = 14, kUnmap = 15,
     kDrawIndexedInstanced = 20, kDrawInstanced = 21, kVSSetShaderResources = 25, kOMSetRenderTargets = 33,
     kOMSetRenderTargetsAndUAVs = 34, kOMSetDepthStencilState = 36, kDrawIndexedInstancedIndirect = 39,
-    kBegin = 27, kEnd = 28, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
+    kBegin = 27, kEnd = 28, kGetData = 29, kDrawInstancedIndirect = 40, kDrawAuto = 38, kDispatch = 41, kDispatchIndirect = 42,
     kRSSetViewports = 44, kCopySubresourceRegion = 46, kCopyResource = 47, kUpdateSubresource = 48,
     kClearRenderTargetView = 50, kClearUavUint = 51, kClearUavFloat = 52, kClearDepthStencilView = 53, kResolveSubresource = 57, kExecuteCommandList = 58, kCSSetShaderResources = 67,
     kOMGetRenderTargets = 89, kOMGetRenderTargetsAndUAVs = 90, kRSGetViewports = 95,
@@ -355,6 +355,9 @@ struct Ctx {
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
         uint32_t binds = 0;    // times the small pictures were bound in place of the game's (world/targets-stay-bound)
+        // The game's visibility checks this frame (world/visibility-checks-go-small): opened, of those the ones that
+        // counted small draws, small and full-size draws together, one of our transfers, or held the world full size.
+        uint32_t checks = 0, checks_small = 0, checks_mixed = 0, checks_spoiled = 0, checks_native = 0;
         uint32_t held[size_t(WorldHold::kCount)] = {};
         bool last_passed = false;
     } tally;
@@ -399,6 +402,21 @@ struct Ctx {
     bool depth_test = true;
     bool depth_read_only = false;
     uint32_t raster_queries = 0;
+    // VARIANT: world/visibility-checks-go-small
+    // The game's own raster-counting queries open on this context.
+    struct OpenCheck {
+        ID3D11Asynchronous* key = nullptr;
+        ComPtr<ID3D11Query> query;
+        uint8_t kind = 0;      // 1 a count of pixels, 2 a yes/no predicate, 3 pipeline statistics
+        bool native = false;   // counts full-size work: the world's draws keep their full size while it is open
+        bool spoiled = false;  // a picture transfer of our own ran inside it and was counted with the game's draws
+        uint32_t went_small = 0, full = 0; // the game's draws inside it, by where they went
+        float factor = 1.f;    // full-size pixels for each small one, as the small draws inside it were drawn
+    };
+    std::vector<OpenCheck> open_checks;
+    uint32_t raster_queries_native = 0;   // of raster_queries, those that hold the world at full size
+    uint64_t check_seed_frame = ~uint64_t{0};
+    uint32_t check_seeds = 0;             // times this frame the small pictures were filled ahead of a check
     DepthReads depth_reads;
     struct RasterDepthLayer {
         Id resource = 0, depth = 0;
@@ -527,6 +545,11 @@ std::atomic<uint32_t> g_world_level{0};
 std::atomic<bool> g_world_live{false};      // this frame the world's draws really go to the small pictures
 std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
+// VARIANT: world/visibility-checks-go-small
+// Off: every raster-counting query holds the world at full size (world/after-visibility-queries).
+std::atomic<bool> g_world_checks_small{true};
+std::atomic<bool> g_visibility_tagged{false};   // some check of the game's has counted small draws: its answers are looked at
+std::atomic<uint64_t> g_visibility_scaled{0};   // answers given back to the game in full-size pixels
 std::atomic<uint8_t> g_world_frame_hold{0}; // a reason from outside the draws that holds the whole world (WorldHold)
 
 struct WorldRouteState { // under g_mu
@@ -831,6 +854,13 @@ void ReleaseWorldBinding(ID3D11DeviceContext* c, Ctx* x)
     bound.job.reset();
     bound.on = bound.vp_stale = false;
 }
+// A picture transfer of our own is raster work: inside a visibility check the game has open it is counted
+// with the game's draws. The check is marked, its answer can only be too high (seen, never wrongly hidden),
+// and the log counts it.
+void SpoilOpenChecks(Ctx* x)
+{
+    if (x) for (auto& check : x->open_checks) check.spoiled = true;
+}
 void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
 {
     if (!x) return;
@@ -841,6 +871,7 @@ void FinishWorld(ID3D11DeviceContext* c, Ctx* x)
     }
     if (!x->world_dirty) return;
     Inside own;
+    if (x->world_attachment_count || x->world_color_dirty || x->world_depth_dirty || x->world_stencil_written) SpoilOpenChecks(x);
     if (x->world_attachment_count) {
         for (UINT i = 0; i < x->world_attachment_count; ++i)
             x->world_attachment_writes[i]->raster.Restore(c);
@@ -990,6 +1021,8 @@ Ctx* Get(ID3D11DeviceContext* c)
             slot->world_frame = slot->world_color_clear = slot->world_depth_clear = ~uint64_t{0};
             slot->depth_reads = {};
             slot->raster_queries = 0;
+            slot->raster_queries_native = 0;
+            slot->open_checks.clear();
             slot->events.clear();
             slot->cb_bytes.clear();
             slot->mapped.clear();
@@ -1062,6 +1095,7 @@ struct Originals {
     PFN_Dispatch dispatch = nullptr;
     PFN_DrawIndirect dispatch_indirect = nullptr;
     PFN_Query begin = nullptr, end = nullptr;
+    HRESULT (STDMETHODCALLTYPE *get_data)(ID3D11DeviceContext*, ID3D11Asynchronous*, void*, UINT, UINT) = nullptr;
     PFN_Map map = nullptr;
     PFN_Unmap unmap = nullptr;
     PFN_OMSetRT om_rt = nullptr;
@@ -2949,20 +2983,93 @@ Id DepthReadsSource(Ctx* state)
         g_vpj_route.load(std::memory_order_relaxed) ? g_sel_depth.load(std::memory_order_relaxed) : 0;
 }
 
-bool CountsRasterWork(ID3D11Asynchronous* object)
+// ---- The game's visibility checks while the world is drawn small ------------------------------------
+// VARIANT: world/visibility-checks-go-small
+// A game asks the card how many pixels of an object passed the depth test (an occlusion query) and uses the
+// answer to decide what to draw. Drawn small, an object covers fewer pixels, so the answer is given back to
+// the game in full-size pixels: the count times the full-size pixels each small one stands for, as a game
+// with its own render scale does. A yes/no answer needs no change. Pipeline statistics count more than
+// pixels and keep the world at full size while they are open (world/after-visibility-queries).
+// {3f6a2c81-9d5b-4e0a-b7c4-52e18f0d6a93}
+const GUID kVisibilityTagGuid = {0x3f6a2c81, 0x9d5b, 0x4e0a, {0xb7, 0xc4, 0x52, 0xe1, 0x8f, 0x0d, 0x6a, 0x93}};
+struct VisibilityTag { float factor; uint8_t kind, spoiled; uint16_t spare; };
+
+// 0 not raster work, 1 a count of pixels, 2 a yes/no predicate, 3 pipeline statistics.
+uint8_t RasterQueryKind(ID3D11Asynchronous* object, ComPtr<ID3D11Query>* out = nullptr)
 {
     ComPtr<ID3D11Query> query;
-    if (!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&query)))) return false;
+    if (!object || FAILED(object->QueryInterface(IID_PPV_ARGS(&query)))) return 0;
     D3D11_QUERY_DESC desc{};
     query->GetDesc(&desc);
-    return desc.Query == D3D11_QUERY_OCCLUSION || desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE ||
-           desc.Query == D3D11_QUERY_PIPELINE_STATISTICS;
+    const uint8_t kind = desc.Query == D3D11_QUERY_OCCLUSION ? 1 : desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE ? 2 :
+                         desc.Query == D3D11_QUERY_PIPELINE_STATISTICS ? 3 : 0;
+    if (kind && out) *out = query;
+    return kind;
+}
+void SeedWorldBeforeChecks(ID3D11DeviceContext* c, Ctx* x);
+inline void WorldTallyNow(Ctx* x)
+{
+    if (x->tally_frame != g_frame) { x->tally = {}; x->tally_frame = g_frame; }
+}
+// One of the game's draws ran while its checks were open: where it went decides what the count means.
+void NoteCheckedDraw(Ctx* x, bool went_small)
+{
+    float factor = 1.f;
+    if (went_small && x->world && x->world->width && x->world->height)
+        factor = float(double(x->world->raster.native_width) * x->world->raster.native_height /
+                       (double(x->world->width) * x->world->height));
+    for (auto& check : x->open_checks) {
+        if (check.native) continue;
+        if (went_small) { ++check.went_small; check.factor = factor; }
+        else ++check.full;
+    }
+}
+void CloseCheck(Ctx* x, const Ctx::OpenCheck& check)
+{
+    if (check.native || !check.query) return;
+    WorldTallyNow(x);
+    if (check.spoiled) ++x->tally.checks_spoiled;
+    if (check.went_small) {
+        ++x->tally.checks_small;
+        if (check.full) ++x->tally.checks_mixed;
+        const VisibilityTag tag{check.factor, check.kind, uint8_t(check.spoiled ? 1 : 0), 0};
+        check.query->SetPrivateData(kVisibilityTagGuid, sizeof tag, &tag);
+        g_visibility_tagged.store(true, std::memory_order_relaxed);
+    } else if (g_visibility_tagged.load(std::memory_order_relaxed)) {
+        check.query->SetPrivateData(kVisibilityTagGuid, 0, nullptr); // counted at full size this time
+    }
 }
 
 void STDMETHODCALLTYPE Begin_d(ID3D11DeviceContext* c, ID3D11Asynchronous* object)
 {
     Ctx* x = Get(c);
-    if (x && !x->deferred && CountsRasterWork(object)) { FinishWorld(c, x); ++x->raster_queries; }
+    if (x && !x->deferred) {
+        ComPtr<ID3D11Query> query;
+        if (const uint8_t kind = RasterQueryKind(object, &query)) {
+            auto& open = x->open_checks;
+            // Begun again without an End: the count starts over, and so does what is known of it.
+            for (size_t i = 0; i < open.size(); ++i) {
+                if (open[i].key != object) continue;
+                if (x->raster_queries) --x->raster_queries;
+                if (open[i].native && x->raster_queries_native) --x->raster_queries_native;
+                open.erase(open.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+            Ctx::OpenCheck check;
+            check.key = object;
+            check.query = query;
+            check.kind = kind;
+            check.native = kind == 3 || !g_world_checks_small.load(std::memory_order_relaxed);
+            if (check.native) FinishWorld(c, x);  // it counts full-size work: the full-size pictures hold the frame so far
+            else SeedWorldBeforeChecks(c, x);     // the small pictures are made current before the count starts
+            ++x->raster_queries;
+            if (check.native) ++x->raster_queries_native;
+            WorldTallyNow(x);
+            ++x->tally.checks;
+            if (check.native) ++x->tally.checks_native;
+            open.push_back(std::move(check));
+        }
+    }
     O(c, x).begin(c, object);
 }
 
@@ -2970,7 +3077,38 @@ void STDMETHODCALLTYPE End_d(ID3D11DeviceContext* c, ID3D11Asynchronous* object)
 {
     Ctx* x = Get(c);
     O(c, x).end(c, object);
-    if (x && x->raster_queries && CountsRasterWork(object)) --x->raster_queries;
+    if (!x || x->deferred) return;
+    auto& open = x->open_checks;
+    for (size_t i = open.size(); i-- > 0;) {
+        if (open[i].key != object) continue;
+        Ctx::OpenCheck check = std::move(open[i]);
+        open.erase(open.begin() + static_cast<std::ptrdiff_t>(i));
+        if (x->raster_queries) --x->raster_queries;
+        if (check.native && x->raster_queries_native) --x->raster_queries_native;
+        CloseCheck(x, check);
+        return;
+    }
+}
+
+// The answer the game reads. Only a count that was taken on the small pictures is changed.
+HRESULT STDMETHODCALLTYPE GetData_d(ID3D11DeviceContext* c, ID3D11Asynchronous* object, void* data, UINT size, UINT flags)
+{
+    Ctx* x = Get(c);
+    const HRESULT hr = O(c, x).get_data(c, object, data, size, flags);
+    if (hr != S_OK || !x || !object || !data || size != sizeof(UINT64) ||
+        !g_visibility_tagged.load(std::memory_order_relaxed)) return hr;
+    VisibilityTag tag{};
+    UINT bytes = sizeof tag;
+    if (FAILED(object->GetPrivateData(kVisibilityTagGuid, &bytes, &tag)) || bytes != sizeof tag || tag.kind != 1 ||
+        !(tag.factor > 1.f)) return hr;
+    UINT64 count = 0;
+    std::memcpy(&count, data, sizeof count);
+    if (count) {
+        count = (std::max)(UINT64{1}, UINT64(double(count) * double(tag.factor) + 0.5));
+        std::memcpy(data, &count, sizeof count);
+    }
+    g_visibility_scaled.fetch_add(1, std::memory_order_relaxed);
+    return hr;
 }
 
 class DepthBindings {
@@ -3505,9 +3643,9 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return held(WorldHold::Reader);
     if (x->depth && !depth) return held(WorldHold::SeveralTargets);
     if (x->vp_n != 1) return held(WorldHold::Viewports);
-    if (x->raster_queries) {
+    if (x->raster_queries_native) {
         x->tally.last_query_draw = x->tally.world_draws;
-        return held(WorldHold::Interleaved); // a visibility query counts full-size pixels
+        return held(WorldHold::Interleaved); // this query counts full-size work (world/visibility-checks-go-small lets the others pass)
     }
     // A repeatedly interrupted prefix can stay native while a long, contiguous
     // suffix earns its own screen rehearsal. Every actual query still runs native.
@@ -3625,6 +3763,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
              : (use.own_depth && x->would_depth_dirty) || (use.own_colour && x->would_dirty)) FinishWorld(c, x);
     ID3D11ShaderResourceView* sources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
     ID3D11ShaderResourceView* copies[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+    const uint64_t corner_fills_before = job.corners.fills;
     const auto release_sources = [&] {
         if (corner) for (UINT i = 0; i < use.n; ++i) if (sources[i]) sources[i]->Release();
     };
@@ -3645,6 +3784,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
             }
         }
     }
+    if (corner && job.corners.fills != corner_fills_before) SpoilOpenChecks(x); // a corner copy was filled inside a check
     if (use.n) {
         ++x->tally.inputs;
         if (corner) ++x->tally.corners;
@@ -3679,7 +3819,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         if (x->pristine_color && x->pristine_depth && (!has_stencil || (x->clear_flags & D3D11_CLEAR_STENCIL))) {
             c->ClearRenderTargetView(job.raster.Target(), x->clear_rgba);
             c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
-        } else job.raster.Seed(c); // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
+        } else { job.raster.Seed(c); SpoilOpenChecks(x); } // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
     }
     if (!x->world_attachment_count) {
         for (UINT i = 0; i < auxiliary_count; ++i) {
@@ -3689,6 +3829,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
                 attachment->pristine = false;
             } else {
                 attachment->raster.Seed(c);
+                SpoilOpenChecks(x);
             }
             x->world_attachment_writes[i] = attachment;
         }
@@ -3752,6 +3893,38 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     return WorldDraw::Small;
 }
 
+
+// VARIANT: world/visibility-checks-go-small
+// The game is about to open a visibility check. Filling the
+// small pictures from the full-size ones is raster work of our own, and inside the check it would be
+// counted with the game's draws. So when the world's pictures are bound and the small ones are behind,
+// they are filled here, before the count starts. A few times a frame at most: a frame that keeps putting
+// the full-size pictures ahead between its checks is held at full size by the count of those returns.
+constexpr uint32_t kCheckSeeds = 8;
+void SeedWorldBeforeChecks(ID3D11DeviceContext* c, Ctx* x)
+{
+    if (!x || !x->world || x->deferred) return;
+    auto& job = *x->world;
+    if (x->rt0 != job.color && x->depth != job.depth) return; // the world's pictures are not the ones bound
+    if (x->world_closed_frame == g_frame || x->world_given_up_frame == g_frame) return;
+    if (x->world_dirty || x->world_frame == g_frame) return;  // the small pictures hold the frame so far
+    if (!g_world_live.load(std::memory_order_relaxed) || g_world_reference.load(std::memory_order_relaxed)) return;
+    if (job.refused.load(std::memory_order_acquire) || !job.ready.load(std::memory_order_acquire) ||
+        job.level != g_world_level.load()) return;
+    if (g_frame - job.last_receipt > 1 || !job.proof_current.load(std::memory_order_relaxed) ||
+        g_sel_color.load() != job.color || g_sel_depth.load() != job.depth) return;
+    if (x->check_seed_frame != g_frame) { x->check_seed_frame = g_frame; x->check_seeds = 0; }
+    if (x->check_seeds >= kCheckSeeds) return;
+    ++x->check_seeds;
+    Inside own;
+    const bool has_stencil = job.depth_format == DXGI_FORMAT_D24_UNORM_S8_UINT || job.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    if (x->pristine_color && x->pristine_depth && (!has_stencil || (x->clear_flags & D3D11_CLEAR_STENCIL))) {
+        c->ClearRenderTargetView(job.raster.Target(), x->clear_rgba);
+        c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
+    } else job.raster.Seed(c);
+    x->pristine_color = x->pristine_depth = false;
+    x->world_frame = g_frame; // current, and nothing small drawn yet: the first small draw finds them filled
+}
 
 // The frame that just ended is entered in the books (was the world delivered small, and if not, WHY),
 // and the coming frame is planned: counted only, drawn small, or drawn at full size for the Referee's
@@ -3885,13 +4058,16 @@ void WorldRouteFrame(uint64_t ended)
         const char* input_why = tally.input_refusal;
         na::eventlog::Emit("native11_world_route",
             "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{small_draws=%u would_be_small=%u held_draws=%u breaks=%u brought_up_to_date=%u reads_full_size=%u corner_copies=%u}"
-            " held_by{%s } rehearsal=%u/%u live=%d inputs=%s looks=%u corner_fills=%llu shaders{known=%llu unknown=%llu} target_changes=%u%s%s",
+            " held_by{%s } rehearsal=%u/%u live=%d inputs=%s looks=%u corner_fills=%llu shaders{known=%llu unknown=%llu} target_changes=%u"
+            " visibility_checks{opened=%u counted_small=%u small_and_full=%u spoiled_by_our_transfer=%u held_world_full_size=%u answers_scaled=%llu}%s%s",
             st.state == State::Small ? "small" : st.state == State::Checking ? "small(referee-looking)" : st.state == State::Preparing ? "preparing" : "held",
             asked, WorldHoldText(st.why), (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames, (unsigned long long)st.held_frames,
             tally.went_small, tally.would, st.held_draws, tally.breaks, tally.restores, tally.inputs, tally.corners, holds, r.rehearsal.Clean(), r.rehearsal.Needed(), int(r.live),
             st.inputs, st.looks, (unsigned long long)st.corner_fills,
             (unsigned long long)g_ps_known.load(std::memory_order_relaxed), (unsigned long long)g_ps_unknown.load(std::memory_order_relaxed),
-            tally.binds, input_why ? " input_refused=" : "", input_why ? input_why : "");
+            tally.binds, tally.checks, tally.checks_small, tally.checks_mixed, tally.checks_spoiled, tally.checks_native,
+            (unsigned long long)g_visibility_scaled.load(std::memory_order_relaxed),
+            input_why ? " input_refused=" : "", input_why ? input_why : "");
     }
 }
 
@@ -3909,6 +4085,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward)
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
     const WorldDraw drawn = DrawWorld(c, state, forward);
+    if (state && !state->deferred && !state->open_checks.empty()) NoteCheckedDraw(state, drawn == WorldDraw::Small);
     if (drawn != WorldDraw::Small) {
         ReleaseWorldBinding(c, state); // this draw is the game's own: so are its targets and viewports
         if (state && state->world) {
@@ -5313,6 +5490,7 @@ bool HookCtx(ID3D11DeviceContext* ctx, int set, bool deferred)
         {kDispatchIndirect, reinterpret_cast<void*>(&DispatchIndirect_d), reinterpret_cast<void**>(&o.dispatch_indirect)},
         {kBegin, reinterpret_cast<void*>(&Begin_d), reinterpret_cast<void**>(&o.begin)},
         {kEnd, reinterpret_cast<void*>(&End_d), reinterpret_cast<void**>(&o.end)},
+        {kGetData, reinterpret_cast<void*>(&GetData_d), reinterpret_cast<void**>(&o.get_data)},
         {kMap, reinterpret_cast<void*>(&Map_d), reinterpret_cast<void**>(&o.map)},
         {kUnmap, reinterpret_cast<void*>(&Unmap_d), reinterpret_cast<void**>(&o.unmap)},
         {kOMSetRenderTargets, reinterpret_cast<void*>(&OMSetRenderTargets_d), reinterpret_cast<void**>(&o.om_rt)},
@@ -5508,6 +5686,11 @@ WorldRouteStatus WorldRoute()
 {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_route.status;
+}
+
+void SetVisibilityChecksSmall(bool on)
+{
+    g_world_checks_small.store(on, std::memory_order_relaxed);
 }
 
 void SetScreenCheck(bool on, uint32_t discover_scale)
