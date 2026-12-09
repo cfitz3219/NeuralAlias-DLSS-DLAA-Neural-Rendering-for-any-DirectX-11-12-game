@@ -3237,6 +3237,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
            "production host installed the native provider exactly once");
     if (g_failed) return 1;
     if (world_direct || world_post) {
+        // These tests judge where the world's picture lands, by fixed colors on screen. The color and contrast
+        // grade (on by default since the 130% sharpening filter) changes those colors on purpose, so it is off
+        // here; the grade itself is judged in phase 1 below ("reference color and contrast at 49").
+        na::settings::Get().j2_color_contrast.store(0);
         const auto result = ScreenExtentFixture(g, true, world_post, true, world_measured);
         if (world_measured) {
             char report[8192]{};
