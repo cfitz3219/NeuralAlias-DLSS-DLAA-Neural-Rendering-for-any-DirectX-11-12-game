@@ -388,7 +388,8 @@ struct Ctx {
     bool depth_test = true;
     bool depth_read_only = false;
     uint32_t raster_queries = 0;
-    // VARIANT: world/visibility-checks-go-small. The game's own raster-counting queries open on this context.
+    // VARIANT: world/visibility-checks-go-small
+    // The game's own raster-counting queries open on this context.
     struct OpenCheck {
         ID3D11Asynchronous* key = nullptr;
         ComPtr<ID3D11Query> query;
@@ -530,8 +531,8 @@ std::atomic<uint32_t> g_world_level{0};
 std::atomic<bool> g_world_live{false};      // this frame the world's draws really go to the small pictures
 std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
-// VARIANT: world/visibility-checks-go-small (off: every raster-counting query holds the world at full size,
-// world/after-visibility-queries).
+// VARIANT: world/visibility-checks-go-small
+// Off: every raster-counting query holds the world at full size (world/after-visibility-queries).
 std::atomic<bool> g_world_checks_small{true};
 std::atomic<bool> g_visibility_tagged{false};   // some check of the game's has counted small draws: its answers are looked at
 std::atomic<uint64_t> g_visibility_scaled{0};   // answers given back to the game in full-size pixels
@@ -3878,7 +3879,8 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
 }
 
 
-// VARIANT: world/visibility-checks-go-small. The game is about to open a visibility check. Filling the
+// VARIANT: world/visibility-checks-go-small
+// The game is about to open a visibility check. Filling the
 // small pictures from the full-size ones is raster work of our own, and inside the check it would be
 // counted with the game's draws. So when the world's pictures are bound and the small ones are behind,
 // they are filled here, before the count starts. A few times a frame at most: a frame that keeps putting
