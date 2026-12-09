@@ -28,6 +28,19 @@ float3 srgb_decode(float3 s) {
     s = saturate(s);
     return s <= 0.04045 ? s / 12.92 : pow((s + 0.055) / 1.055, 2.4);
 }
+// The model sees an SDR image. Keep the default exposure on diffuse
+// surfaces when the HDR white control is raised to retain bright detail.
+// In units of 200 nits, compress only the range above 0.5. This curve
+// starts with unit slope and reaches 1 at the selected white point.
+// The output pass still applies only the model's ratio to the HDR source.
+float3 nr_working_color(float3 hdr) {
+    float3 nits = hdr_to_nits(hdr);
+    if (paper_white <= 200.0) return srgb_encode(nits / paper_white);
+    float3 x = max(nits, 0.0) / 200.0;
+    float3 d = max(x - 0.5, 0.0);
+    float k = 2.0 - 200.0 / (paper_white - 100.0);
+    return srgb_encode(min(x, 0.5) + d / (1.0 + k * d));
+}
 // Phase-4 scaled modes: bring render-size depth/motion to display size.
 // Depth and motion choose the same nearest source pixel, preserving their
 // surface correspondence. MVecScale carries the pixel-unit conversion.
@@ -56,8 +69,7 @@ void depth_to_r32(uint3 id : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void hdr_to_sdr(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
-    float3 n = hdr_to_nits(t_a[id.xy].rgb) / paper_white;
-    u_out[id.xy] = float4(srgb_encode(n), 1.0);
+    u_out[id.xy] = float4(nr_working_color(t_a[id.xy].rgb), 1.0);
 }
 [numthreads(8, 8, 1)]
 void sdr_to_hdr(uint3 id : SV_DispatchThreadID) {
@@ -78,7 +90,7 @@ void sdr_to_hdr(uint3 id : SV_DispatchThreadID) {
 void hdr_region_to_sdr(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
     float4 orig = t_a[id.xy + uint2(src_w, src_h)];
-    u_out[id.xy] = float4(srgb_encode(hdr_to_nits(orig.rgb) / paper_white), orig.a);
+    u_out[id.xy] = float4(nr_working_color(orig.rgb), orig.a);
 }
 [numthreads(8, 8, 1)]
 void hdr_region_output(uint3 id : SV_DispatchThreadID) {

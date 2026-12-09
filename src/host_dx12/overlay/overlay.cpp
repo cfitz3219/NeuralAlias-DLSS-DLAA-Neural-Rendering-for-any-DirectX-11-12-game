@@ -1751,6 +1751,14 @@ void write_status_line()
                       static_cast<unsigned long long>(nr.missing_inputs), static_cast<unsigned long long>(nr.busy_slots),
                       static_cast<unsigned long long>(nr.untracked_lists));
     if (nn > 0) WriteFile(f, nr_line, static_cast<DWORD>((std::min)(nn, static_cast<int>(sizeof(nr_line)-1))), &written, nullptr);
+    if (nr.active && nr.evaluated.output_w) {
+        const auto& e = nr.evaluated;
+        nn = snprintf(nr_line, sizeof(nr_line),
+                      "nr_last_eval guides=%ux%u color=%ux%u mv_scale=%.6g,%.6g reversed=%u reset=%u encoding=%u white=%u diffuse=%u model=%u style=%u strength=%u\r\n",
+                      e.guides_w, e.guides_h, e.output_w, e.output_h, e.motion_x, e.motion_y, e.inverted, e.reset, e.hdr_mode,
+                      e.paper_white, e.hdr_mode ? (std::min)(e.paper_white, 200u) : 0u, e.model, e.style, e.strength);
+        if (nn > 0 && nn < static_cast<int>(sizeof(nr_line))) WriteFile(f, nr_line, static_cast<DWORD>(nn), &written, nullptr);
+    }
     nn = snprintf(nr_line, sizeof(nr_line), "nr_queue_sync input_submitted=%llu input_completed=%llu gpu_waits=%llu\r\n",
                   static_cast<unsigned long long>(nr.input_submitted), static_cast<unsigned long long>(nr.input_completed),
                   static_cast<unsigned long long>(nr.cross_queue_waits));

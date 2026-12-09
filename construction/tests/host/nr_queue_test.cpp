@@ -402,6 +402,10 @@ int main(int argc, char** argv) {
     auto small_motion = test::CreateTexture(d.device.Get(), W / 2, H / 2, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_NONE);
     REQUIRE(Input(alternate.Get(), small_depth.Get(), small_motion.Get(), .3f) == 0); Drain(alternate.Get()); present(output.Get());
     Drain(alternate.Get()); Drain(output.Get()); CheckWitness(6, .3f);
+    const auto evaluated = na::nr::GetStats().evaluated;
+    CHECK(evaluated.guides_w == W / 2 && evaluated.guides_h == H / 2);
+    CHECK(evaluated.output_w == W && evaluated.output_h == H);
+    CHECK(evaluated.motion_x == 2.f && evaluated.motion_y == 2.f);
 
     // Even failure recovery must defer the pass until producer completion.
     fail_evaluate = true;

@@ -1,5 +1,6 @@
 // Real GPU composition, no NVIDIA model. All waits/readbacks are test-only.
 #include "test_support.hpp"
+#include "host_dx12/nr/fg_color.hpp"
 #include "host_dx12/nr/fg_composition.hpp"
 #include <d3d12sdklayers.h>
 #include <array>
@@ -114,11 +115,56 @@ int Check(test::Device& d,UiComposition mode) {
     std::printf("composition mode %u: transparent/translucent/opaque, independent origins, HDR values and alpha checked\n",static_cast<unsigned>(mode));
     return 0;
 }
+// scRGB values represent 20, 100, 200, 500 and 1000 nits. Check the actual
+// model input, including offset handling and the two sides of the shoulder.
+int CheckExposure(test::Device& d, float white) {
+    test::List list;
+    REQUIRE(list.Create(d.device.Get()));
+    Texture src;
+    const std::array<Pixel,3> pixels{{{0.f,.25f,1.25f,.5f},{2.5f,6.25f,12.5f,1.f},{-.1f,.25f,1.25f,0.f}}};
+    REQUIRE(Make(d,list,2,1,pixels,false,src)==0);
+    auto out=test::CreateTexture(d.device.Get(),3,2,DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    REQUIRE(out);
+    na::nr::FgColorPass pass;
+    REQUIRE(pass.Record(list.list.Get(),false,src.surface,nullptr,nullptr,out.Get(),2,white));
+    auto desc=out->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT64 bytes=0;
+    d.device->GetCopyableFootprints(&desc,0,1,0,&fp,nullptr,nullptr,&bytes);
+    auto rb=test::CreateBuffer(d.device.Get(),bytes,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+    REQUIRE(rb);
+    auto barrier=test::Transition(out.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list.list->ResourceBarrier(1,&barrier);
+    D3D12_TEXTURE_COPY_LOCATION from{},to{};
+    from.pResource=out.Get(); from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    to.pResource=rb.Get(); to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint=fp;
+    list.list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+    REQUIRE(SUCCEEDED(list.list->Close()));
+    ID3D12CommandList* lists[]={list.list.Get()};
+    d.queue->ExecuteCommandLists(1,lists);
+    d.WaitIdle();
+    Pixel* p=nullptr;
+    REQUIRE(SUCCEEDED(rb->Map(0,nullptr,reinterpret_cast<void**>(&p))));
+    // Standard sRGB encoding at linear 0.1 and 0.5, unchanged at high white.
+    CHECK(p[0][0]==0.f && std::fabs(p[0][1]-.34919f)<.0001f && std::fabs(p[0][2]-.73536f)<.0001f);
+    CHECK(p[2][0]==0.f && p[2][1]==p[0][1] && p[2][2]==p[0][2]);
+    CHECK(p[0][3]==.5f && p[1][3]==1.f && p[2][3]==0.f);
+    CHECK(std::fabs(p[1][2]-1.f)<.0001f);
+    if(white==200.f) CHECK(p[1][0]==p[1][2] && p[1][1]==p[1][2]);
+    else CHECK(p[0][2]<p[1][0] && p[1][0]<p[1][1] && p[1][1]<p[1][2]);
+    rb->Unmap(0,nullptr);
+    return 0;
+}
+
 int main() {
     test::ComPtr<ID3D12Debug> debug;
     if(SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     test::Device d; if(!test::CreateDevice(d)) return test::SkipNoDevice("nr_fg_composition_test");
     REQUIRE(na::nr::PrepareFgComposition(d.device.Get()));
+    REQUIRE(na::nr::PrepareFgColor(d.device.Get()));
+    REQUIRE(CheckExposure(d,200.f)==0);
+    REQUIRE(CheckExposure(d,1000.f)==0);
     test::ComPtr<ID3D12InfoQueue> info; d.device.As(&info);
     for(auto mode:{UiComposition::EqualPixels,UiComposition::AlphaRed,UiComposition::UiAlpha,UiComposition::AdditiveResidual}) if(int r=Check(d,mode)) return r;
     if(info) for(UINT64 i=0;i<info->GetNumStoredMessages();++i) {
