@@ -39,7 +39,8 @@ struct Outs {
     }
     const Out* begin() const { return many.empty() ? few : many.data(); }
     const Out* end() const { return many.empty() ? few + n : many.data() + many.size(); }
-    bool empty() const { return !n && many.empty(); }
+    size_t size() const { return many.empty() ? n : many.size(); }
+    bool empty() const { return size() == 0; }
     const Out& operator[](size_t i) const { return begin()[i]; }
 };
 struct Op {
