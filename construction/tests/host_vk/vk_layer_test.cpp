@@ -1740,7 +1740,7 @@ int main(int argc, char** argv)
     const std::string ini = work + "/NeuralAliasHost-" + mode + ".ini", log = work + "/NeuralAliasVulkan-" + mode + ".log";
     {
         std::ofstream f(ini);
-        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << "\nmip_bias=-1.0\ncopy_test=" << (ngx ? 0 : mode == "reject" ? 4 : motion ? 3 : 2) << "\nlog=" << log << "\n";
+        f << "[vulkan]\nenabled=1\njitter=" << (jitter ? 1 : 0) << (mode=="jitter" ? "\nmip_bias=-1.25\ncopy_test=" : "\nmip_bias=-1.0\ncopy_test=") << (ngx ? 0 : mode == "reject" ? 4 : motion ? 3 : 2) << "\nlog=" << log << "\n";
         if (ngx && mode.size() == 5) f << "preset=" << (mode.back()=='j' ? 10 : mode.back()=='k' ? 11 : mode.back()=='l' ? 12 : 13) << "\n";
         if (mode == "fold") f << "fold_without_rate=1\n"; // the CPU driver cannot shade in blocks; everything else of the method runs
     }
@@ -1937,6 +1937,7 @@ int main(int argc, char** argv)
         std::printf("jitter: the game's camera block untouched in %u frames, changed in %u\n", jitter_rows_ok, jitter_rows_bad);
         expect(s.jitter_writes >= 25 && jitter_rows_ok >= 25 && jitter_rows_bad == 0,
                "the jitter goes through the game's viewports (as on DX): its camera block is left exactly as the game wrote it");
+        if (mode=="jitter") expect(s.lod_total_x100 == 125, "configured custom mip bias reaches the live sampler total");
         expect(s.samplers_biased == 2, "both texture samplers (the test texture's and the one made after the device) got a twin with the mip bias");
         std::printf("jitter: picture moved by the told jitter in %u frames, wrong in %u\n", jitter_sign_ok, jitter_sign_bad);
         expect(jitter_sign_ok >= 25 && jitter_sign_bad == 0, "the picture moves by exactly the jitter DLSS is given (direction and size)");

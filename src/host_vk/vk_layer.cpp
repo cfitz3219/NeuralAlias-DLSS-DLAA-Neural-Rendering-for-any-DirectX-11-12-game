@@ -162,7 +162,7 @@ std::filesystem::path StateDir()
 struct Config {
     bool enabled = false;
     bool jitter = false;        // inject sub-pixel camera jitter (and mip bias)
-    float mip_bias = -1.f;      // added to new mip-mapped samplers when jitter is on
+    float mip_bias = -1.f;      // DLAA baseline for automatic mip bias, or zero to keep the game's samplers
     uint32_t jitter_phases = 16; // DLAA: a 16-sample cycle
     uint32_t preset = 255;      // Automatic uses the qualified K preset.
     uint32_t copy_test = 0;     // 1: copy instead of DLSS; tests: 2 swaps red and blue, 3 shows the motion vectors
@@ -209,7 +209,7 @@ Config LoadConfig()
         const auto num = [&](double def) { char* end = nullptr; const double d = std::strtod(v.c_str(), &end); return end != v.c_str() && std::isfinite(d) && !*end ? d : def; };
         if (k == "enabled") c.enabled = num(0) != 0;
         else if (k == "jitter") c.jitter = num(0) != 0;
-        else if (k == "mip_bias") c.mip_bias = static_cast<float>(num(-1));
+        else if (k == "mip_bias") c.mip_bias = static_cast<float>(std::clamp(num(-1), -3.0, 0.0));
         else if (k == "jitter_phases") c.jitter_phases = static_cast<uint32_t>(std::clamp(num(16), 2.0, 64.0));
         else if (k == "preset") { const double m = num(255); c.preset = m >= 10 && m <= 13 ? static_cast<uint32_t>(m) : 255u; }
         else if (k == "copy_test") c.copy_test = static_cast<uint32_t>(std::clamp(num(0), 0.0, 4.0));
@@ -326,7 +326,9 @@ uint32_t DlssPresetNow()
 void LodRefresh(bool settle)
 {
     const int pick = g_lod_pick_x100.load(std::memory_order_relaxed);
-    const int total = !g_user_on.load(std::memory_order_relaxed) || !Cfg().jitter || Cfg().mip_bias == 0.f ? 0 : pick > 0 ? pick : -na::settings::LevelLodBiasX100(g_level_accepted.load(std::memory_order_relaxed));
+    const int level_total = -na::settings::LevelLodBiasX100(g_level_accepted.load(std::memory_order_relaxed));
+    const int baseline = static_cast<int>(std::lround(-100.f * Cfg().mip_bias));
+    const int total = !g_user_on.load(std::memory_order_relaxed) || !Cfg().jitter || !baseline ? 0 : pick > 0 ? pick : std::clamp(level_total + baseline - 100, 0, 300);
     static std::atomic<int> waiting{-1}, held{0};
     if (settle && total != g_lod_total_x100.load(std::memory_order_relaxed)) {
         if (waiting.exchange(total) != total) held.store(0);
