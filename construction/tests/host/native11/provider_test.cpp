@@ -372,6 +372,7 @@ struct Game {
     ComPtr<ID3D11DepthStencilState> world_second_depth;
     bool referee_switches = false;
     ComPtr<ID3D11Query> prefix_visibility;
+    ComPtr<ID3D11Query> checked_count; // set: the game counts the visible pixels of the world's first draw
     ComPtr<ID3D11RenderTargetView> world_material, world_tag;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -717,6 +718,8 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
     for (int i = 0; i < 40; ++i) {
         const bool visibility = g.prefix_visibility && i < 16 && (i & 1);
         if (visibility) c->Begin(g.prefix_visibility.Get());
+        const bool counted = g.checked_count && i == 0;
+        if (counted) c->Begin(g.checked_count.Get());
         // Rewrite the same buffer to an identity-basis object pose. These
         // draws must never get the support of the earlier world-buffer version.
         if (g.campaign_split_camera && i == (g.split_tie ? 20 : 39)) UploadSplitWorld(c, g, 7.f);
@@ -753,6 +756,7 @@ void Scene(ID3D11DeviceContext* c, Game& g, int frame, bool no_pose = false, boo
             c->DrawInstanced(3, 350, 0, 0); // 1,050 positions span two packed rows.
             c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         } else c->Draw(4, 0);
+        if (counted) c->End(g.checked_count.Get());
         if (visibility) c->End(g.prefix_visibility.Get());
     }
     if (g.world_mrt_second_set) c->OMSetDepthStencilState(nullptr, 0);
@@ -1841,6 +1845,41 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
             game.world_mrt_second_set = false;
             mrt_consumer = mrt_consumer_one_set;
+            // world/visibility-checks-go-small. Named question: when the game counts the visible pixels of an
+            // object that is drawn small, does it read the count it reads at full size, and do all the world's
+            // draws go small while the check is open?
+            {
+                const D3D11_QUERY_DESC count_desc{D3D11_QUERY_OCCLUSION, 0};
+                if (FAILED(game.device->CreateQuery(&count_desc, &game.checked_count))) return 1;
+                const auto read_count = [&]() -> double {
+                    UINT64 pixels = 0;
+                    for (unsigned i = 0; i < 2000; ++i) {
+                        const HRESULT hr = game.ctx->GetData(game.checked_count.Get(), &pixels, sizeof pixels, 0);
+                        if (hr == S_OK) return double(pixels);
+                        if (FAILED(hr)) break;
+                        Sleep(1);
+                    }
+                    return -1.0;
+                };
+                na::settings::Get().j2_fold_mode.store(0);
+                for (unsigned i = 0; i < 12; ++i) frame(true);
+                const double full_size = read_count();
+                for (unsigned level : {1u, 2u}) {
+                    na::settings::Get().j2_fold_mode.store(level);
+                    const unsigned wrong_before = wrong_small;
+                    const unsigned got = small_pictures(level, 240, 4);
+                    const double read_small = read_count();
+                    const auto route = na::native11::WorldRoute();
+                    std::printf("visibility check level=%u right_pictures=%u wrong_pictures=%u small_draws=%u count_at_full_size=%.0f count_read_while_small=%.0f ratio=%.3f state=%d why=%s\n",
+                        level, got, wrong_small - wrong_before, route.small_draws, full_size, read_small,
+                        full_size > 0 ? read_small / full_size : 0.0, int(route.state), na::native11::WorldHoldText(route.why));
+                    expect(got == 4 && wrong_small == wrong_before,
+                           "every world draw goes small while the game's visibility check is open");
+                    expect(full_size > 0 && read_small > 0 && std::abs(read_small / full_size - 1.0) < 0.03,
+                           "a visibility count taken on the small picture is read by the game in full-size pixels");
+                }
+                game.checked_count.Reset();
+            }
             if (game.referee_switches) {
                 enum Control { Pause, Judge, World, Sequence, Sharpen, Neural, Home, Generation, Model, Family, Count };
                 auto& settings = na::settings::Get();
@@ -1908,9 +1947,13 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
             const D3D11_QUERY_DESC prefix_query{D3D11_QUERY_OCCLUSION, 0};
             if (FAILED(game.device->CreateQuery(&prefix_query, &game.prefix_visibility))) return 1;
+            // The other side of world/visibility-checks-go-small: with it off, checks hold the world's draws at
+            // full size and the trailing draws go small (world/after-visibility-queries).
+            na::native11::SetVisibilityChecksSmall(false);
             na::settings::Get().j2_fold_mode.store(3);
             expect(small_pictures(3, 240, 4) == 4, "a long world suffix still reaches lighting after eight native visibility checks");
             game.prefix_visibility.Reset();
+            na::native11::SetVisibilityChecksSmall(true);
             deliberately_bad_mrt = true;
             const auto bad = Compile("ps_world_mrt_bad", "ps_5_0");
             if (!bad || FAILED(game.device->CreatePixelShader(bad->GetBufferPointer(), bad->GetBufferSize(), nullptr,
@@ -3194,6 +3237,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
            "production host installed the native provider exactly once");
     if (g_failed) return 1;
     if (world_direct || world_post) {
+        // These tests judge where the world's picture lands, by fixed colors on screen. The color and contrast
+        // grade (on by default since the 130% sharpening filter) changes those colors on purpose, so it is off
+        // here; the grade itself is judged in phase 1 below ("reference color and contrast at 49").
+        na::settings::Get().j2_color_contrast.store(0);
         const auto result = ScreenExtentFixture(g, true, world_post, true, world_measured);
         if (world_measured) {
             char report[8192]{};
