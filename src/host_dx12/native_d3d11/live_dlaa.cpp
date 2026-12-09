@@ -215,6 +215,11 @@ bool Skip(const char* why)
 
 bool Start(Session& s, ID3D11Device* native)
 {
+    // Also the second and third try after a failed start (the retry ladder): whatever the failed try left
+    // half-made is let go first, so each try starts from nothing. No frame was ever delivered through it.
+    s.fences.Reset();
+    s.queue.Reset();
+    s.device.Reset();
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
     if (FAILED(native->QueryInterface(IID_PPV_ARGS(&dxgi))) ||
@@ -564,6 +569,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!s.retry.MayRun(GetTickCount64(), &retried)) return Skip(s.failed_why[0] ? s.failed_why : "DLAA stopped after a failure.");
         s.failed = false;
         if (retried) na::eventlog::Emit("native11_session", "trying again after \"%s\" (try %u)", s.failed_why, s.retry.retries);
+        // The failure was the first set-up itself (no effects device, DLSS did not start): the set-up is
+        // run again from the beginning on its own thread. Before this the wait ended, the set-up was
+        // counted as done and never ran again, so the same failure was reported three times and DLAA
+        // stayed off until the game was restarted.
+        if (!s.native && g_first_setup.load(std::memory_order_acquire) == 2) {
+            dlss::ForgetFailedStart();
+            g_first_setup.store(0, std::memory_order_release);
+            na::eventlog::Emit("first_setup", "api=dx11 the first set-up failed earlier; it is run again from the beginning (try %u)", s.retry.retries);
+        }
     }
     {   // Draw replay off for a few seconds: its buffers on both devices are given back once every frame
         // that used them has retired (made again when replay is next on).
