@@ -602,7 +602,7 @@ void emit_window(bool force)
         control.win_black_events = control.win_black_cells = control.win_black_flashes = 0;
         if (!control.coverage_hinted) {
             control.coverage_hinted = true;
-            control.coverage.SetAvoided(na::referee::memory::CoverageAvoided(index == 1));
+            na::referee::memory::Apply(control.coverage, index);
         }
         if (control.trial.ClassTrialWanted()) { control.coverage.Kick(); control.trial.ClassTrialTaken(); }
         const uint64_t before = control.coverage.Decisions();
@@ -623,7 +623,6 @@ void emit_window(bool force)
                 g.coverage_last_class[index].store(control.coverage.LastClass(), std::memory_order_relaxed);
                 g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
                 g.coverage_decisions[index].store(control.coverage.Decisions(), std::memory_order_release);
-                na::referee::memory::NoteCoverage(index == 1, unsigned(control.coverage.LastClass()), control.coverage.LastKept());
             }
             char left[256] = "";
             int at = 0;

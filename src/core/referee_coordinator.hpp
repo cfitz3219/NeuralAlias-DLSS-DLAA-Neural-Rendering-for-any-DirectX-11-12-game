@@ -71,9 +71,9 @@ public:
         }
     }
 
-    bool MayLook(uint64_t now_ms, bool settled = true, bool damage = false, uint32_t comparisons = 1)
+    bool MayLook(uint64_t now_ms, bool settled = true, bool damage = false)
     {
-        return budget_.MayLook(now_ms, settled, damage, comparisons);
+        return budget_.MayLook(now_ms, settled, damage);
     }
 
     uint64_t Proven(Control c, unsigned lane) const

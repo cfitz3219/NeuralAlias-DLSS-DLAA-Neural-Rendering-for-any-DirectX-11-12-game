@@ -9741,12 +9741,18 @@ namespace {
 std::atomic<int> g_af_follow{0};
 constexpr uint32_t kNoAfRequest = UINT32_MAX;
 std::atomic<uint32_t> g_af_request{kNoAfRequest};
+std::mutex g_af_request_mutex;
 
 void af_detector_changed(uint32_t action)
 {
     const int stage = g_af_follow.load(std::memory_order_acquire);
     if (stage == 1) SetSamplerAfActionPrebuild(action);
-    if (stage >= 2) g_af_request.store(action, std::memory_order_release);
+    if (stage >= 2) {
+        g_af_request.store(action, std::memory_order_release);
+        // Startup and tools can create and use a sampler before their first
+        // Present. Try here and let Present retry anything still waiting.
+        TickSamplerAf();
+    }
 }
 void af_detector_report(const char* line)
 {
@@ -9776,6 +9782,7 @@ void SetSamplerAfFollow(int stage)
         if (stage == 1) SetSamplerAfActionPrebuild(action);
         else if (stage == 2) af_detector_changed(action);
         else {
+            std::lock_guard lock(g_af_request_mutex);
             g_af_request.store(kNoAfRequest, std::memory_order_release);
             SetSamplerAfAction(action); // the user's opt-out always returns the original samplers
         }
@@ -9784,12 +9791,14 @@ void SetSamplerAfFollow(int stage)
 }
 void TickSamplerAf()
 {
+    if (g_af_request.load(std::memory_order_acquire) == kNoAfRequest) return;
+    std::lock_guard lock(g_af_request_mutex);
     if (g_af_follow.load(std::memory_order_acquire) != 2) return;
     auto wanted = g_af_request.load(std::memory_order_acquire);
     if (wanted == kNoAfRequest) return;
     using na::referee::Control;
     const uint32_t before = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
-    const bool trying = uint32_t(af_index(wanted)) != before && wanted != na::af::kKeep;
+    const bool trying = uint32_t(af_index(wanted)) != before && wanted == na::af::kAuto16;
     if (trying && !na::referee_ledger::BeginChange(Control::Anisotropic, na::referee::kLaneShared, before,
             "the sampler evidence supports a different filtering action")) return;
     if (g_af_request.compare_exchange_strong(wanted, kNoAfRequest, std::memory_order_acq_rel)) {

@@ -115,11 +115,18 @@ public:
         have_ = {};
     }
     // Another scene or another level: everything is to be looked at again, from the first way.
-    void Reset() { const auto first = first_; *this = {}; Prefer(first); }
+    void Reset()
+    {
+        const auto first = first_;
+        const bool remembered = first_is_remembered_;
+        *this = {};
+        Prefer(first, remembered);
+    }
     // The way that held up in an earlier launch of this game (launch memory) is looked at first. It is a
     // hint: the look still judges it, and when it fails the other ways are all tried before the world fails.
-    void Prefer(WorldInputs first)
+    void Prefer(WorldInputs first, bool remembered = false)
     {
+        first_is_remembered_ = remembered && first < WorldInputs::kCount;
         first_ = first < WorldInputs::kCount ? first : WorldInputs::ByShader;
         if (phase_ == Phase::Unseen && !looks_) inputs_ = first_;
     }
@@ -193,6 +200,7 @@ public:
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
         coarse_ = false;
+        const bool remembered_candidate = first_is_remembered_ && inputs_ == first_ && !ever_qualified_;
         if (base_.fraction > kTooMuchMotion) {
             // The view moves too fast for the cells. Before: six such looks and the small picture went through
             // unjudged (DX11) or the route was put aside (DX12), for as long as the game kept moving, which a
@@ -216,7 +224,7 @@ public:
                 coarse_passes_ = 0;
                 ++coarse_strikes_;
             }
-            if (coarse_strikes_ < kStrikes) {
+            if (coarse_strikes_ < (remembered_candidate ? 1u : kStrikes)) {
                 if (fast_looks_ >= kFastLooks) {
                     inconclusive_ = true;
                     phase_ = Phase::Failed;
@@ -238,7 +246,7 @@ public:
                 inquiry_.Result(int(inputs_), Inquiry::Bit(unsigned(inputs_)), 0, now);
                 return Verdict::Passed;
             }
-            if (++strikes_ < kStrikes) { StartLook(); return Verdict::Retry; }
+            if (++strikes_ < (remembered_candidate ? 1u : kStrikes)) { StartLook(); return Verdict::Retry; }
         }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
@@ -280,7 +288,7 @@ private:
     Phase phase_ = Phase::Unseen;
     WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
     Inquiry inquiry_;
-    bool withdrew_ = false, ever_qualified_ = false;
+    bool withdrew_ = false, ever_qualified_ = false, first_is_remembered_ = false;
     std::array<uint64_t, 3> tags_{};
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};

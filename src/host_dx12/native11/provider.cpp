@@ -3116,8 +3116,36 @@ HRESULT STDMETHODCALLTYPE GetData_d(ID3D11DeviceContext* c, ID3D11Asynchronous* 
     return hr;
 }
 
-std::atomic<bool> g_depth_twin_in_use{false};
-std::atomic<uint64_t> g_depth_twin_used_at{0};
+std::mutex g_depth_permit_mutex;
+std::atomic<Id> g_depth_permitted{0};
+
+void RetireDepthPermit(const char* why, Id keep = 0, bool setting_changed = false)
+{
+    std::lock_guard lock(g_depth_permit_mutex);
+    const Id previous = g_depth_permitted.load(std::memory_order_relaxed);
+    if (previous && previous != keep) {
+        g_depth_permitted.store(0, std::memory_order_release);
+        referee_ledger::Judge(referee::Control::DepthCopy, false, 0, false, false);
+        na::eventlog::Emit("referee_change", "control=depth_copy lane=dx11 why=\"%s\"", why);
+    }
+    if (setting_changed) referee_ledger::NewUserSetting(referee::Control::DepthCopy, 0);
+}
+
+// Refusals belong to a reader and its current frame. The other readers of
+// this same depth can still use their corrected views when valid.
+bool PermitDepthUse(Id depth)
+{
+    if (g_depth_permitted.load(std::memory_order_acquire) == depth) return true;
+    std::lock_guard lock(g_depth_permit_mutex);
+    if (g_depth_permitted.load(std::memory_order_relaxed) == depth) return true;
+    if (!g_depth_reads_enabled.load(std::memory_order_relaxed) || !g_vpj_route.load(std::memory_order_relaxed) ||
+        depth != g_sel_depth.load(std::memory_order_relaxed) ||
+        !referee_ledger::BeginChange(referee::Control::DepthCopy, 0, 0,
+            "a game reader has a current corrected depth view")) return false;
+    g_depth_permitted.store(depth, std::memory_order_release);
+    referee_ledger::Judge(referee::Control::DepthCopy, false, 1, false, false);
+    return true;
+}
 
 class DepthBindings {
 public:
@@ -3198,16 +3226,9 @@ private:
                 (uint64_t(state_->depth == reads.resource) << 8) | slot;
             if (!reads.Refresh(context_, resource.Get(), key, state_->raster_queries != 0)) continue;
             if (auto* twin = reads.twin->ViewFor(original.Get())) {
-                if (!g_depth_twin_in_use &&
-                    !referee_ledger::BeginChange(referee::Control::DepthCopy, 0, 0,
-                        "a game reader has a current corrected depth view")) return;
+                if (!PermitDepthUse(reads.resource)) return;
                 Set(stage, slot, twin);
                 slots_[count_++] = {stage, slot, original.Detach()};
-                g_depth_twin_used_at = g_exact_frame.load(std::memory_order_relaxed);
-                if (!g_depth_twin_in_use) {
-                    g_depth_twin_in_use = true;
-                    referee_ledger::Judge(referee::Control::DepthCopy, false, 1, false, false);
-                }
             }
         }
     }
@@ -3970,8 +3991,8 @@ void WorldRouteFrame(uint64_t ended)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
     auto* job = owner ? owner->world.get() : nullptr;
     {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
-        static const referee::WorldInputs remembered = referee::memory::PreferredWorldInputs(false);
-        r.check.Prefer(remembered);
+        static const auto remembered = referee::memory::PreferredWorldInputs(false);
+        if (remembered) r.check.Prefer(*remembered, true);
     }
     if (st.level != asked) {
         referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
@@ -4627,7 +4648,7 @@ ID3D11Resource* DepthCopySource(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* 
     constexpr uint64_t copy_reader = ~uint64_t{0};
     if (!reads.Refresh(c, src, copy_reader, x->raster_queries != 0)) return src;
     auto* twin = reads.twin->SourceForCopy(dst);
-    return twin ? twin : src;
+    return twin && PermitDepthUse(depth) ? twin : src;
 }
 
 bool StationaryHas(const Ctx* x, Id r)
@@ -5429,11 +5450,6 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
     if (jittered_draws) g_vpj_frames.fetch_add(1, std::memory_order_relaxed);
     WorldRouteFrame(g_frame - 1);
-    if (g_depth_twin_in_use && g_exact_frame.load(std::memory_order_relaxed) > g_depth_twin_used_at + 1) {
-        g_depth_twin_in_use = false;
-        referee_ledger::Judge(referee::Control::DepthCopy, false, 0, false, false);
-        na::eventlog::Emit("referee_change", "control=depth_copy lane=dx11 why=\"the frame did not use the corrected view; native depth is in force\"");
-    }
     for (auto& entry : g_ctx) {
         auto& x = *entry.second;
         if (!x.world) continue;
@@ -5441,6 +5457,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth) x.world.reset();
     }
     g_sel_depth.store(s.depth, std::memory_order_relaxed);
+    const Id permitted_depth = g_depth_permitted.load(std::memory_order_relaxed);
+    if (s.depth && permitted_depth && s.depth != permitted_depth)
+        RetireDepthPermit("the scene selected a different depth picture; its uncorrected view is used until it qualifies", s.depth);
     g_sel_depth_w.store(s.depth_info.width, std::memory_order_relaxed);
     g_sel_depth_h.store(s.depth_info.height, std::memory_order_relaxed);
     uint64_t sample = 0;
@@ -5889,21 +5908,27 @@ void Uninstall()
     for (auto& w : g_watch) w.store(0);
     g_sel_depth.store(0);
     g_sel_depth2.store(0);
+    RetireDepthPermit("the native DirectX 11 provider was removed", 0, true);
     g_vpj_sample.store(0);
     g_depth_dir.Reset();
 }
 
 void SetJitterRoute(JitterRoute route)
 {
-    g_vpj_route.store(route == JitterRoute::Viewport, std::memory_order_relaxed);
-    if (route != JitterRoute::Viewport) g_vpj_sample.store(0, std::memory_order_release); // bound copies restore at the next draw
+    const bool viewport = route == JitterRoute::Viewport;
+    const bool was_viewport = g_vpj_route.exchange(viewport, std::memory_order_relaxed);
+    if (!viewport) {
+        g_vpj_sample.store(0, std::memory_order_release); // bound copies restore at the next draw
+        if (was_viewport) RetireDepthPermit("viewport jitter ended; the game's own depth is in force", 0, true);
+    }
 }
 
 void SetDepthReads(bool enabled)
 {
-    if (g_depth_reads_enabled.exchange(enabled) != enabled)
-        na::eventlog::Emit("depth_reads", "variant=depth-reads/twin api=dx11 state=%s why=\"%s\"",
-                           enabled ? "filling" : "off", enabled ? "waiting for qualified raster depth" : "disabled");
+    if (g_depth_reads_enabled.exchange(enabled) == enabled) return;
+    if (!enabled) RetireDepthPermit("depth correction was disabled", 0, true);
+    na::eventlog::Emit("depth_reads", "variant=depth-reads/twin api=dx11 state=%s why=\"%s\"",
+                       enabled ? "filling" : "off", enabled ? "waiting for qualified raster depth" : "disabled");
 }
 
 static void ResetCameraAcquisition()

@@ -187,21 +187,11 @@ inline void Exposed(Control control, unsigned lane)
     b.ledger.Exposed(control, lane);
 }
 
-inline bool MayLook(bool settled, bool damage = false, uint32_t comparisons = 1)
+inline bool MayLook(bool settled, bool damage = false)
 {
     auto& b = Get();
     std::lock_guard<std::mutex> lock(b.m);
-    return b.ledger.MayLook(GetTickCount64(), settled, damage, comparisons);
-}
-
-// The generation feedback batches its already-completed frame measurements.
-// Finding the first split is acquisition. Once in use, a leaking split can
-// corrupt generated frames, so checking for damage stays available.
-template<class Split>
-bool MayJudgeHudSplit(const Split& split, uint32_t comparisons)
-{
-    const bool started_playing = split.state == Split::State::Settled || split.last_verified != Split::no_copy;
-    return MayLook(started_playing, started_playing, comparisons);
+    return b.ledger.MayLook(GetTickCount64(), settled, damage);
 }
 
 inline void SetRecipeWriter(void (*writer)(const referee::Coordinator::ProvenRecipe&))

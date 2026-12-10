@@ -16,11 +16,10 @@ public:
         ++At(now).frames;
     }
 
-    bool MayLook(uint64_t now, bool settled = true, bool damage = false, uint32_t comparisons = 1)
+    bool MayLook(uint64_t now, bool settled = true, bool damage = false)
     {
-        if (!comparisons) return false;
-        if (damage) { damage_ += comparisons; return true; }
-        if (!settled) { acquisition_ += comparisons; return true; }
+        if (damage) { ++damage_; return true; }
+        if (!settled) { ++acquisition_; return true; }
         const uint64_t tick = now / kTickMs;
         uint64_t frames = 0, looks = 0;
         for (const auto& b : buckets_) {
@@ -30,13 +29,13 @@ public:
         }
         // Count the oldest boundary conservatively: its frames may have gone
         // outside the window but any looks in it still count against the limit.
-        if (frames_ - last_ < comparisons * kFramesPerLook || looks + comparisons > frames / kFramesPerLook) {
-            refused_ += comparisons;
+        if (frames_ - last_ < kFramesPerLook || looks + 1 > frames / kFramesPerLook) {
+            ++refused_;
             return false;
         }
-        At(now).looks += comparisons;
+        ++At(now).looks;
         last_ = frames_;
-        looks_ += comparisons;
+        ++looks_;
         return true;
     }
 

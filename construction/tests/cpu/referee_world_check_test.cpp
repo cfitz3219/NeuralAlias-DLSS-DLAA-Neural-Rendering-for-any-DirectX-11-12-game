@@ -276,6 +276,16 @@ int main() { return test::run({
         CHECK(levels.Enter(1, 11, c, r, 240));
         CHECK(!levels.Enter(2, 11, c, r, 240));
     }},
+    {"the first comparable contradiction withdraws a remembered recipe", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Prefer(WorldInputs::AsDrawn, true);
+        c.Reset();
+        c.Begin();
+        CHECK(c.Inputs() == WorldInputs::AsDrawn);
+        CHECK(Look(c, tag, Scene(), Scene(), Wrong(Scene())) == WorldCheck::Verdict::NextInputs);
+        CHECK(c.WithdrewChoice() && c.Inputs() == WorldInputs::Corner && !c.HasQualified());
+        CHECK(Look(c, tag, Scene(), Scene(), Scene()) == WorldCheck::Verdict::Passed);
+    }},
     {"launch memory: the way that held up before is looked at first, and when it fails every other way is still tried", [] {
         WorldCheck c; uint64_t tag = 0;
         c.Prefer(WorldInputs::AsDrawn);

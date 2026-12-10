@@ -824,8 +824,8 @@ static void WorldPresent(Automatic& a) {
                 requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
     }
     {   // The way of giving inputs that held up in an earlier launch of this game is looked at first (a hint).
-        static const referee::WorldInputs remembered=referee::memory::PreferredWorldInputs(true);
-        a.check.Prefer(remembered);
+        static const auto remembered=referee::memory::PreferredWorldInputs(true);
+        if(remembered)a.check.Prefer(*remembered,true);
     }
     const char* why=nullptr;
     const bool ready=a.built&&a.built->probe&&a.built->ready&&a.built->mode==a.mode()&&

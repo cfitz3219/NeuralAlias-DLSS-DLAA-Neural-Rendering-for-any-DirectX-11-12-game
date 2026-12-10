@@ -154,8 +154,14 @@ public:
     // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
     void Allow(bool may_begin) { may_begin_ = may_begin; }
     bool HeldBack() const { return held_back_; }
-    // Hints from earlier launches (core/referee_memory.hpp): classes that only did harm are tried after the rest.
-    void SetAvoided(uint32_t mask) { avoided_ = mask; }
+    // Earlier launches order the candidates. Only a comparison in this
+    // launch can move a class onto the jitter and keep it there.
+    void SetHints(uint32_t preferred, uint32_t avoided)
+    {
+        preferred_ = preferred;
+        avoided_ = avoided;
+    }
+
     bool CancelTrial(uint64_t now_ms)
     {
         return trial_ >= 0 && TakeBack(now_ms, CoverageWindow{}, "the comparison expired", false);
@@ -297,6 +303,7 @@ private:
     bool TakeBack(uint64_t now_ms, const CoverageWindow& w, const char* what, bool black)
     {
         const unsigned c = unsigned(trial_);
+        preferred_ &= ~(1u << c);
         verdict_[c] = Verdict::Still;
         // Put back again and again: 5, 10, 20, then 40 minutes. Black is a fault the player sees, so it counts double.
         const unsigned count = put_backs_[c] + (black ? 1u : 0u);
@@ -324,6 +331,8 @@ private:
     int Next(const CoverageWindow& w) const
     {
         const auto ready = [&](unsigned c) { return verdict_[c] == Verdict::Unknown && w.left[c] > 0; };
+        for (unsigned c = 0; c < kLeftClasses; ++c)
+            if (c != unsigned(LeftClass::FullScreen) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
         for (int pass = 0; pass < 2; ++pass)
             for (unsigned c = 0; c < kLeftClasses; ++c) {
                 if (c == unsigned(LeftClass::FullScreen)) continue;
@@ -344,7 +353,7 @@ private:
     int trial_ = -1, last_class_ = -1;
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
     uint64_t decisions_ = 0;
-    uint32_t avoided_ = 0, carried_ = 0;
+    uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
     unsigned probation_ = 0;
     unsigned high_ = 0, measured_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{};

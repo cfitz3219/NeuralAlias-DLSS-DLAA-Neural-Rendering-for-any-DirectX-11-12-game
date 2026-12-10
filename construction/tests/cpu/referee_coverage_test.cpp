@@ -96,9 +96,24 @@ int main()
             CHECK(t.Observe(W(.01f, {{LeftClass::Deferred, 5}}), 0));
             CHECK(t.TrialClass() == int(LeftClass::Deferred));
         }},
+        {"a previously verified class orders the trial and cannot survive current damage", [] {
+            CoverageTrial t;
+            const unsigned remembered = unsigned(LeftClass::StationarySource);
+            const auto high = W(.02f, {{LeftClass::OwnViewport, 400}, {LeftClass::StationarySource, 50}});
+            t.SetHints(1u << remembered, 0);
+            CHECK(t.MoveMask() == 0);
+            t.Observe(high, 0);
+            CHECK(t.Observe(high, 5000));
+            CHECK(t.TrialClass() == int(remembered) && t.KeptMask() == 0);
+            CHECK(t.Observe(W(.02f, {}, 1.f, 5.f), 10000));
+            CHECK(t.MoveMask() == 0 && !t.LastKept());
+            t.Observe(high, 15000);
+            CHECK(t.Observe(high, 20000));
+            CHECK(t.TrialClass() == int(LeftClass::OwnViewport));
+        }},
         {"classes that did only harm in earlier launches go after the others", [] {
             CoverageTrial t;
-            t.SetAvoided(1u << unsigned(LeftClass::OtherTarget));
+            t.SetHints(0, 1u << unsigned(LeftClass::OtherTarget));
             const auto high = W(.02f, {{LeftClass::OtherTarget, 30}, {LeftClass::Other, 30}});
             t.Observe(high, 0);
             t.Observe(high, 5000);

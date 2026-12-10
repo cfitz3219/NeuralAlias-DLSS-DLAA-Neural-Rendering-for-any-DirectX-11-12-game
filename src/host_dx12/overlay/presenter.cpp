@@ -207,6 +207,7 @@ struct Job {
     uint32_t slot = 0;
     uint32_t count = 0;
     bool read_runtime_veto = false;
+    uint64_t referee_resume = 0;
     uint64_t engine_frame = 0;
     UINT sync = 0;
     UINT flags = 0;
@@ -219,7 +220,9 @@ struct Job {
 };
 
 struct Chain {
+    std::mutex referee_mutex;
     bool referee_held_generated = false;
+    uint64_t referee_resume = 0;
     std::mutex m;                       // hook-side state
     IDXGISwapChain* sc = nullptr;
     ComPtr<IDXGISwapChain3> sc3;
@@ -302,6 +305,58 @@ struct Chain {
 Chain g_chains[kChains];
 std::atomic<ID3D12CommandQueue*> g_private_queues[kChains]{};
 std::mutex g_chains_m;
+
+void hold_generated(Chain& chain)
+{
+    std::lock_guard lock(chain.referee_mutex);
+    if (chain.referee_held_generated && !chain.referee_resume) return;
+    chain.referee_resume = 0;
+    chain.referee_held_generated = true;
+    na::referee_ledger::JudgeShared(na::referee::Control::FrameGen, 0, false, false);
+}
+
+uint64_t ask_to_resume_generated(Chain& chain, bool& wanted)
+{
+    using na::referee::Control;
+    if (!wanted) return 0;
+    std::lock_guard lock(chain.referee_mutex);
+    if (!chain.referee_held_generated) return 0;
+    if (chain.referee_resume && na::referee_ledger::Expired(Control::FrameGen, na::referee::kLaneShared)) {
+        chain.referee_resume = 0;
+        na::referee_ledger::JudgeShared(Control::FrameGen, 0, false, false);
+    }
+    if (chain.referee_resume ||
+        !na::referee_ledger::BeginChange(Control::FrameGen, na::referee::kLaneShared, 0,
+            "the interface is qualified again; try showing a generated picture")) {
+        wanted = false;
+        return 0;
+    }
+    chain.referee_resume = na::referee_ledger::Decision(Control::FrameGen, na::referee::kLaneShared);
+    return chain.referee_resume;
+}
+
+bool may_resume_generated(Chain& chain, uint64_t decision)
+{
+    if (!decision) return true;
+    std::lock_guard lock(chain.referee_mutex);
+    return chain.referee_resume == decision &&
+        !na::referee_ledger::Expired(na::referee::Control::FrameGen, na::referee::kLaneShared);
+}
+
+bool finish_generated_resume(Chain& chain, uint64_t decision, bool shown)
+{
+    if (!decision) return false;
+    using na::referee::Control;
+    std::lock_guard lock(chain.referee_mutex);
+    if (chain.referee_resume != decision) return false;
+    chain.referee_resume = 0;
+    chain.referee_held_generated = !shown;
+    na::referee_ledger::JudgeShared(Control::FrameGen, shown ? 1u : 0u, false, false);
+    na::eventlog::Emit("referee_change", "control=frame_gen lane=shared decision=%llu why=\"%s\"",
+        static_cast<unsigned long long>(decision), shown ? "a generated picture was accepted by the presenter" :
+                                                           "the attempt to resume did not present a generated picture");
+    return shown;
+}
 
 float refresh_hz_for(HWND hwnd, float* max_hz = nullptr)
 {
@@ -1119,8 +1174,9 @@ void capture_write(Chain& c)
 // its place in the queue are still handed back: a thread that left with them made every later Present
 // of the game wait its whole second for a slot nobody would free, and no resize or close could drain.
 // The game is told through last_hr and runs its own recovery.
-void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const char* why)
+void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const Job& job, const char* why)
 {
+    finish_generated_resume(c, job.referee_resume, false);
     c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED);
     release_slot(c, s, pq);
     uint32_t left;
@@ -1163,7 +1219,7 @@ DWORD WINAPI present_thread(LPVOID p)
         // Rendering does not wait for presentation. Separate fences prevent
         // an earlier value on one queue falsely completing work on the other.
         if(c.queues_bound && FAILED(pq->Wait(c.fence.Get(),s.gen_fence.load()))) {
-            abandon_job(c, s, pq, "the presentation queue could not wait for the picture's rendering");
+            abandon_job(c, s, pq, job, "the presentation queue could not wait for the picture's rendering");
             continue;
         }
         if (HANDLE resume = g_test_worker_resume.load(std::memory_order_acquire)) {
@@ -1179,7 +1235,7 @@ DWORD WINAPI present_thread(LPVOID p)
             // A timeout is not GPU completion. Keep this job and its textures
             // owned; retry without reading a readback buffer still being written.
             if (gf == UINT64_MAX || c.fence->GetCompletedValue() == UINT64_MAX) {
-                abandon_job(c, s, pq, "the graphics device was removed before generation finished");
+                abandon_job(c, s, pq, job, "the graphics device was removed before generation finished");
                 continue;
             }
             if (gf && c.fence->GetCompletedValue() < gf) {
@@ -1212,6 +1268,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 if (flag) { job.count = 0; g_vetoed.fetch_add(1, std::memory_order_relaxed); }
             }
         }
+        if (!may_resume_generated(c, job.referee_resume)) job.count = 0;
         // A73: the schedule starts when the pictures EXIST, not when the game
         // presented. Generating takes the GPU a few milliseconds after the
         // game's present (6 ms at 3440x1440 for five pictures); anchoring at
@@ -1247,6 +1304,7 @@ DWORD WINAPI present_thread(LPVOID p)
             if (late) g_late.fetch_add(1, std::memory_order_relaxed);
             else wait_until(c, target);
             if (i < job.count) {
+                if (!may_resume_generated(c, job.referee_resume)) continue;
                 // A71: a generated picture that is already a whole step late is
                 // not shown (it would only push the real frame later still), and
                 // one that finds the chain's present queue full is not waited
@@ -1264,7 +1322,11 @@ DWORD WINAPI present_thread(LPVOID p)
                                               job.sync, job.flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
-                else if (ghr == S_OK) { g_generated_shown.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr); }
+                else if (ghr == S_OK) {
+                    if (finish_generated_resume(c, job.referee_resume, true)) job.referee_resume = 0;
+                    g_generated_shown.fetch_add(1, std::memory_order_relaxed);
+                    if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr);
+                }
             } else {
                 CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
@@ -1273,6 +1335,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 if (SUCCEEDED(rhr)) s.copied_mask |= 1u<<i;
             }
         }
+        finish_generated_resume(c, job.referee_resume, false);
         if (c.cap.state == 3 && ++c.cap.jobs_seen > c.cap.triples) capture_write(c);
         LARGE_INTEGER finished; QueryPerformanceCounter(&finished);
         { std::lock_guard<std::mutex> metrics(g_metrics_m); g_real_ages.Add(static_cast<float>(1000.0 * static_cast<double>(finished.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart))); }
@@ -2527,9 +2590,13 @@ HRESULT Present(const PresentArgs& a)
                         }
                         c->coverage_source.Reset();
                     }
+                    // An established separation can warp generated frames if it
+                    // starts leaking. Keep its damage check available even when
+                    // the budget for ordinary quality comparisons is in use.
+                    const bool damage_check = decision == na::fglive::kCoverShow;
                     // This frame was drawn before the judge's answer could move the copy point.
                     if (completed != UINT64_MAX && !consumed && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
-                        na::referee_ledger::MayLook(decision == na::fglive::kCoverShow)) {
+                        na::referee_ledger::MayLook(damage_check, damage_check)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
@@ -2539,10 +2606,7 @@ HRESULT Present(const PresentArgs& a)
                         }
                     }
                     if (decision != na::fglive::kCoverShow) {
-                        if (!c->referee_held_generated) {
-                            c->referee_held_generated = true;
-                            na::referee_ledger::JudgeShared(na::referee::Control::FrameGen, 0, false, false);
-                        }
+                        hold_generated(*c);
                         want_fg = false;
                         g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
                         fg::NotePaused("Frame Generation preparing: finding where the game's interface starts; real frames are shown meanwhile.");
@@ -2564,15 +2628,11 @@ HRESULT Present(const PresentArgs& a)
         }
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
     }
-    if (want_fg && c->referee_held_generated) {
-        using na::referee::Control;
-        if (!na::referee_ledger::BeginChange(Control::FrameGen, na::referee::kLaneShared, 0,
-                "the interface is qualified again and generated pictures may resume")) want_fg = false;
-        else {
-            c->referee_held_generated = false;
-            na::referee_ledger::JudgeShared(Control::FrameGen, 1, false, false);
-        }
-    }
+    struct ResumeAttempt {
+        Chain& chain;
+        uint64_t decision;
+        ~ResumeAttempt() { finish_generated_resume(chain, decision, false); }
+    } resume{*c, ask_to_resume_generated(*c, want_fg)};
     uint32_t count = 0;
     const bool use_fsr = want_fg && dlss::UsingFsr316();
     const bool read_runtime_veto = want_fg && !use_fsr;
@@ -2778,6 +2838,10 @@ HRESULT Present(const PresentArgs& a)
             release_slot(*c, s, pq);
             return DXGI_ERROR_WAS_STILL_DRAWING;
         }
+        if (job.count) {
+            job.referee_resume = resume.decision;
+            resume.decision = 0;
+        }
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;
@@ -2921,6 +2985,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.frame_ms = c.shown_ms = 0.f;
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
     c.job_w = c.job_r = c.backlog = 0;
+    c.referee_held_generated = false; // the hook owns the chain and its worker has drained
     {
         std::lock_guard<std::mutex> gl(g_chains_m);
         c.sc = nullptr;

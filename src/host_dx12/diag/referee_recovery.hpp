@@ -15,6 +15,7 @@
 #include <cwctype>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace na::referee {
@@ -257,23 +258,16 @@ inline void Collect(StageRecovery& recovery, uint64_t frame)
                    (unsigned long long)frame, recovery.Dx12() ? "dx12" : "dx11", StageName(result.stage), ToolName(result.tool),
                    TrialOutcomeName(result.outcome), result.reduction, unsigned(result.hinted));
 }
-// VARIANT: referee/coverage-trial: what a class trial established, and the hints for this launch's order.
-inline void NoteCoverage(bool dx12, unsigned cls, bool kept)
+// Coverage still reads earlier records. The Coordinator writes a new mask
+// only after the kept change has held through the quiet interval.
+inline void Apply(CoverageTrial& coverage, unsigned lane)
 {
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled || !store.record.NoteCoverage(dx12, cls, kept)) return;
-    store.dirty = true;
-    store.save_failed = false;
-    ScheduleLocked(store);
-    eventlog::Emit("referee_memory", "action=note api=%s coverage_class=%s outcome=%s", dx12 ? "dx12" : "dx11", LeftClassName(cls),
-                   kept ? "kept" : "put_back");
-}
-inline uint32_t CoverageAvoided(bool dx12)
-{
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    return store.enabled ? store.record.CoverageAvoided(dx12) : 0u;
+    if (!store.enabled) return;
+    const auto* recipe = store.startup.Remembered(Control::CoverageMove, lane);
+    const uint32_t preferred = recipe && recipe->value < (1u << kLeftClasses) ? uint32_t(recipe->value) : 0;
+    coverage.SetHints(preferred, store.startup.CoverageAvoided(lane == 1));
 }
 // Named choices (core/referee_memory.hpp schema 3): any part of the Referee remembers whether a choice of its
 // own held up, and asks at the next launch. Hints only: the part still proves the choice on the screen.
@@ -299,7 +293,7 @@ inline const char* WorldInputsChoice(WorldInputs way)
 {
     return way == WorldInputs::ByShader ? "world.inputs.by-shader" : way == WorldInputs::AsDrawn ? "world.inputs.as-drawn" : "world.inputs.corner";
 }
-inline WorldInputs PreferredWorldInputs(bool dx12)
+inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
 {
     {
         auto& store = State();
@@ -309,7 +303,7 @@ inline WorldInputs PreferredWorldInputs(bool dx12)
     }
     for (uint8_t w = 0; w < uint8_t(WorldInputs::kCount); ++w)
         if (ChoiceHint(dx12, WorldInputsChoice(WorldInputs(w))) == Memory::Hint::Preferred) return WorldInputs(w);
-    return WorldInputs::ByShader;
+    return std::nullopt;
 }
 
 // The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
