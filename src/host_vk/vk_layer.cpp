@@ -274,16 +274,15 @@ std::atomic<int> g_lod_total_x100{0};    // LOD Bias in force, as a total, in hu
 std::atomic<int> g_lod_pick_x100{0};     // a total picked by hand in the menu; 0: it sets itself from the level (as DX)
 std::atomic<uint64_t> g_lod_gen{0};      // moves whenever the total in force changes
 // The level asked for in the menu and the level on the screen, numbered as on DX (settings.hpp
-// j2_fold_mode): 0 DLAA, 1 Quality, 2 Performance, 3 Balanced. Live; kept per game.
+// j2_fold_mode): 0 DLAA, 1 Quality, 2 Performance, 3 Balanced. Live; kept per game. The menu offers
+// DLAA, Quality and Performance only (owner's decision, 2026-12-09), and a Balanced kept by an earlier
+// build is read as Quality (LoadChoices), so 3 is never the level asked for any more.
 std::atomic<uint32_t> g_level{0}, g_level_planned{0}, g_level_accepted{0};
 // How the level on the screen is made: 0 full size (DLAA), 1 the world drawn small, 2 the shaders.
 std::atomic<uint32_t> g_method_shown{0};
 // The shaders method (core/fold_shading.hpp) for the frame being drawn: 0 off, 1 Quality (2x1 blocks), 2 Performance (2x2).
 // Published with the frame's jitter sample; the scene's draws are shaded in these blocks and DLSS is given one pixel of each.
 std::atomic<uint32_t> g_fold_pub{0};
-// The world cannot be drawn small here at the level asked for (DX: world.held). Balanced exists only as a smaller
-// picture, so the menu does not offer it meanwhile, and a Balanced already picked becomes Quality.
-std::atomic<bool> g_world_held{false};
 std::atomic<uint64_t> g_fold_draws{0}, g_fold_rate_sets{0};
 std::atomic<int> g_level_word{0}; // the menu's word beside the level: 0 nothing, 1 Preparing, 2 Upscaled, 3 Upscaled Shaders, 4 it cannot be done here
 // Jitter the DX way (native11/viewport_jitter.hpp): the frame's sample moves the game's viewports on
@@ -377,7 +376,9 @@ void LoadChoices()
         else if (k == "jitter_r2") g_jitter_r2.store(v ? 1u : 0u);
         else if (k == "reflex") g_reflex.store(std::clamp(v, 0, 2));
         else if (k == "lod_pick_x100") g_lod_pick_x100.store(std::clamp(v, 0, 300));
-        else if (k == "level") g_level.store(v >= 0 && v <= 3 ? static_cast<uint32_t>(v) : 0u);
+        // Balanced (3) is no longer in the menu: one kept by an earlier build is read as Quality, so the menu
+        // never has to show a level it does not list.
+        else if (k == "level") g_level.store(v == 3 ? 1u : v >= 0 && v <= 2 ? static_cast<uint32_t>(v) : 0u);
     }
     LodRefresh();
     Log("choices: read from %s: level %s, sharpening %u, DLSS model %u, jitter %s, Reflex %d, LOD total -%.2f (%s)", path.u8string().c_str(),
@@ -3561,7 +3562,6 @@ void WorldPlan(Host& h)
         else if (h.init_tried && !h.fold_ok) fold_why = h.fold_why ? h.fold_why : "its pass could not be made";
         else if (h.fold_why) fold_why = h.fold_why;
     }
-    g_world_held.store(world_held, std::memory_order_relaxed);
     // DX (live_dlaa): Balanced held for 300 pictures becomes Quality, so the menu never names a level that is not on screen.
     h.balanced_held = world_held && w.level == 3 ? h.balanced_held + 1 : 0;
     if (h.balanced_held >= 300) {
@@ -6080,12 +6080,13 @@ void MenuFill(na::glass::Snapshot& n)
 {
     using na::glass::DebugItem;
     FillMenuReflex(n);
-    // The levels, as on DX. The word beside them says how the level on screen is made.
+    // The levels, as on DX: DLAA and two levels, whichever method makes them. The word beside them says how the
+    // level on screen is made.
     const uint32_t asked = g_level.load(std::memory_order_relaxed);
     const bool evaluator = Cfg().copy_test || (na::vk::VkDlss::BuiltWithDlss() && g_menu_picture.load() != 3);
     n.sharpness_offered = n.dlss_model_offered = n.dlss_offered = evaluator;
-    n.levels = {{"DLAA", evaluator}, {"Quality", evaluator}, {"Balanced", evaluator && !g_world_held.load(std::memory_order_relaxed)}, {"Performance", evaluator}};
-    n.level = asked == 1 ? 1 : asked == 3 ? 2 : asked == 2 ? 3 : 0; // the menu's order: DLAA, Quality, Balanced, Performance
+    n.levels = {{"DLAA", evaluator}, {"Quality", evaluator}, {"Performance", evaluator}};
+    n.level = asked == 1 || asked == 3 ? 1 : asked == 2 ? 2 : 0; // the menu's order: DLAA, Quality, Performance; Balanced reads as Quality
     if (n.enabled && asked && evaluator) {
         switch (g_level_word.load(std::memory_order_relaxed)) {
         case 2: n.status = na::glass::PictureStatus::Upscaled; break;
@@ -6121,12 +6122,13 @@ void MenuFill(na::glass::Snapshot& n)
     n.debug_note = cap.note;
 }
 
-// The menu's level buttons, in the menu's order (DLAA, Quality, Balanced, Performance). Live: the level
-// is made ready beside the picture on screen and takes over when it is (WorldPlan).
+// The menu's level buttons, in the menu's order (DLAA, Quality, Performance), which is also the levels' own
+// numbering now that Balanced is not offered. Live: the level is made ready beside the picture on screen and
+// takes over when it is (WorldPlan).
 void MenuSetLevel(int index)
 {
-    const uint32_t level = index == 1 ? 1u : index == 2 ? 3u : index == 3 ? 2u : 0u;
-    if (level == 3 && g_world_held.load(std::memory_order_relaxed)) return; // not offered while the world cannot be drawn small (DX: balanced_offered)
+    if (index < 0 || index > 2) return; // there is no fourth button, and nothing else may pick Balanced
+    const uint32_t level = static_cast<uint32_t>(index);
     if (g_level.exchange(level) == level) return;
     g_lod_pick_x100.store(0); // DX: a number picked by hand holds until the level is changed
     SaveChoices();

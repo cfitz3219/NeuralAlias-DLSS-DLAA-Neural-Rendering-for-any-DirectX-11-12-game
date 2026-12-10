@@ -50,7 +50,7 @@ struct NaVkStats {
     uint32_t sharpness;            // the slider, 0..100, as the last frame used it
     uint64_t upscaled;             // frames DLSS was given the world drawn small
     uint32_t render_w, render_h;   // the size of the picture DLSS was last given
-    uint32_t level, level_shown;   // the level asked for and the one on screen: 0 DLAA, 1 Quality, 2 Performance, 3 Balanced
+    uint32_t level, level_shown;   // the level asked for and the one on screen: 0 DLAA, 1 Quality, 2 Performance (3, Balanced, is not offered)
     uint32_t method_shown;         // 0 full size, 1 the world drawn small, 2 the shaders
     uint32_t world_hold;           // why the world is not drawn small right now (0: nothing holds it)
     uint64_t fold_draws; // scene draws shaded in blocks (the shaders method)
