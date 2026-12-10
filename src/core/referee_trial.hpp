@@ -81,6 +81,11 @@ struct TrialSample {
     bool comparable = true;
     bool broad_light = false; // same rendered structure with a shared lighting shift
     float screen_structure = 0.f;
+    // Judged only when the whole-picture agreement fell short (SamePicture):
+    // the edge agreement of the regions where the light held still, and how
+    // many regions were counted.
+    float steady_structure = 0.f;
+    unsigned steady_regions = 0;
     unsigned quiet_regions = 0;
     FlickerTransition origin{};
     uint8_t tools = 0, applied = 0; // intersection of the two submitted recordings
@@ -111,8 +116,12 @@ inline bool MeasureTrialScreen(const float* before, const float* after, TrialSam
     using Region = FlickerTransition;
     sample.broad_light = false;
     sample.quiet_regions = 0;
-    sample.screen_structure = EdgeCorrelation(before, after, kThumbW, kThumbH);
-    if (!(sample.screen_structure >= .90f)) return false;
+    // referee/steady-structure: a light flashing in one place is not a different view.
+    const auto structure = SamePicture(before, after);
+    sample.screen_structure = structure.whole;
+    sample.steady_structure = structure.steady;
+    sample.steady_regions = structure.regions;
+    if (!structure.same) return false;
     constexpr unsigned n = TrialSample::subdivisions;
     constexpr unsigned cols = Region::columns * n, rows = Region::rows * n;
     static_assert(kThumbW % cols == 0 && kThumbH >= rows);

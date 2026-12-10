@@ -177,6 +177,45 @@ void TestPictureScoring()
               "geometry: judge phase-locked movement across both axes and exclude constant camera motion");
     }
 
+    { // referee/faint-tile-witness: a smooth, low-contrast picture holds less edge than the tile bar everywhere.
+        const auto smooth = [](unsigned x, unsigned y, float shift) { return .5f * std::sin(.16f * (x + shift)) * std::cos(.27f * y); };
+        std::vector<float> data(kResultFloats, 0.f);
+        Sample sample;
+        sample.data = data.data();
+        sample.have_screen = sample.tiles_comparable = true;
+        const auto fill = [&](int screen_kind) {
+            uint32_t seed = 4711;
+            for (unsigned k = 0; k < kTiles; ++k) for (unsigned y = 0; y < kTile; ++y) for (unsigned x = 0; x < kTile; ++x) {
+                const unsigned i = (k * kTile + y) * kTile + x;
+                seed = seed * 1664525u + 1013904223u;
+                const float grain = float(seed >> 8) / 16777216.f - .5f;
+                // Kind 3: DLSS left the tile as it was, so the screen matches both images alike.
+                const float out = smooth(x + 40 * k, y, 0), in = smooth(x + 40 * k, y, screen_kind == 3 ? 0.f : 8.f);
+                data[BlockOffset(kTileOutput) + i] = out;
+                data[BlockOffset(kTileInput) + i] = in;
+                data[BlockOffset(kTileScreen) + i] = screen_kind == 1 ? in + .004f * grain : screen_kind == 2 ? .02f * grain : out + .004f * grain;
+            }
+        };
+        fill(0);
+        const bool faint = EdgeEnergy(data.data() + BlockOffset(kTileOutput), kTile, kTile) < Params().tile_energy;
+        auto score = Score(sample);
+        check(faint && score.tiles_textured == kTiles && score.tiles_output == kTiles && !score.tiles_neither &&
+              shadow::VoteScreen(score) == shadow::ScreenVote::Output,
+              "tiles under the edge bar still testify when the screen surely matches DLSS's output and not its input");
+        fill(1);
+        score = Score(sample);
+        check(score.tiles_input == kTiles && shadow::VoteScreen(score) == shadow::ScreenVote::Input,
+              "and when it surely matches the image before DLSS");
+        fill(2);
+        score = Score(sample);
+        check(!score.tiles_textured && !score.tiles_neither && shadow::VoteScreen(score) == shadow::ScreenVote::Unknown,
+              "a faint tile the screen does not surely match is left out, not counted as showing neither");
+        fill(3);
+        score = Score(sample);
+        check(!score.tiles_textured && shadow::VoteScreen(score) == shadow::ScreenVote::Unknown,
+              "a faint tile that matches both images alike decides nothing");
+    }
+
     const float jx = .3f, jy = -.35f;
     const Image input = Render(Scene, jx, jy);       // what DLSS was given: one sample a pixel, jittered
     const Image output = RenderSmooth(Scene);         // what DLSS made: anti-aliased, unjittered
@@ -580,6 +619,58 @@ void TestRouteTrials()
             for (unsigned i = 0; i < kThumbFloats; ++i) lit_view[i] = original_view[i] + .08f;
             check(!MeasureTrialScreen(original_view.data(), lit_view.data(), s) && !s.broad_light,
                   "uniform exposure change alone cannot start a local lighting correction");
+        }
+        {
+            // referee/steady-structure: a smooth, low-contrast picture. One place flashes and
+            // carries enough of the picture's edge to pull the whole-picture agreement under the bar.
+            const auto texture = [](unsigned x, unsigned y) { return .10f * std::sin(1.9f * x) * std::sin(2.3f * y); };
+            const auto shimmer = [](unsigned x, unsigned y) { return .01f * std::sin(1.7f * x + 2.3f * y); };
+            const auto flashes = [](unsigned x, unsigned y) { return x >= 48 && x < 80 && y >= 27 && y < 36; };
+            std::array<float, kThumbFloats> still{}, flashed{}, moved{}, appeared{}, blank{};
+            for (unsigned y = 0; y < kThumbH; ++y) for (unsigned x = 0; x < kThumbW; ++x) {
+                const unsigned i = y * kThumbW + x;
+                const float flash = flashes(x, y) ? .85f : 0.f;
+                still[i] = texture(x, y);
+                flashed[i] = texture(x, y) + shimmer(x, y) + flash;
+                // The same flash, and the right half of the picture now shows other detail
+                // at the same brightness: a different layout.
+                moved[i] = (x >= kThumbW / 2 ? texture(x + 1, y + 1) : texture(x, y)) + shimmer(x, y) + flash;
+                // The left half was blank and now holds detail.
+                blank[i] = x < kThumbW / 2 ? 0.f : texture(x, y);
+                appeared[i] = texture(x, y) + shimmer(x, y) + flash;
+            }
+            TrialSample s;
+            check(MeasureTrialScreen(still.data(), flashed.data(), s) && s.screen_structure < .90f && !s.broad_light &&
+                  s.steady_regions >= FlickerTransition::count * 3 / 4 && s.steady_structure >= .90f &&
+                  TrialMagnitude(s.change[27]) > .8f && TrialMagnitude(s.change[28]) > .8f,
+                  "a light flashing in one place of a low-contrast picture is still the same picture, and its change is measured");
+            check(MeasureTrialScreen(flashed.data(), still.data(), s) && s.screen_structure < .90f,
+                  "the same holds when the light goes out again");
+            {
+                // The trace asks the same question of every stage: the flash that begins
+                // after DLAA is located at the composition, in the place that flashed.
+                std::vector<float> earlier(3 * kThumbFloats), later(3 * kThumbFloats);
+                for (unsigned stage = 0; stage < 3; ++stage)
+                    for (unsigned i = 0; i < kThumbFloats; ++i) {
+                        earlier[stage * kThumbFloats + i] = still[i];
+                        later[stage * kThumbFloats + i] = stage == 2 ? flashed[i] : still[i] + shimmer(i % kThumbW, i / kThumbW);
+                    }
+                const auto located = LocateTransition(earlier.data(), later.data());
+                check(located.stage == FlickerStage::Composition && (located.region == 27 || located.region == 28) &&
+                      located.stops[2] > .8f,
+                      "the trace locates a flash that lowers the whole-picture agreement");
+            }
+            check(!MeasureTrialScreen(still.data(), moved.data(), s) && s.screen_structure < .90f &&
+                  s.steady_regions && s.steady_structure < .90f,
+                  "a flashing light cannot excuse a picture whose layout really changed");
+            check(!MeasureTrialScreen(blank.data(), appeared.data(), s) && s.screen_structure < .90f,
+                  "detail that appears where the picture was blank is a change of layout");
+            for (unsigned i = 0; i < kThumbFloats; ++i) {
+                blank[i] = 0.f;
+                appeared[i] = flashes(i % kThumbW, i / kThumbW) ? .85f : 0.f;
+            }
+            check(!MeasureTrialScreen(blank.data(), appeared.data(), s),
+                  "a flash on a picture with no detail at all leaves nothing to compare");
         }
         // A stationary two-region bypass has no flash. Exercise the actual trial transitions.
         const auto regional_case = [&](unsigned candidate, bool restore_original) {

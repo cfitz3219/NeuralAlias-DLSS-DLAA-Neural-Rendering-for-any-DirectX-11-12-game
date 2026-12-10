@@ -389,6 +389,7 @@ struct Params {
     float tile_energy = .02f;          // a tile needs this much edge (log2 units) to count
     float tile_margin = .02f;          // output and input correlation must differ by this to decide
     float tile_seen = .3f;             // and the better one must reach this, else the screen shows neither
+    float tile_sure = .85f;            // a match this good is a tile's own proof of which image the screen shows
     float point_contrast = .03f;       // a motion point needs this much contrast to count
     float point_moving = .5f;          // pixels: a vector this long is motion
     float point_changed = .08f;        // still error (log2) above which the picture changed there
@@ -446,15 +447,23 @@ inline SampleScore Score(const Sample& s, const Params& p = Params())
             const float* to = d + BlockOffset(kTileOutput) + at;
             const float* ts = (s.registered_screen_tiles ? s.registered_screen_tiles : d + BlockOffset(kTileScreen)) + at;
             ++r.tiles;
-            if (EdgeEnergy(to, kTile, kTile) < p.tile_energy) continue;
+            const float co = EdgeCorrelation(to, ts, kTile, kTile), ci = EdgeCorrelation(ti, ts, kTile, kTile);
+            const bool sure_output = co >= p.tile_sure && co - ci >= p.tile_margin;
+            const bool sure_input = ci >= p.tile_sure && ci - co >= p.tile_margin;
+            // VARIANT: referee/faint-tile-witness
+            // A smooth, low-contrast picture can hold less edge than the bar in every tile, wherever the
+            // tiles are put. Such a tile may still testify, on stricter terms: only when the screen matches
+            // one image as well as a sure tile must and the other one less by the usual margin. Over a
+            // thousand pixels that agreement does not come from noise. A faint tile that is not sure is
+            // left out as before: its silence is never counted as "the screen shows neither".
+            if (EdgeEnergy(to, kTile, kTile) < p.tile_energy && !sure_output && !sure_input) continue;
             ++r.tiles_textured;
             r.textured_tiles |= uint8_t(1u << k);
-            const float co = EdgeCorrelation(to, ts, kTile, kTile), ci = EdgeCorrelation(ti, ts, kTile, kTile);
             if (!std::isfinite(co) || !std::isfinite(ci) || (std::max)(co, ci) < p.tile_seen) { ++r.tiles_neither; continue; }
             if (co - ci >= p.tile_margin) ++r.tiles_output;
             else if (ci - co >= p.tile_margin) ++r.tiles_input;
-            if (co >= .85f && co - ci >= p.tile_margin) r.local.output |= uint8_t(1u << k);
-            if (ci >= .85f && ci - co >= p.tile_margin) r.local.input |= uint8_t(1u << k);
+            if (sure_output) r.local.output |= uint8_t(1u << k);
+            if (sure_input) r.local.input |= uint8_t(1u << k);
         }
     }
     if (s.have_motion) {
