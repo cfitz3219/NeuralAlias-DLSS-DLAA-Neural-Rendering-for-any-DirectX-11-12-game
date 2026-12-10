@@ -116,7 +116,8 @@ int main(int argc,char** argv){
     const bool world_route=argc>1&&std::strcmp(argv[1],"--world-route")==0;
     const bool world_proxy=argc>1&&std::strcmp(argv[1],"--world-proxy-reject")==0;
     const bool wrong_picture=world_proxy||(argc>1&&std::strcmp(argv[1],"--world-reject")==0);
-    const bool unified=world_route||wrong_picture||real_dlss;
+    const bool overwritten = argc > 1 && std::strcmp(argv[1], "--world-overwritten") == 0;
+    const bool unified=world_route||wrong_picture||real_dlss||overwritten;
     const bool proxy_present=argc>1&&std::strcmp(argv[1],"--proxy-present")==0;
     const bool real_present=unified||proxy_present;
     const bool post_native=real_present||render_ahead||(argc>1&&std::strcmp(argv[1],"--post-native")==0);
@@ -274,6 +275,13 @@ float4 water(float4 position:SV_Position):SV_Target{
     unsigned actual_presents=0;
     const auto game_present=[&]{CHECK(SUCCEEDED(chain->Present(0,0)));d.WaitIdle();++actual_presents;
         CHECK(na::scale::GetAutomaticSceneStats().presents==actual_presents);};
+    D3D12_CPU_DESCRIPTOR_HANDLE overwrite_target{};
+    test::ComPtr<ID3D12DescriptorHeap> overwrite_heap;
+    if (overwritten) {
+        const D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        REQUIRE(SUCCEEDED(dev->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&overwrite_heap))));
+        overwrite_target = overwrite_heap->GetCPUDescriptorHandleForHeapStart();
+    }
     unsigned frame_number=0;float material_value=0;bool replayed=false;
     const auto frame=[&](bool reconstruct,bool advance=true){
 
@@ -361,8 +369,28 @@ float4 water(float4 position:SV_Position):SV_Target{
                 test::Transition(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST)};
             copy.list->ResourceBarrier(2,transitions);copy.list->CopyResource(back.Get(),color.Get());
             for(auto& t:transitions)std::swap(t.Transition.StateBefore,t.Transition.StateAfter);copy.list->ResourceBarrier(2,transitions);
+            const auto overwrite = [&](ID3D12GraphicsCommandList* commands) {
+                dev->CreateRenderTargetView(back.Get(), nullptr, overwrite_target);
+                auto state = test::Transition(back.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                commands->ResourceBarrier(1, &state);
+                constexpr D3D12_RECT corner{0, 0, 1, 1};
+                constexpr float pixel[]{0.4f, 0.1f, 0.2f, 1.f};
+                commands->ClearRenderTargetView(overwrite_target, pixel, 1, &corner);
+                std::swap(state.Transition.StateBefore, state.Transition.StateAfter);
+                commands->ResourceBarrier(1, &state);
+            };
+            const bool separate = overwritten && actual_presents % 2;
+            if (overwritten && !separate) overwrite(copy.list.Get());
             CHECK(SUCCEEDED(copy.list->Close()));
-            ID3D12CommandList* copied[]={copy.list.Get()};d.queue->ExecuteCommandLists(1,copied);d.WaitIdle();
+            test::List later;
+            if (separate) {
+                CHECK(later.Create(dev));
+                overwrite(later.list.Get());
+                CHECK(SUCCEEDED(later.list->Close()));
+            }
+            ID3D12CommandList* copied[]{copy.list.Get(), later.list.Get()};
+            d.queue->ExecuteCommandLists(separate ? 2 : 1, copied);
+            d.WaitIdle();
         }
         if(real_present)game_present();
         d.WaitIdle();na::scale::PollAutomaticScene();const auto status=na::scale::GetAutomaticSceneStats();
@@ -381,7 +409,15 @@ float4 water(float4 position:SV_Position):SV_Target{
     for(int i=0;i<8;++i)frame(false);
     auto status=na::scale::GetAutomaticSceneStats();
     if(unified){
-        if(wrong_picture){
+        if (overwritten) {
+            for (unsigned i = 0; i < 90; ++i) frame(true);
+            status = na::scale::GetAutomaticSceneStats();
+            std::printf("finishing copy overwritten in the same and following lists: scratch draws=%llu private samples=%llu reduced deliveries=%llu\n",
+                static_cast<unsigned long long>(status.redirected), static_cast<unsigned long long>(status.private_frames),
+                static_cast<unsigned long long>(status.small_frames));
+            CHECK(status.redirected > 0 && status.comparison_frames >= 2 && !status.private_frames);
+            CHECK(!status.small_frames && !na::j2::GetStats().physical_evaluated);
+        } else if(wrong_picture){
             for(unsigned i=0;i<90&&!status.held;++i){frame(true);status=na::scale::GetAutomaticSceneStats();}
             CHECK(status.held&&std::strstr(status.reason,"failed the Referee picture check"));
             CHECK(status.private_frames>=2&&status.comparison_frames>=4);

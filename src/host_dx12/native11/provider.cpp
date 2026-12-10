@@ -289,6 +289,7 @@ struct Ctx {
         ComPtr<ID3D11ShaderResourceView> private_post_view;
         Id private_post_source = 0;
         uint64_t private_composed = ~uint64_t{0}, private_post_frame = ~uint64_t{0};
+        uint64_t private_final_started = ~uint64_t{0}, private_post_started = ~uint64_t{0};
         std::atomic<bool> visible_prepared{false};
         bool visible_ready = false; // published by visible_prepared
         bool visible_requested = false, visible_active = false;
@@ -899,6 +900,7 @@ void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture 
     if (!x->world || !id) return;
     if (write && x->world_private_frame == g_frame) {
         auto& job = *x->world;
+        if (id == g_backbuffer) job.private_composed = ~uint64_t{0};
         if (job.private_post_source == id) job.private_post_frame = ~uint64_t{0};
         bool changes_candidate = id == job.color || id == job.depth;
         for (const auto& attachment : job.attachments) changes_candidate |= attachment->resource == id;
@@ -4243,7 +4245,7 @@ void WorldRouteFrame(uint64_t ended)
 // Repeat a directly observed, single-target finishing draw with the trial's
 // colour inputs. The actual game draw still runs with the original views.
 template<class Forward>
-void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
+void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool prior_final, bool prior_post)
 {
     if (!x || !x->world || x->deferred || x->world_private_frame != g_frame ||
         x->world_private_invalid == g_frame || !x->rt0 || x->rt_count != 1 ||
@@ -4252,6 +4254,8 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
     const bool final = x->rt0 == g_backbuffer;
     if (!job.visible_active || !job.visible_target || !x->world_attachment_count ||
         (!final && !job.private_post_target)) return;
+    const bool prior = final ? prior_final : prior_post;
+    if ((final ? job.private_final_started : job.private_post_started) == g_frame && !prior) return;
     Inside own;
     if (WorldHasUavs(c, *x)) return;
     ComPtr<ID3D11Predicate> predicate;
@@ -4311,9 +4315,10 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
         compatible &= original.Format == replacement.Format && original.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
             original.Texture2D.MostDetailedMip == 0 && (original.Texture2D.MipLevels == 1 || original.Texture2D.MipLevels == UINT(-1));
     }
-    if ((!auxiliary_read && !post_read) || !compatible) return;
+    if (!compatible) return;
     ComPtr<ID3D11RasterizerState> raster;
     c->RSGetState(&raster);
+    bool covers_frame = true, local_overlay = false;
     if (raster) {
         D3D11_RASTERIZER_DESC state{};
         raster->GetDesc(&state);
@@ -4321,25 +4326,33 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward)
             D3D11_RECT clip{};
             UINT count = 1;
             c->RSGetScissorRects(&count, &clip);
-            if (count != 1 || clip.left > 0 || clip.top > 0 || clip.right < LONG(source_desc.Width) ||
-                clip.bottom < LONG(source_desc.Height)) return;
+            if (count != 1) return;
+            covers_frame = clip.left <= 0 && clip.top <= 0 &&
+                clip.right >= LONG(source_desc.Width) && clip.bottom >= LONG(source_desc.Height);
+            const auto clipped_area = int64_t(clip.right - clip.left) * int64_t(clip.bottom - clip.top);
+            // A clipped overlay after the final world draw can be copied
+            // along with it. A large unknown pass may replace the whole scene.
+            local_overlay = clipped_area > 0 && uint64_t(clipped_area) <= uint64_t(source_desc.Width) * source_desc.Height / 16;
         }
     }
+    const bool reads_trial = auxiliary_read || post_read;
+    if (!prior && (!covers_frame || !reads_trial)) return;
+    if (prior && !reads_trial && (!final || !local_overlay)) return;
     if (auxiliary_read) {
         if (job.trial_color.TrialView()) job.trial_color.PromoteTrial(c);
         for (UINT j = 0; j < x->world_attachment_count; ++j) x->world_attachment_writes[j]->raster.PromoteTrial(c);
     }
     c->OMSetRenderTargets(0, nullptr, nullptr);
-    c->CopyResource(scratch_picture, screen.Get());
+    if (!prior) c->CopyResource(scratch_picture, screen.Get());
     c->OMSetRenderTargets(1, &target, nullptr);
     for (UINT i = 0; i < n; ++i) if (trial[i]) c->PSSetShaderResources(i, 1, &trial[i]);
     forward();
     c->OMSetRenderTargets(1, real_target.GetAddressOf(), nullptr);
     for (UINT i = 0; i < n; ++i) if (trial[i]) c->PSSetShaderResources(i, 1, &raw[i]);
-    if (final) job.private_composed = g_frame;
+    if (final) job.private_final_started = job.private_composed = g_frame;
     else {
         job.private_post_source = x->rt0;
-        job.private_post_frame = g_frame;
+        job.private_post_started = job.private_post_frame = g_frame;
     }
 }
 
@@ -4361,7 +4374,11 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
     if (state && !state->deferred && !state->open_checks.empty()) NoteCheckedDraw(state, drawn == WorldDraw::Small);
     if (drawn != WorldDraw::Small) {
         ReleaseWorldBinding(c, state); // this draw is the game's own: so are its targets and viewports
+        bool prior_final = false, prior_post = false;
         if (state && state->world && drawn != WorldDraw::Private) {
+            const auto& world = *state->world;
+            prior_final = state->rt0 == g_backbuffer && world.private_composed == g_frame;
+            prior_post = state->rt0 == world.private_post_source && world.private_post_frame == g_frame;
             // A draw at full size (another picture's, one the world could not take small, a rehearsal
             // frame's): the full-size pictures are brought up to date before it, and what it writes into
             // them is carried into the small ones before the next small draw (DrawWorld's Seed).
@@ -4379,7 +4396,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
             state->world->ForgetAttachmentClears();
             if (counted) { state->would_dirty = true; state->would_depth_dirty = depth_ahead; }
         }
-        if (repeatable && drawn == WorldDraw::NotWorld) CompareWorldComposition(c, state, forward);
+        if (repeatable && drawn == WorldDraw::NotWorld) CompareWorldComposition(c, state, forward, prior_final, prior_post);
         if (hud_free::CapturingSceneDraws() && state && !state->deferred && !t_inside && !g_frame_delivered &&
             state->rt0 && state->rt0 == g_last_scene_input.load(std::memory_order_relaxed)) {
             auto issue = [&] { ForwardDepthRead(c, state, false, forward); };
@@ -5231,7 +5248,9 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
         }
         return;
     }
-    if (g_route.check.PrivateCandidate() && job->private_composed == g_frame) {
+    const auto owner = g_ctx.find(c);
+    if (g_route.check.PrivateCandidate() && job->private_composed == g_frame && owner != g_ctx.end() &&
+        owner->second->world_private_invalid != g_frame) {
         const uint64_t tag = ++g_world_probe_seq;
         if (job->visible_probe.Note(c, tag))
             g_route.check.Drawn(referee::WorldCheck::Frame::Private, tag, g_route.frame_inputs);

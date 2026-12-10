@@ -109,9 +109,7 @@ struct Run {
     uint64_t epoch=0,color=0,depth=0;std::atomic<bool> aborted{false},seeded{false},sealed{false},submitted{false};
     std::atomic<uint64_t> redirected{0};
     bool private_comparison = false;
-    struct FinishingCopy { uint64_t list = 0, recording = 0, target = 0; };
-    std::array<FinishingCopy, 8> private_copies{};
-    std::array<uint64_t, 8> private_copy_destinations{};
+    uint64_t private_presentation_target = 0; // last submitted whole copy, under Automatic's lock
     std::atomic<na::j2::PhysicalOutcome> outcome{na::j2::PhysicalOutcome::Unavailable};
 };
 struct Bound {std::shared_ptr<Run> run;na::nr::native::RecordingLease lease;
@@ -559,13 +557,7 @@ public:
                 value.color.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2D;value.depth.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;}
             observed_transfers.emplace(key,value);++model;work_pending.store(true);last_novel_epoch=epoch;
         }
-        if (current && current->private_comparison && call.kind == TextureKind::Copy &&
-            key.source == current->color && key.destination) {
-            for (auto& copy : current->private_copies) if (!copy.target) {
-                copy = {na::observe::IdOf(list), na::observe::ListRecording(list), key.destination};
-                break;
-            }
-        }
+
         auto run=run_for(list);if(!run||run->aborted)return {};
         if(!run->built->group->Find(key.destination)&&!run->built->group->Find(key.source))return {};
         // Publish pending scene writes before the native copy reads them. The
@@ -805,11 +797,9 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture,cons
     }
     ID3D12Resource* observed = picture;
     if (candidate) {
-        const auto& destinations = candidate->private_copy_destinations;
         const uint64_t screen = na::observe::IdOf(picture);
         const auto* color = candidate->built->group->Find(candidate->color);
-        observed = color && screen && std::find(destinations.begin(), destinations.end(), screen) != destinations.end()
-            ? color->reduced.Get() : nullptr;
+        observed = color && screen && candidate->private_presentation_target == screen ? color->reduced.Get() : nullptr;
     }
     if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,observed,a->sample_frame, bool(candidate))) {
         a->check.Drawn(candidate?referee::WorldCheck::Frame::Private:referee::WorldCheck::Frame::Reference,
@@ -984,15 +974,15 @@ AutomaticSceneSubmission::AutomaticSceneSubmission(ID3D12CommandQueue* queue,UIN
         const uint64_t queue_id=na::observe::IdOf(queue);const auto old=a->list_queues.find(key.first);
         if(old!=a->list_queues.end()&&old->second!=queue_id)old->second=0;else if(old==a->list_queues.end())a->list_queues.emplace(key.first,queue_id);
         if(!a->execution_queue&&queue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&a->color&&a->depth&&na::observe::ListRendersTo(lists[i],a->color,a->depth))a->execution_queue=queue;
-        if (a->current && a->current->private_comparison && a->execution_queue.Get() == queue &&
-            key.first && key.second) {
-            for (unsigned index = 0; index < a->current->private_copies.size(); ++index) {
-                const auto& copy = a->current->private_copies[index];
-                if (copy.list == key.first && copy.recording == key.second)
-                    a->current->private_copy_destinations[index] = copy.target;
-            }
-        }
         const auto found=a->bound.find(key);
+        if (auto& trial = a->current; trial && trial->private_comparison) {
+            // An unmodelled list after the copy may write either picture.
+            // Require the copy at the end of submitted work and after the candidate scene.
+            const bool recorded_scene = found != a->bound.end() && found->second.run == trial;
+            trial->private_presentation_target = a->execution_queue.Get() == queue && key.first && key.second &&
+                (trial->submitted || recorded_scene) && trial->redirected
+                ? na::observe::ListTerminalCopyDestination(lists[i], trial->color) : 0;
+        }
         if(found==a->bound.end())continue;found->second.run->submitted=true;value->parts.push_back({lists[i],found->second.run});
         if(value->run&&value->run!=found->second.run)mixed=true;else if(!value->run)value->run=found->second.run;}
     if(mixed)value->run.reset();

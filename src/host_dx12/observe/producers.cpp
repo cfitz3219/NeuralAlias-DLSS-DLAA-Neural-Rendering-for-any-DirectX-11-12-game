@@ -133,7 +133,14 @@ struct ListState {
     std::atomic<uint64_t> generation{0};
     std::atomic<bool> generation_known{false};
     std::atomic<uint64_t> op_index{0};
-    std::atomic<uint8_t> work_tail{0}; // 0 unarmed, 1 watched, 2 followed by more work
+    static constexpr uint8_t kTailWatched = 1, kTailChanged = 2, kTerminalCopy = 4;
+    std::atomic<uint8_t> work_tail{0};
+    na_object_id copy_source = 0, copy_destination = 0; // under bind_m
+    void NoteWork() {
+        const auto tail = work_tail.load(std::memory_order_relaxed);
+        if (tail & (kTailWatched | kTerminalCopy))
+            work_tail.store((tail & (kTailWatched | kTailChanged)) ? kTailChanged : 0, std::memory_order_relaxed);
+    }
     std::atomic<bool> recording_observed{false}; // this recording began under observation
     std::atomic<bool> coverage_complete{false};  // the list's current table is fully hooked
     // C9: constant-data bindings of the current recording, snapshotted at submission.
@@ -3929,8 +3936,7 @@ bool begin_op(ID3D12GraphicsCommandList* l, Rec* r, bool work = true)
                 r->list = id;
                 r->gen = ls->generation_known.load() ? ls->generation.load() : NA_UNKNOWN_U64;
                 r->op_index = ls->op_index.fetch_add(1) + 1;
-                if (work && ls->work_tail.load(std::memory_order_relaxed)==1)
-                    ls->work_tail.store(2,std::memory_order_relaxed);
+                if (work) ls->NoteWork();
                 if (!ls->recording_observed.load() || !ls->coverage_complete.load() || r->gen == NA_UNKNOWN_U64)
                     r->flags |= NA_EVF_METHOD_UNOBSERVED;
                 return true;
@@ -3948,8 +3954,7 @@ bool recorded_locked(ID3D12GraphicsCommandList* l,Rec& r,Fn&& fn){
         {std::shared_lock<RegistryLock> lock(g_m);na_object_id id=0;
             if(auto* ls=list_state_locked(l,&id)){
                 r.list=id;r.gen=ls->generation_known.load()?ls->generation.load():NA_UNKNOWN_U64;r.op_index=ls->op_index.fetch_add(1)+1;
-                if (ls->work_tail.load(std::memory_order_relaxed)==1)
-                    ls->work_tail.store(2,std::memory_order_relaxed);
+                ls->NoteWork();
                 if(!ls->recording_observed.load()||!ls->coverage_complete.load()||r.gen==NA_UNKNOWN_U64)r.flags|=NA_EVF_METHOD_UNOBSERVED;
                 std::lock_guard<std::mutex> bind(ls->bind_m);fn(*ls);return true;
             }
@@ -4314,6 +4319,16 @@ struct On<sl::list::CopyResource> {
         Rec r;
         if (!begin_op(l, &r)) return;
         const na_object_id d = resource_id(dst), s = resource_id(src);
+        if (d && s) {
+            std::shared_lock<RegistryLock> lock(g_m);
+            na_object_id list_id = 0;
+            if (auto* state = list_state_locked(l, &list_id)) {
+                std::lock_guard<std::mutex> bindings(state->bind_m);
+                state->copy_source = s;
+                state->copy_destination = d;
+                state->work_tail.fetch_or(ListState::kTerminalCopy, std::memory_order_relaxed);
+            }
+        }
         emit_op(r, NA_OP_COPY_RESOURCE, {d, s}, nullptr, 0, 0, 0, NA_GROUP_RESOURCE_USE);
         note_uses(l, {d, s});
     }
@@ -8714,8 +8729,25 @@ bool ListWorkTailUnchanged(ID3D12CommandList* list, bool arm)
     if (!state || !state->recording_observed.load() || !state->coverage_complete.load()) return false;
     std::lock_guard<std::mutex> bindings(state->bind_m);
     if (!state->restorable || !state->evidence_complete || state->in_render_pass) return false;
-    if (arm) state->work_tail.store(1,std::memory_order_relaxed);
-    return state->work_tail.load(std::memory_order_relaxed)==1;
+    const auto tail = state->work_tail.load(std::memory_order_relaxed);
+    if (arm) state->work_tail.store((tail & ListState::kTerminalCopy) | ListState::kTailWatched, std::memory_order_relaxed);
+    return arm || (tail & ListState::kTailWatched);
+}
+na_object_id ListTerminalCopyDestination(ID3D12CommandList* list, na_object_id source)
+{
+    // A newly created list need not Reset before its first submission.
+    // Check its installed table even when Reset has never cached coverage.
+    using namespace na::hooking::variants;
+    if (!list || CoverageOf(Kind::CommandList, list) != Coverage::Complete) return 0;
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id list_id = 0;
+    auto* state = list_state_locked(list, &list_id);
+    if (!state || !state->recording_observed.load() || !state->generation_known.load()) return 0;
+    std::lock_guard<std::mutex> bindings(state->bind_m);
+    if (!state->evidence_complete || state->in_render_pass ||
+        !(state->work_tail.load(std::memory_order_relaxed) & ListState::kTerminalCopy) ||
+        state->copy_source != source) return 0;
+    return state->copy_destination;
 }
 bool ListStateRestorable(ID3D12CommandList* l)
 {

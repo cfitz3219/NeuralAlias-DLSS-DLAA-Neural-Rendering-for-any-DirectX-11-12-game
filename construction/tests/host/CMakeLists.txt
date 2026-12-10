@@ -88,7 +88,9 @@ if(NA_HAVE_NGX_SDK)
   add_test(NAME host_auto_scene_world_levels_test COMMAND auto_scene_test --world-route)
   add_test(NAME host_auto_scene_world_reject_test COMMAND auto_scene_test --world-reject)
   add_test(NAME host_auto_scene_world_proxy_reject_test COMMAND auto_scene_test --world-proxy-reject)
+  add_test(NAME host_auto_scene_world_overwritten_test COMMAND auto_scene_test --world-overwritten)
   set_tests_properties(host_auto_scene_world_levels_test host_auto_scene_world_reject_test host_auto_scene_world_proxy_reject_test
+    host_auto_scene_world_overwritten_test
     PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   if(NA_HAVE_NGX_LIB AND NA_DLSS_DLL)
     add_custom_command(TARGET auto_scene_test POST_BUILD
@@ -687,6 +689,8 @@ if(TARGET host_native11)
       add_test(NAME host_native11_world_${layout}_proxy_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_proxy_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia" ENVIRONMENT "NA_TEST_PROXY_ON=1")
     endforeach()
+    add_test(NAME host_native11_world_mrt_late_write_test COMMAND native11_dlaa_test --world-mrt-late-write)
+    set_tests_properties(host_native11_world_mrt_late_write_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_world_memory_test
       COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/native11/world_memory_test.ps1"
         -Fixture "$<TARGET_FILE:native11_dlaa_test>")

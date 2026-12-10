@@ -371,6 +371,7 @@ na::camera::Matrix ShadowVp() // orthographic: never mistaken for the main camer
 
 struct Game {
     bool world_uav = false, world_mrt = false, world_mrt_shared_depth = false;
+    bool world_mrt_late_write = false;
     bool world_mrt_second_set = false; // draws 20..39 write their material into world_material2 (targets set again mid-run)
     ComPtr<ID3D11RenderTargetView> world_material2;
     ComPtr<ID3D11DepthStencilState> world_second_depth;
@@ -1476,6 +1477,20 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
     raster.DepthClipEnable = TRUE;
     ComPtr<ID3D11RasterizerState> visible_quads;
     if (FAILED(game.device->CreateRasterizerState(&raster, &visible_quads))) return 1;
+    ComPtr<ID3D11BlendState> preserve_frame;
+    ComPtr<ID3D11DeviceContext1> context1;
+    if (game.world_mrt) {
+        D3D11_BLEND_DESC blend{};
+        auto& rt = blend.RenderTarget[0];
+        rt.BlendEnable = TRUE;
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ZERO;
+        rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_ONE;
+        rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        if (FAILED(game.device->CreateBlendState(&blend, &preserve_frame))) return 1;
+    }
+    if (game.world_mrt_late_write && FAILED(game.ctx.As(&context1))) return 1;
+    bool overwrite_finish = false;
     game.ctx->RSSetState(visible_quads.Get());
     ComPtr<ID3D11RasterizerState> clipped_quads;
     if (through_post || live_world) {
@@ -1704,6 +1719,18 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 ctx->RSSetState(visible_quads.Get());
             }
             ctx->Draw(4, 0);
+            if (deliberately_bad_mrt) {
+                // A second finish draw that blends over the first one. Its
+                // destination is the result already in the trial texture.
+                ctx->OMSetBlendState(preserve_frame.Get(), nullptr, UINT(-1));
+                ctx->Draw(4, 0);
+                ctx->OMSetBlendState(nullptr, nullptr, UINT(-1));
+            }
+            if (overwrite_finish) {
+                constexpr D3D11_RECT corner{0, 0, 1, 1};
+                constexpr float overwrite_color[]{.4f, .1f, .2f, 1.f};
+                context1->ClearView(rt, overwrite_color, &corner, 1);
+            }
         }
         view = nullptr;
         ctx->PSSetShaderResources(slot, 1, &view);
@@ -1872,6 +1899,22 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             }
         }
         expect(!wrong_small, "no smaller picture of the world came out wrong");
+        if (game.world_mrt_late_write) {
+            overwrite_finish = true;
+            na::settings::Get().j2_fold_mode.store(3);
+            const auto before = na::native11::WorldRoute();
+            unsigned checked = 0;
+            for (unsigned i = 0; i < 120; ++i) checked += frame(true);
+            const auto route = na::native11::WorldRoute();
+            std::printf("late back-buffer write: native correct=%u proof looks=%u comparison frames=%llu reduced=%llu\n",
+                checked, route.looks, static_cast<unsigned long long>(route.reference_frames - before.reference_frames),
+                static_cast<unsigned long long>(route.small_frames - before.small_frames));
+            expect(checked > 0 && route.reference_frames > before.reference_frames,
+                "the same world stays visible and supplies reference pictures");
+            expect(!route.looks && route.small_frames == before.small_frames,
+                "an unmirrored write after finishing prevents qualification before presentation");
+            return g_failed ? 1 : 0;
+        }
         if (game.world_mrt) {
             for (unsigned level : {1u, 2u, 3u}) {
                 const double area = double(dimensions[level]) * consumer.height[level] / (game.w * game.h);
@@ -3111,7 +3154,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool world_measured = !std::strcmp(arg1, "--world-measured");
     const bool world_uav = !std::strcmp(arg1, "--world-uav");
     const bool referee_switches = !std::strcmp(arg1, "--referee-switches");
-    const bool world_mrt = referee_switches || !std::strcmp(arg1, "--world-mrt");
+    const bool world_mrt_late_write = !std::strcmp(arg1, "--world-mrt-late-write");
+    const bool world_mrt = referee_switches || world_mrt_late_write || !std::strcmp(arg1, "--world-mrt");
     const bool world_direct = !std::strcmp(arg1, "--world-direct"), world_post = world_mrt || world_uav || world_measured || !std::strcmp(arg1, "--world-post");
     WorldMemoryTest world_memory = WorldMemoryTest::None;
     std::wstring memory_scope;
@@ -3251,6 +3295,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
     g.world_uav = world_uav;
     g.world_mrt = world_mrt;
+    g.world_mrt_late_write = world_mrt_late_write;
     g.referee_switches = referee_switches;
     if (world_direct) g.shader_depth = true; // D32 direct, D24S8 with postprocessing
     if (fg_auto == 4) na::on12::SetNativeProxyForTests(false); // the chain is made as if NeuralAlias had not seen it

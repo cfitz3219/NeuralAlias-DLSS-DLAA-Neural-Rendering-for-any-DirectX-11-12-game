@@ -262,6 +262,8 @@ na_object_id ListPipelineId(ID3D12CommandList* list);
 uint64_t ListRecording(ID3D12CommandList* list);
 // Track whether this recording adds commands other than resource barriers or Close.
 bool ListWorkTailUnchanged(ID3D12CommandList* list, bool arm = false);
+// Output of the last operation only when it is an observed whole-resource copy from source.
+na_object_id ListTerminalCopyDestination(ID3D12CommandList* list, na_object_id source);
 // True when this recording cleared `target` with ClearRenderTargetView.
 bool ListClearsTarget(ID3D12CommandList* list, na_object_id target);
 // An explicit SRV-table binding referenced the texture. Positive ordering hint
