@@ -15,6 +15,7 @@
 //                   the live build keeps it) instead of the full-size one: what the motion stage costs and
 //                   measures when it runs at the size DLSS gets.
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
+//   --nvidia          run the camera-free path with the hardware optical grid, exactly as the live hosts do.
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
 //                   keeps of each block (the plan, COMMS 2026-11-25): the output is folded size, and
 //                   each kept vector should be exactly the whole-picture run's vector at that pixel.
@@ -53,6 +54,7 @@
 #include "host_dx12/ffx_flow/ffx_flow.hpp"
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
+#include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -261,7 +263,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia]\n");
     return 2;
 }
 } // namespace
@@ -277,6 +279,7 @@ int main(int argc, char** argv)
     float residual_max = 0; // 0: the arbiter's own default (motion/measured-beats-camera); 64 is the limit it had before
     na::fold::Block sample_block{};
     std::string compare_dir;
+    bool nvidia = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -294,6 +297,7 @@ int main(int argc, char** argv)
             sample_block = na::fold::BlockFor(level == "quality" ? na::fold::Mode::Quality : na::fold::Mode::Performance);
             ++i;
         }
+        else if (a == "--nvidia") nvidia = true;
         else if (a == "--compare" && value) { compare_dir = value; ++i; }
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
@@ -302,6 +306,7 @@ int main(int argc, char** argv)
     }
     const bool total = mode == "total", camera = mode == "camera", game = mode == "game";
     if (!total && !camera && !game && mode != "none") return Usage();
+    if (nvidia && !total) return Usage();
     if (!total && input_block.x != 1) return Usage();
     const bool sampled = sample_block.x != 1 || sample_block.y != 1;
     if (sampled && (!total || input_block.x != 1 || input_block.y != 1)) return Usage();
@@ -360,6 +365,8 @@ int main(int argc, char** argv)
 
     namespace cf = na::j2::compute_flow;
     cf::SetLoosen(loosen);
+    namespace nv = na::j2::flow;
+    if (nvidia) nv::SetEnabled(true);
     {
         const auto g = cf::GatesFor(loosen);
         Log("acceptance rules at %u: image ratio %.2f, image error %.2f, contrast needed %.3f, agreement %.1f px / cos %.2f, "
@@ -372,7 +379,7 @@ int main(int argc, char** argv)
     uint64_t tag_count[8]{};
     std::vector<double> pair_ms;
     uint32_t written = 0;
-    const uint64_t first_frame = 100;
+    uint64_t last_frame = 0, last_reset = 0;
     for (uint32_t index = 0; !max_frames || index < max_frames; ++index) {
         if (!ReadBytes(FrameFile(folder, index, "meta.json"), &bytes)) break;
         meta.assign(bytes.begin(), bytes.end());
@@ -388,12 +395,16 @@ int main(int argc, char** argv)
         REQUIRE(Fill(l.list.Get(), &depth, bytes, source_w, source_h, input_block));
         jx = na::fold::DeclaredJitter(input_block.x, input_block.x - 1, jx);
         jy = na::fold::DeclaredJitter(input_block.y, input_block.y - 1, jy);
-        l.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+
 
         // The scene's sample sits at pixel centre - jitter: the raster's own sample, known exactly.
         cf::Frame f;
-        f.frame = first_frame + index;
-        f.previous = index ? f.frame - 1 : 0;
+        double ordinal = 0, reset = 0;
+        f.frame = One(meta, "present_ordinal", &ordinal) && ordinal > 0 ? uint64_t(ordinal) : 100ull + index;
+        f.previous = index && f.frame == last_frame + 1 ? last_frame : 0;
+        f.reset = !f.previous || (One(meta, "reset", &reset) && reset != 0);
+        if (f.reset) last_reset = f.frame;
+        last_frame = f.frame;
         f.generation = 1;
         f.source_generation = 1;
         f.hdr = true;
@@ -404,7 +415,7 @@ int main(int argc, char** argv)
         f.raster_sample = f.raster_confirmed = true;
         f.residual = true;
         f.total = total;
-        f.last_reset_frame = first_frame;
+        f.last_reset_frame = last_reset;
         if (sampled) {
             const auto pick = na::fold::Pick(sample_block.y == 2 ? na::fold::Mode::Performance : na::fold::Mode::Quality);
             f.sample_x = static_cast<uint8_t>(sample_block.x);
@@ -446,6 +457,40 @@ int main(int argc, char** argv)
             in.tier2_valid_flag = true;
         }
 
+        nv::Ticket hardware;
+        if (nvidia) {
+            // The capture upload must precede the optical engine's separate queue.
+            REQUIRE(SUCCEEDED(l.list->Close()));
+            ID3D12CommandList* upload[] = {l.list.Get()};
+            d.queue->ExecuteCommandLists(1, upload);
+            d.WaitIdle();
+            l.Reset();
+            nv::Source source;
+            source.color = color.tex.Get();
+            source.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            source.format = color.tex->GetDesc().Format;
+            source.width = w; source.height = h;
+            source.frame = f.frame; source.previous_frame = f.previous; source.generation = f.generation;
+            source.jitter_px[0] = jx; source.jitter_px[1] = jy;
+            source.block_x = f.block_x; source.block_y = f.block_y;
+            source.reset = f.reset;
+            source.slot = 0; // this offline replay retires the preceding list at every step
+            hardware = nv::Prepare(dev, d.queue.Get(), source);
+            // Registration can complete asynchronously even in an otherwise idle offline fixture.
+            for (unsigned retry = 0; !index && !hardware.valid && retry < 100 && !nv::GetStats().latched; ++retry) {
+                Sleep(10);
+                hardware = nv::Prepare(dev, d.queue.Get(), source);
+            }
+            nv::GridView grid;
+            if (!hardware.valid || (!f.reset && !nv::TakeGrid(hardware, &grid))) {
+                nv::Abandon(d.queue.Get(), hardware);
+                Log("Cannot obtain the requested optical pair at frame %u: %s", index, nv::GetStats().reason);
+                return 1;
+            }
+            f.engine_grid = grid.grid; f.engine_block = grid.block; f.engine_scale = grid.scale;
+            nv::SubmitPre(d.queue.Get(), hardware);
+        }
+        l.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         cf::Tier3 tier;
         const cf::Ticket ticket = cf::Record(l.list.Get(), d.queue.Get(), color.tex.Get(), depth.tex.Get(), in, f, tier);
         if (!ticket.context) { Log("FATAL: the flow refused frame %u: %s", index, cf::GetStats().reason); return 1; }
@@ -498,6 +543,7 @@ int main(int argc, char** argv)
         }
         d.WaitIdle();
         cf::Committed(ticket);
+        if (nvidia) nv::Committed(hardware, d.fence.Get(), d.fence_value);
         if (dev->GetDeviceRemovedReason() != S_OK) { Log("FATAL: the device was removed at frame %u", index); return 1; }
         {
             UINT64* t = nullptr;
@@ -595,6 +641,7 @@ int main(int argc, char** argv)
         100.0 * static_cast<double>(tag_count[3]) / all, 100.0 * static_cast<double>(tag_count[4]) / all);
     d.WaitIdle();
     cf::Reset();
+    if (nvidia) nv::Shutdown();
     if (g_log) std::fclose(g_log);
     g_log = nullptr;
     return 0;

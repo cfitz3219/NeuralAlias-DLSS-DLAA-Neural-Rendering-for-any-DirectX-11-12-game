@@ -63,7 +63,7 @@ constexpr unsigned kTables=8; // per recording: encode, accept or measure, the s
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
-constexpr unsigned kFitTile=14; // flow_shaders.hpp FIT_TILE
+constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;};
 struct Slot {
@@ -246,7 +246,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     // The screen fit is optional: without its programs or working memory `measure` has no model to
     // follow, pixels the pictures cannot measure are not known, and the j2screenfit line says on=0.
     {const unsigned gw=(w+7)/8,gh=(h+7)/8;c.fit_words=kFitHead+((gw+7)/8)*((gh+7)/8)*(kFitValues+kFitTile)+3*kFitValues;} // a thread group is one tile of 8 x 8 samples (flow_shaders.hpp fit_tiles)
-    if(c.pso_fit_solve && !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.fit_grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R32G32_FLOAT,c.fit_model,(std::max)(9u,((w+7)/8+7)/8),2+8*(((h+7)/8+7)/8),S) && // two rows of terms, then per group of depths four planes of one texel per tile (flow_shaders.hpp fit_plane)
+    if(c.pso_fit_solve && !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.fit_grid,(w+7)/8,(h+7)/8,S) && c.tex(DXGI_FORMAT_R32G32_FLOAT,c.fit_model,(std::max)(9u,((w+7)/8+7)/8),2+10*(((h+7)/8+7)/8),S) && // two model rows, eight region planes and two local support planes (flow_shaders.hpp)
        
         c.buffer(c.fit_words*4,D3D12_HEAP_TYPE_DEFAULT,U,c.fit_state))){
         c.pso_fit_sample.Reset();c.pso_fit_accum.Reset();c.pso_fit_solve.Reset();}

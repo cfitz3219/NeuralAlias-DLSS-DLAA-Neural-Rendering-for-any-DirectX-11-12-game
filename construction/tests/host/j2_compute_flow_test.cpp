@@ -469,7 +469,7 @@ int main(int argc,char** argv){
                 b.pResource=r.Get();b.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;l.list->CopyTextureRegion(&b,0,0,0,&a,nullptr);
                 auto bar=test::Transition(r.Get(),D3D12_RESOURCE_STATE_COPY_DEST,S);l.list->ResourceBarrier(1,&bar);uploads.push_back(up);return r;
             };
-            const unsigned tiles_across=((w+7)/8+7)/8,tiles_down=((h+7)/8+7)/8,model_w=(std::max)(9u,tiles_across),model_h=2+8*tiles_down;
+            const unsigned tiles_across=((w+7)/8+7)/8,tiles_down=((h+7)/8+7)/8,model_w=(std::max)(9u,tiles_across),model_h=2+10*tiles_down;
             auto read_model=test::CreateBuffer(d.device.Get(),256*model_h,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
             struct Speeds {float s[3];bool one;};unsigned run=0;
             for(const Speeds sp:{Speeds{{2,5,14},false},Speeds{{6,2,10},false},Speeds{{5,5,5},true}}) {
