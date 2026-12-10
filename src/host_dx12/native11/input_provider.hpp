@@ -205,6 +205,7 @@ enum class WorldHold : uint8_t {
     PictureCheck,   // the Referee saw a wrong picture with every way of drawing it small
     Uncompared,     // motion prevented a trustworthy comparison
     Evaluator,      // DLSS refused the smaller picture three times
+    Shelved,        // the world drawn small is switched off (settings world_small_offered)
     kCount
 };
 const char* WorldHoldText(WorldHold why);

@@ -3012,6 +3012,7 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 {
+    na::settings::Get().world_small_offered.store(1); // the world drawn small is shelved in the product; its tests keep it alive
     const bool missed_order = argc > 1 && std::strcmp(argv[1], "--adaptive-screen-miss") == 0;
     const bool adaptive = missed_order || (argc > 1 && (std::strcmp(argv[1], "--adaptive-screen") == 0 ||
                                                        std::strcmp(argv[1], "--adaptive-screen-warp") == 0));

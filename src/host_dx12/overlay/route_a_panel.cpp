@@ -984,7 +984,7 @@ void DrawLiveDlaa()
             }
         }
         const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
-            : fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
+            : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods (Cort 2026-12-09) */;
         BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
@@ -1038,7 +1038,7 @@ void DrawLiveDlaa()
         BeginRow("Render mode", na::scale::native::Available()
             ? "Changes the game's scene resolution through its own settings system while you play. DLSS reconstructs at full display size; your window mode stays the same. DLAA uses full resolution."
             : na::j2::RenderSmall()
-            ? "DLAA uses full resolution. Quality, Balanced and Performance draw the whole game smaller for more FPS (67%, 58%, 50%) and DLSS brings it back to full size. The game's own HUD is drawn smaller too, so text is a little softer. Changes apply while you play."
+            ? "DLAA uses full resolution. Quality and Performance draw the whole game smaller for more FPS (67%, 50%) and DLSS brings it back to full size. The game's own HUD is drawn smaller too, so text is a little softer. Changes apply while you play."
             : legacy_scene_mode
             ? "DLAA uses full resolution. The other modes draw the prepared scene into smaller textures and reconstruct it at full display size, independently of window mode. Changes apply while you play; the status reports the actual DLSS input and output."
             : na::j2::ProjectionWindow()

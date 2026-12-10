@@ -165,7 +165,7 @@ over; the world drawn small is still tried again after each rest and takes over 
 **The second method: shaders** (DX: the Fold, `core/fold_shading.hpp`, the same numbers). The
 picture stays at full size; the scene's draws are shaded once per block of pixels, 2x1 at
 Quality and 2x2 at Performance, and DLSS is given one pixel of each block (half the width, or
-half of both). Menu word: "Upscaled Shaders".
+half of both). Menu word: "Upscaled" (the menu names no method, Cort 2026-12-09).
 - *Blocks.* `VK_KHR_fragment_shading_rate`, the pipeline rate. The layer asks for the extension
   at device creation (when the card has it and the game did not ask itself), adds the rate to
   every graphics pipeline's dynamic state, and sets it per draw: blocks for a scene draw while
