@@ -162,12 +162,13 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
    Only the selected label changes brightness. A full rise and fall takes three seconds. */
 #seg.tracked .hl { decorator: linear-gradient(180deg, #444845 0%, #2C302E 100%); }
 #seg.tracked .hlglow { image-color: #FFFFFF00; }
-#seg.tracked .opt.on, #seg.disabled .opt.on { color: #B6BAB8; }
+#seg.tracked .opt.on, #seg.disabled .opt.on { color: #B6BAB8; transition: none; }
 #seg.engaged .opt.on { color: #F7F6F1; font-effect: glow(0.10em #FFFDF45C); }
-#seg.preparing .opt.on { animation: 1.5s sine-in-out infinite alternate level-light; }
+#seg.preparing .opt.on { animation: 3s sine-in-out infinite level-light; }
 @keyframes level-light {
-	from { color: #ADB1AF; }
-	to { color: #F7F6F1; }
+	0% { color: #ADB1AF; }
+	50% { color: #F7F6F1; }
+	100% { color: #ADB1AF; }
 }
 
 /* sharpness slider */

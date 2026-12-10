@@ -291,11 +291,16 @@ int main(int argc, char** argv)
         const auto other = ink(options[3 - index]);
         advance_status(1.49);
         const auto peak = ink(options[index]);
-        advance_status(1.5);
+        advance_status(0.75);
+        const auto falling = ink(options[index]);
+        advance_status(0.75);
         std::printf("mode %s: preparing brightness %u -> %u -> %u; adjacent label %u -> %u\n",
                     options[index]->GetInnerRML().c_str(), unsigned(dim.red), unsigned(peak.red),
                     unsigned(ink(options[index]).red), unsigned(other.red), unsigned(ink(options[3 - index]).red));
         CHECK(peak.red > dim.red + 35 && ink(options[index]).red + 35 < peak.red);
+        CHECK(falling.red > dim.red + 15 && falling.red + 15 < peak.red);
+        advance_status(1.5);
+        CHECK(std::abs(int(ink(options[index]).red) - int(peak.red)) <= 2);
         CHECK(ink(options[3 - index]) == other && selector->IsClassSet("preparing"));
         CHECK(status_caption->GetInnerRML().empty());
         g_snapshot.status = index == 1 ? na::glass::PictureStatus::Upscaled : na::glass::PictureStatus::UpscaledShaders;
