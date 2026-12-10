@@ -9739,18 +9739,17 @@ void SetSamplerAnisotropyPrebuild(uint32_t level) { SetSamplerAfActionPrebuild(l
 namespace {
 // 0 = not following (explicit calls only), 1 = load: creation follows the detector, 2 = live.
 std::atomic<int> g_af_follow{0};
+constexpr uint32_t kNoAfRequest = UINT32_MAX;
+std::atomic<uint32_t> g_af_request{kNoAfRequest};
+
 void af_detector_changed(uint32_t action)
 {
     const int stage = g_af_follow.load(std::memory_order_acquire);
-    if (stage >= 1) SetSamplerAfActionPrebuild(action);
-    if (stage >= 2) SetSamplerAfAction(action);
+    if (stage == 1) SetSamplerAfActionPrebuild(action);
+    if (stage >= 2) g_af_request.store(action, std::memory_order_release);
 }
 void af_detector_report(const char* line)
 {
-    static std::atomic<uint64_t> reports{0}; // each report is one decision of the detector, for the Referee's ledger
-    const uint64_t n = reports.fetch_add(1, std::memory_order_relaxed);
-    if (!n) na::referee_ledger::StateShared(na::referee::Control::Anisotropic, 0, false); // the first value seen is no change
-    na::referee_ledger::StateShared(na::referee::Control::Anisotropic, n + 1, false);
     na::eventlog::Emit("af", "%s", line);
 }
 } // namespace
@@ -9775,9 +9774,30 @@ void SetSamplerAfFollow(int stage)
         const uint32_t action = stage ? detector.Current() : uint32_t(na::af::kKeep);
         if (action == applied) break;
         if (stage == 1) SetSamplerAfActionPrebuild(action);
-        else SetSamplerAfAction(action); // 0: the game's own (safe start); 2: live
+        else if (stage == 2) af_detector_changed(action);
+        else {
+            g_af_request.store(kNoAfRequest, std::memory_order_release);
+            SetSamplerAfAction(action); // the user's opt-out always returns the original samplers
+        }
         applied = action;
     }
+}
+void TickSamplerAf()
+{
+    if (g_af_follow.load(std::memory_order_acquire) != 2) return;
+    auto wanted = g_af_request.load(std::memory_order_acquire);
+    if (wanted == kNoAfRequest) return;
+    using na::referee::Control;
+    const uint32_t before = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
+    const bool trying = uint32_t(af_index(wanted)) != before && wanted != na::af::kKeep;
+    if (trying && !na::referee_ledger::BeginChange(Control::Anisotropic, na::referee::kLaneShared, before,
+            "the sampler evidence supports a different filtering action")) return;
+    if (g_af_request.compare_exchange_strong(wanted, kNoAfRequest, std::memory_order_acq_rel)) {
+        SetSamplerAfActionPrebuild(wanted);
+        SetSamplerAfAction(wanted);
+    }
+    const uint32_t current = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
+    if (trying || current != before) na::referee_ledger::JudgeShared(Control::Anisotropic, current, false, false);
 }
 uint32_t SamplerAfActionWanted() { return uint32_t(var_af(g_var_want.load(std::memory_order_relaxed))); }
 AnisoStats GetAnisoStats()

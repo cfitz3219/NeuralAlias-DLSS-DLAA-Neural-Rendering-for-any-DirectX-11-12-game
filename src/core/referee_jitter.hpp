@@ -1,5 +1,6 @@
 #pragma once
 #include "core/referee_ledger.hpp"
+#include "core/referee_verdict.hpp"
 
 #include "core/referee_trial.hpp"
 
@@ -79,6 +80,7 @@ public:
         if (!same_picture) return false;
         if (!move_unjittered_) {
             watch_black_ = watch_black_ * .9f + .1f * float(black_cells);
+            move_evidence_.Baseline(float(black_cells));
             return false;
         }
         if (!move_judging_) {
@@ -86,13 +88,17 @@ public:
             move_baseline_ = watch_black_;
             move_pairs_ = move_black_n_ = 0;
             move_black_sum_ = 0;
+            move_evidence_.Begin();
         }
         if (++move_pairs_ <= kMoveSettle) return false;
         move_black_sum_ += black_cells;
+        move_evidence_.Candidate(float(black_cells));
         ++move_black_n_;
         if (move_black_n_ < kMoveSettle * 2) return false;
         if (black_is_normal) { move_verified_ = true; return false; }
-        if (float(move_black_sum_) / float(move_black_n_) < move_baseline_ + float(kMoveBlackCells)) {
+        if (float(move_black_sum_) / float(move_black_n_) < move_baseline_ + float(kMoveBlackCells) &&
+            (move_verified_ || !coordinated_move_ ||
+             verdict::Finish(move_evidence_.Measure(), -float(kMoveBlackCells)) == verdict::Verdict::Keep)) {
             move_verified_ = true;
             if (move_black_n_ >= 64) { move_black_sum_ = 0; move_black_n_ = 0; } // keeps judging on recent pairs
             return false;
@@ -163,6 +169,7 @@ public:
                 if (!move_permit.Begin()) return;
                 move_unjittered_ = true;
                 move_verified_ = false;
+                coordinated_move_ = move_permit.claim != nullptr;
                 Reject(now, "the vibrating edges belong to scene meshes drawn off the jitter: those meshes take the frame's sample first (strength unchanged)");
                 return;
             }
@@ -207,6 +214,8 @@ private:
     bool move_unjittered_ = false;
     // The move's check (NoteBlack): the same marks as the dropout judge's own take-back.
     static constexpr unsigned kMoveSettle = 4;     // pairs before the move is in the picture
+    verdict::Windows<2 * kMoveSettle, kMoveSettle> move_evidence_;
+    bool coordinated_move_ = false;
     static constexpr unsigned kMoveBlackCells = 3; // lasting black cells, on average, above the usual amount
     bool move_judging_ = false, move_ruled_out_ = false, move_verified_ = false;
     float watch_black_ = 0, move_baseline_ = 0;

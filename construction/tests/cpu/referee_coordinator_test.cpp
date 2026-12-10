@@ -16,6 +16,37 @@ using Answer = Coordinator::Answer;
 } // namespace
 
 int main() { return test::run({
+    {"only a kept recipe surviving the hold becomes durable", [] {
+        Coordinator c;
+        c.State(Control::WorldRoute, 1, 0, false, 10);
+        const auto decision = c.Claim(Control::WorldRoute, 1, 2, 20);
+        CHECK(decision);
+        c.State(Control::WorldRoute, 1, 0, true, 20);
+        c.State(Control::WorldRoute, 1, 2, false, 30);
+        Coordinator::ProvenRecipe recipe;
+        c.Tick(30 + Coordinator::kHoldMs - 1);
+        CHECK(!c.TakeProof(recipe) && c.Proven(Control::WorldRoute, 1) == 0);
+        c.Tick(30 + Coordinator::kHoldMs);
+        CHECK(c.TakeProof(recipe) && recipe.decision == decision && recipe.value == 2);
+        CHECK(c.Proven(Control::WorldRoute, 1) == 2 && !c.TakeProof(recipe));
+    }},
+    {"outside controls wait and an active change can always be taken back", [] {
+        for (const auto control : {Control::WorldRoute, Control::DepthCopy, Control::HudSplit,
+                Control::ObjectReplay, Control::GameMotion, Control::FrameGen, Control::StageRecovery,
+                Control::StartRetry, Control::Anisotropic}) {
+            Coordinator c;
+            const unsigned lane = kLaneShared;
+            c.State(control, lane, 0, false, 10);
+            CHECK(c.Claim(control, lane, 2, 20));
+            c.State(control, lane, 1, true, 20);
+            CHECK(!c.Claim(Control::JitterAmount, 0, 1, 25));
+            c.State(control, lane, 0, false, 30);
+            CHECK(c.Claim(Control::JitterAmount, 0, 1, 35));
+            CHECK(c.Book().Of(control, lane).rapid == 0);
+            CHECK(c.Of(control, lane).taken_back == 1);
+            CHECK(c.Book().Overlaps() == 0);
+        }
+    }},
     {"a result carries its decision through a take-back and retry", [] {
         Coordinator c;
         const auto old = c.Claim(Control::Overlays, 1, 3, 1000);

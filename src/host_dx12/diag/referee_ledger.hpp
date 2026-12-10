@@ -18,6 +18,7 @@ using referee::Control;
 struct Book {
     std::mutex m;
     referee::Coordinator ledger; // the ledger with the one-at-a-time rule on top (core/referee_coordinator.hpp)
+    void (*save_proof)(const referee::Coordinator::ProvenRecipe&) = nullptr;
 };
 inline Book& Get()
 {
@@ -29,7 +30,7 @@ inline Book& Get()
 inline void Summary(bool due, const char* line)
 {
     if (due)
-        eventlog::Emit("referee_ledger", "one_at_a_time=inside_judges calm_ms=%llu %s", static_cast<unsigned long long>(referee::Ledger::kCalmMs), line);
+        eventlog::Emit("referee_ledger", "one_at_a_time=coordinator calm_ms=%llu %s", static_cast<unsigned long long>(referee::Ledger::kCalmMs), line);
 }
 
 inline void StateInLane(Control control, unsigned lane, uint64_t value, bool experimenting, bool judged_by_value = true, bool held_back = false)
@@ -99,6 +100,13 @@ inline bool TransferJitterMove(Control control, unsigned lane)
     return b.ledger.Transfer(Control::JitterAmount, control, lane, GetTickCount64());
 }
 
+inline void NewUserSetting(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.NewUserSetting(control, lane);
+}
+
 inline void Withdraw(Control control, unsigned lane)
 {
     auto& b = Get();
@@ -136,6 +144,77 @@ void WorldInquiry(const WorldCheck& check, bool dx12, const char* event, const c
         dx12 ? "dx12" : "native11", event, line, why);
 }
 
+inline bool BeginChange(Control control, unsigned lane, uint64_t incumbent, const char* why)
+{
+    if (!Claim(control, lane)) return false;
+    StateInLane(control, lane, incumbent, true);
+    eventlog::Emit("referee_change", "control=%s lane=%s decision=%llu why=\"%s\"",
+        referee::ControlName(control), referee::LaneName(lane),
+        static_cast<unsigned long long>(Decision(control, lane)), why);
+    return true;
+}
+
+inline void JudgeShared(Control control, uint64_t value, bool experimenting, bool judged_by_value = true)
+{
+    StateInLane(control, referee::kLaneShared, value, experimenting, judged_by_value);
+}
+
+template<class WorldCheck>
+bool BeginWorld(WorldCheck& check, bool dx12)
+{
+    const unsigned lane = dx12 ? 1u : 0u;
+    if (!Claim(Control::WorldRoute, lane)) return false;
+    const bool first = !check.Looks();
+    check.Begin();
+    if (first)
+        WorldInquiry(check, dx12, "opened", "the route has enough clean draws for a picture comparison");
+    WorldInquiry(check, dx12, "check chosen", "compare the candidate with the two reference pictures");
+    return true;
+}
+
+template<class Split>
+bool BeginHudSearch(Split& split, bool dx12)
+{
+    const unsigned lane = dx12 ? 1u : 0u;
+    if (split.holds_permit && !Expired(Control::HudSplit, lane)) return true;
+    if (split.holds_permit) {
+        split.holds_permit = false;
+        Judge(Control::HudSplit, dx12, 0, false, false, false);
+    }
+    const bool granted = BeginChange(Control::HudSplit, lane, 0, "the HUD is not yet separated; check another copy point while showing real pictures");
+    split.holds_permit = granted;
+    return granted;
+}
+
+template<class Split>
+void EndHudSearch(Split& split, bool dx12)
+{
+    if (!split.holds_permit) return;
+    split.holds_permit = false;
+    Judge(Control::HudSplit, dx12, 0, false, false, false);
+}
+
+inline void Exposed(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.Exposed(control, lane);
+}
+
+inline bool MayLook(bool settled, bool damage = false)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.MayLook(GetTickCount64(), settled, damage);
+}
+
+inline void SetRecipeWriter(void (*writer)(const referee::Coordinator::ProvenRecipe&))
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.save_proof = writer;
+}
+
 inline void Refused(Control control, bool dx12)
 {
     auto& b = Get();
@@ -146,17 +225,23 @@ inline void Refused(Control control, bool dx12)
 // One accepted real presentation.
 inline void Frame()
 {
-    char line[3072];
+    char line[8192];
     bool due;
+    referee::Coordinator::ProvenRecipe proofs[referee::kSlots];
+    unsigned count = 0;
+    void (*save)(const referee::Coordinator::ProvenRecipe&) = nullptr;
     {
         auto& b = Get();
         std::lock_guard<std::mutex> lock(b.m);
         const uint64_t now = GetTickCount64();
         b.ledger.Tick(now);
+        save = b.save_proof;
+        if (save) while (count < referee::kSlots && b.ledger.TakeProof(proofs[count])) ++count;
         due = b.ledger.SummaryDue(now);
         if (due) b.ledger.Format(line, sizeof line);
     }
     Summary(due, line);
+    for (unsigned i = 0; i < count; ++i) save(proofs[i]);
 }
 
 } // namespace na::referee_ledger

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/referee_ledger.hpp"
+#include "core/referee_verdict.hpp"
 
 // VARIANT: referee/coverage-trial (coordinator 2026-11-27)
 // The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, when its own
@@ -206,6 +207,7 @@ public:
             const bool high = w.share >= kThreshold;
             if (!high) { high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false; return false; }
             ++high_;
+            evidence_.Baseline(w.share);
             high_sum_ += w.share;
             black_ev_sum_ += w.black_events;
             black_cells_sum_ += w.black_cells;
@@ -228,6 +230,8 @@ public:
             if (!permit.Begin()) { held_back_ = true; return false; } // keep the evidence for the next window
             said_none_ = false;
             trial_ = c;
+            coordinated_ = permit.claim != nullptr;
+            evidence_.Begin();
             base_share_ = base;
             base_black_events_ = black_ev_sum_ / float(high_);
             base_black_cells_ = black_cells_sum_ / float(high_);
@@ -253,12 +257,15 @@ public:
             if (Blacked(w)) return TakeBack(now_ms, w, BlackWhat(w, false), true);
             if (!w.judged) return false;
             sum_share_ += w.share;
+            evidence_.Candidate(w.share);
             sum_black_events_ += w.black_events;
             sum_black_cells_ += w.black_cells;
             if (++measured_n_ < kTrialWindows) return false;
             measured_ = sum_share_ / float(measured_n_);
             const bool improved = measured_ <= .6f * base_share_ && (measured_ < kThreshold || base_share_ - measured_ >= .003f);
-            if (!improved) return TakeBack(now_ms, w, "the unjittered-edge share did not drop enough", false);
+            const float needed = (std::max)(.4f * base_share_, (std::min)(.003f, base_share_ - kThreshold));
+            if (!improved || (coordinated_ && verdict::Finish(evidence_.Measure(), needed) != verdict::Verdict::Keep))
+                return TakeBack(now_ms, w, "the unjittered-edge share did not drop enough across comparable windows", false);
             const unsigned c = unsigned(trial_);
             verdict_[c] = Verdict::Move;
             put_backs_[c] = 0;
@@ -329,6 +336,8 @@ private:
     }
 
     Phase phase_ = Phase::Watch;
+    verdict::Windows<kTrialWindows, 1> evidence_;
+    bool coordinated_ = false;
     bool may_begin_ = true, held_back_ = false;
     std::array<Verdict, kLeftClasses> verdict_{};
     std::array<uint64_t, kLeftClasses> still_until_{};

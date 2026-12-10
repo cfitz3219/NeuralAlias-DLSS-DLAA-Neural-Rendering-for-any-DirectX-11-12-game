@@ -3962,7 +3962,7 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     const auto frame_format = frame->GetDesc().Format;
     const bool sdr = cs==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
         (cs==DXGI_COLOR_SPACE_CUSTOM && frame_format==DXGI_FORMAT_R8G8B8A8_UNORM);
-    if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame);
+    if (receipt.swapchain && !receipt.native11) na::scale::SampleAutomaticWorld(queue, frame, receipt.swapchain, receipt.ordinal);
     if (!already_traced) na::j2::NativeTracePresent(queue, frame, sdr, receipt.ordinal, receipt.swapchain);
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
@@ -4574,6 +4574,7 @@ void acknowledge_picture(na::referee::gpu::Presentation receipt, UINT flags, HRE
 {
     if (!receipt.swapchain || !receipt.await_result) return;
     const bool accepted = accepted_picture(flags, result, parameters);
+    if (!receipt.native11) na::scale::AutomaticWorldPresentResult(receipt.swapchain, receipt.ordinal, accepted);
     na::j2::NativeProbeResult(receipt.swapchain, receipt.ordinal, accepted);
     na::referee::gpu::PresentResult(receipt.swapchain, receipt.ordinal, accepted);
 }

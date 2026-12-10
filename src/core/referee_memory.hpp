@@ -38,6 +38,29 @@ public:
     static constexpr uint32_t max_votes = 1000000;
     static constexpr unsigned choices = 64, choice_name = 48;
     struct Choice { std::string name; uint32_t kept = 0, harm = 0; };
+    struct Recipe {
+        uint64_t value = 0, decision = 0;
+        uint32_t keeps = 0;
+        std::string build;
+    };
+
+    const Recipe* Remembered(Control c, unsigned lane) const
+    {
+        if (unsigned(c) >= kControls || lane >= kLanes) return nullptr;
+        const auto& recipe = recipes_[unsigned(c) * kLanes + lane];
+        return recipe.keeps ? &recipe : nullptr;
+    }
+
+    bool Keep(Control c, unsigned lane, uint64_t value, uint64_t decision, const std::string& build)
+    {
+        if (unsigned(c) >= kControls || lane >= kLanes || !decision || !Identity(build)) return false;
+        auto& recipe = recipes_[unsigned(c) * kLanes + lane];
+        recipe.value = value;
+        recipe.decision = decision;
+        if (recipe.keeps < max_votes) ++recipe.keeps;
+        recipe.build = build;
+        return true;
+    }
     enum class Hint : uint8_t { Unknown, Preferred, Avoided };
     static constexpr unsigned apis = 2, stages = 3, tools = 5;
     struct Entry {
@@ -51,6 +74,7 @@ public:
         for (const auto& e : entries_) if (e.kept || e.harm || e.inconclusive) return false;
         for (const auto& e : coverage_) if (e.kept || e.harm) return false;
         for (const auto& api : choices_) if (!api.empty()) return false;
+        for (const auto& recipe : recipes_) if (recipe.keeps) return false;
         return true;
     }
     // A named choice held up on the screen (kept) or did not. Returns true when the record changed.
@@ -154,10 +178,16 @@ public:
         }
         for (unsigned api = 0; api < apis; ++api)
             for (const auto& c : choices_[api]) out << "k " << api << ' ' << c.name << ' ' << c.kept << ' ' << c.harm << '\n';
+        for (unsigned i = 0; i < recipes_.size(); ++i) {
+            const auto& recipe = recipes_[i];
+            if (recipe.keeps)
+                out << "r " << i / kLanes << ' ' << i % kLanes << ' ' << recipe.value << ' ' << recipe.decision
+                    << ' ' << recipe.keeps << " keep " << recipe.build << '\n';
+        }
         return out.str();
     }
     enum class Load { Loaded, Missing, Invalid, Stale };
-    Load Decode(const std::string& text, const std::string& game, const std::string& runtime)
+    Load Decode(const std::string& text, const std::string& game, const std::string& runtime, bool previous_recipes = false)
     {
         Clear();
         if (text.empty()) return Load::Missing;
@@ -167,12 +197,28 @@ public:
         unsigned version = 0;
         in >> magic >> version >> stored_game >> stored_runtime;
         if (!in || magic != "NA_REFEREE_MEMORY" || !Identity(stored_game) || !Identity(stored_runtime)) return Load::Invalid;
-        if (version != schema || stored_game != game || stored_runtime != runtime) return Load::Stale;
+        if (version != schema || stored_game != game || (stored_runtime != runtime && !previous_recipes)) return Load::Stale;
+        const bool different_runtime = stored_runtime != runtime;
         Memory read;
         for (unsigned lines = 0;; ++lines) {
             unsigned api = 0, stage = 0, tool = 0;
             Entry e;
             in >> std::ws;
+            if (in.peek() == 'r') {
+                char tag = 0;
+                unsigned control = 0, lane = 0;
+                Recipe recipe;
+                std::string outcome;
+                in >> tag >> control >> lane;
+                if (!ReadUnsigned(in, recipe.value) || !ReadUnsigned(in, recipe.decision) || !ReadVote(in, recipe.keeps)) return Load::Invalid;
+                in >> outcome >> recipe.build;
+                if (!in || control >= kControls || lane >= kLanes || !recipe.keeps || !recipe.decision ||
+                    outcome != "keep" || !Identity(recipe.build)) return Load::Invalid;
+                auto& slot = read.recipes_[control * kLanes + lane];
+                if (slot.keeps) return Load::Invalid;
+                slot = std::move(recipe);
+                continue;
+            }
             if (in.peek() == 'c') {
                 char tag = 0;
                 unsigned capi = 0, cls = 0;
@@ -205,11 +251,24 @@ public:
             if (slot.kept || slot.harm || slot.inconclusive) return Load::Invalid; // a row may appear once
             slot = e;
         }
-        *this = read;
+        if (different_runtime) {
+            recipes_ = std::move(read.recipes_);
+            return Load::Stale;
+        }
+        *this = std::move(read);
         return Load::Loaded;
     }
 
 private:
+    static bool ReadUnsigned(std::istream& in, uint64_t& value)
+    {
+        std::string token;
+        if (!(in >> token)) return false;
+        const char* end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    }
+
     static bool ReadVote(std::istream& in, uint32_t& value)
     {
         std::string token;
@@ -243,6 +302,7 @@ private:
         }
         return bits;
     }
+    std::array<Recipe, kSlots> recipes_{};
     std::array<Entry, apis * stages * tools> entries_{};
     std::array<Entry, apis * kLeftClasses> coverage_{};
     std::array<std::vector<Choice>, apis> choices_{};

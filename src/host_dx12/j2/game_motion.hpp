@@ -9,6 +9,7 @@
 // the state it found it.
 #pragma once
 #include <d3d12.h>
+#include "core/referee_ledger.hpp"
 #include <wrl/client.h>
 #include <cstdint>
 #include <cstddef>
@@ -22,7 +23,11 @@ struct Candidate {
     uint64_t id = 0;
 };
 
-struct Output { ID3D12Resource* motion = nullptr; ID3D12Resource* valid = nullptr; }; // NPSR when set
+struct Output {
+    ID3D12Resource* motion = nullptr;
+    ID3D12Resource* valid = nullptr;
+    int recipe = -1;
+}; // NPSR when set
 
 struct Stats {
     uint64_t recorded = 0, scored = 0, fed = 0, collected = 0, candidate_changes = 0, deferred = 0;
@@ -42,7 +47,8 @@ public:
     // gap): it is not scored. rw/rh: active extent (top left). Returns the tier 1 inputs when a
     // candidate is in use (converted in this list).
     Output Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
-                  ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset);
+                                    ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
+                  int incumbent = -1, referee::TrialPermission permit = {});
     Stats GetStats() const;
     void Describe(char* text, size_t capacity) const;
     bool Ready() const { return pso_score_ != nullptr; }

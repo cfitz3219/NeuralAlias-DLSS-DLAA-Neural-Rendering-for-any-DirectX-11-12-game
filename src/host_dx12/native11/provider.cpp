@@ -211,16 +211,12 @@ struct DepthReads {
         na::eventlog::Emit("depth_reads", "variant=depth-reads/twin api=dx11 frame=%u reader=%llx state=%s why=\"%s\"",
                            frame - 1, static_cast<unsigned long long>(reader.key), state, reason);
     }
-    // Tells the ledger each time a reader's answer changes between "gets the corrected depth" and "does not":
-    // the changes that reach the picture, apart from the reports in the log.
+    // These are reader answers. Applied depth is reported where its view is bound to a draw.
     static bool Given(Reader& reader, bool given)
     {
         if (reader.given == int8_t(given)) return given;
-        const bool first = reader.given < 0;
         reader.given = int8_t(given);
-        static std::atomic<uint64_t> flips{0};
         if (!given) na::referee_ledger::Refused(na::referee::Control::DepthCopy, false);
-        na::referee_ledger::State(na::referee::Control::DepthCopy, false, first ? flips.load(std::memory_order_relaxed) : flips.fetch_add(1, std::memory_order_relaxed) + 1, false);
         return given;
     }
     bool Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth, uint64_t key, bool query)
@@ -556,14 +552,17 @@ struct WorldRouteState { // under g_mu
     referee::WorldCheck check;
     referee::WorldRehearsal rehearsal;
     WorldRouteStatus status;
-    uint64_t probe_seq = 0, frame_tag = 0, steady_frame = 0, logged_frame = 0, asked_frame = 0, last_small_frame = 0;
+    uint64_t frame_tag = 0, steady_frame = 0, logged_frame = 0, asked_frame = 0, last_small_frame = 0;
     bool frame_small = false, frame_reference = false, frame_inputs = false, live = false;
+    bool unqualified_small = false;
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
     bool ledger_usable = false, ledger_looking = false; // what the Referee's ledger was last told
     uint64_t job_color = 0, job_depth = 0, job_proof = 0;
     uint32_t job_level = 0;
 } g_route;
+uint64_t g_world_probe_seq = 0; // tags do not repeat after retiring a scene
+uint64_t g_world_unqualified_ordinal = UINT64_MAX;
 // What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
 referee::WorldLevels g_route_levels;
 uint64_t WorldScope(uint64_t color, uint64_t depth) { return color * 0x9E3779B97F4A7C15ull ^ depth; }
@@ -1639,13 +1638,18 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
     referee::WorldGrid cells;
     if (!probe.Poll(c, tag, cells)) return;
     using V = referee::WorldCheck::Verdict;
-    const auto way = g_route.check.Inputs();
-    const V verdict = g_route.check.Sampled(tag, cells);
+
+    const V verdict = g_route.check.Sampled(tag, cells, GetTickCount64());
     if (verdict == V::None) return;
-    if (verdict == V::Passed) g_route.steady_frame = g_frame;
-    // Launch memory: the way that held up (judged cell by cell) is looked at first next time; one that failed is noted too.
-    if (verdict == V::Passed && !g_route.check.Coarse()) referee::memory::NoteWorldInputs(false, way, true);
-    else if (verdict == V::NextInputs) referee::memory::NoteWorldInputs(false, way, false);
+    if (g_route.check.WithdrewChoice())
+        referee_ledger::WorldInquiry(g_route.check, false, "choice withdrawn", "the delivered world failed its comparison");
+    if (verdict == V::Passed) {
+        g_route.steady_frame = g_frame;
+        referee_ledger::WorldInquiry(g_route.check, false, "settled", "the world matched its reference pictures");
+    } else if (verdict == V::NextInputs) {
+        referee_ledger::WorldInquiry(g_route.check, false, "check chosen", "try the next remaining input recipe with the same comparison");
+    }
+
     na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
         (unsigned long long)g_frame,
         verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") :
@@ -2045,10 +2049,11 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
             // last small one): the small pictures are made from them, so DLSS is given the whole frame.
             if (x->world_frame != g_frame) world->raster.Seed(immediate);
             g_route.frame_small = drawn_small;
+            g_route.unqualified_small = drawn_small && !g_route.check.Steady();
             g_route.frame_reference = comparison;
             g_route.frame_inputs = x->tally.inputs != 0;
-            if (!world->visible_active && g_route.check.WantsSample()) {
-                const uint64_t tag = ++g_route.probe_seq;
+            if (!world->visible_active && g_route.check.WantsSample() && referee_ledger::MayLook(g_route.check.HasQualified())) {
+                const uint64_t tag = ++g_world_probe_seq;
                 if (world->probe.Note(immediate, tag)) g_route.frame_tag = tag;
             }
             f.native_output = f.color;
@@ -3111,6 +3116,9 @@ HRESULT STDMETHODCALLTYPE GetData_d(ID3D11DeviceContext* c, ID3D11Asynchronous* 
     return hr;
 }
 
+std::atomic<bool> g_depth_twin_in_use{false};
+std::atomic<uint64_t> g_depth_twin_used_at{0};
+
 class DepthBindings {
 public:
     DepthBindings(ID3D11DeviceContext* context, Ctx* state, Id depth, bool compute)
@@ -3190,8 +3198,16 @@ private:
                 (uint64_t(state_->depth == reads.resource) << 8) | slot;
             if (!reads.Refresh(context_, resource.Get(), key, state_->raster_queries != 0)) continue;
             if (auto* twin = reads.twin->ViewFor(original.Get())) {
+                if (!g_depth_twin_in_use &&
+                    !referee_ledger::BeginChange(referee::Control::DepthCopy, 0, 0,
+                        "a game reader has a current corrected depth view")) return;
                 Set(stage, slot, twin);
                 slots_[count_++] = {stage, slot, original.Detach()};
+                g_depth_twin_used_at = g_exact_frame.load(std::memory_order_relaxed);
+                if (!g_depth_twin_in_use) {
+                    g_depth_twin_in_use = true;
+                    referee_ledger::Judge(referee::Control::DepthCopy, false, 1, false, false);
+                }
             }
         }
     }
@@ -3941,10 +3957,12 @@ void WorldRouteFrame(uint64_t ended)
             na::eventlog::Emit("native11_world_route", "state=off small_frames=%llu comparison_frames=%llu held_frames=%llu looks=%u",
                 (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames, (unsigned long long)st.held_frames, r.check.Looks());
             LeaveWorldLevel(r, ended);
+            referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false);
             r = {};
         }
         g_world_live.store(false, std::memory_order_relaxed);
         g_world_reference.store(false, std::memory_order_relaxed);
+        referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
         return;
     }
     Ctx* owner = nullptr;
@@ -3955,11 +3973,21 @@ void WorldRouteFrame(uint64_t ended)
         static const referee::WorldInputs remembered = referee::memory::PreferredWorldInputs(false);
         r.check.Prefer(remembered);
     }
+    if (st.level != asked) {
+        referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+        referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
+        r.ledger_usable = r.ledger_looking = false;
+    }
     // Another level, another world or another proven reader: counted and looked at afresh. What the level
     // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
     // levels and back does not try a world that just failed again at once.
     if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
+        // The prepared resources can arrive a frame or more after the requested level changed.
+        // They start their own qualification; a retired layout's cooldown cannot delay it.
+        referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+        referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
+        r.ledger_usable = r.ledger_looking = false;
         // An active route that lost its reader must requalify even if the old targets reappear.
         if (r.live) r.rehearsal.Frame(false);
         LeaveWorldLevel(r, ended);
@@ -3994,16 +4022,17 @@ void WorldRouteFrame(uint64_t ended)
             const bool prefix_hid_tail = job->after_query_draw >= tally.world_draws &&
                                          tally.held[size_t(WorldHold::Interleaved)] && !tally.would && !tally.went_small;
             if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores || prefix_hid_tail) &&
-                tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw) {
+                tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw &&
+                !r.check.Failed() && referee_ledger::BeginWorld(r.check, false)) {
                 // VARIANT: world/after-visibility-queries
                 job->after_query_draw = tally.last_query_draw;
-                r.check.Begin(); // changed span needs fresh evidence; a failed check keeps its rest
+                // The new span is covered by the comparison we just reserved.
                 na::eventlog::Emit("native11_world_span", "frame=%llu native_prefix=%u trailing_draws=%u",
                     (unsigned long long)ended, job->after_query_draw, tally.world_draws - tally.last_query_draw);
             }
-        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8) {
+        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8 &&
+                   !r.check.Failed() && referee_ledger::BeginWorld(r.check, false)) {
             job->after_query_draw = job->query_free_frames = 0;
-            r.check.Begin();
         }
         owner->world->corners.Trim(ended);
     }
@@ -4011,23 +4040,48 @@ void WorldRouteFrame(uint64_t ended)
     // The frame that ended, for the Referee.
     const bool delivered = r.frame_small || r.frame_reference;
     r.check.Drawn(r.frame_small ? referee::WorldCheck::Frame::Small : referee::WorldCheck::Frame::Reference, delivered ? r.frame_tag : 0, r.frame_inputs);
-    if (r.frame_small) { ++st.small_frames; r.last_small_frame = ended; }
+    if (r.frame_small) {
+        ++st.small_frames;
+        r.last_small_frame = ended;
+        // Inputs first encountered in the sampled candidate are covered by
+        // that check. A later draw with a new signature will ask again.
+        if (owner && r.frame_tag && r.check.Looking()) owner->world_inputs_new = false;
+    }
     else if (r.frame_reference) { ++st.reference_frames; r.last_small_frame = ended; }
     else ++st.held_frames;
-    r.frame_small = r.frame_reference = r.frame_inputs = false;
+    r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
     r.frame_tag = 0;
     if (r.check.Rest())
         na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-after-rest next_rest_frames=%u",
             (unsigned long long)ended, r.check.RestFrames());
     if (r.check.Failed()) why = r.check.Inconclusive() ? WorldHold::Uncompared : WorldHold::PictureCheck;
+    if (referee_ledger::Expired(referee::Control::WorldRoute, 0)) {
+        r.check.Reset();
+        referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false);
+        na::eventlog::Emit("referee_inquiry", "path=native11 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
+    }
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
         // Nothing drawn small goes unjudged: the first small frame, a shader that reads a full-size picture met
         // for the first time, and a picture once let through because the view was moving.
-        if (!r.check.Steady() && !r.check.Looking()) r.check.Begin();
-        else if (r.check.Steady() && (owner->world_inputs_new || (r.check.Unjudged() && ended - r.steady_frame > 600))) r.check.Begin();
+        if (!r.check.Steady() && !r.check.Looking()) r.live = referee_ledger::BeginWorld(r.check, false);
+        else if (r.check.Steady() && (owner->world_inputs_new || (r.check.Unjudged() && ended - r.steady_frame > 600))) {
+            if (owner->world_inputs_new) {
+                // A newly seen reader changes the recipe's scope, so both
+                // its new evidence and the native-size fallback start here.
+                const auto inputs = r.check.Inputs();
+                r.check.Reset();
+                r.check.Prefer(inputs);
+                referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+                referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
+                r.ledger_usable = r.ledger_looking = false;
+                owner->world_inputs_new = false;
+                r.live = referee_ledger::BeginWorld(r.check, false);
+            } else referee_ledger::BeginWorld(r.check, false);
+        }
+    } else {
+        referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
     }
-    if (owner) owner->world_inputs_new = false;
     g_world_live.store(r.live, std::memory_order_relaxed);
     g_world_reference.store(r.live && r.check.Next() == referee::WorldCheck::Frame::Reference, std::memory_order_relaxed);
     g_world_inputs.store(uint8_t(r.check.Inputs()), std::memory_order_relaxed);
@@ -4043,9 +4097,9 @@ void WorldRouteFrame(uint64_t ended)
     st.corner_fills = job ? job->corners.fills : 0;
     const bool usable = st.state == State::Small || st.state == State::Checking;
     const bool was_usable = r.logged_state == State::Small || r.logged_state == State::Checking;
-    if (usable != r.ledger_usable || (st.state == State::Checking) != r.ledger_looking) {
-        r.ledger_usable = usable; r.ledger_looking = st.state == State::Checking;
-        na::referee_ledger::State(na::referee::Control::WorldRoute, false, usable ? 1u : 0u, r.ledger_looking);
+    if ((st.state == State::Small) != r.ledger_usable || (st.state == State::Checking) != r.ledger_looking) {
+        r.ledger_usable = st.state == State::Small; r.ledger_looking = st.state == State::Checking;
+        na::referee_ledger::Judge(na::referee::Control::WorldRoute, false, st.state == State::Small ? 1u + unsigned(r.check.Inputs()) : 0u, r.ledger_looking, false, !r.check.Coarse());
     }
     const auto elapsed = ended - r.logged_frame;
     if (usable != was_usable || elapsed >= 600 ||
@@ -4956,7 +5010,8 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
         }
         return;
     }
-    if ((g_route.frame_small || g_route.frame_reference) && g_route.check.WantsSample()) {
+    if ((g_route.frame_small || g_route.frame_reference) && g_route.check.WantsSample() &&
+        referee_ledger::MayLook(g_route.check.HasQualified())) {
         ComPtr<ID3D11Texture2D> screen;
         if (SUCCEEDED(swap->GetBuffer(0, IID_PPV_ARGS(&screen)))) {
             D3D11_TEXTURE2D_DESC current{}, expected{};
@@ -4965,7 +5020,7 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
             if (current.Width == expected.Width && current.Height == expected.Height && current.Format == expected.Format &&
                 current.SampleDesc.Count == 1 && current.ArraySize == 1 && current.MipLevels == 1) {
                 c->CopyResource(job->visible_copy.Get(), screen.Get());
-                const uint64_t tag = ++g_route.probe_seq;
+                const uint64_t tag = ++g_world_probe_seq;
                 if (job->visible_probe.Note(c, tag)) g_route.frame_tag = tag;
             }
         }
@@ -5050,6 +5105,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (g_screen.Active()) g_screen.ResetPlacement();
         if (g_post_screen.Active()) g_post_screen.ResetPlacement();
     }
+    g_world_unqualified_ordinal = g_route.unqualified_small ? g_frame : UINT64_MAX;
     if (receipt) *receipt = {g_frame, g_frame_delivered || g_model.SceneDrawsThisFrame() != 0, g_frame_delivered,
                              g_eval_paused.load(std::memory_order_relaxed), g_jitter_active || g_vpj_frame_draws != 0 || (g_comparison_epoch.load() && g_stats.jitter_written),
                              g_comparison_stale_work};
@@ -5369,6 +5425,11 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
     if (jittered_draws) g_vpj_frames.fetch_add(1, std::memory_order_relaxed);
     WorldRouteFrame(g_frame - 1);
+    if (g_depth_twin_in_use && g_exact_frame.load(std::memory_order_relaxed) > g_depth_twin_used_at + 1) {
+        g_depth_twin_in_use = false;
+        referee_ledger::Judge(referee::Control::DepthCopy, false, 0, false, false);
+        na::eventlog::Emit("referee_change", "control=depth_copy lane=dx11 why=\"the frame did not use the corrected view; native depth is in force\"");
+    }
     for (auto& entry : g_ctx) {
         auto& x = *entry.second;
         if (!x.world) continue;
@@ -5721,6 +5782,10 @@ void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted)
     if (!g_screen_enabled.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> lock(g_mu);
     if (swapchain != g_swap) return;
+    if (ordinal == g_world_unqualified_ordinal) {
+        g_world_unqualified_ordinal = UINT64_MAX;
+        if (accepted) na::referee_ledger::Exposed(na::referee::Control::WorldRoute, 0);
+    }
     g_screen.PresentResult(ordinal, accepted);
     g_post_screen.PresentResult(ordinal, accepted);
     g_lit.screen.PresentResult(ordinal, accepted);

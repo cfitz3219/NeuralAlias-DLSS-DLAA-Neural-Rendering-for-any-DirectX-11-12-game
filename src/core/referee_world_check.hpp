@@ -14,6 +14,8 @@
 // small (a menu background, one stretch of water) may be followed by one that can.
 //
 // Pure logic, no graphics calls: construction/tests/cpu/referee_world_check_test.cpp.
+#include "core/referee_inquiry.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -95,6 +97,10 @@ public:
     void Begin()
     {
         if (phase_ == Phase::Failed) return;
+        if (phase_ == Phase::Unseen) {
+            inquiry_.Open(Unknown::WhereIsWorld, {{0, 1.f / 3.f, true}, {1, 1.f / 3.f, true}, {2, 1.f / 3.f, true}});
+            inquiry_.Choose(unsigned(inputs_));
+        }
         strikes_ = coarse_strikes_ = coarse_passes_ = fast_looks_ = 0;
         StartLook();
     }
@@ -136,11 +142,14 @@ public:
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
+    bool HasQualified() const { return ever_qualified_; }
     bool Failed() const { return phase_ == Phase::Failed; }
     bool Inconclusive() const { return Failed() && inconclusive_; }
     bool Unjudged() const { return unjudged_; } // only a coarse check passed: look again for the finer verdict
     bool Coarse() const { return coarse_; }     // the last pass or failure was decided by the coarse comparison
     WorldInputs Inputs() const { return inputs_; }
+    const Inquiry& Questions() const { return inquiry_; }
+    bool WithdrewChoice() const { return withdrew_; }
     uint32_t Looks() const { return looks_; }
     float LastFraction() const { return last_.fraction; }
     float LastMotion() const { return base_.fraction; }
@@ -163,13 +172,14 @@ public:
     }
 
     // A sampled picture came back.
-    Verdict Sampled(uint64_t tag, const WorldGrid& cells)
+    Verdict Sampled(uint64_t tag, const WorldGrid& cells, uint64_t now = 0)
     {
         if (!tag || !Looking()) return Verdict::None;
         for (int i = 0; i < 3; ++i)
             if (tags_[i] == tag) { grids_[i] = cells; have_[i] = true; }
         if (phase_ != Phase::Await || !have_[0] || !have_[1] || !have_[2]) return Verdict::None;
         ++looks_;
+        withdrew_ = false;
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
         coarse_ = false;
@@ -189,6 +199,7 @@ public:
                     unjudged_ = true;
                     coarse_ = true;
                     phase_ = Phase::Steady;
+                    ever_qualified_ = true;
                     return Verdict::Passed;
                 }
             } else {
@@ -212,6 +223,9 @@ public:
                 strikes_ = 0;
                 unjudged_ = false;
                 phase_ = Phase::Steady;
+                ever_qualified_ = true;
+                inquiry_.Choose(unsigned(inputs_));
+                inquiry_.Result(int(inputs_), Inquiry::Bit(unsigned(inputs_)), 0, now);
                 return Verdict::Passed;
             }
             if (++strikes_ < kStrikes) { StartLook(); return Verdict::Retry; }
@@ -220,12 +234,21 @@ public:
         // No draw read a full-size picture: the other ways would draw the very same frame.
         // Otherwise the next way not tried yet, in order after this one and round to the start (the first
         // way looked at may be one remembered from an earlier launch, not the first of the list).
-        tried_ |= uint8_t(1u << static_cast<uint8_t>(inputs_));
-        auto next = WorldInputs::kCount;
-        for (uint8_t i = 1; i < static_cast<uint8_t>(WorldInputs::kCount); ++i) {
-            const auto way = static_cast<uint8_t>((static_cast<uint8_t>(inputs_) + i) % static_cast<uint8_t>(WorldInputs::kCount));
-            if (!(tried_ & (1u << way))) { next = static_cast<WorldInputs>(way); break; }
+        withdrew_ = inquiry_.Result(int(inputs_), 0, Inquiry::Bit(unsigned(inputs_)), now);
+        constexpr unsigned count = unsigned(WorldInputs::kCount);
+        constexpr uint8_t all_routes = (1u << count) - 1;
+        const uint8_t alive = inquiry_.Alive(Unknown::WhereIsWorld);
+        std::array<Check, count - 1> checks{};
+        for (unsigned i = 0; i < checks.size(); ++i) {
+            const auto way = (unsigned(inputs_) + i + 1) % count;
+            // Each comparison runs the same probe. Equal cost keeps the existing
+            // cyclic order after the first, possibly remembered, recipe.
+            checks[i] = {uint8_t(i), 0.f, all_routes, (alive & Inquiry::Bit(way)) != 0, Control::WorldRoute};
         }
+        const int check = inquiry_.Next(checks);
+        const auto* remaining = inquiry_.Chosen(Unknown::WhereIsWorld);
+        const auto next = check >= 0 ? WorldInputs((unsigned(inputs_) + unsigned(check) + 1) % count) :
+                         remaining ? WorldInputs(remaining->id) : WorldInputs::kCount;
         if (!policy_matters_ || next == WorldInputs::kCount) {
             phase_ = Phase::Failed;
             return Verdict::Failed;
@@ -246,7 +269,8 @@ private:
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
     WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
-    uint8_t tried_ = 0;
+    Inquiry inquiry_;
+    bool withdrew_ = false, ever_qualified_ = false;
     std::array<uint64_t, 3> tags_{};
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};

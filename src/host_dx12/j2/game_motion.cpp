@@ -279,7 +279,8 @@ Feed::Sample Feed::collect(uint32_t slot)
 }
 
 Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candidate* cands, uint32_t count,
-                    ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset)
+                                        ID3D12Resource* color, uint32_t rw, uint32_t rh, bool reset,
+                    int incumbent, referee::TrialPermission permit)
 {
     Output out{};
     if (!list || !pso_score_ || slot >= slots_ || !color || rw < 4 || rh < 4) return out;
@@ -406,7 +407,8 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
             used_c = static_cast<int>(decider_.LastCandidate()); used_h = decider_.LastBest();
         }
     }
-    if (used_c >= 0 && !seat[used_c]) used_c = -1;
+    if (used_c >= 0 && (!seat[used_c] || used_h < 0)) used_c = -1;
+    if (used_c >= 0 && used_c * 16 + used_h != incumbent && !permit.Begin()) used_c = -1;
     k.use_c = used_c >= 0 ? static_cast<uint32_t>(used_c) : 0; k.use_h = used_h >= 0 ? static_cast<uint32_t>(used_h) : 0;
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
@@ -441,6 +443,7 @@ Output Feed::Record(ID3D12GraphicsCommandList* list, uint32_t slot, const Candid
         list->ResourceBarrier(2, b);
         out.motion = xy_.Get();
         out.valid = valid_.Get();
+        out.recipe = used_c * 16 + used_h;
     }
     if (nb) list->ResourceBarrier(nb, back);
 

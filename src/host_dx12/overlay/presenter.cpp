@@ -219,6 +219,7 @@ struct Job {
 };
 
 struct Chain {
+    bool referee_held_generated = false;
     std::mutex m;                       // hook-side state
     IDXGISwapChain* sc = nullptr;
     ComPtr<IDXGISwapChain3> sc3;
@@ -1662,13 +1663,10 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     if (judge && !consumed) decision = judge(0, 0, 0); // ask for the current split without adding an observation
     g.judges_hud = judge != nullptr;
     const bool hold = decision != na::fglive::kCoverShow;
-    {
-        // The Referee's ledger: generated pictures shown or held back by the interface judgement.
-        static int told = -1;
-        if (told != int(hold)) { told = int(hold); na::referee_ledger::StateShared(na::referee::Control::FrameGen, hold ? 0u : 1u, false); }
-    }
+
     // Receiving a count may move the copy point. This frame was drawn before that answer, so measure the next one.
-    const bool measure = judge && !g.coverage_fence && !consumed && decision != na::fglive::kCoverDropped;
+    const bool measure = judge && !g.coverage_fence && !consumed && decision != na::fglive::kCoverDropped &&
+        na::referee_ledger::MayLook(decision == na::fglive::kCoverShow);
     const char* finding = "Finding where the game's interface begins.";
     if (hold && !measure) { nr_hold_split(g, finding); return; }
     ID3D12GraphicsCommandList* l = nr_split_begin(g, !hold);
@@ -2530,7 +2528,8 @@ HRESULT Present(const PresentArgs& a)
                         c->coverage_source.Reset();
                     }
                     // This frame was drawn before the judge's answer could move the copy point.
-                    if (completed != UINT64_MAX && !consumed && !c->coverage_fence && decision != na::fglive::kCoverDropped) {
+                    if (completed != UINT64_MAX && !consumed && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
+                        na::referee_ledger::MayLook(decision == na::fglive::kCoverShow)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
                         if (measured_coverage) {
@@ -2540,6 +2539,10 @@ HRESULT Present(const PresentArgs& a)
                         }
                     }
                     if (decision != na::fglive::kCoverShow) {
+                        if (!c->referee_held_generated) {
+                            c->referee_held_generated = true;
+                            na::referee_ledger::JudgeShared(na::referee::Control::FrameGen, 0, false, false);
+                        }
                         want_fg = false;
                         g_skip_hud_search.fetch_add(1, std::memory_order_relaxed);
                         fg::NotePaused("Frame Generation preparing: finding where the game's interface starts; real frames are shown meanwhile.");
@@ -2560,6 +2563,15 @@ HRESULT Present(const PresentArgs& a)
             }
         }
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
+    }
+    if (want_fg && c->referee_held_generated) {
+        using na::referee::Control;
+        if (!na::referee_ledger::BeginChange(Control::FrameGen, na::referee::kLaneShared, 0,
+                "the interface is qualified again and generated pictures may resume")) want_fg = false;
+        else {
+            c->referee_held_generated = false;
+            na::referee_ledger::JudgeShared(Control::FrameGen, 1, false, false);
+        }
     }
     uint32_t count = 0;
     const bool use_fsr = want_fg && dlss::UsingFsr316();

@@ -43,14 +43,33 @@ inline void Frame(bool native11, int64_t (*movers)())
     static uint64_t last_flow[2] = {}; // unmeasured, all
     static bool last_total = false;
     static bool was_automatic = false;
+    static int scouting_lane = -1;
+    static unsigned scouting_windows = 0;
+    const auto finish_scout = [&](bool dx12, bool kept) {
+        if (scouting_lane < 0) return;
+        referee_ledger::Judge(referee::Control::ObjectReplay, dx12, kept ? 1u : 0u, false, false);
+        scouting_lane = -1;
+        scouting_windows = 0;
+    };
     auto& set = settings::Get();
     const bool automatic = set.j2_object_replay_auto.load(std::memory_order_relaxed) != 0;
     if (!automatic) {
-        if (was_automatic) { was_automatic = false; governor = replay_governor::Governor(); clock = {}; Packed().store(0, std::memory_order_relaxed); }
+        if (was_automatic) {
+            finish_scout(scouting_lane == 1, governor.On());
+            was_automatic = false;
+            governor = replay_governor::Governor();
+            clock = {};
+            Packed().store(0, std::memory_order_relaxed);
+        }
         return;
     }
     if (!set.referee_enabled.load(std::memory_order_relaxed)) {
-        if (was_automatic) { governor = replay_governor::Governor(); clock = {}; was_automatic = false; }
+        if (was_automatic) {
+            finish_scout(scouting_lane == 1, false);
+            governor = replay_governor::Governor();
+            clock = {};
+            was_automatic = false;
+        }
         set.j2_draw_replay.store(0, std::memory_order_relaxed);
         Packed().store(0, std::memory_order_relaxed);
         return;
@@ -76,6 +95,7 @@ inline void Frame(bool native11, int64_t (*movers)())
     last_flow[0] = unmeasured; last_flow[1] = all;
     last_total = bool(cf.total_mode);
     if (sample == Sample::Baseline) {
+        if (scouting_lane >= 0) finish_scout(scouting_lane == 1, false);
         governor.BreakSequence();
         if (!was_automatic) eventlog::Emit("object_replay", "Referee is measuring game frames and optical-flow coverage");
         was_automatic = true;
@@ -87,9 +107,23 @@ inline void Frame(bool native11, int64_t (*movers)())
     // VARIANT: replay/sparse-interface
     constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
     const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
-    const bool changed = governor.Step(fps, pct, known, sparse_interface);
+    auto proposed = governor;
+    const bool proposed_change = proposed.Step(fps, pct, known, sparse_interface);
+    using referee::Control;
+    const unsigned lane = native11 ? 0u : 1u;
+    if (proposed_change && proposed.On() &&
+        !referee_ledger::BeginChange(Control::ObjectReplay, lane, governor.On(), "flow leaves motion unmeasured and frame time allows a replay trial"))
+        return;
+    const bool changed = proposed_change;
+    if (!governor.On() && proposed.On()) {
+        scouting_lane = int(lane);
+        scouting_windows = 0;
+    } else if (scouting_lane >= 0 && (!proposed.On() || ++scouting_windows >= replay_governor::Params{}.fps_seconds)) {
+        finish_scout(!native11, proposed.On());
+    }
+    governor = proposed;
     set.j2_draw_replay.store(governor.On() ? 1u : 0u, std::memory_order_relaxed);
-    referee_ledger::State(referee::Control::ObjectReplay, !native11, governor.On() ? 1u : 0u, false);
+    referee_ledger::Judge(Control::ObjectReplay, !native11, governor.On() ? 1u : 0u, scouting_lane >= 0, false);
     Packed().store(1u | (governor.On() ? 2u : 0u) | (uint64_t(governor.Reason()) << 2) | (uint64_t(fps > 0xFFFFu ? 0xFFFFu : fps) << 8) |
                    (uint64_t(uint32_t(pct + 1) & 0xFFu) << 24), std::memory_order_relaxed);
     if (changed)

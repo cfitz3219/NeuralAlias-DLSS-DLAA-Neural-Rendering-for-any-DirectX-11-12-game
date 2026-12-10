@@ -80,9 +80,9 @@ struct Store {
     std::mutex m;
     bool enabled = false, dirty = false, saving = false, save_failed = false;
     bool (*submit)(std::function<void()>) = nullptr;
-    Memory record;
+    Memory record, startup;
     std::wstring path;
-    std::string game, runtime;
+    std::string game, runtime, build;
 };
 inline Store& State()
 {
@@ -99,6 +99,26 @@ inline std::string FileIdentity(const wchar_t* path)
                   data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
     return text;
 }
+// A fingerprint of the installed runtime file stays stable when the file is
+// copied or reinstalled. It qualifies hints, never a live decision.
+inline std::string BuildIdentity(const wchar_t* path)
+{
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    uint64_t hash = 14695981039346656037ull;
+    unsigned char buffer[16384];
+    DWORD bytes = 0;
+    BOOL ok;
+    while ((ok = ReadFile(file, buffer, sizeof buffer, &bytes, nullptr)) && bytes)
+        for (DWORD i = 0; i < bytes; ++i) hash = (hash ^ buffer[i]) * 1099511628211ull;
+    CloseHandle(file);
+    if (!ok) return {};
+    char text[40];
+    std::snprintf(text, sizeof text, "binary-%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+inline void SaveProof(const Coordinator::ProvenRecipe& proof);
 inline void LoadLocked(Store& store)
 {
     std::string text;
@@ -110,12 +130,13 @@ inline void LoadLocked(Store& store)
         if (ReadFile(file, bytes, sizeof bytes, &got, nullptr)) text.assign(bytes, got);
         CloseHandle(file);
     }
-    const auto result = store.record.Decode(text, store.game, store.runtime);
+    const auto result = store.record.Decode(text, store.game, store.runtime, true);
+    store.startup = store.record;
     constexpr const char* names[] = {"loaded", "missing", "invalid", "stale"};
     eventlog::Emit("referee_memory", "action=load result=%s why=%s", names[static_cast<unsigned>(result)],
         result == Memory::Load::Loaded ? "hints from an earlier launch of this game and runtime order the live attempts" :
         result == Memory::Load::Missing ? "first launch for this game: nothing remembered, discovery runs as usual" :
-        result == Memory::Load::Stale ? "the game, the runtime or the record format changed: old hints discarded" :
+        result == Memory::Load::Stale ? "game or build identity changed; compatible recipe rows are hints only" :
                                         "the record could not be read: ignored, discovery runs as usual");
 }
 // Called once from host start-up, never from a presentation path: the record
@@ -134,6 +155,7 @@ inline void Enable(bool (*submit)(std::function<void()>))
         GetModuleFileNameW(self, runtime, MAX_PATH);
     store.game = FileIdentity(game);
     store.runtime = FileIdentity(runtime);
+    store.build = BuildIdentity(runtime);
     const wchar_t* user = settings::UserIniPath();
     if (store.game.empty() || store.runtime.empty() || !user || !user[0]) return;
     // The file is named by a hash of the game's full path: no path is stored inside it.
@@ -148,6 +170,7 @@ inline void Enable(bool (*submit)(std::function<void()>))
     store.submit = submit;
     LoadLocked(store);
     store.enabled = true;
+    if (!store.build.empty()) referee_ledger::SetRecipeWriter(&SaveProof);
 }
 // Runs on the background worker. Writes the newest record; notes that arrive
 // while it writes are picked up by the same job. A failed write keeps the
@@ -196,6 +219,18 @@ inline void ScheduleLocked(Store& store)
     store.saving = true;
     if (!store.submit(&SaveJob)) store.saving = false;
 }
+inline void SaveProof(const Coordinator::ProvenRecipe& proof)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled || !store.record.Keep(proof.control, proof.lane, proof.value, proof.decision, store.build)) return;
+    store.dirty = true;
+    store.save_failed = false;
+    ScheduleLocked(store);
+    eventlog::Emit("referee_memory", "action=keep control=%s lane=%s value=%llu decision=%llu build=%s why=\"the verified recipe held through the calm interval\"",
+        ControlName(proof.control), LaneName(proof.lane), static_cast<unsigned long long>(proof.value),
+        static_cast<unsigned long long>(proof.decision), store.build.c_str());
+}
 // Give this launch's recovery the remembered order for each stage.
 inline void Apply(StageRecovery& recovery)
 {
@@ -204,7 +239,7 @@ inline void Apply(StageRecovery& recovery)
     if (!store.enabled) return;
     ScheduleLocked(store); // a save the worker could not take earlier
     for (auto stage : {FlickerStage::Input, FlickerStage::Reconstruction, FlickerStage::Composition})
-        recovery.SetHints(stage, store.record.Preferred(recovery.Dx12(), stage), store.record.Avoided(recovery.Dx12(), stage));
+        recovery.SetHints(stage, store.startup.Preferred(recovery.Dx12(), stage), store.startup.Avoided(recovery.Dx12(), stage));
 }
 // Record what a finished attempt established on the screen.
 inline void Collect(StageRecovery& recovery, uint64_t frame)
@@ -256,7 +291,7 @@ inline Memory::Hint ChoiceHint(bool dx12, const char* name)
 {
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
-    return store.enabled ? store.record.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
+    return store.enabled ? store.startup.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
 }
 // The small world's inputs (core/referee_world_check.hpp): which way of giving a draw its full-size picture
 // held up in this game before, so that way is looked at first at the next launch. Each API has its own.
@@ -266,19 +301,17 @@ inline const char* WorldInputsChoice(WorldInputs way)
 }
 inline WorldInputs PreferredWorldInputs(bool dx12)
 {
+    {
+        auto& store = State();
+        std::lock_guard<std::mutex> lock(store.m);
+        if (const auto* recipe = store.startup.Remembered(Control::WorldRoute, dx12 ? 1u : 0u))
+            if (recipe->value && recipe->value <= unsigned(WorldInputs::kCount)) return WorldInputs(recipe->value - 1);
+    }
     for (uint8_t w = 0; w < uint8_t(WorldInputs::kCount); ++w)
         if (ChoiceHint(dx12, WorldInputsChoice(WorldInputs(w))) == Memory::Hint::Preferred) return WorldInputs(w);
     return WorldInputs::ByShader;
 }
-// Noted once per way and outcome in a launch (a look repeats every few seconds; the count is per launch).
-inline void NoteWorldInputs(bool dx12, WorldInputs way, bool held)
-{
-    static std::atomic<uint32_t> noted{0};
-    if (way >= WorldInputs::kCount) return;
-    const uint32_t bit = 1u << ((dx12 ? 8u : 0u) + uint32_t(way) * 2u + (held ? 1u : 0u));
-    if (noted.fetch_or(bit, std::memory_order_relaxed) & bit) return;
-    NoteChoice(dx12, WorldInputsChoice(way), held);
-}
+
 // The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
 inline uint32_t RememberedKind()
 {
@@ -305,6 +338,22 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
                       bool candidate_submitted, StageRecovery& recovery, uint64_t frame, uint64_t now,
                       Reader read, Accept accept, TrialSample& sample, bool parity_seen = false)
 {
+    struct ReportPermit {
+        StageRecovery& recovery;
+        bool active;
+        uint64_t value;
+        ~ReportPermit()
+        {
+            const bool still_active = recovery.Comparison().Active();
+            const auto shown = uint64_t(recovery.ToolInUse());
+            if (active != still_active || value != shown)
+                na::referee_ledger::JudgeShared(Control::StageRecovery, shown, still_active);
+        }
+    } report{recovery, recovery.Comparison().Active(), uint64_t(recovery.ToolInUse())};
+    if (report.active && na::referee_ledger::Expired(Control::StageRecovery, kLaneShared)) {
+        recovery.Suspend();
+        return;
+    }
     bool on_kept_route = false;
     // VARIANT: referee/proved-roles-kept
     // Both adapters offer `screen_proved` only for a rotating scene pair whose
@@ -368,12 +417,13 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
         return;
     }
     if (got && !on_kept_route && previous == RecoveryTool::None) placement.ObserveIncumbent(sample);
-    if (got) recovery.Add(ticket, sample, frame + 1, now);
+    const auto permit = na::referee_ledger::Permission(Control::StageRecovery, kLaneShared);
+    if (got) recovery.Add(ticket, sample, frame + 1, now, permit);
     memory::Collect(recovery, frame);
     const bool exhausted_now = exhausted != recovery.Exhausted();
     if (exhausted_now || previous != recovery.Selected() ||
         (recovery.Busy() && phase != recovery.Comparison().Current())) {
-        na::referee_ledger::StateShared(Control::StageRecovery, uint64_t(recovery.Selected()), recovery.Busy());
+
         const auto& trial = recovery.Comparison();
         const float total = on_kept_route && recovery.Busy() && trial.VerifiedReduction() >= 0.f &&
             recovery.Region() == placement.RecoveryRegion() && placement.RecoveryBaseline() > 0.f

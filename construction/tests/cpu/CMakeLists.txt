@@ -88,6 +88,9 @@ na_add_cpu_test(referee_ledger)
 na_add_cpu_test(referee_coordinator)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
+na_add_cpu_test(referee_inquiry)
+na_add_cpu_test(referee_verdict)
+na_add_cpu_test(referee_look_budget)
 # A found camera judged against the pictures: dropped when optical flow keeps correcting it (core/referee_camera_trust.hpp).
 na_add_cpu_test(referee_camera_trust)
 # What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).

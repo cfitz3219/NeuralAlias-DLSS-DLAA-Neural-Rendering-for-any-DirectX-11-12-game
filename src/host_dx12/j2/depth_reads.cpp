@@ -1,4 +1,5 @@
 #include "depth_reads.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/nr/native_fg.hpp"
@@ -23,6 +24,7 @@ struct Entry {
     std::mutex m;
     RecordingLease filled[8];        // the latest recordings that brought the twin up to date
     uint32_t next = 0;
+    bool coordinated = false;
     bool redirected = false;         // the game's views name the twin
     uint32_t sweeps = 0;             // sweeps made since the hand-over (a few, to catch views copied meanwhile)
 };
@@ -143,13 +145,17 @@ void retire(State& s)
     na::observe::SetDepthReadTwin(nullptr, nullptr);
     set_current({});
     uint32_t back = 0;
-    if (e->redirected) { na::observe::RedirectExistingDepthReads(e->depth.Get(), e->depth.Get()); back = 2; }
+    if (e->redirected) {
+        na::observe::RedirectExistingDepthReads(e->depth.Get(), e->depth.Get());
+        if (e->coordinated) na::referee_ledger::Judge(na::referee::Control::DepthCopy, true, 0, false, false);
+        back = 2;
+    }
     s.parked.push_back({std::move(e), s.ticks, back});
 }
 } // namespace
 
 // VARIANT: depth-reads/twin (chosen by what is observed: viewport jitter supplying samples, and a scene depth this can twin)
-void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want)
+void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want, referee::TrialPermission permit)
 {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.m);
@@ -207,10 +213,17 @@ void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want)
             std::lock_guard<std::mutex> el(s.live->m);
             for (const auto& lease : s.live->filled) filled = filled || (lease && lease.SubmissionOrder(queue) && lease.Completed());
         }
-        if (!filled) return;
+        if (!filled || !permit.Begin()) return;
+        s.live->coordinated = permit.claim != nullptr;
+        if (s.live->coordinated)
+            na::referee_ledger::Judge(na::referee::Control::DepthCopy, true, 0, true, false);
         na::observe::SetDepthReadTwin(s.live->depth.Get(), s.live->pass->Twin());
         na::observe::RedirectExistingDepthReads(s.live->depth.Get(), s.live->pass->Twin());
         s.live->redirected = true;
+        if (s.live->coordinated) {
+            na::referee_ledger::Judge(na::referee::Control::DepthCopy, true, 1, false, false);
+            na::eventlog::Emit("referee_change", "control=depth_copy lane=dx12 why=\"the corrected depth copy is current and has been bound for game readers\"");
+        }
     } else if (s.live->sweeps < 2) {
         // A view the game copied from one not yet rewritten, while the sweep ran.
         na::observe::RedirectExistingDepthReads(s.live->depth.Get(), s.live->pass->Twin());

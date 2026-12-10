@@ -185,6 +185,9 @@ public:
     std::atomic<uint32_t> next_level{0};
     std::atomic<uint32_t> delivered_level{0};
     referee::WorldCheck check;
+    const void* unqualified_chain=nullptr;
+    uint64_t unqualified_ordinal=0;
+    bool unqualified_picture=false;
     referee::WorldRehearsal rehearsal;
     referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
     int mode() const {
@@ -757,11 +760,16 @@ uint32_t AutomaticWorldLevelShown() {
     return a&&a->manage_levels?a->delivered_level.load(std::memory_order_relaxed):0;
 }
 
-void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture) {
+void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture,const void* chain,uint64_t ordinal) {
     auto a=automatic();
     if(!a||!a->manage_levels)return;
     ControlLock lock(a->mutex,a->cost);
+    if(a->unqualified_picture){
+        a->unqualified_chain=chain;
+        a->unqualified_ordinal=ordinal;
+    }
     if(!a->built||!a->built->probe||!a->sample_frame)return;
+    if(!na::referee_ledger::MayLook(a->check.HasQualified())){a->sample_frame=0;return;}
     if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,picture,a->sample_frame)) {
         a->check.Drawn(a->sample_small?referee::WorldCheck::Frame::Small:referee::WorldCheck::Frame::Reference,
                        a->sample_frame,false);
@@ -773,6 +781,15 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture) {
         a->note("The game-facing picture could not be sampled on the scene queue.");
     }
     a->sample_frame=0;
+}
+
+void AutomaticWorldPresentResult(const void* chain,uint64_t ordinal,bool accepted){
+    auto a=automatic();
+    if(!a||!a->manage_levels)return;
+    ControlLock lock(a->mutex,a->cost);
+    if(a->unqualified_chain!=chain||a->unqualified_ordinal!=ordinal)return;
+    a->unqualified_chain=nullptr;
+    if(accepted)na::referee_ledger::Exposed(na::referee::Control::WorldRoute,1);
 }
 
 static void WorldPresent(Automatic& a) {
@@ -787,7 +804,13 @@ static void WorldPresent(Automatic& a) {
     const bool changed=a.level!=requested||a.checked_model!=a.model||a.checked_scope!=scope;
     s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
     a.delivered_level.store(s.delivered_level,std::memory_order_relaxed);
+    a.unqualified_picture=s.delivered_level&&!a.check.Steady();
+    a.unqualified_chain=nullptr;
     if(changed) {
+        if (a.level != requested) {
+            na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false,false);
+            na::referee_ledger::NewUserSetting(na::referee::Control::WorldRoute,1);
+        }
         // Save the layout that earned the waiting time. A target change may already have
         // replaced a.color/a.depth before this Present.
         if (a.level == requested && previous_trial) a.rehearsal.Frame(false);
@@ -815,12 +838,16 @@ static void WorldPresent(Automatic& a) {
             uint64_t tag=0;
             referee::WorldGrid cells;
             while(a.built->probe->Poll(tag,cells)){
-                const auto way=a.check.Inputs();
-                const auto verdict=a.check.Sampled(tag,cells);
+
+                const auto verdict=a.check.Sampled(tag,cells,GetTickCount64());
                 if(verdict==Check::Verdict::None)continue;
-                // Launch memory: the way that held up is looked at first next time; one that failed is noted too.
-                if(verdict==Check::Verdict::Passed&&!a.check.Coarse())referee::memory::NoteWorldInputs(true,way,true);
-                else if(verdict==Check::Verdict::NextInputs)referee::memory::NoteWorldInputs(true,way,false);
+                if(a.check.WithdrewChoice())
+                    na::referee_ledger::WorldInquiry(a.check,true,"choice withdrawn","the delivered world failed its comparison");
+                if(verdict==Check::Verdict::Passed)
+                    na::referee_ledger::WorldInquiry(a.check,true,"settled","the world matched its reference pictures");
+                else if(verdict==Check::Verdict::NextInputs)
+                    na::referee_ledger::WorldInquiry(a.check,true,"check chosen","try the next remaining input recipe with the same comparison");
+
                 const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
                     verdict==Check::Verdict::Inconclusive?"waiting-for-comparable-pictures":
                     verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
@@ -843,21 +870,27 @@ static void WorldPresent(Automatic& a) {
         else if(a.built&&a.built->ready&&!a.built->probe)
             why="The graphics device does not support the world picture probe.";
     }
-    const bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
-    if(can_check&&!a.check.Looking()&&!a.check.Steady())a.check.Begin();
+    if(na::referee_ledger::Expired(na::referee::Control::WorldRoute,1)){
+        a.check.Reset();
+        na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false);
+        na::eventlog::Emit("referee_inquiry","path=dx12 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
+    }
+    bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
+    if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
+    else if(!a.check.Looking()&&!a.check.Steady())can_check=na::referee_ledger::BeginWorld(a.check,true);
     if(a.check.Looking()) a.check.Drawn(Check::Frame::Reference,0,false);
     a.sample_small=can_check&&s.delivered_level!=0;
     const bool reference=can_check&&!previous_small&&previous_trial;
     a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
-    if(can_check&&a.check.Steady()&&a.epoch%600==0)a.check.Begin();
+    if(can_check&&a.check.Steady()&&a.epoch%600==0)na::referee_ledger::BeginWorld(a.check,true);
     a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
     a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
         static uint32_t told=~0u;
-        const bool drawn_small=can_check&&a.check.Steady(),looking=a.check.Looking();
+        const bool drawn_small=can_check&&a.check.Steady(),looking=can_check&&a.check.Looking();
         const uint32_t now_state=(drawn_small?1u:0u)|(looking?2u:0u);
-        if(now_state!=told){told=now_state;na::referee_ledger::State(na::referee::Control::WorldRoute,true,drawn_small?1u:0u,looking);}
+        if(now_state!=told){told=now_state;na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,drawn_small?1u+unsigned(a.check.Inputs()):0u,looking,false,!a.check.Coarse());}
     }
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);

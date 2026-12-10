@@ -353,6 +353,7 @@ void SetComparisonRecording(bool enabled);
 bool TakeComparisonScene(ID3D12CommandQueue* queue);
 float SamplerMipBias();
 uint32_t SamplerAnisotropyWanted(); // the AF level wanted for world samplers (0 = the game's own, 16)
+void TickSamplerAf();
 uint32_t SamplerAfActionWanted();   // the af::Action wanted (core/anisotropic_auto.hpp), read by the native DX11 binds
 void MipBiasCounts(uint64_t* samplers, uint64_t* static_samplers);
 // Every distinct sampler the game created (heap, heap v2, root-signature static), most used first.

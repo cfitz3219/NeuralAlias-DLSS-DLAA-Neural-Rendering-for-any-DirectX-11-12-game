@@ -443,6 +443,7 @@ struct SplitSearch {
     bool retrying_verified = false;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
+    bool holds_permit = false;
 
     enum class Measurement { Current, Missing, Lost, Resumed };
     Measurement ObserveMeasurement(uint64_t present, bool measured)

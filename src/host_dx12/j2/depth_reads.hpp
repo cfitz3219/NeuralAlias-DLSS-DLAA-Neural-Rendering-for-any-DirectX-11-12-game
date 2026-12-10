@@ -1,4 +1,5 @@
 #pragma once
+#include "core/referee_ledger.hpp"
 #include <d3d12.h>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +16,7 @@ namespace na::j2::depth_reads {
 // supplying samples and the setting is on; `scene_depth` = the selected scene depth (registry id,
 // 0 = none); `queue` = the game's queue (views go to the twin only after that queue has finished a
 // recording that brought the twin up to date).
-void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want);
+void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want, referee::TrialPermission permit = {});
 // One line for the status log: what is on, what was done, and why not where it was not.
 int Format(char* out, size_t n);
 // Tests: drop everything (views are handed back to the game's depth first).

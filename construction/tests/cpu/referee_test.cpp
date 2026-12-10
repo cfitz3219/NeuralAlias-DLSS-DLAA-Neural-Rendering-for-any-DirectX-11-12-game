@@ -1333,6 +1333,24 @@ void TestLaunchMemory()
               "memory: a second launch reads back what the first one saved");
         check(again.Decode(text, "game-updated", runtime) == Memory::Load::Stale && again.Empty(),
               "memory: a changed game executable discards the record");
+        {
+            Memory written_recipe, read_recipe;
+            check(written_recipe.Keep(Control::WorldRoute, 1, 2, 14, "build-a") &&
+                  written_recipe.Keep(Control::WorldRoute, 1, 3, 21, "build-a"),
+                  "memory: the last kept recipe replaces the earlier recipe");
+            const auto encoded_recipe = written_recipe.Encode(game, runtime);
+            check(read_recipe.Decode(encoded_recipe, game, runtime) == Memory::Load::Loaded,
+                  "memory: a kept recipe round-trips");
+            const auto* recipe = read_recipe.Remembered(Control::WorldRoute, 1);
+            check(recipe && recipe->value == 3 && recipe->decision == 21 && recipe->keeps == 2,
+                  "memory: the recipe includes its decision and keep count");
+            check(read_recipe.Decode(encoded_recipe, game, "runtime-new", true) == Memory::Load::Stale &&
+                  read_recipe.Remembered(Control::WorldRoute, 1),
+                  "memory: a compatible old-build recipe survives only as a hint");
+            check(read_recipe.Decode(encoded_recipe, "other-game", runtime, true) == Memory::Load::Stale &&
+                  !read_recipe.Remembered(Control::WorldRoute, 1),
+                  "memory: a recipe does not cross game identity");
+        }
         check(again.Decode(text, game, "runtime-new") == Memory::Load::Stale && again.Empty(),
               "memory: a changed runtime discards the record");
         auto newer = text;

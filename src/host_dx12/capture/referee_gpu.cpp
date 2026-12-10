@@ -3,6 +3,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
+#include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 
 #include <windows.h>
@@ -28,6 +29,7 @@
 #include "core/referee_coverage.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "core/referee_mixed_raster.hpp"
+#include "core/referee_inquiry.hpp"
 #include "core/referee_parity.hpp"
 #include "core/referee_kind.hpp"
 #include "core/referee_belief.hpp"
@@ -95,6 +97,14 @@ struct State {
     bool pre_trace_output = false, pre_trace_screen = false, pre_accepted = false, adjacent = false;
     bool awaiting_result = false, trace_pair = false, trial_adjacent = false, raster_adjacent = false;
     std::array<uint64_t, 4> picture_decisions{};
+    bool main_accepted = false;
+    struct ScreenInquiry {
+        Inquiry inquiry;
+        shadow::Context context;
+        const void* chain = nullptr;
+        bool settled = false;
+    };
+    std::array<ScreenInquiry, 2> screen_inquiries;
     bool trace_geometry = false;
     std::array<Presentation, 4> pending_presents{};
     std::atomic<bool> pending_receipt{false};
@@ -145,6 +155,7 @@ struct State {
         const void* source = nullptr;
         shadow::Context scene;
         uint64_t ordinal = 0;
+        bool jitter_observed = false;
         JitterTrial trial;
         MixedRasterField field;
         uint8_t amount = 0;
@@ -670,6 +681,44 @@ uint32_t sample_floats()
     return kResultFloats + g.padded_layouts * kTileFloats;
 }
 
+void inquire_delivered_picture(shadow::ScreenVote vote, uint64_t now)
+{
+    if (g.invalidated || !g.main_accepted || !g.preview_exact || g.main_epoch != g.epoch ||
+        g.captured_context.placement.path == shadow::Path::None || vote == shadow::ScreenVote::Unknown) return;
+    auto& question = g.screen_inquiries[jitter_index(g.captured_context.placement.path)];
+    constexpr Unknown unknown = Unknown::DidEffectReachWorld;
+    const auto emit = [&](const char* event, const char* why) {
+        char line[160];
+        question.inquiry.Format(line, sizeof line);
+        na::eventlog::Emit("referee_inquiry", "path=%s frame=%llu event=\"%s\" %s cost_ms=unmeasured why=\"%s\"",
+            shadow::Name(g.captured_context.placement.path), static_cast<unsigned long long>(g.main_ordinal), event, line, why);
+    };
+    const bool new_context = question.chain != g.swapchain || !question.context.SameTemporalSequence(g.captured_context);
+    if (new_context || !question.inquiry.Chosen(unknown) ||
+        (question.inquiry.Chosen(unknown)->id == 1 && vote == shadow::ScreenVote::Output)) {
+        question = {};
+        question.chain = g.swapchain;
+        question.context = g.captured_context;
+        question.inquiry.Open(unknown, {{0, .5f, true}, {1, .5f, true}});
+        question.inquiry.Choose(0);
+        emit("opened", "the requested effect has a scene recording; its delivery still needs an accepted picture");
+        constexpr std::array<Check, 1> checks{{{0, 0.f, 3, true, Control::WorldRoute}}};
+        if (question.inquiry.Next(checks) >= 0)
+            emit("check chosen", "compare the accepted screen against the evaluated result and its original input");
+    }
+    const bool output = vote == shadow::ScreenVote::Output;
+    const uint8_t supported = Inquiry::Bit(output ? 0u : 1u);
+    const uint8_t contradicted = output ? 0 : Inquiry::Bit(0);
+    if (question.inquiry.Result(0, supported, contradicted, now))
+        emit("choice withdrawn", "the accepted pixels matched the input rather than the evaluated result");
+    const auto* choice = question.inquiry.Chosen(unknown);
+    if (choice && !choice->on_probation && !question.settled) {
+        question.settled = true;
+        emit("settled", choice->id == 0 ? "three accepted comparisons support delivery to the observed world region" :
+                                        "three accepted comparisons support the original picture in the observed region");
+    }
+}
+
 void collect_sample()
 {
     void* p = nullptr;
@@ -984,7 +1033,8 @@ void collect_sample()
                 const na::referee::TrialPermission move_permit{
                     &na::referee_ledger::TransferJitterMove, na::referee::Control::StillMeshMove, index};
                 const bool current_jitter = na::referee_ledger::SampleFor(na::referee::Control::JitterAmount,
-                    index, g.picture_decisions[unsigned(na::referee::Control::JitterAmount)]);
+                    index, g.picture_decisions[unsigned(na::referee::Control::JitterAmount)]) &&
+                    (!test.NeedsReference() || na::referee_ledger::MayLook(control.jitter_observed));
                 test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
                 if (trial.delivered && !raster_field.empty() && (!test.NeedsReference() || test.Reference().field)) {
                     if (control.amount != amount || g.main_ordinal <= control.field_ordinal ||
@@ -1032,6 +1082,7 @@ void collect_sample()
                         w.window = {};
                         w.reported = {};
                     }
+                    if (phase == JitterTrial::Phase::Confirm && test.Current() != phase) control.jitter_observed = true;
                     log_jitter(test, scene.placement.path, control.ordinal);
                 }
                 publish_jitter(index);
@@ -1151,6 +1202,8 @@ void collect_sample()
             g.preview_pending = true;
             g.preview_last = g.main_ordinal;
         }
+        inquire_delivered_picture(trial.delivered ? shadow::ScreenVote::Output :
+            trial.bypassed ? shadow::ScreenVote::Input : shadow::VoteScreen(score), GetTickCount64());
         const uint64_t proof = g.captured_context.native_screen_proof;
         if (enabled() && g.main_epoch == g.epoch && proof && g.captured_context.placement.path == shadow::Path::Native11 &&
             g.done_screen && g.preview_exact && !g.invalidated) {
@@ -1488,6 +1541,7 @@ void watchdog()
 void reset_evidence_locked()
 {
     ++g.epoch;
+    g.screen_inquiries = {};
     g.tile_source = nullptr;
     g.recent.Clear();
     g.preview_pending = false;
@@ -1666,6 +1720,7 @@ uint32_t Record(ID3D12GraphicsCommandList* l, const Evaluation& e)
     copy(l, kOutput, e.output, e.output_state);
     if (g.have_motion) copy(l, kMotion, e.motion, e.motion_state);
     g.main_ordinal = e.present_ordinal;
+    g.main_accepted = false;
     for (unsigned i = 0; i < g.picture_decisions.size(); ++i)
         g.picture_decisions[i] = na::referee_ledger::Decision(na::referee::Control(i), jitter_index(e.context.placement.path));
     g.main_epoch = g.epoch;
@@ -1851,12 +1906,16 @@ void PresentResult(const void* swapchain, uint64_t ordinal, bool accepted)
     }
     ObserveDelivery(frame);
     log_coverage_if_due();
-    if (accepted) na::referee_ledger::Frame(); // the ledger's clock: one accepted real presentation
+    if (accepted) {
+        na::referee_ledger::Frame(); // the ledger's clock: one accepted real presentation
+        na::observe::TickSamplerAf();
+    }
     if (swapchain != g.swapchain) return;
     if (g.phase == Phase::PreSubmitted && ordinal == g.pre_ordinal) {
         g.pre_accepted = accepted;
         if (!accepted) retire();
     } else if (g.phase == Phase::Computing && g.awaiting_result && ordinal == g.main_ordinal) {
+        g.main_accepted = accepted;
         g.awaiting_result = false;
         if (!accepted) retire();
     }
