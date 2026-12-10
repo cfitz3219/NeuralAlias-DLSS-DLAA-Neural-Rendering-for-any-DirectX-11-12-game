@@ -26,8 +26,11 @@ public:
     enum class Engine : uint8_t { Nvidia, Amd };
     enum class Phase : uint8_t { Watching, AmdTrial, Settled };
     struct Marks {
-        double cost_share = 0.10;   // NVIDIA's cost is extraordinary above this share of the frame ...
-        double cost_floor_ms = 1.0; // ... and above this many ms: under a millisecond nothing is extraordinary
+        // Cort's WWII run of 2026-12-10 (build 154ab8da): with 0.10 and 1 ms the ladder called 2.35 ms on the
+        // opening screens extraordinary and settled AMD, which then cost 2.1 to 4.1 ms at a level. A fifth of
+        // the frame and two milliseconds: an ordinary engine cost at 60 to 80 fps is not extraordinary.
+        double cost_share = 0.20;   // NVIDIA's cost is extraordinary above this share of the frame ...
+        double cost_floor_ms = 2.0; // ... and above this many ms: under that nothing is extraordinary
         double amd_cheaper = 0.15;  // after the trial AMD stays when it costs at least this much less
         double fail_share = 0.25;   // a pair is distorted when more than this share of its judged picture fails
         double fail_pairs = 0.5;    // NVIDIA distorts the picture when more than this share of moving pairs is distorted
@@ -39,7 +42,10 @@ public:
     // One completed pair: the motion's GPU cost with the engine that measured it (for NVIDIA: its encode
     // and engine plus the rest of the motion stage), the frame's time, the share of the judged picture
     // whose motion failed the check against the pictures, and whether anything moved.
-    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; };
+    // `picture`: which picture was measured (its size and level; 0 = not told). A window holds one picture
+    // only, and the AMD trial counts only pairs of the picture NVIDIA's window was measured on: the two costs
+    // are compared like for like (the same run compared DLAA's opening screens with a level's play).
+    struct Pair { double motion_ms = 0, frame_ms = 0, fail_share = 0; bool moving = false; uint32_t picture = 0; };
     struct Told { double nvidia_ms = 0, nvidia_share = 0, amd_ms = 0, distorted = 0; uint32_t changes = 0; };
 
     FlowLadder() = default;
@@ -73,6 +79,8 @@ public:
     bool Observe(const Pair& p)
     {
         if (phase_ == Phase::Settled || !p.moving || !(p.frame_ms > 0) || !(p.motion_ms >= 0)) return false;
+        if (phase_ == Phase::AmdTrial) { if (p.picture != nvidia_picture_) return false; } // another picture: not comparable
+        else if (p.picture != picture_) { restart(); picture_ = p.picture; }               // a new picture: the window starts again
         if (warm_ < m_.warm_pairs) { ++warm_; return false; }
         ms_ += p.motion_ms; frame_ += p.frame_ms; ++n_;
         if (p.fail_share > m_.fail_share) ++bad_;
@@ -82,7 +90,8 @@ public:
             told_.nvidia_ms = ms; told_.nvidia_share = ms / frame;
             told_.distorted = double(bad_) / double(n_);
             const bool extraordinary = told_.nvidia_share > m_.cost_share && ms > m_.cost_floor_ms;
-            if (extraordinary) { // step 3: one window of AMD to compare
+            if (extraordinary) { // step 3: one window of AMD to compare, on the same picture
+                nvidia_picture_ = picture_;
                 phase_ = Phase::AmdTrial; running_ = Engine::Amd; ++told_.changes;
                 reason_ = "NVIDIA's engine costs an extraordinary share of the frame: AMD's search is tried for one window";
                 restart();
@@ -123,7 +132,7 @@ private:
     Phase phase_ = Phase::Watching;
     Engine running_ = Engine::Nvidia;
     const char* reason_ = "watching NVIDIA's engine: cost and agreement with the pictures";
-    uint32_t warm_ = 0, n_ = 0, bad_ = 0;
+    uint32_t warm_ = 0, n_ = 0, bad_ = 0, picture_ = 0, nvidia_picture_ = 0;
     double ms_ = 0, frame_ = 0;
     Told told_{};
 };

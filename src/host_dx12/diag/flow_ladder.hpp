@@ -3,7 +3,8 @@
 // for both APIs from one place: called once per frame the route evaluates, after its motion is recorded.
 // It reads the flow's own counters every sixth frame (no extra GPU work; one reading = one sample of the ladder), holds NVIDIA's engine back when the ladder says
 // AMD (j2::flow::SetHeld), and remembers the verdict per game install (Referee memory, named choices
-// "flow.engine.nvidia" / "flow.engine.amd"; a new build or runtime starts the record afresh).
+// "flow.engine2.nvidia" / "flow.engine2.amd"; the first names
+// are left behind with the verdicts build 154ab8da saved from opening screens; a new build or runtime starts the record afresh).
 #include "core/referee_flow_ladder.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
@@ -41,7 +42,7 @@ inline void Apply(State& s, bool dx12, const char* what)
                        t.distorted, t.changes, r.cost_share, r.cost_floor_ms, r.amd_cheaper, r.fail_share, r.fail_pairs, r.window_pairs);
     if (l.Settled() && !s.noted) { // remembered once per launch, the verdict only
         s.noted = true;
-        referee::memory::NoteChoice(dx12, amd ? "flow.engine.amd" : "flow.engine.nvidia", true);
+        referee::memory::NoteChoice(dx12, amd ? "flow.engine2.amd" : "flow.engine2.nvidia", true);
     }
 }
 } // namespace detail
@@ -59,9 +60,9 @@ inline void Frame(bool dx12)
         QueryPerformanceFrequency(&s.hz);
         s.last = now;
         using H = referee::Memory::Hint;
-        if (referee::memory::ChoiceHint(dx12, "flow.engine.amd") == H::Preferred) {
+        if (referee::memory::ChoiceHint(dx12, "flow.engine2.amd") == H::Preferred) {
             s.ladder.Remembered(referee::FlowLadder::Engine::Amd); s.noted = true; detail::Apply(s, dx12, "remembered");
-        } else if (referee::memory::ChoiceHint(dx12, "flow.engine.nvidia") == H::Preferred) {
+        } else if (referee::memory::ChoiceHint(dx12, "flow.engine2.nvidia") == H::Preferred) {
             s.ladder.Remembered(referee::FlowLadder::Engine::Nvidia); s.noted = true; detail::Apply(s, dx12, "remembered");
         } else {
             detail::Apply(s, dx12, "first launch with this build: watching");
@@ -101,6 +102,7 @@ inline void Frame(bool dx12)
         p.fail_share = judged > 0 ? (c[1] + c[3] + c[5]) / judged : 0;
         p.moving = judged > 0 && (c[0] + c[3] + c[5]) / judged > 0.05;
     }
+    p.picture = 1u + settings::Get().j2_fold_mode.load(std::memory_order_relaxed); // the level asked for: DLAA's and a level's costs are never mixed
     if (s.ladder.Observe(p) || s.ladder.Settled()) detail::Apply(s, dx12, "verdict");
 }
 
