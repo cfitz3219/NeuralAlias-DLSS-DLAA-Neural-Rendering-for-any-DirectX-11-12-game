@@ -5654,7 +5654,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }else measured_no_pair=true; // the first picture of a pair
             }else{
                 // The residual was derived against the fitted camera: tier 2 must use the same fix.
-                if(tier.residual){in.tier3_valid_flag=true;in.tier3_residual=tier.residual;in.tier3_valid=tier.valid;in.tier3_mask=tier.mask;}
+                if (tier.residual) {
+                    in.tier3_valid_flag = true;
+                    in.image_verified_residuals = true;
+                    in.tier3_residual = tier.residual;
+                    in.tier3_valid = tier.valid;
+                    in.tier3_mask = tier.mask;
+                }
                 in.fix=tier.fix; // also without a residual (camera reconstruction only)
             }
             flow_tier=tier;
@@ -5662,6 +5668,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // P4-0b: camera + accepted moving-object residual (tier 3) when this frame's pair ran.
         na::j2::flow::Tier3 t3;
         if (flow_ticket && flow_ticket->pair && !flow_ticket->taken && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
+            in.image_verified_residuals = true;
             in.tier3_residual = t3.residual;
             in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
             in.tier3_mask = t3.mask;

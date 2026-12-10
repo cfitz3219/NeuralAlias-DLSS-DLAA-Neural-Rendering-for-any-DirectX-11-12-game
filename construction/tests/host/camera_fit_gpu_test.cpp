@@ -133,6 +133,18 @@ int main() {
     auto prov = test::CreateTexture(d.device.Get(), W, H, DXGI_FORMAT_R8_UINT, U, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     auto rb = test::CreateBuffer(d.device.Get(), W * H * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
+    auto copy=[&](ID3D12Resource* from,ID3D12Resource* to,DXGI_FORMAT fmt,unsigned pitch) {
+        auto tr=test::Transition(from,U,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        l.list->ResourceBarrier(1,&tr);
+        D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+        src.pResource=from; src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource=to; dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint={fmt,W,H,1,pitch};
+        l.list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        tr=test::Transition(from,D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+        l.list->ResourceBarrier(1,&tr);
+    };
+
     // The independent native-motion source must not read an absent camera.
     // This tests real GPU arbitration, not optical-flow estimation or DLAA quality.
     // Estimated total flow will need its own provenance when that API is added.
@@ -168,17 +180,6 @@ int main() {
         na::motion::gpu::Outputs o{};
         o.xy=output.Get(); o.provenance=prov.Get(); o.width=W; o.height=H;
         REQUIRE(arbiter.Dispatch(l.list.Get(),in,o,0));
-        auto copy=[&](ID3D12Resource* from,ID3D12Resource* to,DXGI_FORMAT fmt,unsigned pitch) {
-            auto tr=test::Transition(from,U,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            l.list->ResourceBarrier(1,&tr);
-            D3D12_TEXTURE_COPY_LOCATION src{},dst{};
-            src.pResource=from; src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst.pResource=to; dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dst.PlacedFootprint.Footprint={fmt,W,H,1,pitch};
-            l.list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-            tr=test::Transition(from,D3D12_RESOURCE_STATE_COPY_SOURCE,U);
-            l.list->ResourceBarrier(1,&tr);
-        };
         copy(output.Get(),rb.Get(),DXGI_FORMAT_R32G32_FLOAT,W*8);
         copy(prov.Get(),prov_rb.Get(),DXGI_FORMAT_R8_UINT,prov_pitch);
         execute(); // test-only GPU wait/readback; never used by live callbacks
@@ -195,6 +196,54 @@ int main() {
         const D3D12_RANGE none{0,0}; rb->Unmap(0,&none); prov_rb->Unmap(0,&none);
         std::printf("camera-absent native motion: %zu mismatched components/provenance in %u pixels\n",errors,W*H);
         CHECK(errors==0);
+    }
+
+    // The same fast camera prediction covers all three patches. The first
+    // has two consistent measurements, the second has them on another depth
+    // surface, and the third has two incompatible measurements on its surface.
+    {
+        std::vector<float> depths(W * H, 0.7f), mask(W * H, 0), valid(W * H, 1), residual(W * H * 2, 0);
+        for (unsigned y : {60u, 160u, 260u}) {
+            for (unsigned x : {112u, 144u}) {
+                const size_t i = y * W + x;
+                residual[2 * i] = y == 260 && x == 144 ? -104.f : -94.f;
+                mask[i] = 1;
+                if (y == 160) depths[i] = 0.3f;
+            }
+        }
+        auto d_tex = upload(depths.data(), 4, DXGI_FORMAT_R32_FLOAT);
+        auto mask_tex = upload(mask.data(), 4, DXGI_FORMAT_R32_FLOAT);
+        auto valid_tex = upload(valid.data(), 4, DXGI_FORMAT_R32_FLOAT);
+        auto r_tex = upload(residual.data(), 8, DXGI_FORMAT_R32G32_FLOAT);
+        na::motion::gpu::Inputs in{};
+        in.tier2_valid_flag = in.tier3_valid_flag = in.image_verified_residuals = true;
+        in.depth = d_tex.Get();
+        for (unsigned i = 0; i < 16; i += 5) in.inv_view_proj_current.m[i] = in.view_proj_previous.m[i] = 1;
+        in.view_proj_previous.m[12] = 2.f * 96 / W;
+        in.tier3_mask = mask_tex.Get();
+        in.tier3_valid = valid_tex.Get();
+        in.tier3_residual = r_tex.Get();
+        na::motion::gpu::Outputs out{};
+        out.xy = output.Get(); out.provenance = prov.Get(); out.width = W; out.height = H;
+        REQUIRE(arbiter.Dispatch(l.list.Get(), in, out, 0));
+        const unsigned pitch = (W + 255u) & ~255u;
+        auto tags = test::CreateBuffer(d.device.Get(), pitch * H, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        copy(output.Get(), rb.Get(), DXGI_FORMAT_R32G32_FLOAT, W * 8);
+        copy(prov.Get(), tags.Get(), DXGI_FORMAT_R8_UINT, pitch);
+        execute();
+        float* xy = nullptr;
+        uint8_t* provenance = nullptr;
+        REQUIRE(SUCCEEDED(rb->Map(0, nullptr, reinterpret_cast<void**>(&xy))));
+        REQUIRE(SUCCEEDED(tags->Map(0, nullptr, reinterpret_cast<void**>(&provenance))));
+        for (unsigned y : {60u, 160u, 260u}) {
+            const unsigned expected = y == 60 ? na::motion::NA_MOTION_ESTIMATED :
+                                      y == 160 ? na::motion::NA_MOTION_CAMERA : na::motion::NA_MOTION_INVALID;
+            CHECK(provenance[y * pitch + 128] == expected);
+            CHECK(std::abs(xy[2 * (y * W + 128)] - (y == 60 ? 2.f : y == 160 ? 96.f : 0.f)) < 0.01f);
+        }
+        const D3D12_RANGE none{0, 0};
+        rb->Unmap(0, &none);
+        tags->Unmap(0, &none);
     }
 
     struct Result { bool collected = false; na::motion::gpu::FitResult fit; double err_fixed = 1e9, err_plain = 0; };

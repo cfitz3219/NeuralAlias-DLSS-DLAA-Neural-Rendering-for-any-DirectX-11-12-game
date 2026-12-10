@@ -49,6 +49,7 @@ cbuffer C : register(b0) {
 #define F_STATS   64u
 #define F_FIX     128u
 #define F_T1EST   256u   // tier 1 is measured total motion (Tier1Source::Estimated), not the game's own vectors
+#define F_LOCAL_SUPPORT 4096u
 #define F_EST     512u   // measured total motion stands behind tier 1 (EstimatedInput)
 #define F_ESTMASK 1024u
 #define F_ESTFOLD 2048u  // sampled output: the measured field is the OUTPUT's size and in its pixels (the flow ran on the folded picture)
@@ -115,6 +116,52 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
     v = float2(ppx - px, ppy - py);
     offscreen = ppx < 0.0 || ppy < 0.0 || ppx >= width || ppy >= height;
     return finite2(v);
+}
+
+// A separate foreground projection can give a held object hundreds of pixels of
+// apparent movement. A featureless pixel cannot refute it on its own. Look for
+// two photo-verified measurements on separated patches of the same depth surface
+// that both refute that projection. Return 1 when they also agree on the
+// observed motion, 2 when only the contradiction is known and 0 otherwise.
+uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
+    motion = 0;
+    const float speed = length(camera);
+    if (speed < max(32.0, 0.025 * min(width, height)) || d == depth_clear) return 0u;
+    const float tolerance = max(1e-6, 0.08 * abs(d - depth_clear));
+    const int2 directions[8] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1)};
+    float2 first = 0;
+    int2 first_step = 0;
+    bool contradicted = false;
+    [loop] for (int level = 0; level < 6; ++level) {
+        int radius = 4 << level;
+        [loop] for (int n = 0; n < 8; ++n) {
+            int2 direction = directions[n];
+            int2 step = radius * direction;
+            if (any(first_step) && dot(step - first_step, step - first_step) < 64) continue;
+            int2 a = int2(p) + step;
+            if (any(a < 0) || any(a >= int2(width, height))) continue;
+            if (t_mask[a] != 1.0 || mask_state(t_rvalid[a]) != 0u) continue;
+            float ad = t_depth[a];
+            if (abs(ad - d) > tolerance || abs(t_depth[int2(p) + step / 2] - d) > tolerance) continue;
+            if (radius > 8 && (abs(t_depth[int2(p) + step / 4] - d) > tolerance ||
+                               abs(t_depth[int2(p) + 3 * step / 4] - d) > tolerance)) continue;
+            float2 r = t_residual[a];
+            if (!finite2(r) || length(r + camera) > 0.25 * speed || length(r) > max_px) continue;
+            float2 ac; bool off;
+            if (!reproject(a.x, a.y, ad, ac, off)) continue;
+            float2 observed = ac + r;
+            if (length(ac - camera) > 0.18 * speed || length(observed) > 0.15 * speed) continue;
+            if (any(first_step)) {
+                contradicted = true;
+                if (length(first - observed) <= max(2.0, 0.10 * length(first))) {
+                    motion = (first + observed) * 0.5;
+                    return 1u;
+                }
+            } else { first = observed; first_step = step; }
+        }
+    }
+    return contradicted ? 2u : 0u;
 }
 
 [numthreads(8, 8, 1)]
@@ -217,6 +264,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+    [branch] if (!have_res && (flags & F_LOCAL_SUPPORT)) {
+        float2 supported;
+        uint evidence = supported_motion(p, t_depth[p], c, supported);
+        if (evidence != 0u) {
+            // Two measurements can both disprove the camera without agreeing
+            // about a replacement. Leave that pixel unknown in that case.
+            u_xy[q] = evidence == 1u ? supported : float2(0, 0);
+            u_prov[q] = evidence == 1u ? PROV_ESTIMATED : PROV_INVALID;
+            stat(evidence == 1u ? 8u : 6u);
+            return;
+        }
+    }
     o = c + r;
     prov = have_res ? PROV_CAMERA_RESIDUAL : PROV_CAMERA;
     if (filtered) prov |= PROV_F_FILTERED;
@@ -419,6 +478,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
+    if (residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals) flags |= 4096u;
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
     if (use1 && in.tier1_source == Tier1Source::Estimated) flags |= 256u; // label and counter only

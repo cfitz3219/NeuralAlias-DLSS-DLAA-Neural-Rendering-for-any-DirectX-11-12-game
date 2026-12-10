@@ -460,6 +460,7 @@ int main(int argc, char** argv)
         } else {
             if (ticket.pair && tier.residual) {
                 in.tier3_valid_flag = true;
+                in.image_verified_residuals = true;
                 in.tier3_residual = tier.residual;
                 in.tier3_valid = tier.valid;
                 in.tier3_mask = tier.mask;

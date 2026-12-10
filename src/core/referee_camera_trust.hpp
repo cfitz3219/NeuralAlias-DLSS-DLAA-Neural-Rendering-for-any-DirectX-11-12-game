@@ -3,10 +3,10 @@
 //
 // A camera found in a game's data is a bonus, never a dependency: its matrix can be a real perspective
 // camera and still not be the one the picture on screen was drawn with (another lens, another pass, a
-// matrix updated at another rate). Cort's WWII run of 2026-12-09: the found camera predicted about half
-// of the motion the two pictures showed, everywhere. Optical flow corrected it wherever the picture had
-// detail (about two thirds of the screen), and everywhere else, the whole first-person weapon included,
-// DLSS, Frame Generation and Neural Rendering were handed the camera's wrong vector beside the right ones.
+// matrix updated at another rate). In the WWII turning capture the recorded camera could lead
+// or lag the measured displacement as the turn speed changed. A separate foreground projection
+// can also disagree when the camera predicts the background well.
+//
 //
 // The rule: every pair of pictures measured against the camera says, per pixel, "the camera was right
 // here" (the measured motion differs from the camera's by less than the snap) or "the camera had to be

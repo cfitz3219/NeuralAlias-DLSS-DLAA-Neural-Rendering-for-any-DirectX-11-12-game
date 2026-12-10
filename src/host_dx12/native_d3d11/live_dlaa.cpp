@@ -1170,6 +1170,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         } else {
             if (tier.residual) {
                 in.tier3_valid_flag = true;
+                in.image_verified_residuals = true;
                 in.tier3_residual = tier.residual; in.tier3_valid = tier.valid; in.tier3_mask = tier.mask;
             }
             in.fix = tier.fix;

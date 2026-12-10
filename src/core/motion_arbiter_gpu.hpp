@@ -41,6 +41,8 @@ struct Inputs {
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* tier3_residual = nullptr;
     ID3D12Resource* tier3_mask = nullptr;
+    // Set only for a residual mask verified against both input pictures.
+    bool image_verified_residuals = false;
     ID3D12Resource* tier3_valid = nullptr;
     // Same meaning as the CPU structs; `valid` flags decide which tiers run.
     bool tier1_valid_flag = false;
