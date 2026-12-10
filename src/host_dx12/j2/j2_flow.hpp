@@ -123,6 +123,7 @@ struct Ticket {
     bool pair = false;      // the engine was given this pair; Submit makes the queue wait for it
     bool consumed = false;  // RecordFusion recorded tier-3 inputs from it, or TakeGrid handed the vectors on
     bool taken = false;     // TakeGrid: measured motion reads the vectors itself (no fusion counters for this frame)
+    bool timed = false;     // TakeGrid was given the reading list: the pre list's start to that point is timed
     ID3D12CommandList* pre = nullptr;
     uint64_t ready_value = 0, flow_value = 0;
     uint32_t cur = 0, prev = 0, grid = 0, pre_slot = 0, slot = 0;
@@ -165,7 +166,15 @@ bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* de
 bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold = {});
 
 struct GridView { ID3D12Resource* grid = nullptr; uint32_t block = 0; float scale = 1.f; };
-bool TakeGrid(Ticket& t, GridView* out);
+// With `timed_on` (the list that reads the grid), the time from this pair's pre list to that point is
+// measured on the graphics queue (encode, the engine, the queue's wait for it): Stats::ms_last.
+bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on = nullptr);
+
+// The Referee's engine choice (core/referee_flow_ladder.hpp) holding NVIDIA's engine back: Prepare makes no
+// ticket, Usable says no and Warm builds nothing while held; the AMD search measures. Not a failure: the
+// engine and its set stay, and releasing it lets it measure again from the next pair.
+void SetHeld(bool held, const char* why);
+bool Held();
 
 // Forwards `batch` (game lists, then t.pre right before J2's list at `ours`, then the
 // rest). With a consumed pair: [0, ours) / Signal(ready) / Wait(flow_done) / [ours, n).
@@ -196,7 +205,7 @@ struct Stats {
     uint64_t px_accepted = 0, px_invalid = 0, px_small = 0, px_cost = 0, px_offscreen = 0, px_image = 0; // px_image includes flat pixels
     uint64_t px_flicker = 0;      // passed every check but has no agreeing residual from the previous pair yet (jitter flicker)
     float mean_cost = 0;          // over pixels that reached the cost check
-    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the end of fusion
+    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the end of fusion (or to the reading point, TakeGrid with a list)
     char reason[160] = {};
 };
 Stats GetStats();

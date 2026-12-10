@@ -139,7 +139,7 @@ int main(int argc,char** argv){
     // and registering HUD later must not silently remove that provider either.
     auto first_witness=std::make_shared<TextureWitness>();first_witness->unregister=true;
     na::observe::SetTextureOperationHook(first_witness);
-    if(measured_flow){na::settings::Get().j2_camera.store(0);na::j2::flow::SetEnabled(true);}
+    if(measured_flow){na::settings::Get().j2_camera.store(0);na::settings::Get().flow_engine_ladder.store(0);na::j2::flow::SetEnabled(true);}
     na::scale::ConfigureAutomaticScene(true,unified);
     if(unified)na::settings::Get().j2_fold_mode.store(1);
     auto witness=std::make_shared<TextureWitness>();

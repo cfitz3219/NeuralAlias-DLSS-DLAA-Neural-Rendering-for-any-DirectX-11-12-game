@@ -3075,6 +3075,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // The model-change case needs the same cold-start order as a game.
     // Inline setup can hit its watchdog before the model is ever requested.
     na::first_setup::InlineForTests().store(!first_setup && !fg_model_case);
+    na::settings::Get().flow_engine_ladder.store(0); // each engine is proven by itself here (variant flow/engine-ladder)
     const bool fg_recovery = !std::strcmp(arg1, "--fg-hud-recovery");
     const bool fg_x2 = fg_recovery || fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;

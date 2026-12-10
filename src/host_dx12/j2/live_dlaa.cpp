@@ -5,6 +5,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/flow_pairs.hpp"
+#include "host_dx12/diag/flow_ladder.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -5616,7 +5617,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     nvidia_fold.pick_x == fold_pick.x && nvidia_fold.pick_y == fold_pick.y && frame.raster_confirmed &&
                     flow_ticket && flow_ticket->pair) {
                     na::j2::flow::GridView nv;
-                    if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) {
+                    if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) {
                         fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
                         g_folded_nvidia_pairs.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -5638,12 +5639,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const bool level_blocks = !levels_nvidia && (frame.block_x != 1 || frame.block_y != 1); // a level is measured by the AMD search
             if (!folded_flow && frame.raster_confirmed && !level_blocks && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
-                if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
+                if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
             if ((measured || frame.raster_confirmed) && !folded_flow) { // report the engine used by the shared fit or the measured field
                 const char* why = frame.engine_grid ? "" :
                     fsr ? "FSR selects AMD optical flow" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                    na::j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
                     color_msaa ? "the scene colour is multisampled" :
                     windowed ? "the scene is drawn into a corner" :
@@ -5662,6 +5664,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             na::flow_pairs::Frame("dx12");
+            na::flow_ladder::Frame(true);
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             if(measured){

@@ -303,6 +303,7 @@ struct Outstanding {
 
 struct State {
     std::mutex m;
+    std::atomic<bool> held{false}; // the Referee's engine choice holds NVIDIA's engine back (SetHeld)
     std::atomic<bool> enabled{false}, allow_split{true}; // split on: Anno always has a later list reading the scene in the same batch
     Engine* engine = nullptr;
     NvofEngine nvof;
@@ -337,6 +338,7 @@ struct State {
     double ts_freq = 0;
     uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
     bool slot_has_ts[kSlots] = {};
+    bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
     // Size-dependent set (epoch).
     uint32_t epoch = 0;
     bool built = false;
@@ -771,11 +773,13 @@ void read_back()
     const uint64_t done = g.j2_fence->GetCompletedValue();
     for (uint32_t s = 0; s < kSlots; ++s) {
         if (!g.slot_j2[s] || done < g.slot_j2[s]) continue;
-        uint32_t c[kCounters];
-        std::memcpy(c, g.readback_ptr + s * (kCounters * 4 + 16), sizeof c);
-        g.stats.px_accepted = c[0]; g.stats.px_invalid = c[1]; g.stats.px_small = c[2];
-        g.stats.px_cost = c[3]; g.stats.px_offscreen = c[4]; g.stats.px_image = c[5]; g.stats.px_flicker = c[6];
-        g.stats.mean_cost = c[9] ? static_cast<float>(c[8]) / static_cast<float>(c[9]) : 0.f;
+        if (g.slot_counts[s]) {
+            uint32_t c[kCounters];
+            std::memcpy(c, g.readback_ptr + s * (kCounters * 4 + 16), sizeof c);
+            g.stats.px_accepted = c[0]; g.stats.px_invalid = c[1]; g.stats.px_small = c[2];
+            g.stats.px_cost = c[3]; g.stats.px_offscreen = c[4]; g.stats.px_image = c[5]; g.stats.px_flicker = c[6];
+            g.stats.mean_cost = c[9] ? static_cast<float>(c[8]) / static_cast<float>(c[9]) : 0.f;
+        }
         if (g.slot_has_ts[s] && g.ts_freq > 0) {
             uint64_t ts[2];
             std::memcpy(ts, g.readback_ptr + s * (kCounters * 4 + 16) + kCounters * 4, sizeof ts);
@@ -787,6 +791,7 @@ void read_back()
         }
         g.slot_j2[s] = 0;
         g.slot_has_ts[s] = false;
+        g.slot_counts[s] = false;
     }
 }
 
@@ -824,6 +829,16 @@ void SetEnabled(bool on)
     g.hint_frame = 0;
 }
 bool Enabled() { return g.enabled.load(); }
+void SetHeld(bool held, const char* why)
+{
+    g.held.store(held);
+    std::lock_guard<std::mutex> lock(g.m);
+    g.last_committed = -1; // a pair never spans a held stretch
+    g.hint_frame = 0;
+    if (held) { g.stats.active = 0; set_reason(why && why[0] ? why : "Held back: AMD's search measures."); }
+    else if (!g.latched) set_reason("Released: NVIDIA's engine measures from the next pair.");
+}
+bool Held() { return g.held.load(); }
 void SetAllowSplit(bool on) { g.allow_split.store(on); }
 bool AllowSplit() { return g.allow_split.load(); }
 
@@ -839,7 +854,7 @@ bool set_differs(uint32_t w, uint32_t h, DXGI_FORMAT f, Fold fold)
 
 bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
-    if (!g.enabled.load() || !device || !queue || !width || !height) return true;
+    if (!g.enabled.load() || g.held.load() || !device || !queue || !width || !height) return true;
     if (g_warming.load(std::memory_order_acquire)) return false;
     {
         std::lock_guard<std::mutex> lock(g.m);
@@ -879,7 +894,7 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
 
 bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
-    if (!g.enabled.load() || g_warming.load(std::memory_order_acquire)) return false;
+    if (!g.enabled.load() || g.held.load() || g_warming.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g.m);
     return g.available_known && g.available && !g.latched && g.built && !set_differs(width, height, format, fold);
 }
@@ -892,6 +907,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     std::lock_guard<std::mutex> lock(g.m);
     read_back();
     if (g.latched) { g.stats.active = 0; return t; }
+    if (g.held.load()) { g.stats.active = 0; g.last_committed = -1; return t; } // the reason was set by SetHeld
     if (!ensure_engine(device, queue)) { g.stats.active = 0; return t; }
     D3D12_RESOURCE_DESC cd = src.color->GetDesc();
     if (cd.SampleDesc.Count > 1) {
@@ -1207,7 +1223,7 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     return true;
 }
 
-bool TakeGrid(Ticket& t, GridView* out)
+bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on)
 {
     if (!t.valid || !t.pair || !out) return false;
     std::lock_guard<std::mutex> lock(g.m);
@@ -1215,6 +1231,13 @@ bool TakeGrid(Ticket& t, GridView* out)
     out->grid = g.grids[t.grid].tex.Get();
     out->block = g.grid_n * g.ds;
     out->scale = static_cast<float>(g.ds);
+    if (timed_on && g.timestamps && g.readback) { // the pre list wrote this slot's start (a pair)
+        const uint32_t slot = t.slot % kSlots;
+        timed_on->EndQuery(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+        timed_on->ResolveQueryData(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, g.readback.Get(),
+                                   static_cast<uint64_t>(slot) * (kCounters * 4 + 16) + kCounters * 4);
+        t.timed = true;
+    }
     t.consumed = t.taken = true;
     ++g.stats.taken;
     return true;
@@ -1278,6 +1301,11 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
             g.img[t.prev].last_j2 = value;
             g.slot_j2[t.slot] = value;
             g.slot_has_ts[t.slot] = g.timestamps != nullptr;
+            g.slot_counts[t.slot] = true;
+        } else if (t.timed) {
+            g.slot_j2[t.slot] = value; // its timing is read back once the reading list has finished
+            g.slot_has_ts[t.slot] = true;
+            g.slot_counts[t.slot] = false;
         }
     }
     t = Ticket{};

@@ -9,6 +9,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/flow_pairs.hpp"
+#include "host_dx12/diag/flow_ladder.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
@@ -1116,7 +1117,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                     fs.fold = nf;
                     nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
                     j2::flow::GridView nv;
-                    if (folded_flow && nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv)) {
+                    if (folded_flow && nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) {
                         fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
                         folded_nvidia_frames.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -1139,6 +1140,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!folded_flow && ff.raster_confirmed) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                 nvidia_flow.ticket.valid ? "NVIDIA's engine is measuring the level's small picture" :
                 (!levels_nvidia && (ff.block_x != 1 || ff.block_y != 1)) ? "the picture is shaded in blocks: a level is measured by the AMD search" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
@@ -1155,7 +1157,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                     na::eventlog::Emit("first_setup", "NVIDIA optical flow set-up took %llu ms on the game's thread at frame %llu",
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
                 j2::flow::GridView nv;
-                if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv)) { ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
+                if (nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) { ff.engine_grid = nv.grid; ff.engine_block = nv.block; ff.engine_scale = nv.scale; }
                 else nvidia_why = !nvidia_flow.ticket.valid ? "NVIDIA's engine is not available or was switched off after a failure" : "NVIDIA's engine has no pair for this picture yet";
             }
             static const char* last_why = nullptr;
@@ -1170,6 +1172,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
         na::flow_pairs::Frame("dx11");
+        na::flow_ladder::Frame(false);
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
         screen_model = folded_flow ? nullptr : tier.screen_model; // a folded model is in folded pixels: nothing learned
         if (measured) {

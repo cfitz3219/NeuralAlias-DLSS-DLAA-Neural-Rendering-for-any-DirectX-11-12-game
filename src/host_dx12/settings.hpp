@@ -194,6 +194,11 @@ struct Settings {
     // the whole picture. Cort's WWII walking capture of 2026-12-10 replayed on the RTX card: the AMD search
     // on the folded picture left no pixel without motion, NVIDIA's at a level left 10 to 34 % without.
     std::atomic<uint32_t> flow_nvidia_on_levels{0};
+    // VARIANT: flow/engine-ladder
+    // 1 (default): the Referee decides once per game install which optical flow engine measures (Cort
+    // 2026-12-10 2:39 PM PT; core/referee_flow_ladder.hpp, diag/flow_ladder.hpp). 0: NVIDIA's engine wherever
+    // it can run, as before (the fixtures, which prove each engine by itself, set 0).
+    std::atomic<uint32_t> flow_engine_ladder{1};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
