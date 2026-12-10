@@ -32,6 +32,7 @@ constexpr uint32_t kInputs = 5;  // encoded images: current, previous, and those
 constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read by frames in flight
 constexpr uint32_t kSlots = 8;   // >= J2's ring (6): descriptor blocks and read-back slots
 constexpr uint32_t kPre = 8;     // pre-list allocators
+constexpr uint32_t kSets = 3;    // working sets: DLAA's whole picture, Quality's and Performance's small pictures
 constexpr uint32_t kCounters = 10; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, (unused), cost_sum, cost_n
 constexpr uint32_t kCostMax = 160;     // engine cost above this rejects the block (tuning target, reported as mean_cost)
 // Residuals below 1 px are not trusted. Anno run (d927268, 3440x1440, engine at half
@@ -301,52 +302,20 @@ struct Outstanding {
     ULONGLONG started = 0; // 0 until `ready` was observed complete
 };
 
-struct State {
-    std::mutex m;
-    std::atomic<bool> held{false}; // the Referee's engine choice holds NVIDIA's engine back (SetHeld)
-    std::atomic<bool> enabled{false}, allow_split{true}; // split on: Anno always has a later list reading the scene in the same batch
-    Engine* engine = nullptr;
-    NvofEngine nvof;
-    bool latched = false, available_known = false, available = false;
-    char reason[160] = "Off.";
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12Fence> ready, done; // ready: pre lists finished; done: engine finished
-    uint64_t ready_next = 1, done_next = 1;
-    // Registration: the engine takes each image in on its own queue and signals `reg` when it has.
-    // Until then the game's queue must not touch the image, and the set must not be released.
-    ComPtr<ID3D12Fence> reg;
-    uint64_t reg_next = 1, reg_value = 0;
-    ULONGLONG reg_started = 0;
-    // Tickets handed out by Prepare and not yet Committed or Abandoned. Between Submit and Committed
-    // the list that reads the set is already recorded, perhaps not yet run, and no fence value says so
-    // yet: the set is in use for as long as a ticket is open.
-    uint32_t open_tickets = 0;
-    ComPtr<ID3D12Fence> j2_fence;
-    // Programs.
-    bool programs = false;
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso_encode, pso_accept;
-    ComPtr<ID3D12DescriptorHeap> heap;
-    UINT stride = 0;
-    ComPtr<ID3D12Resource> dummy_uint; // R8_UINT 1x1 (no cost)
-    na::nvof::FlowExpand expand;
-    na::motion::gpu::Arbiter derive; // its own descriptor heap: never shares J2's arbiter slots
-    ComPtr<ID3D12Resource> counters, zero, readback; // raw UAV buffer, zero source, read-back (mapped)
-    uint8_t* readback_ptr = nullptr;
-    ComPtr<ID3D12QueryHeap> timestamps;
-    double ts_freq = 0;
-    uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
-    bool slot_has_ts[kSlots] = {};
-    bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
-    // Size-dependent set (epoch).
+// One working set: the engine session and everything sized for one picture (DLAA's whole picture, or a
+// level's small picture). A ticket names its set; a set is released only once every use of it retired.
+struct Set {
+    Engine* engine = nullptr;        // its engine session (made at build)
     uint32_t epoch = 0;
     bool built = false;
+    bool building = false;           // being made beside the game (its lock is not held): nobody else touches it
     uint32_t w = 0, h = 0, ew = 0, eh = 0, grid_n = 4, perf = 5, ds = 2; // w, h: the measured picture (a level's small one when folded)
     uint32_t cw = 0, ch = 0;         // the whole picture copied in (w, h unless folded)
     Fold fold;                       // the level this set measures (none: the whole picture)
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    bool cost = false;
     ComPtr<ID3D12Resource> color_copy;                          // COPY_DEST at rest
+    // Fusion only (a whole-picture set; a level's set hands its grid to the search and has none of these).
     ComPtr<ID3D12Resource> raw, expand_valid, residual, valid, mask; // NON_PIXEL_SHADER_RESOURCE at rest
     ComPtr<ID3D12Resource> hist[2];  // RGBA16F temporal history (ping-pong per consumed pair), NPSR at rest
     uint32_t hist_read = 0;          // index read by the next fusion; the other one is written
@@ -360,6 +329,57 @@ struct State {
     // committed (0: none). The next pair may use hints only when its previous image is it.
     uint64_t hint_frame = 0;
     uint32_t hint_generation = 0;
+    // Registration: the engine takes each image in on its own queue and signals `reg` when it has.
+    // Until then the game's queue must not touch the image, and the set must not be released.
+    ComPtr<ID3D12Fence> reg;
+    uint64_t reg_next = 1, reg_value = 0;
+    ULONGLONG reg_started = 0;
+    // Tickets handed out by Prepare and not yet Committed or Abandoned. Between Submit and Committed
+    // the list that reads the set is already recorded, perhaps not yet run, and no fence value says so
+    // yet: the set is in use for as long as a ticket is open.
+    uint32_t open_tickets = 0;
+    uint64_t used = 0;               // order of its last ticket (the least recently used idle set makes room)
+};
+
+struct State {
+    std::mutex m;
+    std::atomic<bool> held{false}; // the Referee's engine choice holds NVIDIA's engine back (SetHeld)
+    std::atomic<bool> enabled{false}, allow_split{true}; // split on: Anno always has a later list reading the scene in the same batch
+    Engine* engine = nullptr;
+    NvofEngine nvof;
+    bool latched = false, available_known = false, available = false;
+    char reason[160] = "Off.";
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> ready, done; // ready: pre lists finished; done: engine finished
+    uint64_t ready_next = 1, done_next = 1;
+    ComPtr<ID3D12Fence> j2_fence;
+    // Programs.
+    bool programs = false;
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> pso_encode, pso_accept;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    UINT stride = 0;
+    ComPtr<ID3D12Resource> dummy_uint; // R8_UINT 1x1 (no cost)
+    ComPtr<ID3D12Resource> dummy_rg, dummy_r, dummy_hist, dummy_enc; // 1x1 placeholders for a table's unused views
+    na::nvof::FlowExpand expand;
+    na::motion::gpu::Arbiter derive; // its own descriptor heap: never shares J2's arbiter slots
+    ComPtr<ID3D12Resource> counters, zero, readback; // raw UAV buffer, zero source, read-back (mapped)
+    uint8_t* readback_ptr = nullptr;
+    ComPtr<ID3D12QueryHeap> timestamps;
+    double ts_freq = 0;
+    uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
+    bool slot_has_ts[kSlots] = {};
+    bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
+    // Size-dependent working sets (Cort 2026-12-10, "Two working sets, no hitch"): one for DLAA's whole
+    // picture and one for each level's small picture, each with its own engine session, so a change of mode
+    // finds its set ready instead of tearing one down and making it again on the game's frames.
+    Set sets[kSets];
+    NvofEngine nvof_more[kSets - 1]; // the other sets' engine sessions (NVIDIA's engine, one session each)
+    Engine* test_more[kSets - 1] = {}; // a test's engine sessions for the other sets
+    uint32_t live = 0;               // the set the last ticket came from (its numbers are the ones shown)
+    uint32_t epoch_next = 1;         // every set made gets an epoch no other set had
+    uint64_t use_next = 1;
     Pre pre[kPre];
     uint32_t pre_next = 0;
     // Watchdog.
@@ -512,7 +532,12 @@ bool build_programs()
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap)))) return false;
     g.stride = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    if (!texture(1, 1, DXGI_FORMAT_R8_UINT, false, NPSR, g.dummy_uint)) return false;
+    if (!texture(1, 1, DXGI_FORMAT_R8_UINT, false, NPSR, g.dummy_uint) ||
+        !texture(1, 1, DXGI_FORMAT_R32G32_FLOAT, false, NPSR, g.dummy_rg) ||
+        !texture(1, 1, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.dummy_r) ||
+        !texture(1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, g.dummy_hist) ||
+        !texture(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, true, kCommon, g.dummy_enc))
+        return false;
     if (!g.expand.Init(g.device.Get(), kSlots) || !g.derive.Init(g.device.Get(), kSlots, na::motion::gpu::Arbiter::Passes::DeriveResidual)) return false;
     if (!buffer(kSlots * kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, true, UAVS, g.counters) ||
         !buffer(kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, false, kCommon, g.zero) ||
@@ -576,59 +601,116 @@ void uav_raw(uint32_t slot, uint32_t table, uint32_t i)
     d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     g.device->CreateUnorderedAccessView(g.counters.Get(), nullptr, &d, cpu_desc(slot, table, i));
 }
-// Fills every descriptor of a table (unused ones get valid placeholder views).
+// Fills every descriptor of a table with valid placeholder views (the pass then sets the ones it reads).
 void table_defaults(uint32_t slot, uint32_t table)
 {
     for (uint32_t i = 0; i < 8; ++i) {
         const bool is_uint = i == 4;
-        srv(slot, table, i, is_uint ? g.dummy_uint.Get() : i == 7 ? g.hist[0].Get() : g.raw.Get(),
+        srv(slot, table, i, is_uint ? g.dummy_uint.Get() : i == 7 ? g.dummy_hist.Get() : g.dummy_rg.Get(),
             is_uint ? DXGI_FORMAT_R8_UINT : i == 7 ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R32G32_FLOAT);
     }
-    uav_tex(slot, table, kUav + 0, g.img[0].tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    uav_tex(slot, table, kUav + 1, g.mask.Get(), DXGI_FORMAT_R32_FLOAT);
+    uav_tex(slot, table, kUav + 0, g.dummy_enc.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
+    uav_tex(slot, table, kUav + 1, g.dummy_r.Get(), DXGI_FORMAT_R32_FLOAT);
     uav_raw(slot, table, kUav + 2);
-    uav_tex(slot, table, kUav + 3, g.hist[1].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+    uav_tex(slot, table, kUav + 3, g.dummy_hist.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
 }
 
-// True when every GPU use of the size-dependent set has finished.
-bool set_idle()
+// The engine session a set uses: the first set uses the engine (a test's when one was given); the others
+// each have a session of NVIDIA's engine of their own. A test engine is one session: one set only.
+Engine* engine_of(uint32_t i)
+{
+    if (i == 0) return g.engine;
+    if (g.test_more[i - 1]) return g.test_more[i - 1];
+    return g.engine == &g.nvof ? &g.nvof_more[i - 1] : nullptr;
+}
+
+bool set_matches(const Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
+{
+    const na::settings::Settings& st = na::settings::Get();
+    return s.built && !s.building && s.cw == cw && s.ch == ch && s.format == f && s.fold == fold &&
+           s.grid_n == st.motion_grid.load() && s.perf == st.motion_perf.load() && s.ds == st.motion_downscale.load();
+}
+int find_set(uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
+{
+    for (uint32_t i = 0; i < kSets; ++i)
+        if (set_matches(g.sets[i], cw, ch, f, fold)) return static_cast<int>(i);
+    return -1;
+}
+bool set_building(uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
+{
+    for (const Set& s : g.sets)
+        if (s.building && s.cw == cw && s.ch == ch && s.format == f && s.fold == fold) return true;
+    return false;
+}
+
+// True when every GPU use of the set has finished.
+bool set_idle(const Set& s)
 {
     const uint64_t of_done = g.done ? g.done->GetCompletedValue() : 0;
     const uint64_t j2_done = g.j2_fence ? g.j2_fence->GetCompletedValue() : UINT64_MAX;
     const uint64_t rd_done = g.ready ? g.ready->GetCompletedValue() : 0;
-    if (g.open_tickets) return false;
-    if (g.reg && g.reg->GetCompletedValue() < g.reg_value) return false; // the engine is still taking the images in
-    for (const Image& im : g.img)
+    if (s.open_tickets) return false;
+    if (s.reg && s.reg->GetCompletedValue() < s.reg_value) return false; // the engine is still taking the images in
+    for (const Image& im : s.img)
         if (of_done < im.last_of || j2_done < im.last_j2) return false;
-    for (const Grid& gr : g.grids)
+    for (const Grid& gr : s.grids)
         if (of_done < gr.last_of || j2_done < gr.last_j2) return false;
     for (const Pre& p : g.pre)
         if (rd_done < p.ready) return false;
     return true;
 }
-// Unregisters and releases the size-dependent set; the engine is destroyed last
+// Unregisters and releases a set; its engine session is destroyed last
 // (A36 teardown rule). Only called when set_idle() or the device is gone.
-void release_set()
+void release_set(Set& s)
 {
-    if (g.built) {
-        for (Image& im : g.img) if (im.handle) { g.engine->Unregister(im.handle); im.handle = nullptr; }
-        for (Grid& gr : g.grids) {
-            if (gr.handle) { g.engine->Unregister(gr.handle); gr.handle = nullptr; }
-            if (gr.cost_handle) { g.engine->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
+    if (s.built && s.engine) {
+        for (Image& im : s.img) if (im.handle) { s.engine->Unregister(im.handle); im.handle = nullptr; }
+        for (Grid& gr : s.grids) {
+            if (gr.handle) { s.engine->Unregister(gr.handle); gr.handle = nullptr; }
+            if (gr.cost_handle) { s.engine->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
         }
     }
-    for (Image& im : g.img) im = Image{};
-    for (Grid& gr : g.grids) gr = Grid{};
-    g.color_copy.Reset(); g.raw.Reset(); g.expand_valid.Reset(); g.residual.Reset(); g.valid.Reset(); g.mask.Reset();
-    g.hist[0].Reset(); g.hist[1].Reset(); g.hist_frame = 0; g.hist_read = 0;
-    if (g.built && g.engine->Outstanding() == 0) g.engine->Shutdown();
-    g.built = false;
-    g.last_committed = -1;
-    g.hint_frame = 0;
-    ++g.epoch;
+    for (Image& im : s.img) im = Image{};
+    for (Grid& gr : s.grids) gr = Grid{};
+    s.color_copy.Reset(); s.raw.Reset(); s.expand_valid.Reset(); s.residual.Reset(); s.valid.Reset(); s.mask.Reset();
+    s.hist[0].Reset(); s.hist[1].Reset(); s.hist_frame = 0; s.hist_read = 0;
+    if (s.built && s.engine && s.engine->Outstanding() == 0) s.engine->Shutdown();
+    s.built = false;
+    s.cw = s.ch = s.w = s.h = 0;
+    s.last_committed = -1;
+    s.hint_frame = 0;
+    s.open_tickets = 0;
+    s.epoch = g.epoch_next++;
+}
+// A free slot for a new set: one never made, else the least recently used idle one (released here).
+// -1: none (every set is in use; `busy` says a set will be free once its work retired).
+int slot_for_new(bool* busy)
+{
+    int pick = -1;
+    for (uint32_t i = 0; i < kSets; ++i) {
+        const Set& s = g.sets[i];
+        if (!engine_of(i) || s.building) continue;
+        if (!s.built) return static_cast<int>(i);
+        if (!set_idle(s)) { if (busy) *busy = true; continue; }
+        if (pick < 0 || s.used < g.sets[pick].used) pick = static_cast<int>(i);
+    }
+    if (pick >= 0) release_set(g.sets[pick]);
+    return pick;
+}
+// The live set's numbers are the ones shown.
+void show_set(uint32_t i)
+{
+    const Set& s = g.sets[i];
+    g.live = i;
+    g.stats.cost = s.cost && s.engine && s.engine->CostEnabled() ? 1u : 0u;
+    g.stats.width = s.w; g.stats.height = s.h; g.stats.engine_w = s.ew; g.stats.engine_h = s.eh;
+    g.stats.grid = s.grid_n; g.stats.perf = s.perf; g.stats.downscale = s.ds;
 }
 
-bool build_set(uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
+// Makes a set in slot `s` (its engine already chosen). Touches nothing but the set, so it runs beside the
+// game without the module's lock while the set is marked `building`. False: `err` says why (the caller
+// latches and releases under the lock).
+bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char* err, size_t cap)
 {
     // The measured picture: a level's small one when folded, else the whole one.
     const uint32_t w = (cw + fold.x - 1) / fold.x, h = (ch + fold.y - 1) / fold.y;
@@ -638,65 +720,67 @@ bool build_set(uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
     if (perf != 5 && perf != 10 && perf != 20) perf = 5;
     if (ds != 1 && ds != 2 && ds != 4) ds = 2;
     const uint32_t ew = (w + ds - 1) / ds, eh = (h + ds - 1) / ds;
+    Engine* e = s.engine;
     bool cost = true;
-    if (!g.engine->Init(g.device.Get(), ew, eh, grid, perf, true)) {
+    if (!e->Init(g.device.Get(), ew, eh, grid, perf, true)) {
         cost = false;
-        if (!g.engine->Init(g.device.Get(), ew, eh, grid, perf, false)) {
-            char b[160];
-            std::snprintf(b, sizeof b, "Moving-object motion could not start the optical-flow engine: %.90s", g.engine->LastError());
-            latch(b);
+        if (!e->Init(g.device.Get(), ew, eh, grid, perf, false)) {
+            std::snprintf(err, cap, "Moving-object motion could not start the optical-flow engine: %.90s", e->LastError());
             return false;
         }
     }
-    g.built = true;
-    bool ok = texture(cw, ch, f, false, D3D12_RESOURCE_STATE_COPY_DEST, g.color_copy) &&
-              texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, g.raw) &&
-              texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.expand_valid) &&
-              texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, g.residual) &&
-              texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.valid) &&
-              texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.mask) &&
-              texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, g.hist[0]) &&
-              texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, g.hist[1]);
-    for (Image& im : g.img) ok = ok && texture(ew, eh, DXGI_FORMAT_B8G8R8A8_UNORM, true, kCommon, im.tex);
-    for (Grid& gr : g.grids) {
-        ok = ok && texture(g.engine->OutWidth(), g.engine->OutHeight(), DXGI_FORMAT_R16G16_SINT, false, kCommon, gr.tex);
-        if (cost) ok = ok && texture(g.engine->OutWidth(), g.engine->OutHeight(), DXGI_FORMAT_R8_UINT, false, kCommon, gr.cost);
+    s.built = true;
+    if (!s.reg && FAILED(g.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.reg)))) {
+        std::snprintf(err, cap, "Moving-object motion could not create its fences.");
+        return false;
     }
-    if (!ok) { latch("Moving-object motion could not allocate its textures."); release_set(); return false; }
-    // Registration on a fence of its own. The engine waits on a value that has passed already and
+    bool ok = texture(cw, ch, f, false, D3D12_RESOURCE_STATE_COPY_DEST, s.color_copy);
+    if (!fold.On()) // fusion is whole-picture: a level's set only hands its grid on
+        ok = ok && texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, s.raw) &&
+             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.expand_valid) &&
+             texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, s.residual) &&
+             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.valid) &&
+             texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, s.mask) &&
+             texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, s.hist[0]) &&
+             texture(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, NPSR, s.hist[1]);
+    for (Image& im : s.img) ok = ok && texture(ew, eh, DXGI_FORMAT_B8G8R8A8_UNORM, true, kCommon, im.tex);
+    for (Grid& gr : s.grids) {
+        ok = ok && texture(e->OutWidth(), e->OutHeight(), DXGI_FORMAT_R16G16_SINT, false, kCommon, gr.tex);
+        if (cost) ok = ok && texture(e->OutWidth(), e->OutHeight(), DXGI_FORMAT_R8_UINT, false, kCommon, gr.cost);
+    }
+    if (!ok) { std::snprintf(err, cap, "Moving-object motion could not allocate its textures."); return false; }
+    // Registration on the set's own fence. The engine waits on a value that has passed already and
     // signals a new, rising value for each image once it has taken it in; Prepare uses the set only
     // after the last of them. (Until 2026-12-02 both values were one value of `ready`: nothing told
     // when the engine had finished, the first frames could change an image the engine was still
     // taking in, and a late signal could set `ready` back.)
-    const uint64_t hv = g.reg_next++;
-    g.reg->Signal(hv);
+    const uint64_t hv = s.reg_next++;
+    s.reg->Signal(hv);
     uint64_t last = hv;
     const auto took = [&](bool registered, uint64_t value) { if (registered) last = value; return registered; };
-    for (Image& im : g.img) { const uint64_t v = g.reg_next++; ok = ok && took(g.engine->RegisterInput(im.tex.Get(), g.reg.Get(), hv, v, &im.handle), v); }
-    for (Grid& gr : g.grids) {
-        { const uint64_t v = g.reg_next++; ok = ok && took(g.engine->RegisterOutput(gr.tex.Get(), g.reg.Get(), hv, v, &gr.handle), v); }
+    for (Image& im : s.img) { const uint64_t v = s.reg_next++; ok = ok && took(e->RegisterInput(im.tex.Get(), s.reg.Get(), hv, v, &im.handle), v); }
+    for (Grid& gr : s.grids) {
+        { const uint64_t v = s.reg_next++; ok = ok && took(e->RegisterOutput(gr.tex.Get(), s.reg.Get(), hv, v, &gr.handle), v); }
         if (ok && cost) {
-            const uint64_t v = g.reg_next++;
-            if (!took(g.engine->RegisterCost(gr.cost.Get(), g.reg.Get(), hv, v, &gr.cost_handle), v)) {
+            const uint64_t v = s.reg_next++;
+            if (!took(e->RegisterCost(gr.cost.Get(), s.reg.Get(), hv, v, &gr.cost_handle), v)) {
                 gr.cost_handle = nullptr; // the engine refused the cost buffer: run without it
                 cost = false;
             }
         }
     }
-    g.reg_value = last;
-    g.reg_started = GetTickCount64();
+    s.reg_value = last;
+    s.reg_started = GetTickCount64();
     if (!ok) {
-        char b[160];
-        std::snprintf(b, sizeof b, "Moving-object motion could not register its images: %.90s", g.engine->LastError());
-        latch(b);
-        release_set();
+        std::snprintf(err, cap, "Moving-object motion could not register its images: %.90s", e->LastError());
         return false;
     }
-    if (!cost) for (Grid& gr : g.grids) if (gr.cost_handle) { g.engine->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
-    g.w = w; g.h = h; g.cw = cw; g.ch = ch; g.fold = fold; g.ew = ew; g.eh = eh; g.grid_n = grid; g.perf = perf; g.ds = ds; g.format = f;
-    g.stats.cost = cost && g.engine->CostEnabled() ? 1u : 0u;
-    g.stats.width = w; g.stats.height = h; g.stats.engine_w = ew; g.stats.engine_h = eh;
-    g.stats.grid = grid; g.stats.perf = perf; g.stats.downscale = ds;
+    if (!cost) for (Grid& gr : s.grids) if (gr.cost_handle) { e->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
+    s.w = w; s.h = h; s.cw = cw; s.ch = ch; s.fold = fold; s.ew = ew; s.eh = eh; s.grid_n = grid; s.perf = perf; s.ds = ds; s.format = f;
+    s.cost = cost;
+    s.last_committed = -1;
+    s.hint_frame = 0;
+    s.next_grid = 0;
     return true;
 }
 
@@ -734,8 +818,7 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
         g.device = device;
         g.queue = queue;
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.ready))) ||
-            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.done))) ||
-            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.reg)))) {
+            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.done)))) {
             latch("Moving-object motion could not create its fences.");
             return false;
         }
@@ -814,8 +897,14 @@ void SetEngineForTests(Engine* engine)
 {
     std::lock_guard<std::mutex> lock(g.m);
     g.engine = engine;
+    for (Engine*& e : g.test_more) e = nullptr;
     g.available_known = false;
     g.latched = false;
+}
+void SetMoreEnginesForTests(Engine* const* engines, uint32_t count)
+{
+    std::lock_guard<std::mutex> lock(g.m);
+    for (uint32_t i = 0; i < kSets - 1; ++i) g.test_more[i] = engines && i < count ? engines[i] : nullptr;
 }
 void SetWatchdogMsForTests(uint32_t ms) { g.watchdog_ms.store(ms ? ms : 1000); }
 void SetEnabled(bool on)
@@ -825,16 +914,14 @@ void SetEnabled(bool on)
     g.stats.enabled = on ? 1u : 0u;
     if (!on) { g.stats.active = 0; if (!g.latched) set_reason("Off."); }
     else if (!g.latched) set_reason("Waiting for the first frame.");
-    g.last_committed = -1; // a pair never spans an off period
-    g.hint_frame = 0;
+    for (Set& st : g.sets) { st.last_committed = -1; st.hint_frame = 0; } // a pair never spans an off period
 }
 bool Enabled() { return g.enabled.load(); }
 void SetHeld(bool held, const char* why)
 {
     g.held.store(held);
     std::lock_guard<std::mutex> lock(g.m);
-    g.last_committed = -1; // a pair never spans a held stretch
-    g.hint_frame = 0;
+    for (Set& st : g.sets) { st.last_committed = -1; st.hint_frame = 0; } // a pair never spans a held stretch
     if (held) { g.stats.active = 0; set_reason(why && why[0] ? why : "Held back: AMD's search measures."); }
     else if (!g.latched) set_reason("Released: NVIDIA's engine measures from the next pair.");
 }
@@ -843,48 +930,58 @@ void SetAllowSplit(bool on) { g.allow_split.store(on); }
 bool AllowSplit() { return g.allow_split.load(); }
 
 namespace {
-std::atomic<bool> g_warming{false};
-bool set_differs(uint32_t w, uint32_t h, DXGI_FORMAT f, Fold fold)
-{
-    const na::settings::Settings& st = na::settings::Get();
-    return !g.built || g.cw != w || g.ch != h || g.format != f || g.fold != fold ||
-           g.grid_n != st.motion_grid.load() || g.perf != st.motion_perf.load() || g.ds != st.motion_downscale.load();
-}
+std::atomic<bool> g_warming{false};   // a set is being made beside the game (one at a time)
+std::atomic<bool> g_lock_long{false}; // the module's lock is held for longer than a frame (the engine's first start)
 } // namespace
 
 bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
     if (!g.enabled.load() || g.held.load() || !device || !queue || !width || !height) return true;
-    if (g_warming.load(std::memory_order_acquire)) return false;
+    if (g_lock_long.load(std::memory_order_acquire)) return false;
     {
         std::lock_guard<std::mutex> lock(g.m);
         if (g.latched || (g.available_known && !g.available)) return true; // Prepare says why
         if (g.device && (g.device.Get() != device || g.queue.Get() != queue)) return true;
-        if (!set_differs(width, height, format, fold)) return true;
+        if (find_set(width, height, format, fold) >= 0) return true;
     }
-    if (g_warming.exchange(true, std::memory_order_acq_rel)) return false;
+    if (g_warming.exchange(true, std::memory_order_acq_rel)) return false; // another set is being made: asked again next frame
     Microsoft::WRL::ComPtr<ID3D12Device> dev = device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> q = queue;
     std::thread([dev, q, width, height, format, fold] {
         const ULONGLONG began = GetTickCount64();
         const char* did = "nothing";
+        Set* target = nullptr;
         {
+            // The engine's first start (driver query, programs) holds the lock; making a set does not.
+            g_lock_long.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(g.m);
             read_back();
-            if (!g.latched && ensure_engine(dev.Get(), q.Get()) && set_differs(width, height, format, fold)) {
-                // The old set goes only once every use of it retired; until then this is asked again.
-                if (g.built && !set_idle()) did = "waited for the old working set to retire";
+            if (!g.latched && ensure_engine(dev.Get(), q.Get()) && find_set(width, height, format, fold) < 0) {
+                bool busy = false;
+                const int i = slot_for_new(&busy);
+                if (i < 0) did = busy ? "waited for a working set to retire" : "found no room";
                 else {
-                    if (g.built) release_set();
-                    did = build_set(width, height, format, fold) ? "made" : "FAILED to make";
+                    target = &g.sets[i];
+                    target->engine = engine_of(static_cast<uint32_t>(i));
+                    target->building = true;
+                    target->cw = width; target->ch = height; target->format = format; target->fold = fold;
                 }
             }
+            g_lock_long.store(false, std::memory_order_release);
+        }
+        if (target) {
+            char err[160] = {};
+            const bool ok = build_set(*target, width, height, format, fold, err, sizeof err); // beside the game: the live set keeps measuring
+            std::lock_guard<std::mutex> lock(g.m);
+            target->building = false;
+            if (ok) did = "made";
+            else { did = "FAILED to make"; latch(err); release_set(*target); }
         }
         static std::atomic<uint32_t> waits{0}; // a set still in use is asked for again each frame: said once
         const bool waited = did[0] == 'w';
         if (!waited || waits.fetch_add(1, std::memory_order_relaxed) == 0)
-            na::eventlog::Emit("first_setup", "NVIDIA optical flow working set %ux%u%s: %s beside the game in %llu ms", width, height,
-                               fold.On() ? " (measuring a level's small picture)" : "", did,
+            na::eventlog::Emit("first_setup", "NVIDIA optical flow working set %ux%u%s: %s beside the game in %llu ms (sets kept: DLAA's and each level's)",
+                               width, height, fold.On() ? " (measuring a level's small picture)" : "", did,
                                static_cast<unsigned long long>(GetTickCount64() - began));
         if (!waited) waits.store(0, std::memory_order_relaxed);
         g_warming.store(false, std::memory_order_release);
@@ -894,70 +991,82 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
 
 bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
-    if (!g.enabled.load() || g.held.load() || g_warming.load(std::memory_order_acquire)) return false;
+    if (!g.enabled.load() || g.held.load() || g_lock_long.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g.m);
-    return g.available_known && g.available && !g.latched && g.built && !set_differs(width, height, format, fold);
+    return g.available_known && g.available && !g.latched && find_set(width, height, format, fold) >= 0;
 }
 
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src)
 {
     Ticket t;
     if (!g.enabled.load() || !device || !queue || !src.color) return t;
-    if (g_warming.load(std::memory_order_acquire)) return t; // its lock is held for the whole set-up
+    if (g_lock_long.load(std::memory_order_acquire)) return t; // the engine's first start holds the lock
     std::lock_guard<std::mutex> lock(g.m);
     read_back();
     if (g.latched) { g.stats.active = 0; return t; }
-    if (g.held.load()) { g.stats.active = 0; g.last_committed = -1; return t; } // the reason was set by SetHeld
+    if (g.held.load()) { g.stats.active = 0; for (Set& st : g.sets) st.last_committed = -1; return t; } // the reason was set by SetHeld
     if (!ensure_engine(device, queue)) { g.stats.active = 0; return t; }
     D3D12_RESOURCE_DESC cd = src.color->GetDesc();
     if (cd.SampleDesc.Count > 1) {
         ++g.stats.skipped_msaa;
         set_reason("Camera-only: the scene colour is multisampled (moving-object motion supports single-sample scenes).");
-        g.last_committed = -1;
+        for (Set& st : g.sets) st.last_committed = -1;
         return t;
     }
-    // Size, format or settings change: rebuild once every use of the old set retired.
-    const na::settings::Settings& st = na::settings::Get();
-    const bool changed = !g.built || g.cw != src.width || g.ch != src.height || g.format != src.format || g.fold != src.fold ||
-                         g.grid_n != st.motion_grid.load() || g.perf != st.motion_perf.load() || g.ds != st.motion_downscale.load();
-    if (changed) {
-        if (g.built && !set_idle()) { ++g.stats.skipped_resize; set_reason("Moving-object motion is restarting for a new picture size."); return t; }
-        if (g.built) release_set();
-        if (!build_set(src.width, src.height, src.format, src.fold)) { g.stats.active = 0; return t; }
+    // The set for this picture: kept from before (DLAA's and each level's stay), or made now in a free slot
+    // (normally Warm made it beside the game during the waiting period).
+    int si = find_set(src.width, src.height, src.format, src.fold);
+    if (si < 0) {
+        bool busy = false;
+        const int ni = set_building(src.width, src.height, src.format, src.fold) ? -1 : slot_for_new(&busy);
+        if (ni < 0) { ++g.stats.skipped_resize; set_reason("Moving-object motion is preparing its working set for this picture size."); return t; }
+        Set& ns = g.sets[ni];
+        ns.engine = engine_of(static_cast<uint32_t>(ni));
+        char err[160] = {};
+        if (!build_set(ns, src.width, src.height, src.format, src.fold, err, sizeof err)) {
+            latch(err);
+            release_set(ns);
+            g.stats.active = 0;
+            return t;
+        }
+        si = ni;
     }
-    if (g.reg->GetCompletedValue() < g.reg_value) {
-        if (GetTickCount64() - g.reg_started > (std::max)(2000u, g.watchdog_ms.load())) {
+    if (static_cast<uint32_t>(si) != g.live) show_set(static_cast<uint32_t>(si));
+    Set& S = g.sets[si];
+    S.used = g.use_next++;
+    if (S.reg->GetCompletedValue() < S.reg_value) {
+        if (GetTickCount64() - S.reg_started > (std::max)(2000u, g.watchdog_ms.load())) {
             latch("Moving-object motion stopped: the optical-flow engine did not confirm taking in its images (motion is measured without it).");
             g.stats.active = 0;
             return t;
         }
         ++g.stats.skipped_busy;
         set_reason("Camera-only this frame: the optical-flow engine is taking in its images.");
-        g.last_committed = -1;
+        S.last_committed = -1;
         return t;
     }
     const uint64_t of_done = g.done->GetCompletedValue();
     const uint64_t j2_done = g.j2_fence ? g.j2_fence->GetCompletedValue() : 0;
     // The image slot to write: never the previous image, never one still read.
-    const int prev = g.last_committed;
+    const int prev = S.last_committed;
     int cur = -1;
     for (uint32_t k = 1; k <= kInputs; ++k) {
         const int c = static_cast<int>((static_cast<uint32_t>(prev < 0 ? 0 : prev) + k) % kInputs);
         if (c == prev) continue;
-        const Image& im = g.img[c];
+        const Image& im = S.img[c];
         if (of_done >= im.last_of && j2_done >= im.last_j2) { cur = c; break; }
     }
     Pre& pre = g.pre[g.pre_next];
     if (cur < 0 || g.ready->GetCompletedValue() < pre.ready) {
         ++g.stats.skipped_busy;
-        g.last_committed = -1; // the next frame cannot pair with a skipped one
+        S.last_committed = -1; // the next frame cannot pair with a skipped one
         if (g.stats.pairs) stand_down("its earlier pictures were still in use on the graphics card");
         else set_reason("Camera-only this frame: the previous motion images are still in use.");
         return t;
     }
     // Pair only with the frame J2's camera history pairs with.
-    bool pair = prev >= 0 && !src.reset && src.previous_frame && g.img[prev].committed &&
-                g.img[prev].frame == src.previous_frame && g.img[prev].generation == src.generation;
+    bool pair = prev >= 0 && !src.reset && src.previous_frame && S.img[prev].committed &&
+                S.img[prev].frame == src.previous_frame && S.img[prev].generation == src.generation;
     const char* why_not = prev < 0 ? "Collecting the first image of a pair." : nullptr;
     if (!pair && prev >= 0) { ++g.stats.skipped_reset; why_not = "Camera-only this frame: a cut, resize, restart or skipped frame."; }
     if (pair && !src.allow_pair) {
@@ -969,8 +1078,8 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     uint32_t gi = 0;
     if (pair) {
         for (uint32_t offset = 0; offset < kGrids; ++offset) {
-            gi = (g.next_grid + offset) % kGrids;
-            Grid& candidate = g.grids[gi];
+            gi = (S.next_grid + offset) % kGrids;
+            Grid& candidate = S.grids[gi];
             if (of_done >= candidate.last_of && j2_done >= candidate.last_j2) {
                 gr = &candidate;
                 break;
@@ -978,7 +1087,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         }
         if (!gr) {
             ++g.stats.skipped_busy;
-            g.last_committed = -1;
+            S.last_committed = -1;
             stand_down("its earlier results were still in use on the graphics card");
             return t;
         }
@@ -991,7 +1100,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     ID3D12GraphicsCommandList* l = pre.list.Get();
     const uint32_t slot = src.slot % kSlots;
     if (pair && g.timestamps) l->EndQuery(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
-    Image& im = g.img[cur];
+    Image& im = S.img[cur];
     const D3D12_RESOURCE_STATES sc = static_cast<D3D12_RESOURCE_STATES>(src.state);
     {
         D3D12_RESOURCE_BARRIER b[1];
@@ -1003,22 +1112,22 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     from.Type = to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     from.pResource = src.color;
     from.SubresourceIndex = src.subresource;
-    to.pResource = g.color_copy.Get();
+    to.pResource = S.color_copy.Get();
     to.SubresourceIndex = 0;
     l->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     {
         D3D12_RESOURCE_BARRIER b[3];
         UINT n = 0;
         if (sc != D3D12_RESOURCE_STATE_COPY_SOURCE) b[n++] = transition(src.color, D3D12_RESOURCE_STATE_COPY_SOURCE, sc, src.subresource);
-        b[n++] = transition(g.color_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NPSR);
+        b[n++] = transition(S.color_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, NPSR);
         b[n++] = transition(im.tex.Get(), kCommon, UAVS);
         l->ResourceBarrier(n, b);
     }
     table_defaults(slot, 0);
-    srv(slot, 0, 0, g.color_copy.Get(), src.format);
+    srv(slot, 0, 0, S.color_copy.Get(), src.format);
     uav_tex(slot, 0, kUav + 0, im.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
     Constants c{};
-    c.w = src.width; c.h = src.height; c.ew = g.ew; c.eh = g.eh;
+    c.w = src.width; c.h = src.height; c.ew = S.ew; c.eh = S.eh;
     c.mode = is_float(src.format) ? 1u : 0u;
     c.jitter_x = src.jitter_px[0]; // stabilised encode: sample at q + this frame's jitter
     c.jitter_y = src.jitter_px[1];
@@ -1031,16 +1140,16 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     l->SetPipelineState(g.pso_encode.Get());
     l->SetComputeRootDescriptorTable(0, gpu_table(slot, 0));
     l->SetComputeRoot32BitConstants(1, kConstantWords, &c, 0);
-    l->Dispatch((g.ew + 7) / 8, (g.eh + 7) / 8, 1);
+    l->Dispatch((S.ew + 7) / 8, (S.eh + 7) / 8, 1);
     {
         D3D12_RESOURCE_BARRIER b[3] = {uav(im.tex.Get()), transition(im.tex.Get(), UAVS, kCommon),
-                                       transition(g.color_copy.Get(), NPSR, D3D12_RESOURCE_STATE_COPY_DEST)};
+                                       transition(S.color_copy.Get(), NPSR, D3D12_RESOURCE_STATE_COPY_DEST)};
         l->ResourceBarrier(3, b);
     }
     if (FAILED(l->Close())) { latch("Moving-object motion's command list was rejected."); return t; }
     im.committed = false; // being overwritten; becomes a previous image only once submitted
     t.valid = true;
-    ++g.open_tickets;
+    ++S.open_tickets;
     t.pre = l;
     t.pre_slot = g.pre_next;
     g.pre_next = (g.pre_next + 1) % kPre;
@@ -1048,20 +1157,21 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     pre.ready = t.ready_value;
     t.cur = static_cast<uint32_t>(cur);
     t.slot = slot;
-    t.epoch = g.epoch;
+    t.epoch = S.epoch;
+    t.set = static_cast<uint32_t>(si);
     t.frame = src.frame;
     t.generation = src.generation;
     t.jitter_cur[0] = src.jitter_px[0];
     t.jitter_cur[1] = src.jitter_px[1];
     if (pair) {
-        const Image& pv = g.img[prev];
+        const Image& pv = S.img[prev];
         const uint64_t fv = g.done_next++;
         // Hints only when the engine's last committed job ended on this pair's previous image.
-        const bool hints = g.hint_frame != 0 && pv.frame == g.hint_frame && pv.generation == g.hint_generation;
-        if (!g.engine->Execute(im.handle, pv.handle, gr->handle, gr->cost_handle, g.ready.Get(), t.ready_value, g.done.Get(), fv, hints)) {
+        const bool hints = S.hint_frame != 0 && pv.frame == S.hint_frame && pv.generation == S.hint_generation;
+        if (!S.engine->Execute(im.handle, pv.handle, gr->handle, gr->cost_handle, g.ready.Get(), t.ready_value, g.done.Get(), fv, hints)) {
             ++g.stats.engine_failed;
             char b[160];
-            std::snprintf(b, sizeof b, "Moving-object motion stopped: %.120s", g.engine->LastError());
+            std::snprintf(b, sizeof b, "Moving-object motion stopped: %.120s", S.engine->LastError());
             latch(b); // this frame still encodes and runs camera-only; no queue wait is enqueued
             pair = false;
         } else {
@@ -1072,9 +1182,9 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
             t.jitter_prev[0] = pv.jitter[0];
             t.jitter_prev[1] = pv.jitter[1];
             im.last_of = fv;
-            g.img[prev].last_of = fv;
+            S.img[prev].last_of = fv;
             gr->last_of = fv;
-            g.next_grid = (gi + 1) % kGrids;
+            S.next_grid = (gi + 1) % kGrids;
             track_job(fv, t.ready_value);
             ++g.stats.pairs;
             if (hints) ++g.stats.hinted;
@@ -1090,11 +1200,12 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
 {
     if (!l || !t.valid || !t.pair || !depth32 || !out) return false;
     std::lock_guard<std::mutex> lock(g.m);
-    if (t.epoch != g.epoch || !g.built) return false;
-    if (g.fold.On()) return false; // a level's small picture: its vectors are read through TakeGrid only (fusion is whole-picture)
-    Grid& gr = g.grids[t.grid];
-    Image& cur = g.img[t.cur];
-    Image& prev = g.img[t.prev];
+    Set& S = g.sets[t.set % kSets];
+    if (t.epoch != S.epoch || !S.built) return false;
+    if (S.fold.On()) return false; // a level's small picture: its vectors are read through TakeGrid only (fusion is whole-picture)
+    Grid& gr = S.grids[t.grid];
+    Image& cur = S.img[t.cur];
+    Image& prev = S.img[t.prev];
     const uint32_t slot = t.slot;
     const bool cost = gr.cost_handle != nullptr;
     // 1. Engine outputs and both images readable; expansion targets writable.
@@ -1105,34 +1216,34 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         if (cost) b[n++] = transition(gr.cost.Get(), kCommon, NPSR);
         b[n++] = transition(cur.tex.Get(), kCommon, NPSR);
         b[n++] = transition(prev.tex.Get(), kCommon, NPSR);
-        b[n++] = transition(g.raw.Get(), NPSR, UAVS);
-        b[n++] = transition(g.expand_valid.Get(), NPSR, UAVS);
+        b[n++] = transition(S.raw.Get(), NPSR, UAVS);
+        b[n++] = transition(S.expand_valid.Get(), NPSR, UAVS);
         l->ResourceBarrier(n, b);
     }
     // 2. Grid -> full-size raw flow (pixels, p_previous - p_current), depth-aware with
     //    validity. Engine pixels are scaled by the downscale both in position (block) and value.
-    g.expand.SetVectorScale(static_cast<float>(g.ds));
+    g.expand.SetVectorScale(static_cast<float>(S.ds));
     na::nvof::ExpandParams ep;
     ep.depth = depth32;
-    ep.validity_out = g.expand_valid.Get();
+    ep.validity_out = S.expand_valid.Get();
     ep.depth_clear = camera.depth_clear;
-    bool ok = g.expand.DispatchDepthAware(l, gr.tex.Get(), g.grid_n * g.ds, ep, g.raw.Get(), g.w, g.h, slot);
+    bool ok = g.expand.DispatchDepthAware(l, gr.tex.Get(), S.grid_n * S.ds, ep, S.raw.Get(), S.w, S.h, slot);
     {
-        D3D12_RESOURCE_BARRIER b[6] = {uav(g.raw.Get()), uav(g.expand_valid.Get()),
-                                       transition(g.raw.Get(), UAVS, NPSR), transition(g.expand_valid.Get(), UAVS, NPSR),
-                                       transition(g.residual.Get(), NPSR, UAVS), transition(g.valid.Get(), NPSR, UAVS)};
+        D3D12_RESOURCE_BARRIER b[6] = {uav(S.raw.Get()), uav(S.expand_valid.Get()),
+                                       transition(S.raw.Get(), UAVS, NPSR), transition(S.expand_valid.Get(), UAVS, NPSR),
+                                       transition(S.residual.Get(), NPSR, UAVS), transition(S.valid.Get(), NPSR, UAVS)};
         l->ResourceBarrier(6, b);
     }
     // 3. Residual = raw - camera motion, this exact pair, once. Both images were encoded in
     //    the unjittered frame (stabilised encode), so the raw flow carries no jitter shift and
     //    DeriveResidual's (jitter_prev - jitter_cur) term must be zero: it is given the
     //    current jitter as the previous one. (t.jitter_prev stays recorded for diagnosis.)
-    ok = ok && g.derive.DispatchDeriveResidual(l, g.raw.Get(), depth32, camera, camera.jitter_current_px, g.residual.Get(), g.valid.Get(),
-                                               g.w, g.h, slot, g.expand_valid.Get());
+    ok = ok && g.derive.DispatchDeriveResidual(l, S.raw.Get(), depth32, camera, camera.jitter_current_px, S.residual.Get(), S.valid.Get(),
+                                               S.w, S.h, slot, S.expand_valid.Get());
     {
-        D3D12_RESOURCE_BARRIER b[5] = {uav(g.residual.Get()), uav(g.valid.Get()),
-                                       transition(g.residual.Get(), UAVS, NPSR), transition(g.valid.Get(), UAVS, NPSR),
-                                       transition(g.mask.Get(), NPSR, UAVS)};
+        D3D12_RESOURCE_BARRIER b[5] = {uav(S.residual.Get()), uav(S.valid.Get()),
+                                       transition(S.residual.Get(), UAVS, NPSR), transition(S.valid.Get(), UAVS, NPSR),
+                                       transition(S.mask.Get(), NPSR, UAVS)};
         l->ResourceBarrier(5, b);
     }
     // 4. Acceptance: engine cost + image check against camera-only; counters per slot.
@@ -1145,18 +1256,18 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         l->ResourceBarrier(1, &b);
     }
     table_defaults(slot, 1);
-    srv(slot, 1, 1, g.raw.Get(), DXGI_FORMAT_R32G32_FLOAT);
-    srv(slot, 1, 2, g.residual.Get(), DXGI_FORMAT_R32G32_FLOAT);
-    srv(slot, 1, 3, g.valid.Get(), DXGI_FORMAT_R32_FLOAT);
+    srv(slot, 1, 1, S.raw.Get(), DXGI_FORMAT_R32G32_FLOAT);
+    srv(slot, 1, 2, S.residual.Get(), DXGI_FORMAT_R32G32_FLOAT);
+    srv(slot, 1, 3, S.valid.Get(), DXGI_FORMAT_R32_FLOAT);
     srv(slot, 1, 4, cost ? gr.cost.Get() : g.dummy_uint.Get(), DXGI_FORMAT_R8_UINT);
     srv(slot, 1, 5, cur.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
     srv(slot, 1, 6, prev.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
-    uav_tex(slot, 1, kUav + 1, g.mask.Get(), DXGI_FORMAT_R32_FLOAT);
+    uav_tex(slot, 1, kUav + 1, S.mask.Get(), DXGI_FORMAT_R32_FLOAT);
     // Temporal history: read the last consumed pair's candidates when this pair continues it
     // (its previous image is that pair's current image); write this pair's into the other one.
-    ID3D12Resource* hist_in = g.hist[g.hist_read].Get();
-    ID3D12Resource* hist_out = g.hist[g.hist_read ^ 1].Get();
-    const bool have_hist = g.hist_frame != 0 && prev.frame == g.hist_frame && prev.generation == g.hist_generation;
+    ID3D12Resource* hist_in = S.hist[S.hist_read].Get();
+    ID3D12Resource* hist_out = S.hist[S.hist_read ^ 1].Get();
+    const bool have_hist = S.hist_frame != 0 && prev.frame == S.hist_frame && prev.generation == S.hist_generation;
     srv(slot, 1, 7, hist_in, DXGI_FORMAT_R16G16B16A16_FLOAT);
     uav_tex(slot, 1, kUav + 3, hist_out, DXGI_FORMAT_R16G16B16A16_FLOAT);
     {
@@ -1164,12 +1275,12 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         l->ResourceBarrier(1, &b);
     }
     Constants c{};
-    c.w = g.w; c.h = g.h; c.ew = g.ew; c.eh = g.eh;
-    c.block = g.grid_n * g.ds;
+    c.w = S.w; c.h = S.h; c.ew = S.ew; c.eh = S.eh;
+    c.block = S.grid_n * S.ds;
     c.has_cost = cost ? 1u : 0u;
     c.cost_max = kCostMax;
     c.cnt_off = off;
-    c.gw = g.engine->OutWidth(); c.gh = g.engine->OutHeight();
+    c.gw = S.engine->OutWidth(); c.gh = S.engine->OutHeight();
     const auto gates = compute_flow::GatesFor(settings::kObjectFlowLoosen);
     c.snap_px = kSnapPx;
     c.image_abs = gates.image_abs;
@@ -1185,15 +1296,15 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     l->SetPipelineState(g.pso_accept.Get());
     l->SetComputeRootDescriptorTable(0, gpu_table(slot, 1));
     l->SetComputeRoot32BitConstants(1, kConstantWords, &c, 0);
-    if (ok) l->Dispatch((g.w + 7) / 8, (g.h + 7) / 8, 1);
+    if (ok) l->Dispatch((S.w + 7) / 8, (S.h + 7) / 8, 1);
     {
         D3D12_RESOURCE_BARRIER b[10];
         UINT n = 0;
-        b[n++] = uav(g.mask.Get());
+        b[n++] = uav(S.mask.Get());
         b[n++] = uav(g.counters.Get());
         b[n++] = uav(hist_out);
         b[n++] = transition(hist_out, UAVS, NPSR);
-        b[n++] = transition(g.mask.Get(), UAVS, NPSR);
+        b[n++] = transition(S.mask.Get(), UAVS, NPSR);
         b[n++] = transition(g.counters.Get(), UAVS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         b[n++] = transition(gr.tex.Get(), NPSR, kCommon);
         if (cost) b[n++] = transition(gr.cost.Get(), NPSR, kCommon);
@@ -1213,13 +1324,13 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     }
     if (!ok) return false;
     t.consumed = true;
-    g.hist_read ^= 1;
-    g.hist_frame = t.frame; // cur.frame is only assigned at Committed, after this
-    g.hist_generation = t.generation;
-    out->residual = g.residual.Get();
-    out->mask = g.mask.Get();
+    S.hist_read ^= 1;
+    S.hist_frame = t.frame; // cur.frame is only assigned at Committed, after this
+    S.hist_generation = t.generation;
+    out->residual = S.residual.Get();
+    out->mask = S.mask.Get();
     out->pair_observations = hist_out;
-    out->valid = g.valid.Get();
+    out->valid = S.valid.Get();
     return true;
 }
 
@@ -1227,10 +1338,11 @@ bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on)
 {
     if (!t.valid || !t.pair || !out) return false;
     std::lock_guard<std::mutex> lock(g.m);
-    if (t.epoch != g.epoch || !g.built || !g.grids[t.grid].tex) return false;
-    out->grid = g.grids[t.grid].tex.Get();
-    out->block = g.grid_n * g.ds;
-    out->scale = static_cast<float>(g.ds);
+    Set& S = g.sets[t.set % kSets];
+    if (t.epoch != S.epoch || !S.built || !S.grids[t.grid].tex) return false;
+    out->grid = S.grids[t.grid].tex.Get();
+    out->block = S.grid_n * S.ds;
+    out->scale = static_cast<float>(S.ds);
     if (timed_on && g.timestamps && g.readback) { // the pre list wrote this slot's start (a pair)
         const uint32_t slot = t.slot % kSlots;
         timed_on->EndQuery(g.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
@@ -1278,27 +1390,28 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
 {
     if (!t.valid) return;
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.open_tickets) --g.open_tickets;
+    Set& S = g.sets[t.set % kSets];
+    if (S.open_tickets) --S.open_tickets;
     if (!g.j2_fence && j2_fence) g.j2_fence = j2_fence;
-    if (t.epoch != g.epoch) return;
-    Image& im = g.img[t.cur];
+    if (t.epoch != S.epoch) return;
+    Image& im = S.img[t.cur];
     im.committed = true;
     im.frame = t.frame;
     im.generation = t.generation;
     im.jitter[0] = t.jitter_cur[0];
     im.jitter[1] = t.jitter_cur[1];
-    g.last_committed = static_cast<int>(t.cur);
+    S.last_committed = static_cast<int>(t.cur);
     // The engine's last job (if this frame had one) ended on this image; an encode-only
     // frame breaks the chain, so the next pair starts without hints.
-    g.hint_frame = t.pair ? t.frame : 0;
-    g.hint_generation = t.generation;
+    S.hint_frame = t.pair ? t.frame : 0;
+    S.hint_generation = t.generation;
     if (t.consumed) {
         // TakeGrid reads only the grid on the effects list. Its encoded inputs
         // are reusable as soon as the optical-flow engine signals last_of.
-        g.grids[t.grid].last_j2 = value;
+        S.grids[t.grid].last_j2 = value;
         if (!t.taken) {
             im.last_j2 = value;
-            g.img[t.prev].last_j2 = value;
+            S.img[t.prev].last_j2 = value;
             g.slot_j2[t.slot] = value;
             g.slot_has_ts[t.slot] = g.timestamps != nullptr;
             g.slot_counts[t.slot] = true;
@@ -1315,35 +1428,38 @@ void Abandon(ID3D12CommandQueue* queue, Ticket& t)
 {
     if (!t.valid) return;
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.open_tickets) --g.open_tickets;
+    Set& S = g.sets[t.set % kSets];
+    if (S.open_tickets) --S.open_tickets;
     // Never leave the engine waiting: release its input fence (the image it reads
     // is stale, its output is never read), and never pair with this image.
     if (queue && g.ready) queue->Signal(g.ready.Get(), t.ready_value);
-    if (t.epoch == g.epoch) g.img[t.cur].committed = false;
-    g.last_committed = -1;
-    g.hint_frame = 0; // the released job ran on a stale image: never a seed for the next
+    if (t.epoch == S.epoch) S.img[t.cur].committed = false;
+    S.last_committed = -1;
+    S.hint_frame = 0; // the released job ran on a stale image: never a seed for the next
     ++g.stats.abandoned;
     t = Ticket{};
 }
 
 void Shutdown()
 {
+    // A set being made beside the game is finished first (its thread does not hold the lock while it works).
+    for (int i = 0; i < 5000 && g_warming.load(std::memory_order_acquire); ++i) Sleep(1);
     std::lock_guard<std::mutex> lock(g.m);
-    if (g.engine) release_set();
+    for (Set& st : g.sets) { if (st.built || st.engine) release_set(st); st.reg.Reset(); st.reg_next = 1; st.reg_value = 0; st.engine = nullptr; st.used = 0; }
+    g.live = 0;
     for (auto& p : g.pre) { p.list.Reset(); p.alloc.Reset(); p.ready = 0; }
     if (g.readback && g.readback_ptr) { g.readback->Unmap(0, nullptr); g.readback_ptr = nullptr; }
     g.expand = na::nvof::FlowExpand{};
     g.derive = na::motion::gpu::Arbiter{};
     g.counters.Reset(); g.zero.Reset(); g.readback.Reset(); g.timestamps.Reset(); g.dummy_uint.Reset();
+    g.dummy_rg.Reset(); g.dummy_r.Reset(); g.dummy_hist.Reset(); g.dummy_enc.Reset();
     g.root.Reset(); g.pso_encode.Reset(); g.pso_accept.Reset(); g.heap.Reset();
     g.programs = false;
     for (Outstanding& o : g.jobs) o = Outstanding{};
     for (auto& v : g.slot_j2) v = 0;
     g.j2_fence.Reset();
-    g.ready.Reset(); g.done.Reset(); g.reg.Reset();
-    g.ready_next = g.done_next = g.reg_next = 1;
-    g.reg_value = 0;
-    g.open_tickets = 0;
+    g.ready.Reset(); g.done.Reset();
+    g.ready_next = g.done_next = 1;
     g.queue.Reset(); g.device.Reset();
     g.available_known = false;
     g.latched = false;
@@ -1358,7 +1474,7 @@ Stats GetStats()
     // reader on the game's thread (the menu, a log line) gets the last numbers instead of waiting.
     static std::mutex last_m;
     static Stats last;
-    if (g_warming.load(std::memory_order_acquire)) {
+    if (g_lock_long.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(last_m);
         Stats s = last;
         std::snprintf(s.reason, sizeof s.reason, "NVIDIA optical flow is being prepared beside the game.");

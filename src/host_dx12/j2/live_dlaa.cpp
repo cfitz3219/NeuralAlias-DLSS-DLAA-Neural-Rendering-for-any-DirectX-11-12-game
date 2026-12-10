@@ -5495,6 +5495,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto asked_blk = na::fold::BlockFor(fold_asked);
             na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), na::fold::Folded(rw, asked_blk.x), na::fold::Folded(rh, asked_blk.y));
         }
+        // The asked level's own NVIDIA working set is made beside the game while the picture before it is still
+        // on screen (Cort 2026-12-10: "Two working sets, no hitch"); DLAA's set stays, so neither switch makes
+        // or releases anything on the game's frames.
+        if (fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok() && !levels_nvidia && nvidia_asked) {
+            const auto ab = na::fold::BlockFor(fold_asked);
+            const auto ap = na::fold::Pick(fold_asked);
+            na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf,
+                               na::j2::flow::Fold{static_cast<uint8_t>(ab.x), static_cast<uint8_t>(ab.y), static_cast<uint8_t>(ap.x), static_cast<uint8_t>(ap.y)});
+        }
         if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures && g_fold.pass.Ok()) {
             const auto& ready_planes = g_fold.pass.PlanesFor(sampled_mode);
             folded_ready = na::j2::compute_flow::Ready(ready_planes.w, ready_planes.h);

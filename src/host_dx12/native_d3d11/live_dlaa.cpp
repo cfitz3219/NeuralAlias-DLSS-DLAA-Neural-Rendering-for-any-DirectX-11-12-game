@@ -1018,6 +1018,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
     const bool fsr = dlss::UsingFsr316();
     const bool levels_nvidia = settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    // The asked level's own NVIDIA working set is made beside the game while the picture before it is still on
+    // screen (Cort 2026-11-25: a switch prepares in the waiting period; 2026-12-10: "Two working sets, no hitch").
+    // DLAA's set stays, so neither switch makes or releases anything on the game's frames.
+    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && !levels_nvidia && !fsr && j2::flow::Enabled()) {
+        const auto ab = na::fold::BlockFor(fold_setting);
+        const auto ap = na::fold::Pick(fold_setting);
+        j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format,
+                       j2::flow::Fold{static_cast<uint8_t>(ab.x), static_cast<uint8_t>(ab.y), static_cast<uint8_t>(ap.x), static_cast<uint8_t>(ap.y)});
+    }
     const bool nvidia_measures = levels_nvidia && measured && !fsr && j2::flow::Enabled() &&
                                  j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) &&
                                  j2::flow::Usable(ci.width, ci.height, ci.format);

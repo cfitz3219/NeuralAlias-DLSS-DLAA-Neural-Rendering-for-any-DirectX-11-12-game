@@ -35,8 +35,10 @@
 // forever, and the image is never used as a previous frame. A watchdog thread
 // releases the queue (CPU-signals flow_done) and latches flow off if the engine
 // stops answering. Ring slots are reused only after every GPU use has retired;
-// a busy slot skips flow. A size change retires the old set only after all its
-// work completed (no CPU waits), then rebuilds.
+// a busy slot skips flow. Working sets are kept per picture (DLAA's whole picture and
+// each level's small picture, three at most, each with its own engine session), so a
+// change of mode finds its set ready; a set is made beside the game (Warm) and an old
+// one is retired only after all its work completed (no CPU waits).
 //
 // Not covered here (deferred by the review): the inline route, MSAA colour.
 #pragma once
@@ -77,6 +79,9 @@ public:
     virtual const char* LastError() const = 0;
 };
 void SetEngineForTests(Engine* engine); // nullptr = NVIDIA hardware optical flow
+// The other working sets' engine sessions in a test (one per set after the first; DLAA's picture and each
+// level's small picture keep a set of their own). SetEngineForTests clears them: a test engine alone is one set.
+void SetMoreEnginesForTests(Engine* const* engines, uint32_t count);
 void SetWatchdogMsForTests(uint32_t ms); // default 1000
 
 // The host enables this for added DLAA. Test fixtures configure it directly.
@@ -127,7 +132,8 @@ struct Ticket {
     ID3D12CommandList* pre = nullptr;
     uint64_t ready_value = 0, flow_value = 0;
     uint32_t cur = 0, prev = 0, grid = 0, pre_slot = 0, slot = 0;
-    uint32_t epoch = 0;     // resource set the indices belong to
+    uint32_t set = 0;       // working set (DLAA's, or a level's) the indices belong to
+    uint32_t epoch = 0;     // that set's life the indices belong to
     float jitter_prev[2] = {0, 0};
     uint64_t frame = 0;
     uint32_t generation = 0;
