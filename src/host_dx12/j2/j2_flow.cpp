@@ -1031,7 +1031,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         }
         si = ni;
     }
-    if (static_cast<uint32_t>(si) != g.live) show_set(static_cast<uint32_t>(si));
+    show_set(static_cast<uint32_t>(si)); // every ticket: a set made in the slot already shown must show its numbers too
     Set& S = g.sets[si];
     S.used = g.use_next++;
     if (S.reg->GetCompletedValue() < S.reg_value) {
