@@ -9,6 +9,7 @@ param(
     [switch] $HudIntact,
     [switch] $MenuRecovered,
     [switch] $ScopeOrMapRecovered,
+    [switch] $EffectStayedOrRecovered,
     [ValidateRange(0, 86400)] [int] $SmoothSeconds,
     [datetime] $RunDate = (Get-Date),
     [string] $OutputDirectory = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'NeuralAlias-Construction\log')
@@ -25,8 +26,11 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $source.FullName).Hash -ne $rec
 $inquiry = @($lines | Where-Object { $_ -match '\bsrc=code referee_inquiry\b' })
 $ledger = @($lines | Where-Object { $_ -match '\bsrc=code referee_ledger\b' })
 if ($Result -eq 'Pass') {
-    if (!$HudIntact -or !$MenuRecovered -or !$ScopeOrMapRecovered -or $SmoothSeconds -lt 600) {
-        throw 'A pass requires an intact HUD, recovery through a menu and scope or map, and ten observed smooth minutes.'
+    if (!$HudIntact -or !$MenuRecovered -or !$ScopeOrMapRecovered -or !$EffectStayedOrRecovered -or $SmoothSeconds -lt 600) {
+        throw 'A pass requires an intact HUD, an effect that stays active or returns through the menu and scope or map, and ten observed smooth minutes.'
+    }
+    if (($ledger -join "`n") -match '\b(overlaps|rapid|exposed_unqualified)=[1-9]\d*\b') {
+        throw 'The ledger recorded an overlapping experiment, rapid change, or unqualified picture.'
     }
     $verification = @($ledger | Where-Object { $_ -match '\bverification=1\b' })
     $pattern = '\bverification=1 pid=(?<pid>\d+) first_ms=(?<first>\d+) present_ms=(?<present>\d+) frames=(?<frames>\d+) overlaps=(?<overlap>\d+) rapid=(?<rapid>\d+) exposed_unqualified=(?<exposed>\d+) looks=(?<looks>\d+)$'
@@ -68,14 +72,26 @@ if ($Result -eq 'Pass') {
         }
         $previous = $record
     }
-    $proof = @(foreach ($line in $inquiry) {
-        $m = [regex]::Match($line, 'event t=(?<time>\d+).*?\bpid=(?<pid>\d+)\b.*?event="settled" unknown=did_effect_reach_world alive=\d+ chosen=0\b')
-        if ($m.Success -and $m.Groups['pid'].Value -eq $initial.Pid) { [uint64]$m.Groups['time'].Value }
+    $position = 0
+    $determinations = @(foreach ($line in $inquiry) {
+        ++$position
+        $m = [regex]::Match($line, 'event t=(?<time>\d+).*?\bpid=(?<pid>\d+)\b.*?event="(?<decision>settled|choice withdrawn)" unknown=did_effect_reach_world alive=\d+ chosen=(?<choice>-?\d+)\b')
+        if ($m.Success -and $m.Groups['pid'].Value -eq $initial.Pid) {
+            [pscustomobject]@{
+                Time = [uint64]$m.Groups['time'].Value
+                Position = $position
+                Delivered = $m.Groups['decision'].Value -eq 'settled' -and $m.Groups['choice'].Value -eq '0'
+            }
+        }
     })
-    $proof = @($proof | Sort-Object)
-    if (!$proof.Count -or $proof[0] -lt $initial.First -or $proof[0] -gt ($initial.First + 60000) -or
-        $records[-1].Present -lt ($proof[0] + 600000)) {
+    $determinations = @($determinations | Sort-Object Time,Position)
+    $first = $determinations | Where-Object Delivered | Select-Object -First 1
+    if (!$first -or $first.Time -lt $initial.First -or $first.Time -gt ($initial.First + 60000) -or
+        $records[-1].Present -lt ($first.Time + 600000)) {
         throw 'The log must show delivery within sixty seconds and ten more minutes of accepted presentations.'
+    }
+    if (!$determinations[-1].Delivered) {
+        throw 'The last measured world picture did not establish delivery after a contradiction.'
     }
 }
 
@@ -92,7 +108,7 @@ $report = @(
     ''
     $Observed
     ''
-    "HUD intact $($HudIntact.IsPresent), menu recovered $($MenuRecovered.IsPresent), scope or map recovered $($ScopeOrMapRecovered.IsPresent), smooth play $SmoothSeconds seconds."
+    "HUD intact $($HudIntact.IsPresent), menu recovered $($MenuRecovered.IsPresent), scope or map recovered $($ScopeOrMapRecovered.IsPresent), effect stayed or recovered $($EffectStayedOrRecovered.IsPresent), smooth play $SmoothSeconds seconds."
     ''
     '## Referee evidence'
     ''

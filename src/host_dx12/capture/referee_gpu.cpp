@@ -682,7 +682,7 @@ void retire()
 uint32_t sample_floats()
 {
     if (g.field_size) return kFieldOffset + g.field_size;
-    if (g.trace_geometry) return kGeometryOffset + (2 + (std::max)(1u, g.padded_layouts)) * kTileFloats;
+    if (g.jitter_comparison_allowed) return kGeometryOffset + (2 + (std::max)(1u, g.padded_layouts)) * kTileFloats;
     if (g.trace_pair) return kGeometryOffset;
     return kResultFloats + g.padded_layouts * kTileFloats;
 }
@@ -844,8 +844,9 @@ void collect_sample()
                 trial.bypassed = vote == shadow::ScreenVote::Input;
                 trial.delivered = vote == shadow::ScreenVote::Output;
             }
-            if (g.trace_geometry && trial.delivered && trial.screen_structure >= .90f) {
-                if (g.field_size) raster_field.assign(samples + kFieldOffset, samples + kFieldOffset + g.field_size);
+            if (g.trace_geometry && trial.delivered && trial.screen_structure >= .90f && g.field_size)
+                raster_field.assign(samples + kFieldOffset, samples + kFieldOffset + g.field_size);
+            if (g.jitter_comparison_allowed && trial.delivered && trial.screen_structure >= .90f) {
                 const float* earlier = samples + kGeometryOffset;
                 const float* earlier_screen = earlier + (2 + (layout ? layout - 1 : 0)) * kTileFloats;
                 const float* present = screen_tiles ? screen_tiles : samples + BlockOffset(kTileScreen);
@@ -1453,7 +1454,7 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
             k.base = kTraceOffset + 3 * kThumbFloats;
             run(g.thumb.Get(), k, (kThumbW + 7) / 8, (kThumbH + 7) / 8);
         }
-        if (g.trace_geometry) {
+        if (g.jitter_comparison_allowed) {
             for (unsigned i = 0; i < 3; ++i) {
                 k = {};
                 k.src = earlier[i];
