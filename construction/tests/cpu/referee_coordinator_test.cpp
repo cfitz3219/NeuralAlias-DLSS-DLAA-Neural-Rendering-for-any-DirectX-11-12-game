@@ -50,6 +50,20 @@ int main() { return test::run({
         c.NewUserSetting(route, lane);
         CHECK(!c.TakeProof(recipe) && c.Proven(route, lane) == 0);
     }},
+    {"observed recipes share the coordinator's quiet interval and cancellation", [] {
+        Coordinator c;
+        constexpr auto recipe = Control::RecoveryCompositionRecipe;
+        constexpr unsigned lane = 0;
+        c.ObserveRecipe(recipe, lane, 16, 100);
+        c.CancelRecipe(recipe, lane, 16);
+        c.Tick(11000);
+        Coordinator::ProvenRecipe proof;
+        CHECK(!c.TakeProof(proof));
+        c.ObserveRecipe(recipe, lane, 2, 12000);
+        c.ObserveRecipe(recipe, lane, 2, 19000);
+        c.Tick(22000);
+        CHECK(c.TakeProof(proof) && proof.control == recipe && proof.value == 2 && proof.decision);
+    }},
     {"an expired completion cannot qualify a configuration", [] {
         Coordinator c;
         constexpr auto route = Control::WorldRoute;

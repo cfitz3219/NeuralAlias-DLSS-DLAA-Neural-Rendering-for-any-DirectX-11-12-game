@@ -55,7 +55,8 @@ int main() {
             CHECK(b.Get()==Convention::Unjittered && b.Resolve({.25f,.5f}).x==0);
             other.Bind(s2); CHECK(other.Get()==Convention::Unknown); // other stage: independent
             b.Bind(s3); CHECK(b.Get()==Convention::Unknown); // other format and nothing saved for the stage
-            na::jitter::Remembered().Put(7, 0, static_cast<uint32_t>(Convention::Unjittered)); // saved per game
+            na::jitter::Remembered().Put(7, 0, static_cast<uint32_t>(Convention::Unjittered)); // game record
+            na::jitter::Remembered().Put(7, 0, static_cast<uint32_t>(Convention::Opposite), true); // old settings only fill a gap
             const Source s4{13,2000,820,24}; b.Bind(s4); CHECK(b.Get()==Convention::Unjittered);
             CHECK(!b.Observe(s4,{60,100000,1000,95000,1000})); // one contrary window is not enough
             CHECK(b.Observe(s4,{120,100000,1000,95000,1000}) && b.Get()==Convention::Raster);

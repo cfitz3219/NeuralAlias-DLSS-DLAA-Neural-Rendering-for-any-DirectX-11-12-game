@@ -4,6 +4,7 @@
 #include "core/referee_memory.hpp"
 #include "core/referee_world_check.hpp"
 #include "core/referee_kind.hpp"
+#include "core/jitter_domain.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
@@ -171,7 +172,20 @@ inline void Enable(bool (*submit)(std::function<void()>))
     store.submit = submit;
     LoadLocked(store);
     store.enabled = true;
-    if (!store.build.empty()) referee_ledger::SetRecipeWriter(&SaveProof);
+    if (store.build.empty()) return;
+    referee_ledger::SetRecipeWriter(&SaveProof);
+    jitter::Remembered().enabled.store(true, std::memory_order_release);
+    for (const auto stage : {jitter::kStageFlow, jitter::kStageFinal}) {
+        const auto id = stage == jitter::kStageFlow ? Control::FlowJitterConvention : Control::FinalJitterConvention;
+        if (const auto* recipe = store.startup.Remembered(id, kLaneShared))
+            if (recipe->value >= 1 && recipe->value <= 3) jitter::Remembered().Put(stage, 0, uint32_t(recipe->value));
+    }
+    jitter::OnRemember().store([](uint32_t stage, uint32_t convention) {
+        if (stage == jitter::kStageFlow || stage == jitter::kStageFinal)
+            referee_ledger::ObserveRecipe(stage == jitter::kStageFlow ? Control::FlowJitterConvention :
+                                                                       Control::FinalJitterConvention,
+                                          kLaneShared, convention);
+    }, std::memory_order_release);
 }
 // Runs on the background worker. Writes the newest record; notes that arrive
 // while it writes are picked up by the same job. A failed write keeps the
@@ -232,6 +246,16 @@ inline void SaveProof(const Coordinator::ProvenRecipe& proof)
         ControlName(proof.control), LaneName(proof.lane), static_cast<unsigned long long>(proof.value),
         static_cast<unsigned long long>(proof.decision), store.build.c_str());
 }
+constexpr Control RecoveryRecipe(FlickerStage stage)
+{
+    switch (stage) {
+    case FlickerStage::Input: return Control::RecoveryInputRecipe;
+    case FlickerStage::Reconstruction: return Control::RecoveryReconstructionRecipe;
+    case FlickerStage::Composition: return Control::RecoveryCompositionRecipe;
+    default: return Control::Count;
+    }
+}
+
 // Give this launch's recovery the remembered order for each stage.
 inline void Apply(StageRecovery& recovery)
 {
@@ -239,22 +263,24 @@ inline void Apply(StageRecovery& recovery)
     std::lock_guard<std::mutex> lock(store.m);
     if (!store.enabled) return;
     ScheduleLocked(store); // a save the worker could not take earlier
-    for (auto stage : {FlickerStage::Input, FlickerStage::Reconstruction, FlickerStage::Composition})
-        recovery.SetHints(stage, store.startup.Preferred(recovery.Dx12(), stage), store.startup.Avoided(recovery.Dx12(), stage));
+    for (auto stage : {FlickerStage::Input, FlickerStage::Reconstruction, FlickerStage::Composition}) {
+        const auto* recipe = store.startup.Remembered(RecoveryRecipe(stage), recovery.Dx12() ? 1u : 0u);
+        const uint8_t preferred = recipe ? uint8_t(recipe->value) : store.startup.Preferred(recovery.Dx12(), stage);
+        recovery.SetHints(stage, preferred, store.startup.Avoided(recovery.Dx12(), stage));
+    }
 }
 // Record what a finished attempt established on the screen.
 inline void Collect(StageRecovery& recovery, uint64_t frame)
 {
     StageRecovery::Result result;
     if (!recovery.TakeResult(result)) return;
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled) return;
-    if (!store.record.Note(recovery.Dx12(), result.stage, result.tool, result.outcome, result.reduction)) return;
-    store.dirty = true;
-    store.save_failed = false; // a new result is the next attempt to write
-    ScheduleLocked(store);
-    eventlog::Emit("referee_memory", "action=note frame=%llu api=%s first_stage=%s tool=%s outcome=%s reduction=%.4f tried_first_from_memory=%u",
+    const auto control = RecoveryRecipe(result.stage);
+    const unsigned lane = recovery.Dx12() ? 1u : 0u;
+    if (result.outcome == TrialOutcome::Improved)
+        referee_ledger::ObserveRecipe(control, lane, uint64_t(result.tool));
+    else
+        referee_ledger::CancelRecipe(control, lane, uint64_t(result.tool));
+    eventlog::Emit("referee_recovery_result", "frame=%llu api=%s first_stage=%s tool=%s outcome=%s reduction=%.4f tried_first_from_memory=%u",
                    (unsigned long long)frame, recovery.Dx12() ? "dx12" : "dx11", StageName(result.stage), ToolName(result.tool),
                    TrialOutcomeName(result.outcome), result.reduction, unsigned(result.hinted));
 }
@@ -268,18 +294,6 @@ inline void Apply(CoverageTrial& coverage, unsigned lane)
     const auto* recipe = store.startup.Remembered(Control::CoverageMove, lane);
     const uint32_t preferred = recipe && recipe->value < (1u << kLeftClasses) ? uint32_t(recipe->value) : 0;
     coverage.SetHints(preferred, store.startup.CoverageAvoided(lane == 1));
-}
-// Named choices (core/referee_memory.hpp schema 3): any part of the Referee remembers whether a choice of its
-// own held up, and asks at the next launch. Hints only: the part still proves the choice on the screen.
-inline void NoteChoice(bool dx12, const char* name, bool kept)
-{
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled || !store.record.NoteChoice(dx12, name, kept)) return;
-    store.dirty = true;
-    store.save_failed = false;
-    ScheduleLocked(store);
-    eventlog::Emit("referee_memory", "action=note api=%s choice=%s outcome=%s", dx12 ? "dx12" : "dx11", name, kept ? "held" : "did_not_hold");
 }
 inline Memory::Hint ChoiceHint(bool dx12, const char* name)
 {
@@ -309,6 +323,12 @@ inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
 // The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
 inline uint32_t RememberedKind()
 {
+    {
+        auto& store = State();
+        std::lock_guard<std::mutex> lock(store.m);
+        if (const auto* recipe = store.startup.Remembered(Control::SceneTraits, kLaneShared))
+            if (recipe->value < (1u << kTraits)) return uint32_t(recipe->value);
+    }
     uint32_t traits = 0;
     char name[32];
     for (unsigned t = 0; t < kTraits; ++t) {
@@ -317,12 +337,7 @@ inline uint32_t RememberedKind()
     }
     return traits;
 }
-inline void NoteKind(unsigned trait, bool raised)
-{
-    char name[32];
-    std::snprintf(name, sizeof name, "kind.%s", TraitName(trait));
-    NoteChoice(false, name, raised);
-}
+
 } // namespace memory
 
 // Both API adapters poll the same bounded GPU mailbox after closing a frame.
@@ -336,14 +351,17 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
         StageRecovery& recovery;
         bool active;
         uint64_t value;
+        FlickerStage stage;
         ~ReportPermit()
         {
             const bool still_active = recovery.Comparison().Active();
             const auto shown = uint64_t(recovery.ToolInUse());
+            if (value && (value != shown || stage != recovery.Origin()))
+                na::referee_ledger::CancelRecipe(memory::RecoveryRecipe(stage), recovery.Dx12() ? 1u : 0u, value);
             if (active != still_active || value != shown)
                 na::referee_ledger::JudgeShared(Control::StageRecovery, shown, still_active);
         }
-    } report{recovery, recovery.Comparison().Active(), uint64_t(recovery.ToolInUse())};
+    } report{recovery, recovery.Comparison().Active(), uint64_t(recovery.ToolInUse()), recovery.Origin()};
     if (report.active && na::referee_ledger::Expired(Control::StageRecovery, kLaneShared)) {
         recovery.Suspend();
         return;

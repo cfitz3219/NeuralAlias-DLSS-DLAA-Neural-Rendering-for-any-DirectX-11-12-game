@@ -194,6 +194,20 @@ inline bool MayLook(bool settled, bool damage = false)
     return b.ledger.MayLook(GetTickCount64(), settled, damage);
 }
 
+inline void ObserveRecipe(Control control, unsigned lane, uint64_t value)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.ObserveRecipe(control, lane, value, GetTickCount64());
+}
+
+inline void CancelRecipe(Control control, unsigned lane, uint64_t value)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.CancelRecipe(control, lane, value);
+}
+
 inline void SetRecipeWriter(void (*writer)(const referee::Coordinator::ProvenRecipe&))
 {
     auto& b = Get();

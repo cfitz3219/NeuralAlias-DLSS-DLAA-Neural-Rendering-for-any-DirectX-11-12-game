@@ -29,11 +29,15 @@ struct Memory {
     Entry e[16]{};
     // Off until the host's settings are loaded (tests and standalone tools stay independent).
     std::atomic<bool> enabled{false};
-    void Put(uint32_t stage, uint32_t format, uint32_t c) {
+    void Put(uint32_t stage, uint32_t format, uint32_t c, bool only_if_empty = false) {
         if (!enabled.load()) return;
         std::lock_guard<std::mutex> lk(m);
         Entry* slot = nullptr;
-        for (auto& x : e) if (x.stage == stage && x.format == format) { slot = &x; break; }
+        for (auto& x : e) if (x.stage == stage && x.format == format) {
+            if (only_if_empty) return;
+            slot = &x;
+            break;
+        }
         if (!slot) for (auto& x : e) if (!x.stage) { slot = &x; break; }
         if (!slot) slot = &e[15];
         *slot = {stage, format, c};
@@ -50,7 +54,12 @@ struct Memory {
 constexpr uint32_t kStageFlow = 1, kStageFinal = 2;
 inline Memory& Remembered() { static Memory m; return m; }
 // Called when a stage's verdict changes (e.g. to save it per game); stage, convention.
-inline void (*&OnRemember())(uint32_t, uint32_t) { static void (*f)(uint32_t, uint32_t) = nullptr; return f; }
+using RecipeCallback = void (*)(uint32_t stage, uint32_t convention);
+inline std::atomic<RecipeCallback>& OnRemember()
+{
+    static std::atomic<RecipeCallback> f{nullptr};
+    return f;
+}
 
 class ColourDomain {
     uint32_t stage_ = 0;
@@ -95,7 +104,7 @@ public:
         convention_ = vote; ++epoch_;
         if (stage_) {
             Remembered().Put(stage_, source_.format, static_cast<uint32_t>(vote));
-            if (auto f = OnRemember()) f(stage_, static_cast<uint32_t>(vote));
+            if (auto f = OnRemember().load(std::memory_order_acquire)) f(stage_, static_cast<uint32_t>(vote));
         }
         return true;
     }

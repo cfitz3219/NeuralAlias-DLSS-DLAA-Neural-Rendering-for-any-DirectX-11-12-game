@@ -71,6 +71,27 @@ public:
         }
     }
 
+    // An observation that earned its own verdict without an experimental
+    // picture change, or a stage-specific record of a coordinated verdict.
+    void ObserveRecipe(Control c, unsigned lane, uint64_t value, uint64_t now)
+    {
+        if (!Valid(c, lane)) return;
+        auto& s = slots_[Index(c, lane)];
+        if (s.value == value && (s.pending_at || s.proven_at)) return;
+        CancelProof(s);
+        s.value = value;
+        s.pending_at = now + kHoldMs;
+        s.proven_decision = next_decision_++;
+        ++pending_proofs_;
+    }
+
+    void CancelRecipe(Control c, unsigned lane, uint64_t value)
+    {
+        if (!Valid(c, lane)) return;
+        auto& s = slots_[Index(c, lane)];
+        if (s.value == value) CancelProof(s);
+    }
+
     bool MayLook(uint64_t now_ms, bool settled = true, bool damage = false)
     {
         return budget_.MayLook(now_ms, settled, damage);

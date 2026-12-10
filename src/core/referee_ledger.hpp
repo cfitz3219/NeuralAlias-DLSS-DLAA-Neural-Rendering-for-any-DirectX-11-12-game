@@ -33,6 +33,8 @@ enum class Control : uint8_t {
     StageRecovery,  // which repair tool the placement's stage recovery is trying
     StartRetry,     // DLSS start: running, or down and waiting for the next try
     Anisotropic,    // automatic anisotropic filtering reports
+    RecoveryInputRecipe, RecoveryReconstructionRecipe, RecoveryCompositionRecipe,
+    SceneTraits, FlowJitterConvention, FinalJitterConvention,
     Count
 };
 constexpr unsigned kControls = unsigned(Control::Count);
@@ -45,7 +47,9 @@ inline const char* ControlName(Control c)
 {
     static const char* const names[kControls] = {"jitter_amount", "still_mesh_move", "overlays", "coverage_move", "world_route",
                                                  "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen",
-                                                 "stage_recovery", "start_retry", "anisotropic"};
+                                                 "stage_recovery", "start_retry", "anisotropic", "recovery_input_recipe",
+                                                 "recovery_reconstruction_recipe", "recovery_composition_recipe",
+                                                 "scene_traits", "flow_jitter_convention", "final_jitter_convention"};
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
 

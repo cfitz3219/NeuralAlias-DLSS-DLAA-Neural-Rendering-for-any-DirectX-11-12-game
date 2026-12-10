@@ -554,6 +554,7 @@ void forget_kind_screen_locked()
     g.history_screen = nullptr;
     g.history_consecutive = 0;
     g.history_last_pair = g.history_logged_at = 0;
+    na::referee_ledger::CancelRecipe(Control::SceneTraits, kLaneShared, g.kind.Traits());
     g.kind.ForgetScreen();
     g.kind_screen = nullptr;
     na::referee::belief::ClearInterface();
@@ -571,13 +572,11 @@ void emit_window(bool force)
     na::eventlog::Emit("referee", "%s centered_screen_samples=%u picture_outside_screen_own_cells_samples=%u", line, g.centered_in_window,
                        g.outside_in_window);
     {   // What the Referee believes about this game's frames: said when it changes, and once a minute.
-        const uint32_t traits_before = g.kind.Traits();
+
         const bool changed = g.kind.Close();
         // The notice board other libraries read (core/referee_belief.hpp): the HUD-free picture's judge, both APIs.
         na::referee::belief::Publish(g.kind.Traits(), g.kind.Windows() ? g.kind.Last().value[unsigned(Trait::Interface)] : -1.f);
-        // Launch memory: a trait raised or dropped is noted, so the next launch knows the game from its first frame.
-        for (unsigned t = 0; changed && t < kTraits; ++t)
-            if ((traits_before ^ g.kind.Traits()) & (1u << t)) na::referee::memory::NoteKind(t, (g.kind.Traits() >> t) & 1u);
+        if (changed) na::referee_ledger::ObserveRecipe(Control::SceneTraits, kLaneShared, g.kind.Traits());
         if (changed || now - g.kind_logged_at >= 60000) {
             char kind[512];
             g.kind.Format(kind, sizeof kind);

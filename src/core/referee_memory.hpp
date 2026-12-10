@@ -251,12 +251,10 @@ public:
             if (slot.kept || slot.harm || slot.inconclusive) return Load::Invalid; // a row may appear once
             slot = e;
         }
-        if (different_runtime) {
-            recipes_ = std::move(read.recipes_);
-            return Load::Stale;
-        }
         *this = std::move(read);
-        return Load::Loaded;
+        // Compatibility readers may order this launch with earlier records.
+        // The active judges still prove each selected recipe against this build.
+        return different_runtime ? Load::Stale : Load::Loaded;
     }
 
 private:
