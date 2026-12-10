@@ -4514,8 +4514,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 #if defined(NA_TEST_NATIVE_DLAA)
         float result[4]{};
         const bool read_result = ReadCopy(g, result, g.color.Get());
-        // Expected grade at 49 for the two flat fixture colors (packed floating point).
-        const float expected[2][3] = {{0.14543f, 0.29434f, 0.44033f}, {0.42042f, 0.85075f, 1.28107f}};
+        // Flat fixture colors have two matching wider samples, so only the
+        // base chroma lift applies. The darker field also uses the gentler toe.
+        const float expected[2][3] = {{0.13777f, 0.31065f, 0.48354f}, {0.38020f, 0.85732f, 1.33444f}};
         const float* rgb = expected[px[0] > .2f ? 1 : 0];
         std::printf("native sharpening at 49, grade on: %.4f %.4f %.4f\n", result[0], result[1], result[2]);
         expect(read_result && std::fabs(result[0] - rgb[0]) < .04f && std::fabs(result[1] - rgb[1]) < .04f &&
