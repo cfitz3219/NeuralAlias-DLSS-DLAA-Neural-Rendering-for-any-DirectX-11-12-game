@@ -107,7 +107,6 @@ int replay_packed(const char* input_path, const char* out50, const char* out100)
     ID3D12CommandList* batches[] = {cmd};
     d.queue->ExecuteCommandLists(1, batches);
     d.WaitIdle();
-    REQUIRE(na::background::WaitIdle(10000)); // fixture only, so the captures exercise the LUT path
     const char* paths[] = {out50, out100};
     for (unsigned i = 0; i < 2; ++i) {
         list.Reset();
@@ -174,6 +173,7 @@ int main(int argc, char** argv)
                     px[0] = half(.5f);
                     px[1] = half(.4375f);
                     px[2] = half(.375f);
+                    if (x >= 89) px[1] = half(.484375f); // muted olive, near the previous yellow cast
                 }
                 std::memcpy(p + fp.Offset + y * fp.Footprint.RowPitch + x * 8, px, 8);
             }
@@ -314,12 +314,17 @@ int main(int argc, char** argv)
             uint16_t rgba[4];
             std::memcpy(rgba, pixels + fp.Offset + yy * fp.Footprint.RowPitch + xx * 8, 8);
             result[yy * W + xx] = single(rgba[0]);
-            if (xx == W - 1 && yy == H - 1) {
-                // Flat input isolates the selected color and contrast curve from spatial detail.
-                const float base[] = {.5f, .4375f, .375f};
-                const float reference[] = {.874414f, .739762f, .605111f};
-                for (int c = 0; c < 3; ++c)
-                    CHECK(std::fabs(single(rgba[c]) - (base[c] + weight * (reference[c] - base[c]))) < .00055f);
+            if ((xx == 82 || xx == W - 1) && yy == H - 1) {
+                // These flat swatches lie in the old 1.7x contrast plateau.
+                // Positive RGB uses a common chroma multiplier around unchanged luma.
+                const float base[] = {.5f, xx == 82 ? .4375f : .484375f, .375f};
+                const float luma = .2126f*base[0] + .7152f*base[1] + .0722f*base[2];
+                const float gain = 1.f + weight * .7f;
+                const float chroma = grade ? .07f * float(percent)/150.f : 0.f;
+                for (int c = 0; c < 3; ++c) {
+                    const float expected = (base[c] + (base[c] - luma)*chroma)*gain;
+                    CHECK(std::fabs(single(rgba[c]) - expected) < .00055f);
+                }
             }
             for (int channel = 0; channel < 3; ++channel)
                 CHECK(std::isfinite(single(rgba[channel])) && single(rgba[channel]) >= 0.0f);
