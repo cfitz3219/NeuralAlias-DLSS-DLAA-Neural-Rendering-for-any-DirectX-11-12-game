@@ -242,18 +242,17 @@ add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
   VERBATIM)
 add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
 
-# Compile sharpening variants and embed the fixed color lookup outside the game.
+# Compile sharpening variants outside the game.
 add_executable(na_sharpen_shader_gen construction/tools/sharpen_shader_gen.cpp)
 target_link_libraries(na_sharpen_shader_gen PRIVATE abundance_options d3dcompiler)
 set(NA_SHARPEN_DIR "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
 set(NA_SHARPEN_BUILT "${NA_SHARPEN_DIR}/sharpen_programs_built.inc")
-set(NA_SHARPEN_CUBE "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_grade_cube.bin")
 add_custom_command(OUTPUT "${NA_SHARPEN_BUILT}"
   COMMAND ${CMAKE_COMMAND} -E make_directory "${NA_SHARPEN_DIR}"
-  COMMAND na_sharpen_shader_gen "${NA_SHARPEN_BUILT}" "${NA_SHARPEN_CUBE}"
-  DEPENDS na_sharpen_shader_gen "${NA_SHARPEN_CUBE}"
+  COMMAND na_sharpen_shader_gen "${NA_SHARPEN_BUILT}"
+  DEPENDS na_sharpen_shader_gen
           "${CMAKE_CURRENT_SOURCE_DIR}/src/host_dx12/j2/sharpen_edge_shader.inc"
-  COMMENT "Compiling sharpening shaders and embedding the color lookup"
+  COMMENT "Compiling sharpening shaders"
   VERBATIM)
 add_custom_target(sharpen_programs_built DEPENDS "${NA_SHARPEN_BUILT}")
 

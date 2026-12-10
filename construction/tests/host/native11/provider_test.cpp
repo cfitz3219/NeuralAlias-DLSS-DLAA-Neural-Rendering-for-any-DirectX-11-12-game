@@ -4494,7 +4494,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         float result[4]{};
         const bool read_result = ReadCopy(g, result, g.color.Get());
         // Expected grade at 49 for the two flat fixture colors (packed floating point).
-        const float expected[2][3] = {{.0088f, .3169f, .6191f}, {.0253f, .9153f, 1.8053f}};
+        const float expected[2][3] = {{0.14543f, 0.29434f, 0.44033f}, {0.42042f, 0.85075f, 1.28107f}};
         const float* rgb = expected[px[0] > .2f ? 1 : 0];
         std::printf("native sharpening at 49, grade on: %.4f %.4f %.4f\n", result[0], result[1], result[2]);
         expect(read_result && std::fabs(result[0] - rgb[0]) < .04f && std::fabs(result[1] - rgb[1]) < .04f &&
