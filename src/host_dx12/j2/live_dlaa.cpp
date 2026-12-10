@@ -4,6 +4,7 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
+#include "host_dx12/diag/flow_pairs.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -5634,6 +5635,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
                 }
             }
+            na::flow_pairs::Frame("dx12");
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             if(measured){

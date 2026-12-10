@@ -177,6 +177,7 @@ struct Stats {
     uint64_t hinted = 0;          // pairs the engine ran with temporal hints (continuous chain)
     uint64_t skipped_busy = 0, skipped_split = 0, skipped_msaa = 0, skipped_reset = 0, skipped_resize = 0;
     uint64_t engine_failed = 0, watchdog_trips = 0;
+    uint64_t stood_down = 0;      // the engine could not keep up once it had run: AMD measures for the rest of the run (no cycling)
     // Last read-back frame (pixels): accepted residual, and why others were not.
     uint64_t px_accepted = 0, px_invalid = 0, px_small = 0, px_cost = 0, px_offscreen = 0, px_image = 0; // px_image includes flat pixels
     uint64_t px_flicker = 0;      // passed every check but has no agreeing residual from the previous pair yet (jitter flicker)

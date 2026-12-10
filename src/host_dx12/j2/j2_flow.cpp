@@ -25,8 +25,11 @@ using Microsoft::WRL::ComPtr;
 namespace na::j2::flow {
 namespace {
 
-constexpr uint32_t kInputs = 3;  // encoded images: current, previous, one retiring
-constexpr uint32_t kGrids = 2;   // engine outputs (one being read while the other is written)
+// Room for a graphics card that runs several frames behind the game (Frame Generation on a card at its
+// limit, Cort's WWII runs of 2026-12-10: with three images and two outputs the engine had "no pair, the
+// previous motion result is still in use" every few frames, and the AMD search filled in between).
+constexpr uint32_t kInputs = 5;  // encoded images: current, previous, and those still read by frames in flight
+constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read by frames in flight
 constexpr uint32_t kSlots = 8;   // >= J2's ring (6): descriptor blocks and read-back slots
 constexpr uint32_t kPre = 8;     // pre-list allocators
 constexpr uint32_t kCounters = 10; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, (unused), cost_sum, cost_n
@@ -363,6 +366,21 @@ void latch(const char* r)
 {
     set_reason(r);
     g.latched = true;
+}
+// VARIANT: flow/one-engine-no-cycling
+// Cort 2026-12-10: "2 engines were never meant to run together or in tandem. if NVIDIA can't run it falls
+// back to AMD and stays there. No cycling". Once the engine has measured a pair, a frame it cannot measure
+// because its own earlier work is still in use on the card ends its part in this run: every caller then
+// gets no ticket, measures with the AMD search (on the folded picture at a level), and the log says so once.
+void stand_down(const char* what)
+{
+    char b[160];
+    std::snprintf(b, sizeof b, "NVIDIA's optical flow could not keep up with the game (%s): AMD's optical flow measures for the rest of this run.", what);
+    latch(b);
+    g.stats.active = 0;
+    ++g.stats.stood_down;
+    na::eventlog::Emit("flow_engine", "verdict=amd_from_here_on why=\"%s\" nvidia_pairs=%llu skipped_busy=%llu", b,
+                       static_cast<unsigned long long>(g.stats.pairs), static_cast<unsigned long long>(g.stats.skipped_busy));
 }
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b, UINT sub = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
@@ -906,8 +924,9 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     Pre& pre = g.pre[g.pre_next];
     if (cur < 0 || g.ready->GetCompletedValue() < pre.ready) {
         ++g.stats.skipped_busy;
-        set_reason("Camera-only this frame: the previous motion images are still in use.");
         g.last_committed = -1; // the next frame cannot pair with a skipped one
+        if (g.stats.pairs) stand_down("its earlier pictures were still in use on the graphics card");
+        else set_reason("Camera-only this frame: the previous motion images are still in use.");
         return t;
     }
     // Pair only with the frame J2's camera history pairs with.
@@ -932,8 +951,10 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
             }
         }
         if (!gr) {
-            pair = false; gr = nullptr; ++g.stats.skipped_busy;
-            why_not = "Camera-only this frame: the previous motion result is still in use.";
+            ++g.stats.skipped_busy;
+            g.last_committed = -1;
+            stand_down("its earlier results were still in use on the graphics card");
+            return t;
         }
     }
     // Pre list: copy the scene subresource, encode it into img[cur].

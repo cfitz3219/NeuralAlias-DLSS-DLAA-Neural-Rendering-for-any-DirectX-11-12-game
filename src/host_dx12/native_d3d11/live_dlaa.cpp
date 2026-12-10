@@ -8,6 +8,7 @@
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
+#include "host_dx12/diag/flow_pairs.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
@@ -1143,6 +1144,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                         nvidia_why, j2::flow::GetStats().reason);
             }
         }
+        na::flow_pairs::Frame("dx11");
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
         screen_model = folded_flow ? nullptr : tier.screen_model; // a folded model is in folded pixels: nothing learned
         if (measured) {

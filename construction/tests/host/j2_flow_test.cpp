@@ -731,13 +731,20 @@ int case_saturation(test::Device& d, FakeEngine& fake)
     fl::Ticket t2 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(2, 1, 0, 0));
     CHECK(t2.pair);
     h.Frame(t2, 0, 0, nullptr);
-    fl::Ticket t3 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(3, 2, 0, 0));
-    CHECK(t3.pair); // the third image slot is free
-    h.Frame(t3, 0, 0, nullptr);
+    // Five image slots: frames 3, 4 and 5 still find a free one while every earlier job is stuck.
+    for (uint64_t f = 3; f <= 5; ++f) {
+        fl::Ticket tn = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(f, f - 1, 0, 0));
+        CHECK(tn.pair);
+        h.Frame(tn, 0, 0, nullptr);
+    }
     const uint64_t busy0 = fl::GetStats().skipped_busy;
-    fl::Ticket t4 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(4, 3, 0, 0));
+    fl::Ticket t4 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(6, 5, 0, 0));
     CHECK(!t4.valid); // every image is still read by a stuck job: skip, never overwrite
     CHECK(fl::GetStats().skipped_busy == busy0 + 1);
+    // No cycling: an engine that has measured and then cannot keep up stands down for the rest of the run.
+    CHECK(fl::GetStats().stood_down == 1 && fl::GetStats().latched == 1);
+    fl::Ticket t5 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(7, 6, 0, 0));
+    CHECK(!t5.valid && fl::GetStats().stood_down == 1); // and it is not asked again
     CHECK(h.WaitJ2(5000)); // the watchdog released the queue
     const fl::Stats st = fl::GetStats();
     std::printf("watchdog trips %llu latched %u \"%s\"\n", (unsigned long long)st.watchdog_trips, st.latched, st.reason);
