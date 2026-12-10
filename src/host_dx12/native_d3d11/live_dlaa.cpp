@@ -2222,7 +2222,7 @@ bool FormatMenuStatus(char* out, size_t capacity)
     const auto size = delivered_size.load(std::memory_order_relaxed);
     const bool running = j2::Enabled() && !j2::Paused() && last && GetTickCount64() - last < 1000;
     if (running)
-        std::snprintf(out, capacity, "Native DX11 DLAA running at %u Ãƒâ€” %u. %llu frames improved.%s",
+        std::snprintf(out, capacity, "Native DX11 DLAA running at %u x %u. %llu frames improved.%s",
                       unsigned(size >> 32), unsigned(size), static_cast<unsigned long long>(delivered.load()),
                       j2::Jitter() && raster_slot.load() < 0 ? " Jitter is waiting for a matched scene sample." : "");
     else if (j2::Paused()) {
