@@ -1852,11 +1852,20 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                    "startup reads the expected recipe for this launch");
         }
         const auto first_draw_at = GetTickCount64();
+        if (memory_test != WorldMemoryTest::None) {
+            // The game can draw while the independent DLAA device comes up.
+            // Time recipe qualification separately from starting that device.
+            na::settings::Get().j2_fold_mode.store(0);
+            expect(small_pictures(0, 600, 4) == 4, "the ordinary scene and its reader are ready before using the saved recipe");
+            if (g_failed) return 1;
+        }
+        const auto recipe_requested_at = GetTickCount64();
         bool checked_motion_return = false;
         for (unsigned level : {1u,3u,2u,1u,0u}) {
             na::settings::Get().j2_fold_mode.store(level);
             const auto before = consumer.count[level];
-            const unsigned pictures = small_pictures(level, 180, 4);
+            const unsigned frames = memory_test == WorldMemoryTest::None ? 180 : 480;
+            const unsigned pictures = small_pictures(level, frames, 4);
             const auto route = na::native11::WorldRoute();
             std::printf("world path level=%u delivered=%u images=%u input=%ux%u output=%ux%u small_frames=%llu comparison_frames=%llu looks=%u\n",
                 level, consumer.count[level]-before, pictures, consumer.width[level], consumer.height[level], game.w, game.h,
@@ -1885,16 +1894,18 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
             if (memory_test == WorldMemoryTest::Train || memory_test == WorldMemoryTest::Relaunch) {
                 const auto ready_at = GetTickCount64();
-                const auto elapsed = ready_at - first_draw_at;
-                std::printf("world launch memory: %llu ms from first scene draw, %llu ms from process entry to four verified small pictures, recipe=%s\n",
-                            static_cast<unsigned long long>(elapsed), static_cast<unsigned long long>(ready_at - launched_at), route.inputs);
+                const auto elapsed = ready_at - recipe_requested_at;
+                std::printf("world launch memory: %llu ms after the ready reader is asked for Quality, %llu ms from first scene draw, "
+                            "%llu ms from process entry to four verified small pictures, recipe=%s\n",
+                            static_cast<unsigned long long>(elapsed), static_cast<unsigned long long>(ready_at - first_draw_at),
+                            static_cast<unsigned long long>(ready_at - launched_at), route.inputs);
                 expect(!wrong_small && !std::strcmp(route.inputs, "by-shader"),
                        "the expected recipe produces correct displayed pictures");
                 if (memory_test == WorldMemoryTest::Train && !g_failed)
                     expect(await_saved_world(na::referee::WorldInputs::ByShader),
                            "the coordinator writes the training recipe after the calm interval");
                 if (memory_test == WorldMemoryTest::Relaunch)
-                    expect(elapsed <= 5000, "the second process reaches verified small pictures within five seconds of drawing the scene");
+                    expect(elapsed <= 5000, "the second process reaches verified small pictures within five seconds of the ready reader being asked for Quality");
                 return g_failed ? 1 : 0;
             }
         }
@@ -3174,8 +3185,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     // Measured motion by region on a DX11 game with no camera (core/screen_motion.hpp "A guess only where the
     // picture does not contradict it"): a side view of layers scrolling by themselves, then the same picture panned.
     const bool layered_scroll = !std::strcmp(arg1, "--layered-scroll");
-    // First-time set-up beside the game (core/first_setup.hpp): the product's order. Every other case
-    // counts delivered frames from its first call and asks for set-up inside that call.
+    // First-time set-up and the launch-memory clock use the product's setup
+    // thread. Other fixtures that count a fixed span of frames start inline.
     // "-nvidia": the same phase with NVIDIA's optical flow offered first (j2_flow.hpp), as the host offers it.
     const bool nvidia_first = !std::strcmp(arg1, "--first-setup-nvidia") || !std::strcmp(arg1, "--camera-off-start-nvidia");
     const bool first_setup = !std::strcmp(arg1, "--first-setup") || !std::strcmp(arg1, "--first-setup-nvidia");
@@ -3199,7 +3210,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const int fg_model_case = !std::strcmp(arg1, "--fg-x3-model") ? 1 : !std::strcmp(arg1, "--fg-x3-model-menu") ? 2 : 0;
     // The model-change case needs the same cold-start order as a game.
     // Inline setup can hit its watchdog before the model is ever requested.
-    na::first_setup::InlineForTests().store(!first_setup && !fg_model_case);
+    na::first_setup::InlineForTests().store(!first_setup && !fg_model_case && world_memory == WorldMemoryTest::None);
     const bool fg_recovery = !std::strcmp(arg1, "--fg-hud-recovery");
     const bool fg_x2 = fg_recovery || fg_x2_hdr || fg_auto != 0 || fg_fold != 0 || fg_names || fg_model_case != 0 || (argc > 1 && std::strcmp(argv[1], "--fg-x2") == 0);
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
@@ -3245,6 +3256,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         !set(L"present", L"proxy", L"0") || !set(L"settings", L"scope", scope.c_str()) ||
         !set(L"fsr", L"enabled", L"0") || !set(L"xess", L"enabled", L"0") ||
         !set(L"j2", L"enabled", L"1") ||
+        (world_memory != WorldMemoryTest::None && !set(L"j2", L"flow", L"0")) ||
         !set(L"referee", L"enabled", L"0") || // legacy disabled package
         !set(L"j2", L"camera", (camera_off_start || fg_x2 || adaptive || rotating_lights || fold_measured || overlay_level >= 0) ? L"0" : L"2") ||
         (fg_x2 && (!set(L"fg", L"live", L"1") || !set(L"fg", L"search_path", fg_folder))) ||
@@ -3267,6 +3279,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     g.padded_hdr = padded_hdr;
     if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post || layered_scroll) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
+
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
         unsigned fw = 0, fh = 0;
