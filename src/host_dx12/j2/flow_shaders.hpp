@@ -118,8 +118,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y);
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
-            else if (texture_at(p) < texture_min) why = 5; // flat: the image cannot confirm a residual
             else {
+                bool flat = texture_at(p) < texture_min;
                 float e_flow = image_error(p, raw);
                 // Camera alone, under both jitter conventions: when the colour carries no jitter,
                 // the stabilised pair is shifted by dj and that shift is not object motion.
@@ -130,6 +130,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // motion without imposing a larger displacement cutoff. At the
                 // loosest ratio (1), equal matches still cannot invent movement.
                 if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
+                // VARIANT: flow/flat-contradiction
+                // A flat spot cannot confirm a small residual: two right answers differ there by less than its
+                // own contrast. It can still refute the camera: when the camera's vector lands on a picture that
+                // differs by more than twice that contrast and the measured one matches four times better, the
+                // camera does not describe this pixel (a dark weapon or hand held in front of the camera, drawn
+                // with its own depth range). Anything less stays refused as before.
+                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
             }
         }
         if (why == 0) {

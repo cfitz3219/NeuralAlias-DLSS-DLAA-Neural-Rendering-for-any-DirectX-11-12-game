@@ -8,7 +8,7 @@
 // those leaves at full and at half size, at the strict acceptance rules and at looser ones, alone
 // and together with the supplied motion.
 //
-//   flow_motion_dump <capture folder> <out folder> --mode none|camera|total [--loosen 0..100] [--frames N]
+//   flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX]
 //                    [--fold-source quality|performance | --fold-input quality|performance]
 //
 //   --fold-input L    run on the folded picture of level L (one pixel of each block kept, the last one, as
@@ -31,6 +31,13 @@
 //                   only moves with the camera) and the flow corrects it where the pictures show
 //                   something moving by itself. The folder's metadata must carry "trial_shear_px":
 //                   motion in pixels per unit of depth (the scene's parallax is its depth times a pan).
+//   --mode game     a capture made in a game (the menu's "Capture DLAA"): the camera is the one the game run
+//                   used, read from each frame's metadata ("inv_vp_current_row", "vp_previous_row"), composed as
+//                   the live routes compose it, and the flow corrects it as in a game. The colour plane is read
+//                   in the capture's own format. Named question it was added for (2026-12-09): does a weapon
+//                   held in front of the camera get the motion the pictures show, or the camera's?
+//   --residual-max N  the longest residual the arbiter adds to the camera's vector whole (pixels); longer ones are
+//                   scaled to it. Left out: the arbiter's default. 64 is what the program used until 2026-12-09.
 //   --mode total    the program's no-camera path: total motion measured on the two pictures, with
 //                   the screen's own motion fitted where they cannot measure. --loosen is not read there.
 //
@@ -47,6 +54,7 @@
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/nr/native_fg.hpp"
+#include "providers/camera/camera_tracker.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -107,6 +115,39 @@ bool Two(const std::string& s, const char* key, float* a, float* b)
     if (end2 == q) return false;
     *a = static_cast<float>(x);
     *b = static_cast<float>(y);
+    return true;
+}
+// "key": [16 numbers] in the capture's flat metadata (a game capture's camera matrices, row vectors).
+bool Sixteen(const std::string& s, const char* key, na::camera::Matrix* out)
+{
+    const std::string quoted = std::string("\"") + key + "\"";
+    size_t p = s.find(quoted);
+    if (p == std::string::npos) return false;
+    p = s.find('[', p);
+    if (p == std::string::npos) return false;
+    const char* q = s.c_str() + p + 1;
+    for (size_t i = 0; i < 16; ++i) {
+        while (*q == ' ' || *q == ',') ++q;
+        char* end = nullptr;
+        const double v = std::strtod(q, &end);
+        if (end == q) return false;
+        (*out)[i] = v;
+        q = end;
+    }
+    return true;
+}
+// "key": number.
+bool One(const std::string& s, const char* key, double* out)
+{
+    const std::string quoted = std::string("\"") + key + "\"";
+    size_t p = s.find(quoted);
+    if (p == std::string::npos) return false;
+    p = s.find(':', p);
+    if (p == std::string::npos) return false;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str() + p + 1, &end);
+    if (end == s.c_str() + p + 1) return false;
+    *out = v;
     return true;
 }
 std::string FrameFile(const std::string& folder, uint32_t index, const char* what)
@@ -220,7 +261,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|total [--loosen 0..100] [--frames N] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR]\n");
     return 2;
 }
 } // namespace
@@ -233,6 +274,7 @@ int main(int argc, char** argv)
     na::fold::Block source_block{};
     na::fold::Block input_block{};
     uint32_t loosen = 0, max_frames = 0;
+    float residual_max = 0; // 0: the arbiter's own default (motion/measured-beats-camera); 64 is the limit it had before
     na::fold::Block sample_block{};
     std::string compare_dir;
     for (int i = 3; i < argc; ++i) {
@@ -255,10 +297,11 @@ int main(int argc, char** argv)
         else if (a == "--compare" && value) { compare_dir = value; ++i; }
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
+        else if (a == "--residual-max" && value) { residual_max = static_cast<float>(std::strtod(value, nullptr)); ++i; }
         else return Usage();
     }
-    const bool total = mode == "total", camera = mode == "camera";
-    if (!total && !camera && mode != "none") return Usage();
+    const bool total = mode == "total", camera = mode == "camera", game = mode == "game";
+    if (!total && !camera && !game && mode != "none") return Usage();
     if (!total && input_block.x != 1) return Usage();
     const bool sampled = sample_block.x != 1 || sample_block.y != 1;
     if (sampled && (!total || input_block.x != 1 || input_block.y != 1)) return Usage();
@@ -290,7 +333,11 @@ int main(int argc, char** argv)
     ID3D12Device* dev = d.device.Get();
 
     Input color, depth;
-    REQUIRE(MakeInput(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &color));
+    double color_format = 10;
+    One(meta, "color_format", &color_format);
+    const bool packed_color = game && color_format == 26; // a game's scene colour, R11G11B10_FLOAT
+    if (game && color_format != 26 && color_format != 10) { Log("FATAL: --mode game reads colour formats 26 and 10, this capture has %g", color_format); return 1; }
+    REQUIRE(MakeInput(dev, w, h, packed_color ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, packed_color ? 4 : 8, &color));
     REQUIRE(MakeInput(dev, w, h, DXGI_FORMAT_R32_FLOAT, 4, &depth));
     Result motion, prov;
     REQUIRE(MakeResult(dev, ow, oh, DXGI_FORMAT_R32G32_FLOAT, 8, &motion));
@@ -364,6 +411,7 @@ int main(int argc, char** argv)
         na::motion::gpu::Inputs in{};
         in.depth = depth.tex.Get();
         in.depth_clear = 0.0f; // reversed depth: 0 is "nothing drawn"; the scene draws every pixel
+        if (residual_max > 0) in.config.residual_max_px = residual_max;
         if (total) {
             const float nan = std::numeric_limits<float>::quiet_NaN();
             for (int j = 0; j < 16; ++j) in.inv_view_proj_current.m[j] = in.view_proj_previous.m[j] = nan;
@@ -377,6 +425,13 @@ int main(int argc, char** argv)
             if (camera) {
                 in.view_proj_previous.m[8] = 2.0f * shear_x / static_cast<float>(w);
                 in.view_proj_previous.m[9] = -2.0f * shear_y / static_cast<float>(h);
+            } else if (game) {
+                // As the live routes (native_d3d11/live_dlaa.cpp): current clip to previous clip as ONE matrix
+                // composed in double; the arbiter's second matrix stays the identity.
+                na::camera::Matrix inverse_now{}, previous{};
+                REQUIRE(Sixteen(meta, "inv_vp_current_row", &inverse_now) && Sixteen(meta, "vp_previous_row", &previous));
+                const na::camera::Matrix composed = na::camera::ComposeReprojectionRow(inverse_now, previous);
+                for (size_t j = 0; j < 16; ++j) in.inv_view_proj_current.m[j] = static_cast<float>(composed[j]);
             }
             in.jitter_current_px[0] = jx;
             in.jitter_current_px[1] = jy;

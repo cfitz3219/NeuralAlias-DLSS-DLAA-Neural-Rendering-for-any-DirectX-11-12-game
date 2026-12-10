@@ -161,8 +161,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 p = float2(id.xy) + 0.5;
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
-            else if (texture_at(p) < texture_min) why = 5; // flat: the image cannot confirm a residual
             else {
+                bool flat = texture_at(p) < texture_min;
                 float e_flow = image_error(p, raw);
                 float e_cam = image_error(p, raw - r);
                 // Camera wins an ambiguous match. The old absolute .02 allowance
@@ -171,6 +171,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // motion without imposing a larger displacement cutoff. At the
                 // loosest ratio (1), equal matches still cannot invent movement.
                 if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
+                // VARIANT: flow/flat-contradiction
+                // The same rule as flow_shaders.hpp accept: a flat spot cannot confirm a small residual, but
+                // it can refute a camera vector that lands on a clearly different picture.
+                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
             }
         }
         if (why == 0) {
