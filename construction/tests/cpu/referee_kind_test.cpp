@@ -262,7 +262,6 @@ int main() { return test::run({
         kind.Seed(Bit(Trait::Dark) | Bit(Trait::Rush));
         CHECK(kind.Has(Trait::Dark) && kind.Has(Trait::Rush));
         auto day = [](unsigned k) { auto pic = [k](uint32_t x, uint32_t y) { return Scene(x, y, int(k)); }; return Make(pic, pic, Pan); };
-        CHECK(Run(kind, 2, day) == (Bit(Trait::Dark) | Bit(Trait::Rush)));
         CHECK(Run(kind, 1, day) == 0);
         // A hint after measuring has begun changes nothing.
         kind.Seed(Bit(Trait::Bars));

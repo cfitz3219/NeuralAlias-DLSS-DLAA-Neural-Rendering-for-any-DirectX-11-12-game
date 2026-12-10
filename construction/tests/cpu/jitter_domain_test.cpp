@@ -58,7 +58,11 @@ int main() {
             na::jitter::Remembered().Put(7, 0, static_cast<uint32_t>(Convention::Unjittered)); // game record
             na::jitter::Remembered().Put(7, 0, static_cast<uint32_t>(Convention::Opposite), true); // old settings only fill a gap
             const Source s4{13,2000,820,24}; b.Bind(s4); CHECK(b.Get()==Convention::Unjittered);
-            CHECK(!b.Observe(s4,{60,100000,1000,95000,1000})); // one contrary window is not enough
+            CHECK(!b.Observe(s4,{45,100000,30000,30000,30000}) && b.Get()==Convention::Unjittered);
+            CHECK(b.Observe(s4,{60,100000,1000,95000,1000}) && b.Get()==Convention::Unknown);
+            ColourDomain another(7);
+            another.Bind({14,1280,720,24});
+            CHECK(another.Get()==Convention::Unknown); // never seed the withdrawn launch recipe again
             CHECK(b.Observe(s4,{120,100000,1000,95000,1000}) && b.Get()==Convention::Raster);
         }},
         {"opposite sign is established separately rather than guessed from any shifted match", [] {
