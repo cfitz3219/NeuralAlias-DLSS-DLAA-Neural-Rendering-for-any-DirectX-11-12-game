@@ -83,7 +83,7 @@ private:
     void SetLodText();
     void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
-    bool preparing_ = false, failed_ = false;
+    bool preparing_ = false, failed_ = false, engaged_ = false;
     bool color_contrast_offered_ = false;
     bool color_contrast_ = true;
     int level_ = 0, sharpness_ = 49;
