@@ -1011,12 +1011,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
     }
-    // VARIANT: flow/nvidia-on-block-shaded-levels
+    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), when switched on:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
     // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
     // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
     const bool fsr = dlss::UsingFsr316();
-    const bool nvidia_measures = measured && !fsr && j2::flow::Enabled() &&
+    const bool levels_nvidia = settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    const bool nvidia_measures = levels_nvidia && measured && !fsr && j2::flow::Enabled() &&
                                  j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) &&
                                  j2::flow::Usable(ci.width, ci.height, ci.format);
     if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures) {
@@ -1116,6 +1117,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!folded_flow && ff.raster_confirmed) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                (!levels_nvidia && (ff.block_x != 1 || ff.block_y != 1)) ? "the picture is shaded in blocks: a level is measured by the AMD search" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;

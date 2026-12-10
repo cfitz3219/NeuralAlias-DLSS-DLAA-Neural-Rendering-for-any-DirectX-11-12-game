@@ -188,6 +188,12 @@ struct Settings {
     // shown by the shaders method (the Fold) on DX11 and DX12 alike. The world-drawn-small code is kept and
     // its tests switch it on; nothing else does. 0 = shelved, 1 = the world drawn small is tried first.
     std::atomic<uint32_t> world_small_offered{0};
+    // VARIANT: flow/nvidia-on-block-shaded-levels
+    // 0 (default): Quality and Performance in the shaders method are measured by the AMD search on the
+    // level's folded picture; NVIDIA's engine measures DLAA. 1: NVIDIA's engine measures the levels too, on
+    // the whole picture. Cort's WWII walking capture of 2026-12-10 replayed on the RTX card: the AMD search
+    // on the folded picture left no pixel without motion, NVIDIA's at a level left 10 to 34 % without.
+    std::atomic<uint32_t> flow_nvidia_on_levels{0};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often

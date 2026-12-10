@@ -4125,6 +4125,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // Without "-nvidia" NVIDIA's flow is held off, so the AMD search on the folded picture (the fallback
         // for machines whose driver has no engine) stays proven on every card.
         na::j2::flow::SetEnabled(fold_nvidia);
+        st.flow_nvidia_on_levels.store(fold_nvidia ? 1u : 0u); // the kept variant: NVIDIA's engine measures the level
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;
         int switched_at = -1;

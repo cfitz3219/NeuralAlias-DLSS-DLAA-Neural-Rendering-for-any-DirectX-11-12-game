@@ -5312,11 +5312,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const bool fsr = na::dlss::UsingFsr316();
     const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf); // its set-up runs beside the game, never in this call
-    // VARIANT: flow/nvidia-on-block-shaded-levels
+    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), when switched on:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
     // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
     // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
-    const bool nvidia_measures = nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
+    const bool levels_nvidia = na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    const bool nvidia_measures = levels_nvidia && nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
     if (nvidia_asked) {
         na::j2::flow::Source fs;
         if (fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) { // a folded frame: drawn in blocks
@@ -5611,7 +5612,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
-            if (!folded_flow && frame.raster_confirmed && flow_ticket && flow_ticket->pair) {
+            const bool level_blocks = !levels_nvidia && (frame.block_x != 1 || frame.block_y != 1); // a level is measured by the AMD search
+            if (!folded_flow && frame.raster_confirmed && !level_blocks && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
                 if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
@@ -5623,6 +5625,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     color_msaa ? "the scene colour is multisampled" :
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
+                    level_blocks ? "the picture is shaded in blocks: a level is measured by the AMD search" :
                     !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
