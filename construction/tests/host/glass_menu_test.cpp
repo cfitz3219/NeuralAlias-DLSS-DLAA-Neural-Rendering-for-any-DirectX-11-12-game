@@ -419,6 +419,12 @@ int main(int argc, char** argv)
     }
     std::printf("loupe controls: loupe=%d snapshot=%d new_pair=%d split_screen=%d\n", g_calls.loupe[0], g_calls.loupe[1], g_calls.loupe[2], g_calls.loupe[3]);
     CHECK(g_calls.loupe[0] && g_calls.loupe[1] && g_calls.loupe[2] && g_calls.loupe[3]); // Loupe, Snapshot, New pair, Split screen
+    // The sweep above presses whatever lies on the strip, More included, so the cards may be left standing
+    // open over the scene. Opening the menu afresh closes them; only then is a point up in the scene off the dock.
+    in.just_opened = true;
+    frame(in, false);
+    in.just_opened = false;
+    for (int n = 0; n < 120; ++n) frame(in, false);
     na::glass::MenuInput scene{};
     scene.have_mouse = true;
     scene.mouse_x = 400; scene.mouse_y = 200;
