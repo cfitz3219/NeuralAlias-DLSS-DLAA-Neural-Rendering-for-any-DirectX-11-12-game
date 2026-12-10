@@ -451,19 +451,19 @@ int main()
             }
         }
     }
-    {   // Motion preparation: fill and dead zone.
+    {   // Motion preparation: preserve still surfaces and continuous subpixel motion.
         constexpr uint32_t PW = 37, PH = 21;
         std::vector<float> m(size_t(PW) * PH * 2, 0.f);
         auto at = [&](std::vector<float>& v, uint32_t x, uint32_t y) { return &v[(size_t(y) * PW + x) * 2]; };
-        at(m, 10, 10)[0] = 4.f;   // one known vector: its neighbours within 16 px take it
-        at(m, 30, 3)[1] = 0.3f;   // a short known vector (0.3 * 2 = 0.6 px): Frame Generation's copy drops it
+        at(m, 10, 10)[0] = 4.f;   // moving foreground beside a stationary surface
+        at(m, 30, 3)[1] = 0.3f;   // a short known vector (0.3 * 2 = 0.6 px): Frame Generation attenuates it continuously
         test::List l;
         REQUIRE(l.Create(d.device.Get()));
         std::vector<ComPtr<ID3D12Resource>> keep;
         auto t_in = test::CreateTexture(d.device.Get(), PW, PH, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
         REQUIRE(t_in);
-        at(m, 14, 10)[0] = NAN;      // a good neighbour supplies this missing measurement
-        at(m, 18, 10)[1] = INFINITY; // invalid neighbours must never poison the fill
+        at(m, 14, 10)[0] = NAN;      // missing measurement next to the moving foreground
+        at(m, 18, 10)[1] = INFINITY; // invalid measurements must stay finite
         at(m, 0, 20)[0] = NAN;       // no finite measurement within reach
         upload(d, l, t_in.Get(), m.data(), PW * 8, PH, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, keep);
         na::fg::MotionPrep prep;
@@ -478,14 +478,12 @@ int main()
         auto filled = rows_of<float>(rf.Get(), ff, PW * 2, PH), for_fg = rows_of<float>(rg.Get(), fg, PW * 2, PH);
         CHECK(std::all_of(filled.begin(), filled.end(), [](float v){ return std::isfinite(v); }));
         CHECK(std::all_of(for_fg.begin(), for_fg.end(), [](float v){ return std::isfinite(v); }));
-        CHECK(at(filled, 10, 10)[0] == 4.f);                 // known: unchanged
-        CHECK(at(filled, 14, 10)[0] == 4.f);                 // 4 px away on the grid: filled
-        CHECK(at(filled, 26, 10)[0] == 4.f);                 // 16 px away: filled (the farthest ring)
-        CHECK(at(filled, 0, 20)[0] == 0.f && at(filled, 0, 20)[1] == 0.f); // nothing known within reach: stays zero
-        CHECK(at(filled, 30, 3)[1] == 0.3f && at(for_fg, 30, 3)[1] == 0.f); // dead zone only in Frame Generation's copy
-        CHECK(at(for_fg, 14, 10)[0] == 4.f);                 // 8 px: kept
-        std::printf("motion prep: filled (14,10)=%.2f (26,10)=%.2f, short vector %.2f -> %.2f for Frame Generation\n",
-                    at(filled, 14, 10)[0], at(filled, 26, 10)[0], at(filled, 30, 3)[1], at(for_fg, 30, 3)[1]);
+        CHECK(at(filled, 10, 10)[0] == 4.f && at(for_fg, 10, 10)[0] == 4.f);
+        CHECK(at(filled, 14, 10)[0] == 0.f && at(for_fg, 14, 10)[0] == 0.f);
+        CHECK(at(filled, 26, 10)[0] == 0.f && at(for_fg, 26, 10)[0] == 0.f);
+        CHECK(at(filled, 0, 20)[0] == 0.f && at(filled, 0, 20)[1] == 0.f);
+        CHECK(at(filled, 30, 3)[1] == 0.3f);
+        CHECK(std::abs(at(for_fg, 30, 3)[1] - 0.252f) < 1e-5f);
     }
     return test::finish("fg_steady_pass_test");
 }

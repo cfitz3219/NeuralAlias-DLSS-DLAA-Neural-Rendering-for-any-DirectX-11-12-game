@@ -5,6 +5,7 @@
 #include <cstddef>
 namespace na::motion::gpu {struct Inputs;}
 namespace na::j2::compute_flow {
+enum class CameraLane { None, Dx11, Dx12 };
 struct Frame {
     // slot is the caller's ring hint; private resources follow recording leases.
     uint64_t frame=0,previous=0;uint32_t generation=0,slot=0;bool reset=false,hdr=false;
@@ -42,6 +43,7 @@ struct Frame {
     // total only: the newest frame already submitted with a DLSS reset (0 = none yet). A scene cut
     // measured on a later pair than that makes Record ask for a reset through Ticket::cut_reset.
     uint64_t last_reset_frame=0;
+    CameraLane camera_lane = CameraLane::None;
 };
 struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back

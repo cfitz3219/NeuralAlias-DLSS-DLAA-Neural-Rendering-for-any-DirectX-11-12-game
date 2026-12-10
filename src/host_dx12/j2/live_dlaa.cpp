@@ -5177,7 +5177,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
     const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
-                                !na::camera_trust::Frame(false);
+                                !na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame);
     const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
@@ -5513,9 +5513,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             in.inv_view_proj_current = to_mat4(composed);
             // M3 (camera_fit_gpu.hpp): basis of the six rigid camera corrections around this composed
             // matrix; compute_flow fits them on the GPU from depth + this pair's flow.
-            fit_basis = na::motion::gpu::MakeFitBasis(
-                composed.data(), cam.inv_view_proj_current_row.data(), cam.view_proj_previous_row.data(), cam.position.data());
-            in.fit_basis = &fit_basis;
+            if (na::motion::gpu::MakePerspectiveFitBasis(composed.data(), cam.inv_view_proj_current_row.data(),
+                                                         cam.view_proj_previous_row.data(), fit_basis))
+                in.fit_basis = &fit_basis;
             na::camera::Matrix id{};
             id[0] = id[5] = id[10] = id[15] = 1.0;
             in.view_proj_previous = to_mat4(id);
@@ -5564,6 +5564,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // Measured with viewport jitter: the sample is the viewports' own, exactly zero when no
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
+            frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
             frame.source_generation=pending.selection_version;
             frame.residual=object_flow;frame.camera_reconstruct=reconstruct && !measured;
             // Draw replay can also consume the fit. Keep it out of a single-variable comparison.
@@ -5609,11 +5610,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
-            if (measured && !folded_flow && frame.raster_confirmed && flow_ticket && flow_ticket->pair) {
+            if (!folded_flow && frame.raster_confirmed && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
                 if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
-            if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
+            if ((measured || frame.raster_confirmed) && !folded_flow) { // report the engine used by the shared fit or the measured field
                 const char* why = frame.engine_grid ? "" :
                     fsr ? "FSR selects AMD optical flow" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
@@ -6113,6 +6114,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
         fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
+        fin.picture = {na::nr::FrameSource::Dx12, g.frame};
         na::fg::OnEvaluate(l, fin);
     }
     if (evaluated && na::nr::WantsInputs()) {

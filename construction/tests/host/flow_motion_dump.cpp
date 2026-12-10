@@ -377,8 +377,12 @@ int main(int argc, char** argv)
         if (!ReadBytes(FrameFile(folder, index, "meta.json"), &bytes)) break;
         meta.assign(bytes.begin(), bytes.end());
         float jx = 0, jy = 0;
-        REQUIRE(Two(meta, "jitter_px", &jx, &jy));
-        REQUIRE(ReadBytes(FrameFile(folder, index, "color.raw"), &bytes));
+        // A reduced DLSS input can occupy a different grid from the scene the
+        // motion estimator saw. Replay its source and the matching raster sample.
+        const bool have_source = meta.find("\"source_color\"") != std::string::npos;
+        if (!Two(meta, "raster_jitter_px", &jx, &jy))
+            REQUIRE(Two(meta, "jitter_px", &jx, &jy));
+        REQUIRE(ReadBytes(FrameFile(folder, index, have_source ? "source_color.raw" : "color.raw"), &bytes));
         REQUIRE(Fill(l.list.Get(), &color, bytes, source_w, source_h, input_block));
         REQUIRE(ReadBytes(FrameFile(folder, index, "depth.raw"), &bytes));
         REQUIRE(Fill(l.list.Get(), &depth, bytes, source_w, source_h, input_block));
@@ -413,6 +417,7 @@ int main(int argc, char** argv)
         in.depth = depth.tex.Get();
         in.depth_clear = 0.0f; // reversed depth: 0 is "nothing drawn"; the scene draws every pixel
         if (residual_max > 0) in.config.residual_max_px = residual_max;
+        na::motion::gpu::FitBasis fit_basis{};
         if (total) {
             const float nan = std::numeric_limits<float>::quiet_NaN();
             for (int j = 0; j < 16; ++j) in.inv_view_proj_current.m[j] = in.view_proj_previous.m[j] = nan;
@@ -432,6 +437,8 @@ int main(int argc, char** argv)
                 na::camera::Matrix inverse_now{}, previous{};
                 REQUIRE(Sixteen(meta, "inv_vp_current_row", &inverse_now) && Sixteen(meta, "vp_previous_row", &previous));
                 const na::camera::Matrix composed = na::camera::ComposeReprojectionRow(inverse_now, previous);
+                if (na::motion::gpu::MakePerspectiveFitBasis(composed.data(), inverse_now.data(), previous.data(), fit_basis))
+                    in.fit_basis = &fit_basis;
                 for (size_t j = 0; j < 16; ++j) in.inv_view_proj_current.m[j] = static_cast<float>(composed[j]);
             }
             in.jitter_current_px[0] = jx;

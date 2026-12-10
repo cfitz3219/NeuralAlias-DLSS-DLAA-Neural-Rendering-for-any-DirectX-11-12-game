@@ -187,6 +187,7 @@ struct CaptureShot {
     uint64_t frame_id = 0, engine_frame = 0;
     HRESULT hr = S_OK;
     bool presented = false, copied = false;
+    UINT sync = 0, flags = 0;
     LONGLONG qpc = 0;
 };
 struct Capture {
@@ -987,6 +988,8 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     if (no_wait) na::latency::GeneratedPresent(engine_frame, true);
     else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     if (shot) {
+        shot->sync = sync;
+        shot->flags = pflags;
         shot->hr = hr;
         shot->presented = accepted;
         QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&shot->qpc));
@@ -1094,9 +1097,9 @@ void capture_write(Chain& c)
             }
             s.buffer.Reset(); // release as we go
             char line[400];
-            snprintf(line, sizeof line, "    {\"index\": %zu, \"kind\": \"%s\", \"frame_id\": %llu, \"engine_frame\": %llu, \"presented\": %s, \"present_result\": \"0x%08X\", \"time_ms\": %.3f, \"file\": \"%s\", \"why\": \"%s\"}%s\n",
+            snprintf(line, sizeof line, "    {\"index\": %zu, \"kind\": \"%s\", \"frame_id\": %llu, \"engine_frame\": %llu, \"presented\": %s, \"present_result\": \"0x%08X\", \"sync_interval\": %u, \"present_flags\": %u, \"time_ms\": %.3f, \"file\": \"%s\", \"why\": \"%s\"}%s\n",
                      i, s.kind, static_cast<unsigned long long>(s.frame_id), static_cast<unsigned long long>(s.engine_frame), s.presented ? "true" : "false",
-                     static_cast<unsigned>(s.hr), qpf > 0 ? 1000.0 * static_cast<double>(s.qpc) / qpf : 0.0, name, why, i + 1 < shots.size() ? "," : "");
+                     static_cast<unsigned>(s.hr), s.sync, s.flags, qpf > 0 ? 1000.0 * static_cast<double>(s.qpc) / qpf : 0.0, name, why, i + 1 < shots.size() ? "," : "");
             json += line;
         }
         json += "  ]\n}\n";
@@ -2561,6 +2564,8 @@ HRESULT Present(const PresentArgs& a)
     if (want_fg) {
         fg::FrameInfo fi;
         fi.engine_frame=engine_frame;
+        if (delivered_picture.owns_temporal_inputs)
+            fi.picture = {delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal};
         fi.color = gen_color;
         fi.format = c->desc.BufferDesc.Format;
         fi.width = c->desc.BufferDesc.Width;

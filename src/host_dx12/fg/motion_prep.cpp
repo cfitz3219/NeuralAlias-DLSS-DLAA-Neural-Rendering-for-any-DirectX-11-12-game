@@ -18,23 +18,12 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= w || id.y >= h) return;
     float2 v = motion_in[id.xy];
-    if (!all(isfinite(v)) || all(v == 0)) {
-        // nearest known vectors on a 9x9 grid, 4 pixels apart (16 render pixels each way), nearest ring first
-        float2 sum = 0; float n = 0;
-        [loop] for (int r = 1; r <= 4 && n == 0; ++r) {
-            [loop] for (int dy = -r; dy <= r; ++dy) {
-                [loop] for (int dx = -r; dx <= r; ++dx) {
-                    if (max(abs(dx), abs(dy)) != r) continue;
-                    int2 q = clamp(int2(id.xy) + int2(dx, dy) * 4, int2(0, 0), int2(w - 1, h - 1));
-                    float2 u = motion_in[q];
-                    if (all(isfinite(u)) && any(u != 0)) { sum += u; n += 1; }
-                }
-            }
-        }
-        v = n > 0 ? sum / n : float2(0, 0);
-    }
+    // Zero is a valid stationary surface. There is no same-surface witness
+    // with which to reconstruct a missing vector at a depth discontinuity.
+    if (!all(isfinite(v))) v = 0;
     filled[id.xy] = v;
-    for_fg[id.xy] = length(v * scale) < deadzone ? float2(0, 0) : v;
+    float relative = deadzone > 0 ? saturate(length(v * scale) / deadzone) : 1;
+    for_fg[id.xy] = v * (relative * (2 - relative));
 }
 )";
 bool texture(ID3D12Device* d, const D3D12_RESOURCE_DESC& like, ComPtr<ID3D12Resource>& out)

@@ -187,7 +187,12 @@ void run_case(const Case& k, bool expect_accept, double* t_out = nullptr) {
     const M vp_tracked_prev = mul(view(k.eye_cur, k.yaw_prev), P);
     const M inv_cur = inverse(vp_cur);
     const M composed = mul(inv_cur, vp_tracked_prev);
-    const FitBasis b = MakeFitBasis(composed.data(), inv_cur.data(), vp_tracked_prev.data(), k.eye_cur);
+    FitBasis b{};
+    CHECK(MakePerspectiveFitBasis(composed.data(), inv_cur.data(), vp_tracked_prev.data(), b));
+    const auto reference = MakeFitBasis(composed.data(), inv_cur.data(), vp_tracked_prev.data(), k.eye_cur);
+    for (int axis = 0; axis < 6; ++axis)
+        for (int element = 0; element < 16; ++element)
+            CHECK(std::abs(b.G[axis][element] - reference.G[axis][element]) < 1e-5f);
     const float jit[2] = {0.31f, -0.27f};
     rng = 12345;
     const auto noisy = scene(P, vp_cur, vp_true_prev, jit, k.outliers);

@@ -683,7 +683,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // VARIANT: camera/judged-by-pictures
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
-    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(true);
+    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     const bool measured = camera_setting != 2 &&
         (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
@@ -885,6 +885,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     Barrier(list, slot.output.Effects(), kCommon, kWrite);
     motion::gpu::Inputs in{};
     in.depth = shared_depth;
+    motion::gpu::FitBasis fit_basis{};
     in.tier2_valid_flag = !measured; // measured: no reprojection, no matrices, no identity stand-in
     in.depth_clear = frame.reversed_depth ? 0.f : 1.f;
     if (!measured) {
@@ -892,6 +893,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // composed in double. Chained per pixel as two float matrices through large world
         // coordinates, a still camera gave about 0.1 px of false motion on every frame.
         const camera::Matrix composed = camera::ComposeReprojectionRow(cam.inv_view_proj_current_row, cam.view_proj_previous_row);
+        if (motion::gpu::MakePerspectiveFitBasis(composed.data(), cam.inv_view_proj_current_row.data(),
+                                                 cam.view_proj_previous_row.data(), fit_basis))
+            in.fit_basis = &fit_basis;
         for (size_t i = 0; i < 16; ++i) {
             in.inv_view_proj_current.m[i] = static_cast<float>(composed[i]);
             in.view_proj_previous.m[i] = i % 5 == 0 ? 1.f : 0.f;
@@ -1037,6 +1041,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         ff.jitter[1] = ff.raster_jitter[1] = in.jitter_current_px[1];
         // Measured: the sample is exactly known on every frame (zero when none was applied), so an
         // unjittered first picture pairs with the jittered one after it.
+        ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
         ff.raster_sample = true; ff.raster_confirmed = measured || frame.raster.applied;
         ff.use_screen_fit = tool != Tool::ScreenFit;
         ff.total = measured; ff.last_reset_frame = s.last_reset_frame;
@@ -1090,7 +1095,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 flow_prime = fold_ticket; // its picture only; this frame's motion is the whole-picture pair's
             }
         }
-        if (measured && !folded_flow) {
+        if (!folded_flow && ff.raster_confirmed) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
@@ -1114,10 +1119,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             static uint64_t last_change = 0;
             if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
                 last_why = nvidia_why; last_change = frame.frame;
-                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 measured motion: NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
+                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
                                                        static_cast<unsigned>(ff.block_x), static_cast<unsigned>(ff.block_y));
                 else if (fsr) na::eventlog::Emit("flow_engine", "api=dx11 FSR selects AMD optical flow for measured motion");
-                else na::eventlog::Emit("flow_engine", "api=dx11 measured motion: AMD optical flow supplies the vectors, because %s (%s)",
+                else na::eventlog::Emit("flow_engine", "api=dx11 AMD optical flow supplies the vectors, because %s (%s)",
                                         nvidia_why, j2::flow::GetStats().reason);
             }
         }
@@ -1598,6 +1603,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // camera is given (the proven camera-free configuration); the motion is prepared by the module.
         fg::EvalInputs fi;
         fi.engine_frame = frame.frame;
+        fi.picture = {nr::FrameSource::Dx11, frame.frame};
         fi.depth = eval.depth; // a folded level's planes when one is on screen (as on the DX12 route)
         fi.motion = eval.motion;
         fi.render_w = eval.render_w;
@@ -2192,7 +2198,7 @@ bool FormatMenuStatus(char* out, size_t capacity)
     const auto size = delivered_size.load(std::memory_order_relaxed);
     const bool running = j2::Enabled() && !j2::Paused() && last && GetTickCount64() - last < 1000;
     if (running)
-        std::snprintf(out, capacity, "Native DX11 DLAA running at %u Ã— %u. %llu frames improved.%s",
+        std::snprintf(out, capacity, "Native DX11 DLAA running at %u Ãƒâ€” %u. %llu frames improved.%s",
                       unsigned(size >> 32), unsigned(size), static_cast<unsigned long long>(delivered.load()),
                       j2::Jitter() && raster_slot.load() < 0 ? " Jitter is waiting for a matched scene sample." : "");
     else if (j2::Paused()) {

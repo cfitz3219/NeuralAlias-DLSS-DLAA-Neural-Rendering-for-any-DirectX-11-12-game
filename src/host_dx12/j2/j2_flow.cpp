@@ -919,9 +919,15 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     Grid* gr = nullptr;
     uint32_t gi = 0;
     if (pair) {
-        gi = g.next_grid;
-        gr = &g.grids[gi];
-        if (of_done < gr->last_of || j2_done < gr->last_j2) {
+        for (uint32_t offset = 0; offset < kGrids; ++offset) {
+            gi = (g.next_grid + offset) % kGrids;
+            Grid& candidate = g.grids[gi];
+            if (of_done >= candidate.last_of && j2_done >= candidate.last_j2) {
+                gr = &candidate;
+                break;
+            }
+        }
+        if (!gr) {
             pair = false; gr = nullptr; ++g.stats.skipped_busy;
             why_not = "Camera-only this frame: the previous motion result is still in use.";
         }
@@ -1225,10 +1231,12 @@ void Committed(Ticket& t, ID3D12Fence* j2_fence, uint64_t value)
     g.hint_frame = t.pair ? t.frame : 0;
     g.hint_generation = t.generation;
     if (t.consumed) {
-        im.last_j2 = value;
-        g.img[t.prev].last_j2 = value;
+        // TakeGrid reads only the grid on the effects list. Its encoded inputs
+        // are reusable as soon as the optical-flow engine signals last_of.
         g.grids[t.grid].last_j2 = value;
-        if (!t.taken) { // fusion's counters and timestamps exist only when RecordFusion ran
+        if (!t.taken) {
+            im.last_j2 = value;
+            g.img[t.prev].last_j2 = value;
             g.slot_j2[t.slot] = value;
             g.slot_has_ts[t.slot] = g.timestamps != nullptr;
         }

@@ -1,56 +1,61 @@
 #pragma once
-// A found camera is judged by the pictures (core/referee_camera_trust.hpp holds the rule and says why).
-// Each route asks Frame() once per game frame before it decides whose motion the frame gets. A few times
-// a second this reads the flow's own counters of the pairs measured against the camera since the last
-// look (corrected, agreed, all) and hands them to the judge; a scene cut the pictures showed while the
-// camera was dropped gives it a new hearing. One judge for the program: the flow and its counters are
-// one, whichever route feeds them. Every verdict is logged with its reason (`camera_trust`).
+
 #include "core/referee_camera_trust.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
-#include <atomic>
-#include <cstdint>
+#include <mutex>
 
 namespace na::camera_trust {
 
-inline std::atomic<uint32_t>& Dropped() { static std::atomic<uint32_t> v{0}; return v; }
+using j2::compute_flow::CameraLane;
+struct Stream {
+    std::mutex mutex;
+    referee::CameraTrust judge;
+    uint64_t source = 0, began = 0, latest = 0, last_result = 0;
+};
 
-// True while the camera may supply the frame's motion.
-inline bool Frame(bool native11)
+inline Stream& State(CameraLane lane)
 {
-    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
-    if (!settings::Get().referee_enabled.load(std::memory_order_relaxed)) return true;
-    if (busy.test_and_set(std::memory_order_acquire)) return Dropped().load(std::memory_order_relaxed) == 0;
-    struct Release { ~Release() { busy.clear(std::memory_order_release); } } release;
-    static referee::CameraTrust trust;
-    static uint64_t last_corrected = 0, last_agreed = 0, last_all = 0, last_pairs = 0, last_cuts = 0;
-    static uint32_t calls = 0;
-    if (++calls % 6u != 0) return trust.Trusted(); // the counters are read a few times a second, not every frame
-    const auto cf = j2::compute_flow::GetStats();
-    uint64_t all = 0;
-    for (unsigned j = 0; j < 7; ++j) all += cf.sum[j];
-    const char* const api = native11 ? "dx11" : "dx12";
-    if (cf.sum_pairs > last_pairs && cf.sum[0] >= last_corrected && cf.sum[2] >= last_agreed && all >= last_all) {
-        const uint64_t pairs = cf.sum_pairs - last_pairs;
-        if (trust.Pairs(cf.sum[0] - last_corrected, cf.sum[2] - last_agreed, all - last_all, pairs > 64 ? 64u : unsigned(pairs))) {
-            Dropped().store(1, std::memory_order_relaxed);
-            const auto& told = trust.Told();
-            na::eventlog::Emit("camera_trust",
-                "api=%s verdict=dropped why=\"optical flow had to correct the camera on %.0f%% of the picture it could judge, in at least %u of the last %u pairs with motion: "
-                "this camera does not describe the picture; motion is now measured on the pictures alone\" drops=%llu pairs_judged=%llu against=%llu",
-                api, double(told.drop_share) * 100.0, trust.Rules().needed, trust.Rules().window,
-                static_cast<unsigned long long>(told.drops), static_cast<unsigned long long>(told.speaking), static_cast<unsigned long long>(told.against));
-        }
+    static Stream dx11, dx12;
+    return lane == CameraLane::Dx11 ? dx11 : dx12;
+}
+
+inline bool Frame(CameraLane lane, uint64_t source, uint64_t frame)
+{
+    auto& s = State(lane);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.source != source || frame < s.latest || !s.latest) {
+        s.source = source;
+        s.began = frame;
+        s.last_result = 0;
+        s.judge = {};
     }
-    last_corrected = cf.sum[0]; last_agreed = cf.sum[2]; last_all = all; last_pairs = cf.sum_pairs;
-    if (cf.total_cuts > last_cuts && trust.NewScene()) {
-        Dropped().store(0, std::memory_order_relaxed);
-        na::eventlog::Emit("camera_trust", "api=%s verdict=heard_again why=\"the pictures showed a new scene: the camera is judged afresh there\" hearing=%llu of %u",
-                           api, static_cast<unsigned long long>(trust.Told().rehearings + 1), trust.Rules().hearings);
+    s.latest = frame;
+    return !settings::Get().referee_enabled.load(std::memory_order_relaxed) || s.judge.Trusted();
+}
+
+// Called only after the individual pair's GPU work retired. Never turn a sum
+// across dissimilar pictures into multiple identical votes.
+inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measured, const unsigned* counts)
+{
+    if (lane == CameraLane::None || !settings::Get().referee_enabled.load(std::memory_order_relaxed)) return;
+    auto& s = State(lane);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.latest || source != s.source || frame < s.began || frame <= s.last_result) return;
+    s.last_result = frame;
+    const char* api = lane == CameraLane::Dx11 ? "dx11" : "dx12";
+    if (measured) {
+        if (counts[8] && s.judge.NewScene())
+            na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"the pictures showed a new scene\"", api, frame);
+        return;
     }
-    last_cuts = cf.total_cuts;
-    return trust.Trusted();
+    uint64_t pixels = 0;
+    for (unsigned i = 0; i < 7; ++i) pixels += counts[i];
+    if (s.judge.Pair(counts[0], counts[2], pixels))
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=dropped corrected_pct=%.1f pairs_judged=%llu against=%llu "
+                           "why=\"individually measured picture pairs repeatedly contradicted the camera\"",
+                           api, frame, 100.0 * s.judge.Told().drop_share, s.judge.Told().speaking, s.judge.Told().against);
 }
 
 } // namespace na::camera_trust

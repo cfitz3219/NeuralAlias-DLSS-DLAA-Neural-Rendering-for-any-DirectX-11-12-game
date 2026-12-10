@@ -41,13 +41,11 @@ public:
     CameraTrust() = default;
     explicit CameraTrust(const Config& c) : cfg_(c) {}
 
-    // One or more completed pairs measured against the camera, summed: pixels the flow corrected, pixels
-    // where it agreed with the camera, all pixels. Several pairs in one call count as that many alike.
-    // Returns true when this call dropped the camera.
-    bool Pairs(uint64_t corrected, uint64_t agreed, uint64_t pixels, unsigned pairs = 1)
+    // Count one retired pair, with its own coverage and correction share.
+    bool Pair(uint64_t corrected, uint64_t agreed, uint64_t pixels)
     {
-        if (!pairs || !pixels) return false;
-        acc_.pairs += pairs;
+        if (!pixels) return false;
+        ++acc_.pairs;
         if (!trusted_) return false;
         const uint64_t judged = corrected + agreed;
         if (float(judged) < cfg_.judged_min * float(pixels)) return false; // nothing moved, or nothing could be measured
@@ -55,12 +53,10 @@ public:
         acc_.last_share = share;
         const bool against = share >= cfg_.contradicted;
         const unsigned window = cfg_.window < 64 ? (cfg_.window ? cfg_.window : 1) : 64;
-        for (unsigned i = 0; i < pairs && i < window; ++i) {
-            ++acc_.speaking;
-            if (against) ++acc_.against;
-            history_ = (history_ << 1) | (against ? 1u : 0u);
-            if (filled_ < window) ++filled_;
-        }
+        ++acc_.speaking;
+        if (against) ++acc_.against;
+        history_ = (history_ << 1) | (against ? 1u : 0u);
+        if (filled_ < window) ++filled_;
         const uint64_t mask = window == 64 ? ~0ull : ((1ull << window) - 1);
         unsigned count = 0;
         for (uint64_t bits = history_ & mask; bits; bits &= bits - 1) ++count;
