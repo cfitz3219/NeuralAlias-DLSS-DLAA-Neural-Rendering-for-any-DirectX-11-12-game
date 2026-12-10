@@ -4096,6 +4096,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         const char* level_name = fold_level == 2 ? "Performance" : "Quality";
         int frame = 0;
         // A. DLAA.
+        // The camera-given cases compare a level's change between frames with DLAA's, so both phases must
+        // get their motion the same way. With the optical flow on they do not: DLAA takes NVIDIA's vectors
+        // behind the camera (its change on this still scene falls from 0.034 to 0.011), a level is measured
+        // by the AMD search (0.045), and the comparison then measures the engines, not the fold. So these
+        // cases run on the camera's motion alone, in both phases. The cases with no camera keep the flow
+        // on: there DLAA is measured by NVIDIA's engine and the level by the search on the folded picture.
+        if (!fold_measured) na::j2::flow::SetEnabled(false);
         st.j2_fold_mode.store(0);
         double dlaa_ms_sum = 0, dlaa_change = 0;
         // DLAA's last pictures of this phase, kept to be held against the game's own picture of the same
@@ -4134,10 +4141,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         print_ours("DLAA");
         expect(features_held() == 1, "on DLAA exactly one DLSS feature is held");
         // B. The level asked for: DLAA stays on screen while it is readied, then the switch.
-        // The optical flow stays as a configured game has it, on DLAA and on the level alike, so the two
-        // phases this test compares are the product's. Which engine measures a level is the setting's
-        // matter (flow_nvidia_on_levels): off, the AMD search measures it (on the folded picture when no
-        // camera is given), which keeps that path proven on every card; "-nvidia" asks for the kept variant.
+        // The optical flow keeps the setting it had on DLAA. Which engine measures a level with no camera
+        // is the setting's matter (flow_nvidia_on_levels): off, the AMD search on the folded picture
+        // measures it, which keeps that path proven on every card; "-nvidia" asks for the kept variant.
         const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
         if (fold_nvidia) na::j2::flow::SetEnabled(true);
         st.flow_nvidia_on_levels.store(fold_nvidia ? 1u : 0u);
