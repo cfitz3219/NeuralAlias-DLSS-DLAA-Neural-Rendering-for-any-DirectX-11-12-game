@@ -116,7 +116,7 @@ int main(int argc, char** argv)
     g_snapshot.debug_diagnose = {{4, "Show what DLAA is given", "Off", false, true}, {5, "Smear test, about 20 s", "Start", false, true}, {6, "GPU breadcrumbs for crashes", "On", true, true}, {7, "NVIDIA DLSS indicator", "Off", false, true}};
     g_snapshot.debug_note = "Saved under LocalAppData\\NeuralAlias\\captures.";
     g_snapshot.lod_word = "Applied";
-    g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", false}, {"Performance", true}};
+    g_snapshot.levels = {{"DLAA", true}, {"Quality", true}, {"Performance", true}};
     g_snapshot.level = 0;
     g_snapshot.fg_offered = g_snapshot.fg_can = true;
     const na::glass::Actions actions = TestActions();
@@ -363,9 +363,9 @@ int main(int argc, char** argv)
         }
     }
     std::printf("clicks: level calls=%d (Quality %d, Performance %d) sharpness calls=%d last=%d commits=%d frame generation=%d\n",
-                g_calls.levels, g_calls.level_seen[1], g_calls.level_seen[3], g_calls.sharpness_calls, g_calls.sharpness, g_calls.commits, g_calls.fg);
-    CHECK(g_calls.level_seen[1] && g_calls.level_seen[3]); // Quality and Performance were reached
-    CHECK(!g_calls.level_seen[2]);                         // Balanced is shown greyed out and cannot be picked
+                g_calls.levels, g_calls.level_seen[1], g_calls.level_seen[2], g_calls.sharpness_calls, g_calls.sharpness, g_calls.commits, g_calls.fg);
+    CHECK(g_calls.level_seen[1] && g_calls.level_seen[2]); // Quality and Performance were reached
+    CHECK(!g_calls.level_seen[3]);                         // two levels only: there is no fourth button (Balanced is gone)
     CHECK(g_calls.sharpness_calls > 0 && g_calls.sharpness >= 0 && g_calls.sharpness <= 100);
     CHECK(g_calls.commits > 0);                            // a finished drag is saved
     CHECK(g_calls.fg > 0);
