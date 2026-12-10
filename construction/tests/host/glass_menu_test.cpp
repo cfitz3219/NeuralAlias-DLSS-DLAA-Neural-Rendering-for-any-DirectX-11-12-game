@@ -261,6 +261,64 @@ int main(int argc, char** argv)
     g_snapshot = original;
     settle();
 
+    // Selection alone is not proof that the upscaled picture reached the screen. Read the
+    // actual text colours at both ends of the pulse and after delivery, failure and power-off.
+    auto* selector = document->GetElementById("seg");
+    auto* status_caption = document->GetElementById("word");
+    REQUIRE(selector && status_caption);
+    Rml::ElementList options;
+    selector->GetElementsByClassName(options, "opt");
+    options.erase(std::remove_if(options.begin(), options.end(), [](Rml::Element* e) { return e->GetOffsetWidth() == 0; }), options.end());
+    REQUIRE(options.size() == 3);
+    const auto advance_status = [&](double seconds) {
+        const int ticks = (std::max)(1, int(std::lround(seconds * 60)));
+        for (int tick = 0; tick < ticks; ++tick) {
+            na::glass::AdvanceClockForTests(seconds / ticks);
+            na::glass::Update(in, g_snapshot, actions, float(kW), float(kH), 1.0f);
+        }
+    };
+    const auto ink = [](Rml::Element* e) { return e->GetComputedValues().color(); };
+    for (int index : {1, 2}) {
+        g_snapshot.enabled = true;
+        g_snapshot.level = index;
+        g_snapshot.status = na::glass::PictureStatus::Quiet;
+        advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && !selector->IsClassSet("preparing"));
+        const auto resting = ink(options[index]);
+        g_snapshot.status = na::glass::PictureStatus::Preparing;
+        advance_status(0.01); advance_status(0.01);
+        const auto dim = ink(options[index]);
+        const auto other = ink(options[3 - index]);
+        advance_status(1.49);
+        const auto peak = ink(options[index]);
+        advance_status(1.5);
+        std::printf("mode %s: preparing brightness %u -> %u -> %u; adjacent label %u -> %u\n",
+                    options[index]->GetInnerRML().c_str(), unsigned(dim.red), unsigned(peak.red),
+                    unsigned(ink(options[index]).red), unsigned(other.red), unsigned(ink(options[3 - index]).red));
+        CHECK(peak.red > dim.red + 35 && ink(options[index]).red + 35 < peak.red);
+        CHECK(ink(options[3 - index]) == other && selector->IsClassSet("preparing"));
+        CHECK(status_caption->GetInnerRML().empty());
+        g_snapshot.status = index == 1 ? na::glass::PictureStatus::Upscaled : na::glass::PictureStatus::UpscaledShaders;
+        advance_status(0.01); advance_status(0.5);
+        const auto lit = ink(options[index]);
+        advance_status(1.5);
+        CHECK(selector->IsClassSet("engaged") && !selector->IsClassSet("preparing"));
+        std::printf("engaged brightness %u -> %u, at rest %u\n", unsigned(lit.red), unsigned(ink(options[index]).red), unsigned(resting.red));
+        CHECK(lit.red > resting.red + 35 && ink(options[index]) == lit && ink(options[3 - index]) == other);
+        CHECK(status_caption->GetInnerRML().empty());
+        g_snapshot.enabled = false; advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && ink(options[index]).red < lit.red);
+        g_snapshot.enabled = true; g_snapshot.status = na::glass::PictureStatus::FailedToStart;
+        advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && status_caption->GetInnerRML() == "Failed to start");
+    }
+    g_snapshot.level = -1;
+    g_snapshot.status = na::glass::PictureStatus::Preparing;
+    advance_status(0.01);
+    CHECK(status_caption->GetInnerRML() == "Preparing");
+    g_snapshot = original;
+    settle();
+
     CHECK(g_snapshot.sharpness == 49 && g_snapshot.color_contrast);
     REQUIRE(click_element("more-settings")); settle();
     REQUIRE(click_element("color-contrast")); settle();
@@ -307,7 +365,7 @@ int main(int argc, char** argv)
         return int(c[0] * 255 + 0.5f) + int(c[1] * 255 + 0.5f) + int(c[2] * 255 + 0.5f);
     };
 
-    // The strip: a dark glass panel across the bottom, centred, 88% of the width.
+    // The compact glass panel sits at the bottom, centered around the offered controls.
     const UINT strip_y = kH - 130;
     std::printf("picture: top=%d (game %d) strip_left=%d strip_right=%d outside_left=%d (game %d)\n", sum(kW / 2, 200), game_at(200),
                 sum(kW * 65 / 1000, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game_at(strip_y - 60));
@@ -340,7 +398,7 @@ int main(int argc, char** argv)
         if (row) ++distinct_rows;
     }
     std::printf("picture: light pixels on the strip=%llu rows=%llu\n", static_cast<unsigned long long>(bright), static_cast<unsigned long long>(distinct_rows));
-    CHECK(bright > 3000);       // the state word, labels, slider thumb and switch are drawn
+    CHECK(bright > 3000);       // the labels, slider thumb and switch are drawn
     CHECK(distinct_rows > 30);
 
     const auto save = [&](const char* path) {

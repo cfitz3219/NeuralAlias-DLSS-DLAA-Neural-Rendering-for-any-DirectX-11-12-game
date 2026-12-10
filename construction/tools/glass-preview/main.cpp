@@ -169,7 +169,12 @@ int main(int argc, char** argv)
     actions.set_nr_style = [](int v) { g_snap->nr_style = v; };
     actions.set_nr_strength = [](int v) { g_snap->nr_strength = v; };
     actions.set_nr_paper_white = [](int v) { g_snap->nr_paper_white = v; };
-    actions.set_level = [](int i) { std::fprintf(stderr, "action: level %d\n", i); g_snap->level = i; };
+    actions.set_level = [](int i) {
+        if (i < 0 || static_cast<size_t>(i) >= g_snap->levels.size()) return;
+        std::fprintf(stderr, "action: level %d\n", i);
+        g_snap->level = i;
+        g_snap->status = i ? na::glass::PictureStatus::Upscaled : na::glass::PictureStatus::Quiet;
+    };
     actions.commit = [] { std::fprintf(stderr, "action: commit (sharpness %d)\n", g_snap->sharpness); };
     actions.set_frame_generation = [](int n) { std::fprintf(stderr, "action: frame generation %d\n", n); g_snap->fg_count = n; };
     actions.set_frame_gen_model = [](int m) { std::fprintf(stderr, "action: frame gen model %d\n", m); g_snap->fg_model = m; };
@@ -234,6 +239,7 @@ int main(int argc, char** argv)
             context->ProcessMouseButtonDown(0, 0); frame();
             context->ProcessMouseButtonUp(0, 0); frame();
         }
+        else if (step == "preparing") snap.status = na::glass::PictureStatus::Preparing;
         else if (step == "stop") {
             snap.status = na::glass::PictureStatus::FailedToStart;
         }
@@ -250,7 +256,7 @@ int main(int argc, char** argv)
             context->ProcessMouseMove(std::atoi(step.c_str() + 6), std::atoi(step.c_str() + step.find(':') + 1), 0);
             frame();
         }
-        else if (step.rfind("level=", 0) == 0) snap.level = std::atoi(step.c_str() + 6);
+        else if (step.rfind("level=", 0) == 0) actions.set_level(std::atoi(step.c_str() + 6));
         else if (step.rfind("hdr=", 0) == 0) snap.nr_hdr = std::atoi(step.c_str() + 4) != 0;
         else if (step.rfind("sharp=", 0) == 0) snap.sharpness = std::atoi(step.c_str() + 6);
         else if (step.rfind("t=", 0) == 0) {

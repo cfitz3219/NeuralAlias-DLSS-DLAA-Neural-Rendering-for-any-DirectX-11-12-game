@@ -29,6 +29,7 @@ The last argument is a comma-separated script:
 | `open` | the menu was just opened: play the entrance |
 | `t=<seconds>` | run to that time at 120 steps a second and save a picture (`.ppm`) |
 | `level=<n>`, `sharp=<n>`, `fg`, `stop`, `fold` | change what the program reports (level, sharpness, Frame Generation, stopped by game AA, levels by coarser shading) |
+| `preparing` | pulse the selected mode label while it prepares |
 | `tools` | show or hide the Loupe and Split screen buttons |
 | `more` | open or close More |
 | `click=<x>:<y>` | press and release the left button there |

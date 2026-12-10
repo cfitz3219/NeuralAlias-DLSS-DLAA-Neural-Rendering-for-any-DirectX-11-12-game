@@ -124,6 +124,7 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 	color: #DFF5E6;
 	font-effect: glow(0.5em #9BDBB57A);
 }
+.word.empty { display: none; }
 .word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
 
 .c { flex: 0 0 auto; }
@@ -156,6 +157,18 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 }
 .seg .opt.on { color: #0F1514; font-weight: 500; }
 .seg .opt.na { color: #62675F; }
+
+/* A dark, stationary-tone selection keeps pearl lettering legible over changing game hues.
+   Only the selected label changes brightness. A full rise and fall takes three seconds. */
+#seg.tracked .hl { decorator: linear-gradient(180deg, #444845 0%, #2C302E 100%); }
+#seg.tracked .hlglow { image-color: #FFFFFF00; }
+#seg.tracked .opt.on, #seg.disabled .opt.on { color: #B6BAB8; }
+#seg.engaged .opt.on { color: #F7F6F1; font-effect: glow(0.10em #FFFDF45C); }
+#seg.preparing .opt.on { animation: 1.5s sine-in-out infinite alternate level-light; }
+@keyframes level-light {
+	from { color: #ADB1AF; }
+	to { color: #F7F6F1; }
+}
 
 /* sharpness slider */
 .sharpening-caption { align-items: center; }
@@ -457,8 +470,8 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
 			</div>
 			<div class="c stg d1">
-				<div class="word" id="word" data-class-warn="failed || preparing" data-class-prep="preparing">{{word}}</div>
-				<div class="seg" id="seg">
+				<div class="word" id="word" data-class-empty="word == ''" data-class-warn="failed || preparing" data-class-prep="preparing">{{word}}</div>
+				<div class="seg" id="seg" data-class-tracked="level &gt; 0 || preparing" data-class-preparing="preparing" data-class-engaged="engaged" data-class-disabled="!enabled">
 					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
 				</div>

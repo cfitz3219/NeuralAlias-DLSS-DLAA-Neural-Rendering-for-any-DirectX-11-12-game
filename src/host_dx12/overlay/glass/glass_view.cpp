@@ -95,6 +95,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     });
     c.Bind("enabled", &enabled_);
     c.Bind("preparing", &preparing_);
+    c.Bind("engaged", &engaged_);
     c.Bind("failed", &failed_);
     c.Bind("word", &word_);
     c.Bind("levels", &levels_);
@@ -388,9 +389,15 @@ void View::Update(const Snapshot& s, const Actions& actions)
         ResetHighlights(); // other choices in the bars: every highlight is placed again
     }
     if (Assign(enabled_, s.enabled)) dirty("enabled");
-    if (Assign(preparing_, s.status == PictureStatus::Preparing)) dirty("preparing");
+    const bool selected = s.level >= 0 && static_cast<size_t>(s.level) < s.levels.size();
+    const bool upscaled = s.status == PictureStatus::Upscaled || s.status == PictureStatus::UpscaledShaders;
+    if (Assign(engaged_, s.enabled && selected && s.level > 0 && upscaled)) dirty("engaged");
+    if (Assign(preparing_, s.enabled && s.status == PictureStatus::Preparing)) dirty("preparing");
     if (Assign(failed_, s.status == PictureStatus::FailedToStart)) dirty("failed");
-    if (Assign(word_, Rml::String(StatusLabel(s.status)))) {
+    // A mode can carry its own progress. Keep an explicit failure, and a caption when
+    // a game-controlled route reports a state without identifying a selected mode.
+    const bool shown_on_mode = engaged_ || (selected && preparing_);
+    if (Assign(word_, Rml::String(s.enabled && !shown_on_mode ? StatusLabel(s.status) : ""))) {
         dirty("word");
         // The new word rises into place: two classes with the same short animation, swapped to restart it.
         if (Rml::Element* word = document_->GetElementById("word")) {
