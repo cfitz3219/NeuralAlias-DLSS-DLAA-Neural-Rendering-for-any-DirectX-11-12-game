@@ -97,6 +97,7 @@ struct State {
     bool pre_trace_output = false, pre_trace_screen = false, pre_accepted = false, adjacent = false;
     bool awaiting_result = false, trace_pair = false, trial_adjacent = false, raster_adjacent = false;
     std::array<uint64_t, 4> picture_decisions{};
+    bool jitter_comparison_allowed = false;
     bool main_accepted = false;
     struct ScreenInquiry {
         Inquiry inquiry;
@@ -695,8 +696,9 @@ void inquire_delivered_picture(shadow::ScreenVote vote, uint64_t now)
     const auto emit = [&](const char* event, const char* why) {
         char line[160];
         question.inquiry.Format(line, sizeof line);
-        na::eventlog::Emit("referee_inquiry", "path=%s frame=%llu event=\"%s\" %s cost_ms=unmeasured why=\"%s\"",
-            shadow::Name(g.captured_context.placement.path), static_cast<unsigned long long>(g.main_ordinal), event, line, why);
+        na::eventlog::Emit("referee_inquiry", "pid=%lu path=%s frame=%llu event=\"%s\" %s cost_ms=unmeasured why=\"%s\"",
+            GetCurrentProcessId(), shadow::Name(g.captured_context.placement.path),
+            static_cast<unsigned long long>(g.main_ordinal), event, line, why);
     };
     const bool new_context = question.chain != g.swapchain || !question.context.SameTemporalSequence(g.captured_context);
     if (new_context || !question.inquiry.Chosen(unknown) ||
@@ -902,6 +904,7 @@ void collect_sample()
             unsigned tile = 0;
             JitterVibration::Estimate best;
             for (unsigned i = 0; i < kTiles; ++i) {
+                if (!g.jitter_comparison_allowed) break;
                 w.window[i].Add(geometry[i]);
                 const auto current = w.window[i].Measure(false);
                 if (current.valid && (!best.valid || (current.locked && !best.locked) ||
@@ -1028,7 +1031,7 @@ void collect_sample()
                 const auto now = GetTickCount64();
                 test.Tick(now);
                 if (trial.bypassed && amount && amount != normal_jitter) test.Bypassed(now);
-                if (trial.delivered && test.NeedsReference()) {
+                if (g.jitter_comparison_allowed && trial.delivered && test.NeedsReference()) {
                     const auto ref = test.Reference().at;
                     for (tile = 0; tile < kTiles; ++tile)
                         if (ref.x == regions.at[tile].x && ref.y == regions.at[tile].y) break;
@@ -1038,11 +1041,12 @@ void collect_sample()
                 const auto jitter_permit = na::referee_ledger::Permission(na::referee::Control::JitterAmount, index);
                 const na::referee::TrialPermission move_permit{
                     &na::referee_ledger::TransferJitterMove, na::referee::Control::StillMeshMove, index};
-                const bool current_jitter = na::referee_ledger::SampleFor(na::referee::Control::JitterAmount,
-                    index, g.picture_decisions[unsigned(na::referee::Control::JitterAmount)]) &&
-                    (!test.NeedsReference() || na::referee_ledger::MayLook(control.jitter_observed));
+                const bool current_jitter = g.jitter_comparison_allowed &&
+                    na::referee_ledger::SampleFor(na::referee::Control::JitterAmount,
+                        index, g.picture_decisions[unsigned(na::referee::Control::JitterAmount)]);
                 test.NoteUnjittered(g.left_unjittered[index].load(std::memory_order_relaxed));
-                if (trial.delivered && !raster_field.empty() && (!test.NeedsReference() || test.Reference().field)) {
+                if (current_jitter && trial.delivered && !raster_field.empty() &&
+                    (!test.NeedsReference() || test.Reference().field)) {
                     if (control.amount != amount || g.main_ordinal <= control.field_ordinal ||
                         g.main_ordinal - control.field_ordinal > 240) control.field.pairs = 0;
                     control.amount = amount;
@@ -1061,7 +1065,7 @@ void collect_sample()
                                 control.field.pairs, unsigned(amount),test.Baseline(),candidate.shift,candidate.detail,
                                 test.Reference().detail,candidate.regional_checks,candidate.regional_improved,candidate.regional_worse,
                                 test.Reference().witnesses.size());
-                        if (current_jitter) test.Observe(candidate, amount, now, jitter_permit, move_permit);
+                        test.Observe(candidate, amount, now, jitter_permit, move_permit);
                         field_measured = true;
                         if (phase != test.Current() || before_strength != test.Amount()) {
                             control.field.pairs = 0; // required even when Confirm uses the same strength
@@ -1406,9 +1410,13 @@ void compute(ID3D12CommandQueue* queue, ID3D12Resource* presented, ExecuteFn exe
     g.sampled_locations = g.swapchain == g.tile_source && g.captured_context.SameTemporalSequence(g.tile_context)
         ? g.tile_locations : TileLocations{};
     const auto& jitter_control = g.jitter_controls[jitter_index(g.captured_context.placement.path)];
-    if (g.trace_geometry && jitter_control.source == g.swapchain &&
-        same_jitter_scene(jitter_control.scene, g.captured_context) && jitter_control.trial.NeedsReference() &&
-        jitter_control.trial.Reference().field) {
+    const bool reference = jitter_control.source == g.swapchain &&
+        same_jitter_scene(jitter_control.scene, g.captured_context) && jitter_control.trial.NeedsReference();
+    // Reserve the jitter comparison before recording its geometry. The
+    // ordinary sampler still supplies independent dropout and safety evidence.
+    g.jitter_comparison_allowed = g.trace_geometry &&
+        (!reference || na::referee_ledger::MayLook(jitter_control.jitter_observed));
+    if (g.jitter_comparison_allowed && reference && jitter_control.trial.Reference().field) {
         g.sampled_locations = jitter_control.trial.Reference().locations;
     }
     for (int i = 0; screen && i < 3; ++i) {

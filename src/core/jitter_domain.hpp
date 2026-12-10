@@ -120,6 +120,7 @@ public:
             if (streak_ == 3) {
                 on_probation_ = false;
                 Remembered().Put(stage_, source_.format, static_cast<uint32_t>(vote));
+                if (auto f = OnRemember().load(std::memory_order_acquire)) f(stage_, static_cast<uint32_t>(vote));
             }
             return false;
         }

@@ -65,6 +65,22 @@ int main() {
             CHECK(another.Get()==Convention::Unknown); // never seed the withdrawn launch recipe again
             CHECK(b.Observe(s4,{120,100000,1000,95000,1000}) && b.Get()==Convention::Raster);
         }},
+        {"a verified legacy launch hint is offered to the shared recipe writer once", [] {
+            static uint32_t stage = 0, convention = 0, saves = 0;
+            OnRemember().store([](uint32_t s, uint32_t c) { stage = s; convention = c; ++saves; });
+            Remembered().enabled.store(true);
+            Remembered().Put(9, 0, uint32_t(Convention::Unjittered), true);
+            ColourDomain domain(9);
+            const Source source{99, 1280, 720, 28};
+            domain.Bind(source);
+            for (uint64_t frame = 60; frame <= 120; frame += 60)
+                CHECK(!domain.Observe(source, {frame, 100000, 95000, 1000, 1000}));
+            CHECK(saves == 0);
+            CHECK(!domain.Observe(source, {180, 100000, 95000, 1000, 1000}));
+            CHECK(!domain.Observe(source, {240, 100000, 95000, 1000, 1000}));
+            CHECK(saves == 1 && stage == 9 && convention == uint32_t(Convention::Unjittered));
+            OnRemember().store(nullptr);
+        }},
         {"opposite sign is established separately rather than guessed from any shifted match", [] {
             ColourDomain d;const Source s{1,640,360,28};d.Bind(s);
             d.Observe(s,{60,100000,1000,1000,95000});CHECK(d.Observe(s,{120,100000,1000,1000,95000}));

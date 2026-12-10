@@ -95,6 +95,13 @@ inline uint32_t NextModelState(uint32_t state, bool fg_enabled, uint64_t generat
 // pictures. Turning it off hands presentation back only when the thread has shown everything
 // queued, so two threads never present the same chain at once.
 enum class Owner { GameThread, PresenterThread };
+
+inline bool MayPresentGenerated(uint64_t job_generation, uint64_t current_generation, bool held,
+                                uint64_t job_trial, uint64_t current_trial)
+{
+    return job_generation && job_generation == current_generation &&
+        (!held || (job_trial && job_trial == current_trial));
+}
 inline Owner NextOwner(bool fg_on, Owner current, uint32_t queued)
 {
     if (fg_on) return Owner::PresenterThread;

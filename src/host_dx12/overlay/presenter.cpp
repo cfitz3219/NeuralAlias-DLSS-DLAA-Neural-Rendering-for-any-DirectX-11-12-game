@@ -208,6 +208,7 @@ struct Job {
     uint32_t count = 0;
     bool read_runtime_veto = false;
     uint64_t referee_resume = 0;
+    uint64_t referee_generation = 0;
     uint64_t engine_frame = 0;
     UINT sync = 0;
     UINT flags = 0;
@@ -223,6 +224,7 @@ struct Chain {
     std::mutex referee_mutex;
     bool referee_held_generated = false;
     uint64_t referee_resume = 0;
+    uint64_t referee_generation = 1;
     std::mutex m;                       // hook-side state
     IDXGISwapChain* sc = nullptr;
     ComPtr<IDXGISwapChain3> sc3;
@@ -312,14 +314,16 @@ void hold_generated(Chain& chain)
     if (chain.referee_held_generated && !chain.referee_resume) return;
     chain.referee_resume = 0;
     chain.referee_held_generated = true;
+    ++chain.referee_generation;
     na::referee_ledger::JudgeShared(na::referee::Control::FrameGen, 0, false, false);
 }
 
-uint64_t ask_to_resume_generated(Chain& chain, bool& wanted)
+uint64_t ask_to_resume_generated(Chain& chain, bool& wanted, uint64_t& generation)
 {
     using na::referee::Control;
     if (!wanted) return 0;
     std::lock_guard lock(chain.referee_mutex);
+    generation = chain.referee_generation;
     if (!chain.referee_held_generated) return 0;
     if (chain.referee_resume && na::referee_ledger::Expired(Control::FrameGen, na::referee::kLaneShared)) {
         chain.referee_resume = 0;
@@ -335,12 +339,13 @@ uint64_t ask_to_resume_generated(Chain& chain, bool& wanted)
     return chain.referee_resume;
 }
 
-bool may_resume_generated(Chain& chain, uint64_t decision)
+bool may_show_generated(Chain& chain, const Job& job)
 {
-    if (!decision) return true;
     std::lock_guard lock(chain.referee_mutex);
-    return chain.referee_resume == decision &&
-        !na::referee_ledger::Expired(na::referee::Control::FrameGen, na::referee::kLaneShared);
+    const uint64_t decision = chain.referee_held_generated && chain.referee_resume &&
+        na::referee_ledger::Expired(na::referee::Control::FrameGen, na::referee::kLaneShared) ? 0 : chain.referee_resume;
+    return na::fglive::MayPresentGenerated(job.referee_generation, chain.referee_generation,
+                                         chain.referee_held_generated, job.referee_resume, decision);
 }
 
 bool finish_generated_resume(Chain& chain, uint64_t decision, bool shown)
@@ -982,7 +987,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
                         ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false, uint64_t engine_frame = 0,
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
-                        const DXGI_PRESENT_PARAMETERS* pp = nullptr)
+                        const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* generated = nullptr)
 {
     if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
@@ -1035,7 +1040,8 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     LARGE_INTEGER called; QueryPerformanceCounter(&called);
     if (no_wait) na::latency::GeneratedPresent(engine_frame, false);
     else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
-    HRESULT hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
+    HRESULT hr = generated && !may_show_generated(c, *generated) ? DXGI_ERROR_WAS_STILL_DRAWING :
+        pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
     const bool accepted = hr == S_OK && full_picture;
     if (picture && picture->swapchain) {
         na::referee::gpu::PresentResult(picture->swapchain, picture->ordinal, accepted);
@@ -1268,7 +1274,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 if (flag) { job.count = 0; g_vetoed.fetch_add(1, std::memory_order_relaxed); }
             }
         }
-        if (!may_resume_generated(c, job.referee_resume)) job.count = 0;
+        if (job.count && !may_show_generated(c, job)) job.count = 0;
         // A73: the schedule starts when the pictures EXIST, not when the game
         // presented. Generating takes the GPU a few milliseconds after the
         // game's present (6 ms at 3440x1440 for five pictures); anchoring at
@@ -1304,7 +1310,7 @@ DWORD WINAPI present_thread(LPVOID p)
             if (late) g_late.fetch_add(1, std::memory_order_relaxed);
             else wait_until(c, target);
             if (i < job.count) {
-                if (!may_resume_generated(c, job.referee_resume)) continue;
+                if (!may_show_generated(c, job)) continue;
                 // A71: a generated picture that is already a whole step late is
                 // not shown (it would only push the real frame later still), and
                 // one that finds the chain's present queue full is not waited
@@ -1319,7 +1325,8 @@ DWORD WINAPI present_thread(LPVOID p)
                 }
                 CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id, job.engine_frame) : nullptr;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
-                                              job.sync, job.flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
+                                              job.sync, job.flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
+                                              shot, nullptr, nullptr, nullptr, &job);
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
                 else if (ghr == S_OK) {
@@ -2623,16 +2630,18 @@ HRESULT Present(const PresentArgs& a)
                 fg::NotePaused(text);
                 live_first("HUD-free picture used as Frame Generation's input", false, text);
                 g_skip_hudfree.fetch_add(1, std::memory_order_relaxed);
+                hold_generated(*c);
                 want_fg = false;
             }
         }
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
     }
+    uint64_t referee_generation = 0;
     struct ResumeAttempt {
         Chain& chain;
         uint64_t decision;
         ~ResumeAttempt() { finish_generated_resume(chain, decision, false); }
-    } resume{*c, ask_to_resume_generated(*c, want_fg)};
+    } resume{*c, ask_to_resume_generated(*c, want_fg, referee_generation)};
     uint32_t count = 0;
     const bool use_fsr = want_fg && dlss::UsingFsr316();
     const bool read_runtime_veto = want_fg && !use_fsr;
@@ -2840,6 +2849,7 @@ HRESULT Present(const PresentArgs& a)
         }
         if (job.count) {
             job.referee_resume = resume.decision;
+            job.referee_generation = referee_generation;
             resume.decision = 0;
         }
         c->jobs[c->job_w % kJobs] = job;

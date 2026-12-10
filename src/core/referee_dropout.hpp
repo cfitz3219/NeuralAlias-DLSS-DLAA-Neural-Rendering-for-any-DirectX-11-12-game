@@ -2,6 +2,7 @@
 #include "core/referee_ledger.hpp"
 #include "core/referee_verdict.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -142,9 +143,10 @@ public:
         case Phase::Trial:
             if (same_picture && ++trial_pairs_ > kSettle) {
                 if (event) ++trial_events_;
-                else if (Challenge(now)) {
-                    ++challenges_;
-                    if (challenges_ <= kChallenges) changes_.Add(1.f); // same raster sample, known dropout -> intact
+                if (const unsigned before_cells = Challenge(now)) {
+                    if (!event) ++challenges_;
+                    if (changes_.Get().blocks < kChallenges)
+                        changes_.Add(float(before_cells) - float(event ? pair.gone : 0));
                 }
                 trial_black_sum_ += pair.black; ++trial_black_n_;
             }
@@ -201,21 +203,24 @@ private:
     void Note(const DropoutPair& pair, Sample before, Sample now)
     {
         if (!first_event_) first_event_ = pairs_;
-        if (pair.gone) { ++gone_; Remember(now); }      // black on the frame that just arrived
-        if (pair.back) { ++back_; Remember(before); }   // black on the frame before it
+        if (pair.gone) { ++gone_; Remember(now, pair.gone); }      // black on the frame that just arrived
+        if (pair.back) { ++back_; Remember(before, pair.back); }   // black on the frame before it
     }
     bool Near(Sample a, Sample b) const { return std::fabs(a.x - b.x) <= kSameSample && std::fabs(a.y - b.y) <= kSameSample; }
-    void Remember(Sample s)
+    void Remember(Sample s, unsigned cells)
     {
         for (unsigned i = 0; i < black_n_; ++i)
-            if (Near(black_[i], s)) return;
-        if (black_n_ < black_.size()) black_[black_n_++] = s;
+            if (Near(black_[i], s)) { black_cells_[i] = (std::min)(black_cells_[i], cells); return; }
+        if (black_n_ < black_.size()) {
+            black_[black_n_] = s;
+            black_cells_[black_n_++] = cells;
+        }
     }
-    bool Challenge(Sample s) const
+    unsigned Challenge(Sample s) const
     {
         for (unsigned i = 0; i < black_n_; ++i)
-            if (Near(black_[i], s)) return true;
-        return false;
+            if (Near(black_[i], s)) return black_cells_[i];
+        return 0;
     }
 
     Phase phase_ = Phase::Watch;
@@ -228,6 +233,7 @@ private:
     bool black_normal_ = false;
     unsigned trial_pairs_ = 0, trial_events_ = 0, challenges_ = 0;
     std::array<Sample, 8> black_{};
+    std::array<unsigned, 8> black_cells_{};
     unsigned black_n_ = 0;
     float watch_black_ = 0, baseline_black_ = 0;
     unsigned trial_black_sum_ = 0, trial_black_n_ = 0;
@@ -282,7 +288,7 @@ public:
         const Phase was = phase_;
         const bool event = same_picture && pair.Any() && (pair.gone + pair.back) * 2 <= pair.cells && (!black_normal_ || OneSided(pair));
         switch (phase_) {
-        case Phase::On:
+        case Phase::On: {
             if (first_ && pairs_ - first_ > kWindow) gone_ = back_ = 0, first_ = 0;
             if (event && overlays_moved) {
                 if (!first_) first_ = pairs_;
@@ -297,9 +303,10 @@ public:
                 black_evidence_.Baseline(float(pair.black));
                 event_evidence_.Baseline(event ? 1.f : 0.f);
             }
-            if (((gone_ >= 3 && back_ >= 2) || ByBlackNow()) && (!may_begin_ || !permit.Begin())) {
+            const bool by_event = gone_ >= 3 && back_ >= 2 && (!permit.claim || event_evidence_.HasBaseline());
+            if ((by_event || ByBlackNow()) && (!may_begin_ || !permit.Begin())) {
                 held_back_ = true;
-            } else if (gone_ >= 3 && back_ >= 2) {
+            } else if (by_event) {
                 trial_pairs_ = trial_events_ = 0;
                 trial_black_sum_ = trial_black_n_ = 0;
                 by_black_ = false;
@@ -317,6 +324,7 @@ public:
                 Set(Phase::TrialOff, "parts of the picture stay black with the overlays moved: trying them on the game's grid");
             }
             break;
+        }
         case Phase::TrialOff:
             if (same_picture && ++trial_pairs_ > kSettle) {
                 if (event) ++trial_events_;
@@ -333,7 +341,8 @@ public:
             } else if (by_black_) {
             } else if (trial_events_ >= 3) {
                 Answer(Phase::RuledOut, "the dropouts continued with the overlays on the game's grid: overlays back on the sample (not the cause)");
-            } else if (!trial_events_ && trial_pairs_ >= kTrialLeast) {
+            } else if (!trial_events_ && trial_pairs_ >= kTrialLeast &&
+                       (!coordinated_ || event_evidence_.Complete())) {
                 if (!coordinated_ || verdict::Finish(event_evidence_.Measure(), 0.f) == verdict::Verdict::Keep)
                     Answer(Phase::Off, "the paired observations support keeping the overlays on the game's grid");
                 else Answer(Phase::RuledOut, "the comparison could not verify the effect; overlays back on the sample");

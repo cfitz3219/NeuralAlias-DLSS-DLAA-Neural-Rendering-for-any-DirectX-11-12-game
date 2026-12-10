@@ -255,6 +255,17 @@ int main() { return test::run({
         CHECK(t.Observe(w, now));
         CHECK(t.Current() == CoverageTrial::Phase::Settle && !t.HeldBack());
     }},
+    {"a coordinated overlay repair keeps a complete window after settling", [] {
+        OverlayWatch watch;
+        const TrialPermission permit{[](Control, unsigned) { return true; }, Control::Overlays, 0};
+        for (unsigned i = 0; i < OverlayWatch::kTrialLeast; ++i)
+            watch.Observe({i % 2 ? 2u : 0u, i % 2 ? 0u : 2u, kCells}, true, true, permit);
+        CHECK(watch.Current() == OverlayWatch::Phase::TrialOff);
+        for (unsigned i = 0; i < OverlayWatch::kTrialLeast + OverlayWatch::kSettle - 1; ++i)
+            watch.Observe({0, 0, kCells}, true, false, permit);
+        CHECK(watch.Current() == OverlayWatch::Phase::TrialOff);
+        CHECK(watch.Observe({0, 0, kCells}, true, false, permit) && watch.Current() == OverlayWatch::Phase::Off);
+    }},
     {"with the coordinator between them, the dropout watch and the coverage trial never run together", [] {
         Coordinator c;
         DropoutWatch d;

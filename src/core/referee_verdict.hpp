@@ -53,6 +53,7 @@ public:
     {
         if (observed_ < N && std::isfinite(value)) after_[observed_++] = value;
     }
+    bool HasBaseline() const { return seen_ >= N; }
     bool Complete() const { return observed_ >= N; }
     Evidence Measure() const
     {
