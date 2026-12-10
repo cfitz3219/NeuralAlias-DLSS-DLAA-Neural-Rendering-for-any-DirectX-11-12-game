@@ -9798,7 +9798,9 @@ void TickSamplerAf()
     if (wanted == kNoAfRequest) return;
     using na::referee::Control;
     const uint32_t before = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
-    const bool trying = uint32_t(af_index(wanted)) != before && wanted == na::af::kAuto16;
+    // Going from Force to Auto only gives already-filtered samplers back
+    // to the game. The experiment begins when we first add filtering.
+    const bool trying = before == na::af::kKeep && wanted == na::af::kAuto16;
     if (trying && !na::referee_ledger::BeginChange(Control::Anisotropic, na::referee::kLaneShared, before,
             "the sampler evidence supports a different filtering action")) return;
     if (g_af_request.compare_exchange_strong(wanted, kNoAfRequest, std::memory_order_acq_rel)) {
