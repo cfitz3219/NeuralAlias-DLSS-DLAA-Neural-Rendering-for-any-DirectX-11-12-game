@@ -13,7 +13,7 @@ game-side Direct3D 12 drawing (`glass_renderer.cpp`); that is `construction/test
 Needs RmlUi 6.3 built as a static library (`cmake -DBUILD_SHARED_LIBS=OFF`), FreeType, GLFW and Mesa.
 
     R=<RmlUi 6.3 source, built in $R/build>
-    g++ -std=c++17 -O1 -DRMLUI_STATIC_LIB -I$R/Include -I$R/Backends \
+    g++ -std=c++17 -O1 -DRMLUI_STATIC_LIB -Isrc -I$R/Include -I$R/Backends \
         construction/tools/glass-preview/main.cpp src/host_dx12/overlay/glass/glass_view.cpp \
         $R/Backends/RmlUi_Renderer_GL3.cpp $R/build/librmlui.a -lfreetype -lglfw -lGL -o glass-preview
 
@@ -29,6 +29,8 @@ The last argument is a comma-separated script:
 | `open` | the menu was just opened: play the entrance |
 | `t=<seconds>` | run to that time at 120 steps a second and save a picture (`.ppm`) |
 | `level=<n>`, `sharp=<n>`, `fg`, `stop`, `fold` | change what the program reports (level, sharpness, Frame Generation, stopped by game AA, levels by coarser shading) |
+| `preparing` | pulse the selected mode label while it prepares |
+| `tools` | show or hide the Loupe and Split screen buttons |
 | `more` | open or close More |
 | `click=<x>:<y>` | press and release the left button there |
 | `hover=<x>:<y>` | move the pointer there |

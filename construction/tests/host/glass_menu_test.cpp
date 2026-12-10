@@ -215,6 +215,115 @@ int main(int argc, char** argv)
         return true;
     };
     const auto settle = [&] { for (int i = 0; i < 90; ++i) frame(in, i == 89); };
+    // Exercise the same density rule as the live overlay. Revealing the comparison controls or
+    // changing to the longer close captions must not move the strip or push More out of it.
+    const auto original = g_snapshot;
+    for (const auto size : {Rml::Vector2i{1280, 720}, Rml::Vector2i{1920, 1080}, Rml::Vector2i{3440, 1440}, Rml::Vector2i{3840, 2160}}) {
+        const float width = float(size.x), height = float(size.y);
+        const float scale = na::glass::FitScale((std::min)(height, 1440.0f) / 1080.0f, width);
+        g_snapshot.nr_offered = true;
+        g_snapshot.loupe_available = g_snapshot.loupe_open = g_snapshot.loupe_split = false;
+        const auto layout = [&] {
+            for (int n = 0; n < 3; ++n) {
+                na::glass::AdvanceClockForTests(0.5);
+                na::glass::Update(in, g_snapshot, actions, width, height, scale);
+            }
+        };
+        layout();
+        auto* bar = document->GetElementById("bar");
+        auto* loupe = document->GetElementById("loupe-toggle");
+        auto* split = document->GetElementById("split-toggle");
+        auto* more = document->GetElementById("more-settings");
+        REQUIRE(bar && loupe && split && more);
+        const float left = bar->GetAbsoluteLeft(), right = left + bar->GetOffsetWidth();
+        CHECK(left > width * 0.1f && std::abs(left + right - width) < 2.0f);
+        CHECK(loupe->IsClassSet("away") && split->IsClassSet("away"));
+        for (int state = 0; state < 3; ++state) {
+            g_snapshot.loupe_available = true;
+            g_snapshot.loupe_open = g_snapshot.loupe_ready = state != 0;
+            g_snapshot.loupe_split = state == 2;
+            g_snapshot.status = state == 2 ? na::glass::PictureStatus::FailedToStart : na::glass::PictureStatus::Upscaled;
+            layout();
+            CHECK(!loupe->IsClassSet("away") && !split->IsClassSet("away"));
+            CHECK(std::abs(bar->GetAbsoluteLeft() - left) < 2.0f);
+            CHECK(loupe->GetAbsoluteLeft() + loupe->GetOffsetWidth() <= split->GetAbsoluteLeft());
+            CHECK(split->GetAbsoluteLeft() + split->GetOffsetWidth() <= more->GetAbsoluteLeft());
+            CHECK(more->GetAbsoluteLeft() + more->GetOffsetWidth() < right);
+            for (auto* control : {loupe, split, more}) {
+                const Rml::Vector2f center{control->GetAbsoluteLeft() + control->GetOffsetWidth() * 0.5f,
+                                          control->GetAbsoluteTop() + control->GetOffsetHeight() * 0.5f};
+                auto* hit = Rml::GetContext("glass")->GetElementAtPoint(center);
+                while (hit && hit != control) hit = hit->GetParentNode();
+                CHECK(hit == control);
+            }
+        }
+    }
+    g_snapshot = original;
+    settle();
+
+    // Selection alone is not proof that the upscaled picture reached the screen. Read the
+    // actual text colours at both ends of the pulse and after delivery, failure and power-off.
+    auto* selector = document->GetElementById("seg");
+    auto* status_caption = document->GetElementById("word");
+    REQUIRE(selector && status_caption);
+    Rml::ElementList options;
+    selector->GetElementsByClassName(options, "opt");
+    options.erase(std::remove_if(options.begin(), options.end(), [](Rml::Element* e) { return e->GetOffsetWidth() == 0; }), options.end());
+    REQUIRE(options.size() == 3);
+    const auto advance_status = [&](double seconds) {
+        const int ticks = (std::max)(1, int(std::lround(seconds * 60)));
+        for (int tick = 0; tick < ticks; ++tick) {
+            na::glass::AdvanceClockForTests(seconds / ticks);
+            na::glass::Update(in, g_snapshot, actions, float(kW), float(kH), 1.0f);
+        }
+    };
+    const auto ink = [](Rml::Element* e) { return e->GetComputedValues().color(); };
+    for (int index : {1, 2}) {
+        g_snapshot.enabled = true;
+        g_snapshot.level = index;
+        g_snapshot.status = na::glass::PictureStatus::Quiet;
+        advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && !selector->IsClassSet("preparing"));
+        const auto resting = ink(options[index]);
+        g_snapshot.status = na::glass::PictureStatus::Preparing;
+        advance_status(0.01); advance_status(0.01);
+        const auto dim = ink(options[index]);
+        const auto other = ink(options[3 - index]);
+        advance_status(1.49);
+        const auto peak = ink(options[index]);
+        advance_status(0.75);
+        const auto falling = ink(options[index]);
+        advance_status(0.75);
+        std::printf("mode %s: preparing brightness %u -> %u -> %u; adjacent label %u -> %u\n",
+                    options[index]->GetInnerRML().c_str(), unsigned(dim.red), unsigned(peak.red),
+                    unsigned(ink(options[index]).red), unsigned(other.red), unsigned(ink(options[3 - index]).red));
+        CHECK(peak.red > dim.red + 35 && ink(options[index]).red + 35 < peak.red);
+        CHECK(falling.red > dim.red + 15 && falling.red + 15 < peak.red);
+        advance_status(1.5);
+        CHECK(std::abs(int(ink(options[index]).red) - int(peak.red)) <= 2);
+        CHECK(ink(options[3 - index]) == other && selector->IsClassSet("preparing"));
+        CHECK(status_caption->GetInnerRML().empty());
+        g_snapshot.status = index == 1 ? na::glass::PictureStatus::Upscaled : na::glass::PictureStatus::UpscaledShaders;
+        advance_status(0.01); advance_status(0.5);
+        const auto lit = ink(options[index]);
+        advance_status(1.5);
+        CHECK(selector->IsClassSet("engaged") && !selector->IsClassSet("preparing"));
+        std::printf("engaged brightness %u -> %u, at rest %u\n", unsigned(lit.red), unsigned(ink(options[index]).red), unsigned(resting.red));
+        CHECK(lit.red > resting.red + 35 && ink(options[index]) == lit && ink(options[3 - index]) == other);
+        CHECK(status_caption->GetInnerRML().empty());
+        g_snapshot.enabled = false; advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && ink(options[index]).red < lit.red);
+        g_snapshot.enabled = true; g_snapshot.status = na::glass::PictureStatus::FailedToStart;
+        advance_status(0.01); advance_status(0.5);
+        CHECK(!selector->IsClassSet("engaged") && status_caption->GetInnerRML() == "Failed to start");
+    }
+    g_snapshot.level = -1;
+    g_snapshot.status = na::glass::PictureStatus::Preparing;
+    advance_status(0.01);
+    CHECK(status_caption->GetInnerRML() == "Preparing");
+    g_snapshot = original;
+    settle();
+
     CHECK(g_snapshot.sharpness == 49 && g_snapshot.color_contrast);
     REQUIRE(click_element("more-settings")); settle();
     REQUIRE(click_element("color-contrast")); settle();
@@ -261,7 +370,7 @@ int main(int argc, char** argv)
         return int(c[0] * 255 + 0.5f) + int(c[1] * 255 + 0.5f) + int(c[2] * 255 + 0.5f);
     };
 
-    // The strip: a dark glass panel across the bottom, centred, 88% of the width.
+    // The compact glass panel sits at the bottom, centered around the offered controls.
     const UINT strip_y = kH - 130;
     std::printf("picture: top=%d (game %d) strip_left=%d strip_right=%d outside_left=%d (game %d)\n", sum(kW / 2, 200), game_at(200),
                 sum(kW * 65 / 1000, strip_y), sum(kW * 92 / 100, strip_y), sum(kW * 2 / 100, strip_y - 60), game_at(strip_y - 60));
@@ -294,7 +403,7 @@ int main(int argc, char** argv)
         if (row) ++distinct_rows;
     }
     std::printf("picture: light pixels on the strip=%llu rows=%llu\n", static_cast<unsigned long long>(bright), static_cast<unsigned long long>(distinct_rows));
-    CHECK(bright > 3000);       // the state word, labels, slider thumb and switch are drawn
+    CHECK(bright > 3000);       // the labels, slider thumb and switch are drawn
     CHECK(distinct_rows > 30);
 
     const auto save = [&](const char* path) {
