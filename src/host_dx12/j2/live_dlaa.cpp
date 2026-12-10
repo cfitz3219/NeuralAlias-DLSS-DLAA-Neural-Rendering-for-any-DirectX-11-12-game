@@ -3,6 +3,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -5172,7 +5173,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera's motion for it is dropped and the history kept. A camera the setting requires keeps the old rule.
     const bool camera_cut_unconfirmed = !no_camera && cam.camera_cut && camera_use == 1 && !cannot_measure && !gap_restart && !resize &&
                                         !g.measured_refused;
-    const bool measured = no_camera || camera_cut_unconfirmed ||
+    // VARIANT: camera/judged-by-pictures
+    // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
+    // measured, exactly as when no camera was found. A camera the setting requires is not judged.
+    const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
+                                !na::camera_trust::Frame(false);
+    const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
     // First-time set-up never runs on the game's thread (as on the DX11 route): the motion measurement's

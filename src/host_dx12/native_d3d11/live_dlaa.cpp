@@ -7,6 +7,7 @@
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
@@ -679,8 +680,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // history is kept (Hearts of Iron IV, 2026-11-27: map pans and zooms tripped the camera's limits about
     // six times a second and every one restarted DLSS). A camera the setting requires keeps the old rule.
     const bool camera_cut_unconfirmed = camera_setting == 1 && cam.valid && cam.camera_cut && !frame.scene_changed;
+    // VARIANT: camera/judged-by-pictures
+    // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
+    // measured, exactly as when no camera was found. A camera the setting requires is not judged.
+    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(true);
     const bool measured = camera_setting != 2 &&
-        (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed ||
+        (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
     if (cam.valid && cam.camera_cut) {
         static const char* const kWhy[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
