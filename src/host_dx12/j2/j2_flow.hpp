@@ -101,6 +101,7 @@ struct Source {
     bool allow_pair = true;          // false: the batch cannot be split here
     float jitter_px[2] = {0, 0};     // this frame's raster jitter (render pixels)
     uint32_t slot = 0;               // J2 ring slot (descriptor block)
+    uint8_t block_x = 1, block_y = 1; // the block the picture was shaded in (a folded level): the encode averages one block
 };
 
 struct Ticket {
@@ -143,6 +144,11 @@ bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* de
 // makes the queue wait for the engine before J2's list. The grid rests in COMMON: the reader moves it
 // to a readable state and back inside J2's list. `block`: render pixels per grid cell; `scale`: what
 // the decoded S10.5 value is multiplied by to give render pixels (the engine's downscale).
+// Whether the engine can measure a picture of this size and format now: switched on, offered by
+// this machine's driver, not switched off after a failure, and its working set for this size is
+// made. Asked after Warm said the set is ready, so a caller can leave the AMD search out.
+bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format);
+
 struct GridView { ID3D12Resource* grid = nullptr; uint32_t block = 0; float scale = 1.f; };
 bool TakeGrid(Ticket& t, GridView* out);
 

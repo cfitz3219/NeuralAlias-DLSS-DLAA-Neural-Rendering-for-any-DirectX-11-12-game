@@ -3012,6 +3012,9 @@ int ScreenCheckFixture(Game& game, bool adaptive, bool missed_order = false, [[m
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
 {
+#if defined(NA_TEST_NATIVE_DLAA)
+    na::settings::Get().world_small_offered.store(1); // the world drawn small is shelved in the product; its tests keep it alive
+#endif
     const bool missed_order = argc > 1 && std::strcmp(argv[1], "--adaptive-screen-miss") == 0;
     const bool adaptive = missed_order || (argc > 1 && (std::strcmp(argv[1], "--adaptive-screen") == 0 ||
                                                        std::strcmp(argv[1], "--adaptive-screen-warp") == 0));
@@ -3073,8 +3076,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     const bool proxy_env_off = GetEnvironmentVariableW(L"NA_TEST_PROXY_OFF", nullptr, 0) != 0;
     // DLSS Quality / Performance on the native DX11 route (the fold: coarse shading through NVAPI, the
     // shared fold pass, the waiting period with DLAA on screen).
-    const uint32_t fold_level = !std::strcmp(arg1, "--fold-quality") || !std::strcmp(arg1, "--fold-quality-measured") ? 1u
-                              : !std::strcmp(arg1, "--fold-performance") || !std::strcmp(arg1, "--fold-performance-measured") ? 2u : 0u;
+    const bool fold_nvidia = std::strstr(arg1, "--fold-") == arg1 && std::strstr(arg1, "-measured-nvidia") != nullptr; // NVIDIA's flow measures the level
+    const uint32_t fold_level = !std::strcmp(arg1, "--fold-quality") || !std::strncmp(arg1, "--fold-quality-measured", 23) ? 1u
+                              : !std::strcmp(arg1, "--fold-performance") || !std::strncmp(arg1, "--fold-performance-measured", 27) ? 2u : 0u;
     const bool fold_measured = fold_level && std::strstr(arg1, "-measured") != nullptr; // no camera: motion measured, folded flow
     // The overlay fixture: --overlay-jitter (DLAA), --overlay-jitter-quality, --overlay-jitter-performance.
     const int overlay_level = !std::strcmp(arg1, "--overlay-jitter") ? 0 : !std::strcmp(arg1, "--overlay-jitter-quality") ? 1
@@ -4111,6 +4115,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         print_ours("DLAA");
         expect(features_held() == 1, "on DLAA exactly one DLSS feature is held");
         // B. The level asked for: DLAA stays on screen while it is readied, then the switch.
+        // NVIDIA's flow switched on (as a configured game has it): where its engine can run it measures the
+        // level, and the search on the folded picture is left out; where it cannot, nothing changes.
+        const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
+        // Without "-nvidia" NVIDIA's flow is held off, so the AMD search on the folded picture (the fallback
+        // for machines whose driver has no engine) stays proven on every card.
+        na::j2::flow::SetEnabled(fold_nvidia);
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;
         int switched_at = -1;
@@ -4278,7 +4288,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             const char* sm = f11 ? std::strstr(f11, "sampled_motion=") : nullptr;
             { const auto fs = na::j2::compute_flow::GetStats(); std::printf("  folded working set: prepared %llu, failed %llu; kept motion pictures %u, at most %u in use at once\n", (unsigned long long)fs.prepared, (unsigned long long)fs.prepare_failed, fs.image_slots, fs.images_busy_peak); }
             expect(sm && std::strtoull(sm + 15, nullptr, 10) >= 30, "with no camera the motion is sampled: only the kept pixels are decided");
-            expect(ff && std::strtoull(ff + 12, nullptr, 10) >= 30, "with no camera the motion search runs on the folded picture");
+            const auto nf = na::j2::flow::GetStats();
+            const auto nvidia_pairs = na::j2::compute_flow::GetStats().engine_pairs - nvidia_before;
+            if (fold_nvidia) std::printf("  NVIDIA flow on a level: available=%u latched=%u pairs=%llu taken=%llu engine_failed=%llu watchdog=%llu | measured pairs from NVIDIA=%llu | folded_flow=%llu | \"%s\"\n",
+                                         nf.available, nf.latched, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.engine_failed,
+                                         (unsigned long long)nf.watchdog_trips, (unsigned long long)nvidia_pairs, ff ? std::strtoull(ff + 12, nullptr, 10) : 0ull, nf.reason);
+            if (fold_nvidia && nf.available) {
+                expect(!nf.latched && !nf.engine_failed && !nf.watchdog_trips, "NVIDIA's flow engine ran on the level without a failure or a watchdog stop");
+                expect(nvidia_pairs >= 30, "NVIDIA's vectors fed the level's motion measurement on at least 30 pairs");
+            } else {
+                if (fold_nvidia) std::printf("NOTE: NVIDIA's optical flow engine is not available here; the AMD search on the folded picture measured.\n");
+                expect(ff && std::strtoull(ff + 12, nullptr, 10) >= 30, "with no camera the motion search runs on the folded picture");
+            }
         }
         DeleteFileW(ini.c_str());
         if (g_failed) std::printf("FAIL: %d fold check(s) failed\n", g_failed);

@@ -1308,14 +1308,15 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     s = Stats();
     expect(s.missed == 0 && s.contradictions == 0, "the menu's own drawing is not mistaken for the game's");
 
-    const Box power = Where(".sw", 0), neural = Where(".sw", 1), dlaa = Where("#seg", 1), quality = Where("#seg", 2), balanced = Where("#seg", 3),
-              performance = Where("#seg", 4), sharp = Where("#sharp"), fg_off = Where("#fgseg", 1), fg_x2 = Where("#fgseg", 2), fg_x3 = Where("#fgseg", 3),
+    const Box power = Where(".sw", 0), neural = Where(".sw", 1), dlaa = Where("#seg", 1), quality = Where("#seg", 2), performance = Where("#seg", 3),
+              sharp = Where("#sharp"), fg_off = Where("#fgseg", 1), fg_x2 = Where("#fgseg", 2), fg_x3 = Where("#fgseg", 3),
               more = Where(".more", 0), close = Where(".closebtn");
     std::printf("menu: power %d,%d %dx%d; DLAA %d,%d %dx%d; More %d,%d %dx%d\n", power.x, power.y, power.w, power.h, dlaa.x, dlaa.y, dlaa.w, dlaa.h, more.x,
                 more.y, more.w, more.h);
     expect(power.found && power.grey == 0 && power.w > 10 && power.y > static_cast<int>(g.h) / 2, "the power switch is there, live, in the strip at the bottom");
     expect(dlaa.found && dlaa.grey == 0, "DLAA is live");
-    expect(quality.grey == 0 && balanced.grey == 0 && performance.grey == 0, "Quality, Balanced and Performance are live");
+    expect(quality.found && quality.grey == 0 && performance.found && performance.grey == 0, "Quality and Performance are live");
+    expect(!Where("#seg", 4).found, "the level list has three entries: there is no Balanced");
     expect(sharp.found && sharp.grey == 0, "NeuralAlias Sharpening is live");
     expect(fg_off.found && fg_x2.grey == 1 && fg_x3.grey == 1, "Frame Generation x2 and x3 are greyed out");
     Click(g, fg_x2); Click(g, fg_x3); Settle(g);
@@ -1556,9 +1557,9 @@ int MenuRun(Game& g, const std::string& work, const std::string& log)
     return g_failed ? 1 : 0;
 }
 
-// Quality, Balanced and Performance from the menu: the world is drawn small and DLSS (here the
-// copy test) makes the full picture. The menu's order is DLAA, Quality, Balanced, Performance;
-// the layer numbers them as DX does (0 DLAA, 1 Quality, 2 Performance, 3 Balanced).
+// Quality and Performance from the menu: the world is drawn small and DLSS (here the copy test)
+// makes the full picture. The menu's order is DLAA, Quality, Performance, which is also the
+// layer's numbering (0 DLAA, 1 Quality, 2 Performance). Balanced (3) is not in the menu.
 // `fold`: the game draws with dynamic rendering, which the first method (world drawn small) does not take yet, so the
 // levels are shown by the second method (shaders): the scene shaded in blocks, DLSS given one pixel of each block.
 int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fold)
@@ -1568,21 +1569,27 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
     for (int i = 0; i < 30; ++i) Frame(g);
     NaVkStats s = Stats();
     Print("before the menu", s);
+    if (fold) {
+        // This run starts from a Balanced kept by an earlier build (main seeds level=3): it is read as Quality,
+        // shown as Quality, and the menu's DLAA button leads back to full size.
+        expect(s.level == 1 && s.level_shown == 1 && s.method_shown == 2 && s.lod_total_x100 == 158, "a kept Balanced is read and shown as Quality");
+        g_menu_test(0, 1, 0, nullptr, 0);
+        Settle(g, 30);
+        Click(g, Where("#seg", 1));
+        for (int i = 0; i < 30; ++i) Frame(g);
+        s = Stats();
+        Print("back at DLAA", s);
+        expect(s.level == 0, "DLAA can be picked from a kept Balanced");
+    }
     expect(s.delivered >= 15 && s.level_shown == 0 && s.render_w == g.w && s.render_h == g.h, "DLAA at full size before a level is picked");
     g_menu_test(0, 1, 0, nullptr, 0);
     Settle(g, 30);
+    expect(Where("#seg", 3).found && !Where("#seg", 4).found, "the level list has three entries: there is no Balanced");
     struct Pick { const char* name; int seg; uint32_t level; float scale; int positions; int lod; };
-    const Pick picks[] = {{"Quality", 2, 1, 0.66666667f, 20, 158}, {"Balanced", 3, 3, 0.58f, 24, 200}, {"Performance", 4, 2, 0.5f, 32, 225}, {"DLAA", 1, 0, 1.f, 16, 100}};
+    const Pick picks[] = {{"Quality", 2, 1, 0.66666667f, 20, 158}, {"Performance", 3, 2, 0.5f, 32, 225}, {"DLAA", 1, 0, 1.f, 16, 100}};
     float px[4];
     for (const Pick& p : picks) {
         const Box box = Where("#seg", p.seg);
-        if (fold && p.level == 3) { // Balanced exists only as a smaller picture: not offered while the world cannot be drawn small
-            expect(box.found && box.grey != 0, "Balanced is greyed while the shaders method is the one in use");
-            Click(g, box);
-            for (int i = 0; i < 6; ++i) Frame(g);
-            expect(Stats().level == 1, "a click on the greyed Balanced changes nothing");
-            continue;
-        }
         expect(box.found && box.grey == 0, "the level is live in the menu");
         Click(g, box);
         for (int i = 0; i < 12; ++i) Frame(g);
@@ -1609,6 +1616,7 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
                     (unsigned long long)b.jitter_mismatch, b.lod_total_x100);
         std::fflush(stdout);
         expect(b.level == p.level && b.level_shown == shown, "the picked level is the one on screen, with no restart");
+        expect(b.level != 3 && b.level_shown != 3, "Balanced is never the level, whichever button is pressed");
         expect(b.render_w == rw && b.render_h == rh, "DLSS is given the picture at the level's size");
         expect(b.delivered >= a.delivered + 38 && b.missed == a.missed, "DLSS is on every frame at the level");
         if (p.level && fold) {
@@ -1664,27 +1672,6 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
         Settle(g);
         Shot(g, work + (fold ? "/fold-" : "/levels-") + p.name + ".ppm");
     }
-    if (fold) {
-        // Balanced picked from DLAA (offered there: nothing is held yet). The world cannot be drawn small, so it is
-        // shown with Quality's blocks at once, never as DLAA, and becomes Quality in the menu after 300 pictures.
-        const Box box = Where("#seg", 3);
-        expect(box.found && box.grey == 0, "Balanced is offered at DLAA");
-        Click(g, box);
-        for (int i = 0; i < 12; ++i) Frame(g);
-        const NaVkStats a = Stats();
-        expect(a.level == 3 && a.level_shown == 1 && a.method_shown == 2 && a.render_w == g.w / 2 && a.render_h == g.h, "Balanced is shown with Quality's blocks, not as DLAA");
-        int n = 0;
-        for (; n < 400 && Stats().level != 1; ++n) Frame(g);
-        for (int i = 0; i < 12; ++i) Frame(g);
-        const NaVkStats b = Stats();
-        std::printf("levels: Balanced under the shaders method: became level %u after %d more frames; shown %u method %u upscaled +%llu missed %llu LOD total %d\n",
-                    b.level, n, b.level_shown, b.method_shown, (unsigned long long)(b.upscaled - a.upscaled), (unsigned long long)b.missed, b.lod_total_x100);
-        expect(b.level == 1 && b.level_shown == 1 && b.method_shown == 2, "Balanced becomes Quality, so the menu names the level on screen");
-        expect(b.upscaled >= a.upscaled + uint64_t(n) + 10 && b.missed == a.missed, "the picture stays upscaled on every frame through the change");
-        expect(b.lod_total_x100 == 158, "LOD Bias is Quality's");
-        Settle(g);
-        Shot(g, work + "/fold-Balanced-became-Quality.ppm");
-    }
     g_menu_test(0, 0, 0, nullptr, 0);
     for (int i = 0; i < 5; ++i) Frame(g);
     vkDeviceWaitIdle(g.v.dev);
@@ -1695,12 +1682,16 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
         ss << lf.rdbuf();
         text = ss.str();
     }
-    const std::vector<const char*> small_lines = {"positions=16", "positions=20", "positions=24", "positions=32", "sequence=R2", "method=world-small",
-                                                  "level Quality is on screen", "level Balanced is on screen", "level Performance is on screen"};
+    const std::vector<const char*> small_lines = {"positions=16", "positions=20", "positions=32", "sequence=R2", "method=world-small",
+                                                  "level Quality is on screen", "level Performance is on screen"};
     const std::vector<const char*> fold_lines = {"positions=16", "positions=20", "positions=32", "sequence=R2", "method=shaders",
-                                                 "level Quality is shown by the second method", "level Balanced is shown by the second method",
-                                                 "level Performance is shown by the second method", "this method has no Balanced", "2x2 blocks",
-                                                 "dlss_level api=vulkan asked=Balanced now=Quality"};
+                                                 "level Quality is shown by the second method", "level Performance is shown by the second method",
+                                                 "2x2 blocks", ": level Quality,"}; // the last: what the kept Balanced was read as
+    for (const char* gone : {"Balanced", "positions=24"})
+        if (text.find(gone) != std::string::npos) {
+            ++g_failed;
+            std::printf("FAIL the log says: %s\n", gone);
+        }
     for (const char* line : fold ? fold_lines : small_lines)
         if (text.find(line) == std::string::npos) {
             ++g_failed;
@@ -1710,11 +1701,11 @@ int LevelsRun(Game& g, const std::string& work, const std::string& log, bool fol
         std::ifstream cf(work + (fold ? "/choices-fold.ini" : "/choices-levels.ini"));
         std::stringstream cs;
         cs << cf.rdbuf();
-        expect(cs.str().find(fold ? "level=1" : "level=0") != std::string::npos, "the level is saved for the next run");
+        expect(cs.str().find("level=0") != std::string::npos, "the level is saved for the next run");
     }
     CloseGame(g);
     if (g_failed) std::printf("FAIL: %d check(s) failed\n", g_failed);
-    else std::printf("PASS: Quality, Balanced and Performance on a synthetic Vulkan game (%s)\n", fold ? "shaders method" : "world drawn small");
+    else std::printf("PASS: Quality and Performance on a synthetic Vulkan game (%s)\n", fold ? "shaders method" : "world drawn small");
     return g_failed ? 1 : 0;
 }
 
@@ -1756,6 +1747,7 @@ int main(int argc, char** argv)
         const std::string choices = work + "/choices-" + mode + ".ini";
         std::remove(choices.c_str());
         if (mode == "menu") { std::ofstream seed(choices); seed << "fg_count=2\nframe_generation=1\n"; }
+        if (mode == "fold") { std::ofstream seed(choices); seed << "level=3\n"; } // a Balanced kept by an earlier build
         SetEnv("NEURALALIAS_VK_CHOICES", choices);
         std::error_code ec;
         std::filesystem::remove_all(work + "/state", ec);
@@ -1812,11 +1804,12 @@ int main(int argc, char** argv)
         for (int i = 0; i < 24; ++i) Frame(g);
         expect(g_menu_test != nullptr, "actual Vulkan menu loaded");
         g_menu_test(0, 1, 0, nullptr, 0); Settle(g, 20);
-        for (int idx : {0, 1, 2, 3, 0}) {
+        expect(Where("#seg", 3).found && !Where("#seg", 4).found, "the level list has three entries: there is no Balanced");
+        for (int idx : {0, 1, 2, 0}) {
             Click(g, Where("#seg", idx + 1));
             for (int i = 0; i < 30; ++i) Frame(g);
             const auto s = Stats(); Print("evaluator", s);
-            const unsigned level = idx == 2 ? 3u : idx == 3 ? 2u : static_cast<unsigned>(idx);
+            const unsigned level = static_cast<unsigned>(idx); // the menu's order is the levels' numbering
             float pixel[4]; Pixel(g.tone_rb, g.w, g.w / 2, g.h / 2, pixel);
             std::printf("level %u: actual %ux%u, scene %.4f %.4f %.4f, sharpen recordings %llu\n", level, s.render_w, s.render_h, pixel[0], pixel[1], pixel[2], static_cast<unsigned long long>(s.sharpened));
             if (!g_hdr) {

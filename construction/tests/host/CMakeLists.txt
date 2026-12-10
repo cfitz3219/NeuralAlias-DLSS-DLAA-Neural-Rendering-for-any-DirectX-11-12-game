@@ -619,8 +619,11 @@ if(TARGET host_native11)
     # The same with no camera: motion measured, sampled at the kept pixels, the search on the folded picture.
     add_test(NAME host_native11_fold_quality_measured_test COMMAND native11_dlaa_test --fold-quality-measured)
     add_test(NAME host_native11_fold_performance_measured_test COMMAND native11_dlaa_test --fold-performance-measured)
+    # The same with NVIDIA's optical flow switched on: its engine measures the level on the whole picture.
+    add_test(NAME host_native11_fold_quality_measured_nvidia_test COMMAND native11_dlaa_test --fold-quality-measured-nvidia)
+    add_test(NAME host_native11_fold_performance_measured_nvidia_test COMMAND native11_dlaa_test --fold-performance-measured-nvidia)
     set_tests_properties(host_native11_fold_quality_test host_native11_fold_performance_test host_native11_fold_quality_measured_test
-      host_native11_fold_performance_measured_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+      host_native11_fold_performance_measured_test host_native11_fold_quality_measured_nvidia_test host_native11_fold_performance_measured_nvidia_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     # Map overlays (lines, labels) drawn into the scene picture with the depth test off take the jitter
     # (jitter/scene-overlays; Hearts of Iron IV 2026-11-27), at DLAA, Quality and Performance; the interface stays put.
     add_test(NAME host_native11_overlay_jitter_test COMMAND native11_dlaa_test --overlay-jitter)

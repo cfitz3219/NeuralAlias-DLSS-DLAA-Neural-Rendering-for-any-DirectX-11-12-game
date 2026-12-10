@@ -348,7 +348,17 @@ int main(int argc,char** argv){
                     if(i==2)CHECK(err/count<.07); // 1/8 px
                     if(i==3)CHECK(err/count<.105); // 1/4 px
                     if(i==4)CHECK(err/count<.095); // reversal
-                    if(i==1 || i==6)CHECK(err/count<.005); // stationary, alternating raster jitter
+                    // Stationary, alternating raster jitter. Since the screen's own motion became the
+                    // hypothesis "nothing moved by itself" (2026-12-03) a still pixel is handed the fit of
+                    // the picture's samples, not exact zero. This fixture's source picture is 8-bit, so
+                    // each sample carries about 0.08 px of rounding noise (CPU reference, total_motion.hpp:
+                    // 0.007 px with an unrounded source) and the fit keeps a part that does not shrink
+                    // with the picture (about 0.0025 px) plus the noise of its sample count. Measured on
+                    // an RTX 5070 Ti: 0.0063 / 0.0053 px at 512x256, 0.0030 / 0.0036 px at 1920x1080.
+                    // The limit is the 2026-11-16 one (0.005 px) at 1920x1080 and follows the sample
+                    // count below that size: 0.0087 px at 512x256.
+                    const double still_limit=.00375+1.8/std::sqrt(double(w)*h);
+                    if(i==1 || i==6){std::printf("  still picture limit at %ux%u: %.4f px\n",w,h,still_limit);CHECK(err/count<still_limit);}
                     if(i==5)CHECK(err/count<.04); // 3 px: precision must not worsen ordinary motion
                 }
             }

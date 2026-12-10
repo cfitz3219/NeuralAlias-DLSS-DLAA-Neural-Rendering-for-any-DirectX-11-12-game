@@ -97,6 +97,7 @@ int pixels(test::Device& device,ID3D12Resource* color,float expected_x,float exp
 }
 }
 int main(int argc,char** argv){
+    na::settings::Get().world_small_offered.store(1); // the world drawn small is shelved in the product; its tests keep it alive
     // "--world-real-measured": the same levels with no camera looked for, so motion is measured, and
     // NVIDIA's optical flow offered first, as the host offers it (j2_flow.hpp): its vectors must feed the
     // measurement of the small picture, as on the DX11 route.

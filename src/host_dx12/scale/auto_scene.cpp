@@ -189,7 +189,7 @@ public:
     referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
-        const auto requested = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
+        const auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
         return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
     }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
@@ -778,7 +778,7 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture) {
 static void WorldPresent(Automatic& a) {
     using Check=referee::WorldCheck;
     auto& s=a.stats;
-    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()
+    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
     const bool previous_trial=a.next_level.load(std::memory_order_relaxed)!=0;

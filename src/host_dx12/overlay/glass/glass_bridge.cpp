@@ -36,15 +36,13 @@
 namespace na::glass {
 namespace {
 
-// The strip always shows the four levels (Cort 2026-12-01: "Balanced should be seen in both types
-// of upscaling. It just grays out when it falls back to fold"). `stored`: the value of j2_fold_mode
-// behind the entry (Balanced was added last, so it is 3). Balanced can be picked while the game's 3D
-// picture can be drawn small; under the fold (shading in blocks) it is shown greyed out.
+// The strip shows DLAA and two levels (Cort 2026-12-09: "I want 'balanced' taken out of the menu. Whether
+// world drawn small or shaders, we'll just have the 2 options"). `stored`: the value of j2_fold_mode behind
+// the entry. A stored Balanced from an earlier build (3) is shown and run as Quality.
 struct LevelEntry { const char* name; uint32_t stored; };
-constexpr LevelEntry kLevelList[] = {{"DLAA", 0}, {"Quality", 1}, {"Balanced", na::fold::kLevelBalanced}, {"Performance", 2}};
-constexpr int kLevelCount = 4;
-constexpr int kBalancedIndex = 2;
-constexpr int IndexOfStored(uint32_t v) { return v == 1 ? 1 : v == na::fold::kLevelBalanced ? 2 : v == 2 ? 3 : 0; }
+constexpr LevelEntry kLevelList[] = {{"DLAA", 0}, {"Quality", 1}, {"Performance", 2}};
+constexpr int kLevelCount = 3;
+constexpr int IndexOfStored(uint32_t v) { return v == 1 || v == na::fold::kLevelBalanced ? 1 : v == 2 ? 2 : 0; }
 
 // What the route that draws the 3D picture small says now; the same reading as the earlier menu's
 // DLSS level row (route_a_panel.cpp).
@@ -103,7 +101,6 @@ void SetLevel(int index)
     if (index < 0 || index >= kLevelCount) return;
     na::settings::Settings& st = na::settings::Get();
     const uint32_t stored = kLevelList[index].stored;
-    if (index == kBalancedIndex && !ReadWorld(na::on12::NativeRoute(), stored).balanced_offered) return;
     if (st.j2_fold_mode.load() == stored) return;
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).
@@ -423,7 +420,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.levels.clear();
     const bool fsr = na::dlss::UsingFsr316();
     const char* native_name = fsr ? "FSR Native AA" : "DLAA";
-    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, i != kBalancedIndex || world.balanced_offered});
+    for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, true});
 
     char running_text[240]{};
     bool running;

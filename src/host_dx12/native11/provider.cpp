@@ -3480,7 +3480,7 @@ const char* WorldHoldName(WorldHold why)
 {
     static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
         "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
-        "uncompared", "evaluator"};
+        "uncompared", "evaluator", "shelved"};
     static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
     return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
 }
@@ -5679,6 +5679,7 @@ const char* WorldHoldText(WorldHold why)
     case WorldHold::PictureCheck: return "the Referee saw a wrong picture with every way of drawing this game's 3D picture small";
     case WorldHold::Uncompared: return "waiting for comparable pictures before drawing the 3D world small";
     case WorldHold::Evaluator: return "DLSS refused the smaller picture three times";
+    case WorldHold::Shelved: return "drawing the 3D world small is switched off; the levels are shown by the shaders method";
     default: return "?";
     }
 }
