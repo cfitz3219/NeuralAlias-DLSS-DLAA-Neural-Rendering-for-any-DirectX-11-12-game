@@ -143,7 +143,7 @@ private:
     Tier1Source tier1_source_last_ = Tier1Source::Engine;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_, pso_supported_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;   // 1x1 R32_FLOAT for absent inputs
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy2_;  // 1x1 RG32_FLOAT

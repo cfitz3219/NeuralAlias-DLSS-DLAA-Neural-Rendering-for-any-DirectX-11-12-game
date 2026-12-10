@@ -49,7 +49,6 @@ cbuffer C : register(b0) {
 #define F_STATS   64u
 #define F_FIX     128u
 #define F_T1EST   256u   // tier 1 is measured total motion (Tier1Source::Estimated), not the game's own vectors
-#define F_LOCAL_SUPPORT 4096u
 #define F_EST     512u   // measured total motion stands behind tier 1 (EstimatedInput)
 #define F_ESTMASK 1024u
 #define F_ESTFOLD 2048u  // sampled output: the measured field is the OUTPUT's size and in its pixels (the flow ran on the folded picture)
@@ -118,6 +117,7 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
     return finite2(v);
 }
 
+#ifdef IMAGE_VERIFIED_RESIDUALS
 // A separate foreground projection can give a held object hundreds of pixels of
 // apparent movement. A featureless pixel cannot refute it on its own. Look for
 // two photo-verified measurements on separated patches of the same depth surface
@@ -163,6 +163,7 @@ uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
     }
     return contradicted ? 2u : 0u;
 }
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -264,7 +265,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
-    [branch] if (!have_res && (flags & F_LOCAL_SUPPORT)) {
+#ifdef IMAGE_VERIFIED_RESIDUALS
+    [branch] if (!have_res) {
         float2 supported;
         uint evidence = supported_motion(p, t_depth[p], c, supported);
         if (evidence != 0u) {
@@ -276,6 +278,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             return;
         }
     }
+#endif
     o = c + r;
     prov = have_res ? PROV_CAMERA_RESIDUAL : PROV_CAMERA;
     if (filtered) prov |= PROV_F_FILTERED;
@@ -366,24 +369,22 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight)
     if (FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
 
-    ComPtr<ID3DBlob> code;
-    // Strict IEEE so NaN/Inf checks behave like the CPU (no fast-math folding).
-    UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0,
-                          &code, &err)))
-        return false;
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = root_.Get();
-    pd.CS.pShaderBytecode = code->GetBufferPointer();
-    pd.CS.BytecodeLength = code->GetBufferSize();
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_)))) return false;
-    ComPtr<ID3DBlob> code2;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", nullptr, nullptr, "derive_residual", "cs_5_0", cf, 0,
-                          &code2, &err)))
-        return false;
-    pd.CS.pShaderBytecode = code2->GetBufferPointer();
-    pd.CS.BytecodeLength = code2->GetBufferSize();
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_derive_)))) return false;
+    // Keep ordinary camera, engine-motion and residual derivation shaders small.
+    // A uniform branch still made the software driver's ordinary path compile
+    // and schedule the entire two-witness search on first dispatch.
+    auto make_pipeline = [&](const char* entry, const D3D_SHADER_MACRO* defines, ComPtr<ID3D12PipelineState>& pipeline) {
+        ComPtr<ID3DBlob> code, errors;
+        constexpr UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+        if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", defines, nullptr,
+                              entry, "cs_5_0", compile_flags, 0, &code, &errors))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root_.Get();
+        desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+    };
+    if (!make_pipeline("main", nullptr, pso_) || !make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
+    const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
+    make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -478,7 +479,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
-    if (residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals) flags |= 4096u;
+    const bool have_support = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_supported_;
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
     if (use1 && in.tier1_source == Tier1Source::Estimated) flags |= 256u; // label and counter only
@@ -551,7 +552,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
-    list->SetPipelineState(pso_.Get());
+    list->SetPipelineState(have_support ? pso_supported_.Get() : pso_.Get());
     D3D12_GPU_DESCRIPTOR_HANDLE g = heap_->GetGPUDescriptorHandleForHeapStart();
     g.ptr += static_cast<UINT64>(base) * stride_;
     list->SetComputeRootDescriptorTable(0, g);
