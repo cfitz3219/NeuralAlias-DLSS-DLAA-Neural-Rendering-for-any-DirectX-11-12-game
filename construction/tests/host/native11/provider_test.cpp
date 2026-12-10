@@ -916,12 +916,14 @@ void Post(ID3D11DeviceContext* c, Game& g, bool immediate)
     c->OMSetBlendState(nullptr, bf, 0xffffffffu);
 }
 
-void Pump()
+void Pump(bool wait_for_cadence = true)
 {
 #if defined(NA_TEST_NATIVE_DLAA)
     // Exercise the target cadence without flooding the fixed in-flight ring
     // from an invisible, uncapped test window.
-    Sleep(20);
+    if (wait_for_cadence) Sleep(20);
+#else
+    (void)wait_for_cadence;
 #endif
     MSG m;
     while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
@@ -1498,7 +1500,8 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         if (FAILED(game.device->CreateRasterizerState(&raster, &clipped_quads))) return 1;
     }
     D3D11_TEXTURE2D_DESC pixel_desc{};
-    pixel_desc.Width = pixel_desc.Height = pixel_desc.MipLevels = pixel_desc.ArraySize = 1;
+    pixel_desc.Width = memory_test == WorldMemoryTest::None ? 1 : 4;
+    pixel_desc.Height = pixel_desc.MipLevels = pixel_desc.ArraySize = 1;
     pixel_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     pixel_desc.SampleDesc.Count = 1;
     pixel_desc.Usage = D3D11_USAGE_STAGING;
@@ -1510,10 +1513,14 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
     ComPtr<ID3D11Texture2D> stencil_snapshot;
     ComPtr<ID3D11DepthStencilState> stencil_write;
     if (live_world) {
-        D3D11_QUERY_DESC query{D3D11_QUERY_PIPELINE_STATISTICS, 0};
-        if (FAILED(game.device->CreateQuery(&query, &pixels))) return 1;
-        game.main_stats = pixels.Get();
-        game.referee_test_query = true;
+        // The timed launches check actual reduced draws and their output pixels.
+        // The stale-recipe phase also exercises the game's own raster queries.
+        if (memory_test != WorldMemoryTest::Train && memory_test != WorldMemoryTest::Relaunch) {
+            D3D11_QUERY_DESC query{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+            if (FAILED(game.device->CreateQuery(&query, &pixels))) return 1;
+            game.main_stats = pixels.Get();
+            game.referee_test_query = true;
+        }
         if (through_post) {
             D3D11_DEPTH_STENCIL_DESC z{};
             z.DepthEnable = TRUE; z.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; z.DepthFunc = D3D11_COMPARISON_LESS;
@@ -1628,8 +1635,17 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
     uint64_t scene_pixels = 0;
     unsigned sample_ordinal = 0, mrt_wrong = 0;
     bool deliberately_bad_mrt = false;
+    uint64_t last_memory_draw = 0;
     auto frame = [&](bool show, bool overwrite_post = false) {
-        Pump();
+        if (memory_test == WorldMemoryTest::None) Pump();
+        else {
+            // Include draw and inspection time in the 60 Hz frame budget.
+            const auto now = GetTickCount64();
+            if (last_memory_draw && now - last_memory_draw < 16)
+                Sleep(DWORD(16 - (now - last_memory_draw)));
+            last_memory_draw = GetTickCount64();
+            Pump(false);
+        }
         if (swap_context) {
             ComPtr<ID3DDeviceContextState> saved;
             swap_context->SwapDeviceContextState(other_state.Get(), &saved);
@@ -1757,8 +1773,22 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 };
                 if (live_world) {
                     const int expected = world_write == WorldWrite::None ? 127 : world_write == WorldWrite::ClearUint ? 0 : 64;
-                    const int hud = read_red(2), left = read_red(1), right = read_red(3);
-                    const int center = read_red(game.w/2, game.h/2);
+                    int hud = -1, left = -1, right = -1, center = -1;
+                    if (memory_test == WorldMemoryTest::None) {
+                        hud = read_red(2); left = read_red(1); right = read_red(3);
+                        center = read_red(game.w/2, game.h/2);
+                    } else {
+                        const D3D11_BOX hud_strip{1, 2, 0, 4, 3, 1};
+                        const D3D11_BOX world_center{game.w / 2, game.h / 2, 0, game.w / 2 + 1, game.h / 2 + 1, 1};
+                        ctx->CopySubresourceRegion(pixel.Get(), 0, 0, 0, 0, screen.Get(), 0, &hud_strip);
+                        ctx->CopySubresourceRegion(pixel.Get(), 0, 3, 0, 0, screen.Get(), 0, &world_center);
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (SUCCEEDED(ctx->Map(pixel.Get(), 0, D3D11_MAP_READ, 0, &map))) {
+                            const auto* red = static_cast<const uint8_t*>(map.pData);
+                            left = red[0]; hud = red[4]; right = red[8]; center = red[12];
+                            ctx->Unmap(pixel.Get(), 0);
+                        }
+                    }
                     displayed = hud == 255 && left < 100 && right < 100 && std::abs(center - expected) < 18;
                     if (game.world_mrt && !deliberately_bad_mrt && !displayed && mrt_wrong++ < 3)
                         std::printf("MRT screen mismatch: center=%d expected=%d HUD=%d edges=%d/%d\n", center, expected, hud, left, right);
@@ -1790,13 +1820,17 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
                 displayed = displayed && stencil_at(game.w / 2, game.h / 2) == reference && !stencil_at(2,2);
                 ctx->Unmap(stencil_snapshot.Get(),0);
             }
-            D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
-            HRESULT hr;
-            do { hr = ctx->GetData(pixels.Get(), &stats, sizeof stats, 0); if (hr == S_FALSE) Sleep(0); } while (hr == S_FALSE);
-            scene_pixels = SUCCEEDED(hr) ? stats.PSInvocations : 0;
+            if (pixels) {
+                D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
+                HRESULT hr;
+                do { hr = ctx->GetData(pixels.Get(), &stats, sizeof stats, 0); if (hr == S_FALSE) Sleep(0); } while (hr == S_FALSE);
+                scene_pixels = SUCCEEDED(hr) ? stats.PSInvocations : 0;
+            }
         }
-        expect(SUCCEEDED(game.swap->Present(0, 0)), "present the scene");
-        return displayed;
+        const HRESULT present = game.swap->Present(0, 0);
+        if (memory_test == WorldMemoryTest::None || FAILED(present))
+            expect(SUCCEEDED(present), "present the scene");
+        return displayed && (memory_test == WorldMemoryTest::None || present == S_OK);
     };
 
 #if defined(NA_TEST_NATIVE_DLAA)
@@ -1853,10 +1887,10 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         }
         const auto first_draw_at = GetTickCount64();
         if (memory_test != WorldMemoryTest::None) {
-            // The game can draw while the independent DLAA device comes up.
-            // Time recipe qualification separately from starting that device.
+            // Start with the native picture so the screen reader can prove the
+            // handoff before asking it to produce a reduced picture.
             na::settings::Get().j2_fold_mode.store(0);
-            expect(small_pictures(0, 600, 4) == 4, "the ordinary scene and its reader are ready before using the saved recipe");
+            expect(small_pictures(0, 480, 4) == 4, "the ordinary scene delivers four verified native pictures");
             if (g_failed) return 1;
         }
         const auto recipe_requested_at = GetTickCount64();
@@ -1894,18 +1928,18 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             expect(pictures == 4, "four current DLSS deliveries preserve world coordinates and the one-pixel HUD");
             if (memory_test == WorldMemoryTest::Train || memory_test == WorldMemoryTest::Relaunch) {
                 const auto ready_at = GetTickCount64();
-                const auto elapsed = ready_at - recipe_requested_at;
-                std::printf("world launch memory: %llu ms after the ready reader is asked for Quality, %llu ms from first scene draw, "
-                            "%llu ms from process entry to four verified small pictures, recipe=%s\n",
-                            static_cast<unsigned long long>(elapsed), static_cast<unsigned long long>(ready_at - first_draw_at),
-                            static_cast<unsigned long long>(ready_at - launched_at), route.inputs);
-                expect(!wrong_small && !std::strcmp(route.inputs, "by-shader"),
+                const auto elapsed = ready_at - first_draw_at;
+                std::printf("world launch memory: %llu ms after asking for Quality, %llu ms from first scene draw, "
+                            "%llu ms from process entry, verified small pictures=%u recipe=%s\n",
+                            static_cast<unsigned long long>(ready_at - recipe_requested_at), static_cast<unsigned long long>(elapsed),
+                            static_cast<unsigned long long>(ready_at - launched_at), pictures, route.inputs);
+                expect(pictures == 4 && !wrong_small && !std::strcmp(route.inputs, "by-shader"),
                        "the expected recipe produces correct displayed pictures");
                 if (memory_test == WorldMemoryTest::Train && !g_failed)
                     expect(await_saved_world(na::referee::WorldInputs::ByShader),
                            "the coordinator writes the training recipe after the calm interval");
                 if (memory_test == WorldMemoryTest::Relaunch)
-                    expect(elapsed <= 5000, "the second process reaches verified small pictures within five seconds of the ready reader being asked for Quality");
+                    expect(elapsed <= 5000, "the second process reaches verified small pictures within five seconds of drawing the scene");
                 return g_failed ? 1 : 0;
             }
         }
@@ -3256,7 +3290,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         !set(L"present", L"proxy", L"0") || !set(L"settings", L"scope", scope.c_str()) ||
         !set(L"fsr", L"enabled", L"0") || !set(L"xess", L"enabled", L"0") ||
         !set(L"j2", L"enabled", L"1") ||
-        (world_memory != WorldMemoryTest::None && !set(L"j2", L"flow", L"0")) ||
         !set(L"referee", L"enabled", L"0") || // legacy disabled package
         !set(L"j2", L"camera", (camera_off_start || fg_x2 || adaptive || rotating_lights || fold_measured || overlay_level >= 0) ? L"0" : L"2") ||
         (fg_x2 && (!set(L"fg", L"live", L"1") || !set(L"fg", L"search_path", fg_folder))) ||
@@ -3273,13 +3306,15 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
     expect(na::settings::Get().referee_enabled.load() == unsigned(na::referee::gpu::Supported()),
            "added DLAA automatically starts the supported Referee despite a legacy Off setting");
     if (g_failed) return 1;
+    // This memory fixture supplies a camera. Exercise motion discovery and
+    // its GPU setup independently in the camera-off world fixtures.
+    if (world_memory != WorldMemoryTest::None) na::j2::flow::SetEnabled(false);
 #endif
     Game g;
 #if defined(NA_TEST_NATIVE_DLAA)
     g.padded_hdr = padded_hdr;
     if (fg_x2_hdr || (fg_model_case && GetEnvironmentVariableW(L"NA_TEST_FG_FP16", nullptr, 0))) g.back_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (fold_measured || overlay_level >= 0 || fg_names || world_direct || world_post || layered_scroll) { g.w = 1280; g.h = 720; } // the folded flow needs a working size the optical flow accepts
-
     {   // NA_TEST_FOLD_SIZE=WxH: the fold fixture at another picture size (e.g. 3440x1440 for the memory figure).
         wchar_t sz[32]{};
         unsigned fw = 0, fh = 0;
