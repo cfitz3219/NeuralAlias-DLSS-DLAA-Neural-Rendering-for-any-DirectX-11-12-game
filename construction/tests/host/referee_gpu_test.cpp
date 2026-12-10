@@ -477,6 +477,7 @@ int ReplayField(const char* folder, test::Device& d, test::List& l) {
 
 int main(int argc, char** argv)
 {
+    na::settings::Get().world_small_offered.store(1); // the world drawn small is shelved in the product; its tests keep it alive
     {
         using namespace na::screen_marker;
         for (uint16_t bad : {uint16_t(0x7c00),uint16_t(0x7e00),uint16_t(0xfc00)}) {

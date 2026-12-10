@@ -121,7 +121,13 @@ struct Tier3Input {
 
 struct Config {
     float residual_snap_px = 0.25f;  // |residual| below this -> 0 (approximation!)
-    float residual_max_px = 64.0f;   // |residual| above this -> scaled to this
+    // |residual| above this -> scaled to this. VARIANT: motion/measured-beats-camera
+    // The default is past any picture's size, so a residual is taken whole. A residual reaches the arbiter only
+    // after the picture itself preferred the measured vector to the camera's (the flow's accept pass). Scaled
+    // to 64 px, as it was, the result was neither: a weapon held in front of the camera kept about 400 px of
+    // false camera motion (WWII, 2026-12-09) and Frame Generation and Neural Rendering bent the picture
+    // around it. A caller that wants a bound still sets one.
+    float residual_max_px = 16384.0f;
 };
 
 // Per-pixel provenance written alongside the vectors.

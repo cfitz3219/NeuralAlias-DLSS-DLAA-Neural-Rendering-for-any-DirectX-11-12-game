@@ -955,16 +955,17 @@ void DrawLiveDlaa()
         // watches. When that cannot be had, the Fold (shading in blocks, core/fold_shading.hpp) carries Quality
         // and Performance, and Balanced stays in the list but cannot be chosen (Cort 2026-11-28). DLAA stays on
         // screen until a chosen level has proven itself. Not saved: every launch starts on DLAA.
-        const char* kLevels[] = {fsr ? "FSR Native AA" : "DLAA", "Quality", "Balanced", "Performance"};
-        constexpr uint32_t storage[]{0, 1, 3, 2}; // the setting's values in the list's order (Balanced was added last)
+        // Two levels only (Cort 2026-12-09: "I want 'balanced' taken out of the menu. Whether world drawn small
+        // or shaders, we'll just have the 2 options").
+        const char* kLevels[] = {fsr ? "FSR Native AA" : "DLAA", "Quality", "Performance"};
+        constexpr uint32_t storage[]{0, 1, 2}; // the setting's values in the list's order
         na::settings::Settings& fs = na::settings::Get();
         const bool native = na::on12::NativeRoute();
         const uint32_t saved = fs.j2_fold_mode.load();
-        const int level = saved == 2 ? 3 : saved == 3 ? 2 : int((std::min)(saved, 1u));
+        const int level = saved == 2 ? 2 : int((std::min)(saved, 1u)); // an earlier build's Balanced (3) reads as Quality
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
         const auto dx12_world = native ? na::scale::AutomaticSceneStats{} : na::scale::GetAutomaticSceneStats();
-        const bool balanced_offered = native ? world.state != WorldState::Held : dx12_world.manages_levels && !dx12_world.held;
         // One word beside the list says which method is on screen (Cort 2026-11-28): "Upscaled" = the game's
         // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
         // shading is done in blocks); "Preparing" until one of them is.
@@ -982,15 +983,13 @@ void DrawLiveDlaa()
                 std::snprintf(dlaa_status, sizeof dlaa_status, "DLAA is NOT running: you are seeing the game's own picture. %s", st.reason[0] ? st.reason : "Starting.");
             }
         }
-        // Balanced has no Fold: until its smaller picture is on screen the word is "Preparing", never the Fold's.
         const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
-            : saved != na::fold::kLevelBalanced && fs.j2_level_shown.load() != 0 ? "Upscaled Shading" : "Preparing";
-        BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality, Balanced and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead and Balanced cannot be chosen.", S(300));
+            : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods (Cort 2026-12-09) */;
+        BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
-            for (int i = 0; i < 4; ++i) {
-                const bool unavailable = i == 2 && !balanced_offered;
-                if (ImGui::Selectable(kLevels[i], i == level, unavailable ? ImGuiSelectableFlags_Disabled : 0) && !unavailable && i != level) {
+            for (int i = 0; i < 3; ++i) {
+                if (ImGui::Selectable(kLevels[i], i == level) && i != level) {
                     fs.j2_fold_mode.store(storage[i]);
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.
                     if (fs.j2_texture_detail_x100.load() <= 0) {
@@ -1039,7 +1038,7 @@ void DrawLiveDlaa()
         BeginRow("Render mode", na::scale::native::Available()
             ? "Changes the game's scene resolution through its own settings system while you play. DLSS reconstructs at full display size; your window mode stays the same. DLAA uses full resolution."
             : na::j2::RenderSmall()
-            ? "DLAA uses full resolution. Quality, Balanced and Performance draw the whole game smaller for more FPS (67%, 58%, 50%) and DLSS brings it back to full size. The game's own HUD is drawn smaller too, so text is a little softer. Changes apply while you play."
+            ? "DLAA uses full resolution. Quality and Performance draw the whole game smaller for more FPS (67%, 50%) and DLSS brings it back to full size. The game's own HUD is drawn smaller too, so text is a little softer. Changes apply while you play."
             : legacy_scene_mode
             ? "DLAA uses full resolution. The other modes draw the prepared scene into smaller textures and reconstruct it at full display size, independently of window mode. Changes apply while you play; the status reports the actual DLSS input and output."
             : na::j2::ProjectionWindow()

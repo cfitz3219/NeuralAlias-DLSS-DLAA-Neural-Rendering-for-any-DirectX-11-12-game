@@ -103,6 +103,13 @@ void encode(uint3 id : SV_DispatchThreadID) {
     float2 q = (float2(id.xy) + 0.5) * float2(w, h) / float2(ew, eh);
     float2 uv = (q + float2(jitter_x, jitter_y)) / float2(w, h);
     float3 c = t_color.SampleLevel(s_lin, uv, 0).rgb;
+    // pad1 carries the block the picture was shaded in (x | y << 8). A block-shaded picture is
+    // averaged over one block, as compute_flow's encode does: its grid stays on the screen while
+    // the sample moves, and the engine must not take that grid for a thing standing still.
+    float2 half_block = (float2(pad1 & 255u, (pad1 >> 8) & 255u) - 1.0) * 0.5 / float2(w, h);
+    if (half_block.x > 0 || half_block.y > 0)
+        c = 0.25 * (t_color.SampleLevel(s_lin, uv + half_block * float2(-1, -1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, -1), 0).rgb +
+                    t_color.SampleLevel(s_lin, uv + half_block * float2(-1, 1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, 1), 0).rgb);
     if (any(isnan(c)) || any(isinf(c))) c = float3(0, 0, 0);
     if (mode == 1) { c = max(c, 0.0); c = srgb_encode(c / (1.0 + c)); }
     else c = saturate(c);
@@ -161,8 +168,8 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             float2 p = float2(id.xy) + 0.5;
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
-            else if (texture_at(p) < texture_min) why = 5; // flat: the image cannot confirm a residual
             else {
+                bool flat = texture_at(p) < texture_min;
                 float e_flow = image_error(p, raw);
                 float e_cam = image_error(p, raw - r);
                 // Camera wins an ambiguous match. The old absolute .02 allowance
@@ -171,6 +178,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // motion without imposing a larger displacement cutoff. At the
                 // loosest ratio (1), equal matches still cannot invent movement.
                 if (!(e_flow <= image_abs && e_flow < e_cam && e_flow <= image_ratio * e_cam)) why = 5;
+                // VARIANT: flow/flat-contradiction
+                // The same rule as flow_shaders.hpp accept: a flat spot cannot confirm a small residual, but
+                // it can refute a camera vector that lands on a clearly different picture.
+                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
             }
         }
         if (why == 0) {
@@ -834,6 +845,13 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
     return false;
 }
 
+bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format)
+{
+    if (!g.enabled.load() || g_warming.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(g.m);
+    return g.available_known && g.available && !g.latched && g.built && !set_differs(width, height, format);
+}
+
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src)
 {
     Ticket t;
@@ -947,6 +965,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     c.mode = is_float(src.format) ? 1u : 0u;
     c.jitter_x = src.jitter_px[0]; // stabilised encode: sample at q + this frame's jitter
     c.jitter_y = src.jitter_px[1];
+    c.pad1 = (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());

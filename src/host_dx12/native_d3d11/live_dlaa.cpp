@@ -7,6 +7,7 @@
 #include "core/referee_companion.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
@@ -679,8 +680,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // history is kept (Hearts of Iron IV, 2026-11-27: map pans and zooms tripped the camera's limits about
     // six times a second and every one restarted DLSS). A camera the setting requires keeps the old rule.
     const bool camera_cut_unconfirmed = camera_setting == 1 && cam.valid && cam.camera_cut && !frame.scene_changed;
+    // VARIANT: camera/judged-by-pictures
+    // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
+    // measured, exactly as when no camera was found. A camera the setting requires is not judged.
+    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(true);
     const bool measured = camera_setting != 2 &&
-        (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed ||
+        (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
     if (cam.valid && cam.camera_cut) {
         static const char* const kWhy[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
@@ -927,7 +932,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (!physical && level && level <= 3) {
         // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
         // cannot be had. Each reason for not asking is told, so the log and the menu can say WHY.
-        if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
+        if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) native11::NoteWorldHold(native11::WorldHold::Shelved);
+        else if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
         else if (!frame.scaled_reader.target || !frame.screen_proof) native11::NoteWorldHold(native11::WorldHold::Reader);
         else if (level != s.optimal_level || !s.optimal.valid || cw != s.optimal_w || ch != s.optimal_h)
             native11::NoteWorldHold(native11::WorldHold::NoRenderSize);
@@ -983,7 +989,15 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
     }
-    if (sampled_mode != na::fold::Mode::Off && measured) {
+    // VARIANT: flow/nvidia-on-block-shaded-levels
+    // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
+    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
+    // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
+    const bool fsr = dlss::UsingFsr316();
+    const bool nvidia_measures = measured && !fsr && j2::flow::Enabled() &&
+                                 j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) &&
+                                 j2::flow::Usable(ci.width, ci.height, ci.format);
+    if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures) {
         const auto& rp = s.fold.PlanesFor(sampled_mode);
         folded_ready = j2::compute_flow::Ready(rp.w, rp.h);
     }
@@ -1003,7 +1017,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     ID3D12Resource* screen_model = nullptr; // the measured supplier's fitted screen motion (what replay learns movers against)
     // For measured motion, FSR uses the AMD search and DLSS prefers NVIDIA's flow on compatible pairs.
     // This route can run the engine between the picture's encode and the effects list.
-    const bool fsr = dlss::UsingFsr316();
     struct NvidiaFlow {
         j2::flow::Ticket ticket; ID3D12CommandQueue* queue = nullptr;
         ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
@@ -1080,7 +1093,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (measured && !folded_flow) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
-                (ff.block_x != 1 || ff.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;
@@ -1088,6 +1100,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 fs.format = ci.format; fs.width = ci.width; fs.height = ci.height;
                 fs.frame = ff.frame; fs.previous_frame = ff.previous; fs.generation = ff.generation; fs.reset = ff.reset;
                 fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
+                fs.block_x = ff.block_x; fs.block_y = ff.block_y; // a folded level: the engine's picture is averaged over one block
                 const ULONGLONG began = GetTickCount64();
                 nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
                 if (const ULONGLONG took = GetTickCount64() - began; took >= 5)
@@ -1101,7 +1114,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             static uint64_t last_change = 0;
             if (nvidia_why != last_why && (!last_why || frame.frame >= last_change + 120)) { // the log says which engine measures, once per change
                 last_why = nvidia_why; last_change = frame.frame;
-                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 measured motion: NVIDIA optical flow supplies the vectors");
+                if (!nvidia_why[0]) na::eventlog::Emit("flow_engine", "api=dx11 measured motion: NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
+                                                       static_cast<unsigned>(ff.block_x), static_cast<unsigned>(ff.block_y));
                 else if (fsr) na::eventlog::Emit("flow_engine", "api=dx11 FSR selects AMD optical flow for measured motion");
                 else na::eventlog::Emit("flow_engine", "api=dx11 measured motion: AMD optical flow supplies the vectors, because %s (%s)",
                                         nvidia_why, j2::flow::GetStats().reason);

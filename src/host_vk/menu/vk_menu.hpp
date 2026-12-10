@@ -6,7 +6,7 @@
 // the game itself guarantees nobody else uses that queue. The menu never waits for the GPU while
 // the game plays: if no drawing slot is free a menu frame is skipped (and counted).
 //
-// Live: the power switch, the levels (DLAA, Quality, Balanced, Performance), NeuralAlias Sharpening,
+// Live: the power switch, the levels (DLAA, Quality, Performance), NeuralAlias Sharpening,
 // DLSS Model, LOD Bias, NVIDIA Reflex and the Debug menu. Shown greyed out until built for Vulkan:
 // Frame Generation, Neural Rendering, FSR 3.1, Loupe and Split screen.
 #pragma once
@@ -38,7 +38,7 @@ struct Services {
     void (*set_paper_white)(int nits) = nullptr;
     bool (*jitter_r2)() = nullptr;           // the jitter pattern: R2, or Halton
     void (*set_jitter_r2)(bool r2) = nullptr;
-    void (*set_level)(int index) = nullptr;  // the menu's order: 0 DLAA, 1 Quality, 2 Balanced, 3 Performance
+    void (*set_level)(int index) = nullptr;  // the menu's order: 0 DLAA, 1 Quality, 2 Performance
     void (*set_lod)(int x100) = nullptr;     // LOD Bias as a total: 158 = -1.58
 };
 void Configure(const Services& services);

@@ -477,7 +477,7 @@ void FillSnapshot(State& s)
     n.status = !n.enabled || picture == 2 ? na::glass::PictureStatus::Quiet
                : picture == 3 ? na::glass::PictureStatus::FailedToStart
                               : na::glass::PictureStatus::Preparing;
-    if (n.levels.size() != 4) n.levels = {{"DLAA", true}, {"Quality", false}, {"Balanced", false}, {"Performance", false}};
+    if (n.levels.size() != 3) n.levels = {{"DLAA", true}, {"Quality", false}, {"Performance", false}};
     n.level = 0;
     n.native_dlss = false;
     n.sharpness_offered = true;

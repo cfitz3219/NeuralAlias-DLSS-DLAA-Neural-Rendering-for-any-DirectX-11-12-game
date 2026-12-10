@@ -28,9 +28,9 @@ unless a game's ini turns it on.
   picture. Live: DLAA's power switch, NeuralAlias Sharpening, DLSS Model, NVIDIA Reflex, the
   Debug menu (captures, jitter pattern, NVIDIA's DLSS indicator). Proven in the `menu` test;
   the Windows mouse/keyboard part and Reflex have not run in a game yet.
-- Quality / Balanced / Performance by the first method, the world drawn small, and where that
+- Quality / Performance by the first method, the world drawn small, and where that
   cannot hold by the second method, shaders (see "Levels").
-  Jitter goes through the game's viewports as on DX (R2, 16/20/24/32 positions). LOD Bias is
+  Jitter goes through the game's viewports as on DX (R2, 16/20/32 positions). LOD Bias is
   live and follows the level. Proven in the `levels` and `fold` tests; none of it has run in
   a game yet, and shading in blocks itself has never run at all (the test driver cannot).
 - Not there yet, so NOT at parity with DX11/DX12: Frame Generation, FSR 3.1, Neural Rendering, the Loupe and Split screen,
@@ -127,17 +127,19 @@ the scene colour in that frame: its command buffer, what used the picture next, 
 which keys knew it. `point:` lines say which key is in use, each change of key, how
 often each key was right lately, and each second match that was left alone.
 
-## Levels: Quality, Balanced, Performance
+## Levels: Quality, Performance
 
-The menu's level buttons are live. Levels are numbered as on DX (0 DLAA, 1 Quality,
-2 Performance, 3 Balanced), with the same sizes (0.667, 0.58, 0.5).
+The menu's level buttons are live: DLAA, Quality, Performance (two levels only since
+2026-12-09; Balanced was taken out of the menu). Levels are numbered as on DX (0 DLAA,
+1 Quality, 2 Performance), with the same sizes (0.667, 0.5). The number 3 still means
+Balanced inside the layer, but nothing can ask for it: a `level=3` kept by an earlier
+build is read as Quality.
 
 **Jitter.** As on DX (`native11/viewport_jitter.hpp`, the same functions): the frame's sample
 moves the viewports of the draws into the scene depth that test depth; a viewport covering the
 whole picture is widened by half a pixel each side first. The game's camera block is never
 written. DLSS is told the same sample; the camera tracker gets the matrix as rasterised. R2 by
-default, Halton from the Debug menu; 16 positions at DLAA, 20 / 24 / 32 at Quality / Balanced /
-Performance. A draw with a fixed viewport, or with no depth test, keeps the game's grid (counted).
+default, Halton from the Debug menu; 16 positions at DLAA, 20 / 32 at Quality / Performance. A draw with a fixed viewport, or with no depth test, keeps the game's grid (counted).
 
 **The world drawn small** (DX: `native11/provider.cpp`, "The world drawn small"). A world pass
 is a render pass whose depth is the scene's depth or whose first colour is the scene's colour.
@@ -165,7 +167,7 @@ over; the world drawn small is still tried again after each rest and takes over 
 **The second method: shaders** (DX: the Fold, `core/fold_shading.hpp`, the same numbers). The
 picture stays at full size; the scene's draws are shaded once per block of pixels, 2x1 at
 Quality and 2x2 at Performance, and DLSS is given one pixel of each block (half the width, or
-half of both). Menu word: "Upscaled Shaders".
+half of both). Menu word: "Upscaled" (the menu names no method, Cort 2026-12-09).
 - *Blocks.* `VK_KHR_fragment_shading_rate`, the pipeline rate. The layer asks for the extension
   at device creation (when the card has it and the game did not ask itself), adds the rate to
   every graphics pipeline's dynamic state, and sets it per draw: blocks for a scene draw while
@@ -176,9 +178,9 @@ half of both). Menu word: "Upscaled Shaders".
   the colour and the depth into the pictures DLSS is given.
 - *Jitter.* The scene's sample is the block's width times the sample plus the kept pixel's
   centring; DLSS is told the sample itself (`KeptPixelCentring`, `DeclaredJitter`).
-- *Balanced* exists only as a smaller picture. As on DX it is greyed in the menu while the
-  world is held, and a Balanced already picked is shown with Quality's blocks (never as DLAA)
-  and becomes Quality after 300 pictures; the log says `dlss_level asked=Balanced now=Quality`.
+- *Balanced* is not in the menu. The layer's earlier handling of it under this method
+  (Quality's blocks at once, Quality after 300 pictures) is still in the code but can no
+  longer be reached.
 - *Where it cannot run*, each named in the log: the driver cannot shade in blocks; the scene's
   colour cannot be read pixel by pixel. Then the level stays picked, DLAA stays on screen, and
   the word says so.
@@ -289,7 +291,8 @@ processed picture.
   More and Close Menu, and a resize with the menu open.
   Saves pictures (`menu-*.ppm`) beside the log.
 
-- `levels`: at 1280x720 Quality, Balanced, Performance and DLAA again are picked in the menu.
+- `levels`: at 1280x720 Quality, Performance and DLAA again are picked in the menu, which
+  has those three entries and no fourth.
   For each: the level on screen, DLSS given the level's size on every frame, both scene passes
   drawn small, the mid-scene copy still reading the scene at full size, the jitter cycle, and
   the LOD Bias measured on the picture (a texture whose mip level N holds N/8), once through a
@@ -299,8 +302,8 @@ processed picture.
   yet, so the levels are shown by the shaders method (`fold_without_rate=1`: the test driver
   cannot shade in blocks). Quality and Performance: the level and the word on screen, DLSS
   given half the width (and half the height at Performance) on every frame, the scene's draws
-  counted as the ones shaded in blocks, LOD measured on the picture, Balanced greyed. Then
-  Balanced picked from DLAA: Quality's blocks at once, Quality in the menu after 300 pictures.
+  counted as the ones shaded in blocks, LOD measured on the picture. The run starts from a kept
+  `level=3` (Balanced): it is read and shown as Quality, and DLAA can be picked from it.
 
 With `NA_VK_TEST_VALIDATION=1` the test also runs the Khronos validation layer,
 synchronization checks included, *below* our layer, so it checks the commands we

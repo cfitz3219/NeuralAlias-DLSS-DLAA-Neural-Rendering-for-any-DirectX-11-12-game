@@ -3,6 +3,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -5172,7 +5173,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera's motion for it is dropped and the history kept. A camera the setting requires keeps the old rule.
     const bool camera_cut_unconfirmed = !no_camera && cam.camera_cut && camera_use == 1 && !cannot_measure && !gap_restart && !resize &&
                                         !g.measured_refused;
-    const bool measured = no_camera || camera_cut_unconfirmed ||
+    // VARIANT: camera/judged-by-pictures
+    // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
+    // measured, exactly as when no camera was found. A camera the setting requires is not judged.
+    const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
+                                !na::camera_trust::Frame(false);
+    const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
     // First-time set-up never runs on the game's thread (as on the DX11 route): the motion measurement's
@@ -5303,9 +5309,19 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
-    if (!fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
-        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf)) { // its set-up runs beside the game, never in this call
+    const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
+        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf); // its set-up runs beside the game, never in this call
+    // VARIANT: flow/nvidia-on-block-shaded-levels
+    // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
+    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
+    // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
+    const bool nvidia_measures = nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
+    if (nvidia_asked) {
         na::j2::flow::Source fs;
+        if (fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) { // a folded frame: drawn in blocks
+            const auto nb = na::fold::BlockFor(fold_frame_mode());
+            fs.block_x = static_cast<uint8_t>(nb.x); fs.block_y = static_cast<uint8_t>(nb.y);
+        }
         fs.color = color.Get();
         fs.subresource = csub;
         fs.state = sc;
@@ -5463,7 +5479,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto asked_blk = na::fold::BlockFor(fold_asked);
             na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), na::fold::Folded(rw, asked_blk.x), na::fold::Folded(rh, asked_blk.y));
         }
-        if (sampled_mode != na::fold::Mode::Off && measured && g_fold.pass.Ok()) {
+        if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures && g_fold.pass.Ok()) {
             const auto& ready_planes = g_fold.pass.PlanesFor(sampled_mode);
             folded_ready = na::j2::compute_flow::Ready(ready_planes.w, ready_planes.h);
         }
@@ -5593,7 +5609,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
-            if (measured && !folded_flow && frame.raster_confirmed && frame.block_x == 1 && frame.block_y == 1 && flow_ticket && flow_ticket->pair) {
+            if (measured && !folded_flow && frame.raster_confirmed && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
                 if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
@@ -5605,14 +5621,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     color_msaa ? "the scene colour is multisampled" :
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
-                    (frame.block_x != 1 || frame.block_y != 1) ? "the picture is shaded in blocks (a folded level)" :
                     !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
                 static uint64_t last_change = 0;
                 if (why != last_why && (!last_change || g.frame >= last_change + 120 || !last_why)) {
                     last_why = why; last_change = g.frame;
-                    if (!why[0]) na::eventlog::Emit("flow_engine", "measured motion: NVIDIA optical flow supplies the vectors");
+                    if (!why[0]) na::eventlog::Emit("flow_engine", "api=dx12 measured motion: NVIDIA optical flow supplies the vectors (picture shaded in blocks of %ux%u)",
+                                                    static_cast<unsigned>(frame.block_x), static_cast<unsigned>(frame.block_y));
                     else if (fsr) na::eventlog::Emit("flow_engine", "api=dx12 FSR selects AMD optical flow for measured motion");
                     else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
                 }

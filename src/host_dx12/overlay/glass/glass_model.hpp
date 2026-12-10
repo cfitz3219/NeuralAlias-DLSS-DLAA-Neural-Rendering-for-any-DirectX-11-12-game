@@ -24,7 +24,7 @@ inline const char* StatusLabel(PictureStatus status)
     switch (status) {
     case PictureStatus::Preparing: return "Preparing";
     case PictureStatus::Upscaled: return "Upscaled";
-    case PictureStatus::UpscaledShaders: return "Upscaled Shaders";
+    case PictureStatus::UpscaledShaders: return "Upscaled"; // one word for both methods (Cort 2026-12-09): the menu never names the method
     case PictureStatus::FailedToStart: return "Failed to start";
     case PictureStatus::Quiet: return "";
     }
