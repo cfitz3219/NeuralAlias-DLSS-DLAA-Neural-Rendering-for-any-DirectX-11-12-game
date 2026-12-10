@@ -687,6 +687,10 @@ if(TARGET host_native11)
       add_test(NAME host_native11_world_${layout}_proxy_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_proxy_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia" ENVIRONMENT "NA_TEST_PROXY_ON=1")
     endforeach()
+    add_test(NAME host_native11_world_memory_test
+      COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/native11/world_memory_test.ps1"
+        -Fixture "$<TARGET_FILE:native11_dlaa_test>")
+    set_tests_properties(host_native11_world_memory_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_dlaa_adaptive_screen_test COMMAND native11_dlaa_test --adaptive-screen)
     add_test(NAME host_native11_dlaa_rotating_lighting_test COMMAND native11_dlaa_test --lit-role)
     add_test(NAME host_native11_dlaa_rotating_padded_lighting_test COMMAND native11_dlaa_test --lit-role-padded)
