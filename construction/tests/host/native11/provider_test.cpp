@@ -4103,7 +4103,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // by the AMD search (0.045), and the comparison then measures the engines, not the fold. So these
         // cases run on the camera's motion alone, in both phases. The cases with no camera keep the flow
         // on: there DLAA is measured by NVIDIA's engine and the level by the search on the folded picture.
-        if (!fold_measured) na::j2::flow::SetEnabled(false);
+        // The plain measured cases keep the AMD search on the folded picture proven on every card.
+        na::j2::flow::SetEnabled(fold_measured && fold_nvidia);
         st.j2_fold_mode.store(0);
         double dlaa_ms_sum = 0, dlaa_change = 0;
         // DLAA's last pictures of this phase, kept to be held against the game's own picture of the same
@@ -4147,7 +4148,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // measures it, which keeps that path proven on every card; "-nvidia" asks for the kept variant.
         const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
         // "-nvidia": NVIDIA's engine measures the level's small picture (flow/nvidia-on-the-small-picture).
-        if (fold_nvidia) na::j2::flow::SetEnabled(true);
         st.flow_nvidia_on_levels.store(0u);
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;
