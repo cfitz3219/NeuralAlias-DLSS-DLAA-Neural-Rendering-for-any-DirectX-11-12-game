@@ -4098,6 +4098,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // A. DLAA.
         st.j2_fold_mode.store(0);
         double dlaa_ms_sum = 0, dlaa_change = 0;
+        // DLAA's last pictures of this phase, kept to be held against the game's own picture of the same
+        // frame at the end (the scene is a function of the frame number): a steadier picture is only a
+        // better one when it is also nearer to what the game drew.
+        constexpr int kTruthFirst = 52;
+        std::vector<std::vector<float>> dlaa_kept;
         UINT64 dlaa_scene = 0, dlaa_post = 0;
         int dlaa_n = 0;
         double start_max_ms = 0; // the first frames: DLAA starts, and the levels' DLSS is made with it
@@ -4105,8 +4110,18 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             const Sample s = run(frame);
             if (frame < 10) start_max_ms = (std::max)(start_max_ms, s.ms);
             if (frame >= 30) { dlaa_ms_sum += s.ms; dlaa_scene += s.scene; dlaa_post += s.post; dlaa_change += s.change; ++dlaa_n; }
+            if (frame >= kTruthFirst) dlaa_kept.push_back(prev); // run() leaves this frame's picture in prev
         }
         const double dlaa_ms = dlaa_ms_sum / dlaa_n;
+        {   // Who measured DLAA's motion: the change between DLAA's frames depends on it.
+            const auto nf = na::j2::flow::GetStats();
+            const auto cf = na::j2::compute_flow::GetStats();
+            std::printf("  DLAA's motion on the first 60 frames: NVIDIA's engine enabled=%u available=%u pairs=%llu taken=%llu skipped_busy=%llu skipped_reset=%llu | "
+                        "pairs measured with NVIDIA's vectors=%llu, camera pairs=%llu, measured pairs=%llu | \"%s\"\n",
+                        nf.enabled, nf.available, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.skipped_busy,
+                        (unsigned long long)nf.skipped_reset, (unsigned long long)cf.engine_pairs, (unsigned long long)cf.sum_pairs,
+                        (unsigned long long)cf.total_sum_pairs, nf.reason);
+        }
         {   // Video memory this process holds after DLAA has run (with or without the levels' DLSS made beside it).
             ComPtr<IDXGIDevice> dd;
             ComPtr<IDXGIAdapter> da;
@@ -4306,6 +4321,21 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 expect(ff && std::strtoull(ff + 12, nullptr, 10) >= 30, "with no camera the motion search runs on the folded picture");
             }
         }
+        {   // The yardstick's own check: the same frames again with the program switched off.
+            na::j2::SetPaused(true);
+            for (int f = kTruthFirst - 12; f < kTruthFirst; ++f) run(f);
+            double against = 0, own_change = 0;
+            int n = 0, own_n = 0;
+            for (int f = kTruthFirst; f < kTruthFirst + int(dlaa_kept.size()); ++f) {
+                const Sample s = run(f);
+                against += diff(prev, dlaa_kept[size_t(f - kTruthFirst)]); ++n;
+                own_change += s.change; ++own_n;
+            }
+            na::j2::SetPaused(false);
+            std::printf("  DLAA against the game's own picture of the same frame (mean |d| RGB, frames %d to %d): %.5f; "
+                        "the game's own picture changes by %.5f from frame to frame, DLAA's by %.5f\n",
+                        kTruthFirst, kTruthFirst + n - 1, n ? against / n : 0.0, own_n ? own_change / own_n : 0.0, dlaa_change / dlaa_n);
+        }
         DeleteFileW(ini.c_str());
         if (g_failed) std::printf("FAIL: %d fold check(s) failed\n", g_failed);
         else std::printf("PASS: DLSS %s on the native DX11 route\n", level_name);
@@ -4331,6 +4361,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         nf.available, nf.latched, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.engine_failed,
                         (unsigned long long)nf.watchdog_trips, (unsigned long long)nf.abandoned, (unsigned long long)cf.engine_pairs,
                         (unsigned long long)cf.total_pairs, nf.reason);
+            std::printf("  pairs NVIDIA's engine did not supply, by cause: still in use on the card=%llu, after a reset=%llu, size change=%llu, split=%llu, "
+                        "picture taken without a pair=%llu\n",
+                        (unsigned long long)nf.skipped_busy, (unsigned long long)nf.skipped_reset, (unsigned long long)nf.skipped_resize,
+                        (unsigned long long)nf.skipped_split, (unsigned long long)nf.encode_only);
             if (!nf.available) { std::printf("NOTE: NVIDIA's optical flow engine is not available here; the AMD search measured.\n"); return; }
             expect(!nf.latched && !nf.engine_failed && !nf.watchdog_trips, "NVIDIA's flow engine ran without a failure or a watchdog stop");
             expect(cf.engine_pairs >= 20 && nf.taken >= 20, "NVIDIA's vectors fed the motion measurement on at least 20 pairs");
@@ -4351,7 +4385,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 LARGE_INTEGER now; QueryPerformanceCounter(&now);
                 return double(now.QuadPart - from.QuadPart) * 1000.0 / double(hz.QuadPart);
             };
-            double longest_frame_ms = 0, first_delivery_ms = -1;
+            double longest_frame_ms = 0, first_delivery_ms = -1, first_nvidia_ms = -1;
+            uint64_t delivered_before_nvidia = 0;
             int frames = 0, frames_before = 0;
             const auto delivered0 = evaluations;
             while (ms_since(start) < 120000.0 && evaluations < delivered0 + 30) {
@@ -4365,7 +4400,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 ++frames;
                 if (evaluations == delivered0) ++frames_before;
                 else if (first_delivery_ms < 0) first_delivery_ms = ms_since(start);
+                if (nvidia_first && first_nvidia_ms < 0 && na::j2::flow::GetStats().pairs) {
+                    first_nvidia_ms = ms_since(start); delivered_before_nvidia = evaluations - delivered0;
+                }
             }
+            if (nvidia_first)
+                std::printf("first set-up, NVIDIA's engine: its first pair came %.0f ms after DLAA's first delivery, when DLAA had delivered %llu frame(s); "
+                            "the 30 delivered frames took %.0f ms\n", first_nvidia_ms < 0 ? -1.0 : first_nvidia_ms - first_delivery_ms,
+                            static_cast<unsigned long long>(delivered_before_nvidia), ms_since(start) - first_delivery_ms);
             char wide[8192]{};
             na::native_d3d11::FormatStatus(wide, sizeof wide);
             const unsigned long long longest_call = na::native_d3d11::LongestCallMs();
