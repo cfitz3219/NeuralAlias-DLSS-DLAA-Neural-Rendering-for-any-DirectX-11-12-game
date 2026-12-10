@@ -184,7 +184,6 @@ public:
     bool manage_levels=false;
     uint32_t level=0, unsampled=0;
     uint64_t sample_frame=0, next_log=0, unavailable_until=0, checked_model=0, checked_scope=0;
-    bool sample_small=false;
     std::shared_ptr<Run> sample_candidate;
     std::atomic<bool> redirect_next{false}, private_next{false};
     std::atomic<uint32_t> next_level{0};
@@ -799,8 +798,11 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture,cons
         a->unqualified_ordinal=ordinal;
     }
     if(!a->built||!a->built->probe||!a->sample_frame)return;
-    if(!na::referee_ledger::MayLook(a->check.HasQualified())){a->sample_frame=0;return;}
     auto candidate = std::move(a->sample_candidate);
+    if (!candidate && !na::referee_ledger::MayLook(a->check.HasQualified())) {
+        a->sample_frame = 0;
+        return;
+    }
     ID3D12Resource* observed = picture;
     if (candidate) {
         const auto& destinations = candidate->private_copy_destinations;
@@ -810,7 +812,7 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture,cons
             ? color->reduced.Get() : nullptr;
     }
     if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,observed,a->sample_frame, bool(candidate))) {
-        a->check.Drawn(a->sample_small?referee::WorldCheck::Frame::Private:referee::WorldCheck::Frame::Reference,
+        a->check.Drawn(candidate?referee::WorldCheck::Frame::Private:referee::WorldCheck::Frame::Reference,
                        a->sample_frame,false);
         if (candidate) ++a->stats.private_frames;
         a->unsampled=0;
@@ -923,13 +925,14 @@ static void WorldPresent(Automatic& a) {
     if (can_check && !changed && a.check.PrivateCandidate() && a.current && a.current->private_comparison &&
         a.current->submitted && !a.current->aborted && a.current->redirected)
         a.sample_candidate = a.current;
-    a.sample_small = bool(a.sample_candidate);
-    const bool reference=can_check&&!previous_small&&previous_trial;
-    a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
+    const bool reference = can_check && !previous_small && previous_trial && a.check.Next() == Check::Frame::Reference;
+    a.sample_frame = a.check.WantsSample() && (reference || a.sample_candidate) ? a.epoch : 0;
     if(can_check&&a.check.Steady()&&a.epoch%600==0)na::referee_ledger::BeginWorld(a.check,true);
     a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
-    a.private_next.store(can_check && a.check.PrivateCandidate(), std::memory_order_relaxed);
-    a.redirect_next.store(can_check && (a.check.Steady() || a.check.PrivateCandidate()),std::memory_order_relaxed);
+    // A scratch frame spends the budget before any of its commands enter the game's list.
+    const bool compare = can_check && a.check.PrivateCandidate() && na::referee_ledger::MayLook(a.check.HasQualified());
+    a.private_next.store(compare, std::memory_order_relaxed);
+    a.redirect_next.store(can_check && (a.check.Steady() || compare), std::memory_order_relaxed);
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
         static uint32_t told=~0u;

@@ -2060,7 +2060,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         const bool candidate = g_route.check.PrivateCandidate() && x->world_private_frame == g_frame &&
                                x->world_private_invalid != g_frame;
         if (ready && ours && candidate && world->visible_active) g_route.frame_inputs = x->tally.inputs != 0;
-        if (ready && ours && candidate && !world->visible_active && referee_ledger::MayLook(g_route.check.HasQualified())) {
+        if (ready && ours && candidate && !world->visible_active) {
             const uint64_t tag = ++g_world_probe_seq;
             if (world->probe.Note(immediate, tag)) {
                 g_route.check.Drawn(referee::WorldCheck::Frame::Private, tag, x->tally.inputs != 0);
@@ -3751,7 +3751,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     }
     constexpr UINT kTargets = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     auto& bound = x->world_bound;
-    const bool live_now = g_world_live.load(std::memory_order_relaxed) && !g_world_reference.load(std::memory_order_relaxed);
+    const bool live_now = g_world_live.load(std::memory_order_relaxed);
     if (bound.on) {
         // The small pictures are still bound from the draw before (world/targets-stay-bound). Whatever puts
         // the game's own back is done before this draw relies on them: another level's pictures, or this
@@ -3853,7 +3853,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     const bool new_inputs = live_now && !private_now &&
         (x->world_inputs_new || !x->world_inputs_seen.count(input_signature));
     if (new_inputs) x->world_inputs_new = true;
-    const bool live = live_now && !new_inputs;
+    const bool live = (live_now || private_now) && !new_inputs;
     // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
     // hold this frame so far before it is read or made small. Only when it is behind: a run of such draws
     // that do not write depth brings it up to date once.
@@ -4030,8 +4030,7 @@ void SeedWorldBeforeChecks(ID3D11DeviceContext* c, Ctx* x)
     if (x->rt0 != job.color && x->depth != job.depth) return; // the world's pictures are not the ones bound
     if (x->world_closed_frame == g_frame || x->world_given_up_frame == g_frame) return;
     if (x->world_dirty || x->world_frame == g_frame) return;  // the small pictures hold the frame so far
-    if (!g_world_live.load(std::memory_order_relaxed) || g_world_reference.load(std::memory_order_relaxed) ||
-        g_world_private.load(std::memory_order_relaxed)) return;
+    if (!g_world_live.load(std::memory_order_relaxed)) return;
     if (job.refused.load(std::memory_order_acquire) || !job.ready.load(std::memory_order_acquire) ||
         job.level != g_world_level.load()) return;
     if (g_frame - job.last_receipt > 1 || !job.proof_current.load(std::memory_order_relaxed) ||
@@ -4188,9 +4187,12 @@ void WorldRouteFrame(uint64_t ended)
     } else {
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
     }
-    g_world_live.store(r.live, std::memory_order_relaxed);
+    g_world_live.store(r.live && r.check.Steady(), std::memory_order_relaxed);
     g_world_reference.store(r.live && r.check.Next() == referee::WorldCheck::Frame::Reference, std::memory_order_relaxed);
-    g_world_private.store(r.live && r.check.PrivateCandidate(), std::memory_order_relaxed);
+    // The comparison consumes GPU work as soon as the first scratch draw is
+    // recorded. Reserve it here, even if an observed dependency later invalidates it.
+    g_world_private.store(r.live && r.check.PrivateCandidate() && referee_ledger::MayLook(r.check.HasQualified()),
+                          std::memory_order_relaxed);
     g_world_inputs.store(uint8_t(r.check.Inputs()), std::memory_order_relaxed);
     // What the menu and the log are told.
     const bool small_now = !r.check.Failed() && (delivered || (st.small_frames + st.reference_frames && ended - r.last_small_frame < 30));
@@ -5229,8 +5231,7 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
         }
         return;
     }
-    if (g_route.check.PrivateCandidate() && job->private_composed == g_frame &&
-        referee_ledger::MayLook(g_route.check.HasQualified())) {
+    if (g_route.check.PrivateCandidate() && job->private_composed == g_frame) {
         const uint64_t tag = ++g_world_probe_seq;
         if (job->visible_probe.Note(c, tag))
             g_route.check.Drawn(referee::WorldCheck::Frame::Private, tag, g_route.frame_inputs);
