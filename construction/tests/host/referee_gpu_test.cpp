@@ -265,7 +265,10 @@ bool TakeSample(test::Device& d, test::List& l, uint64_t& ordinal, const Images&
     got = rg::GetLastSample();
     CHECK(got.screen == !late && got.tiles == (!late && !display_vectors && !im.unknown_geometry) &&
           got.pair == (im.motion && !changed_scene && !reset && !unsampled_reset));
-    CHECK(std::fabs(got.jitter_change - (got.pair ? rs::JitterChange() : 0.f)) < 1e-4f);
+    const float expected_jitter = trace && (trace->jitter_amount || trace->recorded_phase)
+        ? std::hypot(trace->after_jitter[0] - trace->before_jitter[0], trace->after_jitter[1] - trace->before_jitter[1])
+        : rs::JitterChange();
+    CHECK(std::fabs(got.jitter_change - (got.pair ? expected_jitter : 0.f)) < 1e-4f);
     CHECK(got.data.size() == na::referee::kResultFloats);
     return got.data.size() == na::referee::kResultFloats;
 }
@@ -347,9 +350,12 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                         }
                     }
                     if (coverage) {
-                        // The texture and screen do not take the advertised raster shift.
-                        a = b = rs::Render(1.4f, 0.f, 0.f, 0);
-                        c = e = rs::Render(0.f, 0.f, 0.f, 0);
+                        // The genuine scene motion is present in the source
+                        // and the supplied vectors. The raster shift is not.
+                        a = rs::Render(1.4f, 0.f, 0.f, 0);
+                        b = rs::Render(1.4f + rs::kU[0], rs::kU[1], 0.f, 0);
+                        c = rs::Render(0.f, 0.f, 0.f, 0);
+                        e = rs::Render(rs::kU[0], rs::kU[1], 0.f, 0);
                     }
                     if (dropout) {
                         // Only the input has the small black island. Its onset and return
@@ -367,7 +373,7 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                     auto old_screen = ScreenTexture(d, l, rs::ScreenBytes(c), keep);
                     auto new_screen = ScreenTexture(d, l, rs::ScreenBytes(e), keep);
                     ComPtr<ID3D12Resource> motion;
-                    if (coverage) motion = MotionTexture(d, l, std::vector<float>(rs::kW * rs::kH * 2), keep);
+                    if (coverage) motion = MotionTexture(d, l, rs::Motion(), keep);
                     if (!old_input || !new_input || !old_output || !new_output || !old_screen || !new_screen ||
                         (coverage && !motion)) return false;
                     Run(d, l);
@@ -384,8 +390,7 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                     if (dropout) {
                         const auto pair = CountDropouts(got.local_phase.data(),
                             unsigned(got.local_phase.size() / mixed_values), mixed_values, mixed_black_before, mixed_black_now);
-                        std::printf("picture permit evidence: cells=%u gone=%u back=%u black=%u\n",
-                                    pair.cells, pair.gone, pair.back, pair.black);
+
                         if (pair.Any()) ++witnessed_black;
                     }
                     TrialSample sample;
@@ -402,7 +407,9 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                         if (line.find("referee_jitter_geometry") != std::string::npos ||
                             line.find("referee_jitter_trial") != std::string::npos ||
                             line.find("referee_ledger") != std::string::npos ||
-                            line.find("referee_field_comparison") != std::string::npos) std::puts(line.c_str());
+                                                        line.find("referee_field_comparison") != std::string::npos ||
+                            (coverage && (line.find("src=code referee ") != std::string::npos ||
+                                          line.find("referee_coverage_trial") != std::string::npos))) std::puts(line.c_str());
                     }
                     if (amount() != strength) return true;
                 }

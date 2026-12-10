@@ -22,5 +22,8 @@ int main() { return test::run({
         CHECK(b.MayLook(15000, true, true));
         CHECK(b.MayLook(15000, false));
         CHECK(b.Damage() == 1 && b.Acquisition() == 1 && b.Looks() == 1);
+        CHECK(b.MayLook(15000, true, true, 3));
+        CHECK(b.MayLook(15000, false, false, 8));
+        CHECK(b.Damage() == 4 && b.Acquisition() == 9 && b.Looks() == 1);
     }},
 }); }

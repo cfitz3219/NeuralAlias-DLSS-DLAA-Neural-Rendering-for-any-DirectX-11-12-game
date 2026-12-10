@@ -730,6 +730,7 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     }
     if (g.split.state == SplitSearch::State::Trying) {
         if (!total_px || !frames || !na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
+        if (!na::referee_ledger::MayJudgeHudSplit(g.split, frames)) return kCoverHold;
         bool decided = false;
         const uint32_t tried = g.split.skip;
         const auto step = g.split.Feed(interface_px, total_px, frames, &decided);
@@ -748,7 +749,8 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         if (step == SplitSearch::Step::Show) { g.known_skip = g.split.skip; g.known_run = g.split.run; g.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g.cover.RecheckSplit(interface_px, total_px, frames))
+    if (!total_px || !na::referee_ledger::MayJudgeHudSplit(g.split, frames) ||
+        !g.cover.RecheckSplit(interface_px, total_px, frames))
         return g.cover.clean_needed ? kCoverHold : kCoverShow;
     if (g.split.HasOtherCopy() && g.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;

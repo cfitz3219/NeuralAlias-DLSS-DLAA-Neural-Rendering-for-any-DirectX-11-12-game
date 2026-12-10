@@ -49,6 +49,22 @@ inline const char* ControlName(Control c)
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
 
+constexpr unsigned Urgency(Control control)
+{
+    switch (control) {
+    case Control::Overlays:
+    case Control::StillMeshMove:
+    case Control::StageRecovery: return 3;
+    case Control::WorldRoute:
+    case Control::DepthCopy:
+    case Control::HudSplit:
+    case Control::FrameGen:
+    case Control::StartRetry: return 2;
+    case Control::Anisotropic: return 0;
+    default: return 1;
+    }
+}
+
 struct TrialPermission {
     bool (*claim)(Control, unsigned) = nullptr;
     Control control = Control::Count;

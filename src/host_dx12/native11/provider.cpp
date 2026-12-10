@@ -4069,9 +4069,7 @@ void WorldRouteFrame(uint64_t ended)
             if (owner->world_inputs_new) {
                 // A newly seen reader changes the recipe's scope, so both
                 // its new evidence and the native-size fallback start here.
-                const auto inputs = r.check.Inputs();
-                r.check.Reset();
-                r.check.Prefer(inputs);
+                r.check.Requalify();
                 referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
                 referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
                 r.ledger_usable = r.ledger_looking = false;
@@ -4097,9 +4095,15 @@ void WorldRouteFrame(uint64_t ended)
     st.corner_fills = job ? job->corners.fills : 0;
     const bool usable = st.state == State::Small || st.state == State::Checking;
     const bool was_usable = r.logged_state == State::Small || r.logged_state == State::Checking;
-    if ((st.state == State::Small) != r.ledger_usable || (st.state == State::Checking) != r.ledger_looking) {
-        r.ledger_usable = st.state == State::Small; r.ledger_looking = st.state == State::Checking;
-        na::referee_ledger::Judge(na::referee::Control::WorldRoute, false, st.state == State::Small ? 1u + unsigned(r.check.Inputs()) : 0u, r.ledger_looking, false, !r.check.Coarse());
+    // The menu briefly preserves its status across interruptions. It is
+    // not proof that the current layout is applying the previous recipe.
+    const bool route_live = r.live && r.check.Steady();
+    const bool route_trial = r.live && r.check.Looking();
+    if (route_live != r.ledger_usable || route_trial != r.ledger_looking) {
+        r.ledger_usable = route_live;
+        r.ledger_looking = route_trial;
+        na::referee_ledger::Judge(na::referee::Control::WorldRoute, false,
+            route_live ? 1u + unsigned(r.check.Inputs()) : 0u, route_trial, false, !r.check.Coarse());
     }
     const auto elapsed = ended - r.logged_frame;
     if (usable != was_usable || elapsed >= 600 ||

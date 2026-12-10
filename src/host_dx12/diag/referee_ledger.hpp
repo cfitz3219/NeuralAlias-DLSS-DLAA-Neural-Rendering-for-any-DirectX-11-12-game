@@ -65,27 +65,13 @@ inline bool Free(Control control, bool dx12)
 // For code both APIs share that does not know which one it serves.
 inline void StateShared(Control control, uint64_t value, bool experimenting) { StateInLane(control, referee::kLaneShared, value, experimenting); }
 
-inline unsigned Urgency(Control c)
-{
-    switch (c) {
-    case Control::StillMeshMove:
-    case Control::Overlays:
-    case Control::StageRecovery: return 3;
-    case Control::WorldRoute:
-    case Control::DepthCopy:
-    case Control::HudSplit:
-    case Control::FrameGen:
-    case Control::StartRetry: return 2;
-    case Control::Anisotropic: return 0;
-    default: return 1;
-    }
-}
+
 
 inline bool Claim(Control control, unsigned lane)
 {
     auto& b = Get();
     std::lock_guard<std::mutex> lock(b.m);
-    return b.ledger.Claim(control, lane, Urgency(control), GetTickCount64()) != 0;
+    return b.ledger.Claim(control, lane, referee::Urgency(control), GetTickCount64()) != 0;
 }
 
 inline referee::TrialPermission Permission(Control control, unsigned lane)
@@ -201,11 +187,21 @@ inline void Exposed(Control control, unsigned lane)
     b.ledger.Exposed(control, lane);
 }
 
-inline bool MayLook(bool settled, bool damage = false)
+inline bool MayLook(bool settled, bool damage = false, uint32_t comparisons = 1)
 {
     auto& b = Get();
     std::lock_guard<std::mutex> lock(b.m);
-    return b.ledger.MayLook(GetTickCount64(), settled, damage);
+    return b.ledger.MayLook(GetTickCount64(), settled, damage, comparisons);
+}
+
+// The generation feedback batches its already-completed frame measurements.
+// Finding the first split is acquisition. Once in use, a leaking split can
+// corrupt generated frames, so checking for damage stays available.
+template<class Split>
+bool MayJudgeHudSplit(const Split& split, uint32_t comparisons)
+{
+    const bool started_playing = split.state == Split::State::Settled || split.last_verified != Split::no_copy;
+    return MayLook(started_playing, started_playing, comparisons);
 }
 
 inline void SetRecipeWriter(void (*writer)(const referee::Coordinator::ProvenRecipe&))

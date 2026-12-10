@@ -104,6 +104,16 @@ public:
         strikes_ = coarse_strikes_ = coarse_passes_ = fast_looks_ = 0;
         StartLook();
     }
+    // A new reader in this scene needs fresh reference pictures, while the
+    // operator's accumulated comparison count still describes this run.
+    void Requalify()
+    {
+        phase_ = Phase::Unseen;
+        ever_qualified_ = false;
+        withdrew_ = false;
+        tags_ = {};
+        have_ = {};
+    }
     // Another scene or another level: everything is to be looked at again, from the first way.
     void Reset() { const auto first = first_; *this = {}; Prefer(first); }
     // The way that held up in an earlier launch of this game (launch memory) is looked at first. It is a

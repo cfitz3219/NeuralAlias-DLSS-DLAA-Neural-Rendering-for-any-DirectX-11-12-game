@@ -71,9 +71,9 @@ public:
         }
     }
 
-    bool MayLook(uint64_t now_ms, bool settled = true, bool damage = false)
+    bool MayLook(uint64_t now_ms, bool settled = true, bool damage = false, uint32_t comparisons = 1)
     {
-        return budget_.MayLook(now_ms, settled, damage);
+        return budget_.MayLook(now_ms, settled, damage, comparisons);
     }
 
     uint64_t Proven(Control c, unsigned lane) const
@@ -96,7 +96,9 @@ public:
     void Exposed(Control c, unsigned lane)
     {
         if (!Valid(c, lane)) return;
-        ++slots_[Index(c, lane)].n.exposed_unqualified;
+        auto& s = slots_[Index(c, lane)];
+        ++s.n.exposed_unqualified;
+        CancelProof(s);
         dirty_ = true;
     }
 
@@ -117,6 +119,9 @@ public:
     {
         if (!Valid(c, lane)) return;
         Slot& s = slots_[Index(c, lane)];
+        CancelProof(s);
+        s.proven_value = s.proven_at = s.proven_decision = 0;
+        s.proof_ready = false;
         s.changed_at = s.rest_until = 0;
         s.failures = 0;
         s.waiting = false;
@@ -229,7 +234,8 @@ public:
                bool held_back = false)
     {
         if (unsigned(c) >= kControls || lane >= kLanes) return;
-        const unsigned i = unsigned(c) * kLanes + lane;
+        Expire(now_ms);
+        const unsigned i = Index(c, lane);
         Slot& s = slots_[i];
         if (held_back && !s.live) {
             CountWait(s, Decide(i, now_ms));
@@ -237,10 +243,7 @@ public:
         const bool changed = s.seen && s.value != value;
         const bool take_back = s.managed && changed && !experimenting &&
             ((s.n.go && value == s.began_value) || (s.proven_at && value == s.proven_value));
-        if (s.pending_at && (changed || experimenting)) {
-            s.pending_at = 0;
-            --pending_proofs_;
-        }
+        if (changed || experimenting) CancelProof(s);
         if (changed) {
             s.changed_at = now_ms ? now_ms : 1;
             if (holder_ >= 0 && holder_ != int(i)) ++slots_[holder_].n.disturbed;
@@ -263,9 +266,11 @@ public:
         } else if (!experimenting && (s.live || holder_ == int(i))) {
             const bool was_live = s.live;
             const uint64_t finished_decision = s.decision;
+            const bool expired_trial = was_live && s.asks && !finished_decision;
+            const bool restored = value == s.began_value || (s.proven_at && value == s.proven_value);
             s.live = false;
             s.decision = 0;
-            if (was_live && judged_by_value && value == s.began_value) {
+            if (was_live && judged_by_value && (restored || expired_trial)) {
                 ++s.n.taken_back;
                 if (s.failures < 31) ++s.failures;
                 uint64_t rest = kRestMs;
@@ -316,7 +321,7 @@ public:
             if (!s.n.asked && !s.n.unasked && !s.n.kept && !s.n.taken_back) continue;
             char extra[96] = {};
             if (s.managed || s.n.stale || s.n.overran || s.n.exposed_unqualified)
-                                std::snprintf(extra, sizeof extra, " stale=%u overran=%u exposed_unqualified=%u",
+                std::snprintf(extra, sizeof extra, " stale=%u overran=%u exposed_unqualified=%u",
                               s.n.stale, s.n.overran, s.n.exposed_unqualified);
             char part[288];
             const int n = std::snprintf(part, sizeof part,
@@ -364,6 +369,13 @@ private:
         Answer last_answer = Answer::Count;
         Counts n;
     };
+    void CancelProof(Slot& s)
+    {
+        if (!s.pending_at) return;
+        s.pending_at = 0;
+        --pending_proofs_;
+    }
+
     static unsigned Index(Control c, unsigned lane) { return unsigned(c) * kLanes + lane; }
     static bool Valid(Control c, unsigned lane) { return unsigned(c) < kControls && lane < kLanes; }
 
@@ -405,7 +417,7 @@ private:
         uint64_t best = 0;
         for (unsigned j = 0; j < kSlots; ++j) {
             const Slot& other = slots_[j];
-                        if (!other.waiting || other.live || EligibleAt(other) > now_ms ||
+            if (!other.waiting || other.live || EligibleAt(other) > now_ms ||
                 (other.refresh_until && now_ms >= other.refresh_until)) continue;
             const uint64_t since = other.want_at > EligibleAt(other) ? other.want_at : EligibleAt(other);
             // 2k + w/30s, in integer units of 1/30000. Benefit, exposure and

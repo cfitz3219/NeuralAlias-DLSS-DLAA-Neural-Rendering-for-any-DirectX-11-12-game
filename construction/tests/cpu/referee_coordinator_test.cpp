@@ -30,6 +30,39 @@ int main() { return test::run({
         CHECK(c.TakeProof(recipe) && recipe.decision == decision && recipe.value == 2);
         CHECK(c.Proven(Control::WorldRoute, 1) == 2 && !c.TakeProof(recipe));
     }},
+    {"a recipe is scoped to the settings and its quiet interval", [] {
+        Coordinator c;
+        constexpr auto route = Control::WorldRoute;
+        constexpr unsigned lane = 1;
+        c.State(route, lane, 0, false, 10);
+        CHECK(c.Claim(route, lane, 2, 20));
+        c.State(route, lane, 0, true, 20);
+        c.State(route, lane, 2, false, 30);
+        c.Exposed(route, lane);
+        c.Tick(10030);
+        Coordinator::ProvenRecipe recipe;
+        CHECK(!c.TakeProof(recipe));
+        CHECK(c.Claim(route, lane, 2, 10040));
+        c.State(route, lane, 2, true, 10040);
+        c.State(route, lane, 3, false, 10050);
+        c.Tick(20050);
+        CHECK(c.Proven(route, lane) == 3);
+        c.NewUserSetting(route, lane);
+        CHECK(!c.TakeProof(recipe) && c.Proven(route, lane) == 0);
+    }},
+    {"an expired completion cannot qualify a configuration", [] {
+        Coordinator c;
+        constexpr auto route = Control::WorldRoute;
+        c.State(route, 0, 0, false, 10);
+        CHECK(c.Claim(route, 0, 2, 20));
+        c.State(route, 0, 0, true, 20);
+        c.State(route, 0, 1, false, 20 + Coordinator::kLongestTrialMs);
+        CHECK(c.Of(route, 0).overran == 1);
+        CHECK(c.Of(route, 0).kept == 0);
+        c.Tick(20 + Coordinator::kLongestTrialMs + Coordinator::kHoldMs);
+        Coordinator::ProvenRecipe recipe;
+        CHECK(!c.TakeProof(recipe));
+    }},
     {"outside controls wait and an active change can always be taken back", [] {
         for (const auto control : {Control::WorldRoute, Control::DepthCopy, Control::HudSplit,
                 Control::ObjectReplay, Control::GameMotion, Control::FrameGen, Control::StageRecovery,
