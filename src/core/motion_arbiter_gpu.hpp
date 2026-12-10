@@ -43,6 +43,7 @@ struct Inputs {
     ID3D12Resource* tier3_mask = nullptr;
     // Set only for a residual mask verified against both input pictures.
     bool image_verified_residuals = false;
+    ID3D12Resource* pair_observations = nullptr; // RGBA16F. W confirms an image match on this pair alone.
     ID3D12Resource* tier3_valid = nullptr;
     // Same meaning as the CPU structs; `valid` flags decide which tiers run.
     bool tier1_valid_flag = false;
@@ -136,7 +137,7 @@ public:
     ID3D12Device* Device() const { return device_.Get(); }
 
 private:
-    static constexpr uint32_t kSrvs = 9;                // t0..t8
+    static constexpr uint32_t kSrvs = 10;               // t0..t9
     static constexpr uint32_t kDescriptors = kSrvs + 4; // per slot: the SRVs, then UAV u0..u3
     void fix_srv(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* fix);
     uint64_t whole_rejects_last_ = 0;

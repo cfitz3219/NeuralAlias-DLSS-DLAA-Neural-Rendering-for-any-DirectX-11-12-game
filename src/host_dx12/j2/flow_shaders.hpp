@@ -101,6 +101,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float streak = 0;
         uint cost = 0;
         bool costed = false;
+        bool strong_match = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -137,6 +138,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // camera does not describe this pixel (a dark weapon or hand held in front of the camera, drawn
                 // with its own depth range). Anything less stays refused as before.
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
+                // An individual match without temporal agreement can support another
+                // measurement on this surface. It cannot directly supply motion.
+                else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         if (why == 0) {
@@ -152,7 +156,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (streak < float(agree_min)) why = 6;
         }
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, 0.0) : float4(0, 0, 0, 0);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }

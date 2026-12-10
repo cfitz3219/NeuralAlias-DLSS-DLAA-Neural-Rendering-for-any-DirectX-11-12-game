@@ -20,6 +20,7 @@ Texture2D<float>  t_rvalid   : register(t5);
 ByteAddressBuffer t_fix      : register(t6);   // M3 correction G (16 floats) + valid word (F_FIX)
 Texture2D<float2> t_est      : register(t7);   // measured total motion behind tier 1 (F_EST)
 Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
+Texture2D<float4> t_observations : register(t9); // W marks strong matches before the temporal filter
 RWTexture2D<float2> u_xy     : register(u0);
 RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
@@ -128,30 +129,39 @@ uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
     const float speed = length(camera);
     if (speed < max(32.0, 0.025 * min(width, height)) || d == depth_clear) return 0u;
     const float tolerance = max(1e-6, 0.08 * abs(d - depth_clear));
-    const int2 directions[8] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
-                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1)};
+    const int2 directions[16] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1),
+                                 int2(2,1), int2(-2,-1), int2(2,-1), int2(-2,1),
+                                 int2(1,2), int2(-1,-2), int2(1,-2), int2(-1,2)};
     float2 first = 0;
     int2 first_step = 0;
     bool contradicted = false;
-    [loop] for (int level = 0; level < 6; ++level) {
+    [loop] for (int level = 0; level < 7; ++level) {
         int radius = 4 << level;
-        [loop] for (int n = 0; n < 8; ++n) {
+        [loop] for (int n = 0; n < 16; ++n) {
             int2 direction = directions[n];
             int2 step = radius * direction;
             if (any(first_step) && dot(step - first_step, step - first_step) < 64) continue;
             int2 a = int2(p) + step;
             if (any(a < 0) || any(a >= int2(width, height))) continue;
-            if (t_mask[a] != 1.0 || mask_state(t_rvalid[a]) != 0u) continue;
+            if ((t_mask[a] != 1.0 && t_observations[a].w != 1.0) || mask_state(t_rvalid[a]) != 0u) continue;
             float ad = t_depth[a];
-            if (abs(ad - d) > tolerance || abs(t_depth[int2(p) + step / 2] - d) > tolerance) continue;
-            if (radius > 8 && (abs(t_depth[int2(p) + step / 4] - d) > tolerance ||
-                               abs(t_depth[int2(p) + 3 * step / 4] - d) > tolerance)) continue;
+            if (abs(ad - d) > tolerance) continue;
             float2 r = t_residual[a];
-            if (!finite2(r) || length(r + camera) > 0.25 * speed || length(r) > max_px) continue;
+            if (!finite2(r) || length(r) > max_px) continue;
             float2 ac; bool off;
             if (!reproject(a.x, a.y, ad, ac, off)) continue;
             float2 observed = ac + r;
-            if (length(ac - camera) > 0.18 * speed || length(observed) > 0.15 * speed) continue;
+            if (dot(ac, camera) <= 0.0 || length(ac) < 0.5 * speed || length(observed) > 0.15 * min(speed, length(ac))) continue;
+            // The camera projection can change sharply across a foreground surface.
+            // Compare each observed displacement with its own projection, and trace
+            // the intervening depth before borrowing the neighbour's observation.
+            const int steps = max(2, max(abs(step.x), abs(step.y)) / 8);
+            bool same_surface = true;
+            [loop] for (int j = 1; j < steps; ++j) {
+                if (abs(t_depth[int2(p) + j * step / steps] - d) > tolerance) { same_surface = false; break; }
+            }
+            if (!same_surface) continue;
             if (any(first_step)) {
                 contradicted = true;
                 if (length(first - observed) <= max(2.0, 0.10 * length(first))) {
@@ -514,6 +524,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     fix_srv(cpu(6), (flags & 128u) ? in.fix : nullptr);
     srv(7, use_est ? in.estimated_motion : nullptr, DXGI_FORMAT_R32G32_FLOAT, dummy2_.Get());
     srv(8, use_est ? in.estimated_valid : nullptr, DXGI_FORMAT_R32_FLOAT, dummy_.Get());
+    srv(9, have_support && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -610,6 +621,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     fix_srv(cpu(6), camera.fix);
     srv(7, dummy2_.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(8, dummy_.Get(), DXGI_FORMAT_R32_FLOAT);
+    srv(9, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     d.Format = DXGI_FORMAT_R32G32_FLOAT;

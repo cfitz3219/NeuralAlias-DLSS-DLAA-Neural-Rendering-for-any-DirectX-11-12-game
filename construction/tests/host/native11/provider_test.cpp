@@ -420,6 +420,7 @@ struct Game {
     ComPtr<ID3D11RenderTargetView> shadow_rtv, color_rtv, back_rtv;
     ComPtr<ID3D11ShaderResourceView> color_srv;
     bool campaign_split_camera = false, split_tie = false;
+    bool alternate_camera_binding = false;
     // A layered (deferred) renderer: the scene's geometry goes into two 8-bit material layers,
     // lighting reads them into the picture, and the rest of the scene is drawn into the picture.
     bool layered = false;
@@ -1018,7 +1019,10 @@ bool Consume(void* user, void* context, const na::native11::SceneFrame& f)
     }
     if (s.copy && !g.on_screen) c->CopyResource(s.copy.Get(), static_cast<ID3D11Resource*>(f.color.d3d11_resource));
 #if defined(NA_TEST_NATIVE_DLAA)
-    if (na::native_d3d11::EvaluateFrame(nullptr, context, f)) ++evaluations;
+    auto evaluation = f;
+    // Model the producer mode that tracks each physical camera binding separately.
+    if (g.alternate_camera_binding && (f.frame & 1)) evaluation.stream ^= uint64_t{1} << 40;
+    if (na::native_d3d11::EvaluateFrame(nullptr, context, evaluation)) ++evaluations;
 #endif
     return true;
 }
@@ -5314,6 +5318,27 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(evaluations == split_start + 8 && g_seen.last.camera.split_pose &&
                g_seen.last.camera.split_pose->origin[0] == -11659.0,
                "split camera keeps DLAA delivering and excludes a late identity-basis object pose");
+        // Keep the already proven split camera in the fixture. Alternate only
+        // its physical stream key at the public evaluator boundary (Consume).
+        const auto camera_cuts = [&] {
+            na::native_d3d11::FormatStatus(status, sizeof status);
+            const char* field = std::strstr(status, "camera_cuts{reported=");
+            unsigned long long total = 0;
+            expect(field && sscanf_s(field, "camera_cuts{reported=%llu", &total) == 1, "read camera cut count");
+            return total;
+        };
+        g.alternate_camera_binding = true;
+        present_campaign();
+        present_campaign(); // establish the fixture camera and its binding before counting
+        const auto before_alternating = camera_cuts();
+        const auto scene_epoch = g_seen.last.scene_stream;
+        const auto eval_before = evaluations;
+        for (int i = 0; i < 16; ++i) present_campaign();
+        std::printf("relative camera alternation: delivered %llu, reported cuts %llu\n",
+                    static_cast<unsigned long long>(evaluations - eval_before), camera_cuts() - before_alternating);
+        expect(g_seen.last.scene_stream == scene_epoch && evaluations == eval_before + 16 && camera_cuts() == before_alternating,
+               "alternating corroborated relative camera bindings keeps the scene and camera history");
+        g.alternate_camera_binding = false;
         g.split_tie = true;
         const auto tied = evaluations;
         present_campaign();

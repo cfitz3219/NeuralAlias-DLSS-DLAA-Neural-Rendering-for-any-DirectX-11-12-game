@@ -153,6 +153,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float streak = 0;
         uint cost = 0;
         bool costed = false;
+        bool strong_match = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -182,6 +183,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // The same rule as flow_shaders.hpp accept: a flat spot cannot confirm a small residual, but
                 // it can refute a camera vector that lands on a clearly different picture.
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
+                // An individual match without temporal agreement can support another
+                // measurement on this surface. It cannot directly supply motion.
+                else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         if (why == 0) {
@@ -197,7 +201,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (streak < float(agree_min)) why = 6;
         }
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, 0.0) : float4(0, 0, 0, 0);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
@@ -1164,6 +1168,7 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     g.hist_generation = t.generation;
     out->residual = g.residual.Get();
     out->mask = g.mask.Get();
+    out->pair_observations = hist_out;
     out->valid = g.valid.Get();
     return true;
 }

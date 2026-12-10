@@ -5660,6 +5660,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     in.tier3_residual = tier.residual;
                     in.tier3_valid = tier.valid;
                     in.tier3_mask = tier.mask;
+                    in.pair_observations = tier.pair_observations;
                 }
                 in.fix=tier.fix; // also without a residual (camera reconstruction only)
             }
@@ -5672,6 +5673,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             in.tier3_residual = t3.residual;
             in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
             in.tier3_mask = t3.mask;
+            in.pair_observations = t3.pair_observations;
             in.tier3_valid = t3.valid;
             in.tier3_valid_flag = true;
         }

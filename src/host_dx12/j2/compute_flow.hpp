@@ -72,7 +72,9 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // (flow_shaders.hpp fit_solve's model: RG32_FLOAT 8x1, texels 0..5 the eleven terms and the
     // nearness limit, 6.x valid; NON_PIXEL_SHADER_RESOURCE). Null when the fit did not run. The draw
     // replay compares its draws with it (core/replay_movers.hpp).
-    ID3D12Resource *screen_model=nullptr;};
+    ID3D12Resource *screen_model=nullptr;
+    ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
+};
 // Called inside J2's restorable inline scope, AFTER its colour/depth resolve.
 // All inputs NPSR. No CPU waits; allocations/retirement reuse RecordingLease.
 Ticket Record(ID3D12GraphicsCommandList*,ID3D12CommandQueue*,ID3D12Resource* color,ID3D12Resource* depth,

@@ -133,6 +133,7 @@ struct Tier3 {
     ID3D12Resource* residual = nullptr; // RG32F, NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource* mask = nullptr;     // R32F 0/1 (accepted), NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource* valid = nullptr;    // R32F, NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource* pair_observations = nullptr; // this pair's history write, RGBA16F
 };
 // In J2's DLAA list once `depth32` (R32F raw depth, J2's size) is NON_PIXEL_SHADER_RESOURCE.
 // `camera` = J2's tier-2 arbiter inputs for this frame (same pair). True: *out is usable.

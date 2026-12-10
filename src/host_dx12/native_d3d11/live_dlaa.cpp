@@ -100,6 +100,7 @@ struct Session {
     // What was ACQUIRED, kept apart from what was delivered (the correction 4, 2026-11-16): a
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
     // the next pair, and a frame that was never submitted has given nothing.
+    bool relative_camera = false; // last accepted pose was normalized to a world origin and relative projection
     uint64_t camera_frame = 0;     // the last frame the camera tracker was fed
     uint64_t flow_frame = 0;       // the last frame whose picture (flow recording) was really submitted
     uint64_t last_reset_frame = 0; // the newest frame delivered with a DLSS reset
@@ -168,6 +169,7 @@ std::atomic<uint64_t> resets_cut{0}, resets_changed{0}, resets_gap{0}, resets_ji
 // Which supplier gave each delivered frame its motion, and the measured supplier's own resets:
 // no pair yet (the first picture, by compute_flow's Ticket::no_pair code) and a measured scene cut.
 std::atomic<uint64_t> supplied_camera{0}, supplied_measured{0}, resets_no_pair{0}, resets_measured_cut{0};
+std::atomic<uint64_t> relative_rebindings{0}; // paired normalized poses across physical binding changes
 std::atomic<uint64_t> cuts_camera{0}, cuts_measured_instead{0}; // camera-reported cuts, and those measured instead of reset
 std::atomic<uint64_t> measured_unavailable{0}, jitter_kept_after_miss{0};
 std::atomic<uint64_t> restart_ramped{0}; // frames whose jitter was scaled down after a history restart
@@ -389,7 +391,7 @@ bool Subresource(ID3D11Texture2D* texture, const native11::TextureFacts& facts,
            facts.active_w <= w - facts.active_x && facts.active_h <= h - facts.active_y;
 }
 
-camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, UINT h)
+camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, UINT h, bool& same_source)
 {
     const auto& c = frame.camera;
     if (c.first_constant < c.bytes_first_constant) return {};
@@ -397,12 +399,24 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     if (!c.bytes || start >= c.size) return {};
     const size_t length = c.num_constants ? (std::min)(size_t(c.num_constants) * 16, c.size - start) : c.size - start;
     std::vector<uint8_t> bytes(c.bytes + start, c.bytes + start + length);
-    // Reprojection must start from the camera that belongs to the last delivered evaluation.
-    if (s.camera_frame != s.last_frame ||
-        !diagnostics::ContinuousScene(s.last_frame, frame.frame, frame.stream && frame.stream == s.stream)) {
+    // A scene-draw-verified projection and world origin can arrive in different
+    // constant buffers. Keep their physical identities for binding discovery;
+    // pair the normalized poses across those bindings only within the same scene.
+    wwii::SceneCamera scene;
+    const bool packed_relative = !c.split_pose && !c.no_inverse_pose &&
+                                 wwii::DecodeSceneCamera(bytes, static_cast<uint32_t>(length), w, h, scene);
+    const bool relative = c.split_pose.has_value() || packed_relative;
+    const bool same_binding = frame.stream && frame.stream == s.stream;
+    const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
+    same_source = same_binding || (relative && s.relative_camera && same_scene);
+    if (!same_binding) s.pick = {};
+    if (s.camera_frame != s.last_frame || !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_source)) {
         s.camera.Reset();
         s.pick = {};
+    } else if (!same_binding) {
+        relative_rebindings.fetch_add(1, std::memory_order_relaxed);
     }
+    s.relative_camera = false;
     s.camera_frame = frame.frame;
     // A viewport shift never enters the uploaded matrix. Removing it from the
     // matrix here would also create false camera motion on a still scene.
@@ -410,7 +424,6 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const bool matrix_jitter = rf.applied && !rf.viewport;
     const double jitter[2]{matrix_jitter ? rf.jitter_px[0] : 0, matrix_jitter ? rf.jitter_px[1] : 0};
     camera::CameraFrame result;
-    wwii::SceneCamera scene;
     const auto raster = [&](const camera::Matrix& vp) {
         return native11::RasterViewProjection(vp, rf.viewport && rf.expanded, w, h);
     };
@@ -420,7 +433,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     } else if (c.no_inverse_pose) {
         // Admitted by the shared no-inverse rules in the provider: a proof over several frames.
         result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter);
-    } else if (wwii::DecodeSceneCamera(bytes, static_cast<uint32_t>(length), w, h, scene)) {
+    } else if (packed_relative) {
         result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter);
     } else {
         native11::CameraPick pick;
@@ -430,6 +443,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
         s.pick = pick;
         result = s.camera.Update(raster(pick.vp), frame.frame, w, h, jitter);
     }
+    s.relative_camera = relative && result.valid;
     if (rf.viewport && rf.applied) {
         result.jitter_px_x = rf.jitter_px[0];
         result.jitter_px_y = rf.jitter_px[1];
@@ -666,7 +680,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // delivering or keeps its history.
     const int camera_setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
     camera::CameraFrame cam{};
-    if (frame.camera_known && camera_setting != 0) cam = Pose(s, frame, ci.width, ci.height);
+    const uint64_t preceding_camera_frame = s.camera_frame;
+    bool same_camera_source = false;
+    if (frame.camera_known && camera_setting != 0) cam = Pose(s, frame, ci.width, ci.height, same_camera_source);
     if (camera_setting == 2 && !cam.valid) return Skip("Waiting for the current scene camera.");
     // VARIANT: motion/measured-total
     // Whose motion this frame gets. The camera's, when there is a valid one. Measured from the two
@@ -691,9 +707,11 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         static const char* const kWhy[] = {"none", "no_history", "gap", "translation", "rotation", "fov", "origin"};
         cuts_camera.fetch_add(1, std::memory_order_relaxed);
         if (measured) cuts_measured_instead.fetch_add(1, std::memory_order_relaxed);
-        na::eventlog::Emit("camera_cut", "api=dx11 frame=%llu why=%s value=%.4g verdict=%s", static_cast<unsigned long long>(frame.frame),
+        na::eventlog::Emit("camera_cut", "api=dx11 frame=%llu why=%s value=%.4g verdict=%s previous_pose=%llu delivered=%llu same_binding=%d same_scene=%d paired_source=%d", static_cast<unsigned long long>(frame.frame),
                            kWhy[cam.cut_reason < 7 ? cam.cut_reason : 0], cam.cut_value,
-                           measured ? "measured_instead (history kept unless the pictures show a new scene)" : "reset (the camera is required)");
+                           measured ? "measured_instead (history kept unless the pictures show a new scene)" : "reset (the camera is required)",
+                           static_cast<unsigned long long>(preceding_camera_frame), static_cast<unsigned long long>(s.last_frame),
+                           frame.stream != 0 && frame.stream == s.stream, frame.scene_stream != 0 && frame.scene_stream == s.scene_stream, same_camera_source);
     }
     using Tool = referee::RecoveryTool;
     const uint32_t preset = settings::Get().j2_preset.load();
@@ -908,12 +926,11 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     in.jitter_current_px[1] = measured ? (frame.raster.applied ? frame.raster.jitter_px[1] : 0.f) : static_cast<float>(cam.jitter_px_y);
     // Compare against delivered inputs. Discovery can temporarily stop firing on the same scene.
     // Measured motion still decides below whether the frames provide a valid motion pair.
-    const bool same_scene = measured ? frame.scene_stream && frame.scene_stream == s.scene_stream :
-                                       frame.stream && frame.stream == s.stream;
+    const bool same_scene = measured ? frame.scene_stream && frame.scene_stream == s.scene_stream : same_camera_source;
     bool reset_history = (!measured && cam.camera_cut) ||
                          !diagnostics::ContinuousScene(s.last_frame, frame.frame, same_scene);
     if (!measured && cam.camera_cut) resets_cut.fetch_add(1, std::memory_order_relaxed);
-    else if (measured ? frame.scene_changed : frame.selection_changed) resets_changed.fetch_add(1, std::memory_order_relaxed);
+    else if (reset_history && (measured ? frame.scene_changed : frame.selection_changed)) resets_changed.fetch_add(1, std::memory_order_relaxed);
     else if (reset_history) resets_gap.fetch_add(1, std::memory_order_relaxed);
     // A draw can still carry the previous setting for one frame. Reset on the first picture that
     // matches the new setting. Occasional missing samples while the setting is unchanged retain history.
@@ -1172,6 +1189,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 in.tier3_valid_flag = true;
                 in.image_verified_residuals = true;
                 in.tier3_residual = tier.residual; in.tier3_valid = tier.valid; in.tier3_mask = tier.mask;
+                in.pair_observations = tier.pair_observations;
             }
             in.fix = tier.fix;
         }
@@ -2112,7 +2130,7 @@ int FormatStatus(char* out, size_t capacity)
     // a measured scene cut), frames left alone because nothing could be measured, and jitter samples
     // kept in sequence after a frame that was not delivered.
     int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu slot_waits=%llu slot_wait_ms=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
-                         "camera_cuts{reported=%llu measured_instead=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
+                         "camera_cuts{reported=%llu measured_instead=%llu relative_rebindings=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
                          "restart_ramp{frames=%u ramped=%llu} \"%s\"",
                          static_cast<unsigned long long>(delivered.load()), last_ms,
                          static_cast<unsigned long long>(busy.load()),
@@ -2122,6 +2140,7 @@ int FormatStatus(char* out, size_t capacity)
                          static_cast<unsigned long long>(resets_changed.load()), static_cast<unsigned long long>(resets_gap.load()),
                          static_cast<unsigned long long>(resets_jitter_switch.load()),
                          static_cast<unsigned long long>(cuts_camera.load()), static_cast<unsigned long long>(cuts_measured_instead.load()),
+                         static_cast<unsigned long long>(relative_rebindings.load()),
                          settings::Get().j2_camera.load(std::memory_order_relaxed),
                          static_cast<unsigned long long>(supplied_camera.load()), static_cast<unsigned long long>(supplied_measured.load()),
                          static_cast<unsigned long long>(replay_delivered.load()),

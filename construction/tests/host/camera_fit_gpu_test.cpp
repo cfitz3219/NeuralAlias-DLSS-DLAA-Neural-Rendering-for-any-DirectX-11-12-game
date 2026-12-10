@@ -198,16 +198,20 @@ int main() {
         CHECK(errors==0);
     }
 
-    // The same fast camera prediction covers all three patches. The first
-    // has two consistent measurements, the second has them on another depth
-    // surface, and the third has two incompatible measurements on its surface.
+    // Exercise consistent, missing and conflicting observations for a fast camera
+    // prediction, including a different depth layer and an intervening occluder.
     {
         std::vector<float> depths(W * H, 0.7f), mask(W * H, 0), valid(W * H, 1), residual(W * H * 2, 0);
-        for (unsigned y : {60u, 160u, 260u}) {
+        // Two strong image matches in the current pair can corroborate each other
+        // before temporal history has warmed. A single match cannot do so.
+        std::vector<uint16_t> observations(W * H * 4, 0);
+        for (unsigned y : {60u, 110u, 160u, 260u, 310u}) {
             for (unsigned x : {112u, 144u}) {
                 const size_t i = y * W + x;
                 residual[2 * i] = y == 260 && x == 144 ? -104.f : -94.f;
-                mask[i] = 1;
+                mask[i] = y == 60 || y == 110 || y == 310 ? 0.f : 1.f;
+                if (y == 60 || y == 310 || (y == 110 && x == 112)) observations[4 * i + 3] = 0x3c00; // binary16 one
+                if (y == 310 && x == 112) depths[y * W + 120] = 0.1f; // the path crosses an occluder
                 if (y == 160) depths[i] = 0.3f;
             }
         }
@@ -215,11 +219,13 @@ int main() {
         auto mask_tex = upload(mask.data(), 4, DXGI_FORMAT_R32_FLOAT);
         auto valid_tex = upload(valid.data(), 4, DXGI_FORMAT_R32_FLOAT);
         auto r_tex = upload(residual.data(), 8, DXGI_FORMAT_R32G32_FLOAT);
+        auto photo_tex = upload(observations.data(), 8, DXGI_FORMAT_R16G16B16A16_FLOAT);
         na::motion::gpu::Inputs in{};
         in.tier2_valid_flag = in.tier3_valid_flag = in.image_verified_residuals = true;
         in.depth = d_tex.Get();
         for (unsigned i = 0; i < 16; i += 5) in.inv_view_proj_current.m[i] = in.view_proj_previous.m[i] = 1;
         in.view_proj_previous.m[12] = 2.f * 96 / W;
+        in.pair_observations = photo_tex.Get();
         in.tier3_mask = mask_tex.Get();
         in.tier3_valid = valid_tex.Get();
         in.tier3_residual = r_tex.Get();
@@ -235,11 +241,11 @@ int main() {
         uint8_t* provenance = nullptr;
         REQUIRE(SUCCEEDED(rb->Map(0, nullptr, reinterpret_cast<void**>(&xy))));
         REQUIRE(SUCCEEDED(tags->Map(0, nullptr, reinterpret_cast<void**>(&provenance))));
-        for (unsigned y : {60u, 160u, 260u}) {
+        for (unsigned y : {60u, 110u, 160u, 260u, 310u}) {
             const unsigned expected = y == 60 ? na::motion::NA_MOTION_ESTIMATED :
-                                      y == 160 ? na::motion::NA_MOTION_CAMERA : na::motion::NA_MOTION_INVALID;
+                                      y == 260 ? na::motion::NA_MOTION_INVALID : na::motion::NA_MOTION_CAMERA;
             CHECK(provenance[y * pitch + 128] == expected);
-            CHECK(std::abs(xy[2 * (y * W + 128)] - (y == 60 ? 2.f : y == 160 ? 96.f : 0.f)) < 0.01f);
+            CHECK(std::abs(xy[2 * (y * W + 128)] - (y == 60 ? 2.f : y == 260 ? 0.f : 96.f)) < 0.01f);
         }
         const D3D12_RANGE none{0, 0};
         rb->Unmap(0, &none);

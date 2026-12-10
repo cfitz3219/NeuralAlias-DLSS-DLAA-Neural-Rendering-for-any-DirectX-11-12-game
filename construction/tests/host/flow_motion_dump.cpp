@@ -15,7 +15,7 @@
 //                   the live build keeps it) instead of the full-size one: what the motion stage costs and
 //                   measures when it runs at the size DLSS gets.
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
-//   --nvidia          run the camera-free path with the hardware optical grid, exactly as the live hosts do.
+//   --nvidia          use the hardware optical grid for measured motion or camera residuals, as the live hosts do.
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
 //                   keeps of each block (the plan, COMMS 2026-11-25): the output is folded size, and
 //                   each kept vector should be exactly the whole-picture run's vector at that pixel.
@@ -306,10 +306,10 @@ int main(int argc, char** argv)
     }
     const bool total = mode == "total", camera = mode == "camera", game = mode == "game";
     if (!total && !camera && !game && mode != "none") return Usage();
-    if (nvidia && !total) return Usage();
+    if (nvidia && !total && !game) return Usage();
     if (!total && input_block.x != 1) return Usage();
     const bool sampled = sample_block.x != 1 || sample_block.y != 1;
-    if (sampled && (!total || input_block.x != 1 || input_block.y != 1)) return Usage();
+    if (sampled && ((!total && !game) || input_block.x != 1 || input_block.y != 1)) return Usage();
     CreateDirectoryA(out_dir.c_str(), nullptr);
     fopen_s(&g_log, (out_dir + "\\flow.log").c_str(), "wb");
     Log("flow_motion_dump: folder=%s mode=%s loosen=%u", folder.c_str(), mode.c_str(), loosen);
@@ -509,6 +509,7 @@ int main(int argc, char** argv)
                 in.tier3_residual = tier.residual;
                 in.tier3_valid = tier.valid;
                 in.tier3_mask = tier.mask;
+                in.pair_observations = tier.pair_observations;
                 in.fix = tier.fix;
             }
             dispatched = true;
