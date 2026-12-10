@@ -335,7 +335,8 @@ int main(int argc, char** argv)
     Input color, depth;
     double color_format = 10;
     One(meta, "color_format", &color_format);
-    const bool packed_color = game && color_format == 26; // a game's scene colour, R11G11B10_FLOAT
+    // A game capture replays in every mode (the no-camera modes too: the question there is what the pictures alone give).
+    const bool packed_color = color_format == 26; // a game's scene colour, R11G11B10_FLOAT
     if (game && color_format != 26 && color_format != 10) { Log("FATAL: --mode game reads colour formats 26 and 10, this capture has %g", color_format); return 1; }
     REQUIRE(MakeInput(dev, w, h, packed_color ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, packed_color ? 4 : 8, &color));
     REQUIRE(MakeInput(dev, w, h, DXGI_FORMAT_R32_FLOAT, 4, &depth));
