@@ -347,7 +347,7 @@ bool create_dummy(ID3D12Device* dev, DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& ou
 
 } // namespace
 
-bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight)
+bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes passes)
 {
     if (!device || max_frames_in_flight == 0) return false;
     device_ = device;
@@ -392,9 +392,12 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight)
         desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
         return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
     };
-    if (!make_pipeline("main", nullptr, pso_) || !make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
-    const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
-    make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
+    if (!make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
+    if (passes == Passes::All) {
+        if (!make_pipeline("main", nullptr, pso_)) return false;
+        const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
+        make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;

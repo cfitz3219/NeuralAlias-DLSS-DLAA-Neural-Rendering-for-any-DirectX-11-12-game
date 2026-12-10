@@ -4134,13 +4134,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         print_ours("DLAA");
         expect(features_held() == 1, "on DLAA exactly one DLSS feature is held");
         // B. The level asked for: DLAA stays on screen while it is readied, then the switch.
-        // NVIDIA's flow switched on (as a configured game has it): where its engine can run it measures the
-        // level, and the search on the folded picture is left out; where it cannot, nothing changes.
+        // The optical flow stays as a configured game has it, on DLAA and on the level alike, so the two
+        // phases this test compares are the product's. Which engine measures a level is the setting's
+        // matter (flow_nvidia_on_levels): off, the AMD search measures it (on the folded picture when no
+        // camera is given), which keeps that path proven on every card; "-nvidia" asks for the kept variant.
         const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
-        // Without "-nvidia" NVIDIA's flow is held off, so the AMD search on the folded picture (the fallback
-        // for machines whose driver has no engine) stays proven on every card.
-        na::j2::flow::SetEnabled(fold_nvidia);
-        st.flow_nvidia_on_levels.store(fold_nvidia ? 1u : 0u); // the kept variant: NVIDIA's engine measures the level
+        if (fold_nvidia) na::j2::flow::SetEnabled(true);
+        st.flow_nvidia_on_levels.store(fold_nvidia ? 1u : 0u);
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;
         int switched_at = -1;

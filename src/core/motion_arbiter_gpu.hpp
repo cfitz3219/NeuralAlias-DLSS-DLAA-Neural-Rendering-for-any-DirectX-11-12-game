@@ -108,7 +108,11 @@ class Arbiter {
 public:
     // Compiles the shader (d3dcompiler_47) and creates the pipeline. Returns
     // false on any failure; the object is then unusable.
-    bool Init(ID3D12Device* device, uint32_t max_frames_in_flight = 4);
+    // A user that only ever calls DispatchDeriveResidual (the optical flow modules) asks for that pass
+    // alone: each pass is one shader compile at start-up, and the measured cost of compiling the other
+    // two beside NVIDIA's engine was its first pair arriving 16 frames into DLAA instead of 7.
+    enum class Passes { All, DeriveResidual };
+    bool Init(ID3D12Device* device, uint32_t max_frames_in_flight = 4, Passes passes = Passes::All);
     // Records one dispatch on `list`. `frame_slot` selects a descriptor
     // block so up to max_frames_in_flight dispatches can be in flight.
     // Returns false for a null/invalid input (nothing recorded).

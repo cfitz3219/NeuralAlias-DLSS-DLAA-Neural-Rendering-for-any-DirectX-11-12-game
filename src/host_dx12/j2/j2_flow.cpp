@@ -504,7 +504,7 @@ bool build_programs()
     if (FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.heap)))) return false;
     g.stride = g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if (!texture(1, 1, DXGI_FORMAT_R8_UINT, false, NPSR, g.dummy_uint)) return false;
-    if (!g.expand.Init(g.device.Get(), kSlots) || !g.derive.Init(g.device.Get(), kSlots)) return false;
+    if (!g.expand.Init(g.device.Get(), kSlots) || !g.derive.Init(g.device.Get(), kSlots, na::motion::gpu::Arbiter::Passes::DeriveResidual)) return false;
     if (!buffer(kSlots * kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, true, UAVS, g.counters) ||
         !buffer(kCounters * 4, D3D12_HEAP_TYPE_DEFAULT, false, kCommon, g.zero) ||
         !buffer(kSlots * (kCounters * 4 + 16), D3D12_HEAP_TYPE_READBACK, false, D3D12_RESOURCE_STATE_COPY_DEST, g.readback))
