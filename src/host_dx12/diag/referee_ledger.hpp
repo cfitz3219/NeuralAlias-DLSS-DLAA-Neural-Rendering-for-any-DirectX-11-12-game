@@ -74,9 +74,23 @@ inline bool Claim(Control control, unsigned lane)
     return b.ledger.Claim(control, lane, referee::Urgency(control), GetTickCount64()) != 0;
 }
 
+inline uint64_t Restore(Control control, unsigned lane, uint64_t fallback)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.Restore(control, lane, fallback);
+}
+
+inline void EndScope(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.EndScope(control, lane, GetTickCount64());
+}
+
 inline referee::TrialPermission Permission(Control control, unsigned lane)
 {
-    return {&Claim, control, lane};
+    return {&Claim, control, lane, &Restore};
 }
 
 inline bool TransferJitterMove(Control control, unsigned lane)

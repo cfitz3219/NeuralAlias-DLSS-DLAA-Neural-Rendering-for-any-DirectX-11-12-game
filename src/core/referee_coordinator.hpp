@@ -102,6 +102,20 @@ public:
         return Valid(c, lane) ? slots_[Index(c, lane)].proven_value : 0;
     }
 
+    uint64_t Restore(Control c, unsigned lane, uint64_t fallback) const
+    {
+        return Valid(c, lane) && slots_[Index(c, lane)].proven_at ? Proven(c, lane) : fallback;
+    }
+
+    void EndScope(Control c, unsigned lane, uint64_t now)
+    {
+        if (!Valid(c, lane)) return;
+        auto& s = slots_[Index(c, lane)];
+        if (s.live || holder_ == int(Index(c, lane))) State(c, lane, s.value, false, now, false);
+        s.waiting = false;
+        InvalidateRecipe(c, lane);
+    }
+
     bool TakeProof(ProvenRecipe& out)
     {
         for (unsigned i = 0; i < kSlots; ++i) {
@@ -140,9 +154,7 @@ public:
     {
         if (!Valid(c, lane)) return;
         Slot& s = slots_[Index(c, lane)];
-        CancelProof(s);
-        s.proven_value = s.proven_at = s.proven_decision = 0;
-        s.proof_ready = false;
+        InvalidateRecipe(c, lane);
         s.changed_at = s.rest_until = 0;
         s.failures = 0;
         s.waiting = false;
@@ -390,6 +402,14 @@ private:
         Answer last_answer = Answer::Count;
         Counts n;
     };
+    void InvalidateRecipe(Control c, unsigned lane)
+    {
+        auto& s = slots_[Index(c, lane)];
+        CancelProof(s);
+        s.proven_value = s.proven_at = s.proven_decision = 0;
+        s.proof_ready = false;
+    }
+
     void CancelProof(Slot& s)
     {
         if (!s.pending_at) return;

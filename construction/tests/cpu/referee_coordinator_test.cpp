@@ -46,9 +46,13 @@ int main() { return test::run({
         c.State(route, lane, 2, true, 10040);
         c.State(route, lane, 3, false, 10050);
         c.Tick(20050);
-        CHECK(c.Proven(route, lane) == 3);
-        c.NewUserSetting(route, lane);
-        CHECK(!c.TakeProof(recipe) && c.Proven(route, lane) == 0);
+        CHECK(c.Proven(route, lane) == 3 && c.Restore(route, lane, 1) == 3);
+        CHECK(c.Claim(route, lane, 2, 20060));
+        c.State(route, lane, 4, true, 20060);
+        CHECK(c.Restore(route, lane, 4) == 3);
+        c.EndScope(route, lane, 20065);
+        CHECK(!c.TakeProof(recipe) && c.Restore(route, lane, 1) == 1);
+        CHECK(!c.Current(route, lane, c.Decision(route, lane)));
     }},
     {"observed recipes share the coordinator's quiet interval and cancellation", [] {
         Coordinator c;

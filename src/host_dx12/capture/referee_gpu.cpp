@@ -277,6 +277,13 @@ void ledger_sync(unsigned index)
         false);
 }
 
+void discard_jitter_recipes(unsigned index)
+{
+    using na::referee::Control;
+    for (const auto control : {Control::JitterAmount, Control::StillMeshMove, Control::Overlays, Control::CoverageMove})
+        na::referee_ledger::EndScope(control, index);
+}
+
 void publish_jitter(unsigned index)
 {
     if (g.jitter_controls[index].trial.NeedsReference()) g.jitter_active.fetch_or(1u << index, std::memory_order_release);
@@ -922,6 +929,7 @@ void collect_sample()
                     // A result belongs to the scene that supplied its evidence. The classes of draws it had
                     // proved go with the game picture to the next scene, on probation.
                     remember_coverage(index);
+                    discard_jitter_recipes(index);
                     control = {};
                     control.source = g.swapchain;
                     control.scene = scene;
@@ -2033,7 +2041,11 @@ void InvalidatePresentation(const void* swapchain)
     std::lock_guard<std::mutex> lock(g.m);
     if (swapchain && g.kind_screen == swapchain) forget_kind_screen_locked();
     for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
-        if (g.jitter_controls[i].source == swapchain) { g.jitter_controls[i] = {}; publish_jitter(i); }
+        if (g.jitter_controls[i].source == swapchain) {
+            discard_jitter_recipes(i);
+            g.jitter_controls[i] = {};
+            publish_jitter(i);
+        }
         // The swap chain is gone: nothing of it is carried to another one.
         if (i < 2 && g.coverage_carry_source[i] == swapchain) { g.coverage_carry_source[i] = nullptr; g.coverage_carry[i] = {}; }
     }

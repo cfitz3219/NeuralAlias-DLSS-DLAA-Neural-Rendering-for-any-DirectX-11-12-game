@@ -73,8 +73,10 @@ struct TrialPermission {
     bool (*claim)(Control, unsigned) = nullptr;
     Control control = Control::Count;
     unsigned lane = 0;
+    uint64_t (*retained)(Control, unsigned, uint64_t) = nullptr;
 
     bool Begin() const { return !claim || claim(control, lane); }
+    uint64_t Restore(uint64_t fallback) const { return retained ? retained(control, lane, fallback) : fallback; }
 };
 
 class Ledger {

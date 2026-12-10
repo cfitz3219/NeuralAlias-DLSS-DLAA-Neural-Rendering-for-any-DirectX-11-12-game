@@ -235,6 +235,9 @@ public:
             }
             if (!permit.Begin()) { held_back_ = true; return false; } // keep the evidence for the next window
             said_none_ = false;
+            // The retained recipe may only restore classes that still have
+            // a valid proof in this scene. Never revive an invalidated class.
+            kept_before_ = uint32_t(permit.Restore(KeptMask())) & KeptMask();
             trial_ = c;
             coordinated_ = permit.claim != nullptr;
             evidence_.Begin();
@@ -304,6 +307,8 @@ private:
     {
         const unsigned c = unsigned(trial_);
         preferred_ &= ~(1u << c);
+        for (unsigned i = 0; i < kLeftClasses; ++i)
+            if (verdict_[i] == Verdict::Move && !(kept_before_ & (1u << i))) verdict_[i] = Verdict::Unknown;
         verdict_[c] = Verdict::Still;
         // Put back again and again: 5, 10, 20, then 40 minutes. Black is a fault the player sees, so it counts double.
         const unsigned count = put_backs_[c] + (black ? 1u : 0u);
@@ -354,6 +359,7 @@ private:
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
     uint64_t decisions_ = 0;
     uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
+    uint32_t kept_before_ = 0;
     unsigned probation_ = 0;
     unsigned high_ = 0, measured_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{};
