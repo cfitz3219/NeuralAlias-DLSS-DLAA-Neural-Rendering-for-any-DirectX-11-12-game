@@ -88,6 +88,19 @@ bool Enabled();
 void SetAllowSplit(bool on);
 bool AllowSplit();
 
+// A level's folded picture (core/fold_shading.hpp): the game shades in blocks of x by y pixels and one
+// pixel of each block (pick) is the picture DLSS gets. Given a fold, the engine measures that small
+// picture, read from the whole-size copy (the fold's own planes are made later, in the effects list):
+// its grid is then in the small picture's pixels and covers twice the reach on the screen. Measured on
+// the walking capture of 2026-12-10: NVIDIA on the small picture left 1.8 % of the picture unknown
+// where the whole blocky picture left 7 to 34 %.
+struct Fold {
+    uint8_t x = 1, y = 1, pick_x = 0, pick_y = 0;
+    bool On() const { return x > 1 || y > 1; }
+    bool operator==(const Fold& o) const { return x == o.x && y == o.y && pick_x == o.pick_x && pick_y == o.pick_y; }
+    bool operator!=(const Fold& o) const { return !(*this == o); }
+};
+
 struct Source {
     ID3D12Resource* color = nullptr; // the game's scene colour (not MSAA)
     uint32_t subresource = 0;
@@ -102,6 +115,7 @@ struct Source {
     float jitter_px[2] = {0, 0};     // this frame's raster jitter (render pixels)
     uint32_t slot = 0;               // J2 ring slot (descriptor block)
     uint8_t block_x = 1, block_y = 1; // the block the picture was shaded in (a folded level): the encode averages one block
+    Fold fold;                        // set: the engine measures the level's small picture instead (block_x/y then unused)
 };
 
 struct Ticket {
@@ -124,7 +138,7 @@ struct Ticket {
 // size, as a level that draws the world small brings, needs the set made again). True: Prepare will
 // build nothing on the caller's thread (ready, or it cannot be had and Prepare says why). False: it
 // is being made; do not call Prepare for this frame (the AMD search measures meanwhile) and ask again.
-bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format);
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold = {});
 
 // Between-lists route, under J2's lock, before J2 records its own list. Never waits.
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src);
@@ -148,7 +162,7 @@ bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* de
 // Whether the engine can measure a picture of this size and format now: switched on, offered by
 // this machine's driver, not switched off after a failure, and its working set for this size is
 // made. Asked after Warm said the set is ready, so a caller can leave the AMD search out.
-bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format);
+bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold = {});
 
 struct GridView { ID3D12Resource* grid = nullptr; uint32_t block = 0; float scale = 1.f; };
 bool TakeGrid(Ticket& t, GridView* out);

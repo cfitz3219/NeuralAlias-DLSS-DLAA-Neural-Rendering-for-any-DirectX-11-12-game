@@ -198,7 +198,7 @@ constexpr uint64_t kFoldView = kNativeView + 0x10; // + level
 enum GpuStage : uint32_t { kGpuStart, kGpuMotion, kGpuFold, kGpuDlss, kGpuEnd, kGpuMarks };
 std::atomic<float> gpu_last[4]{}, gpu_avg[4]{};
 std::atomic<uint64_t> gpu_samples{0};
-std::atomic<uint64_t> folded_flow_frames{0}, sampled_frames{0}; // frames measured on the folded picture; frames whose motion was sampled
+std::atomic<uint64_t> folded_flow_frames{0}, folded_nvidia_frames{0}, sampled_frames{0}; // frames measured on the folded picture; frames whose motion was sampled
 
 // Turns a level's shading rate on or off for the frames after `frame` (the provider applies it from
 // its next frame start).
@@ -1100,6 +1100,28 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);
             fold_frame.raster_jitter[0] = fold_frame.jitter[0]; fold_frame.raster_jitter[1] = fold_frame.jitter[1];
             fold_in.jitter_current_px[0] = fold_frame.jitter[0]; fold_in.jitter_current_px[1] = fold_frame.jitter[1];
+            // VARIANT: flow/nvidia-on-the-small-picture
+            // NVIDIA's engine measures the level's small picture (read from the whole picture's copy: the planes
+            // above are made later, on the effects list). Only while the level is drawn in these blocks; until its
+            // engine has a pair at this size (the first frames after a change of mode) the AMD search measures.
+            if (!fsr && j2::flow::Enabled() && ff.block_x == fold_blk.x && ff.block_y == fold_blk.y && ff.raster_confirmed) {
+                const j2::flow::Fold nf{static_cast<uint8_t>(fold_blk.x), static_cast<uint8_t>(fold_blk.y),
+                                        static_cast<uint8_t>(fold_pick.x), static_cast<uint8_t>(fold_pick.y)};
+                if (j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format, nf)) {
+                    j2::flow::Source fs;
+                    fs.color = slot.color.Effects(); fs.subresource = 0; fs.state = static_cast<uint32_t>(kCommon); // this frame's list has not run yet
+                    fs.format = ci.format; fs.width = ci.width; fs.height = ci.height;
+                    fs.frame = ff.frame; fs.previous_frame = ff.previous; fs.generation = ff.generation; fs.reset = ff.reset;
+                    fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
+                    fs.fold = nf;
+                    nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
+                    j2::flow::GridView nv;
+                    if (folded_flow && nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv)) {
+                        fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
+                        folded_nvidia_frames.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
             j2::compute_flow::Tier3 fold_tier;
             auto fold_ticket = j2::compute_flow::Record(list, s.queue.Get(), fp.color.Get(), fp.depth.Get(), fold_in, fold_frame, fold_tier);
             Barrier(list, fp.color.Get(), kRead, kWrite);
@@ -1117,6 +1139,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (!folded_flow && ff.raster_confirmed) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                nvidia_flow.ticket.valid ? "NVIDIA's engine is measuring the level's small picture" :
                 (!levels_nvidia && (ff.block_x != 1 || ff.block_y != 1)) ? "the picture is shaded in blocks: a level is measured by the AMD search" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
@@ -2159,13 +2182,14 @@ int FormatStatus(char* out, size_t capacity)
     if (n > 0 && static_cast<size_t>(n) + 200 < capacity) {
         const auto cs = native11::GetCoarseShadingStats();
         const int more = std::snprintf(out + n, capacity - static_cast<size_t>(n),
-            " gpu_ms{motion=%.2f/%.2f fold=%.2f/%.2f dlss=%.2f/%.2f list=%.2f/%.2f samples=%llu} fold11{shown=%s asked=%s coarse_rate=%u coarse_draws=%llu coarse_frames=%llu before_lists=%llu failures=%llu sampled_motion=%llu folded_flow=%llu}",
+            " gpu_ms{motion=%.2f/%.2f fold=%.2f/%.2f dlss=%.2f/%.2f list=%.2f/%.2f samples=%llu} fold11{shown=%s asked=%s coarse_rate=%u coarse_draws=%llu coarse_frames=%llu before_lists=%llu failures=%llu sampled_motion=%llu folded_flow=%llu folded_nvidia=%llu}",
             gpu_last[0].load(), gpu_avg[0].load(), gpu_last[1].load(), gpu_avg[1].load(), gpu_last[2].load(), gpu_avg[2].load(),
             gpu_last[3].load(), gpu_avg[3].load(), static_cast<unsigned long long>(gpu_samples.load()),
             na::fold::Name(na::fold::ModeFrom(g_fold_status.shown.load())), na::fold::Name(na::fold::ModeFrom(g_fold_status.asked.load())),
             cs.rate, static_cast<unsigned long long>(cs.draws), static_cast<unsigned long long>(cs.frames),
             static_cast<unsigned long long>(cs.before_lists), static_cast<unsigned long long>(cs.failures),
-            static_cast<unsigned long long>(sampled_frames.load()), static_cast<unsigned long long>(folded_flow_frames.load()));
+            static_cast<unsigned long long>(sampled_frames.load()), static_cast<unsigned long long>(folded_flow_frames.load()),
+            static_cast<unsigned long long>(folded_nvidia_frames.load()));
         if (more > 0) n += more;
     }
     // The handoff cost to the 64-bit companion, as numbers, on the same line the results read.

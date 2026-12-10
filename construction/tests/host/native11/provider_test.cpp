@@ -4145,8 +4145,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // is the setting's matter (flow_nvidia_on_levels): off, the AMD search on the folded picture
         // measures it, which keeps that path proven on every card; "-nvidia" asks for the kept variant.
         const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
+        // "-nvidia": NVIDIA's engine measures the level's small picture (flow/nvidia-on-the-small-picture).
         if (fold_nvidia) na::j2::flow::SetEnabled(true);
-        st.flow_nvidia_on_levels.store(fold_nvidia ? 1u : 0u);
+        st.flow_nvidia_on_levels.store(0u);
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;
         int switched_at = -1;
@@ -4319,9 +4320,14 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             if (fold_nvidia) std::printf("  NVIDIA flow on a level: available=%u latched=%u pairs=%llu taken=%llu engine_failed=%llu watchdog=%llu | measured pairs from NVIDIA=%llu | folded_flow=%llu | \"%s\"\n",
                                          nf.available, nf.latched, (unsigned long long)nf.pairs, (unsigned long long)nf.taken, (unsigned long long)nf.engine_failed,
                                          (unsigned long long)nf.watchdog_trips, (unsigned long long)nvidia_pairs, ff ? std::strtoull(ff + 12, nullptr, 10) : 0ull, nf.reason);
+            const char* fnv = f11 ? std::strstr(f11, "folded_nvidia=") : nullptr;
+            const unsigned long long folded_nvidia = fnv ? std::strtoull(fnv + 14, nullptr, 10) : 0ull;
+            if (fold_nvidia) std::printf("  level pairs measured by NVIDIA's engine on the small picture: %llu, by the search on the folded picture in all: %llu\n",
+                                         folded_nvidia, ff ? std::strtoull(ff + 12, nullptr, 10) : 0ull);
             if (fold_nvidia && nf.available) {
                 expect(!nf.latched && !nf.engine_failed && !nf.watchdog_trips, "NVIDIA's flow engine ran on the level without a failure or a watchdog stop");
                 expect(nvidia_pairs >= 30, "NVIDIA's vectors fed the level's motion measurement on at least 30 pairs");
+                expect(folded_nvidia >= 30, "NVIDIA's engine measured the level's small picture on at least 30 pairs");
             } else {
                 if (fold_nvidia) std::printf("NOTE: NVIDIA's optical flow engine is not available here; the AMD search on the folded picture measured.\n");
                 expect(ff && std::strtoull(ff + 12, nullptr, 10) >= 30, "with no camera the motion search runs on the folded picture");

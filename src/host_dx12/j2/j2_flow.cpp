@@ -103,7 +103,12 @@ float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * 
 [numthreads(8, 8, 1)]
 void encode(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ew || id.y >= eh) return;
-    float2 q = (float2(id.xy) + 0.5) * float2(w, h) / float2(ew, eh);
+    // pad2: a level's fold (x | y << 8 | pick x << 16 | pick y << 24). The engine's picture is then the
+    // level's small picture: texel id covers small-picture position qs, whose kept pixel is at
+    // qs * block + pick in the whole picture (block-shaded: the block's pixels share its colour).
+    const uint fx = max(pad2 & 255u, 1u), fy = max((pad2 >> 8) & 255u, 1u);
+    float2 q = (float2(id.xy) + 0.5) * float2((w + fx - 1) / fx, (h + fy - 1) / fy) / float2(ew, eh);
+    if (fx > 1 || fy > 1) q = (q - 0.5) * float2(fx, fy) + float2((pad2 >> 16) & 255u, (pad2 >> 24) & 255u) + 0.5;
     float2 uv = (q + float2(jitter_x, jitter_y)) / float2(w, h);
     float3 c = t_color.SampleLevel(s_lin, uv, 0).rgb;
     // pad1 carries the block the picture was shaded in (x | y << 8). A block-shaded picture is
@@ -335,7 +340,9 @@ struct State {
     // Size-dependent set (epoch).
     uint32_t epoch = 0;
     bool built = false;
-    uint32_t w = 0, h = 0, ew = 0, eh = 0, grid_n = 4, perf = 5, ds = 2;
+    uint32_t w = 0, h = 0, ew = 0, eh = 0, grid_n = 4, perf = 5, ds = 2; // w, h: the measured picture (a level's small one when folded)
+    uint32_t cw = 0, ch = 0;         // the whole picture copied in (w, h unless folded)
+    Fold fold;                       // the level this set measures (none: the whole picture)
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> color_copy;                          // COPY_DEST at rest
     ComPtr<ID3D12Resource> raw, expand_valid, residual, valid, mask; // NON_PIXEL_SHADER_RESOURCE at rest
@@ -619,8 +626,10 @@ void release_set()
     ++g.epoch;
 }
 
-bool build_set(uint32_t w, uint32_t h, DXGI_FORMAT f)
+bool build_set(uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold)
 {
+    // The measured picture: a level's small one when folded, else the whole one.
+    const uint32_t w = (cw + fold.x - 1) / fold.x, h = (ch + fold.y - 1) / fold.y;
     const na::settings::Settings& st = na::settings::Get();
     uint32_t grid = st.motion_grid.load(), perf = st.motion_perf.load(), ds = st.motion_downscale.load();
     if (grid != 1 && grid != 2 && grid != 4) grid = 4;
@@ -638,7 +647,7 @@ bool build_set(uint32_t w, uint32_t h, DXGI_FORMAT f)
         }
     }
     g.built = true;
-    bool ok = texture(w, h, f, false, D3D12_RESOURCE_STATE_COPY_DEST, g.color_copy) &&
+    bool ok = texture(cw, ch, f, false, D3D12_RESOURCE_STATE_COPY_DEST, g.color_copy) &&
               texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, g.raw) &&
               texture(w, h, DXGI_FORMAT_R32_FLOAT, true, NPSR, g.expand_valid) &&
               texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, NPSR, g.residual) &&
@@ -682,7 +691,7 @@ bool build_set(uint32_t w, uint32_t h, DXGI_FORMAT f)
         return false;
     }
     if (!cost) for (Grid& gr : g.grids) if (gr.cost_handle) { g.engine->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
-    g.w = w; g.h = h; g.ew = ew; g.eh = eh; g.grid_n = grid; g.perf = perf; g.ds = ds; g.format = f;
+    g.w = w; g.h = h; g.cw = cw; g.ch = ch; g.fold = fold; g.ew = ew; g.eh = eh; g.grid_n = grid; g.perf = perf; g.ds = ds; g.format = f;
     g.stats.cost = cost && g.engine->CostEnabled() ? 1u : 0u;
     g.stats.width = w; g.stats.height = h; g.stats.engine_w = ew; g.stats.engine_h = eh;
     g.stats.grid = grid; g.stats.perf = perf; g.stats.downscale = ds;
@@ -820,15 +829,15 @@ bool AllowSplit() { return g.allow_split.load(); }
 
 namespace {
 std::atomic<bool> g_warming{false};
-bool set_differs(uint32_t w, uint32_t h, DXGI_FORMAT f)
+bool set_differs(uint32_t w, uint32_t h, DXGI_FORMAT f, Fold fold)
 {
     const na::settings::Settings& st = na::settings::Get();
-    return !g.built || g.w != w || g.h != h || g.format != f ||
+    return !g.built || g.cw != w || g.ch != h || g.format != f || g.fold != fold ||
            g.grid_n != st.motion_grid.load() || g.perf != st.motion_perf.load() || g.ds != st.motion_downscale.load();
 }
 } // namespace
 
-bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format)
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
     if (!g.enabled.load() || !device || !queue || !width || !height) return true;
     if (g_warming.load(std::memory_order_acquire)) return false;
@@ -836,30 +845,31 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
         std::lock_guard<std::mutex> lock(g.m);
         if (g.latched || (g.available_known && !g.available)) return true; // Prepare says why
         if (g.device && (g.device.Get() != device || g.queue.Get() != queue)) return true;
-        if (!set_differs(width, height, format)) return true;
+        if (!set_differs(width, height, format, fold)) return true;
     }
     if (g_warming.exchange(true, std::memory_order_acq_rel)) return false;
     Microsoft::WRL::ComPtr<ID3D12Device> dev = device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> q = queue;
-    std::thread([dev, q, width, height, format] {
+    std::thread([dev, q, width, height, format, fold] {
         const ULONGLONG began = GetTickCount64();
         const char* did = "nothing";
         {
             std::lock_guard<std::mutex> lock(g.m);
             read_back();
-            if (!g.latched && ensure_engine(dev.Get(), q.Get()) && set_differs(width, height, format)) {
+            if (!g.latched && ensure_engine(dev.Get(), q.Get()) && set_differs(width, height, format, fold)) {
                 // The old set goes only once every use of it retired; until then this is asked again.
                 if (g.built && !set_idle()) did = "waited for the old working set to retire";
                 else {
                     if (g.built) release_set();
-                    did = build_set(width, height, format) ? "made" : "FAILED to make";
+                    did = build_set(width, height, format, fold) ? "made" : "FAILED to make";
                 }
             }
         }
         static std::atomic<uint32_t> waits{0}; // a set still in use is asked for again each frame: said once
         const bool waited = did[0] == 'w';
         if (!waited || waits.fetch_add(1, std::memory_order_relaxed) == 0)
-            na::eventlog::Emit("first_setup", "NVIDIA optical flow working set %ux%u: %s beside the game in %llu ms", width, height, did,
+            na::eventlog::Emit("first_setup", "NVIDIA optical flow working set %ux%u%s: %s beside the game in %llu ms", width, height,
+                               fold.On() ? " (measuring a level's small picture)" : "", did,
                                static_cast<unsigned long long>(GetTickCount64() - began));
         if (!waited) waits.store(0, std::memory_order_relaxed);
         g_warming.store(false, std::memory_order_release);
@@ -867,11 +877,11 @@ bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint3
     return false;
 }
 
-bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format)
+bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold)
 {
     if (!g.enabled.load() || g_warming.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(g.m);
-    return g.available_known && g.available && !g.latched && g.built && !set_differs(width, height, format);
+    return g.available_known && g.available && !g.latched && g.built && !set_differs(width, height, format, fold);
 }
 
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src)
@@ -892,12 +902,12 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     }
     // Size, format or settings change: rebuild once every use of the old set retired.
     const na::settings::Settings& st = na::settings::Get();
-    const bool changed = !g.built || g.w != src.width || g.h != src.height || g.format != src.format ||
+    const bool changed = !g.built || g.cw != src.width || g.ch != src.height || g.format != src.format || g.fold != src.fold ||
                          g.grid_n != st.motion_grid.load() || g.perf != st.motion_perf.load() || g.ds != st.motion_downscale.load();
     if (changed) {
         if (g.built && !set_idle()) { ++g.stats.skipped_resize; set_reason("Moving-object motion is restarting for a new picture size."); return t; }
         if (g.built) release_set();
-        if (!build_set(src.width, src.height, src.format)) { g.stats.active = 0; return t; }
+        if (!build_set(src.width, src.height, src.format, src.fold)) { g.stats.active = 0; return t; }
     }
     if (g.reg->GetCompletedValue() < g.reg_value) {
         if (GetTickCount64() - g.reg_started > (std::max)(2000u, g.watchdog_ms.load())) {
@@ -996,7 +1006,9 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     c.mode = is_float(src.format) ? 1u : 0u;
     c.jitter_x = src.jitter_px[0]; // stabilised encode: sample at q + this frame's jitter
     c.jitter_y = src.jitter_px[1];
-    c.pad1 = (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
+    c.pad1 = src.fold.On() ? (1u | (1u << 8)) // the small picture: one kept pixel a block, nothing to average
+                           : (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
+    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8) | (uint32_t(src.fold.pick_x) << 16) | (uint32_t(src.fold.pick_y) << 24);
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());
@@ -1063,6 +1075,7 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     if (!l || !t.valid || !t.pair || !depth32 || !out) return false;
     std::lock_guard<std::mutex> lock(g.m);
     if (t.epoch != g.epoch || !g.built) return false;
+    if (g.fold.On()) return false; // a level's small picture: its vectors are read through TakeGrid only (fusion is whole-picture)
     Grid& gr = g.grids[t.grid];
     Image& cur = g.img[t.cur];
     Image& prev = g.img[t.prev];
