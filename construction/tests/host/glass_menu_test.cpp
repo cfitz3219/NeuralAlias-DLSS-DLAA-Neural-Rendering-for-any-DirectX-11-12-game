@@ -215,6 +215,52 @@ int main(int argc, char** argv)
         return true;
     };
     const auto settle = [&] { for (int i = 0; i < 90; ++i) frame(in, i == 89); };
+    // Exercise the same density rule as the live overlay. Revealing the comparison controls or
+    // changing to the longer close captions must not move the strip or push More out of it.
+    const auto original = g_snapshot;
+    for (const auto size : {Rml::Vector2i{1280, 720}, Rml::Vector2i{1920, 1080}, Rml::Vector2i{3440, 1440}, Rml::Vector2i{3840, 2160}}) {
+        const float width = float(size.x), height = float(size.y);
+        const float scale = na::glass::FitScale((std::min)(height, 1440.0f) / 1080.0f, width);
+        g_snapshot.nr_offered = true;
+        g_snapshot.loupe_available = g_snapshot.loupe_open = g_snapshot.loupe_split = false;
+        const auto layout = [&] {
+            for (int n = 0; n < 3; ++n) {
+                na::glass::AdvanceClockForTests(0.5);
+                na::glass::Update(in, g_snapshot, actions, width, height, scale);
+            }
+        };
+        layout();
+        auto* bar = document->GetElementById("bar");
+        auto* loupe = document->GetElementById("loupe-toggle");
+        auto* split = document->GetElementById("split-toggle");
+        auto* more = document->GetElementById("more-settings");
+        REQUIRE(bar && loupe && split && more);
+        const float left = bar->GetAbsoluteLeft(), right = left + bar->GetOffsetWidth();
+        CHECK(left > width * 0.1f && std::abs(left + right - width) < 2.0f);
+        CHECK(loupe->IsClassSet("away") && split->IsClassSet("away"));
+        for (int state = 0; state < 3; ++state) {
+            g_snapshot.loupe_available = true;
+            g_snapshot.loupe_open = g_snapshot.loupe_ready = state != 0;
+            g_snapshot.loupe_split = state == 2;
+            g_snapshot.status = state == 2 ? na::glass::PictureStatus::FailedToStart : na::glass::PictureStatus::Upscaled;
+            layout();
+            CHECK(!loupe->IsClassSet("away") && !split->IsClassSet("away"));
+            CHECK(std::abs(bar->GetAbsoluteLeft() - left) < 2.0f);
+            CHECK(loupe->GetAbsoluteLeft() + loupe->GetOffsetWidth() <= split->GetAbsoluteLeft());
+            CHECK(split->GetAbsoluteLeft() + split->GetOffsetWidth() <= more->GetAbsoluteLeft());
+            CHECK(more->GetAbsoluteLeft() + more->GetOffsetWidth() < right);
+            for (auto* control : {loupe, split, more}) {
+                const Rml::Vector2f center{control->GetAbsoluteLeft() + control->GetOffsetWidth() * 0.5f,
+                                          control->GetAbsoluteTop() + control->GetOffsetHeight() * 0.5f};
+                auto* hit = Rml::GetContext("glass")->GetElementAtPoint(center);
+                while (hit && hit != control) hit = hit->GetParentNode();
+                CHECK(hit == control);
+            }
+        }
+    }
+    g_snapshot = original;
+    settle();
+
     CHECK(g_snapshot.sharpness == 49 && g_snapshot.color_contrast);
     REQUIRE(click_element("more-settings")); settle();
     REQUIRE(click_element("color-contrast")); settle();

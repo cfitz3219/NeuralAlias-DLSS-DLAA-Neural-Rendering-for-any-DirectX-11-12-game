@@ -133,13 +133,13 @@ int main(int argc, char** argv)
         Rml::LoadFontFace(repo + "/" + face[0], "Poise", Rml::Style::FontStyle::Normal, static_cast<Rml::Style::FontWeight>(std::atoi(face[1])));
     const bool wordmark = Rml::LoadFontFace(repo + "/assets/fonts/sharpening/NeuralAliasSharpening.ttf", "NeuralAliasSharpening", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal);
     Rml::Context* context = Rml::CreateContext("menu", {w, h});
-    context->SetDensityIndependentPixelRatio(static_cast<float>(h < 1440 ? h : 1440) / 1080.0f);
+    context->SetDensityIndependentPixelRatio(na::glass::FitScale(static_cast<float>(h < 1440 ? h : 1440) / 1080.0f, float(w)));
     if (Rml::ElementDocument* backdrop = context->LoadDocumentFromMemory(kBackdrop)) backdrop->Show();
 
     na::glass::Snapshot snap;
     snap.game = "Preview";
     snap.status = na::glass::PictureStatus::Upscaled;
-    snap.levels = {{"DLAA", true}, {"Quality", true}, {"Balanced", true}, {"Performance", true}};
+    snap.levels = {{"DLAA", true}, {"Quality", true}, {"Performance", true}};
     snap.level = 1;
     snap.fg_offered = snap.fg_can = true;
     snap.fg_count = 1;
@@ -156,6 +156,15 @@ int main(int argc, char** argv)
     snap.lod_word = "Applied";
     static na::glass::Snapshot* g_snap = &snap;
     na::glass::Actions actions;
+    actions.loupe = [](int action) {
+        if (action != 0 && action != 3) return;
+        const bool split = action == 3;
+        g_snap->loupe_open = !g_snap->loupe_open || g_snap->loupe_split != split;
+        g_snap->loupe_split = split && g_snap->loupe_open;
+        g_snap->loupe_note = g_snap->loupe_open ? "Comparison preview" : "";
+        g_snap->loupe_ready = g_snap->loupe_open;
+    };
+    actions.set_color_contrast = [](bool on) { g_snap->color_contrast = on; };
     actions.set_sharpness = [](int v) { g_snap->sharpness = v; };
     actions.set_nr_style = [](int v) { g_snap->nr_style = v; };
     actions.set_nr_strength = [](int v) { g_snap->nr_strength = v; };
@@ -172,10 +181,10 @@ int main(int argc, char** argv)
         std::fprintf(stderr, "action: upscaler %d\n", family);
         const bool fsr = family == 1;
         g_snap->upscaler = family;
-        g_snap->levels[0].name = fsr ? "Native AA" : "DLAA";
+        g_snap->levels[0].name = fsr ? "FSR Native AA" : "DLAA";
         g_snap->nr_offered = !fsr;
         if (fsr && g_snap->fg_count > 1) g_snap->fg_count = 1;
-        g_snap->word = g_snap->level == 0 ? (fsr ? "FSR Native AA" : "DLAA") : "Upscaled";
+        g_snap->status = g_snap->level == 0 ? na::glass::PictureStatus::Quiet : na::glass::PictureStatus::Upscaled;
         for (auto& r : g_snap->debug_diagnose) if (r.id == 4) r.label = fsr ? "Show what FSR is given" : "Show what DLAA is given";
     };
     actions.debug = [](int id) { std::fprintf(stderr, "action: debug %d\n", id); };
@@ -211,6 +220,7 @@ int main(int argc, char** argv)
     std::string step;
     while (std::getline(steps, step, ',')) {
         if (step == "open") { view.Opened(); frame(); }
+        else if (step == "tools") snap.loupe_available = !snap.loupe_available;
         else if (step == "more") view.SetMoreOpen(!view.MoreOpen());
         else if (step == "fg") snap.fg_count = (snap.fg_count + 1) % 3;
         else if (step == "fsr_installed") snap.fsr_offered = true;   // AMD's files are beside NeuralAlias
@@ -235,7 +245,6 @@ int main(int argc, char** argv)
         }
         else if (step == "fold") {
             snap.status = na::glass::PictureStatus::UpscaledShaders;
-            snap.levels[2].offered = false;
         }
         else if (step.rfind("hover=", 0) == 0) { // hover=<x>:<y>
             context->ProcessMouseMove(std::atoi(step.c_str() + 6), std::atoi(step.c_str() + step.find(':') + 1), 0);

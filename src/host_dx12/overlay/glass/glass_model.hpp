@@ -8,12 +8,11 @@
 
 namespace na::glass {
 
-// The strip with every control on it is 82em wide (menu.rml, #bar), and it may take 88% of the
-// screen's width. One em is 24.86 pixels at scale 1. Where that does not fit (16:9 screens), the
-// whole menu is drawn that much smaller instead of its buttons squeezing into each other.
+// Keep text at the user's scale until the widest supported row (the native route with five
+// modes and both comparison tools) needs the available width. Shorter rows fit their content.
 inline float FitScale(float scale, float screen_width)
 {
-    const float room = 0.88f * screen_width, need = 82.0f * 24.86f * scale;
+    const float room = 0.88f * screen_width, need = 82.0f * 25.0f * scale;
     return room < need && need > 0 ? scale * room / need : scale;
 }
 
