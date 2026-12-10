@@ -1,4 +1,5 @@
 #pragma once
+#include "core/referee_ledger.hpp"
 
 #include "core/referee_trial.hpp"
 
@@ -89,8 +90,10 @@ public:
         if (++move_pairs_ <= kMoveSettle) return false;
         move_black_sum_ += black_cells;
         ++move_black_n_;
-        if (black_is_normal || move_black_n_ < kMoveSettle * 2) return false;
+        if (move_black_n_ < kMoveSettle * 2) return false;
+        if (black_is_normal) { move_verified_ = true; return false; }
         if (float(move_black_sum_) / float(move_black_n_) < move_baseline_ + float(kMoveBlackCells)) {
+            move_verified_ = true;
             if (move_black_n_ >= 64) { move_black_sum_ = 0; move_black_n_ = 0; } // keeps judging on recent pairs
             return false;
         }
@@ -101,9 +104,21 @@ public:
         deadline_ = now + 30000;
         return true;
     }
+    void CancelTrial(uint64_t now)
+    {
+        if (phase_ == Phase::Confirm || phase_ == Phase::Reduce || phase_ == Phase::Recheck)
+            Reject(now, "the decision expired before the comparison returned");
+    }
+    void CancelMove()
+    {
+        if (!MoveOnTrial()) return;
+        move_unjittered_ = false;
+        move_judging_ = false;
+        reason_ = "the comparison expired: put the still meshes back";
+    }
     bool MoveRuledOut() const { return move_ruled_out_; }
     // The move is still being judged against the black it could cause.
-    bool MoveOnTrial() const { return move_unjittered_ && move_black_n_ < kMoveSettle * 2; }
+    bool MoveOnTrial() const { return move_unjittered_ && !move_verified_; }
     // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
     // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
     void Allow(bool may_begin) { may_begin_ = may_begin; }
@@ -121,7 +136,7 @@ public:
         else if (phase_ == Phase::Cooldown && now >= deadline_) phase_ = Phase::Observe;
     }
     void Bypassed(uint64_t) {}
-    void Observe(const Measurement& m, uint8_t amount, uint64_t now)
+    void Observe(const Measurement& m, uint8_t amount, uint64_t now, TrialPermission permit = {}, TrialPermission move_permit = {})
     {
         held_back_ = false;
         if (amount != Amount() || !std::isfinite(m.detail) || !std::isfinite(m.shift) || phase_ == Phase::Cooldown) return;
@@ -131,7 +146,7 @@ public:
             if (m.field && std::count_if(m.controls.detail.begin(), m.controls.detail.end(),
                     [](float detail) { return detail >= .02f; }) < 3) return;
             if (rejected_view_ && SameJitterPicture(reference_.image, m.image)) return;
-            if (!may_begin_) { held_back_ = true; return; }
+            if (!may_begin_ || !permit.Begin()) { held_back_ = true; return; }
             rejected_view_ = false;
             reference_ = m;
             candidate_ = 0;
@@ -145,7 +160,9 @@ public:
             // Edges that vibrate while scene meshes were drawn off the jitter are those meshes: they take the
             // frame's sample first. Otherwise the coverage trial tries the classes of draws left still.
             if (unjittered_meshes_ && !move_ruled_out_) {
+                if (!move_permit.Begin()) return;
                 move_unjittered_ = true;
+                move_verified_ = false;
                 Reject(now, "the vibrating edges belong to scene meshes drawn off the jitter: those meshes take the frame's sample first (strength unchanged)");
                 return;
             }
@@ -191,7 +208,7 @@ private:
     // The move's check (NoteBlack): the same marks as the dropout judge's own take-back.
     static constexpr unsigned kMoveSettle = 4;     // pairs before the move is in the picture
     static constexpr unsigned kMoveBlackCells = 3; // lasting black cells, on average, above the usual amount
-    bool move_judging_ = false, move_ruled_out_ = false;
+    bool move_judging_ = false, move_ruled_out_ = false, move_verified_ = false;
     float watch_black_ = 0, move_baseline_ = 0;
     unsigned move_pairs_ = 0, move_black_n_ = 0;
     uint64_t move_black_sum_ = 0;

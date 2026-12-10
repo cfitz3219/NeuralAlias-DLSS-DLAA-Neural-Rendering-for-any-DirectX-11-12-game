@@ -16,6 +16,41 @@ using Answer = Coordinator::Answer;
 } // namespace
 
 int main() { return test::run({
+    {"a result carries its decision through a take-back and retry", [] {
+        Coordinator c;
+        const auto old = c.Claim(Control::Overlays, 1, 3, 1000);
+        c.State(Control::Overlays, 1, 1, true, 1000);
+        CHECK(old && c.Accept(Control::Overlays, 1, old, 1100));
+        c.State(Control::Overlays, 1, 1, false, 1200);
+        const auto next = c.Claim(Control::Overlays, 1, 3, 13000);
+        c.State(Control::Overlays, 1, 0, true, 13000);
+        CHECK(next && next != old && c.Current(Control::Overlays, 1, next));
+        CHECK(!c.Accept(Control::Overlays, 1, old, 13001));
+        CHECK(c.Of(Control::Overlays, 1).stale == 1);
+    }},
+    {"a holder past its deadline leaves the floor and its result is stale", [] {
+        Coordinator c;
+        const auto old = c.Claim(Control::WorldRoute, 0, 2, 100);
+        c.State(Control::WorldRoute, 0, 0, true, 100);
+        CHECK(!c.Claim(Control::JitterAmount, 1, 1, 60099));
+        CHECK(c.Claim(Control::JitterAmount, 1, 1, 60100));
+        CHECK(!c.Accept(Control::WorldRoute, 0, old, 60100));
+        CHECK(c.Of(Control::WorldRoute, 0).overran == 1);
+    }},
+    {"the floor goes to the higher class among waiting controls", [] {
+        Coordinator c;
+        c.Want(Control::CoverageMove, 0, 1, 100);
+        c.Want(Control::Overlays, 1, 3, 100);
+        CHECK(!c.Free(Control::CoverageMove, 0, 100));
+        CHECK(c.Free(Control::Overlays, 1, 100));
+    }},
+    {"time eligible to act can outweigh a higher fresh class", [] {
+        Coordinator c;
+        c.Want(Control::CoverageMove, 0, 1, 1000);
+        c.Want(Control::WorldRoute, 1, 2, 62000);
+        CHECK(!c.Free(Control::WorldRoute, 1, 62000));
+        CHECK(c.Free(Control::CoverageMove, 0, 62000));
+    }},
     {"with nothing running, anyone may begin; while one experiments, nobody else may", [] {
         Coordinator c;
         CHECK(c.Free(Control::StillMeshMove, 0, 1000));

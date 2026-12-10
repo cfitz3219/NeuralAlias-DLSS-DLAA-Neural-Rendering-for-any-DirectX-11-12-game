@@ -1,4 +1,5 @@
 #pragma once
+#include "core/referee_ledger.hpp"
 
 #include <array>
 #include <cmath>
@@ -90,6 +91,10 @@ public:
     void Allow(bool may_begin) { may_begin_ = may_begin; }
     bool HeldBack() const { return held_back_; }
     const char* Why() const { return why_; }
+    void CancelTrial()
+    {
+        if (phase_ == Phase::Trial) Set(Phase::Watch, "the comparison expired: put the still meshes back");
+    }
     unsigned Onsets() const { return gone_; }
     unsigned Returns() const { return back_; }
     unsigned Challenges() const { return challenges_; }
@@ -110,7 +115,7 @@ public:
     // One same-scene pair. `before` and `now` are the raster samples of its two frames in pixels.
     // same_picture: the view did not change between them (a cut or a fade is not a dropout).
     // Returns true when the phase changed (the caller logs it and republishes the policy).
-    bool Observe(const DropoutPair& pair, Sample before, Sample now, bool same_picture)
+    bool Observe(const DropoutPair& pair, Sample before, Sample now, bool same_picture, TrialPermission permit = {})
     {
         ++pairs_;
         held_back_ = false;
@@ -122,7 +127,7 @@ public:
             Forget();
             if (event) Note(pair, before, now);
             if (same_picture) { watch_black_ = watch_black_ * .9f + .1f * float(pair.black); }
-            if (gone_ >= 3 && back_ >= 2 && !may_begin_) held_back_ = true;
+            if (gone_ >= 3 && back_ >= 2 && (!may_begin_ || !permit.Begin())) held_back_ = true;
             else if (gone_ >= 3 && back_ >= 2) {
                 trial_started_ = pairs_;
                 trial_pairs_ = trial_events_ = challenges_ = 0;
@@ -245,6 +250,10 @@ public:
     bool OverlaysOn() const { return phase_ == Phase::On || phase_ == Phase::RuledOut; }
     // The dropout watch looks only while this one is not trying its own answer.
     bool Busy() const { return phase_ == Phase::TrialOff; }
+    void CancelTrial()
+    {
+        if (Busy()) Set(Phase::On, "the comparison expired: put the overlays back");
+    }
     // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
     // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
     void Allow(bool may_begin) { may_begin_ = may_begin; }
@@ -257,7 +266,7 @@ public:
     }
     // One same-scene pair; `overlays_moved`: overlay meshes took the sample on these frames.
     // Returns true when the phase changed (the caller logs it and republishes the policy).
-    bool Observe(const DropoutPair& pair, bool same_picture, bool overlays_moved)
+    bool Observe(const DropoutPair& pair, bool same_picture, bool overlays_moved, TrialPermission permit = {})
     {
         ++pairs_;
         held_back_ = false;
@@ -274,8 +283,8 @@ public:
             // Persistent black while overlays are moved: an exact reader displaced off its layer can stay black on
             // every sample, so no onset or return ever shows (2026-11-26). Tried once a scene, briefly.
             if (same_picture && overlays_moved) { black_sum_ += pair.black; ++black_n_; }
-            if (!may_begin_) {
-                held_back_ = (gone_ >= 3 && back_ >= 2) || ByBlackNow();
+            if (((gone_ >= 3 && back_ >= 2) || ByBlackNow()) && (!may_begin_ || !permit.Begin())) {
+                held_back_ = true;
             } else if (gone_ >= 3 && back_ >= 2) {
                 trial_pairs_ = trial_events_ = 0;
                 trial_black_sum_ = trial_black_n_ = 0;

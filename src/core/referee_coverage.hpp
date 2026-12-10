@@ -1,4 +1,5 @@
 #pragma once
+#include "core/referee_ledger.hpp"
 
 // VARIANT: referee/coverage-trial (coordinator 2026-11-27)
 // The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, when its own
@@ -154,6 +155,10 @@ public:
     bool HeldBack() const { return held_back_; }
     // Hints from earlier launches (core/referee_memory.hpp): classes that only did harm are tried after the rest.
     void SetAvoided(uint32_t mask) { avoided_ = mask; }
+    bool CancelTrial(uint64_t now_ms)
+    {
+        return trial_ >= 0 && TakeBack(now_ms, CoverageWindow{}, "the comparison expired", false);
+    }
     const char* Why() const { return why_; }
     float Baseline() const { return base_share_; }
     float Measured() const { return measured_; }
@@ -164,7 +169,7 @@ public:
     uint64_t Decisions() const { return decisions_; }
 
     // One Referee window. Returns true when the phase or the moved classes changed (the caller logs and publishes).
-    bool Observe(const CoverageWindow& w, uint64_t now_ms)
+    bool Observe(const CoverageWindow& w, uint64_t now_ms, TrialPermission permit = {})
     {
         held_back_ = false;
         for (unsigned c = 0; c < kLeftClasses; ++c)
@@ -206,7 +211,8 @@ public:
             black_cells_sum_ += w.black_cells;
             black_fl_sum_ += w.black_flashes;
             if (high_ < kHighWindows && !(kicked_ && high_ >= 1)) return false;
-            if (!may_begin_) { held_back_ = true; return false; } // the evidence is kept; asked again next window
+
+            if (!may_begin_) { held_back_ = true; return false; }
             const int c = Next(w);
             const float base = high_sum_ / float(high_);
             if (c < 0) {
@@ -219,6 +225,7 @@ public:
                 said_none_ = true;
                 return changed;
             }
+            if (!permit.Begin()) { held_back_ = true; return false; } // keep the evidence for the next window
             said_none_ = false;
             trial_ = c;
             base_share_ = base;

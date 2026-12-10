@@ -64,6 +64,78 @@ inline bool Free(Control control, bool dx12)
 // For code both APIs share that does not know which one it serves.
 inline void StateShared(Control control, uint64_t value, bool experimenting) { StateInLane(control, referee::kLaneShared, value, experimenting); }
 
+inline unsigned Urgency(Control c)
+{
+    switch (c) {
+    case Control::StillMeshMove:
+    case Control::Overlays:
+    case Control::StageRecovery: return 3;
+    case Control::WorldRoute:
+    case Control::DepthCopy:
+    case Control::HudSplit:
+    case Control::FrameGen:
+    case Control::StartRetry: return 2;
+    case Control::Anisotropic: return 0;
+    default: return 1;
+    }
+}
+
+inline bool Claim(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.Claim(control, lane, Urgency(control), GetTickCount64()) != 0;
+}
+
+inline referee::TrialPermission Permission(Control control, unsigned lane)
+{
+    return {&Claim, control, lane};
+}
+
+inline bool TransferJitterMove(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.Transfer(Control::JitterAmount, control, lane, GetTickCount64());
+}
+
+inline void Withdraw(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    b.ledger.Withdraw(control, lane);
+}
+
+inline uint64_t Decision(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.Decision(control, lane);
+}
+
+inline bool Expired(Control control, unsigned lane)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.Expired(control, lane, GetTickCount64());
+}
+
+inline bool SampleFor(Control control, unsigned lane, uint64_t decision)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    return b.ledger.SampleFor(control, lane, decision, GetTickCount64());
+}
+
+template<class WorldCheck>
+void WorldInquiry(const WorldCheck& check, bool dx12, const char* event, const char* why)
+{
+    char line[160];
+    check.Questions().Format(line, sizeof line);
+    eventlog::Emit("referee_inquiry", "path=%s event=\"%s\" %s cost_ms=unmeasured why=\"%s\"",
+        dx12 ? "dx12" : "native11", event, line, why);
+}
+
 inline void Refused(Control control, bool dx12)
 {
     auto& b = Get();

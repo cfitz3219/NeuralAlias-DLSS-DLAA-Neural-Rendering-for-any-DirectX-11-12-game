@@ -32,6 +32,8 @@ public:
     static constexpr uint64_t kRestMs = 10000;           // rest after the first take-back in a row
     static constexpr uint64_t kRestMostMs = 300000;      // ... doubling up to this
 
+    static constexpr uint64_t kLongestTrialMs = 60000;
+
     enum class Answer : uint8_t { Go, Busy, Holding, Resting, Count };
     static const char* AnswerName(Answer a)
     {
@@ -43,17 +45,113 @@ public:
         uint32_t unasked = 0;   // experiments that began without a "go"
         uint32_t kept = 0, taken_back = 0;
         uint32_t disturbed = 0; // changes of other controls that fell inside this control's experiment
+        uint32_t stale = 0, overran = 0;
     };
 
-    void Tick(uint64_t now_ms) { ledger_.Tick(now_ms); }
+    void Tick(uint64_t now_ms) { Expire(now_ms); ledger_.Tick(now_ms); }
+
+    void Want(Control c, unsigned lane, unsigned urgency, uint64_t now_ms)
+    {
+        if (!Valid(c, lane)) return;
+        Slot& s = slots_[Index(c, lane)];
+        s.managed = true;
+        if (s.live || holder_ == int(Index(c, lane))) return;
+        if (!s.waiting || (s.refresh_until && now_ms >= s.refresh_until)) {
+            s.want_at = now_ms;
+            s.waiting = true;
+        }
+        s.urgency = urgency <= 3 ? urgency : 3;
+    }
+
+    void Withdraw(Control c, unsigned lane)
+    {
+        if (Valid(c, lane)) slots_[Index(c, lane)].waiting = false;
+    }
+
+    // Claim and check under the same host lock. No other writer can reserve the floor
+    // between permission and the first state report.
+    uint64_t Claim(Control c, unsigned lane, unsigned urgency, uint64_t now_ms)
+    {
+        if (!Valid(c, lane)) return 0;
+        Expire(now_ms);
+        Want(c, lane, urgency, now_ms);
+        const unsigned i = Index(c, lane);
+        Slot& s = slots_[i];
+        // A real host writer renews its request while evidence is still arriving.
+        s.refresh_until = now_ms + kHoldMs;
+        const Answer answer = Decide(i, now_ms);
+        if (answer != Answer::Go) {
+            CountWait(s, answer);
+            return 0;
+        }
+        if (holder_ == int(i)) return s.decision;
+        s.asks = true;
+        s.waiting = false;
+        s.began_at = now_ms;
+        s.decision = next_decision_++;
+        holder_ = int(i);
+        return s.decision;
+    }
+
+    bool Transfer(Control from, Control to, unsigned lane, uint64_t now_ms)
+    {
+        if (!Valid(from, lane) || !Valid(to, lane) || from == to) return false;
+        Expire(now_ms);
+        const unsigned next = Index(to, lane);
+        Slot& s = slots_[next];
+        if (holder_ != int(Index(from, lane)) || s.live || EligibleAt(s) > now_ms) return false;
+        s.managed = s.asks = true;
+        s.waiting = false;
+        s.began_at = now_ms;
+        s.decision = next_decision_++;
+        holder_ = int(next);
+        return true;
+    }
+
+    uint64_t Decision(Control c, unsigned lane) const
+    {
+        return Valid(c, lane) ? slots_[Index(c, lane)].decision : 0;
+    }
+
+    bool Current(Control c, unsigned lane, uint64_t decision) const
+    {
+        return decision && Valid(c, lane) && slots_[Index(c, lane)].live && Decision(c, lane) == decision;
+    }
+
+    bool Expired(Control c, unsigned lane, uint64_t now_ms)
+    {
+        Expire(now_ms);
+        return Valid(c, lane) && slots_[Index(c, lane)].live && !Decision(c, lane);
+    }
+
+    bool SampleFor(Control c, unsigned lane, uint64_t decision, uint64_t now_ms)
+    {
+        Expire(now_ms);
+        if (!Valid(c, lane)) return false;
+        const Slot& s = slots_[Index(c, lane)];
+        if (!decision && !s.decision && !s.live) return true;
+        return Accept(c, lane, decision, now_ms);
+    }
+
+    bool Accept(Control c, unsigned lane, uint64_t decision, uint64_t now_ms)
+    {
+        Expire(now_ms);
+        if (Current(c, lane, decision)) return true;
+        if (Valid(c, lane)) {
+            ++slots_[Index(c, lane)].n.stale;
+            dirty_ = true;
+        }
+        return false;
+    }
 
     // May this control's decider begin an experiment now? Asked before the decider looks at its sample;
     // it costs nothing and promises nothing. The decider that is told no and would have begun says so
     // in State() (`held_back`), which is what the counts are made of.
     bool Free(Control c, unsigned lane, uint64_t now_ms)
     {
-        if (unsigned(c) >= kControls || lane >= kLanes) return false;
-        Slot& s = slots_[unsigned(c) * kLanes + lane];
+        if (!Valid(c, lane)) return false;
+        Expire(now_ms);
+        Slot& s = slots_[Index(c, lane)];
         s.asks = true;
         return Decide(unsigned(c) * kLanes + lane, now_ms) == Answer::Go;
     }
@@ -74,12 +172,7 @@ public:
         const unsigned i = unsigned(c) * kLanes + lane;
         Slot& s = slots_[i];
         if (held_back && !s.live) {
-            const Answer a = Decide(i, now_ms);
-            ++s.n.asked;
-            if (a == Answer::Busy) ++s.n.busy;
-            else if (a == Answer::Holding) ++s.n.holding;
-            else if (a == Answer::Resting) ++s.n.resting;
-            if (a != s.last_answer) { s.last_answer = a; dirty_ = true; }
+            CountWait(s, Decide(i, now_ms));
         }
         const bool changed = s.seen && s.value != value;
         if (changed) {
@@ -87,29 +180,39 @@ public:
             if (holder_ >= 0 && holder_ != int(i)) ++slots_[holder_].n.disturbed;
         }
         if (experimenting && !s.live) {
-            if (s.asks) { ++s.n.asked; ++s.n.go; s.last_answer = Answer::Go; }
-            else ++s.n.unasked;
+            if (s.asks) {
+                ++s.n.asked;
+                ++s.n.go;
+                s.last_answer = Answer::Go;
+                if (!s.decision) {
+                    s.decision = next_decision_++;
+                    s.began_at = now_ms;
+                }
+            } else ++s.n.unasked;
+            s.waiting = false;
             s.live = true;
             s.began_value = s.seen ? s.value : value;
             if (s.asks && holder_ < 0) holder_ = int(i);
             dirty_ = true;
-        } else if (!experimenting && s.live) {
+        } else if (!experimenting && (s.live || holder_ == int(i))) {
+            const bool was_live = s.live;
             s.live = false;
-            if (judged_by_value && value == s.began_value) {
+            s.decision = 0;
+            if (was_live && judged_by_value && value == s.began_value) {
                 ++s.n.taken_back;
                 if (s.failures < 31) ++s.failures;
                 uint64_t rest = kRestMs;
                 for (uint32_t k = 1; k < s.failures && rest < kRestMostMs; ++k) rest *= 2;
                 s.rest_until = now_ms + (rest < kRestMostMs ? rest : kRestMostMs);
             } else {
-                if (judged_by_value) ++s.n.kept;
+                if (was_live && judged_by_value) ++s.n.kept;
                 s.failures = 0;
                 s.rest_until = 0;
             }
             if (holder_ == int(i)) {
                 holder_ = -1;
                 for (unsigned j = 0; j < kSlots; ++j)
-                    if (slots_[j].live && slots_[j].asks) { holder_ = int(j); break; }
+                    if (slots_[j].live && slots_[j].decision) { holder_ = int(j); break; }
             }
             dirty_ = true;
         }
@@ -137,11 +240,14 @@ public:
         for (unsigned i = 0; i < kSlots; ++i) {
             const Slot& s = slots_[i];
             if (!s.n.asked && !s.n.unasked && !s.n.kept && !s.n.taken_back) continue;
-            char part[224];
+            char extra[64] = {};
+            if (s.managed || s.n.stale || s.n.overran)
+                std::snprintf(extra, sizeof extra, " stale=%u overran=%u", s.n.stale, s.n.overran);
+            char part[288];
             const int n = std::snprintf(part, sizeof part,
-                " permit.%s%s{asked=%u go=%u busy=%u holding=%u resting=%u unasked=%u kept=%u taken_back=%u disturbed=%u last=%s}",
+                " permit.%s%s{asked=%u go=%u busy=%u holding=%u resting=%u unasked=%u kept=%u taken_back=%u disturbed=%u last=%s%s}",
                 ControlName(Control(i / kLanes)), LaneName(i % kLanes), s.n.asked, s.n.go, s.n.busy, s.n.holding, s.n.resting,
-                s.n.unasked, s.n.kept, s.n.taken_back, s.n.disturbed, AnswerName(s.last_answer));
+                s.n.unasked, s.n.kept, s.n.taken_back, s.n.disturbed, AnswerName(s.last_answer), extra);
             if (n <= 0) continue;
             size_t len = size_t(n) < sizeof part ? size_t(n) : sizeof part - 1;
             if (len > size - 1 - at) len = size - 1 - at;
@@ -167,25 +273,73 @@ public:
 private:
     struct Slot {
         bool seen = false, live = false, asks = false;
+        bool waiting = false, managed = false;
         uint64_t value = 0, began_value = 0, changed_at = 0, rest_until = 0;
+        uint64_t decision = 0, began_at = 0, want_at = 0, refresh_until = 0;
+        unsigned urgency = 0;
         uint32_t failures = 0;
         Answer last_answer = Answer::Count;
         Counts n;
     };
+    static unsigned Index(Control c, unsigned lane) { return unsigned(c) * kLanes + lane; }
+    static bool Valid(Control c, unsigned lane) { return unsigned(c) < kControls && lane < kLanes; }
+
+    static uint64_t EligibleAt(const Slot& s)
+    {
+        const uint64_t hold = s.changed_at ? s.changed_at + kHoldMs : 0;
+        return hold > s.rest_until ? hold : s.rest_until;
+    }
+
+    void CountWait(Slot& s, Answer answer)
+    {
+        ++s.n.asked;
+        if (answer == Answer::Busy) ++s.n.busy;
+        else if (answer == Answer::Holding) ++s.n.holding;
+        else if (answer == Answer::Resting) ++s.n.resting;
+        s.last_answer = answer;
+        dirty_ = true;
+    }
+
+    void Expire(uint64_t now_ms)
+    {
+        if (holder_ < 0) return;
+        Slot& s = slots_[holder_];
+        if (now_ms < s.began_at || now_ms - s.began_at < kLongestTrialMs) return;
+        ++s.n.overran;
+        s.decision = 0;
+        holder_ = -1;
+        dirty_ = true;
+    }
+
     Answer Decide(unsigned i, uint64_t now_ms) const
     {
         const Slot& s = slots_[i];
-        if (s.live) return Answer::Go; // its own experiment is running: it may go on
-        if (holder_ >= 0) return Answer::Busy;
+        if (holder_ == int(i)) return Answer::Go;
+        if (holder_ >= 0 || (s.live && !s.decision)) return Answer::Busy;
         if (s.changed_at && now_ms - s.changed_at < kHoldMs) return Answer::Holding;
         if (now_ms < s.rest_until) return Answer::Resting;
-        return Answer::Go;
+        int first = -1;
+        uint64_t best = 0;
+        for (unsigned j = 0; j < kSlots; ++j) {
+            const Slot& other = slots_[j];
+                        if (!other.waiting || other.live || EligibleAt(other) > now_ms ||
+                (other.refresh_until && now_ms >= other.refresh_until)) continue;
+            const uint64_t since = other.want_at > EligibleAt(other) ? other.want_at : EligibleAt(other);
+            // 2k + w/30s, in integer units of 1/30000. Benefit, exposure and
+            // trial cost contribute zero until the skills can measure them.
+            const uint64_t score = uint64_t(other.urgency) * 60000 + (now_ms >= since ? now_ms - since : 0);
+            if (first < 0 || score > best || (score == best && other.want_at < slots_[first].want_at)) {
+                first = int(j);
+                best = score;
+            }
+        }
+        return first < 0 || first == int(i) ? Answer::Go : Answer::Busy;
     }
 
     Ledger ledger_;
     Slot slots_[kSlots];
     int holder_ = -1;
-    uint64_t summary_at_ = 0;
+    uint64_t summary_at_ = 0, next_decision_ = 1;
     bool dirty_ = false;
 };
 

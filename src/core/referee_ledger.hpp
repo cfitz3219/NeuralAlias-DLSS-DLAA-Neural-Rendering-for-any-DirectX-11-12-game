@@ -49,6 +49,14 @@ inline const char* ControlName(Control c)
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
 
+struct TrialPermission {
+    bool (*claim)(Control, unsigned) = nullptr;
+    Control control = Control::Count;
+    unsigned lane = 0;
+
+    bool Begin() const { return !claim || claim(control, lane); }
+};
+
 class Ledger {
 public:
     static constexpr uint64_t kCalmMs = 10000;    // two changes of one control closer than this count as "rapid"
