@@ -1,10 +1,15 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $StatusLog,
+    [string] $StartupLog,
     [Parameter(Mandatory)] [ValidatePattern('^[0-9a-fA-F]{7,40}$')] [string] $Commit,
     [Parameter(Mandatory)] [string] $Game,
     [Parameter(Mandatory)] [ValidateSet('Pass', 'Fail', 'Inconclusive')] [string] $Result,
     [Parameter(Mandatory)] [string] $Observed,
+    [switch] $HudIntact,
+    [switch] $MenuRecovered,
+    [switch] $ScopeOrMapRecovered,
+    [ValidateRange(0, 86400)] [int] $SmoothSeconds,
     [datetime] $RunDate = (Get-Date),
     [string] $OutputDirectory = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'NeuralAlias-Construction\log')
 )
@@ -20,11 +25,57 @@ if ((Get-FileHash -Algorithm SHA256 -LiteralPath $source.FullName).Hash -ne $rec
 $inquiry = @($lines | Where-Object { $_ -match '\bsrc=code referee_inquiry\b' })
 $ledger = @($lines | Where-Object { $_ -match '\bsrc=code referee_ledger\b' })
 if ($Result -eq 'Pass') {
-    if (!$inquiry.Count -or !$ledger.Count) {
-        throw 'A pass needs both inquiry and ledger evidence.'
+    if (!$HudIntact -or !$MenuRecovered -or !$ScopeOrMapRecovered -or $SmoothSeconds -lt 600) {
+        throw 'A pass requires an intact HUD, recovery through a menu and scope or map, and ten observed smooth minutes.'
     }
-    if (($ledger -join "`n") -match '\b(overlaps|rapid|exposed_unqualified)=[1-9]\d*\b') {
-        throw 'The ledger contains an overlapping experiment, rapid change, or unqualified picture. Preserve the result as a failure.'
+    $verification = @($ledger | Where-Object { $_ -match '\bverification=1\b' })
+    $pattern = '\bverification=1 pid=(?<pid>\d+) first_ms=(?<first>\d+) present_ms=(?<present>\d+) frames=(?<frames>\d+) overlaps=(?<overlap>\d+) rapid=(?<rapid>\d+) exposed_unqualified=(?<exposed>\d+) looks=(?<looks>\d+)$'
+    $records = @(foreach ($line in $verification) {
+        $m = [regex]::Match($line, $pattern)
+        if (!$m.Success) { throw 'An incomplete verification record cannot establish a pass.' }
+        [pscustomobject]@{
+            Pid = $m.Groups['pid'].Value
+            First = [uint64]$m.Groups['first'].Value
+            Present = [uint64]$m.Groups['present'].Value
+            Frames = [uint64]$m.Groups['frames'].Value
+            Overlaps = [uint64]$m.Groups['overlap'].Value
+            Rapid = [uint64]$m.Groups['rapid'].Value
+            Exposed = [uint64]$m.Groups['exposed'].Value
+            Looks = [uint64]$m.Groups['looks'].Value
+        }
+    })
+    if ($records.Count -lt 2 -or $records[0].Frames -ne 1 -or $records[0].First -ne $records[0].Present) {
+        throw 'A pass needs the opening presentation and subsequent complete verification records.'
+    }
+    $initial = $records[0]
+    if (!$StartupLog) { throw 'Supply the startup log for the same process to verify the frozen build.' }
+    $startup = Get-Item -LiteralPath $StartupLog
+    $expectedProcess = '-' + $initial.Pid + '.log'
+    if ($startup.PSIsContainer -or $startup.DirectoryName -ne $source.DirectoryName -or
+        !$startup.Name.EndsWith($expectedProcess) -or !$source.Name.EndsWith($expectedProcess) -or
+        !(Select-String -LiteralPath $startup.FullName -Quiet -Pattern ('\bNeuralAlias build ' + [regex]::Escape($Commit) + '\s*$'))) {
+        throw 'The startup and status logs must come from the same process and identify the frozen build.'
+    }
+    $previous = $null
+    foreach ($record in $records) {
+        if ($record.Pid -ne $initial.Pid -or $record.First -ne $initial.First -or
+            ($previous -and ($record.Frames -le $previous.Frames -or $record.Present -le $previous.Present -or
+                $record.Present -gt ($previous.Present + 30000)))) {
+            throw 'A pass needs one continuous process with the verification records in order.'
+        }
+        if ($record.Overlaps -or $record.Rapid -or $record.Exposed -or $record.Looks -gt ($record.Frames / 50)) {
+            throw 'The ledger recorded an overlap, rapid change, unqualified picture, or comparison count above the allowance.'
+        }
+        $previous = $record
+    }
+    $proof = @(foreach ($line in $inquiry) {
+        $m = [regex]::Match($line, 'event t=(?<time>\d+).*?\bpid=(?<pid>\d+)\b.*?event="settled" unknown=did_effect_reach_world alive=\d+ chosen=0\b')
+        if ($m.Success -and $m.Groups['pid'].Value -eq $initial.Pid) { [uint64]$m.Groups['time'].Value }
+    })
+    $proof = @($proof | Sort-Object)
+    if (!$proof.Count -or $proof[0] -lt $initial.First -or $proof[0] -gt ($initial.First + 60000) -or
+        $records[-1].Present -lt ($proof[0] + 600000)) {
+        throw 'The log must show delivery within sixty seconds and ten more minutes of accepted presentations.'
     }
 }
 
@@ -41,9 +92,12 @@ $report = @(
     ''
     $Observed
     ''
+    "HUD intact $($HudIntact.IsPresent), menu recovered $($MenuRecovered.IsPresent), scope or map recovered $($ScopeOrMapRecovered.IsPresent), smooth play $SmoothSeconds seconds."
+    ''
     '## Referee evidence'
     ''
     "Status log $($source.FullName)"
+    $(if ($StartupLog) { "Startup log $StartupLog" })
     "SHA-256 $($receipt.Hash)"
     ''
     "$($inquiry.Count) inquiry lines and $($ledger.Count) ledger lines."

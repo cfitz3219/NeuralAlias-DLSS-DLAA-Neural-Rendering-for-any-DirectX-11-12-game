@@ -19,6 +19,7 @@ struct Book {
     std::mutex m;
     referee::Coordinator ledger; // the ledger with the one-at-a-time rule on top (core/referee_coordinator.hpp)
     void (*save_proof)(const referee::Coordinator::ProvenRecipe&) = nullptr;
+    uint64_t first_present = 0, next_verification = 0;
 };
 inline Book& Get()
 {
@@ -243,17 +244,32 @@ inline void Frame()
     bool due;
     referee::Coordinator::ProvenRecipe proofs[referee::kSlots];
     unsigned count = 0;
+    uint64_t first = 0, verified_at = 0;
+    referee::Coordinator::Verification verification;
     void (*save)(const referee::Coordinator::ProvenRecipe&) = nullptr;
     {
         auto& b = Get();
         std::lock_guard<std::mutex> lock(b.m);
         const uint64_t now = GetTickCount64();
         b.ledger.Tick(now);
+        if (!b.first_present) b.first_present = now;
+        if (now >= b.next_verification) {
+            b.next_verification = now + referee::Ledger::kSummaryMs;
+            first = b.first_present;
+            verified_at = now;
+            verification = b.ledger.Verify();
+        }
         save = b.save_proof;
         if (save) while (count < referee::kSlots && b.ledger.TakeProof(proofs[count])) ++count;
         due = b.ledger.SummaryDue(now);
         if (due) b.ledger.Format(line, sizeof line);
     }
+    if (verified_at)
+        eventlog::Emit("referee_ledger", "verification=1 pid=%lu first_ms=%llu present_ms=%llu frames=%llu overlaps=%llu rapid=%llu exposed_unqualified=%llu looks=%llu",
+            GetCurrentProcessId(), static_cast<unsigned long long>(first), static_cast<unsigned long long>(verified_at),
+            static_cast<unsigned long long>(verification.frames), static_cast<unsigned long long>(verification.overlaps),
+            static_cast<unsigned long long>(verification.rapid), static_cast<unsigned long long>(verification.exposed),
+            static_cast<unsigned long long>(verification.looks));
     Summary(due, line);
     for (unsigned i = 0; i < count; ++i) save(proofs[i]);
 }

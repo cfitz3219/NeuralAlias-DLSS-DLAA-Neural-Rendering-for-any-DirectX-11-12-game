@@ -377,6 +377,19 @@ public:
         return at;
     }
 
+    struct Verification {
+        uint64_t frames = 0, overlaps = 0, rapid = 0, exposed = 0, looks = 0;
+    };
+    Verification Verify() const
+    {
+        Verification v{ledger_.Frames(), ledger_.Overlaps(), 0, 0, budget_.Looks()};
+        for (unsigned i = 0; i < kSlots; ++i) {
+            v.rapid += ledger_.Of(Control(i / kLanes), i % kLanes).rapid;
+            v.exposed += slots_[i].n.exposed_unqualified;
+        }
+        return v;
+    }
+
     const Counts& Of(Control c, unsigned lane) const { return slots_[unsigned(c) * kLanes + lane].n; }
     const Ledger& Book() const { return ledger_; }
     // The control whose experiment has the floor (false: nobody).
