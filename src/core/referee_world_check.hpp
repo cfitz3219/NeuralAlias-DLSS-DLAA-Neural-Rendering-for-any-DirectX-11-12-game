@@ -74,7 +74,7 @@ inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
 
 class WorldCheck {
 public:
-    enum class Frame : uint8_t { Small, Reference };
+    enum class Frame : uint8_t { Small, Reference, Private };
     enum class Verdict : uint8_t { None, Passed, Inconclusive, Retry, NextInputs, Failed };
     // More than this share of cells differing between the two comparison pictures: the view is moving too
     // fast to judge anything; look again.
@@ -159,6 +159,9 @@ public:
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
+    // The host may render this recipe into owned storage. Only Steady
+    // authorizes changing the game's pictures.
+    bool PrivateCandidate() const { return phase_ == Phase::Test; }
     bool HasQualified() const { return ever_qualified_; }
     bool Failed() const { return phase_ == Phase::Failed; }
     bool Inconclusive() const { return Failed() && inconclusive_; }
@@ -177,15 +180,16 @@ public:
     // Whether the coming frame's small picture is to be sampled (and its tag handed to Drawn).
     bool WantsSample() const { return phase_ == Phase::Ref0 || phase_ == Phase::Ref1 || phase_ == Phase::Test; }
 
-    // The frame that just ended: how its world was really drawn, and the tag its small picture was sampled
-    // under (0: not delivered small, or not sampled). policy_matters: some draw of it read a full-size picture.
+    // Bind a tag only to the kind of picture that produced it. A presented
+    // reduced frame never qualifies a candidate. policy_matters says whether
+    // supplying the shader's inputs a different way could change the result.
     void Drawn(Frame as, uint64_t tag, bool policy_matters)
     {
         if (phase_ == Phase::Await && ++waited_ > kAwaitFrames) { Begin(); return; }
         if (!tag) return;
         if (phase_ == Phase::Ref0 && as == Frame::Reference) { tags_[0] = tag; phase_ = Phase::Ref1; }
         else if (phase_ == Phase::Ref1 && as == Frame::Reference) { tags_[1] = tag; phase_ = Phase::Test; }
-        else if (phase_ == Phase::Test && as == Frame::Small) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
+        else if (phase_ == Phase::Test && as == Frame::Private) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
     }
 
     // A sampled picture came back.

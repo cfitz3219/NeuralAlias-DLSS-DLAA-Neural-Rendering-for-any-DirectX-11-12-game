@@ -108,6 +108,10 @@ struct Run {
     std::shared_ptr<Built> built;std::shared_ptr<SceneFrame> frame;
     uint64_t epoch=0,color=0,depth=0;std::atomic<bool> aborted{false},seeded{false},sealed{false},submitted{false};
     std::atomic<uint64_t> redirected{0};
+    bool private_comparison = false;
+    struct FinishingCopy { uint64_t list = 0, recording = 0, target = 0; };
+    std::array<FinishingCopy, 8> private_copies{};
+    std::array<uint64_t, 8> private_copy_destinations{};
     std::atomic<na::j2::PhysicalOutcome> outcome{na::j2::PhysicalOutcome::Unavailable};
 };
 struct Bound {std::shared_ptr<Run> run;na::nr::native::RecordingLease lease;
@@ -181,7 +185,8 @@ public:
     uint32_t level=0, unsampled=0;
     uint64_t sample_frame=0, next_log=0, unavailable_until=0, checked_model=0, checked_scope=0;
     bool sample_small=false;
-    std::atomic<bool> redirect_next{false};
+    std::shared_ptr<Run> sample_candidate;
+    std::atomic<bool> redirect_next{false}, private_next{false};
     std::atomic<uint32_t> next_level{0};
     std::atomic<uint32_t> delivered_level{0};
     referee::WorldCheck check;
@@ -201,6 +206,10 @@ public:
         const auto found=bound.find({id,recording});if(found!=bound.end())acquired(list,found->second,id,recording);}
     bool RecordingOwnsPlans()const noexcept override{return true;}
     bool KeepNativeBindings()const noexcept override{return true;}
+    bool PrivateComparison(const na::observe::ShaderScope& scope) const noexcept override {
+        const auto run = std::static_pointer_cast<Run>(scope.context);
+        return run && run->private_comparison;
+    }
     Changes BindingChanges(const std::shared_ptr<const PreparedBindings>& plan,const na::observe::ShaderState& native,const na::observe::ShaderScope& scope)noexcept override{
         Changes changes;changes.cbvs=0;if(!scope.opaque)return changes;auto& recording=*static_cast<Bound*>(scope.opaque);const auto& spec=plan->Spec();const unsigned c=spec.compute?1:0;
         const bool host_changed=recording.restore_serial!=native.restore_serial;
@@ -340,6 +349,7 @@ public:
         if(!current||current->epoch!=epoch){
             if(built->mode!=mode())return {};
             current=std::make_shared<Run>();current->built=built;current->frame=built->prototype->NewFrame();current->epoch=epoch;current->color=color;current->depth=depth;++stats.frames;
+            current->private_comparison = manage_levels && private_next.load(std::memory_order_relaxed);
             current_recording=true;
             char text[192];std::snprintf(text,sizeof text,"Scene rendering at %u x %u; DLSS status is shown below.",built->group->Render().width,built->group->Render().height);note(text);
         }
@@ -392,6 +402,7 @@ public:
     bool checkpoint(ID3D12GraphicsCommandList* list,const std::shared_ptr<Run>& run){
         if(!run)return true;
         const auto found=bound.find({na::observe::IdOf(list),na::observe::ListRecording(list)});if(found!=bound.end())flush_resources(list,found->second);
+        if (run->private_comparison) return true; // the game has its own current writes
         if(!run->frame->HasPending(list))return true;
         if(!run->frame->Checkpoint(list,states(list,run)))return false;
         ++stats.checkpoints;return true;
@@ -401,6 +412,18 @@ public:
     }
     std::shared_ptr<const PreparedBindings> Acquire(ID3D12GraphicsCommandList* list,const na::observe::ShaderCall& call)noexcept override{
         acquisition={};
+        if (manage_levels && private_next.load(std::memory_order_relaxed)) {
+            na::observe::DrawInfo draw;
+            if (call.indirect || call.kind == na::observe::ShaderKind::Dispatch ||
+                !na::observe::ListDrawState(list, draw) || !draw.restorable ||
+                !draw.shader_readonly || draw.query_active || !na::observe::ListHostDrawAllowed(list)) {
+                ControlLock lock(mutex,cost);
+                const auto bound_run = bound.find({na::observe::IdOf(list), na::observe::ListRecording(list)});
+                if (bound_run != bound.end() && bound_run->second.run->private_comparison)
+                    abort(list, bound_run->second.run, "A scene operation cannot be repeated without affecting the game.");
+                return {};
+            }
+        }
         if(mode()==0){requested_native(list);return {};}
         uint64_t d=0,c=0;na::observe::GetLiveSelection(&d,&c);if(!c||!d){requested_native(list);return {};}
         const bool compute=call.kind==na::observe::ShaderKind::Dispatch;
@@ -537,6 +560,13 @@ public:
                 value.color.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2D;value.depth.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2D;}
             observed_transfers.emplace(key,value);++model;work_pending.store(true);last_novel_epoch=epoch;
         }
+        if (current && current->private_comparison && call.kind == TextureKind::Copy &&
+            key.source == current->color && key.destination) {
+            for (auto& copy : current->private_copies) if (!copy.target) {
+                copy = {na::observe::IdOf(list), na::observe::ListRecording(list), key.destination};
+                break;
+            }
+        }
         auto run=run_for(list);if(!run||run->aborted)return {};
         if(!run->built->group->Find(key.destination)&&!run->built->group->Find(key.source))return {};
         // Publish pending scene writes before the native copy reads them. The
@@ -576,7 +606,7 @@ na::j2::PhysicalLookup lookup(void*,uint64_t color,uint64_t depth,ID3D12Graphics
         if(list){const auto found=a->bound.find({na::observe::IdOf(list),na::observe::ListRecording(list)});if(found!=a->bound.end()){
             a->flush_resources(list,found->second);run=found->second.run;}}
         else if(submission)run=submission->run;
-        if(!run||run->aborted||run->color!=color||run->depth!=depth)return na::j2::PhysicalLookup::None;
+        if(!run||run->aborted||run->private_comparison||run->color!=color||run->depth!=depth)return na::j2::PhysicalLookup::None;
         if(run->sealed)return na::j2::PhysicalLookup::Unavailable; // one source owner, no second evaluation
         if(submission)reporting=submission;else{reporting=std::make_shared<Submission>();reporting->run=run;}
     }
@@ -770,9 +800,19 @@ void SampleAutomaticWorld(ID3D12CommandQueue* queue,ID3D12Resource* picture,cons
     }
     if(!a->built||!a->built->probe||!a->sample_frame)return;
     if(!na::referee_ledger::MayLook(a->check.HasQualified())){a->sample_frame=0;return;}
-    if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,picture,a->sample_frame)) {
-        a->check.Drawn(a->sample_small?referee::WorldCheck::Frame::Small:referee::WorldCheck::Frame::Reference,
+    auto candidate = std::move(a->sample_candidate);
+    ID3D12Resource* observed = picture;
+    if (candidate) {
+        const auto& destinations = candidate->private_copy_destinations;
+        const uint64_t screen = na::observe::IdOf(picture);
+        const auto* color = candidate->built->group->Find(candidate->color);
+        observed = color && screen && std::find(destinations.begin(), destinations.end(), screen) != destinations.end()
+            ? color->reduced.Get() : nullptr;
+    }
+    if(queue==a->execution_queue.Get()&&a->built->probe->Submit(queue,observed,a->sample_frame, bool(candidate))) {
+        a->check.Drawn(a->sample_small?referee::WorldCheck::Frame::Private:referee::WorldCheck::Frame::Reference,
                        a->sample_frame,false);
+        if (candidate) ++a->stats.private_frames;
         a->unsampled=0;
     } else if(++a->unsampled>=referee::WorldCheck::kAwaitFrames) {
         a->unavailable_until=a->epoch+referee::WorldCheck::kFirstRest;
@@ -855,7 +895,7 @@ static void WorldPresent(Automatic& a) {
                     name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
             }
         }
-        if(!changed&&previous_small&&!s.delivered_level){
+        if(!changed&&previous_small&&!s.delivered_level&&!a.private_next.load(std::memory_order_relaxed)){
             a.rehearsal.Frame(false);
             if(!a.check.Failed())a.check.Reset();
             why="The redirected frame did not reach a verified DLSS reader.";
@@ -879,12 +919,17 @@ static void WorldPresent(Automatic& a) {
     if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
     else if(!a.check.Looking()&&!a.check.Steady())can_check=na::referee_ledger::BeginWorld(a.check,true);
     if(a.check.Looking()) a.check.Drawn(Check::Frame::Reference,0,false);
-    a.sample_small=can_check&&s.delivered_level!=0;
+    a.sample_candidate.reset();
+    if (can_check && !changed && a.check.PrivateCandidate() && a.current && a.current->private_comparison &&
+        a.current->submitted && !a.current->aborted && a.current->redirected)
+        a.sample_candidate = a.current;
+    a.sample_small = bool(a.sample_candidate);
     const bool reference=can_check&&!previous_small&&previous_trial;
     a.sample_frame=a.check.WantsSample()&&(reference||a.sample_small)?a.epoch:0;
     if(can_check&&a.check.Steady()&&a.epoch%600==0)na::referee_ledger::BeginWorld(a.check,true);
     a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
-    a.redirect_next.store(can_check&&a.check.Next()==Check::Frame::Small,std::memory_order_relaxed);
+    a.private_next.store(can_check && a.check.PrivateCandidate(), std::memory_order_relaxed);
+    a.redirect_next.store(can_check && (a.check.Steady() || a.check.PrivateCandidate()),std::memory_order_relaxed);
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
         static uint32_t told=~0u;
@@ -910,7 +955,7 @@ static void WorldPresent(Automatic& a) {
 
 void AutomaticScenePresent(){auto a=automatic();if(!a)return;uint64_t depth=0,color=0;na::observe::GetLiveSelection(&depth,&color);
     ControlLock lock(a->mutex,a->cost);
-    a->stats.active=a->current&&a->current->submitted&&a->current->redirected&&!a->current->aborted;
+    a->stats.active=a->current&&a->current->submitted&&a->current->redirected&&!a->current->aborted&&!a->current->private_comparison;
     a->stats.reconstructed=a->stats.active&&a->current->outcome==na::j2::PhysicalOutcome::Evaluated;
     if(a->stats.active)++a->redirected_frames;if(a->stats.reconstructed)++a->stats.reconstructed_frames;
     if(a->manage_levels)WorldPresent(*a);
@@ -936,6 +981,14 @@ AutomaticSceneSubmission::AutomaticSceneSubmission(ID3D12CommandQueue* queue,UIN
         const uint64_t queue_id=na::observe::IdOf(queue);const auto old=a->list_queues.find(key.first);
         if(old!=a->list_queues.end()&&old->second!=queue_id)old->second=0;else if(old==a->list_queues.end())a->list_queues.emplace(key.first,queue_id);
         if(!a->execution_queue&&queue->GetDesc().Type==D3D12_COMMAND_LIST_TYPE_DIRECT&&a->color&&a->depth&&na::observe::ListRendersTo(lists[i],a->color,a->depth))a->execution_queue=queue;
+        if (a->current && a->current->private_comparison && a->execution_queue.Get() == queue &&
+            key.first && key.second) {
+            for (unsigned index = 0; index < a->current->private_copies.size(); ++index) {
+                const auto& copy = a->current->private_copies[index];
+                if (copy.list == key.first && copy.recording == key.second)
+                    a->current->private_copy_destinations[index] = copy.target;
+            }
+        }
         const auto found=a->bound.find(key);
         if(found==a->bound.end())continue;found->second.run->submitted=true;value->parts.push_back({lists[i],found->second.run});
         if(value->run&&value->run!=found->second.run)mixed=true;else if(!value->run)value->run=found->second.run;}

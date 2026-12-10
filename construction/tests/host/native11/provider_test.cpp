@@ -1962,15 +1962,22 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             na::settings::Get().j2_fold_mode.store(2);
             using RouteState = na::native11::WorldRouteStatus::State;
             const auto start = na::native11::WorldRoute().small_frames;
+            unsigned native_pictures = 0, incorrect_pictures = 0;
             for (unsigned i = 0; i < 180; ++i) {
-                frame(true);
+                const bool correct = frame(true);
+                if (consumer.accepted) {
+                    ++native_pictures;
+                    if (!correct) ++incorrect_pictures;
+                }
                 const auto status = na::native11::WorldRoute();
                 if (status.state == RouteState::Held && status.why == na::native11::WorldHold::PictureCheck) break;
             }
             const auto status = na::native11::WorldRoute();
-            expect(status.small_frames > start && status.state == RouteState::Held &&
+            expect(status.small_frames == start && status.looks && status.state == RouteState::Held &&
                    status.why == na::native11::WorldHold::PictureCheck,
                    "Referee rejects a reduced G-buffer whose error only appears in the final lighting pass");
+            expect(native_pictures > 0 && incorrect_pictures == 0,
+                   "every inspected game picture keeps its native lighting during the private test");
             return g_failed ? 1 : 0;
         }
         measure = false;
@@ -2095,7 +2102,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
         std::printf("read at 0..1: right=%u wrong_shown=%u inputs=%s looks=%u\n", right, wrong_small, route.inputs, route.looks - before_route.looks);
         expect(right >= 4 && route.state == RouteState::Small && !std::strcmp(route.inputs, "as-drawn"),
                "the Referee saw the wrong picture, changed how the draw is given its input, and the smaller picture is right");
-        expect(wrong_small >= 1 && wrong_small <= 8, "the wrong picture was really drawn, and only for the Referee's few looks");
+        expect(wrong_small == 0, "a wrong input recipe is rejected before any of its pictures reach the screen");
         std::swap(game.ps_scene_main, by_surface);
         ID3D11ShaderResourceView* empty_lights[4]{};
         game.ctx->PSSetShaderResources(16, 4, empty_lights);
@@ -2112,7 +2119,7 @@ int ScreenExtentFixture(Game& game, bool scaled, bool through_post, bool live_wo
             int(route.state), na::native11::WorldHoldText(route.why));
         expect(route.state == RouteState::Held && route.why == na::native11::WorldHold::PictureCheck,
                "a world that comes out wrong every way is kept at full size, with the reason named");
-        expect(wrong_small <= 3 * (na::referee::WorldCheck::kStrikes + 1) + 1, "the wrong picture was shown only for the Referee's few looks");
+        expect(wrong_small == 0, "the rejected pictures stay in the private comparison");
         unsigned full_right = 0;
         const auto small_before = route.small_frames;
         for (unsigned i = 0; i < 20; ++i) {
