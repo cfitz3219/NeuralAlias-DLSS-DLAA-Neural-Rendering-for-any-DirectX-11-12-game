@@ -96,6 +96,7 @@ cbuffer C : register(b0) {
     float snap_px, image_margin, image_abs, texture_min;
     uint have_hist, agree_min, pad1, pad2;
     float agree_px, agree_cos, jitter_x, jitter_y;
+    float2 history_offset;
 };
 float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
 // One fixed transform for every image (both images of a pair are encoded alike), sampled
@@ -168,14 +169,16 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float2 raw = t_raw[id.xy];
         if (!(v > 0.0 && v <= 1.0) || any(isnan(r)) || any(isnan(raw)) || any(isinf(r)) || any(isinf(raw))) why = 1;
         else if (length(r) < snap_px) why = 2;
+        // The grid and encoded pictures are unjittered. Depth, results and history
+        // are indexed by the actual pixel on each respective frame.
+        float2 p = float2(id.xy) + 0.5 - float2(jitter_x, jitter_y);
         if (why == 0 && has_cost != 0) {
-            uint2 b = min(id.xy / block, uint2(gw - 1, gh - 1));
+            uint2 b = min(uint2(max(p, 0.0)) / block, uint2(gw - 1, gh - 1));
             cost = t_cost[b];
             costed = true;
             if (cost > cost_max) why = 3;
         }
         if (why == 0) {
-            float2 p = float2(id.xy) + 0.5;
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
@@ -200,7 +203,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (why == 0) {
             // Temporal agreement: the previous pair's candidate where this point came from.
             if (have_hist != 0) {
-                float2 from = float2(id.xy) + 0.5 + raw;
+                float2 from = float2(id.xy) + 0.5 + raw + history_offset;
                 float4 hp = t_hist.Load(int3(clamp(int2(floor(from)), int2(0, 0), int2(int(w) - 1, int(h) - 1)), 0));
                 float2 hr = hp.xy;
                 float lr = length(r), lh = length(hr);
@@ -226,7 +229,8 @@ struct Constants {
     uint32_t cnt_off, gw, gh; float image_ratio;
     float snap_px, image_margin, image_abs, texture_min;
     uint32_t have_hist, agree_min, pad1, pad2;
-    float agree_px, agree_cos, jitter_x, jitter_y; // jitter: encode only (this frame's, render pixels)
+    float agree_px, agree_cos, jitter_x, jitter_y; // current raster offset in render pixels
+    float history_offset[2];
 };
 constexpr UINT kConstantWords = static_cast<UINT>(sizeof(Constants) / 4);
 constexpr uint32_t kUav = 8;    // first UAV descriptor in a table (SRVs t0..t7 before it)
@@ -1227,6 +1231,8 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     ep.depth = depth32;
     ep.validity_out = S.expand_valid.Get();
     ep.depth_clear = camera.depth_clear;
+    ep.image_to_raster_px[0] = t.jitter_cur[0];
+    ep.image_to_raster_px[1] = t.jitter_cur[1];
     bool ok = g.expand.DispatchDepthAware(l, gr.tex.Get(), S.grid_n * S.ds, ep, S.raw.Get(), S.w, S.h, slot);
     {
         D3D12_RESOURCE_BARRIER b[6] = {uav(S.raw.Get()), uav(S.expand_valid.Get()),
@@ -1290,6 +1296,10 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
     c.agree_min = kAgreeMin;
     c.agree_px = gates.agree_px;
     c.agree_cos = gates.agree_cos;
+    c.jitter_x = t.jitter_cur[0];
+    c.jitter_y = t.jitter_cur[1];
+    c.history_offset[0] = t.jitter_prev[0] - t.jitter_cur[0];
+    c.history_offset[1] = t.jitter_prev[1] - t.jitter_cur[1];
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());

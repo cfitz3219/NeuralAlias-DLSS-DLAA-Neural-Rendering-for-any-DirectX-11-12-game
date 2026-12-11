@@ -4179,6 +4179,32 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         na::native_d3d11::FormatStatus(line11, sizeof line11);
         const char* gpu = std::strstr(line11, "gpu_ms{");
         const char* f11 = std::strstr(line11, "fold11{");
+        if (fold_nvidia && fold_measured && switched_at >= 0) {
+            const auto capture = std::filesystem::temp_directory_path() /
+                (L"NA-fold-motion-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+            std::filesystem::create_directories(capture);
+            na::capture::j2::Request(1, capture.c_str());
+            const auto status_count = []() {
+                char status[8192]{};
+                na::native_d3d11::FormatStatus(status, sizeof status);
+                const char* count = std::strstr(status, "sampled_motion=");
+                return count ? std::strtoull(count + std::strlen("sampled_motion="), nullptr, 10) : 0ull;
+            };
+            const auto before = status_count();
+            run(frame++);
+            expect(status_count() == before + 1, "capturing keeps the level's normal sampled motion on the recorded frame");
+            for (int i = 0; i < 80 && !std::filesystem::exists(capture / "00000-meta.json"); ++i) run(frame++);
+            std::ifstream input(capture / "00000-meta.json");
+            const std::string meta{std::istreambuf_iterator<char>(input), {}};
+            input.close();
+            const auto block = na::fold::BlockFor(na::fold::ModeFrom(fold_level));
+            const auto size = "\"size\": [" + std::to_string(g.w / block.x) + ", " + std::to_string(g.h / block.y) + "]";
+            expect(meta.find(size) != std::string::npos && meta.find("\"mv_scale\": [0.5000, ") != std::string::npos &&
+                   meta.find("\"name\": \"source_depth\"") != std::string::npos,
+                   "capture describes the evaluated grid and vector units and also saves original depth");
+            std::error_code ec;
+            std::filesystem::remove_all(capture, ec);
+        }
         // E. The other level, straight from this one.
         const uint32_t other_level = fold_level == 1 ? 2u : 1u;
         const char* other_name = other_level == 2 ? "Performance" : "Quality";
