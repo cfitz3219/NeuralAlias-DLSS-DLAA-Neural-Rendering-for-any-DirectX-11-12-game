@@ -159,14 +159,26 @@
     var chosen=[];
     KEYS.forEach(function(k){
       var r=runs(k),any=r.some(Boolean),box=$("c-"+k);
-      if(!any&&!g.inst)g.sel[k]=false;
-      box.disabled=!any||!!g.inst;box.checked=g.inst?g.sel[k]:(any&&g.sel[k]);
-      $("l-"+k).classList.toggle("off",!any);$("l-"+k).classList.toggle("locked",!!g.inst);
+      /* An installed game's switches stay live (Cort 2026-12-11: "both switches are locked, cannot be changed"):
+         a change of parts, or a newer build than the one in the game, is an Update. Only a game that cannot
+         be installed keeps them locked: it can only be uninstalled. */
+      var held=!!g.inst&&!!g.block;
+      if(!any)g.sel[k]=false;
+      box.disabled=!any||held;box.checked=any&&g.sel[k];
+      $("l-"+k).classList.toggle("off",!any);$("l-"+k).classList.toggle("locked",held);
       if(any&&g.sel[k])chosen.push(k);
     });
     if(!g.inst&&!g.sel.dlss&&!g.sel.fsr&&!runs("dlss").some(Boolean)&&runs("fsr").some(Boolean)&&!g._fsrDefault){g._fsrDefault=1;g.sel.fsr=true;$("c-fsr").checked=true;chosen.push("fsr")}
     tip.classList.remove("show");goBtn._mode="install";goBtn._chosen=chosen;
-    if(g.inst){goBtn.dataset.c="uninstall";goBtn.textContent="Uninstall";tip.textContent="";goBtn._mode="uninstall"}
+    var had=g.inst?KEYS.filter(function(k){return g.inst.parts.indexOf(k)>=0}):[];
+    var same=had.length===chosen.length&&had.every(function(k){return chosen.indexOf(k)>=0});
+    var older=!!g.inst&&!!build.hash&&!!g.inst.b&&g.inst.b!==build.hash;
+    var parts=function(list){return list.length?list.map(function(k){return NAMES[k]}).join(" and "):"nothing"};
+    if(g.inst&&(g.block||!chosen.length||(same&&!older))){goBtn.dataset.c="uninstall";goBtn.textContent="Uninstall";goBtn._mode="uninstall";
+      tip.textContent=g.block||same?"":"Nothing is ticked: Uninstall removes NeuralAlias from this game."}
+    else if(g.inst){goBtn.dataset.c=g.cav?"yellow":"green";goBtn.textContent="Update";goBtn._mode="update";
+      tip.textContent=(older?"Replaces build "+g.inst.b+" ("+parts(had)+")":"Replaces "+parts(had))+" with build "+build.hash+" ("+parts(chosen)+").";
+      if(g.cav)shortWhy=g.cav.why}
     else if(g.block){goBtn.dataset.c="red";goBtn.textContent="Unable to Install";tip.textContent=g.block.tip||g.block.why;shortWhy=g.block.why;goBtn._mode="none"}
     else if(!chosen.length){goBtn.dataset.c="none";goBtn.textContent="Install";tip.textContent="Please make a selection"}
     else if(g.cav){goBtn.dataset.c="yellow";goBtn.textContent="Install";tip.textContent=g.cav.tip||g.cav.why;shortWhy=g.cav.why}
@@ -202,6 +214,7 @@
     var c=goBtn.dataset.c,g=G[target];if(!g)return;
     if(c==="red"||c==="none"||c==="busy"){tip.classList.add("show");return}
     if(goBtn._mode==="uninstall"){$("cpop-g").textContent=g.n;$("cpop").classList.add("show");lock(true);setTimeout(function(){$("cpop-no").focus({preventScroll:true})},60);return}
+    if(goBtn._mode==="update"){update(g,goBtn._chosen);return}
     install(g,goBtn._chosen);
   };
   $("cpop-no").onclick=function(){$("cpop").classList.remove("show");lock(false)};
@@ -239,6 +252,9 @@
   function install(g,chosen){try{localStorage.setItem("parts:"+g.id,chosen.join(","))}catch(e){}begin(g,"install",chosen);send({cmd:"install",id:g.id,parts:chosen})}
   function lastParts(id){var s=null;try{s=localStorage.getItem("parts:"+id)}catch(e){}if(s===null)return{dlss:true,fsr:true};var p=s.split(",");return{dlss:p.indexOf("dlss")>=0,fsr:p.indexOf("fsr")>=0}}
   function uninstall(g){if(!g)return;begin(g,"uninstall");send({cmd:"uninstall",id:g.id})}
+  /* Update = the uninstall the program already knows, then the install, with no stop in between. The
+     install starts only when the game is back to how it was; if the uninstall fails nothing more is done. */
+  function update(g,chosen){if(!g)return;uninstall(g);job.then=chosen.slice();$("inst-h").textContent="Updating NeuralAlias in "+g.n}
   function onProgress(m){
     if(!job||job.id!==m.id||job.over)return;
     if(m.perm){
@@ -259,6 +275,7 @@
     if(m.game)merge(m.game);
     if(m.ok){
       box.classList.add("complete");steps(job.list,job.list.length);coverProgress(100);
+      if(job.kind==="uninstall"&&job.then){var next=job.then,ng=G.filter(function(x){return x.id===g.id})[0]||g;install(ng,next);return}
       if(job.kind==="uninstall"){$("inst-h").textContent=g.n+" is back to how it was";$("inst-note").textContent=m.note||"Your NeuralAlias settings for this game are kept."}
       else{$("inst-h").textContent=g.n+" is ready";$("inst-note").textContent=m.note||("Build "+build.hash+" is installed. Start the game as usual and press Home in the game for the menu.")}
     }else{
@@ -379,7 +396,7 @@
   function setLibrary(list){
     var keep=G[target]?G[target].id:null,old={};G.forEach(function(g){old[g.id]=g});
     list.sort(function(a,b){var x=key(a),y=key(b);return x<y?-1:x>y?1:0});
-    list.forEach(function(g){var o=old[g.id];if(o){g.tint=o.tint;g.hue0=o.hue0;if(!g.inst&&!o.inst)g.sel=o.sel}});
+    list.forEach(function(g){var o=old[g.id];if(o){g.tint=o.tint;g.hue0=o.hue0;if(!g.inst===!o.inst&&(!g.inst||g.inst.b===o.inst.b))g.sel=o.sel}});
     G=list;buildRing();
     var at=0;if(keep)G.forEach(function(g,i){if(g.id===keep)at=i});
     else{for(var i=0;i<G.length;i++)if(G[i].inst){at=i;break}}
