@@ -254,6 +254,10 @@ void Uninstall();
 // it into the camera bytes the game uploads (the same write the DX12 route makes) and reports it back
 // in CameraFacts so colour, depth, camera and jitter always belong to one scene.
 void SetNextJitter(float x_px, float y_px);
+// Variant jitter/screen-pass-on-the-game-grid: a depth-tested pass of two triangles or fewer keeps the game's own
+// viewport (on by default); how many were left so.
+void SetScreenPassStill(bool on);
+uint64_t ScreenPassesLeftStill();
 // VARIANT: referee/sample-locked-dropout
 // The Referee's ask (referee::gpu::SceneStillMeshes): while true, a scene mesh drawn with the depth
 // test off and the scene depth bound takes the frame's full sample too (core/temporal_jitter.hpp,
