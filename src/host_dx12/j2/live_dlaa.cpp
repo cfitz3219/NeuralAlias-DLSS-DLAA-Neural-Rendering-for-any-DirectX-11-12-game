@@ -5341,24 +5341,27 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
-    const bool levels_nvidia = na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
+    const bool small_levels = na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    const bool levels_nvidia = !small_levels && na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // VARIANT: flow/nvidia-on-the-small-picture
     // A level drawn in blocks: NVIDIA's engine measures the level's small picture (read from the whole
     // picture: the fold's own planes are made later, on this list), and its vectors go to the search on
     // the folded picture below. Until its engine has a pair at this size (the first frames after a change
     // of mode) the AMD search measures.
     na::j2::flow::Fold nvidia_fold;
-    if (!levels_nvidia && fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) {
+    if (small_levels && fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) {
         const auto nb = na::fold::BlockFor(fold_frame_mode());
         const auto np = na::fold::Pick(fold_frame_mode());
         nvidia_fold = {static_cast<uint8_t>(nb.x), static_cast<uint8_t>(nb.y), static_cast<uint8_t>(np.x), static_cast<uint8_t>(np.y)};
     }
     const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf, nvidia_fold); // its set-up runs beside the game, never in this call
-    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), when switched on:
+    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), on by default:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
-    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
-    // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
+    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). Where it
+    // cannot run, the AMD search measures the whole picture the same way. Nothing is measured on the folded
+    // picture unless flow/small-picture-at-levels is switched on.
     const bool nvidia_measures = levels_nvidia && nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
     if (nvidia_asked) {
         na::j2::flow::Source fs;
@@ -5520,20 +5523,20 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // The whole picture's working set is kept while motion is measured (a level searching its folded
         // picture does not use it, but DLAA and a missed folded frame do); other sizes go once unused.
         if (measured) na::j2::compute_flow::Keep(rw, rh);
-        if (fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok()) {
+        if (small_levels && fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok()) {
             const auto asked_blk = na::fold::BlockFor(fold_asked);
             na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), na::fold::Folded(rw, asked_blk.x), na::fold::Folded(rh, asked_blk.y));
         }
         // The asked level's own NVIDIA working set is made beside the game while the picture before it is still
         // on screen (Cort 2026-12-10: "Two working sets, no hitch"); DLAA's set stays, so neither switch makes
         // or releases anything on the game's frames.
-        if (fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok() && !levels_nvidia && nvidia_asked) {
+        if (fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok() && small_levels && nvidia_asked) {
             const auto ab = na::fold::BlockFor(fold_asked);
             const auto ap = na::fold::Pick(fold_asked);
             na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf,
                                na::j2::flow::Fold{static_cast<uint8_t>(ab.x), static_cast<uint8_t>(ab.y), static_cast<uint8_t>(ap.x), static_cast<uint8_t>(ap.y)});
         }
-        if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures && g_fold.pass.Ok()) {
+        if (small_levels && sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures && g_fold.pass.Ok()) {
             const auto& ready_planes = g_fold.pass.PlanesFor(sampled_mode);
             folded_ready = na::j2::compute_flow::Ready(ready_planes.w, ready_planes.h);
         }
@@ -5550,6 +5553,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                : folded_prime ? "the folded picture before this one was not delivered: this frame records it beside the whole-picture pair"
                                : sampled_mode == na::fold::Mode::Off ? "no settled folded level, or something needs the whole motion field (warm-up, capture, debug view, MSAA)"
                                : !measured ? "a camera is in use (the search serves the camera fit at full size)"
+                               : !small_levels ? "levels are measured at full size (flow/small-picture-at-levels is off)"
                                : !g_fold.pass.Ok() ? "the fold pass is not available" : "the folded size's working set is still being built");
         }
     }

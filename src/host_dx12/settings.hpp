@@ -191,11 +191,20 @@ struct Settings {
     // its tests switch it on; nothing else does. 0 = shelved, 1 = the world drawn small is tried first.
     std::atomic<uint32_t> world_small_offered{0};
     // VARIANT: flow/nvidia-on-block-shaded-levels
-    // 0 (default): Quality and Performance in the shaders method are measured by the AMD search on the
-    // level's folded picture; NVIDIA's engine measures DLAA. 1: NVIDIA's engine measures the levels too, on
-    // the whole picture. Cort's WWII walking capture of 2026-12-10 replayed on the RTX card: the AMD search
-    // on the folded picture left no pixel without motion, NVIDIA's at a level left 10 to 34 % without.
-    std::atomic<uint32_t> flow_nvidia_on_levels{0};
+    // 1 (default since 2026-12-11): with no camera in use, Quality and Performance in the shaders method are
+    // measured on the WHOLE picture, by NVIDIA's engine (its blocks averaged in the engine's encode, only the
+    // kept pixels decided); where NVIDIA's engine cannot run, the AMD search measures the whole picture and
+    // stays. 0: the AMD search measures the whole picture. Why the whole picture: Cort's WWII run of
+    // 2026-12-10 11:27 PM PT (camera dropped, Performance) replayed on the RTX card: places off by more than
+    // a pixel after DLSS were 9.5 % and 5.2 % measured on the small picture (worse than no motion at all,
+    // 7.8 %) and 4.6 % and 3.2 % measured on the whole picture. Cort 2026-12-11 12:01 AM PT: "I'd prefer
+    // optical flow at full screen and live with the cost."
+    std::atomic<uint32_t> flow_nvidia_on_levels{1};
+    // VARIANT: flow/small-picture-at-levels
+    // 0 (default): see above. 1: the earlier way, kept: a level's motion is measured on its own small
+    // (folded) picture, by NVIDIA's engine on the small picture (flow/nvidia-on-the-small-picture) or the AMD
+    // search there. Cheaper (about 2 ms of GPU at Performance); its vectors are coarser than the output grid.
+    std::atomic<uint32_t> flow_small_picture_at_levels{0};
     // VARIANT: flow/engine-ladder
     // 1 (default): the Referee decides once per game install which optical flow engine measures (Cort
     // 2026-12-10 2:39 PM PT; core/referee_flow_ladder.hpp, diag/flow_ladder.hpp). 0: NVIDIA's engine wherever
