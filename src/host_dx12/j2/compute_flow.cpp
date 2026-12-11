@@ -33,6 +33,7 @@ std::atomic<uint32_t> g_loosen{settings::kObjectFlowLoosen}; // tests can exerci
 std::atomic<bool> g_candidates{true}; // SetFrameCandidates; read at each Record
 std::atomic<bool> g_candidates_nvidia{true}; // SetFrameCandidatesForNvidia (variant flow/frame-candidates-for-nvidia)
 std::atomic<bool> g_screen_fit{true}; // SetScreenFit; read at each Record
+std::atomic<bool> g_undecided_engine{true}; // SetEngineAnswerWhereUndecided (variant motion/engine-answer-where-undecided); read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
 namespace {
 // Kept motion pictures made up front: at most two were ever in use at once in the fixtures (this frame's and the last;
@@ -590,13 +591,15 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);c->uav(work,1,kUav+1,c->mask.Get(),DXGI_FORMAT_R32_FLOAT);
         if(ok){
             const bool sampled=f.sample_x>1 || f.sample_y>1;
+            // flow_shaders.hpp undecided_engine (accept's cost_max; accept does not run here).
+            Constants mc=cb;mc.cost_max=g_undecided_engine.load(std::memory_order_relaxed)?1u:0u;
             if(sampled && f.sample_pick_x<f.sample_x && f.sample_pick_y<f.sample_y){
                 // flow_shaders.hpp sample_code / sample_size (accept's two words; accept does not run here).
                 const unsigned sw=(w-f.sample_pick_x+f.sample_x-1)/f.sample_x,sh=(h-f.sample_pick_y+f.sample_y-1)/f.sample_y;
-                Constants mc=cb;mc.have_hist=unsigned(f.sample_x)|(unsigned(f.sample_y)<<8)|(unsigned(f.sample_pick_x)<<16)|(unsigned(f.sample_pick_y)<<24);
+                mc.have_hist=unsigned(f.sample_x)|(unsigned(f.sample_y)<<8)|(unsigned(f.sample_pick_x)<<16)|(unsigned(f.sample_pick_y)<<24);
                 mc.agree_min=sw|(sh<<16);
                 c->dispatch(l,work,1,c->pso_measure.Get(),mc,false,(sw+7)/8,(sh+7)/8);++stats.sampled_pairs;
-            }else c->dispatch(l,work,1,c->pso_measure.Get(),cb);
+            }else c->dispatch(l,work,1,c->pso_measure.Get(),mc);
         }
         order(l);move(l,c->mask.Get(),U,S);move(l,c->total.Get(),U,S);
         if(ok){
@@ -675,6 +678,7 @@ void SetLoosen(uint32_t percent){g_loosen.store(percent>100?100u:percent,std::me
 void SetFrameCandidates(bool on){g_candidates.store(on,std::memory_order_relaxed);}
 void SetFrameCandidatesForNvidia(bool on){g_candidates_nvidia.store(on,std::memory_order_relaxed);}
 void SetScreenFit(bool on){g_screen_fit.store(on,std::memory_order_relaxed);}
+void SetEngineAnswerWhereUndecided(bool on){g_undecided_engine.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     if(slot.cut_seed){c->cut_seeded=true;slot.cut_seed=false;}
     if(slot.pair && slot.hist_written>=0){c->hist_read=static_cast<unsigned>(slot.hist_written);c->hist_frame=t.frame.frame;c->hist_generation=t.frame.generation;slot.hist_written=-1;}stats.last_submitted_frame=t.frame.frame;last_submit_tick=GetTickCount64();}
@@ -750,9 +754,9 @@ void DescribeStats(const Stats& s,char* text,size_t capacity){
         const double all=double(s.total_sum[0]+s.total_sum[1]+s.total_sum[2]+s.total_sum[3]+s.total_sum[4]+s.total_sum[5]+s.total_sum[6]+s.total_sum[7]); // 3: follows its own region; 6: told nothing (screen_motion.hpp "A guess only where the picture does not contradict it")
         if(!s.total_sum_pairs || all<=0){std::snprintf(text,capacity,"Measured motion (no camera): %llu pictures taken, %llu pairs measured. Waiting for the first completed pair. %s",
             (unsigned long long)s.total_frames,(unsigned long long)s.total_pairs,s.reason);return;}
-        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% following their own region's, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
+        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% the engine's own vector where the pictures could not decide, %.1f%% following their own region's, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
             (unsigned long long)s.total_sum_pairs,100.0*double(s.total_sum[0]+s.total_sum[7])/all,100.0*double(s.total_sum[0])/all,100.0*double(s.total_sum[7])/all,
-            100.0*double(s.total_sum[2]+s.total_sum[4]+s.total_sum[5])/all,100.0*double(s.total_sum[3])/all,100.0*double(s.total_sum[1]+s.total_sum[6])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
+            100.0*double(s.total_sum[2]+s.total_sum[4])/all,100.0*double(s.total_sum[5])/all,100.0*double(s.total_sum[3])/all,100.0*double(s.total_sum[1]+s.total_sum[6])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
     if(!s.submitted || s.submit_age_ms>2000){std::snprintf(text,capacity,"AMD flow: no new submission%s. %s Frames submitted %llu, paired %llu, skipped %llu.",
         s.submitted?" recently":" yet",s.reason,(unsigned long long)s.submitted,(unsigned long long)s.submitted_pairs,(unsigned long long)(s.busy+s.unavailable));return;}
     if(!s.samples || !s.total){std::snprintf(text,capacity,"AMD flow: frames submitting. Paired %llu / %llu, skipped %llu. Waiting for a completed pixel sample.",

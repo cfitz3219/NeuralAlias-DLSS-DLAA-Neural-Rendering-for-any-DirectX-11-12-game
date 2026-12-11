@@ -184,10 +184,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 //  - One sample is not a texture: the window's contrast is taken with the one sample that carries
 //    most of its range set aside.
 //  - Validity written: 1 measured (with the screen, or moving by itself), 0.5 the screen's own
-//    motion where the pictures could not measure, 0 nothing known (no model to follow).
+//    motion where the pictures could not measure (or the engine's refined vector, where it explains them
+//    clearly better: motion/engine-answer-where-undecided), 0 nothing known (no model to follow).
 static const float kTotalImageAbs = 0.08, kTotalImageRel = 0.15, kTotalTextureMin = 0.03;
 static const float kTotalStillRatio = 0.5, kTotalBound = 1.0, kTotalDamp = 2e-5, kTotalEdge = 0.05;
 static const float kTotalApproximate = 0.5;
+// VARIANT: motion/engine-answer-where-undecided (total_motion.hpp EngineAnswersUndecided, Params::undecided_slack).
+static const float kTotalUndecidedSlack = 3.0;
 float cur_luma(float2 q) { return luma(t_cur.SampleLevel(s_lin, q / float2(w, h), 0).rgb); }
 float prev_luma(float2 q) { return luma(t_prev.SampleLevel(s_lin, q / float2(w, h), 0).rgb); }
 // The current picture around p: nine places two pixels apart, each one's gradient (central
@@ -286,9 +289,12 @@ bool window_two_way(Window win) {
 // search vector (total_motion.hpp BestVector). False: the pictures cannot measure here (flat, or
 // neither explains them). e_with: the error `hyp` leaves exactly; limit: what counts as explaining;
 // e_snap: the least error `hyp` leaves within its refinement's bound (the sampling snap's range).
+// eng / e_eng: the search's (the engine's) vector after its refinement and the error it leaves; e_eng < 0
+// when it was not refined (a flat window, or no vector other than `hyp`) (total_motion.hpp EngineAnswer).
 bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light,
-                 out float2 best, out float e_best, out float e_with, out float limit, out float e_snap) {
-    best = hyp; e_best = 0; e_with = 0; limit = 0; e_snap = 0;
+                 out float2 best, out float e_best, out float e_with, out float limit, out float e_snap,
+                 out float2 eng, out float e_eng) {
+    best = hyp; e_best = 0; e_with = 0; limit = 0; e_snap = 0; eng = 0; e_eng = -1.0;
     Window win = window_at(p, match_light);
     bool textured = win.contrast >= kTotalTextureMin && (!match_light || win.a.x + win.a.z >= kTotalDamp);
     if (textured) {
@@ -297,6 +303,7 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
         if (raw_on && any(raw != hyp)) {
             float4 r = refine(p, raw, win, match_light);
             if (r.z <= z.z) { best = r.xy; e_best = r.z; }
+            eng = r.xy; e_eng = r.z;
         }
         // Explaining the picture: a small error in itself and small beside the window's own contrast.
         limit = min(kTotalImageAbs, kTotalImageRel * win.contrast);
@@ -318,6 +325,8 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
 #define fit_tile_next agree_cos // the tile scale of the weights this pass leaves for the next; 0 or less: every weight 1
 #define sample_code have_hist  // measure: block x | block y << 8 | pick x << 16 | pick y << 24; 0 = every pixel (accept's own words)
 #define sample_size agree_min  // measure, sampled: the grid of kept pixels, width | height << 16
+#define undecided_engine cost_max // measure: 1 = where the picture check is undecided the engine's refined vector may answer
+                                  // (VARIANT motion/engine-answer-where-undecided); 0 = the screen's motion always does there
 static const float kFitRobust = 1.5, kFitMinSamples = 256.0, kFitMinAgree = 0.5, kFitMaxVector = 512.0, kFitDamping = 1e-4;
 static const float kFitTileFinal = 0.1, kFitTileNoise = 9.0; // screen_motion.hpp Params::tile_final_px, tile_noise
 // screen_motion.hpp LayerParams and kDepthBins.
@@ -414,7 +423,8 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
         float2 best; float e_best, e_with, limit, e_snap;
         // A coherent brightness change is not a shift. Without this, a
         // changing light on a strong slope biases the fitted camera motion.
-        bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap);
+        float2 eng_unused; float e_eng_unused;
+        bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap, eng_unused, e_eng_unused);
         o = float4(best, nearness_of(t_color[c].x), !confirmed ? 0.0 : window_two_way(window_at(p, true)) ? 2.0 : 1.0);
     }
     u_enc[id.xy] = o;
@@ -943,7 +953,8 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // motion; 7 measured, moving with the screen (exactly still when there is no model).
         // 3 not measurable, follows its own region's measured motion (the picture contradicts the fit);
         // 6 not measurable and told nothing for the same reason, no region speaking.
-        // 4 and 5 (the search's vector handed on) are no longer written. Slot 8: a scene cut.
+        // 4 (the search's raw vector handed on) is no longer written. 5 not measurable, the engine's refined vector
+        // (motion/engine-answer-where-undecided). Slot 8: a scene cut.
         uint why = 1;
         float2 v = 0;
         float valid = 0;
@@ -990,8 +1001,8 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
             }
             if (have_screen && !by_region) hyp = screen_at(p, min(own_nearness, t_res[int2(5, row)].y), row);
-            float2 best; float e_best, e_with, limit, e_snap;
-            if (best_vector(p, hyp, raw_on, raw, false, best, e_best, e_with, limit, e_snap)) {
+            float2 best, eng; float e_best, e_with, limit, e_snap, e_eng;
+            if (best_vector(p, hyp, raw_on, raw, false, best, e_best, e_with, limit, e_snap, eng, e_eng)) {
                 valid = 1.0;
                 // The hypothesis stands unless the pixel's own vector explains the picture clearly
                 // better. With a model: inside the sampling snap's range the pictures cannot tell
@@ -1006,7 +1017,15 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 if (with_screen) { why = 7; v = hyp; }
                 else { why = 0; v = best; }
-            } else if (have_screen) { v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2; }
+            } else if (have_screen) {
+                v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2;
+                // Undecided: the engine's refined vector answers when it lies outside the sampling snap's range around
+                // the screen's (or the region's) motion, explains the picture clearly better than that motion does
+                // anywhere inside the range, and still explains it within the slack (total_motion.hpp
+                // EngineAnswersUndecided). 5: the engine's vector, not confirmed.
+                if (undecided_engine != 0u && e_eng >= 0.0 && any(abs(eng - hyp) > kTotalBound) &&
+                    e_eng <= kTotalStillRatio * e_snap && e_eng <= kTotalUndecidedSlack * limit) { v = eng; why = 5; }
+            }
             else if (withheld) why = 6;
         }
         u_enc[px] = float4(v, 0, 0);

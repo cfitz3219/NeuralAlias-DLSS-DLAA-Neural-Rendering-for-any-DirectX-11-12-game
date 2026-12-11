@@ -103,6 +103,12 @@ void SetFrameCandidatesForNvidia(bool on);
 // such pixels are not known (validity 0). For the GPU fixtures' with/without comparison; no setting
 // reaches it. Read at each Record.
 void SetScreenFit(bool on);
+// VARIANT: motion/engine-answer-where-undecided
+// On by default. Frame::total only: where the picture check is undecided, the engine's refined vector answers
+// instead of the screen's motion when it explains the pictures clearly better (core/total_motion.hpp
+// EngineAnswersUndecided); off, the screen's motion always answers there (the rule before 2026-12-10). For the
+// replay's and the GPU fixtures' with/without comparison; no setting reaches it. Read at each Record.
+void SetEngineAnswerWhereUndecided(bool on);
 struct Gates { float image_ratio, image_abs, texture_min, agree_px, agree_cos, consistency_px; uint32_t agree_min; bool sky; };
 Gates GatesFor(uint32_t percent); // pure, for tests and the panel
 void Reset(); // old contexts stay retained by their executable/GPU recordings

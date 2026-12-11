@@ -42,6 +42,7 @@ using namespace na::motion::total;
 
 namespace {
 constexpr int kW = 160, kH = 120;
+constexpr float kGrain = 0.5f; // grain of the previous picture's own in the undecided case (luma, peak to peak)
 
 float Hash(int x, int y)
 {
@@ -328,6 +329,79 @@ int main()
                 }
             CHECK(moving > inside * 9 / 10);
             NEAR(mean / moving, -2.5, 0.05);
+        }},
+        {"where the picture check is undecided, the engine's own vector answers when it explains the picture clearly better", [] {
+            // VARIANT motion/engine-answer-where-undecided (Sol's WWII measurement, 2026-12-10). A textured square slides
+            // 2.5 px over still ground, the screen's motion says "still", and the previous picture carries grain of its
+            // own (leaves that change, dust, a soldier's cloth), so no hypothesis explains the square within `limit`.
+            const auto square = [](float x, float y) { return 0.5f + 0.45f * std::sin(x * 0.9f) * std::sin(y * 0.8f + 0.5f); };
+            const auto world = [=](float shift) {
+                return [=](float x, float y) {
+                    const float sx = x - shift;
+                    return sx >= 50 && sx < 110 && y >= 30 && y < 90 ? square(sx, y) : Ground(x, y, false);
+                };
+            };
+            Pair pair = MakePair(world(0), world(2.5f), true);
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < kW; ++x) {
+                    float& v = pair.previous[size_t(y) * kW + x];
+                    v = Q8(v + kGrain * (Hash(x + 501, y + 77) - 0.5f));
+                }
+            const Image cur{pair.current.data(), kW, kH}, prev{pair.previous.data(), kW, kH};
+            Params before;
+            before.engine_where_undecided = false;
+            struct Count { int inside = 0, measured = 0, screen = 0, engine = 0; double mean = 0; float worst = 0; };
+            const auto run = [&](float raw_x, const Params& p, const char* name) {
+                Count c;
+                for (int y = 38; y < 84; ++y)
+                    for (int x = 60; x < 104; ++x) {
+                        const Result r = MeasurePixel(cur, prev, float(x) + 0.5f - pair.jitter[0], float(y) + 0.5f - pair.jitter[1], true, raw_x, 0, p,
+                                                      true, 0, 0);
+                        ++c.inside;
+                        if (r.valid == kMeasured) ++c.measured;
+                        else if (r.why == kScreen) { ++c.screen; CHECK(r.x == 0 && r.y == 0 && r.valid == kApproximate); }
+                        else if (r.why == kUnconfirmed) {
+                            ++c.engine;
+                            CHECK(r.valid == kApproximate);
+                            c.mean += r.x;
+                            c.worst = (std::max)(c.worst, std::hypot(r.x + 2.5f, r.y));
+                        }
+                        else CHECK(false);
+                    }
+                if (c.engine) c.mean /= c.engine;
+                std::printf("  %-36s measured %5.1f%%  screen %5.1f%%  engine %4d of %4d  engine mean %+.3f worst error %.3f\n", name,
+                            100.0 * c.measured / c.inside, 100.0 * c.screen / c.inside, c.engine, c.inside, c.mean, c.worst);
+                return c;
+            };
+            const Count old_rule = run(-3, before, "grainy square, search -3, rule before");
+            const Count now = run(-3, {}, "grainy square, search -3");
+            CHECK(old_rule.engine == 0 && old_rule.screen > old_rule.inside / 2); // the case Sol measured: the screen's "still" was handed on
+            CHECK(now.engine * 10 > old_rule.screen * 7 && now.screen * 3 < old_rule.screen); // most of the undecided square now gets its own motion
+            NEAR(now.mean, -2.5, 0.15);
+            CHECK(now.worst < 1.0f); // under that much grain; the screen's answer there was 2.5 px off at every one of them
+            CHECK(now.measured == old_rule.measured); // what the pictures confirm is not touched
+            // A wrong engine vector does not win: the search says the square moved 7 px.
+            const Count wrong = run(-7, {}, "grainy square, search -7 (wrong)");
+            CHECK(wrong.engine * 20 < wrong.inside);
+            // Still grainy ground, the search wrong by 3 px everywhere, or by under a pixel (inside the sampling snap's
+            // range, where a still thing's jitter lives): nothing is handed on.
+            const Pair ground = MakePair([](float x, float y) { return Ground(x, y, false); }, [](float x, float y) { return Ground(x, y, false); }, true);
+            std::vector<float> grainy = ground.previous;
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < kW; ++x) grainy[size_t(y) * kW + x] = Q8(grainy[size_t(y) * kW + x] + kGrain * (Hash(x + 501, y + 77) - 0.5f));
+            const Image gc{ground.current.data(), kW, kH}, gp{grainy.data(), kW, kH};
+            for (const float search : {-3.0f, -0.75f}) {
+                int engine = 0, all = 0;
+                for (int y = 10; y < kH - 10; ++y)
+                    for (int x = 10; x < kW - 10; ++x) {
+                        const Result r = MeasurePixel(gc, gp, float(x) + 0.5f - ground.jitter[0], float(y) + 0.5f - ground.jitter[1], true, search, 0, {},
+                                                      true, 0, 0);
+                        ++all;
+                        if (r.why == kUnconfirmed) ++engine;
+                    }
+                std::printf("  still grainy ground, search %+.2f: the engine answers at %d of %d\n", search, engine, all);
+                CHECK(engine * 100 < all);
+            }
         }},
         {"a still light smaller than a pixel gets no motion of its own, and a real mover keeps its", [] {
             // A dark sky with lights smaller than a pixel; with `wire` >= 0, a thin wire of that slope;

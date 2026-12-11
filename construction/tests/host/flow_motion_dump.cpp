@@ -41,6 +41,9 @@
 //                   scaled to it. Left out: the arbiter's default. 64 is what the program used until 2026-12-09.
 //   --mode total    the program's no-camera path: total motion measured on the two pictures, with
 //                   the screen's own motion fitted where they cannot measure. --loosen is not read there.
+//   --undecided-engine on|off  (--mode total) where the picture check is undecided, may the engine's refined vector
+//                   answer instead of the screen's motion (VARIANT motion/engine-answer-where-undecided)? Left out:
+//                   on, as the live build. off: the rule before 2026-12-10, for a before/after on the same capture.
 //
 // Out: NNNNN-motion.raw (two 32-bit floats a pixel, tight rows, pixels, previous minus current: the
 // replay tool's --motion-dir format) and NNNNN-prov.raw (one byte a pixel, the arbiter's provenance:
@@ -263,7 +266,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--undecided-engine on|off]\n");
     return 2;
 }
 } // namespace
@@ -280,6 +283,7 @@ int main(int argc, char** argv)
     na::fold::Block sample_block{};
     std::string compare_dir;
     bool nvidia = false;
+    bool undecided_engine = true; // VARIANT motion/engine-answer-where-undecided, as the live build
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -302,8 +306,15 @@ int main(int argc, char** argv)
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--residual-max" && value) { residual_max = static_cast<float>(std::strtod(value, nullptr)); ++i; }
+        else if (a == "--undecided-engine" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            undecided_engine = on == "on";
+            ++i;
+        }
         else return Usage();
     }
+    na::j2::compute_flow::SetEngineAnswerWhereUndecided(undecided_engine);
     const bool total = mode == "total", camera = mode == "camera", game = mode == "game";
     if (!total && !camera && !game && mode != "none") return Usage();
     if (nvidia && !total && !game) return Usage();
@@ -312,7 +323,7 @@ int main(int argc, char** argv)
     if (sampled && ((!total && !game) || input_block.x != 1 || input_block.y != 1)) return Usage();
     CreateDirectoryA(out_dir.c_str(), nullptr);
     fopen_s(&g_log, (out_dir + "\\flow.log").c_str(), "wb");
-    Log("flow_motion_dump: folder=%s mode=%s loosen=%u", folder.c_str(), mode.c_str(), loosen);
+    Log("flow_motion_dump: folder=%s mode=%s loosen=%u undecided_engine=%s", folder.c_str(), mode.c_str(), loosen, undecided_engine ? "on" : "off");
 
     std::vector<uint8_t> bytes;
     if (!ReadBytes(FrameFile(folder, 0, "meta.json"), &bytes)) { Log("FATAL: no 00000-meta.json in %s", folder.c_str()); return 1; }
