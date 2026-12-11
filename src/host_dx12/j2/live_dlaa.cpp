@@ -3235,7 +3235,7 @@ void update_depth_reads()
     if (want && g.frame >= next_log) {
         next_log = g.frame + (logs ? 600 : 120);
         ++logs;
-        char line[448];
+        char line[640];
         na::j2::depth_reads::Format(line, sizeof line);
         na::eventlog::Emit("depth_reads", "%s", line);
     }

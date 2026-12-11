@@ -39,12 +39,16 @@
 
 namespace na::referee {
 
-enum class LeftClass : uint8_t { OtherTarget, OwnViewport, RuleOff, StationarySource, Deferred, Other, FullScreen, Count };
+// 2026-12-11 (core/screen_depth_reader.hpp): two classes for a full-screen pass that reads the scene depth onto a side
+// picture with no depth bound (fog, atmosphere): give it the game's real depth, or move it and its copy-back onto the
+// sample. Added at the end so a saved Referee memory keeps its meaning. Tried after every other class, before full_screen.
+enum class LeftClass : uint8_t { OtherTarget, OwnViewport, RuleOff, StationarySource, Deferred, Other, FullScreen,
+                                 DepthReaderRealDepth, DepthReaderOnSample, Count };
 constexpr unsigned kLeftClasses = unsigned(LeftClass::Count);
 inline const char* LeftClassName(unsigned c)
 {
     constexpr const char* names[kLeftClasses] = {"other_target", "own_viewport", "rule_off", "stationary_source", "deferred",
-                                                 "other", "full_screen"};
+                                                 "other", "full_screen", "depth_reader_real_depth", "depth_reader_on_sample"};
     return c < kLeftClasses ? names[c] : "none";
 }
 
@@ -336,20 +340,29 @@ private:
         trial_ = -1;
         phase_ = Phase::Watch;
     }
+    // Classes tried only once every ordinary class has had its turn, in this order: a depth-reading screen pass
+    // with the game's real depth (changes no position), then moved onto the sample, then full-screen passes.
+    static bool Late(unsigned c)
+    {
+        return c == unsigned(LeftClass::FullScreen) || c == unsigned(LeftClass::DepthReaderRealDepth) ||
+               c == unsigned(LeftClass::DepthReaderOnSample);
+    }
     int Next(const CoverageWindow& w) const
     {
         const auto ready = [&](unsigned c) { return verdict_[c] == Verdict::Unknown && w.left[c] > 0; };
         for (unsigned c = 0; c < kLeftClasses; ++c)
-            if (c != unsigned(LeftClass::FullScreen) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
+            if (!Late(c) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
         for (int pass = 0; pass < 2; ++pass)
             for (unsigned c = 0; c < kLeftClasses; ++c) {
-                if (c == unsigned(LeftClass::FullScreen)) continue;
+                if (Late(c)) continue;
                 const bool avoided = (avoided_ >> c) & 1u;
                 if ((pass == 0) == avoided) continue;
                 if (ready(c)) return int(c);
             }
-        // Full-screen passes last, only when nothing else is waiting.
-        return ready(unsigned(LeftClass::FullScreen)) ? int(LeftClass::FullScreen) : -1;
+        constexpr LeftClass late[] = {LeftClass::DepthReaderRealDepth, LeftClass::DepthReaderOnSample, LeftClass::FullScreen};
+        for (const LeftClass c : late)
+            if (ready(unsigned(c))) return int(c);
+        return -1;
     }
 
     Phase phase_ = Phase::Watch;

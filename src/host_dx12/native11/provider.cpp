@@ -72,6 +72,7 @@
 #include <unordered_set>
 #include <vector>
 #include "core/referee_painter.hpp"
+#include "core/screen_depth_reader.hpp"
 
 namespace na::native11 {
 namespace {
@@ -436,6 +437,7 @@ struct Ctx {
     bool vpj_shader_depth = false;
     bool vpj_still_mesh = false; // VARIANT: referee/sample-locked-dropout (moved at the Referee's ask)
     bool vpj_overlay = false;    // VARIANT: jitter/scene-overlays (an untested mesh into the scene colour)
+    bool side_real_depth = false; // VARIANT: referee/depth-reading-screen-pass: this pass reads the game's own depth
     // VARIANT: jitter/stationary-source-readers: depth-like layers written this frame on the game's own grid
     // (R32_FLOAT targets drawn by draws that did not take the live sample), proven exact copies of them, and
     // which pixel-shader slots read one now.
@@ -492,7 +494,7 @@ struct Ctx {
         rt_count = 0;
         raster_depth_layer = {};
         target_width = target_height = 0;
-        depth_layer_target = material_layer_target = vpj_shader_depth = vpj_still_mesh = vpj_overlay = false;
+        depth_layer_target = material_layer_target = vpj_shader_depth = vpj_still_mesh = vpj_overlay = side_real_depth = false;
         stationary = {};
         vpj_still_class = 0;
         depth_test = true;
@@ -761,7 +763,7 @@ std::mutex g_cov_m;
 std::unordered_set<uint64_t> g_cov_trial_sigs, g_cov_still_sigs; // under g_cov_m
 uint64_t g_cov_decisions = 0;                                    // under g_cov_m
 std::atomic<uint64_t> g_cov_moved{0}, g_cov_kept_still{0};
-std::atomic<uint64_t> g_cov_left_total[8]{}; // every frame's left-off draws by LeftClass, summed (tests, log)
+std::atomic<uint64_t> g_cov_left_total[na::referee::kLeftClasses]{}; // every frame's left-off draws by LeftClass, summed (tests, log)
 uint64_t CoverageSignature(const void* pixel_shader, uint64_t vertices, uint8_t still)
 {
     return (reinterpret_cast<uintptr_t>(pixel_shader) * 1099511628211ull) ^ (vertices << 8) ^ still;
@@ -819,6 +821,13 @@ bool StationaryHas(const Ctx* x, Id r);
 void StationaryAdd(Ctx* x, Id r);
 void StationaryRemove(Ctx* x, Id r);
 uint32_t g_vpj_frame_still_by[kStillClasses] = {};
+// VARIANT: referee/depth-reading-screen-pass (core/screen_depth_reader.hpp): full-screen passes that read the scene
+// depth onto a side picture, left off the sample this frame (game's thread, immediate context), the side pictures
+// they painted this frame (their copy-back is the pass that reads one into the scene colour), and totals for the log.
+std::atomic<uint32_t> g_side_frame_left{0};
+Id g_side_pictures[4] = {};
+uint32_t g_side_pictures_frame = 0;
+std::atomic<uint64_t> g_side_readers{0}, g_side_copy_backs{0}, g_side_real_depth{0}, g_side_on_sample{0};
 constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this is a mesh
 std::atomic<uint64_t> g_vpj_unshifted{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
@@ -2484,6 +2493,74 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
         const Id colour = g_sel_color.load(std::memory_order_relaxed);
         if (colour && x->rt0 == colour) x->vpj_still_class = kStillFullScreen;
     }
+    // VARIANT: referee/depth-reading-screen-pass (core/screen_depth_reader.hpp): a full-screen pass with no scene depth
+    // tested that reads the scene depth onto a side picture (fog, atmosphere), and the pass that copies that picture
+    // back into the scene colour. Two Referee classes try them: the game's real depth, or the sample.
+    x->side_real_depth = false;
+    if (on && !x->deferred && !x->vpj_shader_depth && !x->vpj_still_mesh && !x->vpj_overlay && vertices &&
+        vertices <= kFullScreenPassVertices) {
+        const Id colour = g_sel_color.load(std::memory_order_relaxed);
+        const uint32_t frame = g_exact_frame.load(std::memory_order_relaxed);
+        if (g_side_pictures_frame != frame) { g_side_pictures_frame = frame; for (auto& p : g_side_pictures) p = 0; }
+        na::referee::ScreenDepthReader r;
+        r.sample_live = r.screen_pass = true;
+        r.tests_scene_depth = scene_depth && x->depth == scene_depth && x->depth_test;
+        r.reads_scene_depth = x->depth_reads.slots[static_cast<size_t>(DepthStage::Pixel)].any();
+        r.writes_scene_colour = colour && x->rt0 == colour;
+        r.has_target = x->rt0 != 0;
+        r.scene_size = x->target_width && x->target_width == g_sel_depth_w.load(std::memory_order_relaxed) &&
+                       x->target_height == g_sel_depth_h.load(std::memory_order_relaxed);
+        const bool reader = na::referee::IsSideDepthReader(r);
+        bool copy_back = false;
+        if (!reader && r.writes_scene_colour && g_side_pictures[0]) {
+            na::referee::SideCopyBack cb;
+            cb.sample_live = cb.screen_pass = cb.writes_scene_colour = true;
+            constexpr UINT kSlots = 16;
+            ID3D11ShaderResourceView* views[kSlots] = {};
+            Inside in;
+            c->PSGetShaderResources(0, kSlots, views);
+            for (auto* view : views) {
+                if (!view) continue;
+                const Id id = ResourceOfView(view);
+                view->Release();
+                for (const Id p : g_side_pictures) cb.reads_side_picture = cb.reads_side_picture || (p && p == id);
+            }
+            copy_back = na::referee::IsSideCopyBack(cb);
+        }
+        if (reader) {
+            bool known = false;
+            for (const Id p : g_side_pictures) known = known || p == x->rt0;
+            for (auto& p : g_side_pictures) if (!known && !p) { p = x->rt0; known = true; }
+        }
+        if (reader || copy_back) {
+            using L = na::referee::LeftClass;
+            const uint32_t mask = g_cov_mask.load(std::memory_order_acquire);
+            const int trial = g_cov_trial.load(std::memory_order_relaxed);
+            bool real = (mask >> unsigned(L::DepthReaderRealDepth)) & 1u, sample_on = (mask >> unsigned(L::DepthReaderOnSample)) & 1u;
+            // Put back by an earlier trial: that pass stays as the game drew it, the class goes on for the others.
+            const auto still = [&](L cls) {
+                const uint64_t sig = CoverageSignature(x->pixel_shader, vertices, uint8_t(0x40u + unsigned(cls)));
+                std::lock_guard<std::mutex> lock(g_cov_m);
+                if (g_cov_still_sigs.count(sig)) { g_cov_kept_still.fetch_add(1, std::memory_order_relaxed); return true; }
+                if (trial == int(cls)) g_cov_trial_sigs.insert(sig);
+                return false;
+            };
+            if (real && still(L::DepthReaderRealDepth)) real = false;
+            if (sample_on && still(L::DepthReaderOnSample)) sample_on = false;
+            const auto act = na::referee::SideReaderActs(real, sample_on, copy_back);
+            x->side_real_depth = act.real_depth;
+            if (act.on_sample) {
+                force = true;
+                x->vpj_still_class = kStillNone;
+                g_cov_moved.fetch_add(1, std::memory_order_relaxed);
+                g_side_on_sample.fetch_add(1, std::memory_order_relaxed);
+            } else if (reader) {
+                g_side_frame_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (act.real_depth) g_side_real_depth.fetch_add(1, std::memory_order_relaxed);
+            (reader ? g_side_readers : g_side_copy_backs).fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     // VARIANT: referee/coverage-trial: the classes the Referee moves onto the sample, draw signature by draw signature.
     if (on && x->vpj_still_class != kStillNone) {
         const uint32_t mask = g_cov_mask.load(std::memory_order_acquire);
@@ -3609,7 +3686,9 @@ void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, F
     const bool has_binding = dispatch ? reads.slots[static_cast<size_t>(DepthStage::Compute)].any() :
         (reads.slots[static_cast<size_t>(DepthStage::Pixel)] | reads.slots[static_cast<size_t>(DepthStage::Vertex)]).any();
     // A draw moved onto the sample reads the scene's own depth: both are on the same grid.
-    if (has_binding && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh)) && (state->depth != depth || state->depth_read_only)) {
+    // VARIANT: referee/depth-reading-screen-pass: a pass the Referee hands the game's real depth reads it unchanged.
+    if (has_binding && (dispatch || !(state->vpj_shader_depth || state->vpj_still_mesh || state->side_real_depth)) &&
+        (state->depth != depth || state->depth_read_only)) {
         DepthBindings bindings(context, state, depth, dispatch);
         forward();
     } else forward();
@@ -5984,6 +6063,10 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (cls >= 0 && g_vpj_frame_still_by[sc]) g_cov_left_total[cls].fetch_add(g_vpj_frame_still_by[sc], std::memory_order_relaxed);
     }
     for (auto& n : g_vpj_frame_still_by) n = 0;
+    if (const uint32_t side = g_side_frame_left.exchange(0, std::memory_order_relaxed)) {
+        g_cov_left_total[unsigned(na::referee::LeftClass::DepthReaderRealDepth)].fetch_add(side, std::memory_order_relaxed);
+        g_cov_left_total[unsigned(na::referee::LeftClass::DepthReaderOnSample)].fetch_add(side, std::memory_order_relaxed);
+    }
     {   // once a minute, one frame's draws left off the jitter are named in the log (native11_left_draw)
         const uint64_t tick = GetTickCount64();
         const bool name = tick - g_left_name_at.load(std::memory_order_relaxed) >= 60000;
@@ -6012,6 +6095,21 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
             na::eventlog::Emit("native11_jitter", "depth-tested screen passes left on the game's grid: %llu since the last line (%llu in all) by frame %llu; "
                                "they read the scene's pictures pixel for pixel and are shaded per pixel",
                                static_cast<unsigned long long>(n - told), static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_frame));
+            told = n; told_frame = g_frame;
+        }
+    }
+    {   // VARIANT: referee/depth-reading-screen-pass: said on the first frame that has one, then every 3000 frames
+        static uint64_t told = 0, told_frame = 0;
+        const uint64_t n = g_side_readers.load(std::memory_order_relaxed);
+        if (n != told && (!told || g_frame >= told_frame + 3000)) {
+            na::eventlog::Emit("native11_depth_reader",
+                "frame=%llu readers=%llu copy_backs=%llu given_real_depth=%llu moved_onto_sample=%llu (all since start) why=\"full-screen passes "
+                "that read the scene depth onto a side picture with no depth tested, and the passes that copy it back: the Referee's "
+                "classes depth_reader_real_depth and depth_reader_on_sample try them when edges ignore the jitter\"",
+                static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(n),
+                static_cast<unsigned long long>(g_side_copy_backs.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_side_real_depth.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_side_on_sample.load(std::memory_order_relaxed)));
             told = n; told_frame = g_frame;
         }
     }
@@ -6581,6 +6679,10 @@ void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses])
         const int c = CoverageClassOf(s);
         if (c >= 0) out[c] += g_vpj_frame_still_by[s];
     }
+    // A depth-reading screen pass left as the game drew it waits for both of its trials.
+    const uint32_t side = g_side_frame_left.load(std::memory_order_relaxed);
+    out[unsigned(na::referee::LeftClass::DepthReaderRealDepth)] += side;
+    out[unsigned(na::referee::LeftClass::DepthReaderOnSample)] += side;
 }
 void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept)
 {

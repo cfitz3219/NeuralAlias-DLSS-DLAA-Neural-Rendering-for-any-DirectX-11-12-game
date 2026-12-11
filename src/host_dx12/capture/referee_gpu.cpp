@@ -638,7 +638,7 @@ void emit_window(bool force)
                 g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
                 g.coverage_decisions[index].store(control.coverage.Decisions(), std::memory_order_release);
             }
-            char left[256] = "";
+            char left[400] = "";
             int at = 0;
             for (unsigned c = 0; c < kLeftClasses && at < int(sizeof left) - 32; ++c)
                 at += std::snprintf(left + at, sizeof left - size_t(at), "%s%s=%llu", c ? " " : "", LeftClassName(c),
