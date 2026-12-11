@@ -3312,6 +3312,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(SUCCEEDED(g.device->CreateRasterizerState(&rd, &g.hud_scissor)), "HUD panel state");
         na::native11::SetJitterRoute(na::native11::JitterRoute::Viewport);
         auto& st = na::settings::Get();
+        if (GetEnvironmentVariableW(L"NA_TEST_NVIDIA_FLOW_OFF", nullptr, 0)) na::j2::flow::SetEnabled(false); // which engine measured the motion
         st.fg_mode.store(0); st.fg_multiplier.store(2); st.fg_enabled.store(GetEnvironmentVariableW(L"NA_TEST_FG_OFF", nullptr, 0) ? 0u : 1u); // x2, as the menu sets it
         if (GetEnvironmentVariableW(L"NA_TEST_DLAA_HASH", nullptr, 0)) {
             // DLAA alone (x2 Off): a fixed run, then a hash of the scene picture after DLAA's write-back.
