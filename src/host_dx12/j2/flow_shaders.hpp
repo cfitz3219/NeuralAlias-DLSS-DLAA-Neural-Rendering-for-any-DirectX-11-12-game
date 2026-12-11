@@ -50,6 +50,16 @@ void encode(uint3 id : SV_DispatchThreadID) {
     if (half_block.x > 0 || half_block.y > 0)
         c = 0.25 * (t_color.SampleLevel(s_lin, uv + half_block * float2(-1, -1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, -1), 0).rgb +
                     t_color.SampleLevel(s_lin, uv + half_block * float2(-1, 1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, 1), 0).rgb);
+    // VARIANT: motion/flow-input-prefilter (bit 16 of has_cost, this pass only). Astra's input study (2026-12-10,
+    // combined-wwii-dec10 input_j2.cpp): four bilinear samples half a source pixel off the centre on both
+    // diagonals, then twice the intensity before the tone curve. Only the motion images change; the raw-grid
+    // colour below and the player's picture do not.
+    if (has_cost & 0x10000u) {
+        const float2 d = 0.5 / float2(w, h);
+        c = 0.25 * (t_color.SampleLevel(s_lin, uv + d, 0).rgb + t_color.SampleLevel(s_lin, uv - d, 0).rgb +
+                    t_color.SampleLevel(s_lin, uv + float2(d.x, -d.y), 0).rgb + t_color.SampleLevel(s_lin, uv + float2(-d.x, d.y), 0).rgb);
+        c *= 2.0;
+    }
     if (any(isnan(c)) || any(isinf(c))) c = float3(0, 0, 0);
     if (mode == 1) { c = max(c, 0.0); c = srgb_encode(c / (1.0 + c)); }
     else c = saturate(c);
@@ -1120,7 +1130,11 @@ float4 nb_bil4(Texture2D<float4> t, uint2 sz, float2 c) {
 }
 uint2 nb_half_size() { return uint2(w, h) / 2u; }
 uint2 nb_coarse_size() { return uint2(w, h) / 2u / 2u / 2u; }
-uint2 nb_anchors() { return (uint2(w, h) + 7u) / 16u; }
+// nb_anchor and nb_weight: the anchors' spacing, 16 or (VARIANT motion/neighbour-two-grid) 8. nb_apply: 1 when the
+// two-grid evidence and the neighbours' competition run, 0 for the single 16-pixel grid. (A field cut_state uses.)
+#define nb_grid frame_reset
+uint2 nb_anchors_at(uint step) { return (uint2(w, h) + step / 2u - 1u) / step; }
+uint2 nb_anchors() { return nb_anchors_at(16u); }
 // The reference's at() and coarse reads, at a stabilised position s (pixel index minus the jitter).
 float nb_cur(float2 s) { return nb_bil(t_cur, nb_half_size(), (s - 0.5) * 0.5); }
 float nb_prev(float2 s) { return nb_bil(t_prev, nb_half_size(), (s - 0.5) * 0.5); }
@@ -1219,9 +1233,9 @@ float nb_novelty(float f[25], float scale, bool rows) {
 }
 [numthreads(8, 8, 1)]
 void nb_anchor(uint3 id : SV_DispatchThreadID) {
-    const uint2 n = nb_anchors();
+    const uint2 n = nb_anchors_at(nb_grid);
     if (any(id.xy >= n)) return;
-    const uint2 cpx = nb_kept(id.xy * 16u + 8u);
+    const uint2 cpx = nb_kept(id.xy * nb_grid + nb_grid / 2u);
     const float4 aux = t_hist.Load(int3(cpx, 0));
     const uint flags = uint(aux.z + 0.5);
     const float2 hyp = aux.xy;
@@ -1294,7 +1308,7 @@ void nb_anchor(uint3 id : SV_DispatchThreadID) {
 // neighbour that measured the same own motion or, for a clearly larger one, the coarse witness.
 [numthreads(8, 8, 1)]
 void nb_weight(uint3 id : SV_DispatchThreadID) {
-    const int2 n = int2(nb_anchors());
+    const int2 n = int2(nb_anchors_at(nb_grid));
     if (any(int2(id.xy) >= n)) return;
     const float4 a = t_hist.Load(int3(id.xy, 0));
     const float4 checks = t_cur.Load(int3(id.xy, 0));
@@ -1311,6 +1325,7 @@ void nb_weight(uint3 id : SV_DispatchThreadID) {
     }
     const float wt = checks.x * checks.y * max(nb_ramp(corroborated, 0.08, 0.40), checks.z * nb_ramp(length(res), 0.9, 1.45));
     u_enc[id.xy] = float4(wt * a.xy, wt, 0);
+    u_mask[id.xy] = wt; // the weight alone, for nb_apply to read the 8-pixel grid where only a one-channel picture is free
 }
 // The small check of one place (the reference's score()): five places four pixels apart, half-warped both ways.
 float nb_score(float2 s0, float2 v) {
@@ -1321,6 +1336,101 @@ float nb_score(float2 s0, float2 v) {
     float e = 0;
     [unroll] for (int q = 0; q < 5; ++q) { const float d = (a[q] - ma) - (b[q] - mb); e += d * d; }
     return sqrt(e / 5.0);
+}
+// The reference's guarded(): from base toward proposed only as far as the engine's own vector supports it (+0.5 px),
+// further only as far as the small check prefers it.
+float2 nb_guarded(float2 s0, float2 base, float2 proposed, bool engine_valid, float2 engine) {
+    const float span = length(proposed - base);
+    if (!(span > 0.0)) return base;
+    const float2 dir = (proposed - base) / max(span, 1e-8);
+    const float limit = engine_valid ? max(0.0, dot(engine - base, dir)) + 0.5 : 0.0;
+    float admissible = min(span, limit);
+    if (span > limit) {
+        const float e0 = nb_score(s0, base), e1 = nb_score(s0, proposed);
+        admissible += nb_ramp((e0 - e1) / (e0 + 0.003), 0.25, 0.50) * (span - limit);
+    }
+    return admissible > 0.0 ? base + dir * admissible : base;
+}
+// ---- VARIANT: motion/neighbour-two-grid (Astra's revised maths, 2026-12-10 22:31 PT, combined-wwii-dec10
+// neighbor_math.py and neighbor_support.py). core/neighbour_motion.hpp TwoGrid is the same on the CPU.
+// The reference's patch_score(): 3 x 3 places `scale` pixels apart, each side mean-subtracted, half-warped both ways.
+float nb_patch(float2 s0, float2 v, float scale) {
+    float a[9], b[9], ma = 0, mb = 0;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        const float2 o = scale * float2(float(k % 3) - 1.0, float(k / 3) - 1.0);
+        a[k] = nb_cur(s0 + o - 0.5 * v); b[k] = nb_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
+    }
+    ma /= 9.0; mb /= 9.0;
+    float e = 0;
+    [unroll] for (int q = 0; q < 9; ++q) { const float d = (a[q] - ma) - (b[q] - mb); e += d * d; }
+    return sqrt(e / 9.0);
+}
+// The 8-pixel grid's weights: w * vector in t_res (two channels), w alone in t_valid.
+float2 nb_bil_rg(Texture2D<float2> t, uint2 sz, float2 c) {
+    c = clamp(c, 0.0, float2(sz) - 1.001);
+    const int2 i = int2(c); const float2 f = c - float2(i);
+    return lerp(lerp(t.Load(int3(i, 0)), t.Load(int3(i + int2(1, 0), 0)), f.x), lerp(t.Load(int3(i + int2(0, 1), 0)), t.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
+}
+float nb_bil_r(Texture2D<float> t, uint2 sz, float2 c) {
+    c = clamp(c, 0.0, float2(sz) - 1.001);
+    const int2 i = int2(c); const float2 f = c - float2(i);
+    return lerp(lerp(t.Load(int3(i, 0)), t.Load(int3(i + int2(1, 0), 0)), f.x), lerp(t.Load(int3(i + int2(0, 1), 0)), t.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
+}
+// From the single grid's answer o: (1) the 8-pixel grid's answer f competes on two patch sizes and is blended in by
+// S(0.08, 0.43, min(g3, g7)); (2) the four surrounding 16-pixel anchors offer their own motion relative to the
+// screen's (h(x) + v(a) - h(a)), the best positive gain ranked by (0.88 + 0.12 share) wins, blended in by
+// S(0.12, 0.50, rank) after guarded(); (3) all of it applied relative to o only as far as
+// S(0.25, 0.65, max(|o - h|, |r - h|)) * S(0.25, 0.65, max(|o|, |r|)), r the engine's vector (o when invalid).
+float2 nb_two_grid(uint2 px, float2 s0, float2 base, float2 o, bool engine_valid, float2 engine) {
+    const uint2 n8 = nb_anchors_at(8u);
+    const float2 c8 = (float2(px) - 4.0) / 8.0;
+    const float m8w = nb_bil_r(t_valid, n8, c8);
+    const float2 m8v = nb_bil_rg(t_res, n8, c8);
+    const float2 f = nb_guarded(s0, base, base + nb_ramp(m8w, 0.055, 0.48) * (m8v / max(m8w, 0.00001) - base), engine_valid, engine);
+    float2 e = o;
+    if (length(f - o) > 0.07) {
+        const float e3 = nb_patch(s0, o, 3.0), e7 = nb_patch(s0, o, 7.0);
+        const float g3 = (e3 - nb_patch(s0, f, 3.0)) / (e3 + 0.002), g7 = (e7 - nb_patch(s0, f, 7.0)) / (e7 + 0.002);
+        e = o + nb_ramp(min(g3, g7), 0.08, 0.43) * (f - o);
+    }
+    float2 best = e;
+    float top = 0;
+    if (all(float2(px) > 20.0) && all(float2(px) < float2(w, h) - 20.0)) {
+        const uint2 n = nb_anchors();
+        const float2 g = clamp((float2(px) - kNbHalfStep) / kNbStep, 0.0, float2(n) - 1.001);
+        const int2 i = int2(g); const float2 fr = g - float2(i);
+        const float e3 = nb_patch(s0, e, 3.0), e7 = nb_patch(s0, e, 7.0);
+        [unroll] for (int k = 0; k < 4; ++k) {
+            const int2 d = int2(k & 1, k >> 1), a = i + d;
+            const float share = (d.x != 0 ? fr.x : 1.0 - fr.x) * (d.y != 0 ? fr.y : 1.0 - fr.y);
+            const float4 wa = t_color.Load(int3(a, 0));
+            if (!(wa.z > 0.10) || !(share > 0.02)) continue;
+            const float2 alt = base + (wa.xy / wa.z - t_hist.Load(int3(nb_kept(uint2(a) * 16u + 8u), 0)).xy);
+            const float dist = length(alt - e);
+            if (!(dist > 0.32 && dist < 32.0)) continue;
+            const float gain = min((e3 - nb_patch(s0, alt, 3.0)) / (e3 + 0.002), (e7 - nb_patch(s0, alt, 7.0)) / (e7 + 0.002));
+            const float rank = gain * (0.88 + 0.12 * share);
+            if (rank > top) { top = rank; best = alt; }
+        }
+    }
+    const float2 nv = e + nb_ramp(top, 0.12, 0.50) * (nb_guarded(s0, base, best, engine_valid, engine) - e);
+    const float2 r = engine_valid ? engine : o;
+    const float support = nb_ramp(max(length(o - base), length(r - base)), 0.25, 0.65) * nb_ramp(max(length(o), length(r)), 0.25, 0.65);
+    return o + support * (nv - o);
+}
+static const float kWithheldFlat = 0.005; // core/neighbour_motion.hpp kWithheldFlat
+// VARIANT: motion/withheld-engine-recovery: the reference's error(): 4 x 4 places at -6, -2, 2, 6 px, each side
+// mean-subtracted, half-warped both ways.
+float nb_withheld_check(float2 s0, float2 v) {
+    float a[16], b[16], ma = 0, mb = 0;
+    [unroll] for (int k = 0; k < 16; ++k) {
+        const float2 o = float2(-6.0 + 4.0 * float(k % 4), -6.0 + 4.0 * float(k / 4));
+        a[k] = nb_cur(s0 + o - 0.5 * v); b[k] = nb_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
+    }
+    ma /= 16.0; mb /= 16.0;
+    float e = 0;
+    [unroll] for (int q = 0; q < 16; ++q) { const float d = (a[q] - ma) - (b[q] - mb); e += d * d; }
+    return sqrt(e / 16.0);
 }
 // One pixel (the reference's predict() and guarded()). Only places that follow the screen's or their
 // region's motion, or were measured as moving with it, are eligible; their total vector IS that motion.
@@ -1339,26 +1449,32 @@ void nb_apply(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         const uint flags = uint(aux.z + 0.5), why = flags & 15u;
         if ((flags & 64u) != 0u && (why == 2u || why == 3u || why == 7u)) {
             const float2 base = aux.xy;
+            const bool engine_valid = (flags & 16u) != 0u;
+            float2 engine = t_raw[px];
+            if (!engine_valid || any(isnan(engine)) || any(isinf(engine))) engine = base;
+            const float2 s0 = float2(px) - float2(jitter_x, jitter_y);
             const float4 m = nb_bil4(t_color, nb_anchors(), (float2(px) - kNbHalfStep) / kNbStep);
-            const float2 estimate = m.xy / max(m.z, 0.00001);
-            const float2 proposed = base + nb_ramp(m.z, 0.055, 0.48) * (estimate - base);
-            const float span = length(proposed - base);
-            if (span > 0.0) {
-                const float2 dir = (proposed - base) / max(span, 1e-8);
-                const bool engine_valid = (flags & 16u) != 0u;
-                float2 engine = t_raw[px];
-                if (!engine_valid || any(isnan(engine)) || any(isinf(engine))) engine = base;
-                const float limit = engine_valid ? max(0.0, dot(engine - base, dir)) + 0.5 : 0.0;
-                float admissible = min(span, limit);
-                if (span > limit) {
-                    const float2 s0 = float2(px) - float2(jitter_x, jitter_y);
-                    const float e0 = nb_score(s0, base), e1 = nb_score(s0, proposed);
-                    admissible += nb_ramp((e0 - e1) / (e0 + 0.003), 0.25, 0.50) * (span - limit);
-                }
-                if (admissible > 0.0) {
-                    u_enc[px] = float4(base + dir * admissible, 0, 0);
-                    InterlockedAdd(gs[0], 1u);
-                }
+            const float2 o = nb_guarded(s0, base, base + nb_ramp(m.z, 0.055, 0.48) * (m.xy / max(m.z, 0.00001) - base), engine_valid, engine);
+            float2 v = o;
+            if ((nb_grid & 1u) != 0u) v = nb_two_grid(px, s0, base, o, engine_valid, engine);
+            if (any(v != base)) {
+                u_enc[px] = float4(v, 0, 0);
+                InterlockedAdd(gs[0], 1u);
+            }
+        } else if ((nb_grid & 2u) != 0u && why == 6u && (flags & 16u) != 0u) {
+            // VARIANT: motion/withheld-engine-recovery (Astra, 2026-12-10, withheld_cost_ablation.py "NVIDIA raw +
+            // picture"): a place measure withheld takes the engine's own vector when the two pictures agree with it
+            // clearly better than with no motion at all, and its far end stays 12 px inside the picture. A flat place
+            // (no motion leaves an error under kWithheldFlat) cannot confirm anything: it stays withheld.
+            const float2 engine = t_raw[px];
+            const float2 s0 = float2(px) - float2(jitter_x, jitter_y);
+            const float2 far_end = float2(px) + engine;
+            const float still_error = nb_withheld_check(s0, float2(0, 0));
+            if (all(isfinite(engine)) && all(far_end >= 12.0) && all(far_end < float2(w, h) - 12.0) && still_error > kWithheldFlat &&
+                nb_withheld_check(s0, engine) <= 0.75 * still_error) {
+                u_enc[px] = float4(engine, 0, 0);
+                u_mask[px] = kTotalApproximate; // as the engine's unconfirmed answer (code 5)
+                InterlockedAdd(gs[0], 1u);
             }
         }
     }

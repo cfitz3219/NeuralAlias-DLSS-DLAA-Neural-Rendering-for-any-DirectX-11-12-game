@@ -101,7 +101,7 @@ struct Pyramid {
 };
 
 constexpr int kStep = 16;
-inline uint32_t Anchors(uint32_t size) { return (size + 7u) / 16u; }
+inline uint32_t Anchors(uint32_t size, uint32_t step = 16) { return (size + step / 2 - 1) / step; } // flow_shaders.hpp nb_anchors_at
 
 struct Anchor {
     float vx = 0, vy = 0, hx = 0, hy = 0;
@@ -363,15 +363,11 @@ inline bool Eligible(const Aux& aux)
     return (aux.flags & kHaveHypothesis) && (why == 2u || why == 3u || why == 7u);
 }
 
-// One pixel (the reference's predict() and guarded()). (vx, vy): the total field there, in and out; for an
-// eligible pixel it is the hypothesis itself. False: left as it was.
-inline bool ApplyPixel(const Pyramid& cur, const Pyramid& prev, const std::vector<float>& weights, uint32_t nx, uint32_t ny, int px, int py,
-                       float jx, float jy, const Aux& aux, float rx, float ry, float& vx, float& vy)
+// The reference's predict(): the anchors' weighted motion at (px, py), eased in from (bx, by) by their weight.
+inline void Predict(const std::vector<float>& weights, uint32_t nx, uint32_t ny, int step, int px, int py, float bx, float by, float& ux, float& uy)
 {
-    if (!Eligible(aux)) return false;
-    const float bx = aux.hx, by = aux.hy;
-    // Bilinear over the anchors, clamped as the reference clamps.
-    const float gx = std::clamp((float(px) - 8.0f) / kStep, 0.0f, float(nx) - 1.001f), gy = std::clamp((float(py) - 8.0f) / kStep, 0.0f, float(ny) - 1.001f);
+    const float half = float(step / 2);
+    const float gx = std::clamp((float(px) - half) / float(step), 0.0f, float(nx) - 1.001f), gy = std::clamp((float(py) - half) / float(step), 0.0f, float(ny) - 1.001f);
     const int i = int(gx), j = int(gy);
     const float u = gx - float(i), t = gy - float(j);
     float m[3];
@@ -381,49 +377,246 @@ inline bool ApplyPixel(const Pyramid& cur, const Pyramid& prev, const std::vecto
     }
     const float ex = m[0] / std::max(m[2], 0.00001f), ey = m[1] / std::max(m[2], 0.00001f);
     const float ease = Ramp(m[2], 0.055f, 0.48f);
-    const float ux = bx + ease * (ex - bx), uy = by + ease * (ey - by);
+    ux = bx + ease * (ex - bx);
+    uy = by + ease * (ey - by);
+}
+
+// The reference's guarded(): from (bx, by) toward (ux, uy) only as far as the engine's own vector supports it
+// (+0.5 px), further only as far as the small check prefers it. (rx, ry): the engine's vector, already (bx, by)
+// where it is not valid.
+inline void Guarded(const Pyramid& cur, const Pyramid& prev, float sx, float sy, float bx, float by, float ux, float uy, bool valid, float rx, float ry,
+                    float& vx, float& vy)
+{
+    vx = bx;
+    vy = by;
     const float span = std::hypot(ux - bx, uy - by);
-    if (!(span > 0.0f)) return false;
+    if (!(span > 0.0f)) return;
     const float dx = (ux - bx) / std::max(span, 1e-8f), dy = (uy - by) / std::max(span, 1e-8f);
+    const float limit = valid ? std::max(0.0f, (rx - bx) * dx + (ry - by) * dy) + 0.5f : 0.0f;
+    float admissible = std::min(span, limit);
+    if (span > limit) {
+        const float e0 = Score(cur, prev, sx, sy, bx, by), e1 = Score(cur, prev, sx, sy, ux, uy);
+        admissible += Ramp((e0 - e1) / (e0 + 0.003f), 0.25f, 0.50f) * (span - limit);
+    }
+    if (!(admissible > 0.0f)) return;
+    vx = bx + dx * admissible;
+    vy = by + dy * admissible;
+}
+
+// One pixel (the reference's predict() and guarded()). (vx, vy): the total field there, in and out; for an
+// eligible pixel it is the hypothesis itself. False: left as it was.
+inline bool ApplyPixel(const Pyramid& cur, const Pyramid& prev, const std::vector<float>& weights, uint32_t nx, uint32_t ny, int px, int py,
+                       float jx, float jy, const Aux& aux, float rx, float ry, float& vx, float& vy)
+{
+    if (!Eligible(aux)) return false;
+    const float bx = aux.hx, by = aux.hy;
+    float ux, uy;
+    Predict(weights, nx, ny, kStep, px, py, bx, by, ux, uy);
     const bool valid = (aux.flags & kEngineValid) != 0;
     if (!valid || !std::isfinite(rx) || !std::isfinite(ry)) {
         rx = bx;
         ry = by;
     }
-    const float limit = valid ? std::max(0.0f, (rx - bx) * dx + (ry - by) * dy) + 0.5f : 0.0f;
-    float admissible = std::min(span, limit);
-    if (span > limit) {
-        const float sx = float(px) - jx, sy = float(py) - jy;
-        const float e0 = Score(cur, prev, sx, sy, bx, by), e1 = Score(cur, prev, sx, sy, ux, uy);
-        admissible += Ramp((e0 - e1) / (e0 + 0.003f), 0.25f, 0.50f) * (span - limit);
-    }
-    if (!(admissible > 0.0f)) return false;
-    vx = bx + dx * admissible;
-    vy = by + dy * admissible;
+    float ox, oy;
+    Guarded(cur, prev, float(px) - jx, float(py) - jy, bx, by, ux, uy, valid, rx, ry, ox, oy);
+    if (ox == bx && oy == by) return false;
+    vx = ox;
+    vy = oy;
     return true;
 }
 
+// ---- VARIANT: motion/neighbour-two-grid (Astra's revised maths, 2026-12-10 22:31 PT; combined-wwii-dec10
+// neighbor_math.py, neighbor_support.py). The flow pass's nb_two_grid on the CPU, kept in step by hand.
+// Why: the 16-pixel anchors are too far apart for small things moving by themselves, and a place between two anchors
+// takes their blend even where one of them alone explains it. Measured on the WWII 184940 frames (GPU, pairs 3..10):
+// over 1 px 4.08 % -> 3.87 %, p95 0.912 -> 0.895, p99 2.14 -> 2.02 px, 7 newly wrong (none on still scenery, 1 near
+// still as before); on 173836 24.38 % -> 23.81 %. Cost on the RTX 5070 Ti about +0.6 to 0.9 ms for the 8-pixel
+// anchors, so it is off by default until it is cheaper.
+//
+// The reference's patch_score(): 3 x 3 places `scale` pixels apart, each side mean-subtracted, half-warped both ways.
+inline float Patch(const Pyramid& cur, const Pyramid& prev, float sx, float sy, float vx, float vy, float scale)
+{
+    float a[9], b[9], ma = 0, mb = 0;
+    for (int k = 0; k < 9; ++k) {
+        const float ox = scale * float(k % 3 - 1), oy = scale * float(k / 3 - 1);
+        a[k] = cur.Half(sx + ox - 0.5f * vx, sy + oy - 0.5f * vy);
+        b[k] = prev.Half(sx + ox + 0.5f * vx, sy + oy + 0.5f * vy);
+        ma += a[k];
+        mb += b[k];
+    }
+    ma /= 9;
+    mb /= 9;
+    float e = 0;
+    for (int k = 0; k < 9; ++k) {
+        const float d = (a[k] - ma) - (b[k] - mb);
+        e += d * d;
+    }
+    return std::sqrt(e / 9);
+}
+
+// One pixel's anchors on both grids: the 16-pixel grid's vectors, the hypotheses they were measured from, and
+// weights; the 8-pixel grid's weights.
+struct Grids {
+    std::vector<Anchor> a16;
+    std::vector<float> w16, w8;
+    uint32_t nx16 = 0, ny16 = 0, nx8 = 0, ny8 = 0;
+};
+
+// From the single grid's answer (ox, oy): (1) the 8-pixel grid's answer competes on two patch sizes and is blended
+// in by S(0.08, 0.43, min(g3, g7)); (2) the four surrounding 16-pixel anchors offer their own motion relative to the
+// screen's, h(x) + v(a) - h(a); the best positive gain, ranked by (0.88 + 0.12 share), is blended in by
+// S(0.12, 0.50, rank) after Guarded(); (3) all of it applied relative to o only as far as
+// S(0.25, 0.65, max(|o - h|, |r - h|)) * S(0.25, 0.65, max(|o|, |r|)), r the engine's vector (o when not valid).
+inline void TwoGridPixel(const Pyramid& cur, const Pyramid& prev, const Grids& g, uint32_t w, uint32_t h, int px, int py, float jx, float jy,
+                         float bx, float by, bool valid, float rx, float ry, float ox, float oy, float& vx, float& vy)
+{
+    const float sx = float(px) - jx, sy = float(py) - jy;
+    float ux, uy, fx, fy;
+    Predict(g.w8, g.nx8, g.ny8, 8, px, py, bx, by, ux, uy);
+    Guarded(cur, prev, sx, sy, bx, by, ux, uy, valid, rx, ry, fx, fy);
+    float ex = ox, ey = oy;
+    if (std::hypot(fx - ox, fy - oy) > 0.07f) {
+        const float e3 = Patch(cur, prev, sx, sy, ox, oy, 3), e7 = Patch(cur, prev, sx, sy, ox, oy, 7);
+        const float g3 = (e3 - Patch(cur, prev, sx, sy, fx, fy, 3)) / (e3 + 0.002f), g7 = (e7 - Patch(cur, prev, sx, sy, fx, fy, 7)) / (e7 + 0.002f);
+        const float a = Ramp(std::min(g3, g7), 0.08f, 0.43f);
+        ex = ox + a * (fx - ox);
+        ey = oy + a * (fy - oy);
+    }
+    float best_x = ex, best_y = ey, top = 0;
+    if (px > 20 && py > 20 && float(px) < float(w) - 20 && float(py) < float(h) - 20) {
+        const float gx = std::clamp((float(px) - 8.0f) / kStep, 0.0f, float(g.nx16) - 1.001f), gy = std::clamp((float(py) - 8.0f) / kStep, 0.0f, float(g.ny16) - 1.001f);
+        const int i = int(gx), j = int(gy);
+        const float u = gx - float(i), t = gy - float(j);
+        const float e3 = Patch(cur, prev, sx, sy, ex, ey, 3), e7 = Patch(cur, prev, sx, sy, ex, ey, 7);
+        for (int k = 0; k < 4; ++k) {
+            const int dx = k & 1, dy = k >> 1;
+            const size_t a = size_t(j + dy) * g.nx16 + size_t(i + dx);
+            const float share = (dx ? u : 1 - u) * (dy ? t : 1 - t);
+            const float wt = g.w16[a * 3 + 2];
+            if (!(wt > 0.10f) || !(share > 0.02f)) continue;
+            const Anchor& m = g.a16[a];
+            const float ax = bx + (m.vx - m.hx), ay = by + (m.vy - m.hy);
+            const float dist = std::hypot(ax - ex, ay - ey);
+            if (!(dist > 0.32f && dist < 32.0f)) continue;
+            const float gain = std::min((e3 - Patch(cur, prev, sx, sy, ax, ay, 3)) / (e3 + 0.002f), (e7 - Patch(cur, prev, sx, sy, ax, ay, 7)) / (e7 + 0.002f));
+            const float rank = gain * (0.88f + 0.12f * share);
+            if (rank > top) {
+                top = rank;
+                best_x = ax;
+                best_y = ay;
+            }
+        }
+    }
+    float cx, cy;
+    Guarded(cur, prev, sx, sy, bx, by, best_x, best_y, valid, rx, ry, cx, cy);
+    const float wsel = Ramp(top, 0.12f, 0.50f);
+    const float nx = ex + wsel * (cx - ex), ny = ey + wsel * (cy - ey);
+    const float r_x = valid ? rx : ox, r_y = valid ? ry : oy;
+    const float support = Ramp(std::max(std::hypot(ox - bx, oy - by), std::hypot(r_x - bx, r_y - by)), 0.25f, 0.65f) *
+                          Ramp(std::max(std::hypot(ox, oy), std::hypot(r_x, r_y)), 0.25f, 0.65f);
+    vx = ox + support * (nx - ox);
+    vy = oy + support * (ny - oy);
+}
+
+// ---- VARIANT: motion/withheld-engine-recovery (Astra, 2026-12-10, withheld_cost_ablation.py "NVIDIA raw + picture").
+// A place `measure` withheld (code 6: neither the pictures nor the screen's motion could vouch for anything) takes the
+// engine's own vector when the two pictures agree with it clearly better than with no motion (16 places 4 px apart,
+// at most 0.75 times the error) and its far end stays 12 px inside the picture. Its validity becomes approximate
+// (0.5), as the engine's unconfirmed answer. Measured on the WWII 173836 frames (camera withheld, pairs 3..6):
+// over 1 px 24.38 % -> 22.15 %, p95 19.8 -> 3.24 px, no newly wrong place.
+constexpr float kWithheldFlat = 0.005f; // flow_shaders.hpp kWithheldFlat
+inline float WithheldCheck(const Pyramid& cur, const Pyramid& prev, float sx, float sy, float vx, float vy)
+{
+    float a[16], b[16], ma = 0, mb = 0;
+    for (int k = 0; k < 16; ++k) {
+        const float ox = -6.0f + 4.0f * float(k % 4), oy = -6.0f + 4.0f * float(k / 4);
+        a[k] = cur.Half(sx + ox - 0.5f * vx, sy + oy - 0.5f * vy);
+        b[k] = prev.Half(sx + ox + 0.5f * vx, sy + oy + 0.5f * vy);
+        ma += a[k];
+        mb += b[k];
+    }
+    ma /= 16;
+    mb /= 16;
+    float e = 0;
+    for (int k = 0; k < 16; ++k) {
+        const float d = (a[k] - ma) - (b[k] - mb);
+        e += d * d;
+    }
+    return std::sqrt(e / 16);
+}
+inline bool RecoverWithheld(const Pyramid& cur, const Pyramid& prev, uint32_t w, uint32_t h, int px, int py, float jx, float jy, const Aux& aux,
+                            float rx, float ry)
+{
+    if ((aux.flags & kWhyMask) != 6u || !(aux.flags & kEngineValid) || !std::isfinite(rx) || !std::isfinite(ry)) return false;
+    const float ex = float(px) + rx, ey = float(py) + ry;
+    if (!(ex >= 12 && ey >= 12 && ex < float(w) - 12 && ey < float(h) - 12)) return false;
+    const float sx = float(px) - jx, sy = float(py) - jy;
+    // A flat place (no motion leaves an error under kWithheldFlat) cannot confirm anything: it stays withheld.
+    const float still_error = WithheldCheck(cur, prev, sx, sy, 0, 0);
+    return still_error > kWithheldFlat && WithheldCheck(cur, prev, sx, sy, rx, ry) <= 0.75f * still_error;
+}
+
+struct Options {
+    bool two_grid = false;          // VARIANT motion/neighbour-two-grid (off by default: its cost)
+    bool withheld_recovery = true;  // VARIANT motion/withheld-engine-recovery
+};
+
 // The whole pass on full-size stabilised luma pictures (row-major, w x h). field: the total field (2 floats a
-// pixel), changed in place; aux, raw: per pixel. Returns how many pixels it moved.
+// pixel), changed in place; valid (optional): measure's validity, set to 0.5 where a withheld place is recovered;
+// aux, raw: per pixel. Returns how many pixels it moved.
 inline uint64_t Apply(const Plane& cur_full, const Plane& prev_full, float jx, float jy, const std::vector<Aux>& aux, const std::vector<float>& raw,
-                      std::vector<float>& field)
+                      std::vector<float>& field, const Options& opt = {}, std::vector<float>* valid = nullptr)
 {
     const uint32_t w = cur_full.w, h = cur_full.h;
     const Pyramid cur(cur_full), prev(prev_full);
-    const uint32_t nx = Anchors(w), ny = Anchors(h);
-    std::vector<Anchor> anchors(size_t(nx) * ny);
-    for (uint32_t y = 0; y < ny; ++y)
-        for (uint32_t x = 0; x < nx; ++x) {
-            const int cx = int(x) * kStep + 8, cy = int(y) * kStep + 8;
-            const size_t p = size_t(cy) * w + size_t(cx); // the last anchor, 16 (n - 1) + 8, is at most w - 1
-            anchors[size_t(y) * nx + x] = MeasureAnchor(cur, prev, w, h, cx, cy, jx, jy, aux[p], raw[2 * p], raw[2 * p + 1]);
-        }
-    const std::vector<float> weights = Weights(anchors, nx, ny);
+    const auto anchors = [&](int step, uint32_t nx, uint32_t ny) {
+        std::vector<Anchor> out(size_t(nx) * ny);
+        for (uint32_t y = 0; y < ny; ++y)
+            for (uint32_t x = 0; x < nx; ++x) {
+                const int cx = int(x) * step + step / 2, cy = int(y) * step + step / 2;
+                const size_t p = size_t(cy) * w + size_t(cx); // the last anchor, step (n - 1) + step / 2, is at most w - 1
+                out[size_t(y) * nx + x] = MeasureAnchor(cur, prev, w, h, cx, cy, jx, jy, aux[p], raw[2 * p], raw[2 * p + 1]);
+            }
+        return out;
+    };
+    Grids g;
+    g.nx16 = Anchors(w);
+    g.ny16 = Anchors(h);
+    g.a16 = anchors(kStep, g.nx16, g.ny16);
+    g.w16 = Weights(g.a16, g.nx16, g.ny16);
+    if (opt.two_grid) {
+        g.nx8 = Anchors(w, 8);
+        g.ny8 = Anchors(h, 8);
+        g.w8 = Weights(anchors(8, g.nx8, g.ny8), g.nx8, g.ny8);
+    }
     uint64_t moved = 0;
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x) {
             const size_t p = size_t(y) * w + x;
-            if (ApplyPixel(cur, prev, weights, nx, ny, int(x), int(y), jx, jy, aux[p], raw[2 * p], raw[2 * p + 1], field[2 * p], field[2 * p + 1])) ++moved;
+            float rx = raw[2 * p], ry = raw[2 * p + 1];
+            const Aux& a = aux[p];
+            if (Eligible(a)) {
+                const bool ok = (a.flags & kEngineValid) != 0;
+                if (!ok || !std::isfinite(rx) || !std::isfinite(ry)) {
+                    rx = a.hx;
+                    ry = a.hy;
+                }
+                float ux, uy, ox, oy;
+                Predict(g.w16, g.nx16, g.ny16, kStep, int(x), int(y), a.hx, a.hy, ux, uy);
+                Guarded(cur, prev, float(x) - jx, float(y) - jy, a.hx, a.hy, ux, uy, ok, rx, ry, ox, oy);
+                float vx = ox, vy = oy;
+                if (opt.two_grid) TwoGridPixel(cur, prev, g, w, h, int(x), int(y), jx, jy, a.hx, a.hy, ok, rx, ry, ox, oy, vx, vy);
+                if (vx != a.hx || vy != a.hy) {
+                    field[2 * p] = vx;
+                    field[2 * p + 1] = vy;
+                    ++moved;
+                }
+            } else if (opt.withheld_recovery && RecoverWithheld(cur, prev, w, h, int(x), int(y), jx, jy, a, rx, ry)) {
+                field[2 * p] = rx;
+                field[2 * p + 1] = ry;
+                if (valid) (*valid)[p] = 0.5f;
+                ++moved;
+            }
         }
     return moved;
 }

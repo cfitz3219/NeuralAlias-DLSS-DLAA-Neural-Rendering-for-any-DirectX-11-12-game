@@ -167,6 +167,80 @@ void RepeatingPatternCarriesNoWeight()
     std::printf("  repeating pattern: largest observability of its anchors %.4f\n", most);
     CHECK(most < 0.05f);
 }
+// VARIANT motion/neighbour-two-grid and motion/withheld-engine-recovery: a still pair, with everything switched on and
+// every place either undecided or withheld with an engine that says 0, ends with zero motion everywhere.
+void StillPairStaysStillWithEverything()
+{
+    Options all;
+    all.two_grid = true;
+    all.withheld_recovery = true;
+    for (const bool withheld : {false, true}) {
+        Pair p = MakePair(0.0f, 0.0f, false);
+        if (withheld)
+            for (auto& a : p.aux) a.flags = kHaveHypothesis | kEngineValid | 6u;
+        Apply(p.cur, p.prev, 0.0f, 0.0f, p.aux, p.raw, p.field, all);
+        float most = 0;
+        for (const float v : p.field) most = std::max(most, std::fabs(v));
+        std::printf("  still pair, two grids and recovery on (%s): largest motion %.7f px\n", withheld ? "withheld" : "undecided", most);
+        CHECK(most <= 1e-6f);
+    }
+}
+
+// The two grids keep what the single grid gives a mover, and leave the background alone.
+void TwoGridKeepsTheMover()
+{
+    Options two;
+    two.two_grid = true;
+    Pair p = MakePair(1.5f, 0.4f, true);
+    Apply(p.cur, p.prev, 0.0f, 0.0f, p.aux, p.raw, p.field, two);
+    const Errors e = InsideErrors(p, 1.5f, 0.4f);
+    const uint64_t away = MovedAwayFrom(p, 24);
+    std::printf("  1.5 px mover, two grids: inside %llu of %llu within 0.5 px, worst %.3f; %llu moved > 24 px away\n",
+                static_cast<unsigned long long>(e.within), static_cast<unsigned long long>(e.n), e.worst, static_cast<unsigned long long>(away));
+    CHECK(e.within * 10 >= e.n * 8);
+    CHECK(away == 0);
+}
+
+// A withheld place takes the engine's vector when the pictures confirm it, and not when they do not.
+void WithheldPlaceTakesAConfirmedEngineVector()
+{
+    for (const bool right : {true, false}) {
+        Pair p = MakePair(1.5f, 0.4f, true);
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t i = size_t(y) * kW + x;
+                p.aux[i].flags = kHaveHypothesis | kEngineValid | 6u;
+                if (!right && p.raw[2 * i] != 0.0f) {
+                    p.raw[2 * i] = -4.0f; // the engine is wrong about the thing
+                    p.raw[2 * i + 1] = 3.0f;
+                }
+            }
+        std::vector<float> valid(size_t(kW) * kH, 0.0f);
+        Apply(p.cur, p.prev, 0.0f, 0.0f, p.aux, p.raw, p.field, Options{}, &valid);
+        const Errors e = InsideErrors(p, 1.5f, 0.4f);
+        uint64_t taken = 0;
+        for (uint32_t y = 68; y < 124; ++y)
+            for (uint32_t x = 108; x < 164; ++x)
+                if (valid[size_t(y) * kW + x] == 0.5f) ++taken;
+        std::printf("  withheld mover, engine %s: inside %llu of %llu given a vector, %llu within 0.5 px of the truth\n", right ? "right" : "wrong",
+                    static_cast<unsigned long long>(taken), static_cast<unsigned long long>(e.n), static_cast<unsigned long long>(e.within));
+        if (right) CHECK(e.within * 10 >= e.n * 9 && taken == e.n);
+        else CHECK(taken * 100 <= e.n);
+    }
+}
+// A flat place (a clear sky) cannot confirm the engine's vector: withheld with an engine that says 5 px, it stays.
+void FlatWithheldPlaceStays()
+{
+    Pair p = MakePair(0.0f, 0.0f, false);
+    for (size_t i = 0; i < p.aux.size(); ++i) {
+        p.cur.v[i] = p.prev.v[i] = 0.4f;
+        p.aux[i].flags = kHaveHypothesis | kEngineValid | 6u;
+        p.raw[2 * i] = 5.0f;
+    }
+    const uint64_t moved = Apply(p.cur, p.prev, 0.0f, 0.0f, p.aux, p.raw, p.field);
+    std::printf("  flat withheld places, engine says 5 px: %llu moved\n", static_cast<unsigned long long>(moved));
+    CHECK(moved == 0);
+}
 } // namespace
 
 int main()
@@ -176,5 +250,9 @@ int main()
         {"a mover gets its own motion, the background is untouched", MoverGetsItsOwnMotion},
         {"the engine's vector bounds the change", EngineBoundsTheChange},
         {"a repeating pattern carries no weight", RepeatingPatternCarriesNoWeight},
+        {"a still pair stays still with two grids and withheld recovery", StillPairStaysStillWithEverything},
+        {"two grids keep a mover's own motion", TwoGridKeepsTheMover},
+        {"a withheld place takes a confirmed engine vector only", WithheldPlaceTakesAConfirmedEngineVector},
+        {"a flat withheld place stays withheld", FlatWithheldPlaceStays},
     });
 }
