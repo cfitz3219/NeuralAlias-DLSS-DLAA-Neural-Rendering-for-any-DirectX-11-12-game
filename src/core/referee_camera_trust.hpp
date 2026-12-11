@@ -26,7 +26,7 @@
 // camera dropped while it was not shielded stays dropped as before. If one was dropped while an experiment
 // was live (only possible past that limit), the end of that experiment gives it one new hearing, counted
 // with the scenes' hearings. A camera the pictures really contradict is still dropped within 16 pairs.
-// VARIANT camera/own-trials-not-evidence.
+// VARIANT: camera/own-trials-not-evidence
 //
 // Portable, no host calls: the hosts feed it the flow's own counters (j2/compute_flow Stats::sum).
 // VARIANT: camera/judged-by-pictures
