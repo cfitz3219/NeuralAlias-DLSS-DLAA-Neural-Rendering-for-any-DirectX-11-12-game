@@ -212,12 +212,12 @@ void wide_nudges()
     for (const auto& j : nudges) {
         frames.push_back(Draw(j[0], j[1], 0));
         const Frame& f = frames.back();
-        for (int y = 4; y < kH - 4; ++y)
-            for (int x = 4; x < kW - 4; ++x) {
+        for (int y = 0; y < kH; ++y) // the picture's edge included: fewer whole pixels can be read on there
+            for (int x = 0; x < kW; ++x) {
                 const size_t i = size_t(y) * kW + x;
                 const Hit centre = Scene(x + 0.5f, y + 0.5f);
                 // the same surface at the centre, at the sample, and where the whole pixels read on
-                const int rx = x + int(std::floor(j[0] + 0.5f)), ry = y + int(std::floor(j[1] + 0.5f));
+                const int rx = (std::clamp)(x + int(std::floor(j[0] + 0.5f)), 0, kW - 1), ry = (std::clamp)(y + int(std::floor(j[1] + 0.5f)), 0, kH - 1);
                 if (centre.surface != f.surface[i] || centre.surface != f.surface[size_t(ry) * kW + rx]) continue;
                 const double scale = (std::max)(1e-9, double(centre.depth));
                 worst_flat = (std::max)(worst_flat, std::fabs(double(f.fixed[i]) - centre.depth) / scale);

@@ -44,9 +44,10 @@ float ps(float4 position : SV_Position) : SV_Depth {
 #endif
     // The nudge's whole pixels are taken by reading that many pixels on; the rest (at most half a pixel)
     // is carried along the slope (core/depth_unjitter.hpp Pixel).
-    int2 whole = int2(floor(offset + 0.5));
-    offset -= float2(whole);
-    p = clamp(p + whole, int2(0, 0), last);
+    // At the picture's edge fewer whole pixels can be read on: only those actually taken leave the nudge.
+    int2 taken = clamp(p + int2(floor(offset + 0.5)), int2(0, 0), last) - p;
+    offset -= float2(taken);
+    p += taken;
     float c = at(p);
     float gx = slope(at(p + int2(-2, 0)), at(p + int2(-1, 0)), c, at(p + int2(1, 0)), at(p + int2(2, 0)), offset.x,
         p.x >= 2, p.x + 2 <= last.x);

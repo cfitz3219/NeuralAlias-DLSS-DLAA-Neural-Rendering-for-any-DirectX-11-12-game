@@ -74,8 +74,10 @@ inline float Pixel(const float* d, int w, int h, int x, int y, float jx, float j
     // pixel n is 0 and nothing changes. (Until 2026-12-10 the DX11 route refused any nudge over half a pixel:
     // at Performance three frames in four read the uncorrected depth, the fourth the corrected one.)
     const int nx = static_cast<int>(std::floor(jx + 0.5f)), ny = static_cast<int>(std::floor(jy + 0.5f));
-    jx -= static_cast<float>(nx); jy -= static_cast<float>(ny);
-    x = (std::clamp)(x + nx, 0, w - 1); y = (std::clamp)(y + ny, 0, h - 1);
+    // At the picture's edge fewer whole pixels can be read on: only those actually taken leave the nudge.
+    const int tx = (std::clamp)(x + nx, 0, w - 1), ty = (std::clamp)(y + ny, 0, h - 1);
+    jx -= static_cast<float>(tx - x); jy -= static_cast<float>(ty - y);
+    x = tx; y = ty;
     const float c = at(x, y);
     const float gx = Slope(at(x - 2, y), at(x - 1, y), c, at(x + 1, y), at(x + 2, y), jx, p, x >= 2, x + 2 < w);
     const float gy = Slope(at(x, y - 2), at(x, y - 1), c, at(x, y + 1), at(x, y + 2), jy, p, y >= 2, y + 2 < h);
