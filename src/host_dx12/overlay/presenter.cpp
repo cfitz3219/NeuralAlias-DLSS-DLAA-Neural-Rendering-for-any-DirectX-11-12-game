@@ -79,6 +79,15 @@ std::mutex g_metrics_m;
 na::latency::Samples g_intervals, g_present_calls, g_ready_ages, g_real_ages;
 na::latency::Samples g_gpu_first_copy, g_gpu_copy_interval;
 std::atomic<uint32_t> g_requested_sync{0}, g_requested_flags{0};
+// VARIANT: fg/our-own-screen-sync
+// On (default): while Frame Generation presents, every picture (real and generated) waits for the
+// display's refresh (sync interval 1, tearing flag removed), whatever the game asked for. The game's own
+// V-Sync may then stay off: a game that reads V-Sync as "lock to 60" no longer caps Frame Generation, and
+// the screen does not tear (Cort 2026-12-10, WWII x3: lines running up the screen = tearing, gone with the
+// game's V-Sync, which locked the game to 60). With VRR the refresh follows the pictures up to the
+// display's maximum, which the x2/x3 ceiling already respects. Off: the game's own sync and flags, as before.
+std::atomic<bool> g_screen_sync{true};
+std::atomic<uint64_t> g_screen_synced{0}; // presents we put on the refresh although the game asked for none
 // Render-small (SetRenderScale).
 std::atomic<float> g_render_scale{1.f};
 std::atomic<UpscaleFn> g_upscale{nullptr};
@@ -1184,10 +1193,11 @@ void watch_screen(Chain& c, bool generating)
         const double hz = seconds > 0 ? refreshes / seconds : 0;
         const double per_refresh = refreshes ? static_cast<double>(shown) / refreshes : 0;
         na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated shown %llu), "
-                           "presents the display took %u = %.2f per refresh%s",
+                           "presents the display took %u = %.2f per refresh%s; our own screen sync %s (presents put on the refresh %llu)",
                            seconds, refreshes, hz, c.display_reported_hz, c.display_max_hz, presents, seconds > 0 ? presents / seconds : 0.0,
                            static_cast<unsigned long long>(generated - c.screen.generated), shown, per_refresh,
-                           per_refresh > 1.05 ? " (more than one picture per refresh: each extra one tears the screen or is never seen)" : "");
+                           per_refresh > 1.05 ? " (more than one picture per refresh: each extra one tears the screen or is never seen)" : "",
+                           g_screen_sync.load(std::memory_order_relaxed) ? "on" : "off", static_cast<unsigned long long>(g_screen_synced.load(std::memory_order_relaxed)));
     }
     c.screen.at = now.QuadPart; c.screen.presents = last; c.screen.refreshes = st.SyncRefreshCount;
     c.screen.shown_at = st.PresentCount; c.screen.sync_qpc = st.SyncQPCTime.QuadPart; c.screen.generated = generated;
@@ -1293,6 +1303,11 @@ DWORD WINAPI present_thread(LPVOID p)
         LONGLONG anchor = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
         if (anchor < ready.QuadPart) anchor = ready.QuadPart;
         uint32_t steps = job.count + 1;
+        // Our own screen sync (variant fg/our-own-screen-sync): a frame with generated pictures goes out on the refresh.
+        const bool screen_sync = job.count && g_screen_sync.load(std::memory_order_relaxed);
+        const UINT sync = screen_sync ? (job.sync ? job.sync : 1u) : job.sync;
+        const UINT flags = screen_sync ? (job.flags & ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING)) : job.flags;
+        if (screen_sync && job.sync == 0) g_screen_synced.fetch_add(steps, std::memory_order_relaxed);
         double interval_ms = static_cast<double>(job.frame_ms) / static_cast<double>(steps);
         for (uint32_t i = 0; i < steps; ++i) {
             LONGLONG target = anchor + static_cast<LONGLONG>(interval_ms * static_cast<double>(i) * ticks_per_ms);
@@ -1316,14 +1331,14 @@ DWORD WINAPI present_thread(LPVOID p)
                 }
                 CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id, job.engine_frame) : nullptr;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
-                                              job.sync, job.flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
+                                              sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot);
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
                 else if (ghr == S_OK) { g_generated_shown.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) live_first("generated picture presented", true, nullptr); }
             } else {
                 CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
-                                job.sync, job.flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
+                                sync, flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
                                 &job.picture, job.picture_result);
                 if (SUCCEEDED(rhr)) s.copied_mask |= 1u<<i;
             }
@@ -3046,6 +3061,7 @@ void ForgetChain(IDXGISwapChain* sc)
     teardown_chain_locked(*c, 1000);
 }
 
+void SetScreenSync(bool on) { g_screen_sync.store(on, std::memory_order_relaxed); }
 void SetDisplayHzForTest(float hz) { g_display_hz_override.store(hz, std::memory_order_relaxed); }
 void SetWorkerGateForTest(HANDLE entered, HANDLE resume)
 {
