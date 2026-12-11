@@ -11,7 +11,11 @@
 // Two ways to try it, each a coverage class (core/referee_coverage.hpp), measured and taken back like any other:
 //   depth_reader_real_depth  the pass reads the game's own depth (on the frame's sample, like the colour it reads)
 //                            instead of our jitter-removed copy of it;
-//   depth_reader_on_sample   the pass and its copy-back take the frame's sample, like the meshes.
+//   depth_reader_on_sample   the pass itself takes the frame's sample, like the meshes. Its copy-back is NOT moved:
+//                            the side picture it lays back already holds content drawn on the sample, and shifting the
+//                            whole copy moves that part twice (Astra's answer in the forum, 2026-12-11 03:31:34 PT: fix a
+//                            view ray's sample where it is formed; a whole-triangle shift can move a registered layer
+//                            twice). The full_screen class still tries the copy-back on its own.
 // Nothing here names a game: the rule is the shape of the pass.
 
 namespace na::referee {
@@ -50,13 +54,13 @@ inline bool IsSideCopyBack(const SideCopyBack& c)
 
 // What the host does with such a pass, from the Referee's classes on the sample (kept or on trial).
 struct SideReaderAction {
-    bool on_sample = false;   // move the pass (or its copy-back) onto the frame's sample
+    bool on_sample = false;   // move the pass onto the frame's sample (never its copy-back)
     bool real_depth = false;  // hand the pass the game's own depth, not the jitter-removed copy
 };
 inline SideReaderAction SideReaderActs(bool real_depth_class, bool on_sample_class, bool copy_back)
 {
     SideReaderAction a;
-    a.on_sample = on_sample_class;
+    a.on_sample = on_sample_class && !copy_back;
     // On the sample the pass sits on the same grid as the scene depth: the copy is for passes off it.
     a.real_depth = !copy_back && (real_depth_class || on_sample_class);
     return a;

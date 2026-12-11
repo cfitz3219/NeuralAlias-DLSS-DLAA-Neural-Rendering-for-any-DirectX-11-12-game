@@ -36,7 +36,7 @@ int main()
             c.reads_side_picture = false;
             CHECK(!IsSideCopyBack(c));
         }},
-        {"real depth for the reader only; on the sample moves the reader and its copy-back together", [] {
+        {"real depth for the reader only; on the sample moves the reader, never its copy-back", [] {
             auto a = SideReaderActs(true, false, false);
             CHECK(a.real_depth && !a.on_sample);
             a = SideReaderActs(true, false, true);
@@ -44,7 +44,7 @@ int main()
             a = SideReaderActs(false, true, false);
             CHECK(a.on_sample && a.real_depth);   // on the sample it sits on the scene depth's own grid
             a = SideReaderActs(false, true, true);
-            CHECK(a.on_sample && !a.real_depth);
+            CHECK(!a.on_sample && !a.real_depth); // the copy-back would move content already on the sample twice
             a = SideReaderActs(false, false, false);
             CHECK(!a.on_sample && !a.real_depth);
         }},

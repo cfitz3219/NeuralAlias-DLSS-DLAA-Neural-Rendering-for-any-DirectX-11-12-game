@@ -40,7 +40,7 @@
 namespace na::referee {
 
 // 2026-12-11 (core/screen_depth_reader.hpp): two classes for a full-screen pass that reads the scene depth onto a side
-// picture with no depth bound (fog, atmosphere): give it the game's real depth, or move it and its copy-back onto the
+// picture with no depth bound (fog, atmosphere): give it the game's real depth, or move it (not its copy-back) onto the
 // sample. Added at the end so a saved Referee memory keeps its meaning. Tried after every other class, before full_screen.
 enum class LeftClass : uint8_t { OtherTarget, OwnViewport, RuleOff, StationarySource, Deferred, Other, FullScreen,
                                  DepthReaderRealDepth, DepthReaderOnSample, Count };
