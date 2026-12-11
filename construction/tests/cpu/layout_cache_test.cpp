@@ -10,7 +10,7 @@ struct Directory {
     std::filesystem::path path,root;
     Directory() {
         std::random_device random;
-        root=std::filesystem::canonical(std::filesystem::current_path());
+        root=std::filesystem::canonical(std::filesystem::temp_directory_path());
         path=root/("na-profile-test-"+std::to_string(random())+"-"+std::to_string(random()));
         if (!std::filesystem::create_directory(path)) throw std::runtime_error("temporary directory collision");
     }
