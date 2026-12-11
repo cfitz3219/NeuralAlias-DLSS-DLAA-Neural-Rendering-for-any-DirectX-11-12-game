@@ -4329,6 +4329,9 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         // measures it, which keeps that path proven on every card; "-nvidia" asks for the kept variant.
         const auto nvidia_before = na::j2::compute_flow::GetStats().engine_pairs;
         // "-nvidia": NVIDIA's engine measures the level's small picture (flow/nvidia-on-the-small-picture).
+        // Both cases prove the kept variant flow/small-picture-at-levels; the default (the whole picture)
+        // is proven by the live run and by the whole-picture sampled-motion cases.
+        st.flow_small_picture_at_levels.store(1u);
         st.flow_nvidia_on_levels.store(0u);
         st.j2_fold_mode.store(fold_level);
         const int asked_at = frame;

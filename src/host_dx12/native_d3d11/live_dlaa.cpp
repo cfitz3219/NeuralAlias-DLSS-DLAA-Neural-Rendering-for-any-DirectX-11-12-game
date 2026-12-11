@@ -1015,20 +1015,23 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // asked for; the level's first frame on screen records its folded picture beside the whole-picture pair.
     bool folded_ready = false;
     if (measured) j2::compute_flow::Keep(ci.width, ci.height); // the whole picture's working set stays while motion is measured
-    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
+    // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
+    const bool small_levels = settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    if (small_levels && fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
     }
-    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), when switched on:
+    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), on by default:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
-    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
-    // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
+    // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). Where it
+    // cannot run, the AMD search measures the whole picture the same way. Nothing is measured on the folded
+    // picture unless flow/small-picture-at-levels is switched on.
     const bool fsr = dlss::UsingFsr316();
-    const bool levels_nvidia = settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    const bool levels_nvidia = !small_levels && settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // The asked level's own NVIDIA working set is made beside the game while the picture before it is still on
     // screen (Cort 2026-11-25: a switch prepares in the waiting period; 2026-12-10: "Two working sets, no hitch").
     // DLAA's set stays, so neither switch makes or releases anything on the game's frames.
-    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && !levels_nvidia && !fsr && j2::flow::Enabled()) {
+    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && small_levels && !fsr && j2::flow::Enabled()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         const auto ap = na::fold::Pick(fold_setting);
         j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format,
@@ -1037,7 +1040,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const bool nvidia_measures = levels_nvidia && measured && !fsr && j2::flow::Enabled() &&
                                  j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) &&
                                  j2::flow::Usable(ci.width, ci.height, ci.format);
-    if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures) {
+    if (small_levels && sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures) {
         const auto& rp = s.fold.PlanesFor(sampled_mode);
         folded_ready = j2::compute_flow::Ready(rp.w, rp.h);
     }
@@ -1049,8 +1052,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         static int was_folded_flow = -1;
         if (static_cast<int>(folded_flow) != was_folded_flow) {
             was_folded_flow = folded_flow ? 1 : 0;
-            na::eventlog::Emit("fold11", "motion search %s at frame %llu (level %s)", folded_flow ? "ON THE FOLDED PICTURE" : "on the whole picture",
-                               static_cast<unsigned long long>(frame.frame), na::fold::Name(sampled_mode));
+            na::eventlog::Emit("fold11", "motion search %s at frame %llu (level %s) why=\"%s\"", folded_flow ? "ON THE FOLDED PICTURE" : "on the whole picture",
+                               static_cast<unsigned long long>(frame.frame), na::fold::Name(sampled_mode),
+                               folded_flow ? "flow/small-picture-at-levels is switched on"
+                               : !measured ? "the camera supplies the motion"
+                               : small_levels ? "the level's small picture has no pair yet"
+                               : "levels are measured at full size (flow/small-picture-at-levels is off)");
         }
     }
     j2::compute_flow::Ticket flow;
@@ -1158,7 +1165,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                 j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                 nvidia_flow.ticket.valid ? "NVIDIA's engine is measuring the level's small picture" :
-                (!levels_nvidia && (ff.block_x != 1 || ff.block_y != 1)) ? "the picture is shaded in blocks: a level is measured by the AMD search" :
+                (!levels_nvidia && (ff.block_x != 1 || ff.block_y != 1)) ? "the picture is shaded in blocks and flow/nvidia-on-block-shaded-levels is off: the AMD search measures the level" :
                 !j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) ? "NVIDIA's engine is being prepared beside the game for this picture size" : "";
             if (!nvidia_why[0]) {
                 j2::flow::Source fs;
