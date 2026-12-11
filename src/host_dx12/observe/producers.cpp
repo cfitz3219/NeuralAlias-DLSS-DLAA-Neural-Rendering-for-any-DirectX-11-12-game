@@ -5943,14 +5943,9 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             }
         }
         want = neural_alias::SceneDrawTakesJitter(sample != 0, ls->cur_ds, sel_depth, tests_depth, after_resolve);
-        // Variant jitter/screen-pass-on-the-game-grid, as on DX11: a
-        // depth-tested pass of two triangles or fewer reads the scene's pictures pixel for pixel and stays on
-        // the game's own viewport, shaded per pixel.
-        if (want && !overlay && vertices && vertices <= kVpjFullScreenVertices && pc && pc->depth_write == 0 &&
-            g_vpj_screen_pass_rule.load(std::memory_order_relaxed)) {
-            want = false;
-            g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
-        }
+        // Variant jitter/screen-pass-on-the-game-grid (DX11: native11/provider.cpp) is not applied here yet:
+        // this route does not know whether a draw's pixel shader reads the scene depth, and without that
+        // fact a pane of glass (tested, not written, two triangles) is indistinguishable from a lighting pass.
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both.
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both. (Build
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five

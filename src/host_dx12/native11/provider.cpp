@@ -2467,7 +2467,10 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
     const bool tests_scene_depth = x->depth_test || x->vpj_shader_depth || x->vpj_still_mesh || x->vpj_overlay;
     const bool scene = on && scene_depth && x->depth == scene_depth && tests_scene_depth;
     if (scene && !x->vp_n) g_vpj_unknown.fetch_add(1, std::memory_order_relaxed);
-    const bool screen_pass = on && x->depth_test && !x->depth_writes && !x->vpj_shader_depth && !x->vpj_still_mesh && !force && vertices &&
+    // It reads the scene depth in its pixel shader (bound for reading, or tested through a read-only view):
+    // that is what makes it a pass over the scene's pictures and not a small mesh such as a pane of glass.
+    const bool reads_scene_depth = x->depth_read_only || x->depth_reads.slots[static_cast<size_t>(DepthStage::Pixel)].any();
+    const bool screen_pass = on && x->depth_test && !x->depth_writes && reads_scene_depth && !x->vpj_shader_depth && !x->vpj_still_mesh && !force && vertices &&
         vertices <= kFullScreenPassVertices && scene_depth && x->depth == scene_depth &&
         g_vpj_screen_pass_rule.load(std::memory_order_relaxed);
     if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
