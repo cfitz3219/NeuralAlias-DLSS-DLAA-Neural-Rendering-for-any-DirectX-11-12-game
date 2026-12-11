@@ -28,11 +28,13 @@ struct EvalInputs {
 // Arms a capture of `frames` consecutive frames into `out_dir` (created).
 // A44: `delay_ms` postpones the first captured frame so the user can close
 // the menu and move the camera first (Pending() stays false until then).
-void Request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
+bool Request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
 // Presented frames only (no evaluate needed): every Present for `frames` presents, each with
 // the note last given to NotePresent (SE5 flashing, 2026-11-02: which presents flash, and what
 // J2 did on them). Same files: frameN-backbuffer.raw + frameN-meta.json ("note").
-void RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
+bool RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms = 0);
+// Estimated disk budget before the runtime knows the size and format of each frame.
+uint64_t EstimatedBytes(uint32_t frames, bool presents_only);
 void NotePresent(const char* text); // at most 240 characters; copied into the next present's meta
 bool Pending();
 // Milliseconds until an armed capture starts (0 when none or already started).
@@ -53,6 +55,7 @@ struct Stats {
     uint32_t frames_evaluated;  // evaluate-side copies recorded
     uint32_t frames_written;    // files on disk
     uint32_t errors;
+    bool busy;                // includes the lead-in and pending disk writes
 };
 Stats GetStats();
 void Shutdown(); // waits for the writer; releases everything

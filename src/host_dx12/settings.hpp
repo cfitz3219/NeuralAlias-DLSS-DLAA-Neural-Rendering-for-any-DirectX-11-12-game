@@ -22,6 +22,8 @@ namespace na::settings {
 
 inline constexpr uint32_t kDefaultSharpenSlider = 49;
 inline constexpr uint32_t kMaxSharpenStrength = 150;
+inline constexpr uint32_t kDefaultJ2CaptureFrames = 12;
+inline constexpr uint32_t kLongJ2CaptureFrames = 30;
 inline constexpr uint32_t SharpenSliderFromLegacy(uint32_t old_percent) {
     return old_percent >= 75 ? 100 : (old_percent * 4 + 1) / 3;
 }
@@ -142,7 +144,7 @@ struct Settings {
     std::atomic<uint32_t> j2_route{0};  // [j2] route: 0 auto (default), 1 between, 2 inline (diagnostic overrides)
     // J2 evidence capture ([j2] per game): frames per capture, hotkey (virtual-key code),
     // and an optional automatic capture N seconds after start (0 = only on request).
-    std::atomic<uint32_t> j2_capture_frames{30};
+    std::atomic<uint32_t> j2_capture_frames{kDefaultJ2CaptureFrames};
     std::atomic<uint32_t> j2_capture_key{0x77}; // F8
     std::atomic<uint32_t> j2_capture_after_s{0};
     std::atomic<uint32_t> j2_capture_auto{0};        // automatic capture sessions per run (0 = off)

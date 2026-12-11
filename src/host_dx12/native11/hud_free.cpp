@@ -5,6 +5,7 @@
 #include "core/live_frame_gen.hpp"
 #include "core/referee_belief.hpp"
 #include "host_dx12/native_d3d11/shared_resources.hpp"
+#include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/capture/scene_blend.hpp"
 
 #include <wrl/client.h>
@@ -147,31 +148,49 @@ void capture_write(ID3D11DeviceContext* c)
         if (m.pData) {
             // The shared HDR picture uses a typeless texture with an FP16 view.
             const uint32_t bpp = typeless_of(s.format) == DXGI_FORMAT_R16G16B16A16_TYPELESS ? 8u : 4u;
-            wchar_t name[96];
-            if (s.blend.color) swprintf_s(name, L"\\scene-blend-%llu-%llu-%llu.raw", s.frame, s.blend.color, s.blend.shader);
-            else if (s.kind < 0) swprintf_s(name, L"\\pre-interface-%05llu-hudfree.raw", static_cast<unsigned long long>(s.frame));
-            else swprintf_s(name, L"\\pre-interface-%05llu-before-draw%d.raw", static_cast<unsigned long long>(s.frame), s.kind);
-            const std::wstring path = g.cap_dir + name;
-            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (f != INVALID_HANDLE_VALUE) {
-                for (uint32_t y = 0; y < s.h; ++y) {
-                    DWORD wr = 0;
-                    WriteFile(f, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, s.w * bpp, &wr, nullptr);
-                    g.cap_bytes += wr;
-                }
-                CloseHandle(f);
-            }
-            c->Unmap(s.staging.Get(), 0);
+            const DWORD row_bytes = s.w * bpp;
             char line[400];
             const int n = s.blend.color ? snprintf(line, sizeof line,
                 "{\"api\":\"DX11\",\"frame\":%llu,\"color\":%llu,\"shader\":%llu,\"width\":%u,\"height\":%u,\"format\":%u,\"band_rows\":%u}\r\n",
                 s.frame, s.blend.color, s.blend.shader, s.w, s.blend.height, unsigned(s.format), s.h / 8) : snprintf(line, sizeof line, "{\"frame\": %llu, \"kind\": \"%s%d\", \"width\": %u, \"height\": %u, \"format\": %u, \"method\": \"%s\"}\r\n",
                                    static_cast<unsigned long long>(s.frame), s.kind < 0 ? "hudfree" : "before-draw", s.kind < 0 ? 0 : s.kind, s.w, s.h,
                                    static_cast<unsigned>(s.format), g.method);
-            const std::wstring jpath = g.cap_dir + (s.blend.color ? L"\\scene-blends.jsonl" : L"\\pre-interface.json");
-            HANDLE j = CreateFileW(jpath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (j != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(j, line, DWORD(n > 0 ? n : 0), &wr, nullptr); CloseHandle(j); }
-            ++g.cap_written;
+            const DWORD line_bytes = n > 0 && n < int(sizeof line) ? static_cast<DWORD>(n) : 0;
+            // This runs at Present. Never wait for another writer or recycle recordings here.
+            const capture::CaptureWriteGuard permit(g.cap_dir.c_str(), uint64_t(row_bytes) * s.h + line_bytes,
+                                                     capture::CaptureWriteMode::TryOnly);
+            if (permit) {
+                wchar_t name[96];
+                if (s.blend.color) swprintf_s(name, L"\\scene-blend-%llu-%llu-%llu.raw", s.frame, s.blend.color, s.blend.shader);
+                else if (s.kind < 0) swprintf_s(name, L"\\pre-interface-%05llu-hudfree.raw", static_cast<unsigned long long>(s.frame));
+                else swprintf_s(name, L"\\pre-interface-%05llu-before-draw%d.raw", static_cast<unsigned long long>(s.frame), s.kind);
+                const std::wstring path = g.cap_dir + name;
+                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                bool saved = f != INVALID_HANDLE_VALUE;
+                if (saved) {
+                    for (uint32_t y = 0; y < s.h; ++y) {
+                        DWORD wr = 0;
+                        saved = WriteFile(f, static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch, row_bytes, &wr, nullptr) &&
+                            wr == row_bytes;
+                        g.cap_bytes += wr;
+                        if (!saved) break;
+                    }
+                    CloseHandle(f);
+                }
+                if (saved) {
+                    ++g.cap_written;
+                    if (line_bytes) {
+                        const std::wstring jpath = g.cap_dir + (s.blend.color ? L"\\scene-blends.jsonl" : L"\\pre-interface.json");
+                        HANDLE j = CreateFileW(jpath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        if (j != INVALID_HANDLE_VALUE) {
+                            DWORD wr = 0;
+                            WriteFile(j, line, line_bytes, &wr, nullptr);
+                            CloseHandle(j);
+                        }
+                    }
+                }
+            }
+            c->Unmap(s.staging.Get(), 0);
         }
         g.shots.erase(g.shots.begin() + std::ptrdiff_t(i));
     }

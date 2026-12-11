@@ -1531,19 +1531,28 @@ bool trace_same_color(uint32_t input, uint32_t output)
 // state and every input/output (id, size, format, view, binding), plus the lists that
 // had no traced op. %LOCALAPPDATA%\NeuralAlias\captures\framedump-p<pid>\frame-<n>.txt
 // (copied by the package's Results action). Read-only diagnostic.
-uint32_t g_frame_dumps=0;bool g_dump_armed_seen=false;
+bool g_initial_frame_dump_attempted = false;
+bool g_dump_armed_seen = false;
 void trace_dump_frame(ID3D12CommandQueue* queue,uint64_t presented,const NativeExtent& e,uint64_t frame_no)
 {
+    const auto& ops = g_trace.frame;
+    uint64_t budget = 16 * 1024 + 128 * g_trace.untraced_lists.size();
+    for (const auto& op : ops) {
+        budget += 512 + 80 * (op.in.size() + op.out.size());
+        if (op.late) budget += 80 * (op.in_rec.size() + op.out_rec.size());
+        if (op.why) budget += std::strlen(op.why);
+    }
     wchar_t base[MAX_PATH]{};
     if(!GetEnvironmentVariableW(L"LOCALAPPDATA",base,MAX_PATH))return;
     wchar_t dir[MAX_PATH]{};
     swprintf_s(dir,L"%s\\NeuralAlias\\captures\\framedump-p%lu",base,GetCurrentProcessId());
     wchar_t mid[MAX_PATH]{};swprintf_s(mid,L"%s\\NeuralAlias",base);CreateDirectoryW(mid,nullptr);
     swprintf_s(mid,L"%s\\NeuralAlias\\captures",base);CreateDirectoryW(mid,nullptr);
+    const na::capture::CaptureWriteGuard guard(dir, budget, na::capture::CaptureWriteMode::TryOnly);
+    if (!guard) return;
     CreateDirectoryW(dir,nullptr);
     wchar_t path[MAX_PATH]{};swprintf_s(path,L"%s\\frame-%llu.txt",dir,(unsigned long long)frame_no);
     FILE* fp=nullptr;if(_wfopen_s(&fp,path,L"wb")||!fp)return;
-    const auto& ops=g_trace.frame;
     std::fprintf(fp,"frame=%llu presented=#%llu queue=%p scene=%ux%u output=%ux%u ops=%zu traced_lists=%u untraced=%u late_ops=%u tabled_ops=%u\r\n",
         (unsigned long long)frame_no,(unsigned long long)presented,(void*)queue,e.rw,e.rh,e.ow,e.oh,ops.size(),g_trace.traced_lists,g_trace.untraced,
         g_trace.late_ops,g_trace.late_tabled);
@@ -1568,7 +1577,6 @@ void trace_dump_frame(ID3D12CommandQueue* queue,uint64_t presented,const NativeE
         std::fprintf(fp,"\r\n");
     }
     std::fclose(fp);
-    ++g_frame_dumps;
     na::eventlog::Emit("native_trace","frame dump written: frame=%llu ops=%zu (captures\\framedump-p%lu\\frame-%llu.txt)",
         (unsigned long long)frame_no,ops.size(),GetCurrentProcessId(),(unsigned long long)frame_no);
 }
@@ -1579,7 +1587,10 @@ void trace_analyze(ID3D12CommandQueue* queue, uint64_t presented, bool sdr_prese
     if (g_trace.native_resolution) e = g_trace.discovery_extent;
     {   // Frame dump: the first trace of the session, and once per armed J2 capture (F8).
         const bool armed=na::capture::j2::Armed();
-        if(!g_frame_dumps||(armed&&!g_dump_armed_seen))trace_dump_frame(queue,presented,e,g_trace.presents);
+        if (!g_initial_frame_dump_attempted || (armed && !g_dump_armed_seen)) {
+            g_initial_frame_dump_attempted = true;
+            trace_dump_frame(queue, presented, e, g_trace.presents);
+        }
         g_dump_armed_seen=armed;
     }
     uint64_t depth=0, scene=0;
@@ -4027,8 +4038,13 @@ void dump_camera_inputs(const std::vector<const Block*>& order, na_object_id dep
 {
     if (!g_camera_input_diagnostic.load(std::memory_order_relaxed) || g_camera_input_dumped || !na::capture::j2::Armed()) return;
     g_camera_input_dumped = true;
+    constexpr size_t kMaxReadBytes = 16u * 1024u * 1024u;
+    const uint64_t count = (std::min)(order.size(), size_t(1024));
+    const uint64_t budget = kMaxReadBytes + (5 + 9 * count) * sizeof(uint64_t) + 4096;
     wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
-    if (!na::capture::MakeDir(L"camera-inputs", dir, MAX_PATH)) return;
+    if (!na::capture::MakeDir(L"camera-inputs", dir, MAX_PATH, true, budget)) return;
+    const na::capture::CaptureWriteGuard guard(dir, budget, na::capture::CaptureWriteMode::TryOnly);
+    if (!guard) return;
     swprintf_s(path, L"%s\\blocks.bin", dir);
     FILE* fp = nullptr;
     if (_wfopen_s(&fp, path, L"wb") || !fp) return;
@@ -4037,14 +4053,14 @@ void dump_camera_inputs(const std::vector<const Block*>& order, na_object_id dep
     // table, uses, list rank, bytes read, ordinal in the normal ranked search.
     // Capture beyond the normal search's 256 blocks/1KB to distinguish a missing
     // inverse from one outside the search budget. Still bounded to 16MB, no wait.
-    const uint64_t count = (std::min)(order.size(), size_t(1024));
     const uint64_t header[]{0x314243414e, 1, g.frame, depth, count};
     std::fwrite(header, sizeof(header), 1, fp);
     std::vector<uint8_t> bytes(65536);
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
         const auto& b = *order[i];
-        const uint32_t want = total < 16u * 1024u * 1024u ? (std::min)(b.size, uint32_t(bytes.size())) : 0u;
+        const auto room = static_cast<uint32_t>((std::min)(bytes.size(), kMaxReadBytes - total));
+        const uint32_t want = (std::min)(b.size, room);
         const uint32_t got = na::observe::ReadBuffer(b.resource, b.offset, bytes.data(), want);
         const uint64_t fields[]{b.resource, b.offset, b.size, b.param, b.table ? 1ull : 0ull, b.uses, b.list_rank, got, i};
         std::fwrite(fields, sizeof(fields), 1, fp);
@@ -4244,8 +4260,8 @@ void smear_status(const char* what)
 void smear_step()
 {
     if (g_smear.requested.exchange(false) && !g_smear.running) {
-        if (na::capture::MakeDir(L"smear", g_smear.base, MAX_PATH)) {
-            na::capture::TagDir(g_smear.base, "smear");
+        const auto frames = static_cast<uint32_t>(kSmearModeCount * kSmearBurst);
+        if (na::capture::MakeDir(L"smear", g_smear.base, MAX_PATH, true, na::capture::EstimateCaptureBytes(frames))) {
             g_smear.running = true; g_smear.mode = 0; g_smear.evals = 0; g_smear.capturing = false;
             na::eventlog::Emit("smear_test", "start dir=%ls", g_smear.base);
         } else smear_status("Smear test: the captures folder could not be created.");

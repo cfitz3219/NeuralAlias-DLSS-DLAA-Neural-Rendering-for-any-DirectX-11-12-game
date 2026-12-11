@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -38,6 +39,7 @@ struct State {
     std::atomic<bool> pending{false};
     std::atomic<ULONGLONG> start_at{0}; // A44: tick count at which the capture starts
     uint32_t requested = 0, evaluated = 0, written = 0, errors = 0;
+    uint32_t finishing = 0; // queued or currently being written
     bool presents_only = false;
     char note[256] = {};
     wchar_t dir[MAX_PATH] = {};
@@ -120,27 +122,27 @@ bool record_plane(ID3D12GraphicsCommandList* list, ID3D12Resource* res,
 
 // A viewable copy of an 8-bit or 10-bit colour plane: 24-bit BMP, bottom-up. Other formats
 // (float, depth, motion) have only their .raw.
-void write_bmp(const wchar_t* path, const void* data, const Plane& p)
+bool write_bmp(const wchar_t* path, const void* data, const Plane& p)
 {
     const DXGI_FORMAT f = p.desc.Format;
     const bool rgba8 = f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || f == DXGI_FORMAT_R8G8B8A8_TYPELESS;
     const bool bgra8 = f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || f == DXGI_FORMAT_B8G8R8A8_TYPELESS;
     const bool rgb10 = f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS;
-    if (!rgba8 && !bgra8 && !rgb10) return;
+    if (!rgba8 && !bgra8 && !rgb10) return true;
     const uint32_t w = static_cast<uint32_t>(p.desc.Width), h = p.desc.Height, pitch = p.footprint.Footprint.RowPitch;
-    if (!w || !h || uint64_t(pitch) * h > p.bytes) return;
+    if (!w || !h || uint64_t(pitch) * (h - 1) + uint64_t(w) * 4 > p.bytes) return false;
     const uint32_t out_pitch = (w * 3 + 3) & ~3u;
     std::vector<uint8_t> row(out_pitch);
     FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path, L"wb") != 0 || !fp) return;
+    if (_wfopen_s(&fp, path, L"wb") != 0 || !fp) return false;
     const uint32_t size = 54 + out_pitch * h;
     uint8_t hdr[54] = {'B', 'M'};
     auto put32 = [&](int at, uint32_t v) { memcpy(hdr + at, &v, 4); };
     auto put16 = [&](int at, uint16_t v) { memcpy(hdr + at, &v, 2); };
     put32(2, size); put32(10, 54); put32(14, 40); put32(18, w); put32(22, h); put16(26, 1); put16(28, 24); put32(34, out_pitch * h);
-    fwrite(hdr, 1, 54, fp);
+    bool saved = fwrite(hdr, 1, sizeof hdr, fp) == sizeof hdr;
     const uint8_t* src = static_cast<const uint8_t*>(data);
-    for (uint32_t y = h; y-- > 0;) {
+    for (uint32_t y = h; saved && y-- > 0;) {
         const uint8_t* s = src + size_t(y) * pitch;
         for (uint32_t x = 0; x < w; ++x) {
             uint8_t r, gch, b;
@@ -151,27 +153,46 @@ void write_bmp(const wchar_t* path, const void* data, const Plane& p)
             else { b = s[x * 4]; gch = s[x * 4 + 1]; r = s[x * 4 + 2]; }
             row[x * 3] = b; row[x * 3 + 1] = gch; row[x * 3 + 2] = r;
         }
-        fwrite(row.data(), 1, out_pitch, fp);
+        saved = fwrite(row.data(), 1, out_pitch, fp) == out_pitch;
     }
-    fclose(fp);
+    return fclose(fp) == 0 && saved;
 }
-void write_frame(const Frame& f)
+
+bool write_frame(const Frame& f)
 {
+    constexpr uint64_t kFileOverhead = 4096;
+    uint64_t bytes = kFileOverhead; // frame metadata
+    for (const Plane& p : f.planes) {
+        if (!p.readback) continue;
+        bytes += p.bytes + kFileOverhead;
+        if (strcmp(p.name, "backbuffer") == 0) {
+            const uint64_t pitch = (p.desc.Width * 3 + 3) & ~uint64_t{3};
+            bytes += 54 + pitch * p.desc.Height + kFileOverhead;
+        }
+    }
+    const CaptureWriteGuard guard(g.dir, bytes);
+    if (!guard) return false;
+
+    bool saved = true;
     wchar_t path[MAX_PATH];
     for (const Plane& p : f.planes) {
         if (!p.readback) continue;
         swprintf_s(path, L"%s\\frame%u-%S.raw", g.dir, f.index, p.name);
         void* mapped = nullptr;
         D3D12_RANGE range{0, static_cast<SIZE_T>(p.bytes)};
-        if (FAILED(p.readback->Map(0, &range, &mapped))) continue;
+        if (FAILED(p.readback->Map(0, &range, &mapped))) {
+            saved = false;
+            continue;
+        }
         FILE* fp = nullptr;
         if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
-            fwrite(mapped, 1, static_cast<size_t>(p.bytes), fp);
-            fclose(fp);
-        }
+            const size_t size = static_cast<size_t>(p.bytes);
+            const bool complete = fwrite(mapped, 1, size, fp) == size;
+            saved &= fclose(fp) == 0 && complete;
+        } else saved = false;
         if (strcmp(p.name, "backbuffer") == 0) { // the picture as seen: viewable copy
             swprintf_s(path, L"%s\\frame%u-%S.bmp", g.dir, f.index, p.name);
-            write_bmp(path, mapped, p);
+            saved &= write_bmp(path, mapped, p);
         }
         D3D12_RANGE none{0, 0};
         p.readback->Unmap(0, &none);
@@ -196,8 +217,10 @@ void write_frame(const Frame& f)
             first = false;
         }
         fprintf(fp, "\n  ]\n}\n");
-        fclose(fp);
-    }
+        saved &= ferror(fp) == 0;
+        saved &= fclose(fp) == 0;
+    } else saved = false;
+    return saved;
 }
 
 void writer_main()
@@ -216,42 +239,64 @@ void writer_main()
                 WaitForSingleObject(ev, 5000);
                 CloseHandle(ev);
             }
-            write_frame(*f);
+            const bool saved = write_frame(*f);
             std::lock_guard<std::mutex> lock(g.m);
-            ++g.written;
+            if (saved) ++g.written;
+            else ++g.errors;
+            --g.finishing;
         }
     }
 }
 
-} // namespace
+bool busy_locked()
+{
+    return g.pending.load(std::memory_order_relaxed) || g.finishing || g.current;
+}
 
-void Request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms)
+bool request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms, bool presents_only)
 {
     std::lock_guard<std::mutex> lock(g.m);
-    if (!out_dir || frames == 0) return;
-    g.presents_only = false;
+    if (!out_dir || !out_dir[0] || wcslen(out_dir) >= MAX_PATH || !frames || busy_locked()) return false;
+    if (!CreateDirectoryW(out_dir, nullptr)) {
+        const DWORD attributes = GetFileAttributesW(out_dir);
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    }
+    if (!g.wake) g.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g.wake) return false;
+    g.presents_only = presents_only;
     g.start_at = GetTickCount64() + delay_ms;
     wcsncpy_s(g.dir, out_dir, _TRUNCATE);
-    CreateDirectoryW(g.dir, nullptr);
     TagDir(g.dir, "frames");
     g.requested = frames;
     g.evaluated = 0;
     g.written = 0;
     g.errors = 0;
-    g.current.reset();
-    if (!g.wake) g.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g.writer.joinable()) {
         g.stop.store(false);
         g.writer = std::thread(&writer_main);
     }
     g.pending.store(true, std::memory_order_release);
+    return true;
 }
 
-void RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms)
+} // namespace
+
+bool Request(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms)
 {
-    Request(frames, out_dir, delay_ms);
-    std::lock_guard<std::mutex> lock(g.m);
-    g.presents_only = g.pending.load();
+    return request(frames, out_dir, delay_ms, false);
+}
+
+bool RequestPresents(uint32_t frames, const wchar_t* out_dir, uint32_t delay_ms)
+{
+    return request(frames, out_dir, delay_ms, true);
+}
+
+uint64_t EstimatedBytes(uint32_t frames, bool presents_only)
+{
+    // Allow for raw UHD pictures and optional 24-bit previews. The writer
+    // checks each mapped plane's actual footprint before it touches the disk.
+    constexpr uint64_t kMiB = 1ull << 20;
+    return (1 + uint64_t{frames} * (presents_only ? 80 : 320)) * kMiB;
 }
 
 void NotePresent(const char* text)
@@ -345,6 +390,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, bool wait_
     f->fence_value = g.fence_next++;
     queue->Signal(g.fence.Get(), f->fence_value);
     g.queued.push_back(std::move(f));
+    ++g.finishing;
     SetEvent(g.wake);
     if (g.evaluated >= g.requested) g.pending.store(false, std::memory_order_release);
 }
@@ -352,7 +398,7 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, bool wait_
 Stats GetStats()
 {
     std::lock_guard<std::mutex> lock(g.m);
-    return Stats{g.requested, g.evaluated, g.written, g.errors};
+    return Stats{g.requested, g.evaluated, g.written, g.errors, busy_locked()};
 }
 
 void Shutdown()
@@ -376,6 +422,7 @@ void Shutdown()
     std::lock_guard<std::mutex> lock(g.m);
     g.current.reset();
     g.queued.clear();
+    g.finishing = 0;
     g.list.Reset();
     g.alloc.Reset();
     g.fence.Reset();

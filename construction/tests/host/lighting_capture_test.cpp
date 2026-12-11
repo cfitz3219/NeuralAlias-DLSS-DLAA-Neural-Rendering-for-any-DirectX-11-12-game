@@ -23,13 +23,15 @@ void __stdcall execute(ID3D12CommandQueue* queue, UINT n, ID3D12CommandList* con
 namespace na::capture {
 const Session& ThisProcess() { static Session session{}; return session; }
 void TagDir(const wchar_t*, const char*) {}
-bool MakeDir(const wchar_t* kind, wchar_t* out, size_t chars, bool require_new)
+bool MakeDir(const wchar_t* kind, wchar_t* out, size_t chars, bool require_new, uint64_t, CaptureWriteMode)
 {
     if (reject_folder) return false;
     const auto path = sandbox / kind;
     if (!fs::create_directory(path) && require_new) return false;
     return wcscpy_s(out, chars, path.c_str()) == 0;
 }
+CaptureWriteGuard::CaptureWriteGuard(const wchar_t*, uint64_t, CaptureWriteMode) : allowed_(true) {}
+CaptureWriteGuard::~CaptureWriteGuard() = default;
 }
 
 namespace na::overlay {
