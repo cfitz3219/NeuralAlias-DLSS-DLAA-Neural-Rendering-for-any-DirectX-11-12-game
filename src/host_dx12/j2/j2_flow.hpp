@@ -35,8 +35,10 @@
 // forever, and the image is never used as a previous frame. A watchdog thread
 // releases the queue (CPU-signals flow_done) and latches flow off if the engine
 // stops answering. Ring slots are reused only after every GPU use has retired;
-// a busy slot skips flow. A size change retires the old set only after all its
-// work completed (no CPU waits), then rebuilds.
+// a busy slot skips flow. Working sets are kept per picture (DLAA's whole picture and
+// each level's small picture, three at most, each with its own engine session), so a
+// change of mode finds its set ready; a set is made beside the game (Warm) and an old
+// one is retired only after all its work completed (no CPU waits).
 //
 // Not covered here (deferred by the review): the inline route, MSAA colour.
 #pragma once
@@ -77,6 +79,9 @@ public:
     virtual const char* LastError() const = 0;
 };
 void SetEngineForTests(Engine* engine); // nullptr = NVIDIA hardware optical flow
+// The other working sets' engine sessions in a test (one per set after the first; DLAA's picture and each
+// level's small picture keep a set of their own). SetEngineForTests clears them: a test engine alone is one set.
+void SetMoreEnginesForTests(Engine* const* engines, uint32_t count);
 void SetWatchdogMsForTests(uint32_t ms); // default 1000
 
 // The host enables this for added DLAA. Test fixtures configure it directly.
@@ -87,6 +92,19 @@ bool Enabled();
 // default: Anno's batches always continue after the scene. Off: such frames stay camera-only.
 void SetAllowSplit(bool on);
 bool AllowSplit();
+
+// A level's folded picture (core/fold_shading.hpp): the game shades in blocks of x by y pixels and one
+// pixel of each block (pick) is the picture DLSS gets. Given a fold, the engine measures that small
+// picture, read from the whole-size copy (the fold's own planes are made later, in the effects list):
+// its grid is then in the small picture's pixels and covers twice the reach on the screen. Measured on
+// the walking capture of 2026-12-10: NVIDIA on the small picture left 1.8 % of the picture unknown
+// where the whole blocky picture left 7 to 34 %.
+struct Fold {
+    uint8_t x = 1, y = 1, pick_x = 0, pick_y = 0;
+    bool On() const { return x > 1 || y > 1; }
+    bool operator==(const Fold& o) const { return x == o.x && y == o.y && pick_x == o.pick_x && pick_y == o.pick_y; }
+    bool operator!=(const Fold& o) const { return !(*this == o); }
+};
 
 struct Source {
     ID3D12Resource* color = nullptr; // the game's scene colour (not MSAA)
@@ -102,6 +120,7 @@ struct Source {
     float jitter_px[2] = {0, 0};     // this frame's raster jitter (render pixels)
     uint32_t slot = 0;               // J2 ring slot (descriptor block)
     uint8_t block_x = 1, block_y = 1; // the block the picture was shaded in (a folded level): the encode averages one block
+    Fold fold;                        // set: the engine measures the level's small picture instead (block_x/y then unused)
 };
 
 struct Ticket {
@@ -109,10 +128,12 @@ struct Ticket {
     bool pair = false;      // the engine was given this pair; Submit makes the queue wait for it
     bool consumed = false;  // RecordFusion recorded tier-3 inputs from it, or TakeGrid handed the vectors on
     bool taken = false;     // TakeGrid: measured motion reads the vectors itself (no fusion counters for this frame)
+    bool timed = false;     // TakeGrid was given the reading list: the pre list's start to that point is timed
     ID3D12CommandList* pre = nullptr;
     uint64_t ready_value = 0, flow_value = 0;
     uint32_t cur = 0, prev = 0, grid = 0, pre_slot = 0, slot = 0;
-    uint32_t epoch = 0;     // resource set the indices belong to
+    uint32_t set = 0;       // working set (DLAA's, or a level's) the indices belong to
+    uint32_t epoch = 0;     // that set's life the indices belong to
     float jitter_prev[2] = {0, 0};
     uint64_t frame = 0;
     uint32_t generation = 0;
@@ -124,7 +145,7 @@ struct Ticket {
 // size, as a level that draws the world small brings, needs the set made again). True: Prepare will
 // build nothing on the caller's thread (ready, or it cannot be had and Prepare says why). False: it
 // is being made; do not call Prepare for this frame (the AMD search measures meanwhile) and ask again.
-bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format);
+bool Warm(ID3D12Device* device, ID3D12CommandQueue* queue, uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold = {});
 
 // Between-lists route, under J2's lock, before J2 records its own list. Never waits.
 Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& src);
@@ -133,6 +154,7 @@ struct Tier3 {
     ID3D12Resource* residual = nullptr; // RG32F, NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource* mask = nullptr;     // R32F 0/1 (accepted), NON_PIXEL_SHADER_RESOURCE
     ID3D12Resource* valid = nullptr;    // R32F, NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource* pair_observations = nullptr; // this pair's history write, RGBA16F
 };
 // In J2's DLAA list once `depth32` (R32F raw depth, J2's size) is NON_PIXEL_SHADER_RESOURCE.
 // `camera` = J2's tier-2 arbiter inputs for this frame (same pair). True: *out is usable.
@@ -147,10 +169,18 @@ bool RecordFusion(ID3D12GraphicsCommandList* list, Ticket& t, ID3D12Resource* de
 // Whether the engine can measure a picture of this size and format now: switched on, offered by
 // this machine's driver, not switched off after a failure, and its working set for this size is
 // made. Asked after Warm said the set is ready, so a caller can leave the AMD search out.
-bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format);
+bool Usable(uint32_t width, uint32_t height, DXGI_FORMAT format, Fold fold = {});
 
 struct GridView { ID3D12Resource* grid = nullptr; uint32_t block = 0; float scale = 1.f; };
-bool TakeGrid(Ticket& t, GridView* out);
+// With `timed_on` (the list that reads the grid), the time from this pair's pre list to that point is
+// measured on the graphics queue (encode, the engine, the queue's wait for it): Stats::ms_last.
+bool TakeGrid(Ticket& t, GridView* out, ID3D12GraphicsCommandList* timed_on = nullptr);
+
+// The Referee's engine choice (core/referee_flow_ladder.hpp) holding NVIDIA's engine back: Prepare makes no
+// ticket, Usable says no and Warm builds nothing while held; the AMD search measures. Not a failure: the
+// engine and its set stay, and releasing it lets it measure again from the next pair.
+void SetHeld(bool held, const char* why);
+bool Held();
 
 // Forwards `batch` (game lists, then t.pre right before J2's list at `ours`, then the
 // rest). With a consumed pair: [0, ours) / Signal(ready) / Wait(flow_done) / [ours, n).
@@ -176,11 +206,12 @@ struct Stats {
     uint64_t hinted = 0;          // pairs the engine ran with temporal hints (continuous chain)
     uint64_t skipped_busy = 0, skipped_split = 0, skipped_msaa = 0, skipped_reset = 0, skipped_resize = 0;
     uint64_t engine_failed = 0, watchdog_trips = 0;
+    uint64_t stood_down = 0;      // the engine could not keep up once it had run: AMD measures for the rest of the run (no cycling)
     // Last read-back frame (pixels): accepted residual, and why others were not.
     uint64_t px_accepted = 0, px_invalid = 0, px_small = 0, px_cost = 0, px_offscreen = 0, px_image = 0; // px_image includes flat pixels
     uint64_t px_flicker = 0;      // passed every check but has no agreeing residual from the previous pair yet (jitter flicker)
     float mean_cost = 0;          // over pixels that reached the cost check
-    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the end of fusion
+    float ms_last = 0, ms_avg = 0; // GPU time from the pre list's start to the end of fusion (or to the reading point, TakeGrid with a list)
     char reason[160] = {};
 };
 Stats GetStats();

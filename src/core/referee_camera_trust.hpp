@@ -3,10 +3,10 @@
 //
 // A camera found in a game's data is a bonus, never a dependency: its matrix can be a real perspective
 // camera and still not be the one the picture on screen was drawn with (another lens, another pass, a
-// matrix updated at another rate). Cort's WWII run of 2026-12-09: the found camera predicted about half
-// of the motion the two pictures showed, everywhere. Optical flow corrected it wherever the picture had
-// detail (about two thirds of the screen), and everywhere else, the whole first-person weapon included,
-// DLSS, Frame Generation and Neural Rendering were handed the camera's wrong vector beside the right ones.
+// matrix updated at another rate). In the WWII turning capture the recorded camera could lead
+// or lag the measured displacement as the turn speed changed. A separate foreground projection
+// can also disagree when the camera predicts the background well.
+//
 //
 // The rule: every pair of pictures measured against the camera says, per pixel, "the camera was right
 // here" (the measured motion differs from the camera's by less than the snap) or "the camera had to be
@@ -41,13 +41,11 @@ public:
     CameraTrust() = default;
     explicit CameraTrust(const Config& c) : cfg_(c) {}
 
-    // One or more completed pairs measured against the camera, summed: pixels the flow corrected, pixels
-    // where it agreed with the camera, all pixels. Several pairs in one call count as that many alike.
-    // Returns true when this call dropped the camera.
-    bool Pairs(uint64_t corrected, uint64_t agreed, uint64_t pixels, unsigned pairs = 1)
+    // Count one retired pair, with its own coverage and correction share.
+    bool Pair(uint64_t corrected, uint64_t agreed, uint64_t pixels)
     {
-        if (!pairs || !pixels) return false;
-        acc_.pairs += pairs;
+        if (!pixels) return false;
+        ++acc_.pairs;
         if (!trusted_) return false;
         const uint64_t judged = corrected + agreed;
         if (float(judged) < cfg_.judged_min * float(pixels)) return false; // nothing moved, or nothing could be measured
@@ -55,12 +53,10 @@ public:
         acc_.last_share = share;
         const bool against = share >= cfg_.contradicted;
         const unsigned window = cfg_.window < 64 ? (cfg_.window ? cfg_.window : 1) : 64;
-        for (unsigned i = 0; i < pairs && i < window; ++i) {
-            ++acc_.speaking;
-            if (against) ++acc_.against;
-            history_ = (history_ << 1) | (against ? 1u : 0u);
-            if (filled_ < window) ++filled_;
-        }
+        ++acc_.speaking;
+        if (against) ++acc_.against;
+        history_ = (history_ << 1) | (against ? 1u : 0u);
+        if (filled_ < window) ++filled_;
         const uint64_t mask = window == 64 ? ~0ull : ((1ull << window) - 1);
         unsigned count = 0;
         for (uint64_t bits = history_ & mask; bits; bits &= bits - 1) ++count;

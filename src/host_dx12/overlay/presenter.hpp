@@ -304,6 +304,8 @@ void RetryOrphans();
 // ceiling for generated pictures (0 = the display's real rate). Pacing tests
 // that need 3x-6x at a 50-100 fps base set a high value; the display-cap test
 // uses the real one.
+// Variant fg/our-own-screen-sync: frames with generated pictures wait for the display's refresh (default on).
+void SetScreenSync(bool on);
 void SetDisplayHzForTest(float hz);
 // Test-only gate at worker job acquisition. Null disables it. Handles remain
 // owned by the fixture and must outlive every admitted job.

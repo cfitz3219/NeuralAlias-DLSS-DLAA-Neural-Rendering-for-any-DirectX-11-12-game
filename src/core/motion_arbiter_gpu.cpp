@@ -20,6 +20,7 @@ Texture2D<float>  t_rvalid   : register(t5);
 ByteAddressBuffer t_fix      : register(t6);   // M3 correction G (16 floats) + valid word (F_FIX)
 Texture2D<float2> t_est      : register(t7);   // measured total motion behind tier 1 (F_EST)
 Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
+Texture2D<float4> t_observations : register(t9); // W marks strong matches before the temporal filter
 RWTexture2D<float2> u_xy     : register(u0);
 RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
@@ -116,6 +117,63 @@ bool reproject(uint x, uint y, float depth, out float2 v, out bool offscreen) {
     offscreen = ppx < 0.0 || ppy < 0.0 || ppx >= width || ppy >= height;
     return finite2(v);
 }
+
+#ifdef IMAGE_VERIFIED_RESIDUALS
+// A separate foreground projection can give a held object hundreds of pixels of
+// apparent movement. A featureless pixel cannot refute it on its own. Look for
+// two photo-verified measurements on separated patches of the same depth surface
+// that both refute that projection. Return 1 when they also agree on the
+// observed motion, 2 when only the contradiction is known and 0 otherwise.
+uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
+    motion = 0;
+    const float speed = length(camera);
+    if (speed < max(32.0, 0.025 * min(width, height)) || d == depth_clear) return 0u;
+    const float tolerance = max(1e-6, 0.08 * abs(d - depth_clear));
+    const int2 directions[16] = {int2(1,0), int2(-1,0), int2(0,1), int2(0,-1),
+                                int2(1,1), int2(-1,-1), int2(1,-1), int2(-1,1),
+                                 int2(2,1), int2(-2,-1), int2(2,-1), int2(-2,1),
+                                 int2(1,2), int2(-1,-2), int2(1,-2), int2(-1,2)};
+    float2 first = 0;
+    int2 first_step = 0;
+    bool contradicted = false;
+    [loop] for (int level = 0; level < 7; ++level) {
+        int radius = 4 << level;
+        [loop] for (int n = 0; n < 16; ++n) {
+            int2 direction = directions[n];
+            int2 step = radius * direction;
+            if (any(first_step) && dot(step - first_step, step - first_step) < 64) continue;
+            int2 a = int2(p) + step;
+            if (any(a < 0) || any(a >= int2(width, height))) continue;
+            if ((t_mask[a] != 1.0 && t_observations[a].w != 1.0) || mask_state(t_rvalid[a]) != 0u) continue;
+            float ad = t_depth[a];
+            if (abs(ad - d) > tolerance) continue;
+            float2 r = t_residual[a];
+            if (!finite2(r) || length(r) > max_px) continue;
+            float2 ac; bool off;
+            if (!reproject(a.x, a.y, ad, ac, off)) continue;
+            float2 observed = ac + r;
+            if (dot(ac, camera) <= 0.0 || length(ac) < 0.5 * speed || length(observed) > 0.15 * min(speed, length(ac))) continue;
+            // The camera projection can change sharply across a foreground surface.
+            // Compare each observed displacement with its own projection, and trace
+            // the intervening depth before borrowing the neighbour's observation.
+            const int steps = max(2, max(abs(step.x), abs(step.y)) / 8);
+            bool same_surface = true;
+            [loop] for (int j = 1; j < steps; ++j) {
+                if (abs(t_depth[int2(p) + j * step / steps] - d) > tolerance) { same_surface = false; break; }
+            }
+            if (!same_surface) continue;
+            if (any(first_step)) {
+                contradicted = true;
+                if (length(first - observed) <= max(2.0, 0.10 * length(first))) {
+                    motion = (first + observed) * 0.5;
+                    return 1u;
+                }
+            } else { first = observed; first_step = step; }
+        }
+    }
+    return contradicted ? 2u : 0u;
+}
+#endif
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -217,6 +275,20 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
 
+#ifdef IMAGE_VERIFIED_RESIDUALS
+    [branch] if (!have_res) {
+        float2 supported;
+        uint evidence = supported_motion(p, t_depth[p], c, supported);
+        if (evidence != 0u) {
+            // Two measurements can both disprove the camera without agreeing
+            // about a replacement. Leave that pixel unknown in that case.
+            u_xy[q] = evidence == 1u ? supported : float2(0, 0);
+            u_prov[q] = evidence == 1u ? PROV_ESTIMATED : PROV_INVALID;
+            stat(evidence == 1u ? 8u : 6u);
+            return;
+        }
+    }
+#endif
     o = c + r;
     prov = have_res ? PROV_CAMERA_RESIDUAL : PROV_CAMERA;
     if (filtered) prov |= PROV_F_FILTERED;
@@ -275,7 +347,7 @@ bool create_dummy(ID3D12Device* dev, DXGI_FORMAT fmt, ComPtr<ID3D12Resource>& ou
 
 } // namespace
 
-bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight)
+bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes passes)
 {
     if (!device || max_frames_in_flight == 0) return false;
     device_ = device;
@@ -307,24 +379,25 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight)
     if (FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
 
-    ComPtr<ID3DBlob> code;
-    // Strict IEEE so NaN/Inf checks behave like the CPU (no fast-math folding).
-    UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", nullptr, nullptr, "main", "cs_5_0", cf, 0,
-                          &code, &err)))
-        return false;
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-    pd.pRootSignature = root_.Get();
-    pd.CS.pShaderBytecode = code->GetBufferPointer();
-    pd.CS.BytecodeLength = code->GetBufferSize();
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_)))) return false;
-    ComPtr<ID3DBlob> code2;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", nullptr, nullptr, "derive_residual", "cs_5_0", cf, 0,
-                          &code2, &err)))
-        return false;
-    pd.CS.pShaderBytecode = code2->GetBufferPointer();
-    pd.CS.BytecodeLength = code2->GetBufferSize();
-    if (FAILED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso_derive_)))) return false;
+    // Keep ordinary camera, engine-motion and residual derivation shaders small.
+    // A uniform branch still made the software driver's ordinary path compile
+    // and schedule the entire two-witness search on first dispatch.
+    auto make_pipeline = [&](const char* entry, const D3D_SHADER_MACRO* defines, ComPtr<ID3D12PipelineState>& pipeline) {
+        ComPtr<ID3DBlob> code, errors;
+        constexpr UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+        if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", defines, nullptr,
+                              entry, "cs_5_0", compile_flags, 0, &code, &errors))) return false;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root_.Get();
+        desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+    };
+    if (!make_pipeline("derive_residual", nullptr, pso_derive_)) return false;
+    if (passes == Passes::All) {
+        if (!make_pipeline("main", nullptr, pso_)) return false;
+        const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
+        make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
+    }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -419,6 +492,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual) flags |= 8u;
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
+    const bool have_support = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_supported_;
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
     if (use1 && in.tier1_source == Tier1Source::Estimated) flags |= 256u; // label and counter only
@@ -453,6 +527,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     fix_srv(cpu(6), (flags & 128u) ? in.fix : nullptr);
     srv(7, use_est ? in.estimated_motion : nullptr, DXGI_FORMAT_R32G32_FLOAT, dummy2_.Get());
     srv(8, use_est ? in.estimated_valid : nullptr, DXGI_FORMAT_R32_FLOAT, dummy_.Get());
+    srv(9, have_support && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -491,7 +566,7 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
-    list->SetPipelineState(pso_.Get());
+    list->SetPipelineState(have_support ? pso_supported_.Get() : pso_.Get());
     D3D12_GPU_DESCRIPTOR_HANDLE g = heap_->GetGPUDescriptorHandleForHeapStart();
     g.ptr += static_cast<UINT64>(base) * stride_;
     list->SetComputeRootDescriptorTable(0, g);
@@ -549,6 +624,7 @@ bool Arbiter::DispatchDeriveResidual(ID3D12GraphicsCommandList* list, ID3D12Reso
     fix_srv(cpu(6), camera.fix);
     srv(7, dummy2_.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(8, dummy_.Get(), DXGI_FORMAT_R32_FLOAT);
+    srv(9, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     d.Format = DXGI_FORMAT_R32G32_FLOAT;

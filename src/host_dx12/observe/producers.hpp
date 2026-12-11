@@ -552,6 +552,10 @@ void SetSceneOverlayJitter(bool on, const char* why);
 bool SceneOverlayJitter();
 // Untested scene meshes left on the game's grid so far (all reasons).
 uint64_t UnjitteredSceneMeshes();
+// Variant jitter/screen-pass-on-the-game-grid: a depth-tested pass of two triangles or fewer keeps the game's own
+// viewport (on by default); how many were left so.
+void SetScreenPassStill(bool on);
+uint64_t ScreenPassesLeftStill();
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp, LeftClass order): untested scene meshes left off the
 // jitter by class since the last call; the classes the Referee moves onto the sample, the one on trial, and its
 // last decision (a put-back trial's pipelines stay on the game's grid from then on); draws moved so far.

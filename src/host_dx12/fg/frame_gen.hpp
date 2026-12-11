@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include "host_dx12/fg/camera.hpp"
+#include "host_dx12/nr/nr_pass.hpp"
 
 namespace na::fg {
 
@@ -67,6 +68,7 @@ struct EvalInputs {
     uint32_t reset_reason = 0;
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
     bool infinite_depth = false;
+    nr::GameFrame picture{};
 };
 // Route B: where the package keeps NVIDIA's Frame Generation file (read-only; nothing is copied).
 // Used for the plain-words reason when the runtime is missing or too old.
@@ -123,6 +125,7 @@ struct FrameInfo {
     ID3D12Resource* ui = nullptr;
     ID3D12Resource* ui_alpha = nullptr;
     float min_luminance = 0.f, max_luminance = 1000.f; // display nits when available
+    nr::GameFrame picture{};
 };
 
 // Records the generated frames for `f` on `list` (open, ours, executed by

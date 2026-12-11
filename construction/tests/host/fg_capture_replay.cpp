@@ -550,7 +550,8 @@ int main(int argc, char** argv)
         in.engine_frame = m.ordinal;
         in.camera = cam;
         in.camera_valid = hud_mode != 5; // the zero variant is passed as valid on purpose (tool only)
-        in.camera_free = hud_mode == 5 || cam_name == "free";  // live T2: the module's own Route B camera-free path
+        in.camera_free = hud_mode == 5 || cam_name == "free";
+        if (in.camera_free) in.picture = {na::nr::FrameSource::Dx12, m.ordinal};  // live T2: the module's own Route B camera-free path
         in.depth = depth.tex.Get();
         in.motion = motion.tex.Get();
         in.render_w = iw; in.render_h = ih; in.out_w = W; in.out_h = H;
@@ -648,6 +649,7 @@ int main(int argc, char** argv)
             if (!have_ui && !have_alpha) { Log("frame %u: UI input not made", j); return 1; }
         }
         na::fg::FrameInfo f{};
+        f.picture = in.picture;
         f.engine_frame = m.ordinal;
         f.color = color.tex.Get();
         f.format = DXGI_FORMAT_R16G16B16A16_FLOAT;

@@ -134,7 +134,8 @@ int run(test::Device& d, DXGI_FORMAT resource_format, DXGI_FORMAT dsv_format)
     std::vector<float> in, out;
     REQUIRE(source.Read(dsv_format, in));
 
-    const float jitters[][2] = {{0.3125f, -0.4375f}, {-0.46875f, 0.28125f}, {0.0f, 0.40625f}, {-0.21875f, 0.0f}, {0.0f, 0.0f}};
+    const float jitters[][2] = {{0.3125f, -0.4375f}, {-0.46875f, 0.28125f}, {0.0f, 0.40625f}, {-0.21875f, 0.0f}, {0.0f, 0.0f},
+                                 {1.3125f, -0.78125f}, {1.5f, 1.46875f}}; // a level's blocks: over half a pixel
     for (const auto& j : jitters) {
         recording.Reset();
         REQUIRE(pass->RecordRefresh(list, j[0], j[1], false));

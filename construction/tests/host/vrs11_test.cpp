@@ -7,6 +7,11 @@
 //        state apply around ExecuteCommandList, or neither;
 //  (iii) is the state cleared by RSSetViewports, ClearState, FinishCommandList / ExecuteCommandList;
 //  (iv)  the capability check on this card (and the reason text when absent);
+//  (vi)  does the block grid stay on the screen when the viewport is moved by a jitter offset (0 to 1.5 pixels),
+//        and where is a surface's own value taken then (the fold moves the game's viewports by up to 1.5 pixels);
+//  (vii) the seam of Cort's WWII run of 2026-12-10: a whole-picture pass that reads the scene's block-shaded picture,
+//        moved with the jitter offset and shaded in 2x2 blocks, reads the block before wherever the local shift
+//        passes one pixel; left on the game's own viewport and shaded per pixel it reads every kept pixel right;
 //  (v)   which position a coarse block is shaded at (SV_Position), against D3D12's coarse shading on the
 //        same card: the fold keeps the last pixel of each block because D3D12 shades it at the block's centre.
 #include <windows.h>
@@ -17,6 +22,8 @@
 #include <wrl/client.h>
 #include <nvapi.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -49,6 +56,17 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
     return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
 }
 float4 ps(float4 p : SV_Position) : SV_Target { return float4(p.xy, 0, 1); }
+struct V2 { float4 p : SV_Position; float2 uv : UV; };
+V2 vs2(uint id : SV_VertexID) {
+    V2 o; o.uv = float2((id << 1) & 2, id & 2);
+    o.p = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return o;
+}
+Texture2D<float4> t_scene : register(t0);
+SamplerState s_point : register(s0);
+// A whole-picture pass that reads the scene's picture at its own interpolated position (a lighting or fog pass).
+float4 ps3(V2 i) : SV_Target { return t_scene.SampleLevel(s_point, i.uv, 0); }
+float4 ps2(V2 i) : SV_Target { return float4(i.p.xy, i.uv); } // where the block was shaded, and where the surface's own value was taken
 )";
 
 struct Game {
@@ -391,6 +409,120 @@ int main()
         for (int i = 0; i < 4; ++i)
             for (int a = 0; a < 2; ++a) same = same && (k ? pos22 : pos21)[i][a] == d12[k][i][a];
     expect(!have12 || same, "(v) D3D11 coarse blocks are shaded at the same position as D3D12's (the fold's kept pixel holds on both APIs)");
+
+    // (vi) Named question (Cort's WWII run of 2026-12-10, Performance: the picture jumped about 1.3 pixels more
+    // than DLSS was told on frames whose viewport offset was one pixel or more): when the viewport moves by s,
+    // does the 2x2 block grid stay on the screen, and where is the surface's value taken for the kept pixel?
+    {
+        auto vs2 = compile("vs2", "vs_5_0"), ps2 = compile("ps2", "ps_5_0");
+        ComPtr<ID3D11VertexShader> v2; ComPtr<ID3D11PixelShader> p2;
+        if (vs2 && ps2 && SUCCEEDED(g.dev->CreateVertexShader(vs2->GetBufferPointer(), vs2->GetBufferSize(), nullptr, &v2)) &&
+            SUCCEEDED(g.dev->CreatePixelShader(ps2->GetBufferPointer(), ps2->GetBufferSize(), nullptr, &p2))) {
+            std::printf("(vi) 2x2 blocks, viewport moved by s (both axes). Per pixel x=8..13 of row 9: SV_Position.x | the surface's own x on the screen (unmoved surface x + s would be exact)\n");
+            const float offsets[] = {0.f, 0.25f, 0.49f, 0.51f, 0.75f, 0.99f, 1.0f, 1.01f, 1.25f, 1.5f, -0.25f, -0.5f};
+            for (int expanded = 0; expanded < 2; ++expanded) {
+                for (const float sft : offsets) {
+                    bind(g.imm.Get(), g);
+                    g.imm->VSSetShader(v2.Get(), nullptr, 0);
+                    g.imm->PSSetShader(p2.Get(), nullptr, 0);
+                    const float e = expanded ? 0.5f : 0.f;
+                    const D3D11_VIEWPORT vp{-e + sft, -e + sft, float(W) + 2 * e, float(H) + 2 * e, 0, 1};
+                    g.imm->RSSetViewports(1, &vp);
+                    const float clear[4] = {-1, -1, -1, -1};
+                    g.imm->ClearRenderTargetView(g.rtv.Get(), clear);
+                    coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_2X2_RASTER_PIXELS);
+                    g.imm->Draw(3, 0);
+                    coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_RASTER_PIXEL);
+                    g.imm->CopyResource(g.staging.Get(), g.rt.Get());
+                    D3D11_MAPPED_SUBRESOURCE m{};
+                    if (FAILED(g.imm->Map(g.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) continue;
+                    std::printf("    %s s=%5.2f:", expanded ? "widened viewport" : "plain viewport  ", sft);
+                    const float* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + size_t(9) * m.RowPitch);
+                    for (int x = 8; x <= 13; ++x) {
+                        const float* px = row + x * 4;
+                        // uv runs 0..2 over the triangle; 0..1 covers the viewport: the surface's x on the screen
+                        const float surface_x = px[2] * vp.Width + vp.TopLeftX;
+                        std::printf("  %d: %.2f|%.2f", x, px[0], surface_x);
+                    }
+                    // the kept pixel is the last of its block (odd x): the error of the surface's value against its own centre
+                    const float* kept = row + 9 * 4;
+                    std::printf("   kept pixel 9: shaded at %.2f, surface taken at %.2f (its centre is 9.50)\n", kept[0], kept[2] * vp.Width + vp.TopLeftX);
+                    g.imm->Unmap(g.staging.Get(), 0);
+                }
+            }
+        } else std::printf("(vi) not run: its shaders did not compile\n");
+    }
+
+    // (vii) The mechanism behind variant jitter/screen-pass-on-the-game-grid.
+    {
+        auto vs2 = compile("vs2", "vs_5_0"), ps3 = compile("ps3", "ps_5_0");
+        ComPtr<ID3D11VertexShader> v2; ComPtr<ID3D11PixelShader> p3;
+        D3D11_TEXTURE2D_DESC ad = td;
+        ad.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> scene; ComPtr<ID3D11RenderTargetView> scene_rtv; ComPtr<ID3D11ShaderResourceView> scene_srv;
+        ComPtr<ID3D11SamplerState> point;
+        D3D11_SAMPLER_DESC smp{};
+        smp.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        smp.AddressU = smp.AddressV = smp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        smp.MaxLOD = D3D11_FLOAT32_MAX;
+        if (vs2 && ps3 && SUCCEEDED(g.dev->CreateVertexShader(vs2->GetBufferPointer(), vs2->GetBufferSize(), nullptr, &v2)) &&
+            SUCCEEDED(g.dev->CreatePixelShader(ps3->GetBufferPointer(), ps3->GetBufferSize(), nullptr, &p3)) &&
+            SUCCEEDED(g.dev->CreateTexture2D(&ad, nullptr, &scene)) && SUCCEEDED(g.dev->CreateRenderTargetView(scene.Get(), nullptr, &scene_rtv)) &&
+            SUCCEEDED(g.dev->CreateShaderResourceView(scene.Get(), nullptr, &scene_srv)) && SUCCEEDED(g.dev->CreateSamplerState(&smp, &point))) {
+            // The scene's picture: shaded in 2x2 blocks, every pixel holds its block's centre.
+            bind(g.imm.Get(), g);
+            ID3D11RenderTargetView* srt = scene_rtv.Get();
+            g.imm->OMSetRenderTargets(1, &srt, nullptr);
+            coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_2X2_RASTER_PIXELS);
+            g.imm->Draw(3, 0);
+            coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_RASTER_PIXEL);
+            // The pass over it. Returns how many kept pixels (odd x, odd y) of row/column 101 do not hold their own block, and the first such.
+            auto pass = [&](float sft, bool moved, int* first_x, int* first_y, int* wrong_x, int* wrong_y) {
+                bind(g.imm.Get(), g); // target g.rt, plain viewport
+                g.imm->VSSetShader(v2.Get(), nullptr, 0);
+                g.imm->PSSetShader(p3.Get(), nullptr, 0);
+                ID3D11ShaderResourceView* srv = scene_srv.Get();
+                ID3D11SamplerState* ss = point.Get();
+                g.imm->PSSetShaderResources(0, 1, &srv);
+                g.imm->PSSetSamplers(0, 1, &ss);
+                if (moved) {
+                    const D3D11_VIEWPORT vp{-0.5f + sft, -0.5f + sft, float(W) + 1, float(H) + 1, 0, 1};
+                    g.imm->RSSetViewports(1, &vp);
+                    coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_2X2_RASTER_PIXELS);
+                }
+                g.imm->Draw(3, 0);
+                coarse(g.imm.Get(), g, NV_PIXEL_X1_PER_RASTER_PIXEL);
+                ID3D11ShaderResourceView* none = nullptr;
+                g.imm->PSSetShaderResources(0, 1, &none);
+                g.imm->CopyResource(g.staging.Get(), g.rt.Get());
+                D3D11_MAPPED_SUBRESOURCE m{};
+                *first_x = *first_y = -1; *wrong_x = *wrong_y = 0;
+                if (FAILED(g.imm->Map(g.staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+                for (int k = 3; k < int(W) - 2; k += 2) { // kept pixels: the last of each block
+                    const float* px = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + size_t(101) * m.RowPitch) + k * 4;
+                    const float* py = reinterpret_cast<const float*>(static_cast<const uint8_t*>(m.pData) + size_t(k) * m.RowPitch) + 101 * 4;
+                    if (px[0] != float(k)) { ++*wrong_x; if (*first_x < 0) *first_x = k; }
+                    if (py[1] != float(k)) { ++*wrong_y; if (*first_y < 0) *first_y = k; }
+                }
+                g.imm->Unmap(g.staging.Get(), 0);
+            };
+            std::printf("(vii) a whole-picture pass reading the scene's block-shaded picture (%u kept pixels a row):\n", (W - 5) / 2);
+            bool seam_as_measured = true, still_right = true;
+            for (const float sft : {0.25f, 0.75f, 1.0f, 1.25f, 1.5f}) {
+                int fx, fy, wx, wy;
+                pass(sft, true, &fx, &fy, &wx, &wy);
+                const float predicted = (1.5f - sft) * float(W);
+                std::printf("    moved by %.2f px and shaded in blocks: kept pixels holding another block: %d along x (first at %d), %d along y (first at %d); "
+                            "Cort's run predicts a seam at %.0f\n", sft, wx, fx, wy, fy, predicted);
+                if (sft <= 0.5f) seam_as_measured = seam_as_measured && wx == 0 && wy == 0;
+                else seam_as_measured = seam_as_measured && fx >= 0 && std::abs(float(fx) - (std::max)(predicted, 3.f)) <= 6.f && fy >= 0 && std::abs(float(fy) - (std::max)(predicted, 3.f)) <= 6.f;
+                pass(sft, false, &fx, &fy, &wx, &wy);
+                still_right = still_right && wx == 0 && wy == 0;
+            }
+            expect(seam_as_measured, "(vii) moved and shaded in blocks, the pass shows the seam Cort's run measured: none up to half a pixel, at (1.5 - offset) x size beyond");
+            expect(still_right, "(vii) left on the game's own viewport and shaded per pixel, every kept pixel holds its own block");
+        } else std::printf("(vii) not run: its resources could not be made\n");
+    }
 
     std::printf(g_failed ? "FAIL: %d check(s)\n" : "PASS: D3D11 coarse shading through NVAPI\n", g_failed);
     return g_failed ? 1 : 0;

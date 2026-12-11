@@ -34,6 +34,9 @@ struct Constants {
     float curve, noise, inverse_width, inverse_height;
 };
 static_assert(sizeof(Constants) == 32);
+// A level shaded in 2x2 blocks moves the picture by up to a pixel and a half (core/fold_shading.hpp); the correction
+// takes whole pixels by reading on (core/depth_unjitter.hpp). Half a pixel was DLAA's range only.
+constexpr float kMaxNudge = 2.0f;
 
 }
 
@@ -134,7 +137,7 @@ bool DepthReadTwin::Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth,
                             bool expanded, UINT active_width, UINT active_height)
 {
     if (!context || !depth || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
-        !std::isfinite(jitter_x) || !std::isfinite(jitter_y) || std::fabs(jitter_x) > .5f || std::fabs(jitter_y) > .5f) {
+        !std::isfinite(jitter_x) || !std::isfinite(jitter_y) || std::fabs(jitter_x) > kMaxNudge || std::fabs(jitter_y) > kMaxNudge) {
         reason_ = "unqualified context or raster sample";
         return false;
     }

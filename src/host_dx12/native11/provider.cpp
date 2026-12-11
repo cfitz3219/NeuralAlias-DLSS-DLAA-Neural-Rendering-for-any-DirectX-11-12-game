@@ -400,6 +400,7 @@ struct Ctx {
     Id rt0 = 0, depth = 0;
     uint8_t rt_count = 0;              // render targets bound together
     bool depth_test = true;
+    bool depth_writes = true;          // the bound depth state writes the depth
     bool depth_read_only = false;
     uint32_t raster_queries = 0;
     // VARIANT: world/visibility-checks-go-small
@@ -490,6 +491,7 @@ struct Ctx {
         stationary = {};
         vpj_still_class = 0;
         depth_test = true;
+        depth_writes = true;
         depth_read_only = false;
         for (auto& mask : depth_reads.slots) mask.reset();
         depth_func = kCompareLess;
@@ -815,6 +817,15 @@ uint64_t g_vpj_executed_sample = 0;
 bool g_vpj_executed_expanded = false;
 bool g_vpj_seen_draw = false, g_vpj_mixed = false;
 std::atomic<uint64_t> g_vpj_mixed_frames{0};
+// VARIANT: jitter/screen-pass-on-the-game-grid
+// On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
+// picture and tested against the scene depth) keeps the game's own viewport and is shaded per pixel: it reads
+// pictures the scene's meshes already drew at this frame's sample, pixel for pixel. Moved with the sample it
+// read them displaced; with a level's blocks and offsets over one pixel it read the block before (Cort's WWII
+// run of 2026-12-10, Performance: a seam across the picture on half of all frames, one whole block of
+// displacement beyond it). Off: such a pass moves with the meshes, as before.
+std::atomic<bool> g_vpj_screen_pass_rule{true};
+std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // such passes left on the game's grid
 std::atomic<uint64_t> g_vpj_frames{0}, g_vpj_draws{0}, g_vpj_sets{0}, g_vpj_restores{0}, g_vpj_unknown{0};
 std::atomic<uint32_t> g_vpj_last_frame_draws{0};
 ProviderStats g_stats;
@@ -2456,7 +2467,14 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
     const bool tests_scene_depth = x->depth_test || x->vpj_shader_depth || x->vpj_still_mesh || x->vpj_overlay;
     const bool scene = on && scene_depth && x->depth == scene_depth && tests_scene_depth;
     if (scene && !x->vp_n) g_vpj_unknown.fetch_add(1, std::memory_order_relaxed);
-    const bool want = WantsViewportJitter(on, x->depth, scene_depth, tests_scene_depth, x->vp_n) ||
+    // It reads the scene depth in its pixel shader (bound for reading, or tested through a read-only view):
+    // that is what makes it a pass over the scene's pictures and not a small mesh such as a pane of glass.
+    const bool reads_scene_depth = x->depth_read_only || x->depth_reads.slots[static_cast<size_t>(DepthStage::Pixel)].any();
+    const bool screen_pass = on && x->depth_test && !x->depth_writes && reads_scene_depth && !x->vpj_shader_depth && !x->vpj_still_mesh && !force && vertices &&
+        vertices <= kFullScreenPassVertices && scene_depth && x->depth == scene_depth &&
+        g_vpj_screen_pass_rule.load(std::memory_order_relaxed);
+    if (screen_pass) g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
+    const bool want = (!screen_pass && WantsViewportJitter(on, x->depth, scene_depth, tests_scene_depth, x->vp_n)) ||
                       (on && x->vp_n && (force || (x->vpj_overlay && x->depth != scene_depth)));
     x->vpj_want = want;
     const UINT n = x->vp_n;
@@ -4497,7 +4515,7 @@ void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11De
     Ctx* x = Get(c);
     if (x) {
         x->stencil_writes = false;
-        if (!s) { x->depth_test = true; x->depth_func = kCompareLess; } // default state: depth test on, LESS, writing
+        if (!s) { x->depth_test = true; x->depth_writes = true; x->depth_func = kCompareLess; } // default state: depth test on, LESS, writing
         else {
             D3D11_DEPTH_STENCIL_DESC d{};
             Inside in;
@@ -4508,6 +4526,7 @@ void STDMETHODCALLTYPE OMSetDepthStencilState_d(ID3D11DeviceContext* c, ID3D11De
             };
             x->stencil_writes = d.StencilEnable && d.StencilWriteMask && (changes_stencil(d.FrontFace) || changes_stencil(d.BackFace));
             x->depth_test = d.DepthEnable != FALSE;
+            x->depth_writes = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL;
             // Depth direction evidence: the comparison counts only on draws that also write the depth.
             x->depth_func = d.DepthEnable && d.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL ? static_cast<uint8_t>(d.DepthFunc) : uint8_t{0};
         }
@@ -5367,6 +5386,16 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     g_vpj_executed_sample = 0;
     g_vpj_executed_expanded = false;
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
+    {   // said on the first frame that has one, then every 3000 frames: how many such passes a frame holds
+        static uint64_t told = 0, told_frame = 0;
+        const uint64_t n = g_vpj_screen_pass_still.load(std::memory_order_relaxed);
+        if (n != told && (!told || g_frame >= told_frame + 3000)) {
+            na::eventlog::Emit("native11_jitter", "depth-tested screen passes left on the game's grid: %llu since the last line (%llu in all) by frame %llu; "
+                               "they read the scene's pictures pixel for pixel and are shaded per pixel",
+                               static_cast<unsigned long long>(n - told), static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_frame));
+            told = n; told_frame = g_frame;
+        }
+    }
     if (jittered_draws) g_vpj_frames.fetch_add(1, std::memory_order_relaxed);
     WorldRouteFrame(g_frame - 1);
     for (auto& entry : g_ctx) {
@@ -5944,6 +5973,9 @@ CoarseShadingStats GetCoarseShadingStats()
     s.frames = g_coarse_frames.load(std::memory_order_relaxed);
     return s;
 }
+
+void SetScreenPassStill(bool on) { g_vpj_screen_pass_rule.store(on, std::memory_order_relaxed); }
+uint64_t ScreenPassesLeftStill() { return g_vpj_screen_pass_still.load(std::memory_order_relaxed); }
 
 void SetNextJitter(float x_px, float y_px)
 {

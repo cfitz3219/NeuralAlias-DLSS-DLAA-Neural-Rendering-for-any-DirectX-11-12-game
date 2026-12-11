@@ -1,6 +1,9 @@
 #pragma once
 // Which game and process produced a capture folder (the team/Cort 2026-11-03: Anno captures kept
 // landing in Sniper results because every game shares LocalAppData\NeuralAlias\captures).
+// If the original volume is below its free-space reserve, an existing sibling captures-overflow
+// folder (for example a junction to a dedicated directory on another disk) can receive the capture
+// under the same reserve. Automatic retention only scans the original captures directory.
 // Each folder gets <kind>-YYYYMMDD-HHMMSS-<exe>-p<pid> as its name and a session.json with the
 // exe, its full path, the pid and the process start time; results scripts select by those.
 #include <cstddef>

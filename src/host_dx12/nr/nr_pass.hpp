@@ -29,6 +29,11 @@ enum class FrameSource { External, Dx11, Dx12 };
 struct GameFrame {
     FrameSource source = FrameSource::External;
     uint64_t ordinal = 0;
+
+    bool Matches(const GameFrame& guide) const
+    {
+        return source == guide.source && (source == FrameSource::External || (ordinal && ordinal == guide.ordinal));
+    }
 };
 
 // Inputs seen at the DLSS evaluate (same meaning as capture::EvalInputs).

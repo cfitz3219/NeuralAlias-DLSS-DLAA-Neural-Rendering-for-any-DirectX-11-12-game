@@ -26,6 +26,7 @@
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/nvof/nvof_flow.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -155,7 +156,7 @@ public:
             s.pResource = up.Get();
             s.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             s.PlacedFootprint.Offset = off;
-            s.PlacedFootprint.Footprint = {f, GW, GH, 1, 256};
+            s.PlacedFootprint.Footprint = {f, (std::min)(GW, OutWidth()), (std::min)(GH, OutHeight()), 1, 256}; // a level's set is smaller
             t.pResource = dst;
             t.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             l->CopyTextureRegion(&t, 0, 0, 0, &s, nullptr);
@@ -731,13 +732,20 @@ int case_saturation(test::Device& d, FakeEngine& fake)
     fl::Ticket t2 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(2, 1, 0, 0));
     CHECK(t2.pair);
     h.Frame(t2, 0, 0, nullptr);
-    fl::Ticket t3 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(3, 2, 0, 0));
-    CHECK(t3.pair); // the third image slot is free
-    h.Frame(t3, 0, 0, nullptr);
+    // Five image slots: frames 3, 4 and 5 still find a free one while every earlier job is stuck.
+    for (uint64_t f = 3; f <= 5; ++f) {
+        fl::Ticket tn = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(f, f - 1, 0, 0));
+        CHECK(tn.pair);
+        h.Frame(tn, 0, 0, nullptr);
+    }
     const uint64_t busy0 = fl::GetStats().skipped_busy;
-    fl::Ticket t4 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(4, 3, 0, 0));
+    fl::Ticket t4 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(6, 5, 0, 0));
     CHECK(!t4.valid); // every image is still read by a stuck job: skip, never overwrite
     CHECK(fl::GetStats().skipped_busy == busy0 + 1);
+    // No cycling: an engine that has measured and then cannot keep up stands down for the rest of the run.
+    CHECK(fl::GetStats().stood_down == 1 && fl::GetStats().latched == 1);
+    fl::Ticket t5 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(7, 6, 0, 0));
+    CHECK(!t5.valid && fl::GetStats().stood_down == 1); // and it is not asked again
     CHECK(h.WaitJ2(5000)); // the watchdog released the queue
     const fl::Stats st = fl::GetStats();
     std::printf("watchdog trips %llu latched %u \"%s\"\n", (unsigned long long)st.watchdog_trips, st.latched, st.reason);
@@ -785,6 +793,68 @@ int case_resize(test::Device& d, FakeEngine& fake)
     CHECK(fake.unregisters == unreg + reg && fake.inits == inits + 1 && fake.last_w == W / 4 && fake.last_h == H / 4);
     fl::Abandon(d.queue.Get(), t4);
     d.WaitIdle();
+    return 0;
+}
+
+// Cort 2026-12-10, "Two working sets, no hitch": DLAA's picture and a level's small picture keep a set and
+// an engine session each. The level's set is made beside the game (Warm) while DLAA's keeps measuring;
+// switching to the level and back makes nothing again and releases nothing.
+int case_two_sets(test::Device& d, FakeEngine& fake)
+{
+    std::printf("-- two working sets: DLAA's and a level's, kept across switches\n");
+    FakeEngine level;
+    REQUIRE(level.Create(d));
+    Harness h(d);
+    REQUIRE(h.Init());
+    reset_module(&fake);
+    fl::Engine* more[] = {&level};
+    fl::SetMoreEnginesForTests(more, 1);
+    h.SetPicture(picture(40, false));
+    fl::Ticket t1 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(1, 0, 0, 0));
+    h.Frame(t1, 0, 0, nullptr, false);
+    fl::Ticket t2 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(2, 1, 0, 0));
+    CHECK(t2.pair);
+    h.Frame(t2, 0, 0, nullptr, false);
+    const uint32_t inits = fake.inits, unreg = fake.unregisters;
+    const fl::Fold fold{2, 2, 1, 0};
+    // The level's set is made beside the game; DLAA's keeps measuring meanwhile.
+    bool warm = fl::Warm(d.device.Get(), d.queue.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, fold);
+    for (int i = 0; i < 500 && !warm; ++i) { Sleep(10); warm = fl::Warm(d.device.Get(), d.queue.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, fold); }
+    CHECK(warm && fl::Usable(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, fold));
+    CHECK(fl::Usable(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT)); // DLAA's set is still there
+    CHECK(level.inits == 1 && level.last_w == W / 4 && level.last_h == H / 4); // the small picture at the engine's downscale
+    CHECK(fake.inits == inits && fake.unregisters == unreg);
+    fl::Ticket t3 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(3, 2, 0, 0));
+    CHECK(t3.valid && t3.pair); // DLAA's set beside the level's new one: still measuring
+    h.Frame(t3, 0, 0, nullptr, false);
+    // The switch: the level's first frame collects a picture, the next pairs.
+    fl::Source s4 = h.Source(4, 3, 0, 0); s4.fold = fold;
+    fl::Ticket t4 = fl::Prepare(d.device.Get(), d.queue.Get(), s4);
+    CHECK(t4.valid && !t4.pair);
+    h.Frame(t4, 0, 0, nullptr, false);
+    fl::Source s5 = h.Source(5, 4, 0, 0); s5.fold = fold;
+    fl::Ticket t5 = fl::Prepare(d.device.Get(), d.queue.Get(), s5);
+    CHECK(t5.pair);
+    fl::GridView gv;
+    CHECK(fl::TakeGrid(t5, &gv) && gv.grid && gv.block == 8);
+    if (gv.grid) CHECK(gv.grid->GetDesc().Width == (W / 4 + 3) / 4 && gv.grid->GetDesc().Height == (H / 4 + 3) / 4);
+    CHECK(fl::GetStats().width == W / 2 && fl::GetStats().height == H / 2);
+    h.Frame(t5, 0, 0, nullptr, false);
+    // Back to DLAA: its set is the one kept, nothing made or released.
+    fl::Ticket t6 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(6, 5, 0, 0));
+    CHECK(t6.valid && !t6.pair);
+    h.Frame(t6, 0, 0, nullptr, false);
+    fl::Ticket t7 = fl::Prepare(d.device.Get(), d.queue.Get(), h.Source(7, 6, 0, 0));
+    CHECK(t7.pair);
+    CHECK(fl::GetStats().width == W && fl::GetStats().height == H);
+    h.Frame(t7, 0, 0, nullptr, false);
+    CHECK(fake.inits == inits && fake.unregisters == unreg && level.inits == 1 && level.unregisters == 0);
+    CHECK(fl::GetStats().skipped_resize == 0 && fl::GetStats().latched == 0);
+    REQUIRE(h.WaitJ2(5000));
+    d.WaitIdle();
+    fl::Shutdown(); // releases both sets (the level's engine is this case's)
+    CHECK(level.registered == 0 && fake.registered == 0);
+    fl::SetMoreEnginesForTests(nullptr, 0);
     return 0;
 }
 
@@ -874,6 +944,7 @@ int main(int argc, char** argv)
     case_engine_fail(d, fake);
     case_saturation(d, fake);
     case_resize(d, fake);
+    case_two_sets(d, fake);
     case_split_reset(d, fake);
     fl::Shutdown();
     fl::SetEngineForTests(nullptr);

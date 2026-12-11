@@ -249,6 +249,39 @@ Scene MakeScene(const Camera& c)
 int main()
 {
     return test::run({
+        {"perspective motion survives a distant contradiction only with local depth support", [] {
+            screen::TileGrid tiles;
+            tiles.Shape(192, 64, 64);
+            screen::Layers layers;
+            layers.far_fit.valid = true;
+            layers.far_fit.nearness_limit = 1;
+            layers.far_fit.theta[0] = 7;
+            auto& parts = layers.far_parts;
+            auto judge = [&] {
+                screen::Regions(tiles, {}, parts);
+                parts.agreed.assign(3, 1);
+                parts.one_movement = false;
+            };
+            float vx = 0, vy = 0;
+            auto given = [&](float depth) { return screen::Given(layers, 96, 32, depth, 192, 64, {}, vx, vy); };
+            // Each endpoint is a sloping surface; its measured vectors vary across the tile.
+            for (auto tile : {0, 2}) {
+                for (int i = 0; i < 4; ++i)
+                    tiles.own[tile].push_back({float(6 + i), 0, .2f + .01f * i, 1, .25f});
+            }
+            judge();
+            CHECK(given(.21f) && vx == 7);
+            CHECK(!given(.7f));
+            parts.agreed[0] = 0;
+            CHECK(!given(.21f));
+            tiles.own[0].pop_back();
+            judge();
+            CHECK(!given(.21f));
+            // A coherent object measured at the queried depth keeps its own motion.
+            parts.measured[1] = 1; parts.lo[1] = .2f; parts.hi[1] = .23f;
+            parts.rx[1] = -9;
+            CHECK(given(.21f) && vx == -9);
+        }},
         {"exact camera motion is reproduced with no lens given", [] {
             int i = 0;
             for (const Camera& c : kMoves) {
