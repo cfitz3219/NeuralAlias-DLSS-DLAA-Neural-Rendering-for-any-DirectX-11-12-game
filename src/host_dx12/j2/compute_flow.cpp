@@ -286,14 +286,14 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
 // VARIANT: motion/neighbour-motion (flow_shaders.hpp nb_*; core/neighbour_motion.hpp is the same on the CPU and says
 // why). After `measure`, with the total field and nb_aux still unordered-access: both pictures three levels down,
 // the anchors, their weights, then the eligible pixels moved. Tables 10..15 of the recording.
-void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,ID3D12Resource* current,ID3D12Resource* previous){
+void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,ID3D12Resource* cur_picture,ID3D12Resource* previous){
     move(l,c.nb_aux.Get(),U,S);
     for(unsigned level=0;level<3;++level){
         const unsigned table=10+level;
         Constants dc=mc;dc.mode=level==0?1u:0u; // flow_shaders.hpp nb_down: 1 = the source is the stabilised colour picture
         dc.w=level==0?c.w:c.nb_size[level-1][0];dc.h=level==0?c.h:c.nb_size[level-1][1];
         dc.ew=c.nb_size[level][0];dc.eh=c.nb_size[level][1];
-        if(level==0){c.srv(work,table,5,current,c.image_format);c.srv(work,table,6,previous,c.image_format);}
+        if(level==0){c.srv(work,table,5,cur_picture,c.image_format);c.srv(work,table,6,previous,c.image_format);}
         else{c.srv(work,table,5,c.nb_level[level-1][0].Get(),DXGI_FORMAT_R32_FLOAT);c.srv(work,table,6,c.nb_level[level-1][1].Get(),DXGI_FORMAT_R32_FLOAT);}
         move(l,c.nb_level[level][0].Get(),S,U);move(l,c.nb_level[level][1].Get(),S,U);
         c.uav(work,table,kUav+0,c.nb_level[level][0].Get(),DXGI_FORMAT_R32_FLOAT);c.uav(work,table,kUav+1,c.nb_level[level][1].Get(),DXGI_FORMAT_R32_FLOAT);
