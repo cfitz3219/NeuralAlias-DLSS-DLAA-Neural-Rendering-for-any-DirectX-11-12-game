@@ -246,6 +246,18 @@ inline void SaveProof(const Coordinator::ProvenRecipe& proof)
         ControlName(proof.control), LaneName(proof.lane), static_cast<unsigned long long>(proof.value),
         static_cast<unsigned long long>(proof.decision), store.build.c_str());
 }
+// Named choices (core/referee_memory.hpp): a part outside the Coordinator's recipes (the flow engine
+// verdict) remembers whether its choice held up, and asks at the next launch. Hints only.
+inline void NoteChoice(bool dx12, const char* name, bool kept)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled || !store.record.NoteChoice(dx12, name, kept)) return;
+    store.dirty = true;
+    store.save_failed = false;
+    ScheduleLocked(store);
+    eventlog::Emit("referee_memory", "action=note api=%s choice=%s outcome=%s", dx12 ? "dx12" : "dx11", name, kept ? "held" : "did_not_hold");
+}
 constexpr Control RecoveryRecipe(FlickerStage stage)
 {
     switch (stage) {
