@@ -1,5 +1,5 @@
-// The program icon: taskbar, title bar, Alt+Tab and the file in Explorer. Cort chose it 2026-12-06 (round aqua glass, two-tone N).
-// Source drawing: NeuralAlias-icon.svg. Sizes inside: 16, 20, 24, 32, 40, 48, 64, 96, 128, 256.
+// Windows uses the Kestrel for the taskbar, title bar, Alt+Tab and Explorer.
+// Source: assets/branding/NeuralAlias-icon.png. Sizes: 16, 20, 24, 32, 40, 48, 64, 96, 128, 256.
 1 ICON "NeuralAlias.ico"
 STRINGTABLE
 BEGIN
