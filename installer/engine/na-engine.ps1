@@ -345,7 +345,7 @@ mip_bias_live=1
 sharpness=$($keep['sharpness'])
 preset=$($keep['preset'])
 route=auto
-capture_frames=30
+capture_frames=12
 capture_auto=0
 capture_cooldown_seconds=20
 "@ } else { @"
@@ -385,7 +385,7 @@ mip_bias_live=1
 sharpness=$($keep['sharpness'])
 preset=$($keep['preset'])
 route=auto
-capture_frames=30
+capture_frames=12
 capture_auto=0
 capture_cooldown_seconds=20
 "@ }

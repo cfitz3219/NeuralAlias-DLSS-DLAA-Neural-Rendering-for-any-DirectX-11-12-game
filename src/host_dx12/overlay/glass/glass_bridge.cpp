@@ -28,6 +28,7 @@
 #include "host_dx12/settings.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cmath>
 #include <cstring>
@@ -232,24 +233,30 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync };
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
+std::atomic<bool> g_dlaa_capture_start_failed{false};
 
 void DebugAction(int id)
 {
     const bool native11 = na::on12::NativeRoute();
     switch (id) {
     case kDbgCaptureDlaa:
+    case kDbgCaptureDlaaLong:
         if (!na::j2::Paused() && !na::capture::j2::Armed()) {
-            na::capture::j2::RequestTimestamped(na::settings::Get().j2_capture_frames.load(), 1500); // starts once the menu has gone
-            if (g_close_menu) g_close_menu(); // both capture buttons take the menu out of view (Cort 2026-12-01)
+            const uint32_t frames = id == kDbgCaptureDlaaLong ? na::settings::kLongJ2CaptureFrames
+                : na::settings::Get().j2_capture_frames.load();
+            const bool started = na::capture::j2::RequestTimestamped(frames, 1500);
+            g_dlaa_capture_start_failed.store(!started, std::memory_order_relaxed);
+            if (started && g_close_menu) g_close_menu();
         }
         break;
     case kDbgCapturePresents: {
+        constexpr uint32_t kPresentFrames = 40;
         wchar_t dir[MAX_PATH];
-        if (na::capture::MakeDir(L"presents", dir, MAX_PATH)) {
-            na::capture::RequestPresents(40, dir, 3000); // starts 3 s later, so the menu is gone from the pictures
+        if (na::capture::MakeDir(L"presents", dir, MAX_PATH, true, na::capture::EstimatedBytes(kPresentFrames, true)) &&
+            na::capture::RequestPresents(kPresentFrames, dir, 3000)) { // leave 3 s for the menu to close
             if (g_close_menu) g_close_menu();
         }
         break;
@@ -259,6 +266,7 @@ void DebugAction(int id)
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
+    case kDbgScreenSync: na::present::SetScreenSync(!na::present::ScreenSync()); break; // our own V-Sync for Frame Gen
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -271,14 +279,21 @@ void FillDebug(Snapshot& s, bool native11)
     const bool armed = na::capture::j2::Armed();
     const na::capture::Stats pc = na::capture::GetStats();
     const auto cs = na::capture::j2::GetStats();
-    const bool presents_busy = pc.frames_requested != 0 && pc.frames_written < pc.frames_requested;
+    const bool presents_busy = pc.busy;
     char text[200]{};
-    std::snprintf(text, sizeof text, "Capture %u", na::settings::Get().j2_capture_frames.load());
+    const uint32_t frames = na::settings::Get().j2_capture_frames.load();
+    std::snprintf(text, sizeof text, "Capture %u", frames);
     s.debug_capture = {
         {kDbgCaptureDlaa, "DLAA frames, in and out", text, armed, on && !armed},
         {kDbgCapturePresents, "40 frames as shown", "Capture", presents_busy, !presents_busy},
         {kDbgRecord, "Debug folder for a report", "Record", false, !presents_busy && !armed},
     };
+    if (frames != na::settings::kLongJ2CaptureFrames) {
+        char long_button[32];
+        std::snprintf(long_button, sizeof long_button, "Capture %u", na::settings::kLongJ2CaptureFrames);
+        s.debug_capture.insert(s.debug_capture.begin() + 1,
+            {kDbgCaptureDlaaLong, "Long DLAA capture", long_button, armed, on && !armed});
+    }
     static const char* kViews[] = {"Off", "Motion", "Fine motion", "Depth"};
     const int view = native11 ? 0 : (std::clamp)(na::j2::DebugView(), 0, 3);
     const bool smear = !native11 && na::j2::SmearTestRunning();
@@ -291,10 +306,22 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
     };
+    {
+        // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
+        const bool ours = na::present::ScreenSync();
+        const int state = na::present::ScreenSyncState();
+        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" : "On";
+        s.debug_diagnose.push_back({kDbgScreenSync, "Frame Gen V-Sync (ours)", value, ours, true});
+    }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
-    if (pc.frames_requested) {
+    if (cs.capture_busy) g_dlaa_capture_start_failed.store(false, std::memory_order_relaxed);
+    if (g_dlaa_capture_start_failed.load(std::memory_order_relaxed)) {
+        std::snprintf(text, sizeof text, "%s", na::capture::CaptureStoragePreparing()
+            ? "Making room for the capture. Try again in a moment."
+            : "Could not start DLAA capture. Check free disk space or wait for another capture to finish.");
+    } else if (pc.frames_requested) {
         const uint32_t wait_ms = na::capture::DelayRemainingMs();
         if (wait_ms) std::snprintf(text, sizeof text, "Capturing in %u s.", (wait_ms + 999) / 1000);
         else std::snprintf(text, sizeof text, "Shown frames: %u of %u saved, %u errors.", pc.frames_written, pc.frames_requested, pc.errors);
@@ -398,7 +425,9 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
     FillNeuralRendering(s, st, true);
     FillReflex(s, st);
     FillDebug(s, false);
-    s.debug_capture.erase(s.debug_capture.begin());
+    s.debug_capture.erase(std::remove_if(s.debug_capture.begin(), s.debug_capture.end(), [](const DebugItem& item) {
+        return item.id == kDbgCaptureDlaa || item.id == kDbgCaptureDlaaLong;
+    }), s.debug_capture.end());
     s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
         return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter;
     }), s.debug_diagnose.end());

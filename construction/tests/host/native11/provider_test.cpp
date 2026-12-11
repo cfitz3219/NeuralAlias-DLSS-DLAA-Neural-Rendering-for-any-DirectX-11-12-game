@@ -21,6 +21,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #if defined(NA_TEST_NATIVE_DLAA)
+#include "../capture_scratch.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/capture/frame_capture.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
@@ -3999,9 +4000,13 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         }
         auto& st = na::settings::Get();
         st.j2_fold_mode.store(static_cast<uint32_t>(overlay_level));
-        wchar_t temp[MAX_PATH]{};
-        GetTempPathW(MAX_PATH, temp);
-        const auto root = std::filesystem::path(temp) / (L"NA-overlay-jitter-" + std::to_wstring(GetCurrentProcessId()));
+        test::CaptureScratch scratch;
+        if (!scratch.Open(L"NA-overlay-jitter-")) {
+            std::printf("FAIL: could not open overlay capture scratch directory\n");
+            DeleteFileW(ini.c_str());
+            std::fflush(stdout);
+            ExitProcess(1);
+        }
         int frame = 0;
         const auto run = [&](int n) { for (int i = 0; i < n; ++i, ++frame) { Pump(); Scene(g.ctx.Get(), g, frame); Post(g.ctx.Get(), g, true); g.swap->Present(0, 0); } };
         // Distance from a pixel centre to the nearest overlay line, and whether it is a label pixel (as the shaders draw them).
@@ -4065,7 +4070,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 frames.push_back(read(plane, pitch));
                 presents.push_back(read("present", ppitch));
             }
-            if (frames.size() < 2 || !bpp) return m;
+            if (frames.size() < 2 || !bpp || frames.front().size() < size_t(pitch) * g.h) return m;
             const auto& f0 = frames[0];
             const auto px = [&](const std::vector<uint8_t>& f, int x, int y) { return f.data() + size_t(y) * pitch + size_t(x) * bpp; };
             std::vector<uint8_t> same(size_t(g.w) * g.h, 1), edge(size_t(g.w) * g.h, 0);
@@ -4120,17 +4125,25 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
             const bool after = variant == 1;
             na::native11::ForceSceneOverlayJitterForTests(after ? 1 : 0);
             run(180); // DLAA starts; a level is prepared and shown
-            const auto cap = root / (after ? L"after" : L"before");
-            std::filesystem::create_directories(cap);
+            const auto cap = scratch.Path() / (after ? L"after" : L"before");
+            std::error_code ec;
+            if (!std::filesystem::create_directory(cap, ec)) {
+                std::printf("FAIL: could not create %ls (error %d)\n", cap.c_str(), ec.value());
+                expect(false, "overlay capture subdirectory created");
+                continue;
+            }
             na::capture::j2::Request(16, cap.c_str());
             run(60);
-            Sleep(1500); // the capture writer finishes on its own thread
+            if (!test::WaitForCaptureWrites()) {
+                expect(false, "overlay capture writer finished");
+                break;
+            }
             result[variant] = measure(cap);
             const auto& m = result[variant];
             std::printf("%s, %s (%s): %d frame pairs; edges never moved by the jitter: all %.2f %% (%llu of %llu), lines %.2f %% (%llu of %llu), "
                         "labels %.2f %% (%llu of %llu), scissored panel %.2f %% (%llu of %llu; its colour outside the scissor %llu pixels), terrain %.2f %%; "
                         "interface identical in every frame: %s; this frame's overlay meshes moved %u, "
-                        "scene meshes left on the game's grid %u\n  frames: %ls\n",
+                        "scene meshes left on the game's grid %u\n",
                         level_name, after ? "after" : "before", after ? "jitter/scene-overlays" : "jitter/depth-tested-only", m.pairs,
                         pct(m.still, m.edges), (unsigned long long)m.still, (unsigned long long)m.edges,
                         pct(m.line_still, m.line_edges), (unsigned long long)m.line_still, (unsigned long long)m.line_edges,
@@ -4138,7 +4151,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         pct(m.panel_still, m.panel_edges), (unsigned long long)m.panel_still, (unsigned long long)m.panel_edges,
                         (unsigned long long)m.panel_outside,
                         pct(m.other_still, m.other_edges), m.hud_same ? "yes" : "NO",
-                        na::native11::OverlayMeshesMoved(), na::native11::UnjitteredSceneMeshes(), cap.c_str());
+                        na::native11::OverlayMeshesMoved(), na::native11::UnjitteredSceneMeshes());
         }
         na::native11::ForceSceneOverlayJitterForTests(-1);
         expect(result[0].pairs >= 4 && result[1].pairs >= 4, "consecutive frame pairs were captured before and after");
@@ -4149,6 +4162,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(result[0].hud_same && result[1].hud_same, "the interface after the hand-over stays exactly on the game's grid");
         expect(pct(result[1].panel_still, result[1].panel_edges) < 1.0, "after: a scissored panel before the hand-over moves with the jitter");
         expect(result[0].panel_outside == 0 && result[1].panel_outside == 0, "the scissored panel stays inside its scissor (the scissor is the game's)");
+        expect(scratch.Close(), "overlay capture scratch cleaned up or deliberately retained");
         DeleteFileW(ini.c_str());
         std::printf(g_failed ? "FAIL: %d overlay check(s) failed\n" : "PASS: overlays drawn without the depth test take the jitter\n", g_failed);
         std::fflush(stdout);

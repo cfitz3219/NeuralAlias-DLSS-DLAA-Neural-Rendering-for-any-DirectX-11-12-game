@@ -192,8 +192,16 @@ void release_unpresented(uint64_t newer_than)
         }
 }
 
-bool write_slot(const Slot& s)
+bool write_slot(const Slot& s, bool& storage_refused)
 {
+    uint64_t frame_bytes = 128ull << 10; // Per-frame metadata and filesystem allocation overhead.
+    for (const auto& plane : s.planes) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
+    for (const auto& plane : s.extra) if (plane.valid && plane.readback) frame_bytes += plane.bytes;
+    const CaptureWriteGuard storage(s.dir, frame_bytes);
+    if (!storage) {
+        storage_refused = true;
+        return false;
+    }
     bool saved = true;
     wchar_t path[MAX_PATH + 64];
     for (int i = 0; i < kPlaneCount + static_cast<int>(kMaxExtra); ++i) {
@@ -357,12 +365,15 @@ void writer_main()
                 if (next) next->state = SlotState::Writing;
             }
             if (!next) break;
-            const bool saved = write_slot(*next); // only the writer touches a Writing slot
+            bool storage_refused = false;
+            const bool saved = write_slot(*next, storage_refused); // only the writer touches a Writing slot
             std::lock_guard<std::mutex> lock(g.m);
             next->state = SlotState::Free;
             if (next->session == g.session) {
                 if (saved) ++g.stats.written;
                 else ++g.stats.errors;
+                if (storage_refused && g.armed.exchange(false))
+                    na::eventlog::Emit("capture", "j2 stopped requesting frames: capture storage reserve reached");
                 // Cort, build fb0d69cd: "the captures no longer show if the capture was successful", and
                 // the log said nothing either. The log now says when a capture's last frame is on disk.
                 if (g.stats.requested && g.stats.written + g.stats.errors == g.stats.requested)
@@ -429,7 +440,7 @@ TrialStart StartLightingTrial(LightingTrial trial)
         break;
     default: return TrialStart::NotApplicable;
     }
-    if (!MakeDir(kind, dir, MAX_PATH, true))
+    if (!MakeDir(kind, dir, MAX_PATH, true, EstimateCaptureBytes(kLightingFrames)))
         return TrialStart::FolderUnavailable;
     start_locked(kLightingFrames, dir, kLightingDelayMs, trial);
     return TrialStart::Started;
@@ -441,7 +452,7 @@ bool RequestTimestamped(uint32_t frames, uint32_t delay_ms)
     if (!frames) return false;
     std::lock_guard<std::mutex> lock(g.m);
     if (g.stats.lighting_trial != LightingTrial::None && busy_locked()) return false;
-    if (!MakeDir(L"j2", dir, MAX_PATH)) return false;
+    if (!MakeDir(L"j2", dir, MAX_PATH, false, EstimateCaptureBytes(frames))) return false;
     start_locked(frames, dir, delay_ms, LightingTrial::None);
     na::eventlog::Emit("capture", "j2 capture started: %u frames to %ls", frames, dir);
     return true;
@@ -648,7 +659,7 @@ void Trigger(const char* why, uint32_t frames)
         ++g.stats.triggers;
     }
     wchar_t dir[MAX_PATH];
-    if (!MakeDir(L"j2", dir, MAX_PATH)) return;
+    if (!MakeDir(L"j2", dir, MAX_PATH, false, EstimateCaptureBytes(frames))) return;
     Request(frames, dir, 0);
     wchar_t path[MAX_PATH + 32];
     swprintf_s(path, L"%s\\trigger.txt", dir);

@@ -130,7 +130,7 @@ DWORD WINAPI InitThread(LPVOID)
     }
     na::settings::SetIniPath(g_ini);
     na::settings::Load();
-    // The captures folder's budget ([capture] keep_gb, min_free_gb): old captures are removed, oldest first.
+    // Shared capture storage policy and logging for both DirectX routes.
     na::capture::SetRetention(g_ini, [](const char* line) { na::eventlog::Emit("capture_retention", "%s", line); });
     // The combined package selects the native provider at presentation.
     // Older explicit DX11 packages still install their device hook here.

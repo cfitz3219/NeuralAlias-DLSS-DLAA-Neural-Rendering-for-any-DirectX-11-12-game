@@ -307,7 +307,11 @@ void RetryOrphans();
 // that need 3x-6x at a 50-100 fps base set a high value; the display-cap test
 // uses the real one.
 // Variant fg/our-own-screen-sync: frames with generated pictures wait for the display's refresh (default on).
+// On at every start; switched only from the debugging menu. Acts only while the game's own V-Sync is off.
 void SetScreenSync(bool on);
+bool ScreenSync();
+enum : int { kScreenSyncIdle = 0, kScreenSyncActive, kScreenSyncGameVsync, kScreenSyncSwitchedOff };
+int ScreenSyncState(); // what the last frame with generated pictures did (Idle before any)
 void SetDisplayHzForTest(float hz);
 // Test-only gate at worker job acquisition. Null disables it. Handles remain
 // owned by the fixture and must outlive every admitted job.

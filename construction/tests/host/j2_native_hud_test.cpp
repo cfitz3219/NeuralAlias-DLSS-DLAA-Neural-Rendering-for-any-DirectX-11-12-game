@@ -8,6 +8,7 @@
 //     targets, viewports and scissors must be handed back, and the layer composite over the
 //     scene must match the same draws made directly at native size.
 #include "test_support.hpp"
+#include "capture_scratch.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
@@ -421,9 +422,9 @@ int native_capture(test::Device& d)
     auto source=test::CreateTexture(d.device.Get(),8,4,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
     auto out=test::CreateTexture(d.device.Get(),8,4,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     REQUIRE(source&&out&&upload(d,source.Get(),pixels.data(),4,S)&&upload(d,out.Get(),pixels.data(),4,U));
-    wchar_t temp[MAX_PATH]{},dir[MAX_PATH]{};REQUIRE(GetTempPathW(MAX_PATH,temp));
-    swprintf_s(dir,L"%sNA-HUD-capture-%lu",temp,GetCurrentProcessId());
-    na::capture::j2::Request(1,dir,0);
+    test::CaptureScratch capture_scratch;
+    REQUIRE(capture_scratch.Open(L"NA-HUD-capture-"));
+    na::capture::j2::Request(1,capture_scratch.Path().c_str(),0);
     na::capture::j2::Identity id{};id.presentation_only=true;id.evaluation_succeeded=true;id.owns_present=true;id.width=8;id.height=4;
     na::capture::j2::Planes planes{};planes.color=source.Get();planes.output=out.Get();
     test::List list;REQUIRE(list.Create(d.device.Get()));
@@ -431,14 +432,17 @@ int native_capture(test::Device& d)
     CHECK(!na::capture::j2::RecordEvaluation(list.list.Get(),planes,invalid)); // never fabricate missing evaluation guides
     const auto token=na::capture::j2::RecordEvaluation(list.list.Get(),planes,id);REQUIRE(token);
     REQUIRE(SUCCEEDED(list.list->Close()));ID3D12CommandList* lists[]={list.list.Get()};d.queue->ExecuteCommandLists(1,lists);
-    na::capture::j2::Submitted(token,d.queue.Get(),1);d.WaitIdle();na::capture::j2::Shutdown();
+    na::capture::j2::Submitted(token,d.queue.Get(),1);d.WaitIdle();
+    CHECK(test::WaitForCaptureWrites());
+    CHECK(capture_scratch.StopWriter());
     const auto st=na::capture::j2::GetStats();CHECK(st.written==1&&st.errors==0);
-    const std::wstring base=std::wstring(dir)+L"\\00000-";
+    const std::wstring base=capture_scratch.Path().native()+L"\\00000-";
     CHECK(GetFileAttributesW((base+L"color.raw").c_str())!=INVALID_FILE_ATTRIBUTES);
     CHECK(GetFileAttributesW((base+L"depth.raw").c_str())==INVALID_FILE_ATTRIBUTES);
     FILE* f=nullptr;REQUIRE(_wfopen_s(&f,(base+L"meta.json").c_str(),L"rb")==0&&f);
     char text[16384]{};std::fread(text,1,sizeof(text)-1,f);std::fclose(f);
     CHECK(std::strstr(text,"\"capture_kind\": \"hud_presentation\"")&&std::strstr(text,"\"evaluation_succeeded\": true"));
+    CHECK(capture_scratch.Close());
     return 0;
 }
 int classify(test::Device& d)
