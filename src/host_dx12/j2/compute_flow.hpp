@@ -22,6 +22,11 @@ struct Frame {
     // then averages over one block, so the block grid, which stays put on the screen while the sample
     // moves, is not read as movement.
     uint8_t block_x=1,block_y=1;
+    // A stable block-shaded DLSS level can check for false background motion.
+    // These give the size of a picture pixel in the full raster (1 for the
+    // whole picture, the Fold block dimensions for its smaller picture).
+    bool verify_stillness=false;
+    uint8_t picture_scale_x=1,picture_scale_y=1;
     // total only. Sampled measuring (a folded DLSS level on screen, nothing else needing the whole
     // field): the search still runs on the whole picture, but `measure` decides only the pixel (pick)
     // of each sample_x x sample_y block, at its own full-size position in Tier3::total / total_valid;
@@ -79,6 +84,8 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // replay compares its draws with it (core/replay_movers.hpp).
     ID3D12Resource *screen_model=nullptr;
     ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
+    ID3D12Resource *still_regions=nullptr; // 4x2 float4, two independent shift estimates per region
+    ID3D12Resource *measured_decisions=nullptr; // measure's per-pixel decision code in .z
 };
 // Called inside J2's restorable inline scope, AFTER its colour/depth resolve.
 // All inputs NPSR. No CPU waits; allocations/retirement reuse RecordingLease.

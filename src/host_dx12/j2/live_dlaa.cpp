@@ -5621,6 +5621,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (folded && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) {
                     const auto fb = na::fold::BlockFor(fold_frame_mode());
                     frame.block_x = static_cast<uint8_t>(fb.x); frame.block_y = static_cast<uint8_t>(fb.y);
+                    frame.verify_stillness = !fsr && !hist_reset && fold_frame_mode() ==
+                        na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
                 }
                 na::j2::compute_flow::SetLoosen(folded ? 0u : na::settings::kObjectFlowLoosen);
                 if (sampled_mode != na::fold::Mode::Off && !folded_flow) {
@@ -5674,6 +5676,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
                 fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
                 fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);
+                fold_frame.picture_scale_x = static_cast<uint8_t>(fold_blk.x);
+                fold_frame.picture_scale_y = static_cast<uint8_t>(fold_blk.y);
                 fold_frame.raster_jitter[0] = fold_frame.jitter[0]; fold_frame.raster_jitter[1] = fold_frame.jitter[1];
                 fold_in.jitter_current_px[0] = fold_frame.jitter[0]; fold_in.jitter_current_px[1] = fold_frame.jitter[1];
                 // NVIDIA's vectors of the level's small picture, when its ticket measured this very fold.
@@ -5731,6 +5735,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::flow_ladder::Frame(true);
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
+            in.still_regions = tier.still_regions;
+            in.measured_decisions = tier.measured_decisions;
             if(measured){
                 // Nothing can be measured at all (the programs or working memory are missing, or the
                 // pair's own pass failed): the frame is left as the game drew it, and tried again.

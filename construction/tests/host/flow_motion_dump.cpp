@@ -16,6 +16,7 @@
 //                   measures when it runs at the size DLSS gets.
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
 //   --nvidia          use the hardware optical grid for measured motion or camera residuals, as the live hosts do.
+//   --steady-background   use paired-picture stillness before writing the motion plane.
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
 //                   keeps of each block (the plan, COMMS 2026-11-25): the output is folded size, and
 //                   each kept vector should be exactly the whole-picture run's vector at that pixel.
@@ -275,7 +276,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--steady-background] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
     return 2;
 }
 } // namespace
@@ -292,6 +293,7 @@ int main(int argc, char** argv)
     na::fold::Block sample_block{};
     std::string compare_dir;
     bool nvidia = false;
+    bool steady_background = false;
     bool undecided_engine = true; // VARIANT motion/engine-answer-where-undecided, as the live build
     bool neighbour_motion = true; // VARIANT motion/neighbour-motion, as the live build
     bool two_grid = false; // VARIANT motion/neighbour-two-grid, as the live build
@@ -315,6 +317,7 @@ int main(int argc, char** argv)
             ++i;
         }
         else if (a == "--nvidia") nvidia = true;
+        else if (a == "--steady-background") steady_background = true;
         else if (a == "--compare" && value) { compare_dir = value; ++i; }
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
@@ -395,8 +398,10 @@ int main(int argc, char** argv)
     One(meta, "color_format", &color_format);
     // A game capture replays in every mode (the no-camera modes too: the question there is what the pictures alone give).
     const bool packed_color = color_format == 26; // a game's scene colour, R11G11B10_FLOAT
-    if (game && color_format != 26 && color_format != 10) { Log("FATAL: --mode game reads colour formats 26 and 10, this capture has %g", color_format); return 1; }
-    REQUIRE(MakeInput(dev, w, h, packed_color ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, packed_color ? 4 : 8, &color));
+    const bool sdr = color_format == 28;
+    if (game && !sdr && !packed_color && color_format != 10) { Log("FATAL: unsupported capture colour format %g", color_format); return 1; }
+    const auto format = sdr ? DXGI_FORMAT_R8G8B8A8_UNORM : packed_color ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    REQUIRE(MakeInput(dev, w, h, format, sdr || packed_color ? 4 : 8, &color));
     REQUIRE(MakeInput(dev, w, h, DXGI_FORMAT_R32_FLOAT, 4, &depth));
     Result motion, prov;
     REQUIRE(MakeResult(dev, ow, oh, DXGI_FORMAT_R32G32_FLOAT, 8, &motion));
@@ -460,9 +465,12 @@ int main(int argc, char** argv)
         last_frame = f.frame;
         f.generation = 1;
         f.source_generation = 1;
-        f.hdr = true;
+        f.hdr = !sdr;
         f.block_x = static_cast<uint8_t>(source_block.x);
         f.block_y = static_cast<uint8_t>(source_block.y);
+        f.verify_stillness = steady_background;
+        f.picture_scale_x = static_cast<uint8_t>(input_block.x);
+        f.picture_scale_y = static_cast<uint8_t>(input_block.y);
         f.jitter[0] = f.raster_jitter[0] = jx;
         f.jitter[1] = f.raster_jitter[1] = jy;
         f.raster_sample = f.raster_confirmed = true;
@@ -479,7 +487,9 @@ int main(int argc, char** argv)
 
         na::motion::gpu::Inputs in{};
         in.depth = depth.tex.Get();
-        in.depth_clear = 0.0f; // reversed depth: 0 is "nothing drawn"; the scene draws every pixel
+        double reversed_depth = 1;
+        One(meta, "depth_reversed", &reversed_depth);
+        in.depth_clear = reversed_depth != 0 ? 0.0f : 1.0f;
         if (residual_max > 0) in.config.residual_max_px = residual_max;
         na::motion::gpu::FitBasis fit_basis{};
         if (total) {
@@ -547,12 +557,15 @@ int main(int argc, char** argv)
         cf::Tier3 tier;
         const cf::Ticket ticket = cf::Record(l.list.Get(), d.queue.Get(), color.tex.Get(), depth.tex.Get(), in, f, tier);
         if (!ticket.context) { Log("FATAL: the flow refused frame %u: %s", index, cf::GetStats().reason); return 1; }
+        if (steady_background && ticket.pair && !ticket.cut_reset) REQUIRE(tier.still_regions);
+        in.still_regions = tier.still_regions;
+        in.measured_decisions = tier.measured_decisions;
         bool dispatched = false;
         if (total) {
             if (ticket.pair && tier.total && tier.total_valid) {
-                in.tier1_motion = tier.total;
-                in.tier1_valid = tier.total_valid;
-                in.tier1_valid_flag = true;
+                in.estimated_motion = tier.total;
+                in.estimated_valid = tier.total_valid;
+                in.estimated_valid_flag = true;
                 dispatched = true;
             }
         } else {

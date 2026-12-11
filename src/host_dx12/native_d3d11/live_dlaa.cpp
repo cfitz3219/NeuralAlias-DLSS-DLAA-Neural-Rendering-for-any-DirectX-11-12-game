@@ -1110,6 +1110,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 const auto fb = na::fold::BlockFor(drawn);
                 ff.block_x = static_cast<uint8_t>(fb.x); ff.block_y = static_cast<uint8_t>(fb.y);
             }
+            ff.verify_stillness = !fsr && !reset_history && !s.companion &&
+                drawn != na::fold::Mode::Off && drawn == fold_setting;
             j2::compute_flow::SetLoosen(drawn != na::fold::Mode::Off ? 0u : settings::kObjectFlowLoosen);
             if (sampled_mode != na::fold::Mode::Off && !folded_flow) {
                 const auto sb = na::fold::BlockFor(sampled_mode);
@@ -1135,6 +1137,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             fold_in.depth = fp.depth.Get();
             j2::compute_flow::Frame fold_frame = ff;
             fold_frame.block_x = fold_frame.block_y = 1; // one shaded value a pixel in the folded picture
+            fold_frame.picture_scale_x = static_cast<uint8_t>(fold_blk.x);
+            fold_frame.picture_scale_y = static_cast<uint8_t>(fold_blk.y);
             fold_frame.camera.valid = false; // the Referee scores a camera on whole pictures only
             fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
             fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
@@ -1214,6 +1218,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         na::flow_pairs::Frame("dx11");
         na::flow_ladder::Frame(false);
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
+        in.still_regions = tier.still_regions;
+        in.measured_decisions = tier.measured_decisions;
         screen_model = folded_flow ? nullptr : tier.screen_model; // a folded model is in folded pixels: nothing learned
         if (measured) {
             if (!flow.context || (flow.pair && !tier.total)) {

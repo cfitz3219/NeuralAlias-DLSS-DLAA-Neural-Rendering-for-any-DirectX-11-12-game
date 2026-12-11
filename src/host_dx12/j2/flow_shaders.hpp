@@ -1482,6 +1482,90 @@ void nb_apply(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && gs[0] != 0) u_cnt.InterlockedAdd(cnt_off + 9 * 4, gs[0]);
 }
+)" R"(
+// Paired-picture stillness on the raw raster. Two blur scales suppress the Fold
+// grid before solving for subpixel translation. Shifts and kernel radii use
+// full-size pixels even when the pictures themselves were folded.
+float3 still_sample(Texture2D<float4> picture, float2 uv, float2 pixel, float sigma) {
+    const float weights[5] = {0.0544887, 0.2442013, 0.4026200, 0.2442013, 0.0544887};
+    float3 sum = 0;
+    [unroll] for (int y = 0; y < 5; ++y) {
+        [unroll] for (int x = 0; x < 5; ++x) {
+            const float2 tap = float2(x - 2, y - 2);
+            const float value = dot(picture.SampleLevel(s_lin, uv + tap * sigma * pixel, 0).rgb,
+                                    float3(54.213, 182.376, 18.411));
+            sum += weights[x] * weights[y] * value * float3(1.0, tap);
+        }
+    }
+    return float3(sum.x, sum.yz / (0.924312 * sigma));
+}
+groupshared float4 still_a[64];
+groupshared float4 still_b[64];
+float2 still_fit(float2 uv, float2 pixel, float sigma, uint lane, float2 phase) {
+    const float3 cur = still_sample(t_cur, uv - phase, pixel, sigma);
+    const float3 prev = still_sample(t_prev, uv + phase, pixel, sigma);
+    const float2 g = (cur.yz + prev.yz) * 0.5;
+    const float error = cur.x - prev.x;
+    still_a[lane] = float4(g.x * g.x, g.y * g.y, g.x * g.y, g.x * error);
+    still_b[lane] = float4(g.y * error, error * error, 0, 0);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint n = 32; n > 0; n /= 2) {
+        if (lane < n) {
+            still_a[lane] += still_a[lane + n];
+            still_b[lane] += still_b[lane + n];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const float4 a = still_a[0] / 64.0;
+    const float2 b = still_b[0].xy / 64.0;
+    GroupMemoryBarrierWithGroupSync();
+    const float det = a.x * a.y - a.z * a.z;
+    const float lower = 0.5 * (a.x + a.y - length(float2(a.x - a.y, 2.0 * a.z)));
+    const float2 fit = float2(a.y * a.w - a.z * b.x, a.x * b.x - a.z * a.w) / max(det, 1e-6);
+    const float residual = b.y - dot(fit, float2(a.w, b.x));
+    return lower > 0.10 && residual < 16.0 && all(abs(fit) < 64.0) ? fit : float2(1000, 1000);
+}
+
+[numthreads(8, 8, 1)]
+void still_tile(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    const float2 margin = float2(0.03, 0.07);
+    const float2 uv = margin + (1.0 - 2.0 * margin) *
+        (float2(group.xy) + (float2(thread.xy) + 0.5) / 8.0) / float2(64, 16);
+    const float2 phase = 0.5 * float2(dj_x, dj_y) / float2(w, h);
+    const float2 pixel = 1.0 / float2(ew, eh);
+    const float2 fine = still_fit(uv, pixel, 2.5, lane, phase);
+    const float2 coarse = still_fit(uv, pixel, 4.0, lane, phase);
+    if (lane == 0)
+        u_enc[group.xy] = any(fine >= 1000.0) || any(coarse >= 1000.0)
+                       ? float4(1000, 1000, 1000, 1000) : float4(fine, coarse);
+}
+
+groupshared float4 still_sorted[128];
+groupshared uint still_count;
+[numthreads(128, 1, 1)]
+void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    if (lane == 0) still_count = 0;
+    const uint2 tile = group.xy * uint2(16, 8) + uint2(lane % 16, lane / 16);
+    const float4 v = t_cur.Load(int3(tile, 0));
+    still_sorted[lane] = v;
+    GroupMemoryBarrierWithGroupSync();
+    if (v.x < 1000.0) InterlockedAdd(still_count, 1);
+    for (uint size = 2; size <= 128; size *= 2) {
+        for (uint step = size / 2; step > 0; step /= 2) {
+            const uint peer = lane ^ step;
+            const float4 a = still_sorted[lane];
+            const float4 b = still_sorted[peer];
+            GroupMemoryBarrierWithGroupSync();
+            still_sorted[lane] = ((lane & size) == 0) == (lane < peer) ? min(a, b) : max(a, b);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (lane == 0) {
+        const uint n = max(still_count, 1u);
+        u_enc[group.xy] = n >= 28 ? (still_sorted[(n - 1) / 2] + still_sorted[n / 2]) * 0.5
+                                 : float4(1000, 1000, 1000, 1000);
+    }
+}
 )";
 
 // VARIANT: flow/frame-candidates

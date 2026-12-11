@@ -54,6 +54,16 @@
         if (!a || !b || !c) { g.pso_measure.Reset(); g.pso_cut_state.Reset(); g.pso_cut_show.Reset(); }
     }
     {
+        ComPtr<ID3DBlob> tiles, regions;
+        if (compile("still_tile", tiles) && compile("still_regions", regions)) {
+            pd.CS = {tiles->GetBufferPointer(), tiles->GetBufferSize()};
+            if (SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_still_tile)))) {
+                pd.CS = {regions->GetBufferPointer(), regions->GetBufferSize()};
+                g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g.pso_still_regions));
+            }
+        }
+    }
+    {
         // VARIANT: motion/screen-fit (flow_shaders.hpp fit_sample / fit_accum / fit_solve). All three
         // programs or none: without them `measure` has no model to follow, and the j2screenfit line
         // says on=0.
