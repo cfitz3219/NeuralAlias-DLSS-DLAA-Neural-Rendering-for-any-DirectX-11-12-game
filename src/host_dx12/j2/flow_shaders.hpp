@@ -184,10 +184,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 //  - One sample is not a texture: the window's contrast is taken with the one sample that carries
 //    most of its range set aside.
 //  - Validity written: 1 measured (with the screen, or moving by itself), 0.5 the screen's own
-//    motion where the pictures could not measure, 0 nothing known (no model to follow).
+//    motion where the pictures could not measure (or the engine's refined vector, where it explains them
+//    clearly better: motion/engine-answer-where-undecided), 0 nothing known (no model to follow).
 static const float kTotalImageAbs = 0.08, kTotalImageRel = 0.15, kTotalTextureMin = 0.03;
 static const float kTotalStillRatio = 0.5, kTotalBound = 1.0, kTotalDamp = 2e-5, kTotalEdge = 0.05;
 static const float kTotalApproximate = 0.5;
+// VARIANT: motion/engine-answer-where-undecided (total_motion.hpp EngineAnswersUndecided, Params::undecided_slack).
+static const float kTotalUndecidedSlack = 3.0;
 float cur_luma(float2 q) { return luma(t_cur.SampleLevel(s_lin, q / float2(w, h), 0).rgb); }
 float prev_luma(float2 q) { return luma(t_prev.SampleLevel(s_lin, q / float2(w, h), 0).rgb); }
 // The current picture around p: nine places two pixels apart, each one's gradient (central
@@ -286,9 +289,12 @@ bool window_two_way(Window win) {
 // search vector (total_motion.hpp BestVector). False: the pictures cannot measure here (flat, or
 // neither explains them). e_with: the error `hyp` leaves exactly; limit: what counts as explaining;
 // e_snap: the least error `hyp` leaves within its refinement's bound (the sampling snap's range).
+// eng / e_eng: the search's (the engine's) vector after its refinement and the error it leaves; e_eng < 0
+// when it was not refined (a flat window, or no vector other than `hyp`) (total_motion.hpp EngineAnswer).
 bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light,
-                 out float2 best, out float e_best, out float e_with, out float limit, out float e_snap) {
-    best = hyp; e_best = 0; e_with = 0; limit = 0; e_snap = 0;
+                 out float2 best, out float e_best, out float e_with, out float limit, out float e_snap,
+                 out float2 eng, out float e_eng) {
+    best = hyp; e_best = 0; e_with = 0; limit = 0; e_snap = 0; eng = 0; e_eng = -1.0;
     Window win = window_at(p, match_light);
     bool textured = win.contrast >= kTotalTextureMin && (!match_light || win.a.x + win.a.z >= kTotalDamp);
     if (textured) {
@@ -297,6 +303,7 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
         if (raw_on && any(raw != hyp)) {
             float4 r = refine(p, raw, win, match_light);
             if (r.z <= z.z) { best = r.xy; e_best = r.z; }
+            eng = r.xy; e_eng = r.z;
         }
         // Explaining the picture: a small error in itself and small beside the window's own contrast.
         limit = min(kTotalImageAbs, kTotalImageRel * win.contrast);
@@ -318,6 +325,9 @@ bool best_vector(float2 p, float2 hyp, bool raw_on, float2 raw, bool match_light
 #define fit_tile_next agree_cos // the tile scale of the weights this pass leaves for the next; 0 or less: every weight 1
 #define sample_code have_hist  // measure: block x | block y << 8 | pick x << 16 | pick y << 24; 0 = every pixel (accept's own words)
 #define sample_size agree_min  // measure, sampled: the grid of kept pixels, width | height << 16
+#define undecided_engine cost_max // measure: 1 = where the picture check is undecided the engine's refined vector may answer
+#define neighbour_aux image_margin // measure: > 0.5 also writes the pixel's hypothesis and decision to u_hist (VARIANT motion/neighbour-motion, nb_apply)
+                                  // (VARIANT motion/engine-answer-where-undecided); 0 = the screen's motion always does there
 static const float kFitRobust = 1.5, kFitMinSamples = 256.0, kFitMinAgree = 0.5, kFitMaxVector = 512.0, kFitDamping = 1e-4;
 static const float kFitTileFinal = 0.1, kFitTileNoise = 9.0; // screen_motion.hpp Params::tile_final_px, tile_noise
 // screen_motion.hpp LayerParams and kDepthBins.
@@ -414,7 +424,8 @@ void fit_sample(uint3 id : SV_DispatchThreadID) {
         float2 best; float e_best, e_with, limit, e_snap;
         // A coherent brightness change is not a shift. Without this, a
         // changing light on a strong slope biases the fitted camera motion.
-        bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap);
+        float2 eng_unused; float e_eng_unused;
+        bool confirmed = best_vector(p, float2(0, 0), raw_on, raw, true, best, e_best, e_with, limit, e_snap, eng_unused, e_eng_unused);
         o = float4(best, nearness_of(t_color[c].x), !confirmed ? 0.0 : window_two_way(window_at(p, true)) ? 2.0 : 1.0);
     }
     u_enc[id.xy] = o;
@@ -943,10 +954,13 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // motion; 7 measured, moving with the screen (exactly still when there is no model).
         // 3 not measurable, follows its own region's measured motion (the picture contradicts the fit);
         // 6 not measurable and told nothing for the same reason, no region speaking.
-        // 4 and 5 (the search's vector handed on) are no longer written. Slot 8: a scene cut.
+        // 4 (the search's raw vector handed on) is no longer written. 5 not measurable, the engine's refined vector
+        // (motion/engine-answer-where-undecided). Slot 8: a scene cut.
         uint why = 1;
         float2 v = 0;
         float valid = 0;
+        float2 aux_hyp = 0;  // VARIANT motion/neighbour-motion: the hypothesis this pixel was asked about
+        uint aux_bits = 0u;  // 64: there was one; 16: the engine's vector is valid here (core/neighbour_motion.hpp Flags)
         if (has_cost == 2 && (t_cost[int2(1, 0)] & 15u) != 0) {
             // AMD's whole-frame scene change: no vector of this pair means anything. The picture
             // shown and the DLSS reset are cut_state's and the caller's business, not this field's.
@@ -990,8 +1004,10 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
             }
             if (have_screen && !by_region) hyp = screen_at(p, min(own_nearness, t_res[int2(5, row)].y), row);
-            float2 best; float e_best, e_with, limit, e_snap;
-            if (best_vector(p, hyp, raw_on, raw, false, best, e_best, e_with, limit, e_snap)) {
+            aux_hyp = hyp;
+            aux_bits = (have_screen ? 64u : 0u) | (have_raw ? 16u : 0u);
+            float2 best, eng; float e_best, e_with, limit, e_snap, e_eng;
+            if (best_vector(p, hyp, raw_on, raw, false, best, e_best, e_with, limit, e_snap, eng, e_eng)) {
                 valid = 1.0;
                 // The hypothesis stands unless the pixel's own vector explains the picture clearly
                 // better. With a model: inside the sampling snap's range the pictures cannot tell
@@ -1006,11 +1022,22 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
                 if (with_screen) { why = 7; v = hyp; }
                 else { why = 0; v = best; }
-            } else if (have_screen) { v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2; }
+            } else if (have_screen) {
+                v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2;
+                // Undecided: the engine's refined vector answers when it lies outside the sampling snap's range around
+                // the screen's (or the region's) motion, explains the picture clearly better than that motion exactly as it
+                // is handed on (e_with, not the shifted e_snap) and less than the shifted one, did not stop at its refinement's
+                // edge, and still explains it within the slack (total_motion.hpp
+                // EngineAnswersUndecided). 5: the engine's vector, not confirmed.
+                if (undecided_engine != 0u && e_eng >= 0.0 && any(abs(eng - hyp) > kTotalBound) &&
+                    !any(abs(eng - raw) >= kTotalBound - 1e-4) && e_eng <= kTotalStillRatio * e_with && e_eng < e_snap &&
+                    e_eng <= kTotalUndecidedSlack * limit) { v = eng; why = 5; }
+            }
             else if (withheld) why = 6;
         }
         u_enc[px] = float4(v, 0, 0);
         u_mask[px] = valid;
+        if (neighbour_aux > 0.5) u_hist[px] = float4(aux_hyp, float(aux_bits | why), 0);
         InterlockedAdd(gs[why], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1050,6 +1077,294 @@ void cut_show(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         }
     }
 }
+)" R"(
+// ---- VARIANT: motion/neighbour-motion (Astra's formula, 2026-12-10). core/neighbour_motion.hpp is these
+// programs on the CPU and says why they exist; the two are kept in step by hand: same samples, same order,
+// same constants. In short: a place the pictures could not decide (it follows the screen's or its region's
+// motion, or was measured as moving with the screen) may borrow the motion its NEIGHBOURHOOD measured on a
+// wider, two-scale picture check (anchors every 16 pixels), but only as far as the engine's own vector there
+// supports it (+0.5 px), and further only where a small picture check of its own clearly agrees. Every step
+// is a smooth ramp, so nothing flips between frames.
+// Positions follow the reference: X is a pixel index of the current raster (the pixel's centre), and the
+// stabilised pictures are read at X - jitter (both pictures are stabilised, so the pair's jitter delta is 0).
+// nb_down: t_cur/t_prev the source level of the current/previous picture, w x h; ew x eh the level made;
+//   mode 1: the source is the stabilised colour picture (its luma is taken); u_enc/u_mask the two levels made.
+// nb_anchor: t_cur/t_prev the half-size luma, t_color/t_res the 1/8-size luma, t_hist measure's per-pixel
+//   hypothesis and decision (nb_aux), t_raw the engine's vector; u_enc the anchors' vectors and hypotheses,
+//   u_hist their confidence, observability and coarse witness.
+// nb_weight: t_hist the anchors' vectors, t_cur their checks; u_enc each anchor's weight w and w * vector.
+// nb_apply: t_hist nb_aux, t_cur/t_prev the half-size luma, t_color the anchors' weights, t_raw the engine's
+//   vector; u_enc the total field, changed only where the formula moves it.
+static const float kNbStep = 16.0, kNbHalfStep = 8.0;
+float nb_ramp(float x, float a, float b) { float t = saturate((x - a) / (b - a)); return t * t * (3.0 - 2.0 * t); }
+// Bilinear with texel centres at integer coordinates, clamped as the reference clamps (to size - 1.001).
+float nb_bil(Texture2D<float4> t, uint2 sz, float2 c) {
+    c = clamp(c, 0.0, float2(sz) - 1.001);
+    const int2 i = int2(c); const float2 f = c - float2(i);
+    const float a = t.Load(int3(i, 0)).x, b = t.Load(int3(i + int2(1, 0), 0)).x;
+    const float d = t.Load(int3(i + int2(0, 1), 0)).x, e = t.Load(int3(i + int2(1, 1), 0)).x;
+    return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+}
+float nb_bil2(Texture2D<float2> t, uint2 sz, float2 c) { // the same, for a picture bound where a two-channel one is declared
+    c = clamp(c, 0.0, float2(sz) - 1.001);
+    const int2 i = int2(c); const float2 f = c - float2(i);
+    const float a = t.Load(int3(i, 0)).x, b = t.Load(int3(i + int2(1, 0), 0)).x;
+    const float d = t.Load(int3(i + int2(0, 1), 0)).x, e = t.Load(int3(i + int2(1, 1), 0)).x;
+    return lerp(lerp(a, b, f.x), lerp(d, e, f.x), f.y);
+}
+float4 nb_bil4(Texture2D<float4> t, uint2 sz, float2 c) {
+    c = clamp(c, 0.0, float2(sz) - 1.001);
+    const int2 i = int2(c); const float2 f = c - float2(i);
+    return lerp(lerp(t.Load(int3(i, 0)), t.Load(int3(i + int2(1, 0), 0)), f.x),
+                lerp(t.Load(int3(i + int2(0, 1), 0)), t.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
+}
+uint2 nb_half_size() { return uint2(w, h) / 2u; }
+uint2 nb_coarse_size() { return uint2(w, h) / 2u / 2u / 2u; }
+uint2 nb_anchors() { return (uint2(w, h) + 7u) / 16u; }
+// The reference's at() and coarse reads, at a stabilised position s (pixel index minus the jitter).
+float nb_cur(float2 s) { return nb_bil(t_cur, nb_half_size(), (s - 0.5) * 0.5); }
+float nb_prev(float2 s) { return nb_bil(t_prev, nb_half_size(), (s - 0.5) * 0.5); }
+float nb_coarse_cur(float2 s) { return nb_bil(t_color, nb_coarse_size(), (s - 3.5) / 8.0); }
+float nb_coarse_prev(float2 s) { return nb_bil2(t_res, nb_coarse_size(), (s - 3.5) / 8.0); }
+// The pixel a sampled (folded) measurement keeps nearest to p; p itself when every pixel is measured.
+uint2 nb_kept(uint2 p) {
+    if (sample_code == 0u) return p;
+    const uint2 block = uint2(max(sample_code & 255u, 1u), max((sample_code >> 8) & 255u, 1u));
+    const uint2 pick = uint2((sample_code >> 16) & 255u, sample_code >> 24);
+    const uint2 k = (max(p, pick) - pick) / block;
+    return min(k, uint2(sample_size & 0xffffu, sample_size >> 16) - 1u) * block + pick;
+}
+// One level down: the [1,3,3,1]/8 low-pass on both axes, then every second texel (the reference's half()).
+[numthreads(8, 8, 1)]
+void nb_down(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= ew || id.y >= eh) return;
+    const float tap[4] = {1.0, 3.0, 3.0, 1.0};
+    float a = 0, b = 0;
+    [unroll] for (int j = 0; j < 4; ++j) {
+        const int sy = clamp(int(2 * id.y) - 1 + j, 0, int(h) - 1);
+        [unroll] for (int i = 0; i < 4; ++i) {
+            const int sx = clamp(int(2 * id.x) - 1 + i, 0, int(w) - 1);
+            const float k = tap[i] * tap[j] / 64.0;
+            const float4 c = t_cur.Load(int3(sx, sy, 0)), p = t_prev.Load(int3(sx, sy, 0));
+            a += k * (mode == 1u ? luma(c.rgb) : c.x);
+            b += k * (mode == 1u ? luma(p.rgb) : p.x);
+        }
+    }
+    u_enc[id.xy] = float4(a, 0, 0, 0);
+    u_mask[id.xy] = b;
+}
+)" R"(
+// One anchor (the reference's anchors()): its own vector on a 5 x 5 patch six pixels apart, and three checks.
+static const float kNbFit[5] = {-12.0, -6.0, 0.0, 6.0, 12.0};
+static const float kNbCheck[4] = {-8.0, -2.0, 2.0, 8.0};
+static const float kNbWitness[4] = {-12.0, -4.0, 4.0, 12.0};
+// The fit patch's mean squared residual at v (mean-subtracted previous picture against the current one).
+float nb_cost(float2 s0, float2 v, float cc[25], out float r[25]) {
+    float m = 0;
+    [unroll] for (int k = 0; k < 25; ++k) { r[k] = nb_prev(s0 + float2(kNbFit[k % 5], kNbFit[k / 5]) + v); m += r[k]; }
+    m /= 25.0;
+    float e = 0;
+    [unroll] for (int q = 0; q < 25; ++q) { r[q] = r[q] - m - cc[q]; e += r[q] * r[q]; }
+    return e / 25.0;
+}
+// The symmetric half-warp check on 16 places: each side mean-subtracted and divided by its own spread.
+float nb_check(float2 s0, float2 v) {
+    float a[16], b[16], ma = 0, mb = 0;
+    [unroll] for (int k = 0; k < 16; ++k) {
+        const float2 o = float2(kNbCheck[k % 4], kNbCheck[k / 4]);
+        a[k] = nb_cur(s0 + o - 0.5 * v); b[k] = nb_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
+    }
+    ma /= 16.0; mb /= 16.0;
+    float sa = 0, sb = 0;
+    [unroll] for (int q = 0; q < 16; ++q) { a[q] -= ma; b[q] -= mb; sa += a[q] * a[q]; sb += b[q] * b[q]; }
+    sa = max(sqrt(sa / 16.0), 0.001); sb = max(sqrt(sb / 16.0), 0.001);
+    float e = 0;
+    [unroll] for (int z = 0; z < 16; ++z) { const float d = a[z] / sa - b[z] / sb; e += d * d; }
+    return sqrt(e / 16.0);
+}
+// The same check on the 1/8-size pictures, 16 places eight pixels apart (the coarse witness).
+float nb_witness(float2 s0, float2 v) {
+    float a[16], b[16], ma = 0, mb = 0;
+    [unroll] for (int k = 0; k < 16; ++k) {
+        const float2 o = float2(kNbWitness[k % 4], kNbWitness[k / 4]);
+        a[k] = nb_coarse_cur(s0 + o - 0.5 * v); b[k] = nb_coarse_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
+    }
+    ma /= 16.0; mb /= 16.0;
+    float sa = 0, sb = 0;
+    [unroll] for (int q = 0; q < 16; ++q) { a[q] -= ma; b[q] -= mb; sa += a[q] * a[q]; sb += b[q] * b[q]; }
+    sa = max(sqrt(sa / 16.0), 0.0001); sb = max(sqrt(sb / 16.0), 0.0001);
+    float e = 0;
+    [unroll] for (int z = 0; z < 16; ++z) { const float d = a[z] / sa - b[z] / sb; e += d * d; }
+    return sqrt(e / 16.0);
+}
+// A repeating pattern along one axis: what of the outer pair (0 + 4) the inner pair (1 + 3) cannot explain,
+// once the centre's share is taken out of both (the reference's novelty()). f[row * 5 + col]; rows: by row.
+float nb_novelty(float f[25], float scale, bool rows) {
+    float g[5], c[5], t[5], mg = 0, mc = 0, mt = 0;
+    [unroll] for (int i = 0; i < 5; ++i) {
+        const int i0 = rows ? i * 5 : i, step = rows ? 1 : 5;
+        g[i] = f[i0 + step] + f[i0 + 3 * step]; c[i] = f[i0 + 2 * step]; t[i] = f[i0] + f[i0 + 4 * step];
+        mg += g[i]; mc += c[i]; mt += t[i];
+    }
+    mg /= 5.0; mc /= 5.0; mt /= 5.0;
+    float hh = 0, gh = 0, th = 0;
+    [unroll] for (int j = 0; j < 5; ++j) { g[j] -= mg; c[j] -= mc; t[j] -= mt; hh += c[j] * c[j]; gh += g[j] * c[j]; th += t[j] * c[j]; }
+    const float den = max(hh / 5.0, 1e-12);
+    float gg = 0, gt = 0;
+    [unroll] for (int k = 0; k < 5; ++k) { g[k] -= (gh / 5.0) / den * c[k]; t[k] -= (th / 5.0) / den * c[k]; gg += g[k] * g[k]; gt += g[k] * t[k]; }
+    const float u = (gt / 5.0) / max(gg / 5.0, 1e-12);
+    float rem = 0;
+    [unroll] for (int q = 0; q < 5; ++q) { const float r = t[q] - u * g[q]; rem += r * r; }
+    return sqrt(rem / 5.0) / (sqrt(scale) + 0.003);
+}
+[numthreads(8, 8, 1)]
+void nb_anchor(uint3 id : SV_DispatchThreadID) {
+    const uint2 n = nb_anchors();
+    if (any(id.xy >= n)) return;
+    const uint2 cpx = nb_kept(id.xy * 16u + 8u);
+    const float4 aux = t_hist.Load(int3(cpx, 0));
+    const uint flags = uint(aux.z + 0.5);
+    const float2 hyp = aux.xy;
+    float2 raw = t_raw[cpx];
+    if ((flags & 16u) == 0u || any(isnan(raw)) || any(isinf(raw)) || !(length(raw - hyp) < 64.0)) raw = hyp;
+    const float2 s0 = float2(cpx) - float2(jitter_x, jitter_y);
+    float cc[25], gx[25], gy[25], mc = 0, mgx = 0, mgy = 0;
+    [unroll] for (int k = 0; k < 25; ++k) {
+        const float2 s = s0 + float2(kNbFit[k % 5], kNbFit[k / 5]);
+        cc[k] = nb_cur(s);
+        gx[k] = 0.5 * (nb_cur(s + float2(1, 0)) - nb_cur(s - float2(1, 0)));
+        gy[k] = 0.5 * (nb_cur(s + float2(0, 1)) - nb_cur(s - float2(0, 1)));
+        mc += cc[k]; mgx += gx[k]; mgy += gy[k];
+    }
+    mc /= 25.0; mgx /= 25.0; mgy /= 25.0;
+    float aa = 0, bb = 0, ab = 0;
+    [unroll] for (int q = 0; q < 25; ++q) {
+        cc[q] -= mc; gx[q] -= mgx; gy[q] -= mgy;
+        aa += gx[q] * gx[q]; bb += gy[q] * gy[q]; ab += gx[q] * gy[q];
+    }
+    aa /= 25.0; bb /= 25.0; ab /= 25.0;
+    const float eig = 0.5 * (aa + bb - sqrt((aa - bb) * (aa - bb) + 4.0 * ab * ab));
+    aa += 0.000004; bb += 0.000004;
+    const float det = aa * bb - ab * ab;
+    // The seed: whichever of the hypothesis and the engine's vector leaves the lower residual on the patch.
+    float r[25], r1[25];
+    const float e_h = nb_cost(s0, hyp, cc, r);
+    const float e_r = nb_cost(s0, raw, cc, r1);
+    float2 v = hyp;
+    float cost = e_h;
+    if (e_r < e_h) { v = raw; cost = e_r; [unroll] for (int z = 0; z < 25; ++z) r[z] = r1[z]; }
+    float2 best = v;
+    [unroll] for (int it = 0; it < 2; ++it) {
+        float bx = 0, by = 0;
+        [unroll] for (int k2 = 0; k2 < 25; ++k2) { bx += gx[k2] * r[k2]; by += gy[k2] * r[k2]; }
+        bx /= 25.0; by /= 25.0;
+        const float2 d = float2(ab * by - bb * bx, ab * bx - aa * by) / det;
+        v += d / max(1.0, length(d) / 2.0);
+        const float e = nb_cost(s0, v, cc, r);
+        if (e < cost) { best = v; cost = e; }
+    }
+    const float e0 = nb_check(s0, hyp), e1 = nb_check(s0, best);
+    const float gain = (e0 - e1) / (e0 + 0.015);
+    float conf = nb_ramp(length(best - hyp), 0.45, 0.9) * nb_ramp(gain, 0.15, 0.50) * nb_ramp(sqrt(max(0.0, eig)), 0.0015, 0.005);
+    const float2 far_end = float2(cpx) + best;
+    const bool inside = all(float2(cpx) >= 24.0) && all(float2(cpx) < float2(w, h) - 24.0) && all(far_end >= 24.0) && all(far_end < float2(w, h) - 24.0);
+    if (!inside || (flags & 64u) == 0u) conf = 0;
+    const float s_h = nb_witness(s0, hyp), s_v = nb_witness(s0, best);
+    // Fine detail the coarse picture does not already carry (with its own exposure and offset fitted out).
+    float f[25], l[25], mf = 0, ml = 0;
+    [unroll] for (int k3 = 0; k3 < 25; ++k3) {
+        const float2 s = s0 + float2(-8.0 + 4.0 * float(k3 % 5), -8.0 + 4.0 * float(k3 / 5));
+        f[k3] = nb_cur(s); l[k3] = nb_coarse_cur(s); mf += f[k3]; ml += l[k3];
+    }
+    mf /= 25.0; ml /= 25.0;
+    float fl = 0, ll = 0, ff = 0;
+    [unroll] for (int q3 = 0; q3 < 25; ++q3) { f[q3] -= mf; l[q3] -= ml; fl += f[q3] * l[q3]; ll += l[q3] * l[q3]; ff += f[q3] * f[q3]; }
+    const float beta = (fl / 25.0) / max(ll / 25.0, 1e-8);
+    float ind = 0;
+    [unroll] for (int z3 = 0; z3 < 25; ++z3) { const float d = f[z3] - beta * l[z3]; ind += d * d; }
+    const float scale = ff / 25.0;
+    float observable = nb_ramp(sqrt(ind / 25.0) / (sqrt(scale) + 0.003), 0.18, 0.40);
+    observable *= nb_ramp(max(nb_novelty(f, scale, true), nb_novelty(f, scale, false)), 0.001, 0.005);
+    const float coarse = nb_ramp((s_h - s_v) / (s_h + 0.015), 0.04, 0.28);
+    u_enc[id.xy] = float4(best, hyp);
+    u_hist[id.xy] = float4(conf, observable, coarse, 0);
+}
+)" R"(
+// Each anchor's weight (the reference's weights()): its confidence and observability, and either a
+// neighbour that measured the same own motion or, for a clearly larger one, the coarse witness.
+[numthreads(8, 8, 1)]
+void nb_weight(uint3 id : SV_DispatchThreadID) {
+    const int2 n = int2(nb_anchors());
+    if (any(int2(id.xy) >= n)) return;
+    const float4 a = t_hist.Load(int3(id.xy, 0));
+    const float4 checks = t_cur.Load(int3(id.xy, 0));
+    const float2 res = a.xy - a.zw;
+    float corroborated = 0;
+    const int2 nb[4] = {int2(0, -1), int2(0, 1), int2(-1, 0), int2(1, 0)};
+    [unroll] for (int k = 0; k < 4; ++k) {
+        const int2 q = int2(id.xy) + nb[k];
+        const int2 qc = clamp(q, int2(0, 0), n - 1); // the residual is edge-padded, the confidence zero-padded
+        const float4 o = t_hist.Load(int3(qc, 0));
+        const float cw = all(q == qc) ? t_cur.Load(int3(qc, 0)).x : 0.0;
+        const float agree = 1.0 - nb_ramp(length(res - (o.xy - o.zw)), 0.45, 0.9 + 0.15 * length(res));
+        corroborated = max(corroborated, agree * cw);
+    }
+    const float wt = checks.x * checks.y * max(nb_ramp(corroborated, 0.08, 0.40), checks.z * nb_ramp(length(res), 0.9, 1.45));
+    u_enc[id.xy] = float4(wt * a.xy, wt, 0);
+}
+// The small check of one place (the reference's score()): five places four pixels apart, half-warped both ways.
+float nb_score(float2 s0, float2 v) {
+    const float2 cross_[5] = {float2(0, 0), float2(4, 0), float2(-4, 0), float2(0, 4), float2(0, -4)};
+    float a[5], b[5], ma = 0, mb = 0;
+    [unroll] for (int k = 0; k < 5; ++k) { a[k] = nb_cur(s0 + cross_[k] - 0.5 * v); b[k] = nb_prev(s0 + cross_[k] + 0.5 * v); ma += a[k]; mb += b[k]; }
+    ma /= 5.0; mb /= 5.0;
+    float e = 0;
+    [unroll] for (int q = 0; q < 5; ++q) { const float d = (a[q] - ma) - (b[q] - mb); e += d * d; }
+    return sqrt(e / 5.0);
+}
+// One pixel (the reference's predict() and guarded()). Only places that follow the screen's or their
+// region's motion, or were measured as moving with it, are eligible; their total vector IS that motion.
+[numthreads(8, 8, 1)]
+void nb_apply(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi == 0) gs[0] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint2 px = id.xy;
+    bool inside = true;
+    if (sample_code != 0u) {
+        inside = id.x < (sample_size & 0xffffu) && id.y < (sample_size >> 16);
+        px = id.xy * uint2(max(sample_code & 255u, 1u), max((sample_code >> 8) & 255u, 1u)) + uint2((sample_code >> 16) & 255u, sample_code >> 24);
+    }
+    if (inside && px.x < w && px.y < h) {
+        const float4 aux = t_hist.Load(int3(px, 0));
+        const uint flags = uint(aux.z + 0.5), why = flags & 15u;
+        if ((flags & 64u) != 0u && (why == 2u || why == 3u || why == 7u)) {
+            const float2 base = aux.xy;
+            const float4 m = nb_bil4(t_color, nb_anchors(), (float2(px) - kNbHalfStep) / kNbStep);
+            const float2 estimate = m.xy / max(m.z, 0.00001);
+            const float2 proposed = base + nb_ramp(m.z, 0.055, 0.48) * (estimate - base);
+            const float span = length(proposed - base);
+            if (span > 0.0) {
+                const float2 dir = (proposed - base) / max(span, 1e-8);
+                const bool engine_valid = (flags & 16u) != 0u;
+                float2 engine = t_raw[px];
+                if (!engine_valid || any(isnan(engine)) || any(isinf(engine))) engine = base;
+                const float limit = engine_valid ? max(0.0, dot(engine - base, dir)) + 0.5 : 0.0;
+                float admissible = min(span, limit);
+                if (span > limit) {
+                    const float2 s0 = float2(px) - float2(jitter_x, jitter_y);
+                    const float e0 = nb_score(s0, base), e1 = nb_score(s0, proposed);
+                    admissible += nb_ramp((e0 - e1) / (e0 + 0.003), 0.25, 0.50) * (span - limit);
+                }
+                if (admissible > 0.0) {
+                    u_enc[px] = float4(base + dir * admissible, 0, 0);
+                    InterlockedAdd(gs[0], 1u);
+                }
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && gs[0] != 0) u_cnt.InterlockedAdd(cnt_off + 9 * 4, gs[0]);
+}
 )";
 
 // VARIANT: flow/frame-candidates
@@ -1071,6 +1386,8 @@ Texture2D<float4> t_cur  : register(t5);
 Texture2D<float4> t_prev : register(t6);
 RWTexture2D<uint> u_votes : register(u0);
 RWTexture2D<int2> u_grid  : register(u1);
+Texture2D<int2>   t_whole  : register(t1); // cand_engine_out: the other engine's grid in whole pixels (cand_engine_in's answer)
+Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: the same after cand_apply
 RWByteAddressBuffer u_top : register(u2);
 SamplerState s_lin : register(s0);
 cbuffer C : register(b0) {
@@ -1088,6 +1405,28 @@ static const float kRatio = 0.8, kGain = 0.001;
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 bool votes(int2 v) { return any(v != 0) && abs(v.x) <= kWindow && abs(v.y) <= kWindow; }
 int2 vector_of(uint packed) { return int2(int(packed & 255u) - 128, int((packed >> 8) & 255u) - 128); }
+// The other engine (NVIDIA's) gives a grid with its own unit: snap_px holds the whole pixels one of its
+// steps is worth. cand_engine_in hands the candidates its vectors in whole pixels; cand_engine_out keeps
+// the engine's own fine vector wherever the candidates left the block alone, and puts the candidate,
+// in the engine's unit, where they changed it (an engine that locked onto a repeat of the texture).
+[numthreads(8, 8, 1)]
+void cand_engine_in(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= gw || id.y >= gh) return;
+    uint ww, hh; t_grid.GetDimensions(ww, hh);
+    int2 v = (id.x < ww && id.y < hh) ? t_grid.Load(int3(id.xy, 0)) : int2(0, 0);
+    u_grid[id.xy] = int2(round(float2(v) * snap_px));
+}
+[numthreads(8, 8, 1)]
+void cand_engine_out(uint3 id : SV_DispatchThreadID) {
+    uint ww, hh; t_grid.GetDimensions(ww, hh);
+    if (id.x >= ww || id.y >= hh) return;
+    int2 v = t_grid.Load(int3(id.xy, 0));
+    if (id.x < gw && id.y < gh) {
+        int2 whole = t_whole.Load(int3(id.xy, 0)), chosen = t_chosen.Load(int3(id.xy, 0));
+        if (any(chosen != whole)) v = int2(round(float2(chosen) / max(snap_px, 1e-6)));
+    }
+    u_grid[id.xy] = v;
+}
 [numthreads(8, 8, 1)]
 void cand_clear(uint3 id : SV_DispatchThreadID) {
     if (id.x < 256 && id.y < 256) u_votes[id.xy] = 0u;

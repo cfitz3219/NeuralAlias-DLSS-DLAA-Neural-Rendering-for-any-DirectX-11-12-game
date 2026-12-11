@@ -31,7 +31,10 @@
 namespace na::j2::compute_flow {
 std::atomic<uint32_t> g_loosen{settings::kObjectFlowLoosen}; // tests can exercise other thresholds
 std::atomic<bool> g_candidates{true}; // SetFrameCandidates; read at each Record
+std::atomic<bool> g_candidates_nvidia{true}; // SetFrameCandidatesForNvidia (variant flow/frame-candidates-for-nvidia)
 std::atomic<bool> g_screen_fit{true}; // SetScreenFit; read at each Record
+std::atomic<bool> g_undecided_engine{true}; // SetEngineAnswerWhereUndecided (variant motion/engine-answer-where-undecided); read at each Record
+std::atomic<bool> g_neighbour_motion{true}; // SetNeighbourMotion (variant motion/neighbour-motion); read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
 namespace {
 // Kept motion pictures made up front: at most two were ever in use at once in the fixtures (this frame's and the last;
@@ -59,7 +62,7 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=12,kUav=8; // descriptors per table: SRVs t0..t7, then UAVs u0..u3
-constexpr unsigned kTables=8; // per recording: encode, accept or measure, the scene-cut state, the scene-cut picture, the frame candidates, the screen fit's three programs
+constexpr unsigned kTables=16; // 10..15: the neighbour motion (three levels down, anchors, weights, apply); per recording (8, 9: the frame candidates on NVIDIA's grid, in and out): encode, accept or measure, the scene-cut state, the scene-cut picture, the frame candidates, the screen fit's three programs
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
@@ -73,6 +76,7 @@ struct Slot {
     bool total=false,cut_seed=false; // a measured-total recording; it also zeroes the scene-cut state for the first time
     bool candidates=false; // the frame-candidates pass ran in this recording (its words are in the readback)
     bool screen=false; // the screen fit ran in this recording (its head is in the readback)
+    bool neighbour=false; // the neighbour motion ran in this recording (word 9 of the counters: the pixels it moved)
     Lease after; // RecordCutShow on another list than Record's: the descriptors stay this recording's until that one has run
     ComPtr<ID3D12DescriptorHeap> heap,engine_heap,expand_heap,derive_heap;
     ComPtr<ID3D12Resource> readback;ComPtr<ID3D12QueryHeap> timestamps;
@@ -93,9 +97,21 @@ struct Context {
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
     // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or none.
     ComPtr<ID3D12PipelineState> pso_cand_clear,pso_cand_count,pso_cand_pick,pso_cand_apply;
+    // VARIANT: flow/frame-candidates-for-nvidia
+    // The frame candidates also reconsider NVIDIA's grid (it locks onto a repeating texture as the AMD search does:
+    // a 5 px pan of a repeating map came back ~220 px wrong on most blocks, 2026-12-10). Needs an 8 px grid cell.
+    ComPtr<ID3D12PipelineState> pso_cand_engine_in,pso_cand_engine_out;
+    ComPtr<ID3D12Resource> engine_whole,engine_fixed; // R16G16_SINT: NVIDIA's grid in whole pixels (gw x gh); its reconsidered copy (the engine's size)
+    unsigned engine_fixed_w=0,engine_fixed_h=0;
     ComPtr<ID3D12Resource> votes,grid,top; // 256x256 R32_UINT, always UAV; the grid handed on (R16G16_SINT, one vector per 8x8 block); 48 bytes, always UAV
     // VARIANT: motion/screen-fit (flow_shaders.hpp fit_sample / fit_accum / fit_solve). All three programs or none.
     ComPtr<ID3D12PipelineState> pso_fit_sample,pso_fit_accum,pso_fit_solve,pso_fit_reduce;
+    // VARIANT: motion/neighbour-motion (flow_shaders.hpp nb_*). All four programs or none.
+    ComPtr<ID3D12PipelineState> pso_nb_down,pso_nb_anchor,pso_nb_weight,pso_nb_apply;
+    // measure's per-pixel hypothesis and decision (RGBA16F, w x h); the two pictures' luma at 1/2, 1/4 and 1/8 size
+    // (R32F, [0] current, [1] previous); the anchors' vectors and hypotheses, their checks, their weights (RGBA32F, one per 16 px).
+    ComPtr<ID3D12Resource> nb_aux,nb_level[3][2],nb_anchor_v,nb_anchor_c,nb_weight;
+    unsigned nb_size[3][2]{},nb_anchors[2]{};
     ComPtr<ID3D12Resource> fit_grid,fit_model,fit_state; // RGBA32F, one sample per 8x8 block; RG32F 9x2, the model `measure` reads (a row per group of depths); the terms, the tiles' sums and the tiles' own words, always UAV
     unsigned fit_words=0; // fit_state's size in words
     bool cut_seeded=false; // cut_state has been zeroed by a submitted recording
@@ -164,7 +180,7 @@ std::vector<FailedSize> failed_sizes; // under mutex
 // The context's video memory as one item (its own textures; AMD's flow pyramids are a few MB more).
 void Context::note_vram(const char* why){
     uint64_t bytes=0;
-    for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),
+    for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),
                   votes.Get(),grid.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get()})bytes+=na::vram::SizeOf(r);
     for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
@@ -250,11 +266,57 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
        
         c.buffer(c.fit_words*4,D3D12_HEAP_TYPE_DEFAULT,U,c.fit_state))){
         c.pso_fit_sample.Reset();c.pso_fit_accum.Reset();c.pso_fit_solve.Reset();}
+    // The neighbour motion is optional: without its programs or working memory the total field is measure's alone.
+    if(c.pso_nb_apply){
+        bool made=c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.nb_aux,w,h,S);
+        unsigned lw=w,lh=h;
+        for(unsigned level=0;level<3 && made;++level){lw/=2;lh/=2;c.nb_size[level][0]=lw;c.nb_size[level][1]=lh;
+            made=lw>0 && lh>0 && c.tex(DXGI_FORMAT_R32_FLOAT,c.nb_level[level][0],lw,lh,S) && c.tex(DXGI_FORMAT_R32_FLOAT,c.nb_level[level][1],lw,lh,S);}
+        c.nb_anchors[0]=(w+7)/16;c.nb_anchors[1]=(h+7)/16;
+        made=made && c.nb_anchors[0]>0 && c.nb_anchors[1]>0 && c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.nb_anchor_v,c.nb_anchors[0],c.nb_anchors[1],S) &&
+             c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.nb_anchor_c,c.nb_anchors[0],c.nb_anchors[1],S) && c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.nb_weight,c.nb_anchors[0],c.nb_anchors[1],S);
+        if(!made){c.pso_nb_down.Reset();c.pso_nb_anchor.Reset();c.pso_nb_weight.Reset();c.pso_nb_apply.Reset();}}
     // The frame candidates are optional: without their programs or working memory the search's grid is used as it is.
     if(c.pso_cand_apply && !(c.tex(DXGI_FORMAT_R32_UINT,c.votes,256,256,U) && c.tex(DXGI_FORMAT_R16G16_SINT,c.grid,(w+7)/8,(h+7)/8,S) && c.buffer(48,D3D12_HEAP_TYPE_DEFAULT,U,c.top))){
         c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();}
+    if(c.pso_cand_engine_in && !(c.pso_cand_apply && c.tex(DXGI_FORMAT_R16G16_SINT,c.engine_whole,(w+7)/8,(h+7)/8,S))){c.pso_cand_engine_in.Reset();c.pso_cand_engine_out.Reset();}
     queue->GetTimestampFrequency(&c.frequency);c.used_ms=GetTickCount64();
     c.note_vram("measured motion at this picture size (8 kept pictures and the measuring textures)");return true;
+}
+// VARIANT: motion/neighbour-motion (flow_shaders.hpp nb_*; core/neighbour_motion.hpp is the same on the CPU and says
+// why). After `measure`, with the total field and nb_aux still unordered-access: both pictures three levels down,
+// the anchors, their weights, then the eligible pixels moved. Tables 10..15 of the recording.
+void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,const Constants& mc,ID3D12Resource* current,ID3D12Resource* previous){
+    move(l,c.nb_aux.Get(),U,S);
+    for(unsigned level=0;level<3;++level){
+        const unsigned table=10+level;
+        Constants dc=mc;dc.mode=level==0?1u:0u; // flow_shaders.hpp nb_down: 1 = the source is the stabilised colour picture
+        dc.w=level==0?c.w:c.nb_size[level-1][0];dc.h=level==0?c.h:c.nb_size[level-1][1];
+        dc.ew=c.nb_size[level][0];dc.eh=c.nb_size[level][1];
+        if(level==0){c.srv(work,table,5,current,c.image_format);c.srv(work,table,6,previous,c.image_format);}
+        else{c.srv(work,table,5,c.nb_level[level-1][0].Get(),DXGI_FORMAT_R32_FLOAT);c.srv(work,table,6,c.nb_level[level-1][1].Get(),DXGI_FORMAT_R32_FLOAT);}
+        move(l,c.nb_level[level][0].Get(),S,U);move(l,c.nb_level[level][1].Get(),S,U);
+        c.uav(work,table,kUav+0,c.nb_level[level][0].Get(),DXGI_FORMAT_R32_FLOAT);c.uav(work,table,kUav+1,c.nb_level[level][1].Get(),DXGI_FORMAT_R32_FLOAT);
+        c.dispatch(l,work,table,c.pso_nb_down.Get(),dc,false,(dc.ew+7)/8,(dc.eh+7)/8);order(l);
+        move(l,c.nb_level[level][0].Get(),U,S);move(l,c.nb_level[level][1].Get(),U,S);
+    }
+    const unsigned ax=(c.nb_anchors[0]+7)/8,ay=(c.nb_anchors[1]+7)/8;
+    c.srv(work,13,5,c.nb_level[0][0].Get(),DXGI_FORMAT_R32_FLOAT);c.srv(work,13,6,c.nb_level[0][1].Get(),DXGI_FORMAT_R32_FLOAT);
+    c.srv(work,13,0,c.nb_level[2][0].Get(),DXGI_FORMAT_R32_FLOAT);c.srv(work,13,2,c.nb_level[2][1].Get(),DXGI_FORMAT_R32_FLOAT);
+    c.srv(work,13,7,c.nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c.srv(work,13,1,c.raw.Get(),DXGI_FORMAT_R32G32_FLOAT);
+    move(l,c.nb_anchor_v.Get(),S,U);move(l,c.nb_anchor_c.Get(),S,U);
+    c.uav(work,13,kUav+0,c.nb_anchor_v.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);c.uav(work,13,kUav+3,c.nb_anchor_c.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+    c.dispatch(l,work,13,c.pso_nb_anchor.Get(),mc,false,ax,ay);order(l);
+    move(l,c.nb_anchor_v.Get(),U,S);move(l,c.nb_anchor_c.Get(),U,S);
+    c.srv(work,14,7,c.nb_anchor_v.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);c.srv(work,14,5,c.nb_anchor_c.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+    move(l,c.nb_weight.Get(),S,U);c.uav(work,14,kUav+0,c.nb_weight.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+    c.dispatch(l,work,14,c.pso_nb_weight.Get(),mc,false,ax,ay);order(l);move(l,c.nb_weight.Get(),U,S);
+    c.srv(work,15,7,c.nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c.srv(work,15,5,c.nb_level[0][0].Get(),DXGI_FORMAT_R32_FLOAT);
+    c.srv(work,15,6,c.nb_level[0][1].Get(),DXGI_FORMAT_R32_FLOAT);c.srv(work,15,0,c.nb_weight.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+    c.srv(work,15,1,c.raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c.uav(work,15,kUav+0,c.total.Get(),DXGI_FORMAT_R32G32_FLOAT);
+    // The pixels `measure` measured: every one, or the kept pixel of each block (flow_shaders.hpp sample_code, sample_size).
+    if(mc.have_hist)c.dispatch(l,work,15,c.pso_nb_apply.Get(),mc,false,((mc.agree_min&0xffffu)+7)/8,((mc.agree_min>>16)+7)/8);
+    else c.dispatch(l,work,15,c.pso_nb_apply.Get(),mc);
 }
 bool free(Image& i){i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[](const Lease& l){return l.Retired();}),i.uses.end());return i.uses.empty();}
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
@@ -303,6 +365,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){const auto* b=static_cast<const unsigned char*>(p);const auto* v=reinterpret_cast<const unsigned*>(b);
             na::camera_trust::Observe(s.camera_lane, s.camera_source, s.frame, s.total, v);
             if(s.total){for(unsigned j=0;j<8;++j)stats.total_sum[j]+=v[j];++stats.total_sum_pairs;
+                if(s.neighbour){stats.neighbour_moved+=v[9];stats.neighbour_last_moved=v[9];s.neighbour=false;}
                 if(v[8]){++stats.total_cuts;if(s.frame>stats.total_cut_frame)stats.total_cut_frame=s.frame;}} // a scene cut, learned here with no wait
             else {for(unsigned j=0;j<7;++j)stats.sum[j]+=v[j];++stats.sum_pairs;}
             if(s.frame<stats.sample_frame){D3D12_RANGE none0{};s.readback->Unmap(0,&none0);s.pair=false;continue;}
@@ -432,7 +495,45 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     ID3D12Resource* grid=c->engine.Grid();
     // The other engine's grid has its own cell size: the candidates pass (8x8 cells) is the AMD search's.
     stats.cand_on=!other_engine && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
-    if(stats.cand_on){
+    // NVIDIA's grid: the same candidates, when its cell is the search's 8 px (flow/frame-candidates-for-nvidia).
+    bool engine_cand=false;
+    if(other_engine && f.engine_block==8 && c->pso_cand_engine_in && c->pso_cand_engine_out && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed) && g_candidates_nvidia.load(std::memory_order_relaxed)){
+        const auto gd=f.engine_grid->GetDesc();
+        if(!c->engine_fixed || c->engine_fixed_w!=unsigned(gd.Width) || c->engine_fixed_h!=gd.Height){
+            c->engine_fixed.Reset();
+            if(c->tex(DXGI_FORMAT_R16G16_SINT,c->engine_fixed,unsigned(gd.Width),gd.Height,S)){c->engine_fixed_w=unsigned(gd.Width);c->engine_fixed_h=gd.Height;}
+        }
+        engine_cand=c->engine_fixed!=nullptr;
+    }
+    if(engine_cand){
+        stats.cand_on=true;++stats.engine_candidates;
+        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f; // whole pixels per engine step
+        const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
+        const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
+        move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);
+        c->srv(work,8,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);c->uav(work,8,kUav+1,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->bind_compute(l,work,8);c->dispatch_bound(l,c->pso_cand_engine_in.Get(),cc,false,groups_x,groups_y);order(l);
+        move(l,c->engine_whole.Get(),U,S);
+        move(l,c->grid.Get(),S,U);
+        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
+        c->srv(work,4,0,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
+        c->uav(work,4,kUav+0,c->votes.Get(),DXGI_FORMAT_R32_UINT);c->uav(work,4,kUav+1,c->grid.Get(),DXGI_FORMAT_R16G16_SINT);c->raw_uav(work,4,kUav+2,c->top.Get(),12);
+        c->bind_compute(l,work,4);
+        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
+        c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l);
+        move(l,c->grid.Get(),U,S);
+        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,40);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+        move(l,c->engine_fixed.Get(),S,U);
+        c->srv(work,9,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);c->srv(work,9,1,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);c->srv(work,9,2,c->grid.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->uav(work,9,kUav+1,c->engine_fixed.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->bind_compute(l,work,9);c->dispatch_bound(l,c->pso_cand_engine_out.Get(),cc,false,(c->engine_fixed_w+7)/8,(c->engine_fixed_h+7)/8);order(l);
+        move(l,c->engine_fixed.Get(),U,S);move(l,f.engine_grid,S,kCommon0);
+        slot.candidates=true;
+    }
+    if(stats.cand_on && !engine_cand){
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         move(l,c->grid.Get(),S,U);
@@ -453,11 +554,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // AMD outputs integral pixels; FlowExpand decodes NVOFA S10.5. Cancel
     // its /32 here. Grid spacing and value scale are separate conventions.
     const auto kCommon=D3D12_RESOURCE_STATE_COMMON;
-    if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
+    if(engine_cand)grid=c->engine_fixed.Get(); // NVIDIA's grid, reconsidered (its own unit and cell)
+    else if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
     c->expand.SetVectorScale(other_engine?f.engine_scale:32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
     ep.image_to_raster_px[0]=encode.x;ep.image_to_raster_px[1]=encode.y;
     bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
-    order(l);if(other_engine)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
+    order(l);if(other_engine && !engine_cand)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
     // M3 (camera_fit_gpu.hpp): fit the rigid camera correction on this exact pair, on the GPU, before
     // the residual is derived, so the residual and the arbiter's tier 2 use the same corrected camera.
     ID3D12Resource* fix=nullptr;
@@ -543,13 +645,20 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->uav(work,1,kUav+0,c->total.Get(),DXGI_FORMAT_R32G32_FLOAT);c->uav(work,1,kUav+1,c->mask.Get(),DXGI_FORMAT_R32_FLOAT);
         if(ok){
             const bool sampled=f.sample_x>1 || f.sample_y>1;
+            // flow_shaders.hpp undecided_engine (accept's cost_max; accept does not run here).
+            Constants mc=cb;mc.cost_max=g_undecided_engine.load(std::memory_order_relaxed)?1u:0u;
+            // VARIANT: motion/neighbour-motion: measure also leaves each pixel's hypothesis and decision (flow_shaders.hpp neighbour_aux).
+            const bool neighbour=c->pso_nb_apply && g_neighbour_motion.load(std::memory_order_relaxed);
+            mc.margin=neighbour?1.f:0.f;
+            if(neighbour){c->uav(work,1,kUav+3,c->nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);move(l,c->nb_aux.Get(),S,U);}
             if(sampled && f.sample_pick_x<f.sample_x && f.sample_pick_y<f.sample_y){
                 // flow_shaders.hpp sample_code / sample_size (accept's two words; accept does not run here).
                 const unsigned sw=(w-f.sample_pick_x+f.sample_x-1)/f.sample_x,sh=(h-f.sample_pick_y+f.sample_y-1)/f.sample_y;
-                Constants mc=cb;mc.have_hist=unsigned(f.sample_x)|(unsigned(f.sample_y)<<8)|(unsigned(f.sample_pick_x)<<16)|(unsigned(f.sample_pick_y)<<24);
+                mc.have_hist=unsigned(f.sample_x)|(unsigned(f.sample_y)<<8)|(unsigned(f.sample_pick_x)<<16)|(unsigned(f.sample_pick_y)<<24);
                 mc.agree_min=sw|(sh<<16);
                 c->dispatch(l,work,1,c->pso_measure.Get(),mc,false,(sw+7)/8,(sh+7)/8);++stats.sampled_pairs;
-            }else c->dispatch(l,work,1,c->pso_measure.Get(),cb);
+            }else c->dispatch(l,work,1,c->pso_measure.Get(),mc);
+            if(neighbour){order(l);record_neighbour(*c,l,work,mc,im.tex.Get(),prev.tex.Get());slot.neighbour=true;++stats.neighbour_pairs;}
         }
         order(l);move(l,c->mask.Get(),U,S);move(l,c->total.Get(),U,S);
         if(ok){
@@ -626,7 +735,10 @@ void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* 
 }
 void SetLoosen(uint32_t percent){g_loosen.store(percent>100?100u:percent,std::memory_order_relaxed);}
 void SetFrameCandidates(bool on){g_candidates.store(on,std::memory_order_relaxed);}
+void SetFrameCandidatesForNvidia(bool on){g_candidates_nvidia.store(on,std::memory_order_relaxed);}
 void SetScreenFit(bool on){g_screen_fit.store(on,std::memory_order_relaxed);}
+void SetEngineAnswerWhereUndecided(bool on){g_undecided_engine.store(on,std::memory_order_relaxed);}
+void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     if(slot.cut_seed){c->cut_seeded=true;slot.cut_seed=false;}
     if(slot.pair && slot.hist_written>=0){c->hist_read=static_cast<unsigned>(slot.hist_written);c->hist_frame=t.frame.frame;c->hist_generation=t.frame.generation;slot.hist_written=-1;}stats.last_submitted_frame=t.frame.frame;last_submit_tick=GetTickCount64();}
@@ -702,9 +814,9 @@ void DescribeStats(const Stats& s,char* text,size_t capacity){
         const double all=double(s.total_sum[0]+s.total_sum[1]+s.total_sum[2]+s.total_sum[3]+s.total_sum[4]+s.total_sum[5]+s.total_sum[6]+s.total_sum[7]); // 3: follows its own region; 6: told nothing (screen_motion.hpp "A guess only where the picture does not contradict it")
         if(!s.total_sum_pairs || all<=0){std::snprintf(text,capacity,"Measured motion (no camera): %llu pictures taken, %llu pairs measured. Waiting for the first completed pair. %s",
             (unsigned long long)s.total_frames,(unsigned long long)s.total_pairs,s.reason);return;}
-        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% following their own region's, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
+        std::snprintf(text,capacity,"Measured motion (no camera): %llu pairs. Over all of them %.1f%% of the picture measured (%.1f%% moving by itself, %.1f%% with the screen), %.1f%% following the screen's motion, %.1f%% the engine's own vector where the pictures could not decide, %.1f%% following their own region's, %.1f%% not known. Screen motion fitted on %llu of %llu pairs. %llu scene cuts. Last pair %.2f ms.",
             (unsigned long long)s.total_sum_pairs,100.0*double(s.total_sum[0]+s.total_sum[7])/all,100.0*double(s.total_sum[0])/all,100.0*double(s.total_sum[7])/all,
-            100.0*double(s.total_sum[2]+s.total_sum[4]+s.total_sum[5])/all,100.0*double(s.total_sum[3])/all,100.0*double(s.total_sum[1]+s.total_sum[6])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
+            100.0*double(s.total_sum[2]+s.total_sum[4])/all,100.0*double(s.total_sum[5])/all,100.0*double(s.total_sum[3])/all,100.0*double(s.total_sum[1]+s.total_sum[6])/all,(unsigned long long)s.screen_valid,(unsigned long long)s.screen_pairs,(unsigned long long)s.total_cuts,s.ms);return;}
     if(!s.submitted || s.submit_age_ms>2000){std::snprintf(text,capacity,"AMD flow: no new submission%s. %s Frames submitted %llu, paired %llu, skipped %llu.",
         s.submitted?" recently":" yet",s.reason,(unsigned long long)s.submitted,(unsigned long long)s.submitted_pairs,(unsigned long long)(s.busy+s.unavailable));return;}
     if(!s.samples || !s.total){std::snprintf(text,capacity,"AMD flow: frames submitting. Paired %llu / %llu, skipped %llu. Waiting for a completed pixel sample.",
