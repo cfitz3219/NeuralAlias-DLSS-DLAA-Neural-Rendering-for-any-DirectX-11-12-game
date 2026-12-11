@@ -6,6 +6,8 @@ NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Re
 
 No game patches, no settings files to edit, no restarts. Drop it in, press **Home**, and play.
 
+> **Not for games that already have DLSS.** NeuralAlias is built for games that shipped without it, and it will refuse to install on games that already have DLSS.
+>
 > **Games only.** NeuralAlias works with DirectX 11 and 12 PC games. It does not work with video players or movies, because it needs the depth and motion information a game provides.
 
 > **Status:** in active testing. A public release is coming soon. Star or watch this repository to hear when it's out.
@@ -47,7 +49,8 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 
 ## Before you play
 
-- **Turn off the game's own anti-aliasing.** NeuralAlias replaces it and cannot run on top of it.
+- **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it and cannot run on top of it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. With game anti-aliasing on, NeuralAlias will not turn DLAA on.
+- **Only for games that do not already have DLSS.** NeuralAlias is not designed for games that ship with their own DLSS and will refuse to install on them. Use the game's built-in DLSS there.
 - **Check the game's anti-cheat policy.** Anti-cheat may flag graphics add-ons. Using NeuralAlias could lead to account restrictions. Install only if you accept that risk.
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.
