@@ -1085,6 +1085,16 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Measured: the sample is exactly known on every frame (zero when none was applied), so an
         // unjittered first picture pairs with the jittered one after it.
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
+        // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
+        // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
+        if (cam.valid && !cam.camera_cut && camera_setting == 1) {
+            const camera::Matrix composed = camera::ComposeReprojectionRow(cam.inv_view_proj_current_row, cam.view_proj_previous_row);
+            for (size_t i = 0; i < 16; ++i) ff.camera.clip_to_previous[i] = static_cast<float>(composed[i]);
+            ff.camera.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
+            ff.camera.jitter_px[1] = static_cast<float>(cam.jitter_px_y);
+            ff.camera.depth_clear = in.depth_clear;
+            ff.camera.valid = true;
+        }
         ff.raster_sample = true; ff.raster_confirmed = measured || frame.raster.applied;
         ff.use_screen_fit = tool != Tool::ScreenFit;
         ff.total = measured; ff.last_reset_frame = s.last_reset_frame;
@@ -1119,6 +1129,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             fold_in.depth = fp.depth.Get();
             j2::compute_flow::Frame fold_frame = ff;
             fold_frame.block_x = fold_frame.block_y = 1; // one shaded value a pixel in the folded picture
+            fold_frame.camera.valid = false; // the Referee scores a camera on whole pictures only
             fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
             fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
             fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);
