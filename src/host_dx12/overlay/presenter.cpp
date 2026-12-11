@@ -277,6 +277,9 @@ struct Chain {
     float display_hz = 0.f;                // x2's ceiling: the display's maximum refresh (else the reported rate)
     float min_luminance = 0.f, max_luminance = 1000.f;
     float display_reported_hz = 0.f, display_max_hz = 0.f;
+    // What the screen actually received while Frame Generation ran (watch_screen): the chain's own
+    // statistics, read every few seconds on the present thread.
+    struct ScreenWatch { LONGLONG at = 0; UINT presents = 0, refreshes = 0, shown_at = 0; LONGLONG sync_qpc = 0; uint64_t generated = 0; bool said_layout = false; } screen;
     // Still-area steadying: the frame whose HUD-free picture the previous slot holds (UINT64_MAX none),
     // the HUD epoch it was made in, and a resize since (the slot textures were made again).
     fg::HudPaste paste; // descriptor pages and coverage readback belong to this chain
@@ -1139,6 +1142,57 @@ void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const char* why)
                            static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0), left);
 }
 
+// Named question (Cort 2026-12-10, WWII x3: "frame splits running up the screen as I walk"): does the
+// screen tear, or drop pictures, while Frame Generation presents? The chain's statistics say how many
+// refreshes the display really made (its true rate, whatever Windows reports for the desktop) and how
+// many of our presents it took; the layout says whether tearing is possible at all (exclusive
+// full screen, or a chain made to allow tearing). Read on the present thread, after a job, every 5 s.
+void watch_screen(Chain& c, bool generating)
+{
+    if (!c.sc || !generating) { c.screen.at = 0; return; }
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    if (c.screen.at && now.QuadPart - c.screen.at < 5 * c.qpc.QuadPart) return;
+    if (!c.screen.said_layout) {
+        c.screen.said_layout = true;
+        BOOL full = FALSE; ComPtr<IDXGIOutput> target;
+        const bool full_known = SUCCEEDED(c.sc->GetFullscreenState(&full, &target));
+        BOOL tearing_supported = FALSE;
+        ComPtr<IDXGIFactory5> factory;
+        if (SUCCEEDED(c.sc->GetParent(IID_PPV_ARGS(&factory))))
+            factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing_supported, sizeof tearing_supported);
+        DXGI_SWAP_CHAIN_DESC d{}; c.sc->GetDesc(&d);
+        na::eventlog::Emit("fg_screen", "layout: full_screen=%s swap_effect=%u buffers=%u chain_allows_tearing=%d system_supports_tearing=%d "
+                           "game_sync=%u game_flags=0x%X; tearing is possible only in exclusive full screen or with a chain that allows it",
+                           full_known ? (full ? "exclusive" : "windowed_or_borderless") : "unknown", static_cast<unsigned>(d.SwapEffect), d.BufferCount,
+                           (d.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) ? 1 : 0, tearing_supported ? 1 : 0,
+                           g_requested_sync.load(), g_requested_flags.load());
+    }
+    DXGI_FRAME_STATISTICS st{}; UINT last = 0;
+    const HRESULT hr = c.sc->GetFrameStatistics(&st);
+    c.sc->GetLastPresentCount(&last);
+    const uint64_t generated = g_generated_shown.load(std::memory_order_relaxed);
+    if (FAILED(hr)) {
+        if (!c.screen.at) na::eventlog::Emit("fg_screen", "the chain gives no statistics (0x%08X): what reached the screen cannot be measured here", static_cast<unsigned>(hr));
+        c.screen.at = now.QuadPart; c.screen.sync_qpc = 0;
+        return;
+    }
+    if (c.screen.at && c.screen.sync_qpc && st.SyncQPCTime.QuadPart > c.screen.sync_qpc && st.SyncRefreshCount >= c.screen.refreshes) {
+        const double seconds = static_cast<double>(st.SyncQPCTime.QuadPart - c.screen.sync_qpc) / static_cast<double>(c.qpc.QuadPart);
+        const UINT refreshes = st.SyncRefreshCount - c.screen.refreshes;
+        const UINT presents = last - c.screen.presents;
+        const UINT shown = st.PresentCount - c.screen.shown_at;
+        const double hz = seconds > 0 ? refreshes / seconds : 0;
+        const double per_refresh = refreshes ? static_cast<double>(shown) / refreshes : 0;
+        na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated shown %llu), "
+                           "presents the display took %u = %.2f per refresh%s",
+                           seconds, refreshes, hz, c.display_reported_hz, c.display_max_hz, presents, seconds > 0 ? presents / seconds : 0.0,
+                           static_cast<unsigned long long>(generated - c.screen.generated), shown, per_refresh,
+                           per_refresh > 1.05 ? " (more than one picture per refresh: each extra one tears the screen or is never seen)" : "");
+    }
+    c.screen.at = now.QuadPart; c.screen.presents = last; c.screen.refreshes = st.SyncRefreshCount;
+    c.screen.shown_at = st.PresentCount; c.screen.sync_qpc = st.SyncQPCTime.QuadPart; c.screen.generated = generated;
+}
+
 DWORD WINAPI present_thread(LPVOID p)
 {
     Chain& c = *static_cast<Chain*>(p);
@@ -1275,6 +1329,7 @@ DWORD WINAPI present_thread(LPVOID p)
             }
         }
         if (c.cap.state == 3 && ++c.cap.jobs_seen > c.cap.triples) capture_write(c);
+        watch_screen(c, job.count != 0);
         LARGE_INTEGER finished; QueryPerformanceCounter(&finished);
         { std::lock_guard<std::mutex> metrics(g_metrics_m); g_real_ages.Add(static_cast<float>(1000.0 * static_cast<double>(finished.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart))); }
         release_slot(c, s, pq);
