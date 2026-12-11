@@ -311,7 +311,7 @@ void FillDebug(Snapshot& s, bool native11)
         const bool ours = na::present::ScreenSync();
         const int state = na::present::ScreenSyncState();
         const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" : "On";
-        s.debug_diagnose.push_back({kDbgScreenSync, "Frame Gen V-Sync (ours)", value, ours, true});
+        s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
     }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.

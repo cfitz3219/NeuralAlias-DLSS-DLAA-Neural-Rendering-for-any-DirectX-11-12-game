@@ -30,6 +30,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/overlay/screen_sync.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
@@ -5731,7 +5732,8 @@ HRESULT STDMETHODCALLTYPE Present_d(IDXGISwapChain* s, UINT sync, UINT flags)
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const HRESULT hr = g_present(s, sync, flags);
+    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const HRESULT hr = g_present(s, ours.sync, ours.flags);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE));
     if (outer) t_in_present = false;
     return hr;
@@ -5742,7 +5744,8 @@ HRESULT STDMETHODCALLTYPE Present1_d(IDXGISwapChain1* s, UINT sync, UINT flags, 
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const HRESULT hr = g_present1(s, sync, flags, p);
+    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const HRESULT hr = g_present1(s, ours.sync, ours.flags, p);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE) &&
         (!p || (!p->DirtyRectsCount && !p->pScrollRect)));
     if (outer) t_in_present = false;
