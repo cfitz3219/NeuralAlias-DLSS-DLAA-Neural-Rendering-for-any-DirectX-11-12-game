@@ -1,5 +1,7 @@
 # NeuralAlias: DLSS, DLAA & Neural Rendering for any DirectX 11/12 game
 
+![NeuralAlias kestrel logo](assets/branding/NeuralAlias-GitHub-640x320.png)
+
 **Next-generation graphics for games that never got them.**
 
 NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Rendering** and **Frame Generation** to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, motion gets smoother, and the whole picture comes alive. A sleek in-game menu lets you tune it all live while you play.
