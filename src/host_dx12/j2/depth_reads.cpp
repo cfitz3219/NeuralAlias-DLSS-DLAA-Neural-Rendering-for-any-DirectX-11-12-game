@@ -56,6 +56,11 @@ constexpr uint32_t kReadable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D1
 // before its next draw or dispatch (when the game has bound everything a host draw must hand back).
 struct Pending { ID3D12GraphicsCommandList* list = nullptr; uint64_t recording = 0; uint32_t state = 0, tries = 0; bool all_planes = false; };
 thread_local Pending t_pending;
+// VARIANT: referee/depth-reading-screen-pass: this thread's recording and the state its last readable barrier left
+// the depth in, so a draw the Referee lets read the game's own depth can be given it (and the twin made current after).
+struct Readable { ID3D12GraphicsCommandList* list = nullptr; uint64_t recording = 0; uint32_t state = 0; bool all_planes = false; };
+thread_local Readable t_readable;
+std::atomic<uint64_t> g_real_given{0}, g_real_unknown{0};
 void drop_pending() { t_pending = {}; na::observe::SetDepthReadPending(nullptr); }
 
 void keep(Entry& e, RecordingLease lease) { std::lock_guard<std::mutex> lock(e.m); e.filled[e.next++ % 8] = std::move(lease); }
@@ -95,6 +100,7 @@ void on_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t
     if (!e || e->depth.Get() != depth || g_stop.load(std::memory_order_acquire)) return;
     if (!(after & kReadable) || (before & kReadable)) return; // not readable now, or it already was (nothing was written in between)
     // From here the twin MUST be brought up to date on this recording, at this point: the game's reads follow.
+    t_readable = {list, na::observe::ListRecording(list), after, all_planes};
     auto lease = na::nr::native::RetainRecording(list, e);
     if (!lease) { stop("the recording's lifetime is not known"); return; }
     na::observe::SceneRaster raster;
@@ -135,6 +141,29 @@ void on_before_draw(ID3D12GraphicsCommandList* list)
     if (!draw(e, list, raster, p.state, p.all_planes)) return;
     g_upgraded.fetch_add(1, std::memory_order_relaxed);
     keep(*e, std::move(lease));
+}
+// VARIANT: referee/depth-reading-screen-pass (core/screen_depth_reader.hpp): right before a draw the Referee lets read
+// the game's own depth, the twin takes a plain copy of it; the corrected twin is drawn again before the next draw
+// (the pending mark), so every other reader keeps the jitter-removed depth.
+void on_real_read(ID3D12GraphicsCommandList* list)
+{
+    const auto e = current();
+    if (!e || !e->redirected || g_stop.load(std::memory_order_acquire)) return; // the game reads its own depth already
+    const Readable r = t_readable;
+    if (r.list != list || !r.recording || na::observe::ListRecording(list) != r.recording || !na::observe::ListHostCopyAllowed(list)) {
+        g_real_unknown.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    auto lease = na::nr::native::RetainRecording(list, e);
+    if (!lease) { g_real_unknown.fetch_add(1, std::memory_order_relaxed); return; }
+    {
+        const Unpredicated unpredicated(list);
+        e->pass->RecordCopy(list, static_cast<D3D12_RESOURCE_STATES>(r.state), r.all_planes);
+    }
+    keep(*e, std::move(lease));
+    g_real_given.fetch_add(1, std::memory_order_relaxed);
+    t_pending = {list, r.recording, r.state, 0, r.all_planes};
+    na::observe::SetDepthReadPending(list);
 }
 // Hands the game's views back to its own depth and parks the twin.
 void retire(State& s)
@@ -199,6 +228,7 @@ void Tick(ID3D12CommandQueue* queue, uint64_t scene_depth, bool want, referee::T
         set_current(e);
         na::observe::SetDepthReadableListener(&on_barrier);
         na::observe::SetDepthPendingListener(&on_before_draw);
+        na::observe::SetDepthRealReadListener(&on_real_read);
         // Step 1: the twin is brought up to date at the game's barriers, but no view names it yet (twin = null).
         na::observe::SetDepthReadTwin(depth.Get(), nullptr);
         return;
@@ -236,19 +266,25 @@ int Format(char* out, size_t n)
     State& s = S();
     std::lock_guard<std::mutex> lock(s.m);
     const auto o = na::observe::GetDepthReadStats();
+    uint64_t side_readers = 0, side_copy_backs = 0, side_real = 0, side_on_sample = 0;
+    na::observe::DepthReaderPassStats(side_readers, side_copy_backs, side_real, side_on_sample);
     UINT64 w = 0; UINT h = 0; UINT format = 0;
     if (s.live) { const auto d = s.live->depth->GetDesc(); w = d.Width; h = d.Height; format = d.Format; }
     const char* state = s.latched ? "stopped" : !s.live ? (s.refused.empty() ? "off" : "refused") : s.live->redirected ? "on" : "filling";
     return std::snprintf(out, n,
         "depth_reads variant=depth-reads/twin api=dx12 state=%s depth=%llux%u format=%u corrected=%llu copied=%llu upgraded=%llu predication_lifted=%llu "
         "views_created=%llu views_rewritten=%llu views_left=%llu views_raced=%llu readable_barriers=%llu no_sample=%llu "
-        "not_restorable=%llu why=\"%s\"",
+        "not_restorable=%llu depth_reader_passes{readers=%llu copy_backs=%llu given_real_depth=%llu real_depth_copies=%llu "
+        "real_depth_unknown_state=%llu moved_onto_sample=%llu} why=\"%s\"",
         state, static_cast<unsigned long long>(w), h, format, static_cast<unsigned long long>(g_corrected.load()),
         static_cast<unsigned long long>(g_copied.load()), static_cast<unsigned long long>(g_upgraded.load()),
         static_cast<unsigned long long>(g_unpredicated.load()),
         static_cast<unsigned long long>(o.created), static_cast<unsigned long long>(o.swept), static_cast<unsigned long long>(o.unknown_view),
         static_cast<unsigned long long>(o.raced), static_cast<unsigned long long>(o.readable),
         static_cast<unsigned long long>(g_no_sample.load()), static_cast<unsigned long long>(g_not_restorable.load()),
+        static_cast<unsigned long long>(side_readers), static_cast<unsigned long long>(side_copy_backs),
+        static_cast<unsigned long long>(side_real), static_cast<unsigned long long>(g_real_given.load()),
+        static_cast<unsigned long long>(g_real_unknown.load()), static_cast<unsigned long long>(side_on_sample),
         s.latched ? g_stop_why.load(std::memory_order_acquire) : s.refused.c_str());
 }
 void Shutdown()
@@ -258,6 +294,7 @@ void Shutdown()
     retire(s);
     na::observe::SetDepthReadableListener(nullptr);
     na::observe::SetDepthPendingListener(nullptr);
+    na::observe::SetDepthRealReadListener(nullptr);
     s.parked.clear(); s.refused.clear(); s.refused_id = 0; s.latched = false;
     g_stop.store(false, std::memory_order_release);
 }

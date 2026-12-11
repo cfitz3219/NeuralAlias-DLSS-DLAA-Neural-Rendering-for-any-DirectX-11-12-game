@@ -3,6 +3,7 @@
 // kept only when the share drops with no new black, put back otherwise, and full-screen passes are tried last.
 // Shares from Cort's 0f63301 Hearts of Iron IV run: quiet stretches 0.01-0.3 %, noisy ones 1-2.8 %.
 #include "test_support.hpp"
+#include <string>
 #include "core/referee_coverage.hpp"
 using namespace na::referee;
 namespace {
@@ -78,6 +79,29 @@ int main()
             t.Observe(high, 25000);
             t.Observe(high, 30000);
             CHECK(t.TrialClass() == int(LeftClass::FullScreen));
+        }},
+        {"a depth-reading screen pass: real depth first, then on the sample, then full-screen passes; each kept or put back", [] {
+            // Cort's WWII run of 8d6892a: no ordinary class left, the far colour painted by a pass that reads the scene depth
+            // onto a side picture (core/screen_depth_reader.hpp).
+            CoverageTrial t;
+            const auto high = W(.10f, {{LeftClass::OtherTarget, 30}, {LeftClass::FullScreen, 2},
+                                       {LeftClass::DepthReaderRealDepth, 1}, {LeftClass::DepthReaderOnSample, 1}});
+            t.Observe(high, 0); t.Observe(high, 5000);
+            CHECK(t.TrialClass() == int(LeftClass::OtherTarget));
+            t.Observe(high, 10000); t.Observe(high, 15000); t.Observe(high, 20000);   // changes nothing: put back
+            t.Observe(high, 25000); t.Observe(high, 30000);
+            CHECK(t.TrialClass() == int(LeftClass::DepthReaderRealDepth));
+            CHECK(std::string(LeftClassName(unsigned(LeftClass::DepthReaderRealDepth))) == "depth_reader_real_depth");
+            t.Observe(high, 35000); t.Observe(high, 40000); t.Observe(high, 45000);   // changes nothing: put back
+            CHECK(t.VerdictOf(unsigned(LeftClass::DepthReaderRealDepth)) == CoverageTrial::Verdict::Still);
+            t.Observe(high, 50000); t.Observe(high, 55000);
+            CHECK(t.TrialClass() == int(LeftClass::DepthReaderOnSample));
+            t.Observe(W(.03f, {}), 60000);                                             // settle
+            t.Observe(W(.02f, {}), 65000);
+            CHECK(t.Observe(W(.02f, {}), 70000));                                       // share 10 % -> 2 %: kept
+            CHECK(t.VerdictOf(unsigned(LeftClass::DepthReaderOnSample)) == CoverageTrial::Verdict::Move && t.LastKept());
+            CHECK(t.MoveMask() == (1u << unsigned(LeftClass::DepthReaderOnSample)));
+            std::printf("    %s\n", t.Why());
         }},
         {"a put-back class is tried again after five minutes", [] {
             CoverageTrial t;
