@@ -403,6 +403,42 @@ int main()
                 CHECK(engine * 100 < all);
             }
         }},
+        {"where the check is undecided, a thing moving 1.5 px by itself is not given the screen's motion", [] {
+            // VARIANT motion/engine-answer-where-undecided, second WWII measurement (2026-12-10): the engine had to beat the
+            // screen's motion shifted up to a pixel (e_snap), a vector never handed on. At 1.5 px from the screen that shift
+            // almost reaches the true motion, so the screen's exact "still" was handed on. Now the engine competes with the
+            // exact screen motion (e_with).
+            const auto square = [](float x, float y) { return 0.5f + 0.45f * std::sin(x * 0.9f) * std::sin(y * 0.8f + 0.5f); };
+            const auto world = [=](float shift) {
+                return [=](float x, float y) {
+                    const float sx = x - shift;
+                    return sx >= 50 && sx < 110 && y >= 30 && y < 90 ? square(sx, y) : Ground(x, y, false);
+                };
+            };
+            Pair pair = MakePair(world(0), world(1.5f), true);
+            for (int y = 0; y < kH; ++y)
+                for (int x = 0; x < kW; ++x) {
+                    float& v = pair.previous[size_t(y) * kW + x];
+                    v = Q8(v + kGrain * (Hash(x + 501, y + 77) - 0.5f));
+                }
+            const Image cur{pair.current.data(), kW, kH}, prev{pair.previous.data(), kW, kH};
+            int inside = 0, measured = 0, screen = 0, engine = 0;
+            double mean = 0;
+            for (int y = 38; y < 84; ++y)
+                for (int x = 60; x < 104; ++x) {
+                    const Result r = MeasurePixel(cur, prev, float(x) + 0.5f - pair.jitter[0], float(y) + 0.5f - pair.jitter[1], true, -1.6f, 0, {}, true,
+                                                  0, 0);
+                    ++inside;
+                    if (r.valid == kMeasured) ++measured;
+                    else if (r.why == kScreen) ++screen;
+                    else if (r.why == kUnconfirmed) { ++engine; mean += r.x; }
+                }
+            if (engine) mean /= engine;
+            std::printf("  grainy square 1.5 px, search -1.6: measured %d screen %d engine %d of %d, engine mean %+.3f\n", measured, screen, engine,
+                        inside, mean);
+            CHECK(screen * 4 < inside); // the screen's "still", 1.5 px wrong, is no longer the usual answer
+            if (engine) NEAR(mean, -1.5, 0.2);
+        }},
         {"a still light smaller than a pixel gets no motion of its own, and a real mover keeps its", [] {
             // A dark sky with lights smaller than a pixel; with `wire` >= 0, a thin wire of that slope;
             // with `movers`, a textured square and a narrow textured bar that slide over it.

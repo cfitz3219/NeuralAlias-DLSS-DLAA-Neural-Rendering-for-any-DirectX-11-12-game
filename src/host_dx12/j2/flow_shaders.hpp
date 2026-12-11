@@ -1020,11 +1020,13 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             } else if (have_screen) {
                 v = hyp; valid = kTotalApproximate; why = by_region ? 3 : 2;
                 // Undecided: the engine's refined vector answers when it lies outside the sampling snap's range around
-                // the screen's (or the region's) motion, explains the picture clearly better than that motion does
-                // anywhere inside the range, and still explains it within the slack (total_motion.hpp
+                // the screen's (or the region's) motion, explains the picture clearly better than that motion exactly as it
+                // is handed on (e_with, not the shifted e_snap) and less than the shifted one, did not stop at its refinement's
+                // edge, and still explains it within the slack (total_motion.hpp
                 // EngineAnswersUndecided). 5: the engine's vector, not confirmed.
                 if (undecided_engine != 0u && e_eng >= 0.0 && any(abs(eng - hyp) > kTotalBound) &&
-                    e_eng <= kTotalStillRatio * e_snap && e_eng <= kTotalUndecidedSlack * limit) { v = eng; why = 5; }
+                    !any(abs(eng - raw) >= kTotalBound - 1e-4) && e_eng <= kTotalStillRatio * e_with && e_eng < e_snap &&
+                    e_eng <= kTotalUndecidedSlack * limit) { v = eng; why = 5; }
             }
             else if (withheld) why = 6;
         }

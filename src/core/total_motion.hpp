@@ -233,6 +233,7 @@ inline void Refine(const Image& prev, const Window& w, float px, float py, float
 struct EngineAnswer {
     bool tried = false;
     float x = 0, y = 0, e = 0;
+    bool at_edge = false; // the refinement stopped at the edge of its range: it was still going, the picture's match lies further
 };
 
 inline bool BestVector(const Image& cur, const Image& prev, float px, float py, bool raw_on, float raw_x, float raw_y, float hx,
@@ -254,7 +255,7 @@ inline bool BestVector(const Image& cur, const Image& prev, float px, float py, 
         float rx, ry, er, er0;
         Refine(prev, w, px, py, raw_x, raw_y, p, rx, ry, er, er0, match_light);
         if (er <= ez) { bx = rx; by = ry; eb = er; }
-        if (engine) *engine = {true, rx, ry, er};
+        if (engine) *engine = {true, rx, ry, er, std::fabs(rx - raw_x) >= p.bound - 1e-4f || std::fabs(ry - raw_y) >= p.bound - 1e-4f};
     }
     // Explaining the picture: a small error in itself, and small beside the window's own contrast
     // (in a low-contrast window every position leaves a small error).
@@ -300,16 +301,24 @@ inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py,
 // already within a pixel of the truth (foliage, outlines, soldiers: true median 1.75 px, handed on 0.28).
 // Now the two compete on the same picture test: the engine's refined vector answers when it lies outside the
 // sampling snap's range around the screen's motion (inside it the pictures cannot tell motion from sampling,
-// the Sniper Elite rule above), explains the picture clearly better than the screen's motion does anywhere
-// inside that range (still_ratio, the same margin a measured own vector needs), and still explains it within
+// the Sniper Elite rule above), explains the picture clearly better than the screen's motion EXACTLY as it is
+// handed on (still_ratio, the same margin a measured own vector needs), and still explains it within
 // `undecided_slack` times `limit` (a vector that explains nothing is not an answer). The screen's motion
 // stays the answer everywhere else, so no place is given a vector that fits the pictures worse than before.
 // A flat window is not touched: nothing is refined there, and a wrong vector there barely shows.
-inline bool EngineAnswersUndecided(const EngineAnswer& engine, float hx, float hy, float limit, float e_snap, const Params& p)
+// 2026-12-10 (second measurement, same WWII frames): the margin was first taken against `e_snap`, the error of the
+// screen's motion shifted up to a pixel to its best match. That shifted vector is never handed on; the exact
+// screen motion is. Where a place moves by itself about 1.5 px from the screen, the shift almost reaches it, so
+// the screen "won" with a vector it does not deliver (1,360 of 2,216 undecided misses; NVIDIA within 1 px of
+// the truth at 946). The engine now competes with what is actually handed on: `e_with` (by the same margin), and
+// must still leave less error than the shifted screen motion `e_snap`, so sampling alone never hands it on. A
+// refinement that stopped at the edge of its range was still moving (the picture's match lies further, often
+// back toward the screen's motion) and is no answer.
+inline bool EngineAnswersUndecided(const EngineAnswer& engine, float hx, float hy, float limit, float e_with, float e_snap, const Params& p)
 {
     if (!p.engine_where_undecided || !engine.tried) return false;
     const bool outside = std::fabs(engine.x - hx) > p.bound || std::fabs(engine.y - hy) > p.bound;
-    return outside && engine.e <= p.still_ratio * e_snap && engine.e <= p.undecided_slack * limit;
+    return outside && !engine.at_edge && engine.e <= p.still_ratio * e_with && engine.e < e_snap && engine.e <= p.undecided_slack * limit;
 }
 
 // One pixel, at most 33 + 2 * 27 samples. (px, py): its position in the stabilised pictures (raster pixel centre minus the
@@ -333,7 +342,7 @@ inline Result MeasurePixel(const Image& cur, const Image& prev, float px, float 
             r.y = hy;
             r.valid = kApproximate;
             r.why = by_region ? kRegion : kScreen;
-            if (EngineAnswersUndecided(engine, hx, hy, limit, e_snap, p)) {
+            if (EngineAnswersUndecided(engine, hx, hy, limit, e_with, e_snap, p)) {
                 r.x = engine.x;
                 r.y = engine.y;
                 r.why = kUnconfirmed;
