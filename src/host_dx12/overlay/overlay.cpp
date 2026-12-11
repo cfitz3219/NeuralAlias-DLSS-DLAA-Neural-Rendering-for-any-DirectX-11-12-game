@@ -2198,7 +2198,8 @@ void write_menu_progress(HANDLE log)
         (unsigned long long)cf.sum[4],(unsigned long long)cf.sum[5],(unsigned long long)cf.sum[6]);
     if(cfn>0)WriteFile(log,cfline,(std::min)(DWORD(cfn),DWORD(sizeof(cfline)-1)),&cfw,nullptr);
     // Measured total motion (no camera; compute_flow.hpp Frame::total). Pixel counts are sums over
-    // every completed pair, by the measure program's code; no_pair by Ticket::no_pair's code.
+    // every completed pair, by the measure program's code; no_pair by Ticket::no_pair's code. approximate_unconfirmed (code 5):
+    // since 2026-12-10 the engine's refined vector where the picture check was undecided (motion/engine-answer-where-undecided).
     {char line[700];const int n=snprintf(line,sizeof line,"j2measured mode=%d pictures=%llu pairs=%llu completed_pairs=%llu pixels{moving=%llu still=%llu follows_screen=%llu approximate_unconfirmed=%llu approximate_from_outside=%llu not_known=%llu} "
         "scene_cuts=%llu last_cut_frame=%llu resets_asked=%llu no_pair{reset_asked=%llu no_picture=%llu not_frame_before=%llu other_scene=%llu colour_convention=%llu raster_kind=%llu not_submitted=%llu} last_ms=%.3f\r\n",
         cf.total_mode?1:0,(unsigned long long)cf.total_frames,(unsigned long long)cf.total_pairs,(unsigned long long)cf.total_sum_pairs,

@@ -3492,6 +3492,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         expect(SUCCEEDED(g.device->CreateRasterizerState(&rd, &g.hud_scissor)), "HUD panel state");
         na::native11::SetJitterRoute(na::native11::JitterRoute::Viewport);
         auto& st = na::settings::Get();
+        if (GetEnvironmentVariableW(L"NA_TEST_NVIDIA_FLOW_OFF", nullptr, 0)) na::j2::flow::SetEnabled(false); // which engine measured the motion
+        if (GetEnvironmentVariableW(L"NA_TEST_NVIDIA_CANDIDATES_OFF", nullptr, 0)) na::j2::compute_flow::SetFrameCandidatesForNvidia(false); // NVIDIA's grid as it came
         st.fg_mode.store(0); st.fg_multiplier.store(2); st.fg_enabled.store(GetEnvironmentVariableW(L"NA_TEST_FG_OFF", nullptr, 0) ? 0u : 1u); // x2, as the menu sets it
         if (GetEnvironmentVariableW(L"NA_TEST_DLAA_HASH", nullptr, 0)) {
             // DLAA alone (x2 Off): a fixed run, then a hash of the scene picture after DLAA's write-back.
@@ -3875,10 +3877,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                 }
                 const auto ls = na::present::GetLiveStats();
                 std::printf("  names (%s, pan %.1f px a frame): %d measured, mean error %.2f px, worst %.2f px (row over the moving unit: %d, worst %.2f px); "
-                            "hud_move frames %llu, pictures %llu, tiles moving %llu fixed %llu, mean shift %.2f px, pasted T2 pair=%llu reset=%llu motion=%llu off=%llu size=%llu\n",
+                            "hud_move frames %llu, pictures %llu, tiles moving %llu fixed %llu, mean shift %.2f px, scene motion under the names %.2f,%.2f px (true %.1f,0; over 64 px on %llu pixels, the rest %.2f,%.2f, largest %.0f), pasted T2 pair=%llu reset=%llu motion=%llu off=%llu size=%llu\n",
                             names_t2 ? "hudpaste/screen-fixed, before" : "hudpaste/moves-with-scene, after", g.pan, n, n ? sum / n : 0.f, worst, n_unit, worst_unit,
                             static_cast<unsigned long long>(ls.move_frames), static_cast<unsigned long long>(ls.move_pictures),
-                            static_cast<unsigned long long>(ls.move_tiles_moving), static_cast<unsigned long long>(ls.move_tiles_fixed), ls.move_shift_px,
+                            static_cast<unsigned long long>(ls.move_tiles_moving), static_cast<unsigned long long>(ls.move_tiles_fixed), ls.move_shift_px, ls.move_scene_vx, ls.move_scene_vy, g.pan, static_cast<unsigned long long>(ls.move_scene_wild), ls.move_scene_tame_vx, ls.move_scene_tame_vy, ls.move_scene_largest,
                             static_cast<unsigned long long>(ls.move_fb_pair), static_cast<unsigned long long>(ls.move_fb_reset),
                             static_cast<unsigned long long>(ls.move_fb_motion), static_cast<unsigned long long>(ls.move_fb_off),
                             static_cast<unsigned long long>(ls.move_fb_size));

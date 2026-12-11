@@ -41,6 +41,18 @@
 //                   scaled to it. Left out: the arbiter's default. 64 is what the program used until 2026-12-09.
 //   --mode total    the program's no-camera path: total motion measured on the two pictures, with
 //                   the screen's own motion fitted where they cannot measure. --loosen is not read there.
+//   --undecided-engine on|off  (--mode total) where the picture check is undecided, may the engine's refined vector
+//                   answer instead of the screen's motion (VARIANT motion/engine-answer-where-undecided)? Left out:
+//                   on, as the live build. off: the rule before 2026-12-10, for a before/after on the same capture.
+//   --neighbour-motion on|off  (--mode total) may undecided places borrow their neighbourhood's measured motion, as far
+//                   as the engine's vector supports it (VARIANT motion/neighbour-motion, Astra's formula)? Left out: on,
+//                   as the live build. off: the field before 2026-12-11.
+//   --two-grid on|off  (--mode total, with --neighbour-motion on) Astra's revised maths: an 8-pixel grid and the
+//                   neighbouring anchors compete (VARIANT motion/neighbour-two-grid). Left out: off, as the live build.
+//   --withheld-recovery on|off  (--mode total, with --neighbour-motion on) may a withheld place take the engine's
+//                   vector when the pictures confirm it (VARIANT motion/withheld-engine-recovery)? Left out: on.
+//   --input-prefilter on|off  (--mode total, game) are the motion images a half-pixel four-sample average at twice the
+//                   intensity (VARIANT motion/flow-input-prefilter)? Left out: off (today's images), as the live build.
 //
 // Out: NNNNN-motion.raw (two 32-bit floats a pixel, tight rows, pixels, previous minus current: the
 // replay tool's --motion-dir format) and NNNNN-prov.raw (one byte a pixel, the arbiter's provenance:
@@ -263,7 +275,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
     return 2;
 }
 } // namespace
@@ -280,6 +292,11 @@ int main(int argc, char** argv)
     na::fold::Block sample_block{};
     std::string compare_dir;
     bool nvidia = false;
+    bool undecided_engine = true; // VARIANT motion/engine-answer-where-undecided, as the live build
+    bool neighbour_motion = true; // VARIANT motion/neighbour-motion, as the live build
+    bool two_grid = false; // VARIANT motion/neighbour-two-grid, as the live build
+    bool withheld_recovery = true; // VARIANT motion/withheld-engine-recovery, as the live build
+    bool input_prefilter = false; // VARIANT motion/flow-input-prefilter, as the live build
     for (int i = 3; i < argc; ++i) {
         const std::string a = argv[i];
         const char* value = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -302,8 +319,43 @@ int main(int argc, char** argv)
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--residual-max" && value) { residual_max = static_cast<float>(std::strtod(value, nullptr)); ++i; }
+        else if (a == "--undecided-engine" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            undecided_engine = on == "on";
+            ++i;
+        }
+        else if (a == "--neighbour-motion" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            neighbour_motion = on == "on";
+            ++i;
+        }
+        else if (a == "--two-grid" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            two_grid = on == "on";
+            ++i;
+        }
+        else if (a == "--withheld-recovery" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            withheld_recovery = on == "on";
+            ++i;
+        }
+        else if (a == "--input-prefilter" && value) {
+            const std::string on(value);
+            if (on != "on" && on != "off") return Usage();
+            input_prefilter = on == "on";
+            ++i;
+        }
         else return Usage();
     }
+    na::j2::compute_flow::SetEngineAnswerWhereUndecided(undecided_engine);
+    na::j2::compute_flow::SetNeighbourMotion(neighbour_motion);
+    na::j2::compute_flow::SetFlowInputPrefilter(input_prefilter);
+    na::j2::compute_flow::SetNeighbourTwoGrid(two_grid);
+    na::j2::compute_flow::SetWithheldEngineRecovery(withheld_recovery);
     const bool total = mode == "total", camera = mode == "camera", game = mode == "game";
     if (!total && !camera && !game && mode != "none") return Usage();
     if (nvidia && !total && !game) return Usage();
@@ -312,7 +364,8 @@ int main(int argc, char** argv)
     if (sampled && ((!total && !game) || input_block.x != 1 || input_block.y != 1)) return Usage();
     CreateDirectoryA(out_dir.c_str(), nullptr);
     fopen_s(&g_log, (out_dir + "\\flow.log").c_str(), "wb");
-    Log("flow_motion_dump: folder=%s mode=%s loosen=%u", folder.c_str(), mode.c_str(), loosen);
+    Log("flow_motion_dump: folder=%s mode=%s loosen=%u undecided_engine=%s neighbour_motion=%s two_grid=%s withheld_recovery=%s input_prefilter=%s", folder.c_str(), mode.c_str(), loosen,
+        undecided_engine ? "on" : "off", neighbour_motion ? "on" : "off", two_grid ? "on" : "off", withheld_recovery ? "on" : "off", input_prefilter ? "on" : "off");
 
     std::vector<uint8_t> bytes;
     if (!ReadBytes(FrameFile(folder, 0, "meta.json"), &bytes)) { Log("FATAL: no 00000-meta.json in %s", folder.c_str()); return 1; }
@@ -628,6 +681,8 @@ int main(int argc, char** argv)
     const cf::Stats st = cf::GetStats();
     cf::DescribeStats(st, text, sizeof text);
     Log("flow counters: %s", text);
+    Log("neighbour motion: ran on %llu pairs, moved %llu pixels in all (%llu on the last pair)", static_cast<unsigned long long>(st.neighbour_pairs),
+        static_cast<unsigned long long>(st.neighbour_moved), static_cast<unsigned long long>(st.neighbour_last_moved));
     if (!stage_ms.empty()) {
         std::sort(stage_ms.begin(), stage_ms.end());
         double mean = 0;

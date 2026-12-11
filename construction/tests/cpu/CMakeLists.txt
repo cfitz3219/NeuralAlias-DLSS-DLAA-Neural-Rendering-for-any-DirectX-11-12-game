@@ -58,6 +58,7 @@ na_add_cpu_test(universal_heuristics)
 na_add_cpu_test(scene_pick)
 na_add_cpu_test(camera_fit_basis)
 na_add_cpu_test(total_motion "${NA_CPU_ROOT}/src/core/motion_arbiter.cpp")
+na_add_cpu_test(neighbour_motion)
 na_add_cpu_test(depth_direction)
 # R3: can AMD's pyramid search follow the flow fixtures' pictures (CPU model of the pinned shaders)?
 na_add_cpu_test(flow_fixture_pictures)

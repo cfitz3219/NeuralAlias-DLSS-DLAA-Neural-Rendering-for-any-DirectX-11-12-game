@@ -18,7 +18,9 @@
 //    SCREEN'S OWN MOTION (core/screen_motion.hpp: one camera movement fitted to the places that can
 //    be measured), with validity kApproximate. The search's raw vector is never handed on: on a real
 //    frame most pixels are in this case, and that vector changes with every jitter sample (Cort's
-//    Sniper Elite Resistance run, 2026-11-17: a still scene shimmered). With no screen motion to
+//    Sniper Elite Resistance run, 2026-11-17: a still scene shimmered). The one exception, since
+//    2026-12-10, is a textured place where the engine's REFINED vector beats the screen's motion on the
+//    picture test by a clear margin, more than a pixel away from it (motion/engine-answer-where-undecided). With no screen motion to
 //    follow, nothing is known: vector 0, validity 0, and that zero must not be read as "still".
 //  - With a screen motion, IT is the hypothesis "nothing moved by itself" in place of exact
 //    stillness: a pixel is measured as moving with the screen unless its own vector explains the
@@ -83,6 +85,9 @@ struct Params {
     int steps = 2;             // refinement steps
     bool snap = true;          // with a screen motion: an own vector must leave the sampling snap's range (false: the rule before)
     bool lone = true;          // the window's contrast without the one sample that carries most of it (false: the rule before)
+    // VARIANT: motion/engine-answer-where-undecided (false: the rule before, the screen's motion always answers there)
+    bool engine_where_undecided = true;
+    float undecided_slack = 3.0f; // there, the engine's refined vector may leave at most this many times `limit`
 };
 
 constexpr float kMeasured = 1.0f;    // validity: the two pictures confirm the vector (moving or still)
@@ -91,8 +96,12 @@ constexpr int kSpacing = 2;          // pixels between the window's 3x3 samples 
 
 // The measure counters' codes (compute_flow.hpp Stats::total_sum).
 // kStill: measured, and moving with the screen (exactly still when there is no screen motion).
-// kScreen: not measurable, follows the screen's motion. kOutside and kUnconfirmed (the search's raw
-// vector handed on) are no longer produced; their slots stay so old logs keep their meaning.
+// kScreen: not measurable, follows the screen's motion. kOutside (the search's raw vector handed on)
+// is no longer produced; its slot stays so old logs keep their meaning.
+// kUnconfirmed: not confirmed, but the engine's own vector, refined on the pictures, explains them
+// clearly better than the screen's (or the region's) motion does anywhere within a pixel of it, so the
+// engine answers instead (VARIANT motion/engine-answer-where-undecided, below). Until 2026-12-10 this
+// slot meant the raw vector handed on unchecked, which no build has produced since 2026-11-17.
 // kRegion: not measurable, follows its own region's measured motion, because the picture's parts do not
 // agree on one movement there (screen_motion.hpp Given). kWithheld: not measurable and told nothing for
 // the same reason, no region speaking for it (the sky above layers that scroll by themselves).
@@ -219,13 +228,22 @@ inline void Refine(const Image& prev, const Window& w, float px, float py, float
 // search vector. False: the pictures cannot measure here (flat, or neither explains them).
 // `e_with`: the error the hypothesis leaves exactly; `limit`: what counts as explaining the picture;
 // `e_snap`: the least error the hypothesis leaves within its refinement's bound (the sampling snap's range).
+// The search's (the engine's) vector after its refinement, when it was refined (a textured window and a vector
+// other than the hypothesis): what `MeasurePixel` weighs where the picture check is undecided.
+struct EngineAnswer {
+    bool tried = false;
+    float x = 0, y = 0, e = 0;
+    bool at_edge = false; // the refinement stopped at the edge of its range: it was still going, the picture's match lies further
+};
+
 inline bool BestVector(const Image& cur, const Image& prev, float px, float py, bool raw_on, float raw_x, float raw_y, float hx,
                        float hy, const Params& p, float& bx, float& by, float& eb, float& e_with, float& limit, float& e_snap,
-                       bool match_light = false)
+                       bool match_light = false, EngineAnswer* engine = nullptr)
 {
     bx = hx;
     by = hy;
     eb = e_with = limit = e_snap = 0;
+    if (engine) *engine = {};
     const Window w = WindowAt(cur, px, py, p.lone, match_light);
     if (w.contrast < p.texture_min || (match_light && w.a11 + w.a22 < p.damp)) return false;
     float zx, zy, ez;
@@ -237,6 +255,7 @@ inline bool BestVector(const Image& cur, const Image& prev, float px, float py, 
         float rx, ry, er, er0;
         Refine(prev, w, px, py, raw_x, raw_y, p, rx, ry, er, er0, match_light);
         if (er <= ez) { bx = rx; by = ry; eb = er; }
+        if (engine) *engine = {true, rx, ry, er, std::fabs(rx - raw_x) >= p.bound - 1e-4f || std::fabs(ry - raw_y) >= p.bound - 1e-4f};
     }
     // Explaining the picture: a small error in itself, and small beside the window's own contrast
     // (in a low-contrast window every position leaves a small error).
@@ -274,6 +293,34 @@ inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py,
                       vx, vy, eb, e_with, limit, e_snap, true);
 }
 
+// VARIANT: motion/engine-answer-where-undecided (2026-12-10). Where the picture check is undecided (the window
+// is textured, but neither the screen's motion nor the engine's vector explains it within `limit`), the place
+// used to follow the screen's motion whatever the engine said. Sol's measurement on Cort's WWII run of build
+// 5a0487c (camera dropped, measured motion only): of 3,129 tracked places more than a pixel wrong, 2,583 had
+// been given the screen's (or the region's) motion there, and at 1,675 of those NVIDIA's own vector was
+// already within a pixel of the truth (foliage, outlines, soldiers: true median 1.75 px, handed on 0.28).
+// Now the two compete on the same picture test: the engine's refined vector answers when it lies outside the
+// sampling snap's range around the screen's motion (inside it the pictures cannot tell motion from sampling,
+// the Sniper Elite rule above), explains the picture clearly better than the screen's motion EXACTLY as it is
+// handed on (still_ratio, the same margin a measured own vector needs), and still explains it within
+// `undecided_slack` times `limit` (a vector that explains nothing is not an answer). The screen's motion
+// stays the answer everywhere else, so no place is given a vector that fits the pictures worse than before.
+// A flat window is not touched: nothing is refined there, and a wrong vector there barely shows.
+// 2026-12-10 (second measurement, same WWII frames): the margin was first taken against `e_snap`, the error of the
+// screen's motion shifted up to a pixel to its best match. That shifted vector is never handed on; the exact
+// screen motion is. Where a place moves by itself about 1.5 px from the screen, the shift almost reaches it, so
+// the screen "won" with a vector it does not deliver (1,360 of 2,216 undecided misses; NVIDIA within 1 px of
+// the truth at 946). The engine now competes with what is actually handed on: `e_with` (by the same margin), and
+// must still leave less error than the shifted screen motion `e_snap`, so sampling alone never hands it on. A
+// refinement that stopped at the edge of its range was still moving (the picture's match lies further, often
+// back toward the screen's motion) and is no answer.
+inline bool EngineAnswersUndecided(const EngineAnswer& engine, float hx, float hy, float limit, float e_with, float e_snap, const Params& p)
+{
+    if (!p.engine_where_undecided || !engine.tried) return false;
+    const bool outside = std::fabs(engine.x - hx) > p.bound || std::fabs(engine.y - hy) > p.bound;
+    return outside && !engine.at_edge && engine.e <= p.still_ratio * e_with && engine.e < e_snap && engine.e <= p.undecided_slack * limit;
+}
+
 // One pixel, at most 33 + 2 * 27 samples. (px, py): its position in the stabilised pictures (raster pixel centre minus the
 // frame's jitter). `raw`: the block search's vector there after the depth-aware expansion, and
 // whether that expansion vouches for it. `screen`: the screen's own motion at this pixel
@@ -287,12 +334,19 @@ inline Result MeasurePixel(const Image& cur, const Image& prev, float px, float 
     Result r;
     const float hx = have_screen ? screen_x : 0.0f, hy = have_screen ? screen_y : 0.0f;
     float bx, by, eb, e_with, limit, e_snap;
-    if (!BestVector(cur, prev, px, py, RawOn(cur, px, py, have_raw, raw_x, raw_y), raw_x, raw_y, hx, hy, p, bx, by, eb, e_with, limit, e_snap)) {
-        if (have_screen) { // follows the screen; with none, nothing is known: vector 0, validity 0
+    EngineAnswer engine;
+    if (!BestVector(cur, prev, px, py, RawOn(cur, px, py, have_raw, raw_x, raw_y), raw_x, raw_y, hx, hy, p, bx, by, eb, e_with, limit, e_snap,
+                    false, &engine)) {
+        if (have_screen) { // follows the screen (or the engine, where it explains the picture clearly better); with none, nothing is known
             r.x = hx;
             r.y = hy;
             r.valid = kApproximate;
             r.why = by_region ? kRegion : kScreen;
+            if (EngineAnswersUndecided(engine, hx, hy, limit, e_with, e_snap, p)) {
+                r.x = engine.x;
+                r.y = engine.y;
+                r.why = kUnconfirmed;
+            }
         } else if (withheld) {
             r.why = kWithheld;
         }
