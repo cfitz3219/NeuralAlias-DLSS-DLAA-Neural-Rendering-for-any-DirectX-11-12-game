@@ -4,7 +4,7 @@
 //   - at 50, soft-edge overshoot is limited relative to the local contrast;
 //     single-pixel detail gains contrast and stays nonnegative;
 //   - with the optional grade disabled, flat areas and HDR intensity are preserved;
-//   - the grade favors a supported color accent over the same color in a uniform field.
+//   - a color accent and the same color in a wide field receive the same grade.
 #include "test_support.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/background/work.hpp"
@@ -175,8 +175,8 @@ int main(int argc, char** argv)
                     px[1] = half(.4375f);
                     px[2] = half(.375f);
                     if (x >= 89) px[1] = half(.484375f);
-                    // An accent and a flat swatch use identical RGB. Within the accent
-                    // the near samples agree, while the wider samples see gray.
+                    // Give the same RGB to a compact patch and a flat field. The grade
+                    // should be independent of the larger neighborhood.
                     if (x >= 77 && x <= 87 && y >= 3 && y <= 13 &&
                         !(x >= 81 && x <= 83 && y >= 7 && y <= 9))
                         px[0] = px[1] = px[2] = half(.4375f);
@@ -323,11 +323,11 @@ int main(int argc, char** argv)
             const bool flat_color = (xx == 82 || xx == W - 1) && yy == H - 1;
             const bool accent = xx == 82 && yy == 8;
             if (flat_color || accent) {
-                // These measured swatches are in the 1.7x contrast plateau.
+                // All three swatches have room for the full grade at their luminance.
                 const float base[] = {.5f, xx == 82 ? .4375f : .484375f, .375f};
                 const float luma = .2126f*base[0] + .7152f*base[1] + .0722f*base[2];
-                const float gain = 1.f + weight * .7f;
-                const float chroma = weight * (accent ? 2.79f : .14f);
+                const float gain = 1.f + weight * .12f;
+                const float chroma = weight * .25f;
                 for (int c = 0; c < 3; ++c) {
                     const float expected = (base[c] + (base[c] - luma)*chroma)*gain;
                     CHECK(std::fabs(single(rgba[c]) - expected) < .00055f);
@@ -341,10 +341,10 @@ int main(int argc, char** argv)
         if (grade) {
             const float linear = 2.7113187313f * .25f;
             const float progress = (linear / (1.f + linear) - .075f) / (.44f - .075f);
-            const float midtone = .90f + .80f * progress * progress * (3.f - 2.f * progress);
-            CHECK(std::fabs(result[y * W + 5] - .25f * (1.f + weight * (midtone - 1.f))) < .00055f);
-            CHECK(std::fabs(result[y * W + 70] - .015625f * (1.f - .10f * weight)) < .00003f);
-            CHECK(std::fabs(result[y * W + 60] - (4.f + weight * (4.214137f - 4.f))) < .005f);
+            const float midtone = .12f * progress * progress * (3.f - 2.f * progress);
+            CHECK(std::fabs(result[y * W + 5] - .25f * (1.f + weight * midtone)) < .00055f);
+            CHECK(std::fabs(result[y * W + 70] - .015625f) < .00003f);
+            CHECK(std::fabs(result[y * W + 60] - (4.f + weight * .036709f)) < .005f);
             continue;
         }
         const float contrast = result[y * W + 25] - result[y * W + 18];
