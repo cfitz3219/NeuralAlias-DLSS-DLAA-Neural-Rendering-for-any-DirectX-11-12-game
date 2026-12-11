@@ -838,7 +838,7 @@ void NotePaused(const char* why)
 
 static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const FrameInfo& f)
 {
-    // Route B: fill "nothing known" motion, and give Frame Generation a 1-display-pixel dead zone
+    // Route B: preserve still surfaces and attenuate subpixel noise continuously
     // (motion_prep.hpp). Without typed UAV stores for the motion format, the copy goes as it is.
     g.mvecs = nullptr;
     g.used = {};
@@ -860,9 +860,9 @@ static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const Fr
             g.used.mv_scale_x = g.last_in.mv_scale_x;
             g.used.mv_scale_y = g.last_in.mv_scale_y;
             g.used.frame_id = f.frame_id;
-            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", true, nullptr);
+            milestone("motion prepared for Frame Generation (stationary zeros preserved, continuous subpixel guide)", true, nullptr);
         } else {
-            milestone("motion prepared for Frame Generation (filled, 1-pixel dead zone)", false, "typed UAV stores of the motion format are not supported, or no memory; the motion goes as measured");
+            milestone("motion prepared for Frame Generation (stationary zeros preserved, continuous subpixel guide)", false, "typed UAV stores of the motion format are not supported, or no memory; the motion goes as measured");
         }
     }
 }
@@ -928,6 +928,16 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         return 0;
     }
     g.inputs_fresh = 0;
+    if (!f.picture.Matches(g.last_in.picture) ||
+        (f.picture.source != nr::FrameSource::External && (f.width != g.last_in.out_w || f.height != g.last_in.out_h))) {
+        g.need_reset = 1;
+        g.last_count = 0;
+        g.active.store(0);
+        g.skipped.fetch_add(1);
+        g.missing_inputs.fetch_add(1);
+        set_reason("Frame Generation is waiting for depth and motion from this exact displayed picture.");
+        return 0;
+    }
     if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
         g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
         set_reason("Frame Generation is paused: camera and displayed frame do not match.");

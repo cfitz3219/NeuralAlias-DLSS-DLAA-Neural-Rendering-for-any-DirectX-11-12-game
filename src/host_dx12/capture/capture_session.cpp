@@ -262,6 +262,7 @@ bool MakeDir(const wchar_t* kind, wchar_t* out, size_t out_chars, bool require_n
     out[0] = 0;
     wchar_t* local = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) || !local) return false;
+    const std::wstring overflow = std::wstring(local) + L"\\NeuralAlias\\captures-overflow";
     wchar_t base[MAX_PATH];
     swprintf_s(base, L"%s\\NeuralAlias", local);
     CreateDirectoryW(base, nullptr);
@@ -276,14 +277,30 @@ bool MakeDir(const wchar_t* kind, wchar_t* out, size_t out_chars, bool require_n
         if (measured) R().last_free.store(free_bytes.QuadPart);
         const bool full = measured && retention::DiskTooFull(free_bytes.QuadPart, limits.min_free_bytes);
         if (limits.trigger_builds && !R().running.exchange(true)) std::thread(retention_pass, std::wstring(base), limits, s.started_utc).detach();
+        // A preconfigured secondary folder can be a directory junction on another disk.
+        // It is opt-in and write-only here. Retention continues to manage the original root.
         if (full) {
-            R().refused.fetch_add(1);
-            char k[64];
-            json_escape(kind ? kind : L"capture", k, sizeof k);
-            retention_log("capture_refused kind=%s why=drive_nearly_full free_mb=%llu floor_mb=%llu", k,
-                          static_cast<unsigned long long>(free_bytes.QuadPart >> 20),
-                          static_cast<unsigned long long>(limits.min_free_bytes >> 20));
-            return false;
+            ULARGE_INTEGER alternate{};
+            const DWORD attributes = GetFileAttributesW(overflow.c_str());
+            const bool available = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                                   overflow.size() < MAX_PATH && GetDiskFreeSpaceExW(overflow.c_str(), &alternate, nullptr, nullptr) &&
+                                   !retention::DiskTooFull(alternate.QuadPart, limits.min_free_bytes);
+            if (available) {
+                wcscpy_s(base, overflow.c_str());
+                R().last_free.store(alternate.QuadPart);
+                retention_log("capture_overflow primary_free_mb=%llu secondary_free_mb=%llu floor_mb=%llu",
+                              static_cast<unsigned long long>(free_bytes.QuadPart >> 20),
+                              static_cast<unsigned long long>(alternate.QuadPart >> 20),
+                              static_cast<unsigned long long>(limits.min_free_bytes >> 20));
+            } else {
+                R().refused.fetch_add(1);
+                char k[64];
+                json_escape(kind ? kind : L"capture", k, sizeof k);
+                retention_log("capture_refused kind=%s why=drive_nearly_full free_mb=%llu floor_mb=%llu", k,
+                              static_cast<unsigned long long>(free_bytes.QuadPart >> 20),
+                              static_cast<unsigned long long>(limits.min_free_bytes >> 20));
+                return false;
+            }
         }
     }
     SYSTEMTIME t{};

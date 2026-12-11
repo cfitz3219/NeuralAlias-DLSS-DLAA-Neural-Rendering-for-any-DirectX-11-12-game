@@ -1,13 +1,7 @@
-// Motion handed to Frame Generation on Route B (2026-11-26 offline studies, NA-fg-offline\shimmer2, thin, steady):
-//  1. "Nothing known" vectors (exactly zero: our flow found nothing and no fit covered the pixel) are filled
-//     from the nearest known vectors within 16 render pixels (fast-flick capture: generated-picture error
-//     -2 %). A pixel with no known neighbour stays zero.
-//  2. For Frame Generation only, vectors shorter than one display pixel become exactly zero. With the motion
-//     read in render pixels (MvecScale = mv_scale, exact-motion test: error 1.5 against 10.3), the near-still
-//     bunker lost fine detail to our sub-pixel flow noise (detail 84.9 % -> 75.8 %, the scorer); the dead
-//     zone restores it (84.7 %) and keeps the turn's gain (slow capture 19.72 against 19.71).
-// Two outputs: `filled` (step 1, for the still-area steadying's motion test, which was tuned on unclipped
-// vectors) and `for_fg` (steps 1 and 2).
+// Prepare camera-independent motion for Frame Generation. Preserve measured
+// stationary surfaces and map invalid measurements to zero. The guide used
+// by still-area steadying keeps the full vector. The interpolation guide
+// attenuates subpixel noise continuously in display-pixel units.
 #pragma once
 
 #include <d3d12.h>

@@ -51,6 +51,20 @@ inline FitBasis MakeFitBasis(const double composed_row[16], const double inv_cur
     return b;
 }
 
+// A perspective camera's centre projects to (0,0,z,0). Unprojecting that
+// homogeneous point recovers the eye in the coordinates used by the matrices,
+// including when the game rebases its world every frame.
+inline bool MakePerspectiveFitBasis(const double composed[16], const double inverse[16],
+                                    const double previous[16], FitBasis& out)
+{
+    if (!std::isfinite(inverse[11]) || inverse[11] == 0.0) return false;
+    const double eye[3]{inverse[8] / inverse[11], inverse[9] / inverse[11], inverse[10] / inverse[11]};
+    for (double v : eye) if (!std::isfinite(v)) return false;
+    out = MakeFitBasis(composed, inverse, previous, eye);
+    return true;
+}
+
+
 // True when a row-vector view-projection matrix carries no camera orientation: no entry that
 // mixes x, y and z (roll: [0][1]/[1][0]; yaw: [0][2]; pitch: [1][2]) and nothing feeding w from
 // x or y. A projection alone (SE5 0ce11a8: every captured set, off-diagonals <= 8.4e-11) has

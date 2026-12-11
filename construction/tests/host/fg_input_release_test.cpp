@@ -25,6 +25,14 @@ int Unused(void*) { return 0; } // stands for NVIDIA's entry points: never calle
 
 int main()
 {
+    for (auto source : {na::nr::FrameSource::Dx11, na::nr::FrameSource::Dx12}) {
+        const na::nr::GameFrame picture{source, 41};
+        CHECK(picture.Matches({source, 41}));
+        CHECK(!picture.Matches({source, 40}));
+        CHECK(!picture.Matches({na::nr::FrameSource::External, 41}));
+        const na::nr::GameFrame missing{source, 0};
+        CHECK(!missing.Matches(missing));
+    }
     test::Device d;
     if (!test::CreateDevice(d, false)) return test::SkipNoDevice("fg_input_release_test");
     g_queue = d.queue.Get();

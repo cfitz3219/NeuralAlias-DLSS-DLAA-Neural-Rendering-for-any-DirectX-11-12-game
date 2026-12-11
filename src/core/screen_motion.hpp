@@ -151,7 +151,8 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 //
 // - Past consensus_share of the speaking tiles contradicting it, the fit is not a camera's movement
 //   and is used nowhere. EVERY place that cannot measure is answered by MEASURED MOTION BY REGION or
-//   not at all: its own tile when that speaks for the place's depth, else the nearest of the eight
+//   locally: a measured region takes priority, then a fit verified at this depth by four or more
+//   two-dimensional observations in this tile or by two such neighbours. Regions use the nearest of the eight
 //   around it that does (Consensus::Region), else nothing (vector 0, validity 0). A flat patch inside
 //   a scrolling layer scrolls with its layer; the sky above the layers is told nothing, rather than a
 //   movement nothing in the picture supports. A pixel that can measure keeps its own vector under the
@@ -179,6 +180,24 @@ struct Consensus {
     std::vector<float> rx, ry, lo, hi; // lo..hi: the depths the tile's samples lie at
     std::vector<float> against;        // per speaking tile: Contradiction() below
     std::vector<uint8_t> measured;
+    // Depths of locally verified perspective motion. An empty interval gives no evidence.
+    std::vector<float> fit_lo, fit_hi;
+    bool LocallySupported(float px, float py, float nearness) const
+    {
+        if (fit_lo.empty() || agreed.empty() || !across || !down) return false;
+        const size_t tile = TileAt(px, py);
+        const int tx = int(tile % across), ty = int(tile / across);
+        unsigned witnesses = 0;
+        for (int y = (std::max)(0, ty - 1); y <= (std::min)(int(down) - 1, ty + 1); ++y) {
+            for (int x = (std::max)(0, tx - 1); x <= (std::min)(int(across) - 1, tx + 1); ++x) {
+                const size_t at = size_t(y) * across + size_t(x);
+                if (agreed[at] && nearness >= .9f * fit_lo[at] && nearness <= 1.1f * fit_hi[at]) {
+                    if (at == tile || ++witnesses >= 2) return true;
+                }
+            }
+        }
+        return false;
+    }
     size_t TileAt(float px, float py) const
     {
         const uint32_t tx = (std::min)(uint32_t((std::max)(px, 0.0f) / tile_px), across - 1);
@@ -470,8 +489,21 @@ inline void Regions(const TileGrid& tiles, const Params& p, Consensus& c)
     c = Consensus{};
     c.across = tiles.across; c.down = tiles.down; c.tile_px = tiles.tile_px;
     const size_t n = tiles.weight.size();
+    c.fit_lo.assign(n, 1.0f); c.fit_hi.assign(n, -1.0f);
     c.rx.assign(n, 0.0f); c.ry.assign(n, 0.0f); c.lo.assign(n, 0.0f); c.hi.assign(n, 0.0f); c.against.assign(n, 0.0f); c.measured.assign(n, 0);
     for (size_t t = 0; t < n; ++t) {
+        float lo = 1.0f, hi = -1.0f;
+        size_t inliers = 0;
+        for (const auto& sample : tiles.own[t]) {
+            if (sample.rr > p.robust_px * p.robust_px) continue;
+            ++inliers;
+            lo = (std::min)(lo, sample.nearness);
+            hi = (std::max)(hi, sample.nearness);
+        }
+        if (inliers >= 4 && inliers * 3 >= tiles.own[t].size() * 2) {
+            c.fit_lo[t] = lo;
+            c.fit_hi[t] = hi;
+        }
         if (tiles.un[t] < double(p.region_samples) || tiles.un[t] < double(p.region_share) * tiles.uall[t]) continue;
         const double mx = tiles.ux[t] / tiles.un[t], my = tiles.uy[t] / tiles.un[t];
         const double spread2 = (std::max)(tiles.u2[t] / tiles.un[t] - (mx * mx + my * my), 0.0);
@@ -705,7 +737,7 @@ inline bool Given(const Layers& l, float px, float py, float nearness, uint32_t 
     if (c.Region(px, py, nearness, vx, vy)) { if (by_region) *by_region = true; return true; }
     // The place's region contradicts the fit but does not speak for this depth (something else in the same tile):
     // while the fit is a camera's movement it still answers.
-    if (m && c.one_movement) { Evaluate(*m, px, py, nearness, width, height, vx, vy); return true; }
+    if (m && (c.one_movement || c.LocallySupported(px, py, nearness))) { Evaluate(*m, px, py, nearness, width, height, vx, vy); return true; }
     return false;
 }
 

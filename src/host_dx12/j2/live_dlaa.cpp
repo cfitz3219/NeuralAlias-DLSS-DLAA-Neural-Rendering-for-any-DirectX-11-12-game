@@ -4,6 +4,8 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
+#include "host_dx12/diag/flow_pairs.hpp"
+#include "host_dx12/diag/flow_ladder.hpp"
 #include "host_dx12/diag/replay_auto.hpp"
 #include "host_dx12/gpu/mem_alloc.hpp"
 #include "host_dx12/gpu/services.hpp"
@@ -2452,6 +2454,7 @@ void reason(const char* r)
     }
 }
 uint64_t g_last_fold_frame = ~uint64_t{0};
+std::atomic<uint64_t> g_folded_nvidia_pairs{0}; // level pairs measured by NVIDIA's engine on the small picture
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
@@ -5190,7 +5193,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
     const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
-                                !na::camera_trust::Frame(false);
+                                !na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame);
     const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
@@ -5322,13 +5325,25 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // the DX11 route does it: NVIDIA's engine is given that picture too. With a camera such frames stay
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
+    const bool levels_nvidia = na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    // VARIANT: flow/nvidia-on-the-small-picture
+    // A level drawn in blocks: NVIDIA's engine measures the level's small picture (read from the whole
+    // picture: the fold's own planes are made later, on this list), and its vectors go to the search on
+    // the folded picture below. Until its engine has a pair at this size (the first frames after a change
+    // of mode) the AMD search measures.
+    na::j2::flow::Fold nvidia_fold;
+    if (!levels_nvidia && fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) {
+        const auto nb = na::fold::BlockFor(fold_frame_mode());
+        const auto np = na::fold::Pick(fold_frame_mode());
+        nvidia_fold = {static_cast<uint8_t>(nb.x), static_cast<uint8_t>(nb.y), static_cast<uint8_t>(np.x), static_cast<uint8_t>(np.y)};
+    }
     const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
-        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf); // its set-up runs beside the game, never in this call
-    // VARIANT: flow/nvidia-on-block-shaded-levels
+        na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf, nvidia_fold); // its set-up runs beside the game, never in this call
+    // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), when switched on:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
     // blocks averaged in the engine's encode, and only the kept pixels decided (sampled motion). The search
     // on the folded picture is AMD's and stays for every case NVIDIA's engine cannot run in.
-    const bool nvidia_measures = nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
+    const bool nvidia_measures = levels_nvidia && nvidia_asked && measured && vpj_mode() && na::j2::flow::Usable(w, h, cf);
     if (nvidia_asked) {
         na::j2::flow::Source fs;
         if (fold_frame_mode() != na::fold::Mode::Off && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) { // a folded frame: drawn in blocks
@@ -5349,6 +5364,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fs.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
         fs.jitter_px[1] = static_cast<float>(cam.jitter_px_y);
         fs.slot = g.slot;
+        fs.fold = nvidia_fold;
         *flow_ticket = na::j2::flow::Prepare(g.device.Get(), g.queue.Get(), fs);
     }
     // Layer2 payload lifetime, before any command references it: J2's own list keeps it in its
@@ -5492,6 +5508,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             const auto asked_blk = na::fold::BlockFor(fold_asked);
             na::j2::compute_flow::Prepare(g.device.Get(), g.queue.Get(), na::fold::Folded(rw, asked_blk.x), na::fold::Folded(rh, asked_blk.y));
         }
+        // The asked level's own NVIDIA working set is made beside the game while the picture before it is still
+        // on screen (Cort 2026-12-10: "Two working sets, no hitch"); DLAA's set stays, so neither switch makes
+        // or releases anything on the game's frames.
+        if (fold_asked != na::fold::Mode::Off && measured && g_fold.pass.Ok() && !levels_nvidia && nvidia_asked) {
+            const auto ab = na::fold::BlockFor(fold_asked);
+            const auto ap = na::fold::Pick(fold_asked);
+            na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf,
+                               na::j2::flow::Fold{static_cast<uint8_t>(ab.x), static_cast<uint8_t>(ab.y), static_cast<uint8_t>(ap.x), static_cast<uint8_t>(ap.y)});
+        }
         if (sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures && g_fold.pass.Ok()) {
             const auto& ready_planes = g_fold.pass.PlanesFor(sampled_mode);
             folded_ready = na::j2::compute_flow::Ready(ready_planes.w, ready_planes.h);
@@ -5526,9 +5551,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             in.inv_view_proj_current = to_mat4(composed);
             // M3 (camera_fit_gpu.hpp): basis of the six rigid camera corrections around this composed
             // matrix; compute_flow fits them on the GPU from depth + this pair's flow.
-            fit_basis = na::motion::gpu::MakeFitBasis(
-                composed.data(), cam.inv_view_proj_current_row.data(), cam.view_proj_previous_row.data(), cam.position.data());
-            in.fit_basis = &fit_basis;
+            if (na::motion::gpu::MakePerspectiveFitBasis(composed.data(), cam.inv_view_proj_current_row.data(),
+                                                         cam.view_proj_previous_row.data(), fit_basis))
+                in.fit_basis = &fit_basis;
             na::camera::Matrix id{};
             id[0] = id[5] = id[10] = id[15] = 1.0;
             in.view_proj_previous = to_mat4(id);
@@ -5577,6 +5602,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // Measured with viewport jitter: the sample is the viewports' own, exactly zero when no
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
+            frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
             frame.source_generation=pending.selection_version;
             frame.residual=object_flow;frame.camera_reconstruct=reconstruct && !measured;
             // Draw replay can also consume the fit. Keep it out of a single-variable comparison.
@@ -5608,6 +5634,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);
                 fold_frame.raster_jitter[0] = fold_frame.jitter[0]; fold_frame.raster_jitter[1] = fold_frame.jitter[1];
                 fold_in.jitter_current_px[0] = fold_frame.jitter[0]; fold_in.jitter_current_px[1] = fold_frame.jitter[1];
+                // NVIDIA's vectors of the level's small picture, when its ticket measured this very fold.
+                if (folded_flow && nvidia_fold.On() && nvidia_fold.x == fold_blk.x && nvidia_fold.y == fold_blk.y &&
+                    nvidia_fold.pick_x == fold_pick.x && nvidia_fold.pick_y == fold_pick.y && frame.raster_confirmed &&
+                    flow_ticket && flow_ticket->pair) {
+                    na::j2::flow::GridView nv;
+                    if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) {
+                        fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
+                        g_folded_nvidia_pairs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
                 na::j2::compute_flow::Tier3 fold_tier;
                 auto fold_ticket = na::j2::compute_flow::Record(l,g.queue.Get(),fold_planes.color.Get(),fold_planes.depth.Get(),fold_in,fold_frame,fold_tier);
                 add(fold_bars, fold_planes.color.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -5622,18 +5658,21 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }
             }
             // NVIDIA's vectors for this pair, when its ticket has one and both encodes used the same sample.
-            if (measured && !folded_flow && frame.raster_confirmed && flow_ticket && flow_ticket->pair) {
+            const bool level_blocks = !levels_nvidia && (frame.block_x != 1 || frame.block_y != 1); // a level is measured by the AMD search
+            if (!folded_flow && frame.raster_confirmed && !level_blocks && flow_ticket && flow_ticket->pair) {
                 na::j2::flow::GridView nv;
-                if (na::j2::flow::TakeGrid(*flow_ticket, &nv)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
+                if (na::j2::flow::TakeGrid(*flow_ticket, &nv, l)) { frame.engine_grid = nv.grid; frame.engine_block = nv.block; frame.engine_scale = nv.scale; }
             }
-            if (measured && !folded_flow) { // the log says which engine measures, and why it is not NVIDIA's, once per change
+            if ((measured || frame.raster_confirmed) && !folded_flow) { // report the engine used by the shared fit or the measured field
                 const char* why = frame.engine_grid ? "" :
                     fsr ? "FSR selects AMD optical flow" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
+                    na::j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :
                     color_msaa ? "the scene colour is multisampled" :
                     windowed ? "the scene is drawn into a corner" :
                     !frame.raster_confirmed ? "the jitter sample of this picture is not confirmed" :
+                    level_blocks ? "the picture is shaded in blocks: a level is measured by the AMD search" :
                     !flow_ticket || !flow_ticket->valid ? "NVIDIA's engine is not available or was switched off after a failure" :
                     "NVIDIA's engine has no pair for this picture yet";
                 static const char* last_why = nullptr;
@@ -5646,6 +5685,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                     else na::eventlog::Emit("flow_engine", "measured motion: AMD optical flow supplies the vectors, because %s (%s)", why, na::j2::flow::GetStats().reason);
                 }
             }
+            na::flow_pairs::Frame("dx12");
+            na::flow_ladder::Frame(true);
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
             if(measured){
@@ -5666,7 +5707,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 }else measured_no_pair=true; // the first picture of a pair
             }else{
                 // The residual was derived against the fitted camera: tier 2 must use the same fix.
-                if(tier.residual){in.tier3_valid_flag=true;in.tier3_residual=tier.residual;in.tier3_valid=tier.valid;in.tier3_mask=tier.mask;}
+                if (tier.residual) {
+                    in.tier3_valid_flag = true;
+                    in.image_verified_residuals = true;
+                    in.tier3_residual = tier.residual;
+                    in.tier3_valid = tier.valid;
+                    in.tier3_mask = tier.mask;
+                    in.pair_observations = tier.pair_observations;
+                }
                 in.fix=tier.fix; // also without a residual (camera reconstruction only)
             }
             flow_tier=tier;
@@ -5674,9 +5722,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // P4-0b: camera + accepted moving-object residual (tier 3) when this frame's pair ran.
         na::j2::flow::Tier3 t3;
         if (flow_ticket && flow_ticket->pair && !flow_ticket->taken && na::j2::flow::RecordFusion(l, *flow_ticket, g.depth32.Get(), in, &t3)) {
+            in.image_verified_residuals = true;
             in.tier3_residual = t3.residual;
             in.fix = nullptr; // the NVOFA residual is relative to the unfitted camera
             in.tier3_mask = t3.mask;
+            in.pair_observations = t3.pair_observations;
             in.tier3_valid = t3.valid;
             in.tier3_valid_flag = true;
         }
@@ -6045,7 +6095,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                na::fold::Name(asked), static_cast<unsigned long long>(g_fold.pass.hand.switches), static_cast<unsigned long long>(g_fold.pass.hand.refusals));
         if ((asked != Mode::Off || step.show != Mode::Off) && g.frame % 600 == 0)
             na::eventlog::Emit("fold", "asked=%s shown=%s warming=%s good=%u | frames dlaa=%llu quality=%llu performance=%llu warm=%llu warm_failed=%llu drawn_in_blocks=%llu drawn_per_pixel=%llu unable=%llu | "
-                               "coarse rate=%u draws=%llu sets=%llu restores=%llu no_interface=%llu | jitter phases=%u declared=%.4f,%.4f input=%ux%u kept_pixel=last flow_rules=strict motion=%s sampled_pairs=%llu",
+                               "coarse rate=%u draws=%llu sets=%llu restores=%llu no_interface=%llu | jitter phases=%u declared=%.4f,%.4f input=%ux%u kept_pixel=last flow_rules=strict motion=%s sampled_pairs=%llu folded_nvidia=%llu",
                                na::fold::Name(asked), na::fold::Name(step.show), na::fold::Name(g_fold.pass.hand.preparing), g_fold.pass.hand.waited,
                                static_cast<unsigned long long>(g_fold.shown_frames[0]), static_cast<unsigned long long>(g_fold.shown_frames[1]),
                                static_cast<unsigned long long>(g_fold.shown_frames[2]), static_cast<unsigned long long>(g_fold.warm_frames),
@@ -6054,7 +6104,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                cs.rate, static_cast<unsigned long long>(cs.draws), static_cast<unsigned long long>(cs.sets),
                                static_cast<unsigned long long>(cs.restores), static_cast<unsigned long long>(cs.unavailable),
                                jitter_phases(), e.jitter_x, e.jitter_y, e.render_w, e.render_h,
-                               folded_flow ? "folded-search" : sampled_mode != Mode::Off ? "sampled" : "whole", static_cast<unsigned long long>(na::j2::compute_flow::GetStats().sampled_pairs));
+                               folded_flow ? "folded-search" : sampled_mode != Mode::Off ? "sampled" : "whole", static_cast<unsigned long long>(na::j2::compute_flow::GetStats().sampled_pairs),
+                               static_cast<unsigned long long>(g_folded_nvidia_pairs.load(std::memory_order_relaxed)));
         g_fold.st.asked.store(static_cast<uint32_t>(asked), std::memory_order_relaxed);
         g_fold.st.shown.store(static_cast<uint32_t>(step.show), std::memory_order_relaxed);
         g_fold.st.warming.store(static_cast<uint32_t>(g_fold.pass.hand.preparing), std::memory_order_relaxed);
@@ -6129,6 +6180,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
         fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
         fin.camera_free = true;
+        fin.picture = {na::nr::FrameSource::Dx12, g.frame};
         na::fg::OnEvaluate(l, fin);
     }
     if (evaluated && na::nr::WantsInputs()) {

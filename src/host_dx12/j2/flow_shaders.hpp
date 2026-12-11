@@ -101,6 +101,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float streak = 0;
         uint cost = 0;
         bool costed = false;
+        bool strong_match = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -137,6 +138,9 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // camera does not describe this pixel (a dark weapon or hand held in front of the camera, drawn
                 // with its own depth range). Anything less stays refused as before.
                 else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
+                // An individual match without temporal agreement can support another
+                // measurement on this surface. It cannot directly supply motion.
+                else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
         if (why == 0) {
@@ -152,7 +156,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (streak < float(agree_min)) why = 6;
         }
-        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, 0.0) : float4(0, 0, 0, 0);
+        u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
@@ -340,7 +344,8 @@ static const float kFitGapStray = 0.002;
 // best supported sample; screen_motion.hpp Together), every one counting alike: how many, the sums of
 // x, y and x^2 + y^2, the least and the largest nearness among them, the sums of w and w r^2 over them
 // alone, and last how many samples the tile measured in all (screen_motion.hpp TileGrid un..uhi, iw,
-// i2, uall: measured motion by region).
+// i2, uall: measured motion by region). Words 14..16 hold the count and minimum and maximum nearness
+// of the two-dimensional observations that agree with the fitted perspective motion.
 // After the final evaluation word 18 also carries, above its low byte: bit 8 the fit is not a camera's
 // movement, bits 9..19 the tiles that contradict it, bits 20..31 the tiles that speak for themselves
 // (both capped).
@@ -349,8 +354,8 @@ static const float kFitGapStray = 0.002;
 #define FIT_HEAD 20
 #define FIT_STOP 18
 #define FIT_SPLIT 19
-#define FIT_TILE 14
-#define FIT_GATHER (FIT_VALUES + 13) // what a lane gathers per sample: the 81 values, the four tile sums and the nine of the samples' own vectors
+#define FIT_TILE 17
+#define FIT_GATHER (FIT_VALUES + 16) // model values, tile residuals, region observations and support for the perspective fit
 // screen_motion.hpp "A guess only where the picture does not contradict it": Params::consensus_px,
 // consensus_share, region_samples, region_spread_px, region_reach_px, region_share.
 static const float kFitConsensus = 0.5, kFitConsensusShare = 0.15, kFitRegionSamples = 8.0, kFitRegionSpread = 0.5, kFitRegionReach = 1.0, kFitRegionShare = 0.6;
@@ -362,6 +367,8 @@ static const float kFitConsensus = 0.5, kFitConsensusShare = 0.15, kFitRegionSam
 // (plane 0 holds their mean whenever there are any; only plane 2 says whether the tile speaks).
 uint fit_tiles_down() { return (gh + 7u) / 8u; }
 uint2 fit_plane(uint tx, uint ty, uint row, uint plane) { return uint2(tx, 2u + (row * 4u + plane) * fit_tiles_down() + ty); }
+// Append two depth-range planes after the existing eight diagnostic planes.
+uint2 supported_depth_at(uint tx, uint ty, uint row) { return uint2(tx, 2u + (8u + row) * fit_tiles_down() + ty); }
 uint fit_tiles_across() { return (gw + 7u) / 8u; }
 uint fit_tiles() { return fit_tiles_across() * ((gh + 7u) / 8u); }
 // The tile word a gathered tile value is kept in: 0..3 as they are, word 4 is the weight, the rest follow it.
@@ -470,6 +477,11 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
             gf[base + FIT_VALUES + 9] = a.z; // the largest
             gf[base + FIT_VALUES + 10] = ws;
             gf[base + FIT_VALUES + 11] = ws * rr;
+            // Independent two-dimensional observations supporting the fitted motion at
+            // each sample's own depth, even when perspective changes across this tile.
+            gf[base + FIT_VALUES + 13] = 1.0;
+            gf[base + FIT_VALUES + 14] = a.z;
+            gf[base + FIT_VALUES + 15] = a.z;
             gf[base + FIT_VALUES + 12] = 1.0; // all the tile measured both ways
         }
     }
@@ -498,12 +510,14 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         [unroll] for (uint part = 0; part < 2; ++part) {
             const uint t = gi + part * 64;
             if (t < FIT_GATHER) {
-                const bool least = t == FIT_VALUES + 8, largest = t == FIT_NEAREST || t == FIT_VALUES + 9;
+                const bool least = t == FIT_VALUES + 8 || t == FIT_VALUES + 14;
+                const bool largest = t == FIT_NEAREST || t == FIT_VALUES + 9 || t == FIT_VALUES + 15;
                 const bool together = t >= FIT_VALUES + 4 && t <= FIT_VALUES + 11, both_ways = t >= FIT_VALUES + 4;
                 float sum = least ? 3.0e38 : 0.0;
                 [loop] for (uint lane = 0; lane < 64; ++lane) {
                     if (gc[lane] != 0u) {
                         bool counts = !both_ways || (gc[lane] & 2u) != 0u;
+                        if (t >= FIT_VALUES + 13) counts = counts && gf[lane * FIT_GATHER + FIT_INLIERS] > 0.0;
                         if (counts && together) {
                             const float2 dc = float2(gf[lane * FIT_GATHER + FIT_VALUES + 5], gf[lane * FIT_GATHER + FIT_VALUES + 6]) - centre;
                             counts = most != 0u && dot(dc, dc) <= reach2;
@@ -708,6 +722,10 @@ void fit_solve(uint gi : SV_GroupIndex, uint3 group : SV_GroupID) {
             u_enc[fit_plane(tx, ty, fit_row, 1u)] = float4(lo, hi, 0, 0);
             u_enc[fit_plane(tx, ty, fit_row, 2u)] = float4(contradicts ? 0.0 : 1.0, speaks ? 1.0 : 0.0, 0, 0);
             u_enc[fit_plane(tx, ty, fit_row, 3u)] = float4(uall, un, 0, 0);
+            const float support = asfloat(u_cnt.Load(fit_tile_word(g3, 14)));
+            const bool local_fit = valid1 && support >= 4.0 && support >= (2.0 / 3.0) * uall && !contradicts;
+            const float2 depths = local_fit ? asfloat(u_cnt.Load2(fit_tile_word(g3, 15))) : float2(1.0, -1.0);
+            u_enc[supported_depth_at(tx, ty, fit_row)] = float4(depths, 0, 0);
             tiles_out += contradicts ? 1u : 0u;
             tiles_speak += speaks ? 1u : 0u;
         }
@@ -876,6 +894,25 @@ bool region_at(uint2 px, int row, float nearness, out float2 v) {
     v = best;
     return found;
 }
+// An empty tile may share the fitted motion of a continuous surface when
+// two neighbouring tiles independently support that fit at the queried depth.
+bool locally_supported(int tx, int ty, uint row, float nearness) {
+    const int2 extent = int2(fit_tiles_across(), fit_tiles_down());
+    uint witnesses = 0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            const int2 t = int2(tx + x, ty + y);
+            if (all(t >= 0) && all(t < extent)) {
+                const float2 depths = t_res[supported_depth_at(t.x, t.y, row)];
+                if (nearness >= .9 * depths.x && nearness <= 1.1 * depths.y) {
+                    if (x == 0 && y == 0) return true;
+                    ++witnesses;
+                }
+            }
+        }
+    }
+    return witnesses >= 2u;
+}
 // The fit a pixel of this depth is given (screen_motion.hpp ModelFor): its own group's when that is
 // valid, else the other group's; -1: no model at all. A model texture of one row has one fit.
 int screen_row(float nearness) {
@@ -942,7 +979,11 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     by_region = region_at(px, tiles_row, own_nearness, rv);
                     // A contradicting tile that does not speak for this depth, under a fit that is still a camera's
                     // movement: the fit answers.
-                    const bool fit_stands = have_screen && parts_code == 1u && !by_region;
+                    // A pan or forward step changes speed across a sloping surface.
+                    // A constant tile shift can fail there while measured points at
+                    // their own depths still verify the local perspective motion.
+                    const bool fit_stands = have_screen && !by_region &&
+                        (parts_code == 1u || locally_supported(ttx, tty, tiles_row, own_nearness));
                     withheld = !by_region && !fit_stands;
                     have_screen = by_region || fit_stands;
                     if (by_region) hyp = rv;

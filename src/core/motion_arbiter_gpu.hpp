@@ -41,6 +41,9 @@ struct Inputs {
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* tier3_residual = nullptr;
     ID3D12Resource* tier3_mask = nullptr;
+    // Set only for a residual mask verified against both input pictures.
+    bool image_verified_residuals = false;
+    ID3D12Resource* pair_observations = nullptr; // RGBA16F. W confirms an image match on this pair alone.
     ID3D12Resource* tier3_valid = nullptr;
     // Same meaning as the CPU structs; `valid` flags decide which tiers run.
     bool tier1_valid_flag = false;
@@ -105,7 +108,11 @@ class Arbiter {
 public:
     // Compiles the shader (d3dcompiler_47) and creates the pipeline. Returns
     // false on any failure; the object is then unusable.
-    bool Init(ID3D12Device* device, uint32_t max_frames_in_flight = 4);
+    // A user that only ever calls DispatchDeriveResidual (the optical flow modules) asks for that pass
+    // alone: each pass is one shader compile at start-up, and the measured cost of compiling the other
+    // two beside NVIDIA's engine was its first pair arriving 16 frames into DLAA instead of 7.
+    enum class Passes { All, DeriveResidual };
+    bool Init(ID3D12Device* device, uint32_t max_frames_in_flight = 4, Passes passes = Passes::All);
     // Records one dispatch on `list`. `frame_slot` selects a descriptor
     // block so up to max_frames_in_flight dispatches can be in flight.
     // Returns false for a null/invalid input (nothing recorded).
@@ -134,14 +141,14 @@ public:
     ID3D12Device* Device() const { return device_.Get(); }
 
 private:
-    static constexpr uint32_t kSrvs = 9;                // t0..t8
+    static constexpr uint32_t kSrvs = 10;               // t0..t9
     static constexpr uint32_t kDescriptors = kSrvs + 4; // per slot: the SRVs, then UAV u0..u3
     void fix_srv(D3D12_CPU_DESCRIPTOR_HANDLE h, ID3D12Resource* fix);
     uint64_t whole_rejects_last_ = 0;
     Tier1Source tier1_source_last_ = Tier1Source::Engine;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_, pso_derive_, pso_supported_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;   // 1x1 R32_FLOAT for absent inputs
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy2_;  // 1x1 RG32_FLOAT

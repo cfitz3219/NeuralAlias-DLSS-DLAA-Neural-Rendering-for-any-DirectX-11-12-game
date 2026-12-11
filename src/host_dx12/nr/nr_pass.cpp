@@ -898,9 +898,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     const bool owned = game_frame.source != FrameSource::External;
     const D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
     for (auto& p : g.pending) {
-        if (p.in.frame.source != game_frame.source ||
-            (owned && (!game_frame.ordinal || p.in.frame.ordinal != game_frame.ordinal ||
-                       p.in.out_w != bb.Width || p.in.out_h != bb.Height))) continue;
+        if (!game_frame.Matches(p.in.frame) ||
+            (owned && (p.in.out_w != bb.Width || p.in.out_h != bb.Height))) continue;
         if (!p.list && p.serial > g.last_consumed_input && p.fence &&
             (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted) &&
             (!completed_input || p.serial > completed_input->serial)) completed_input = &p;

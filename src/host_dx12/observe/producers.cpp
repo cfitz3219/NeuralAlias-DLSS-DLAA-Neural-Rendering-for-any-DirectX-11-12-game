@@ -5618,6 +5618,9 @@ std::atomic<uint64_t> g_vpj_overlay_moved{0};
 // another target than the scene colour, their own viewport, the rule switched off, after the hand-over.
 std::atomic<uint64_t> g_vpj_left_other_target{0}, g_vpj_left_own_viewport{0}, g_vpj_left_rule_off{0}, g_vpj_left_after_handover{0};
 std::atomic<uint64_t> g_vpj_left_total{0};
+// Variant jitter/screen-pass-on-the-game-grid (the rule and its reason: native11/provider.cpp), the DX12 side.
+std::atomic<bool> g_vpj_screen_pass_rule{true};
+std::atomic<uint64_t> g_vpj_screen_pass_still{0}; // depth-tested passes of two triangles or fewer left on the game's grid
 // VARIANT: referee/coverage-trial (core/referee_coverage.hpp): the classes the Referee moves onto the sample, the
 // one on trial, and the pipeline signatures moved during the trial / put back by an earlier one.
 std::atomic<uint32_t> g_cov_mask{0};
@@ -5956,6 +5959,9 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             }
         }
         want = neural_alias::SceneDrawTakesJitter(sample != 0, ls->cur_ds, sel_depth, tests_depth, after_resolve);
+        // Variant jitter/screen-pass-on-the-game-grid (DX11: native11/provider.cpp) is not applied here yet:
+        // this route does not know whether a draw's pixel shader reads the scene depth, and without that
+        // fact a pane of glass (tested, not written, two triangles) is indistinguishable from a lighting pass.
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both.
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both. (Build
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
@@ -10249,6 +10255,8 @@ void SetSceneOverlayJitter(bool on, const char* why)
 }
 bool SceneOverlayJitter() { return g_vpj_overlays.load(std::memory_order_relaxed); }
 uint64_t UnjitteredSceneMeshes() { return g_vpj_left_total.load(std::memory_order_relaxed); }
+void SetScreenPassStill(bool on) { g_vpj_screen_pass_rule.store(on, std::memory_order_relaxed); }
+uint64_t ScreenPassesLeftStill() { return g_vpj_screen_pass_still.load(std::memory_order_relaxed); }
 void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses])
 {
     using L = na::referee::LeftClass;
