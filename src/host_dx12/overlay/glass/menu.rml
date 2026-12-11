@@ -24,6 +24,7 @@ div { display: block; }
 #dock {
 	position: absolute;
 	left: 0; right: 0; bottom: 4.5vh;
+	display: flex; flex-direction: column; align-items: center;
 }
 
 #loupe-tools { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw;
@@ -34,9 +35,9 @@ div { display: block; }
 /* ---- the bar ---- */
 #bar {
 	position: relative;
-	width: 88vw;
-	max-width: 82em; /* every control at once fits (glass_model.hpp, FitScale, keeps it so on narrower screens) */
-	margin: 0 auto;
+	/* Center the strip at the natural width of the controls offered by this renderer. */
+	width: auto;
+	margin: 0;
 	transform: translateY(9em);
 	opacity: 0;
 	transition: transform 1s exponential-out, opacity 0.45s cubic-out;
@@ -98,10 +99,10 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 	position: relative;
 	display: flex;
 	align-items: center;
-	padding: 1.05em 1.1em 1.05em 1.5em;
+	padding: 0.68em 1em;
 }
-.row > div { margin-right: 0.8em; }
-.row > div.more { flex: 0 0 auto; } /* the buttons at the end never squeeze or wrap */
+.row > div { margin-right: 0.65em; }
+.row > div.more { flex: 0 0 auto; white-space: nowrap; } /* the buttons at the end never squeeze or wrap */
 .row > div:last-child { margin-right: 0; }
 /* Loupe and Split screen put away (Ctrl+Delete+Home): their room stays empty, so nothing else on the strip stretches or moves. */
 .row > div.more.away { visibility: hidden; pointer-events: none; tab-index: none; nav: none; }
@@ -115,19 +116,19 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 #bar.open .d3 { transition: opacity transform 0.55s 0.66s cubic-out; }
 #bar.open .d4 { transition: opacity transform 0.55s 0.73s cubic-out; }
 
-.st { flex: 0 0 9.6em; }
 .word {
 	font-weight: 300;
-	font-size: 1.9em;
+	font-size: 0.95em;
 	line-height: 1.05em;
 	letter-spacing: 0.02em;
 	color: #DFF5E6;
 	font-effect: glow(0.5em #9BDBB57A);
 }
+.word.empty { display: none; }
 .word.warn { color: #F0DDA8; font-effect: glow(0.5em #E2C6857A); }
 
 .c { flex: 0 0 auto; }
-.grow { flex: 1 1 9em; min-width: 8.8em; }
+.grow { flex: 0 0 auto; width: 11em; }
 /* a caption over two lines, for a narrow control (Neural Rendering's switch) on a 16:9 screen */
 .cap.two { display: block; line-height: 1.35em; }
 .cap { display: flex; justify-content: space-between; color: #A9B4AD; font-size: 0.6em; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; line-height: 1.3em; margin-bottom: 0.75em; }
@@ -156,6 +157,19 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 }
 .seg .opt.on { color: #0F1514; font-weight: 500; }
 .seg .opt.na { color: #62675F; }
+
+/* A dark, stationary-tone selection keeps pearl lettering legible over changing game hues.
+   Only the selected label changes brightness. A full rise and fall takes three seconds. */
+#seg.tracked .hl { decorator: linear-gradient(180deg, #444845 0%, #2C302E 100%); }
+#seg.tracked .hlglow { image-color: #FFFFFF00; }
+#seg.tracked .opt.on, #seg.disabled .opt.on { color: #B6BAB8; transition: none; }
+#seg.engaged .opt.on { color: #F7F6F1; font-effect: glow(0.10em #FFFDF45C); }
+#seg.preparing .opt.on { animation: 3s sine-in-out infinite level-light; }
+@keyframes level-light {
+	0% { color: #ADB1AF; }
+	50% { color: #F7F6F1; }
+	100% { color: #ADB1AF; }
+}
 
 /* sharpness slider */
 .sharpening-caption { align-items: center; }
@@ -253,6 +267,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 	border: 1dp #FFFFFF00;
 	border-top-color: #FFFFFF30;
 }
+.row .compare { min-width: 5.25em; text-align: center; padding-left: 0.55em; padding-right: 0.55em; }
 .more:hover, .val:hover { decorator: linear-gradient(180deg, #FFFFFF34 0%, #FFFFFF18 100%); }
 .opt:hover { color: #F2F2EA; }
 .opt.on:hover { color: #0F1514; }
@@ -296,7 +311,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 /* ---- More: two cards that tip up into place ---- */
 #sheet {
 	position: relative;
-	width: 88vw; max-width: 82em; margin: 0 auto 1em auto;
+	width: 82vw; max-width: 68em; margin: 0 auto 1em auto;
 	perspective: 60em;
 	pointer-events: none;
 }
@@ -455,11 +470,9 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>
 				<div class="pwl">{{enabled ? 'On' : 'Off'}}</div>
 			</div>
-			<div class="st stg d0">
-				<div class="word" id="word" data-class-warn="failed || preparing" data-class-prep="preparing">{{word}}</div>
-			</div>
 			<div class="c stg d1">
-				<div class="seg" id="seg">
+				<div class="word" id="word" data-class-empty="word == ''" data-class-warn="failed || preparing" data-class-prep="preparing">{{word}}</div>
+				<div class="seg" id="seg" data-class-tracked="level &gt; 0 || preparing" data-class-preparing="preparing" data-class-engaged="engaged" data-class-disabled="!enabled">
 					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
 				</div>
@@ -484,8 +497,8 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="cap two">Neural<br/>Rendering</div>
 				<div class="sw" data-class-on="nr_on" data-class-na="!nr_can" data-event-click="toggle_nr"><div class="knob"/></div>
 			</div>
-			<div class="more stg d4" data-class-away="!loupe_available" data-event-click="loupe(0)">{{loupe_open &amp;&amp; !loupe_split ? 'Close loupe' : 'Loupe'}}</div>
-			<div class="more stg d4" data-class-away="!loupe_available" data-event-click="loupe(3)">{{loupe_open &amp;&amp; loupe_split ? 'Close split' : 'Split screen'}}</div>
+			<div id="loupe-toggle" class="more compare stg d4" data-class-away="!loupe_available" data-event-click="loupe(0)">{{loupe_open &amp;&amp; !loupe_split ? 'Close loupe' : 'Loupe'}}</div>
+			<div id="split-toggle" class="more compare stg d4" data-class-away="!loupe_available" data-event-click="loupe(3)">{{loupe_open &amp;&amp; loupe_split ? 'Close split' : 'Split screen'}}</div>
 			<div id="more-settings" class="more stg d4" data-event-click="toggle_more">More</div>
 		</div>
 	</div>

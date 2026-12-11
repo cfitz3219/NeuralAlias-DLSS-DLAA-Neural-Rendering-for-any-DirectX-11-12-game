@@ -4,7 +4,7 @@
 //   - at 50, soft-edge overshoot is limited relative to the local contrast;
 //     single-pixel detail gains contrast and stays nonnegative;
 //   - with the optional grade disabled, flat areas and HDR intensity are preserved;
-//   - the grade at displayed 49 matches reference swatches and keeps alpha unchanged.
+//   - the grade favors a supported color accent over the same color in a uniform field.
 #include "test_support.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/background/work.hpp"
@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace {
-// Partial 16x16 groups exercise the shared tile barrier and edge clamping.
+// Partial 16x16 groups exercise dispatch bounds and edge clamping.
 constexpr uint32_t W = 99, H = 19;
 uint16_t half(float f)
 {
@@ -49,6 +49,7 @@ float scene(uint32_t x, uint32_t y)
     if (x < 34) return 0.5f + 0.25f * static_cast<float>(std::tanh((static_cast<double>(x) - 21.5) / 2.0));
     if (x < 40) return 0.75f;
     if (x < 56) return ((x + y) & 1) ? 0.6f : 0.4f;
+    if (x >= 66 && x < 76) return .015625f;
     return 4.0f;
 }
 } // namespace
@@ -173,7 +174,12 @@ int main(int argc, char** argv)
                     px[0] = half(.5f);
                     px[1] = half(.4375f);
                     px[2] = half(.375f);
-                    if (x >= 89) px[1] = half(.484375f); // muted olive, near the previous yellow cast
+                    if (x >= 89) px[1] = half(.484375f);
+                    // An accent and a flat swatch use identical RGB. Within the accent
+                    // the near samples agree, while the wider samples see gray.
+                    if (x >= 77 && x <= 87 && y >= 3 && y <= 13 &&
+                        !(x >= 81 && x <= 83 && y >= 7 && y <= 9))
+                        px[0] = px[1] = px[2] = half(.4375f);
                 }
                 std::memcpy(p + fp.Offset + y * fp.Footprint.RowPitch + x * 8, px, 8);
             }
@@ -314,13 +320,14 @@ int main(int argc, char** argv)
             uint16_t rgba[4];
             std::memcpy(rgba, pixels + fp.Offset + yy * fp.Footprint.RowPitch + xx * 8, 8);
             result[yy * W + xx] = single(rgba[0]);
-            if ((xx == 82 || xx == W - 1) && yy == H - 1) {
-                // These flat swatches lie in the old 1.7x contrast plateau.
-                // Positive RGB uses a common chroma multiplier around unchanged luma.
+            const bool flat_color = (xx == 82 || xx == W - 1) && yy == H - 1;
+            const bool accent = xx == 82 && yy == 8;
+            if (flat_color || accent) {
+                // These measured swatches are in the 1.7x contrast plateau.
                 const float base[] = {.5f, xx == 82 ? .4375f : .484375f, .375f};
                 const float luma = .2126f*base[0] + .7152f*base[1] + .0722f*base[2];
                 const float gain = 1.f + weight * .7f;
-                const float chroma = grade ? .07f * float(percent)/150.f : 0.f;
+                const float chroma = weight * (accent ? 2.79f : .14f);
                 for (int c = 0; c < 3; ++c) {
                     const float expected = (base[c] + (base[c] - luma)*chroma)*gain;
                     CHECK(std::fabs(single(rgba[c]) - expected) < .00055f);
@@ -332,7 +339,11 @@ int main(int argc, char** argv)
         }
         rb->Unmap(0, nullptr);
         if (grade) {
-            CHECK(std::fabs(result[y * W + 5] - (.25f + weight * (.417499f - .25f))) < .00055f);
+            const float linear = 2.7113187313f * .25f;
+            const float progress = (linear / (1.f + linear) - .075f) / (.44f - .075f);
+            const float midtone = .90f + .80f * progress * progress * (3.f - 2.f * progress);
+            CHECK(std::fabs(result[y * W + 5] - .25f * (1.f + weight * (midtone - 1.f))) < .00055f);
+            CHECK(std::fabs(result[y * W + 70] - .015625f * (1.f - .10f * weight)) < .00003f);
             CHECK(std::fabs(result[y * W + 60] - (4.f + weight * (4.214137f - 4.f))) < .005f);
             continue;
         }
