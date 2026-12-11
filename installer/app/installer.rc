@@ -1,6 +1,8 @@
 // Windows uses the Kestrel for the taskbar, title bar, Alt+Tab and Explorer.
 // Source: assets/branding/NeuralAlias-icon.png. Sizes: 16, 20, 24, 32, 40, 48, 64, 96, 128, 256.
 1 ICON "NeuralAlias.ico"
+// The same file as bytes: written to %LOCALAPPDATA%\NeuralAlias\installer\NeuralAlias.ico, which the taskbar is pointed at.
+2 RCDATA "NeuralAlias.ico"
 STRINGTABLE
 BEGIN
     100 "NeuralAlias"

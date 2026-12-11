@@ -66,7 +66,8 @@
       }
       c.addEventListener("click",function(){if(!dragged)go(i)});
       ring.appendChild(c);cards.push(c);
-      if(!g.sel)g.sel=g.inst?{dlss:g.inst.parts.indexOf("dlss")>=0,fsr:g.inst.parts.indexOf("fsr")>=0}:{dlss:true,fsr:false};
+      /* not installed: the parts last installed on this game, else every part (the switches still drop what the GPU or build cannot run) */
+      if(!g.sel)g.sel=g.inst?{dlss:g.inst.parts.indexOf("dlss")>=0,fsr:g.inst.parts.indexOf("fsr")>=0}:lastParts(g.id);
     });
     buildAz();
   }
@@ -235,7 +236,8 @@
     mini.style.transition="none";coverProgress(0);void mini.offsetWidth;mini.style.transition="";
     steps(job.list,0);show("inst");
   }
-  function install(g,chosen){begin(g,"install",chosen);send({cmd:"install",id:g.id,parts:chosen})}
+  function install(g,chosen){try{localStorage.setItem("parts:"+g.id,chosen.join(","))}catch(e){}begin(g,"install",chosen);send({cmd:"install",id:g.id,parts:chosen})}
+  function lastParts(id){var s=null;try{s=localStorage.getItem("parts:"+id)}catch(e){}if(s===null)return{dlss:true,fsr:true};var p=s.split(",");return{dlss:p.indexOf("dlss")>=0,fsr:p.indexOf("fsr")>=0}}
   function uninstall(g){if(!g)return;begin(g,"uninstall");send({cmd:"uninstall",id:g.id})}
   function onProgress(m){
     if(!job||job.id!==m.id||job.over)return;

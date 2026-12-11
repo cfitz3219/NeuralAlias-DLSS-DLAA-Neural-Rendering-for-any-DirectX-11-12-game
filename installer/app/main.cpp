@@ -52,7 +52,9 @@ using namespace na::installer;
 namespace {
 
 const wchar_t* const kClass = L"NeuralAliasInstallerWindow";
-constexpr wchar_t kAppId[] = L"NeuralAlias.DesktopInstaller";
+// The taskbar remembers an ID's relaunch icon. "NeuralAlias.DesktopInstaller" was registered by packages whose folders are
+// gone, so Windows drew a blank page for it; this ID only ever points at the icon file in the state folder.
+constexpr wchar_t kAppId[] = L"NeuralAlias.Installer";
 const wchar_t* const kHost = L"neuralalias.example"; // the page's make-believe address; it never leaves this PC
 const UINT WM_APP_JSON = WM_APP + 1;
 const int kBaseW = 1440, kBaseH = 884; // the window the design was drawn for, before screen scaling
@@ -862,7 +864,21 @@ void copy_tree(const fs::path& from, const fs::path& to)
     }
 }
 
-void set_taskbar_identity(HWND hwnd, const std::wstring& exe)
+// The icon as a file that stays where it is: a package folder can be moved or deleted while Windows still holds
+// on to the icon path it was given. Rewritten when it differs from this build's own.
+std::wstring stable_icon(HINSTANCE instance, const fs::path& state)
+{
+    HRSRC found = FindResourceW(instance, MAKEINTRESOURCEW(2), MAKEINTRESOURCEW(10)); // RT_RCDATA
+    HGLOBAL loaded = found ? LoadResource(instance, found) : nullptr;
+    const char* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+    if (!bytes) return {};
+    const std::string data(bytes, SizeofResource(instance, found));
+    const fs::path file = state / "NeuralAlias.ico";
+    if (read_file(file, 1u << 22) != data) write_file(file, data);
+    return read_file(file, 1u << 22) == data ? file.wstring() : std::wstring();
+}
+
+void set_taskbar_identity(HWND hwnd, const std::wstring& exe, const std::wstring& icon)
 {
     IPropertyStore* properties = nullptr;
     if (FAILED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&properties)))) return;
@@ -875,7 +891,7 @@ void set_taskbar_identity(HWND hwnd, const std::wstring& exe)
     };
     if (FAILED(set(PKEY_AppUserModel_RelaunchCommand, L"\"" + exe + L"\"")) ||
         FAILED(set(PKEY_AppUserModel_RelaunchDisplayNameResource, L"@" + exe + L",-100")) ||
-        FAILED(set(PKEY_AppUserModel_RelaunchIconResource, exe + L",-1")) ||
+        FAILED(set(PKEY_AppUserModel_RelaunchIconResource, icon.empty() ? exe + L",-1" : icon + L",0")) ||
         FAILED(set(PKEY_AppUserModel_ID, kAppId)) || FAILED(properties->Commit()))
         note("Windows could not register the installer's taskbar identity");
     properties->Release();
@@ -977,7 +993,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     if (!g_hwnd) return 1;
     SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
     SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
-    set_taskbar_identity(g_hwnd, self);
+    set_taskbar_identity(g_hwnd, self, stable_icon(instance, g_state));
     const DWORD round = 2; // rounded corners and the system shadow on a frameless window (Windows 11)
     DwmSetWindowAttribute(g_hwnd, 33, &round, sizeof round);
     const BOOL dark = TRUE;
