@@ -109,6 +109,13 @@ void SetScreenFit(bool on);
 // EngineAnswersUndecided); off, the screen's motion always answers there (the rule before 2026-12-10). For the
 // replay's and the GPU fixtures' with/without comparison; no setting reaches it. Read at each Record.
 void SetEngineAnswerWhereUndecided(bool on);
+// VARIANT: motion/neighbour-motion
+// On by default. Frame::total only: a place the pictures could not decide (it follows the screen's or its region's
+// motion, or measured as moving with it) borrows the motion its neighbourhood measured on a wider two-scale check,
+// as far as the engine's own vector there supports it (core/neighbour_motion.hpp, Astra's formula of 2026-12-10).
+// Off: the total field is measure's alone. For the replay's and the GPU fixtures' with/without comparison; no
+// setting reaches it. Read at each Record.
+void SetNeighbourMotion(bool on);
 struct Gates { float image_ratio, image_abs, texture_min, agree_px, agree_cos, consistency_px; uint32_t agree_min; bool sky; };
 Gates GatesFor(uint32_t percent); // pure, for tests and the panel
 void Reset(); // old contexts stay retained by their executable/GPU recordings
@@ -148,6 +155,7 @@ struct Stats {
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)
     uint64_t engine_pairs=0; // pairs whose vectors came from the other engine (Frame::engine_grid) instead of the AMD search
     uint64_t sampled_pairs=0; // total pairs whose `measure` decided only the pixels a folded level keeps (Frame::sample_x)

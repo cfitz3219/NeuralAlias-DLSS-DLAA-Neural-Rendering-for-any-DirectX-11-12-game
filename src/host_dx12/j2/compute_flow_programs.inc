@@ -71,6 +71,22 @@
         if (!all) for (auto* state : states) state->Reset();
     }
     {
+        // VARIANT: motion/neighbour-motion (flow_shaders.hpp nb_down / nb_anchor / nb_weight / nb_apply). All four
+        // programs or none: without them the total field is what `measure` wrote, and the j2 line says nb=0.
+        static const char* const entries[4] = {"nb_down", "nb_anchor", "nb_weight", "nb_apply"};
+        ComPtr<ID3D12PipelineState>* const states[4] = {&g.pso_nb_down, &g.pso_nb_anchor, &g.pso_nb_weight, &g.pso_nb_apply};
+        bool all = camera_free && g.pso_measure;
+        for (int i = 0; i < 4 && all; ++i) {
+            ComPtr<ID3DBlob> cs;
+            all = compile(entries[i],cs);
+            if (all) {
+                pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+                all = SUCCEEDED(g.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(states[i]->ReleaseAndGetAddressOf())));
+            }
+        }
+        if (!all) for (auto* state : states) state->Reset();
+    }
+    {
         // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or
         // none: without them the search's grid is used as it is, and the j2candidates line says on=0.
         static const char* const entries[6] = {"cand_clear", "cand_count", "cand_pick", "cand_apply", "cand_engine_in", "cand_engine_out"};
