@@ -780,7 +780,7 @@ void DrawFrameGenerationRow()
     if (!on || !possible) return;
     static const char* kFgModes[] = {"Fixed", "Dynamic"};
     int mode = st.fg_mode.load() ? 1 : 0;
-    BeginRow("Mode", "Fixed always shows the chosen number of pictures per rendered frame. Dynamic picks the multiplier for you: at least 2x, more when needed to reach your display's refresh rate, up to the maximum. Frame Generation never switches itself off while it is on; if the pictures exceed what the display can show, the game's own V-Sync setting decides (off: tearing above the refresh rate; on: the game is paced down, as in any game with native Frame Generation).", DropdownWidth());
+    BeginRow("Mode", "Fixed always shows the chosen number of pictures per rendered frame. Dynamic picks the multiplier for you: at least 2x, more when needed to reach your display's refresh rate, up to the maximum. Frame Generation never switches itself off while it is on. Leave the game's own V-Sync off: NeuralAlias then paces the pictures to your display's refresh itself, up to its maximum, without tearing and without the game's frame-rate lock. If the game's V-Sync is on, NeuralAlias stands aside and the game's V-Sync decides.", DropdownWidth());
     if (Combo("fgmode", &mode, kFgModes, 2, DropdownWidth())) {
         st.fg_mode.store(mode ? 1u : 0u);
         na::settings::Save();
@@ -1363,6 +1363,15 @@ void DrawDlssDebug()
         if (ImGui::Checkbox("##crumbs", &crumbs)) na::diag::crumbs::SetEnabled(crumbs);
         EndRow();
         Hint(na::diag::crumbs::StatusLine().c_str());
+    }
+    {
+        // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
+        bool ours = na::present::ScreenSync();
+        BeginRow("Frame Gen V-Sync (ours)", "On at every start. While Frame Generation shows generated pictures and the game's own V-Sync is off, every picture waits for the display's refresh. Stands aside when the game's own V-Sync is on.", S(220));
+        if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
+        EndRow();
+        const int st = na::present::ScreenSyncState();
+        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "Standing aside: the game's own V-Sync is on." : st == na::present::kScreenSyncActive ? "Pacing generated pictures to the display's refresh." : "Waiting for Frame Generation.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));
