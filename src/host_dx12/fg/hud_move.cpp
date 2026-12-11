@@ -15,7 +15,8 @@ using Microsoft::WRL::ComPtr;
 namespace na::fg {
 namespace {
 // Counters written per classified frame (zeroed before the frame, read back later).
-constexpr uint32_t kCounters = 8; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, scene motion x, y under the interface (1/16 px, signed)
+constexpr uint32_t kCounters = 12; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, scene motion x, y under the interface (1/16 px, signed),
+                                    // interface pixels on a motion over 64 px, x, y of the others (1/16 px, signed), largest motion (1/16 px)
 constexpr uint32_t kTileWords = 4; // tile class: class, vx, vy (float bits), interface pixels in the tile
 constexpr uint32_t kStatWords = 8; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px)
 constexpr uint32_t kSrvs = 5, kUavs = 6, kPerPage = kSrvs + kUavs;
@@ -119,6 +120,9 @@ void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gro
         InterlockedAdd(g_hud, 1);
         InterlockedAdd(g_own, 1);
         float2 v0 = scene_motion(p);
+        if (length(v0) > 64.0) counters.InterlockedAdd(32, 1);
+        else { counters.InterlockedAdd(36, asuint(int(round(v0.x * 16.0)))); counters.InterlockedAdd(40, asuint(int(round(v0.y * 16.0)))); }
+        counters.InterlockedMax(44, uint(min(length(v0), 1e6) * 16.0));
         InterlockedAdd(g_ax, int(round(v0.x * 16.0)));
         InterlockedAdd(g_ay, int(round(v0.y * 16.0)));
         float3 now = real_n[p].rgb;
@@ -541,6 +545,10 @@ void HudMove::collect()
         stats_.shift_n += c[5];
         stats_.scene_vx_sum += static_cast<int32_t>(c[6]) / 16.0;
         stats_.scene_vy_sum += static_cast<int32_t>(c[7]) / 16.0;
+        stats_.scene_wild += c[8];
+        stats_.scene_tame_vx_sum += static_cast<int32_t>(c[9]) / 16.0;
+        stats_.scene_tame_vy_sum += static_cast<int32_t>(c[10]) / 16.0;
+        stats_.scene_largest = (std::max)(stats_.scene_largest, c[11] / 16.0);
         submitted_[page] = 0;
     }
     D3D12_RANGE none{0, 0};
