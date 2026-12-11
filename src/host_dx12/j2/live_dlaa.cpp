@@ -5607,6 +5607,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
+            // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
+            // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
+            if (!no_camera && cam.valid && !cam.camera_cut && camera_use == 1) {
+                const na::camera::Matrix composed = na::camera::ComposeReprojectionRow(cam.inv_view_proj_current_row, cam.view_proj_previous_row);
+                for (size_t i = 0; i < 16; ++i) frame.camera.clip_to_previous[i] = static_cast<float>(composed[i]);
+                frame.camera.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
+                frame.camera.jitter_px[1] = static_cast<float>(cam.jitter_px_y);
+                frame.camera.depth_clear = in.depth_clear;
+                frame.camera.valid = true;
+            }
             frame.source_generation=pending.selection_version;
             frame.residual=object_flow;frame.camera_reconstruct=reconstruct && !measured;
             // Draw replay can also consume the fit. Keep it out of a single-variable comparison.
@@ -5633,6 +5643,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 fold_in.depth = fold_planes.depth.Get();
                 na::j2::compute_flow::Frame fold_frame = frame;
                 fold_frame.block_x = fold_frame.block_y = 1; // the folded picture has one shaded value a pixel
+                fold_frame.camera.valid = false; // the Referee scores a camera on whole pictures only
                 fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
                 fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
                 fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);

@@ -208,6 +208,13 @@ struct Settings {
     // 2026-12-10 2:39 PM PT; core/referee_flow_ladder.hpp, diag/flow_ladder.hpp). 0: NVIDIA's engine wherever
     // it can run, as before (the fixtures, which prove each engine by itself, set 0).
     std::atomic<uint32_t> flow_engine_ladder{1};
+    // VARIANT: camera/disagreement-lasts-in-time (with camera/kept-scoring-when-dropped)
+    // 1 (default, Cort 2026-12-11 12:08 AM PT): the Referee drops a found camera only after the pictures have
+    // contradicted it without a break for a second, keeps scoring a dropped camera against the pictures' own
+    // movement and takes it back once it has agreed for two seconds, after a holding time that doubles with each
+    // drop (core/referee_camera_trust.hpp). 0: the rule before, kept: 12 of the newest 16 speaking pairs against
+    // drop it at once, and only a new scene brings it back. Read when a camera source is first judged.
+    std::atomic<uint32_t> camera_trust_in_time{1};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <cstddef>
+#include "core/camera_shadow_vote.hpp"
 namespace na::motion::gpu {struct Inputs;}
 namespace na::j2::compute_flow {
 enum class CameraLane { None, Dx11, Dx12 };
@@ -44,6 +45,10 @@ struct Frame {
     // measured on a later pair than that makes Record ask for a reset through Ticket::cut_reset.
     uint64_t last_reset_frame=0;
     CameraLane camera_lane = CameraLane::None;
+    // The frame's found camera, also when it is not used (dropped by the Referee): the Referee scores it
+    // against this pair (diag/camera_trust.hpp; VARIANT camera/kept-scoring-when-dropped). Not valid: no camera,
+    // or the camera reported a cut. Read on the CPU only, when the pair retires.
+    na::referee::ShadowCamera camera;
 };
 struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back

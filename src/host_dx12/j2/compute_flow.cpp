@@ -75,6 +75,7 @@ struct Image {ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease
 struct Slot {
     CameraLane camera_lane = CameraLane::None;
     uint64_t camera_source = 0;
+    na::referee::ShadowCamera camera; // Frame::camera of this recording
     Lease lease;bool pair=false,submitted=false,fit_only=false,probe=false;uint64_t frame=0;
     bool total=false,cut_seed=false; // a measured-total recording; it also zeroes the scene-cut state for the first time
     bool candidates=false; // the frame-candidates pass ran in this recording (its words are in the readback)
@@ -360,10 +361,14 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         else if(r.samples>=256 && r.samples0>=256 && r.energy0>.05f && r.energy<.7f*r.energy0)++stats.fit_rejected_jitter; // plain test passed, quantised/jitter test refused
         stats.fit_e_alt=r.energy_alt;stats.fit_photo_tested=r.photo_tested;stats.fit_photo_better=r.photo_better;stats.fit_photo_worse=r.photo_worse;
         stats.fit_photo_regions=r.photo_regions;stats.fit_photo_good=r.photo_regions_good;stats.fit_photo_e_fit=r.photo_e_fit;stats.fit_photo_e_cam=r.photo_e_cam;}}
+    na::camera_trust::PairFacts facts;facts.camera=s.camera;facts.width=c.w;facts.height=c.h;
     if(s.screen){void* p=nullptr;D3D12_RANGE range{112,272}; // the screen fit of this pair (flow_shaders.hpp FIT_HEAD: the fit buffer's first words), far group then near group
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){unsigned v[kFitHead],nv[kFitHead];float f[kFitHead],nf[kFitHead];memcpy(v,static_cast<const unsigned char*>(p)+112,sizeof v);memcpy(f,v,sizeof f);
             memcpy(nv,static_cast<const unsigned char*>(p)+112+kFitHead*4,sizeof nv);memcpy(nf,nv,sizeof nf);const bool split=nf[19]>0;
             const na::motion::screen::Params fp;
+            // The far group's fit (or the one fit of every depth) for the Referee's vote on a dropped camera.
+            for(unsigned k=0;k<na::motion::screen::kTerms;++k)facts.fit.theta[k]=f[k];
+            facts.fit.nearness_limit=f[11];facts.fit.valid=v[12]!=0;facts.fit_not_one=((v[18]>>8)&1u)!=0;facts.split=split;
             ++stats.screen_pairs;
             // Why a pair has no model, in the order the fit decides it.
             if(split)++stats.screen_split;if(split && nv[12])++stats.screen_near_valid;
@@ -384,7 +389,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
     if(!s.fit_only){void* p=nullptr;D3D12_RANGE range{0,64};
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){const auto* b=static_cast<const unsigned char*>(p);const auto* v=reinterpret_cast<const unsigned*>(b);
-            na::camera_trust::Observe(s.camera_lane, s.camera_source, s.frame, s.total, v);
+            na::camera_trust::Observe(s.camera_lane, s.camera_source, s.frame, s.total, v, &facts);
             if(s.total){for(unsigned j=0;j<8;++j)stats.total_sum[j]+=v[j];++stats.total_sum_pairs;
                 if(s.neighbour){stats.neighbour_moved+=v[9];stats.neighbour_last_moved=v[9];s.neighbour=false;}
                 if(v[8]){++stats.total_cuts;if(s.frame>stats.total_cut_frame)stats.total_cut_frame=s.frame;}} // a scene cut, learned here with no wait
@@ -468,7 +473,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     int image=-1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)!=c->last && free(*c->images[j])){image=static_cast<int>(j);break;}
     if(image<0){auto next=std::make_unique<Image>();if(!c->tex(c->image_format,next->tex) || !c->tex(DXGI_FORMAT_R8G8B8A8_UNORM,next->raw_color)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
         image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
-    slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation;
+    slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=static_cast<uint32_t>(c->images.size());

@@ -93,7 +93,7 @@ na_add_cpu_test(referee_inquiry)
 na_add_cpu_test(referee_verdict)
 na_add_cpu_test(referee_look_budget)
 # A found camera judged against the pictures: dropped when optical flow keeps correcting it (core/referee_camera_trust.hpp).
-na_add_cpu_test(referee_camera_trust)
+na_add_cpu_test(referee_camera_trust "${NA_CPU_ROOT}/src/core/motion_arbiter.cpp")
 # Which optical flow engine measures a game, decided once and remembered (core/referee_flow_ladder.hpp).
 na_add_cpu_test(referee_flow_ladder)
 # What kind of frames a game shows, on stand-ins for kinds of game not run yet (core/referee_kind.hpp).
