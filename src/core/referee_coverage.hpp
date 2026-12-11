@@ -174,6 +174,8 @@ public:
     int LastClass() const { return last_class_; }
     bool LastKept() const { return last_kept_; }
     uint64_t Decisions() const { return decisions_; }
+    // Times the share stayed high with no class left to try: the fault lies outside every class the host counts.
+    uint64_t Unexplained() const { return unexplained_; }
 
     // One Referee window. Returns true when the phase or the moved classes changed (the caller logs and publishes).
     bool Observe(const CoverageWindow& w, uint64_t now_ms, TrialPermission permit = {})
@@ -228,6 +230,7 @@ public:
                               "jitter is waiting for a trial (all tried, put back for now, or none left this window)",
                               base * 100.f, kThreshold * 100.f);
                 why_ = why_buf_;
+                ++unexplained_; // the host is asked who painted the pixels (core/referee_painter.hpp)
                 high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false;
                 const bool changed = !said_none_;
                 said_none_ = true;
@@ -357,7 +360,7 @@ private:
     std::array<uint64_t, kLeftClasses> still_until_{};
     int trial_ = -1, last_class_ = -1;
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
-    uint64_t decisions_ = 0;
+    uint64_t decisions_ = 0, unexplained_ = 0;
     uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
     uint32_t kept_before_ = 0;
     unsigned probation_ = 0;

@@ -71,6 +71,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include "core/referee_painter.hpp"
 
 namespace na::native11 {
 namespace {
@@ -2305,6 +2306,7 @@ void NoteDepthDirection(const Event& e)
 
 // ---------------------------------------------------------------- events
 void StopViewportJitterAfterScene();
+void PainterFinish(ID3D11DeviceContext* c);
 void TrackPlacementWrite(const Event& e, const Ctx* live = nullptr)
 {
     if (e.kind == Kind::Draw && g_lit.Learned() && g_lit.Peer(e.rt0)) {
@@ -2376,10 +2378,12 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads 
             g_screen.NoteOrdinalPixel(g_model.SceneDrawsThisFrame());
         }
         g_model.MarkFired();
+        PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
         Fire(c, l, Boundary::BeforeRead);
         StopViewportJitterAfterScene();
     } else if (e.kind == Kind::Draw && g_model.ShouldFireBeforeDraw(e) && !reserve_lit()) {
         g_model.MarkFired();
+        PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
         Fire(c, l, Boundary::BeforeHud);
         StopViewportJitterAfterScene();
     }
@@ -2657,6 +2661,315 @@ void CoarseBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     if (r != x->coarse_rate) CoarseApply(c, x, r);
 }
 
+// ---- The Referee asks who painted (core/referee_painter.hpp) -------------------------------------------
+// One frame, when the coverage trial has edges that ignore the jitter and no class of draws left to try:
+// every pass in draw order with its targets, depth use, viewport, jitter state and the pictures it reads, and
+// on a few lines of the scene picture which pass changed each pixel and which changed it last, by distance.
+// The game's immediate context only (a recorded list's draws are not seen one by one); a few times a run.
+struct PainterProbe {
+    std::atomic<bool> asked{false};
+    uint64_t seen = 0;
+    bool active = false;
+    unsigned runs = 0;
+    uint64_t last_tick = 0, frame = 0;
+    na::referee::painter::Recorder rec;
+    ComPtr<ID3D11Resource> colour, depth;
+    ComPtr<ID3D11Texture2D> lines;
+    UINT colour_sub = 0, width = 0, height = 0, bpp = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    UINT rows[na::referee::painter::kRows] = {};
+    const char* why_no_pixels = nullptr;
+} g_painter;
+constexpr unsigned kPainterRuns = 3;          // frames looked at in one run of the game
+constexpr uint64_t kPainterApartMs = 20000;   // and no closer together than this
+
+void PainterAsk(uint64_t count)
+{
+    if (count == g_painter.seen) return;
+    g_painter.seen = count;
+    if (count) g_painter.asked.store(true, std::memory_order_relaxed);
+}
+UINT PainterBytes(DXGI_FORMAT f)
+{
+    switch (f) {
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return 16;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: return 8;
+    case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R32_FLOAT: return 4;
+    default: return 0;
+    }
+}
+// Called where a frame's sample is set (Present).
+void PainterFrame(bool sample_live)
+{
+    auto& p = g_painter;
+    if (p.active) { // the frame before never handed its scene over: say what was seen
+        ComPtr<ID3D11DeviceContext> immediate;
+        if (ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire)) dev->GetImmediateContext(&immediate);
+        PainterFinish(immediate.Get());
+    }
+    if (!sample_live || p.runs >= kPainterRuns || !p.asked.load(std::memory_order_relaxed)) return;
+    const uint64_t tick = GetTickCount64();
+    if (p.runs && tick - p.last_tick < kPainterApartMs) return;
+    p.asked.store(false, std::memory_order_relaxed);
+    p.last_tick = tick;
+    ++p.runs;
+    p.frame = g_frame;
+    p.rec.Begin();
+    p.colour.Reset();
+    p.depth.Reset();
+    p.lines.Reset();
+    p.width = p.height = p.bpp = 0;
+    p.why_no_pixels = nullptr;
+    p.active = true;
+}
+// The lines of the scene picture as they are now, into `slot`. Caller is Inside.
+void PainterKeep(ID3D11DeviceContext* c, unsigned slot)
+{
+    auto& p = g_painter;
+    if (!p.lines || !p.colour) return;
+    for (unsigned r = 0; r < na::referee::painter::kRows; ++r) {
+        const D3D11_BOX box{0, p.rows[r], 0, p.width, p.rows[r] + 1, 1};
+        c->CopySubresourceRegion(p.lines.Get(), 0, 0, slot * na::referee::painter::kRows + r, 0, p.colour.Get(), p.colour_sub, &box);
+    }
+}
+// The scene colour bound to this draw: the picture whose lines are followed. Caller is Inside.
+void PainterColour(ID3D11DeviceContext* c)
+{
+    namespace pt = na::referee::painter;
+    auto& p = g_painter;
+    ComPtr<ID3D11RenderTargetView> view;
+    c->OMGetRenderTargets(1, &view, nullptr);
+    if (!view) { p.why_no_pixels = "the scene colour's view could not be read back from the game"; return; }
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> texture;
+    if (!resource || FAILED(resource.As(&texture))) { p.why_no_pixels = "the scene colour is not a flat picture"; return; }
+    D3D11_TEXTURE2D_DESC d{};
+    texture->GetDesc(&d);
+    D3D11_RENDER_TARGET_VIEW_DESC vd{};
+    view->GetDesc(&vd);
+    UINT mip = 0, slice = 0;
+    if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D) mip = vd.Texture2D.MipSlice;
+    else if (vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY) { mip = vd.Texture2DArray.MipSlice; slice = vd.Texture2DArray.FirstArraySlice; }
+    else { p.why_no_pixels = "the scene colour has several samples per pixel or is not a flat picture"; return; }
+    if (d.SampleDesc.Count != 1 || mip != 0) { p.why_no_pixels = "the scene colour has several samples per pixel or is drawn into a smaller level"; return; }
+    const UINT bpp = PainterBytes(d.Format);
+    if (!bpp || d.Height < 16) { p.why_no_pixels = "the scene colour's number format is not one the probe reads"; p.format = d.Format; return; }
+    ComPtr<ID3D11Device> dev;
+    c->GetDevice(&dev);
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = d.Width;
+    sd.Height = pt::kRows * pt::kMaxSlots;
+    sd.MipLevels = sd.ArraySize = 1;
+    sd.Format = d.Format;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (!dev || FAILED(dev->CreateTexture2D(&sd, nullptr, &p.lines))) { p.why_no_pixels = "no memory for the lines of the scene picture"; p.lines.Reset(); return; }
+    p.colour = resource;
+    p.colour_sub = D3D11CalcSubresource(0, slice, d.MipLevels);
+    p.width = d.Width;
+    p.height = d.Height;
+    p.bpp = bpp;
+    p.format = d.Format;
+    constexpr float at[pt::kRows] = {.30f, .40f, .48f, .56f, .66f}; // around the horizon, where far and near meet
+    for (unsigned r = 0; r < pt::kRows; ++r) p.rows[r] = (std::min)(UINT(float(d.Height) * at[r]), d.Height - 1);
+}
+void PainterBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices)
+{
+    namespace pt = na::referee::painter;
+    auto& p = g_painter;
+    if (!p.active || !x || x->deferred || t_inside) return;
+    const Id colour = g_sel_color.load(std::memory_order_relaxed), depth = g_sel_depth.load(std::memory_order_relaxed);
+    const Id second = g_sel_depth2.load(std::memory_order_relaxed);
+    pt::PassKey k;
+    k.target = x->rt0;
+    k.depth = x->depth;
+    k.target_w = x->target_width;
+    k.target_h = x->target_height;
+    if (x->vp_n) {
+        const auto& v = x->vps[0];
+        const float own[6] = {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth};
+        std::memcpy(k.viewport, own, sizeof own);
+    }
+    k.target_kind = !x->rt0 ? pt::Target::None : colour && x->rt0 == colour ? pt::Target::SceneColour : pt::Target::Other;
+    k.depth_kind = !x->depth ? pt::Depth::None : depth && x->depth == depth ? pt::Depth::Scene
+                 : second && x->depth == second ? pt::Depth::Second : pt::Depth::Other;
+    k.targets = x->rt_count;
+    k.still_class = x->vpj_still_class;
+    k.depth_test = x->depth_test;
+    k.depth_read_only = x->depth_read_only;
+    k.depth_write = x->depth_test && x->depth_writes && !x->depth_read_only;
+    k.mesh = vertices > kFullScreenPassVertices;
+    k.on_sample = x->vpj_applied;
+    k.sample_live = g_vpj_sample.load(std::memory_order_relaxed) != 0;
+    Inside in;
+    const pt::Step step = p.rec.Note(k, vertices);
+    if (k.target_kind == pt::Target::SceneColour && !p.colour && !p.why_no_pixels) PainterColour(c);
+    if (k.depth_kind == pt::Depth::Scene && !p.depth) {
+        ComPtr<ID3D11DepthStencilView> view;
+        c->OMGetRenderTargets(0, nullptr, &view);
+        if (view) view->GetResource(&p.depth);
+    }
+    if (step.keep) PainterKeep(c, step.slot);
+    // The pictures this draw's pixel shader reads that something draws into.
+    constexpr UINT kSlots = 24;
+    ID3D11ShaderResourceView* views[kSlots] = {};
+    c->PSGetShaderResources(0, kSlots, views);
+    for (auto* view : views) {
+        if (!view) continue;
+        ComPtr<ID3D11Resource> resource;
+        view->GetResource(&resource);
+        view->Release();
+        ComPtr<ID3D11Texture2D> texture;
+        if (!resource || FAILED(resource.As(&texture))) continue;
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        if (!(d.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL))) continue;
+        p.rec.AddRead({IdOf(resource.Get()), d.Width, d.Height, (d.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0});
+    }
+}
+// The depth on the followed lines, as the scene left it. Caller is Inside. Empty when it cannot be read.
+std::vector<float> PainterDepthLines(ID3D11DeviceContext* c, DXGI_FORMAT& format)
+{
+    namespace pt = na::referee::painter;
+    auto& p = g_painter;
+    std::vector<float> out;
+    ComPtr<ID3D11Texture2D> texture;
+    if (!p.depth || !p.width || FAILED(p.depth.As(&texture))) return out;
+    D3D11_TEXTURE2D_DESC d{};
+    texture->GetDesc(&d);
+    format = d.Format;
+    UINT stride = 0;
+    enum { Float32, Unorm24, Unorm16 } kind = Float32;
+    switch (d.Format) {
+    case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT: stride = 4; break;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: stride = 8; break;
+    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: stride = 4; kind = Unorm24; break;
+    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM: stride = 2; kind = Unorm16; break;
+    default: return out;
+    }
+    if (d.SampleDesc.Count != 1 || !d.Width || !d.Height) return out;
+    ComPtr<ID3D11Device> dev;
+    c->GetDevice(&dev);
+    D3D11_TEXTURE2D_DESC sd = d;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.MiscFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> copy;
+    if (!dev || FAILED(dev->CreateTexture2D(&sd, nullptr, &copy))) return out;
+    c->CopyResource(copy.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(c->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &m)) || !m.pData) return out;
+    out.resize(size_t(pt::kRows) * p.width);
+    for (unsigned r = 0; r < pt::kRows; ++r) {
+        const UINT y = (std::min)(UINT(uint64_t(p.rows[r]) * d.Height / p.height), d.Height - 1);
+        const auto* row = static_cast<const uint8_t*>(m.pData) + size_t(y) * m.RowPitch;
+        for (UINT i = 0; i < p.width; ++i) {
+            const UINT sx = (std::min)(UINT(uint64_t(i) * d.Width / p.width), d.Width - 1);
+            const uint8_t* at = row + size_t(sx) * stride;
+            float v = 0;
+            if (kind == Float32) std::memcpy(&v, at, 4);
+            else if (kind == Unorm24) { uint32_t u = 0; std::memcpy(&u, at, 4); v = float(u & 0xffffffu) / 16777215.f; }
+            else { uint16_t u = 0; std::memcpy(&u, at, 2); v = float(u) / 65535.f; }
+            out[size_t(r) * p.width + i] = v;
+        }
+    }
+    c->Unmap(copy.Get(), 0);
+    return out;
+}
+void PainterFinish(ID3D11DeviceContext* c)
+{
+    namespace pt = na::referee::painter;
+    auto& p = g_painter;
+    if (!p.active) return;
+    p.active = false;
+    Inside in;
+    const bool immediate = c && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+    const pt::Step step = p.rec.End();
+    if (!immediate && !p.why_no_pixels) p.why_no_pixels = "the scene was handed over from a recorded list";
+    if (immediate && step.keep) PainterKeep(c, step.slot);
+    const auto& passes = p.rec.Passes();
+    const unsigned slots = p.rec.Slots();
+    std::vector<uint8_t> lines;
+    std::vector<float> depth;
+    DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+    if (immediate && p.lines && slots > 1) {
+        depth = PainterDepthLines(c, depth_format);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(c->Map(p.lines.Get(), 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+            const size_t row_bytes = size_t(p.width) * p.bpp;
+            lines.resize(size_t(slots) * pt::kRows * row_bytes);
+            for (size_t row = 0; row < size_t(slots) * pt::kRows; ++row)
+                std::memcpy(lines.data() + row * row_bytes, static_cast<const uint8_t*>(m.pData) + row * m.RowPitch, row_bytes);
+            c->Unmap(p.lines.Get(), 0);
+        } else if (!p.why_no_pixels) p.why_no_pixels = "the lines of the scene picture could not be read back";
+    } else if (!p.why_no_pixels) p.why_no_pixels = "nothing was drawn into the scene colour on the game's own context while the sample was live";
+    const pt::Report rep = pt::Analyse(passes, lines.empty() ? nullptr : lines.data(), slots, p.width, p.bpp, depth.empty() ? nullptr : depth.data());
+    const auto tag = [](uint64_t id) { return unsigned((id >> 4) & 0xffffffu); };
+    const unsigned long long frame = static_cast<unsigned long long>(p.frame);
+    na::eventlog::Emit("native11_painter",
+        "frame=%llu look=%u_of_%u passes=%zu more_passes=%d kept_pictures=%u colour=%06x %ux%u format=%u depth_format=%u depth_known=%d reversed=%d "
+        "lines_y=%u,%u,%u,%u,%u pixels{background=%u farthest=%u far=%u middle=%u near=%u} pixels_followed=%d why=\"%s\"",
+        frame, p.runs, kPainterRuns, passes.size(), p.rec.Overflow() ? 1 : 0, slots, tag(g_sel_color.load(std::memory_order_relaxed)), p.width, p.height,
+        unsigned(p.format), unsigned(depth_format), rep.depth_known ? 1 : 0, rep.reversed ? 1 : 0, p.rows[0], p.rows[1], p.rows[2], p.rows[3], p.rows[4],
+        rep.band_pixels[0], rep.band_pixels[1], rep.band_pixels[2], rep.band_pixels[3], rep.band_pixels[4], lines.empty() ? 0 : 1,
+        lines.empty() ? (p.why_no_pixels ? p.why_no_pixels : "no pixels") :
+        "the Referee's coverage trial has edges that ignore the jitter and no class of draws left to try: this frame's passes in draw order, "
+        "and who painted the far and the near pixels");
+    const auto pct = [&](uint32_t n, unsigned band) { return rep.band_pixels[band] ? 100.f * float(n) / float(rep.band_pixels[band]) : 0.f; };
+    for (size_t i = 0; i < passes.size(); ++i) {
+        const pt::Pass& a = passes[i];
+        const pt::PassKey& k = a.key;
+        char reads[320] = "";
+        int at = 0;
+        for (unsigned r = 0; r < a.n_reads && at < int(sizeof reads) - 40; ++r)
+            at += std::snprintf(reads + at, sizeof reads - size_t(at), "%s%06x:%ux%u%s%s", r ? "," : "", tag(a.reads[r].id), a.reads[r].w, a.reads[r].h,
+                                a.reads[r].depth ? ":depth" : "", a.reads[r].id == g_sel_depth.load(std::memory_order_relaxed) ? ":scene_depth"
+                                : a.reads[r].id == g_sel_color.load(std::memory_order_relaxed) ? ":scene_colour" : "");
+        char share[320] = "not_followed";
+        if (a.slot >= 1 && !lines.empty()) {
+            const auto& s = rep.shares[i];
+            std::snprintf(share, sizeof share, "painted_pct{background=%.1f farthest=%.1f far=%.1f middle=%.1f near=%.1f} "
+                          "last_pct{background=%.1f farthest=%.1f far=%.1f middle=%.1f near=%.1f}",
+                          pct(s.painted[0], 0), pct(s.painted[1], 1), pct(s.painted[2], 2), pct(s.painted[3], 3), pct(s.painted[4], 4),
+                          pct(s.last[0], 0), pct(s.last[1], 1), pct(s.last[2], 2), pct(s.last[3], 3), pct(s.last[4], 4));
+        }
+        na::eventlog::Emit("native11_painter_pass",
+            "frame=%llu pass=%zu target=%s:%06x %ux%u targets=%u depth=%s:%06x test=%d write=%d read_only=%d kind=%s draws=%u vertices=%llu "
+            "jitter=%s class=%s viewport=%.1f,%.1f,%.1f,%.1f depth_range=%.4f,%.4f reads=[%s%s] %s",
+            frame, i, k.target_kind == pt::Target::SceneColour ? "scene_colour" : k.target_kind == pt::Target::Other ? "other" : "none", tag(k.target),
+            k.target_w, k.target_h, unsigned(k.targets),
+            k.depth_kind == pt::Depth::Scene ? "scene" : k.depth_kind == pt::Depth::Second ? "second" : k.depth_kind == pt::Depth::Other ? "other" : "none",
+            tag(k.depth), k.depth_test ? 1 : 0, k.depth_write ? 1 : 0, k.depth_read_only ? 1 : 0, k.mesh ? "mesh" : "screen", a.draws,
+            static_cast<unsigned long long>(a.vertices), k.on_sample ? "on_sample" : k.sample_live ? "game_grid" : "after_handover",
+            k.still_class ? StillClassName(k.still_class) : "none", k.viewport[0], k.viewport[1], k.viewport[2], k.viewport[3], k.viewport[4], k.viewport[5],
+            reads, a.more_reads ? ",more" : "", share);
+    }
+    // In one line: the pass that most often had the last word on each distance.
+    if (!lines.empty()) {
+        char last[400] = "";
+        int at = 0;
+        for (unsigned b = 0; b < pt::kBands && at < int(sizeof last) - 60; ++b) {
+            size_t best = 0;
+            uint32_t most = 0;
+            for (size_t i = 0; i < passes.size(); ++i) if (rep.shares[i].last[b] > most) { most = rep.shares[i].last[b]; best = i; }
+            if (!most) continue;
+            at += std::snprintf(last + at, sizeof last - size_t(at), "%s%s=pass_%zu(%.0f%%,%s)", at ? " " : "", pt::BandName(b), best, pct(most, b),
+                                passes[best].key.on_sample ? "on_sample" : "game_grid");
+        }
+        na::eventlog::Emit("native11_painter", "frame=%llu last_word{%s}", frame, last);
+    }
+    p.colour.Reset();
+    p.depth.Reset();
+    p.lines.Reset();
+}
+
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
     Ctx* x = Get(c);
@@ -2664,6 +2977,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
     { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
+    PainterBeforeDraw(c, x, vertices);
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
         if (x->sampler_policy != policy) {
@@ -3465,6 +3779,7 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
                 g_lit.observed_proven = true;
                 if (g_lit.steer && !g_model.FiredThisFrame()) {
                     g_model.MarkFired();
+                    PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
                     Fire(c, lock, Boundary::BeforeRead, false, source.Get(), SrvUse(view.Get()), probe.Proof());
                     StopViewportJitterAfterScene();
                     g_lit.observed_proven = g_frame_delivered;
@@ -3524,6 +3839,7 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
         }
         if (g_model.FiredThisFrame()) return {};
         g_model.MarkFired();
+        PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
         Fire(c, lock, Boundary::BeforeRead, true, nullptr, {}, 0, scaled_facts);
         StopViewportJitterAfterScene();
         return {};
@@ -5180,6 +5496,7 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
             g_lit.LostObservation();
         if (it != g_lists.end() && g_model.ShouldFireBeforeList(g_model.Summarize(it->second.events))) {
             g_model.MarkFired();
+            PainterFinish(c); // the Referee's question ends with the scene: its last pass is kept before the picture is taken
             Fire(c, l, Boundary::BeforeList);
             StopViewportJitterAfterScene();
             it = g_lists.find(list); // g_mu was let go during the callback
@@ -5718,6 +6035,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         std::memcpy(&sample, g_next_jitter, sizeof(sample));
     }
     g_vpj_sample.store(sample, std::memory_order_release);
+    PainterFrame(sample != 0);
     g_jitter_requested = false;
     const bool coarse = g_coarse.load(std::memory_order_relaxed) != 0;
     g_coarse_open.store(coarse, std::memory_order_relaxed); // the next frame's scene may be shaded in blocks
@@ -6255,6 +6573,7 @@ void SetSceneOverlayJitter(bool on, const char* why)
 }
 bool SceneOverlayJitter() { return g_vpj_overlays.load(std::memory_order_relaxed); }
 uint32_t UnjitteredSceneMeshes() { return g_vpj_frame_still_meshes; }
+void AskWhoPainted(uint64_t count) { PainterAsk(count); }
 void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses])
 {
     for (auto& n : out) n = 0;

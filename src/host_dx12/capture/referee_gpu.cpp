@@ -168,6 +168,7 @@ struct State {
         // measured pairs, black onsets/returns and lasting black cells (the trial's black guard).
         CoverageTrial coverage;
         bool coverage_hinted = false;
+        uint64_t coverage_unexplained_seen = 0;
         uint32_t win_pairs = 0;
         float win_black_events = 0, win_black_cells = 0, win_black_flashes = 0;
         FlashCount flashes;
@@ -184,6 +185,7 @@ struct State {
     std::atomic<uint64_t> left_by_class[2][kLeftClasses]{};          // the hosts' draws left off the jitter, this window
     std::atomic<uint32_t> coverage_mask[2]{};                        // classes the hosts move onto the sample
     std::atomic<uint64_t> coverage_decisions[2]{};
+    std::atomic<uint64_t> coverage_unexplained[2]{}; // windows in a row of high share with no class left, added up
     std::atomic<int> coverage_last_class[2]{-1, -1}, coverage_trial[2]{-1, -1};
     std::atomic<bool> coverage_last_kept[2]{};
     const char* overlay_why[2]{};
@@ -620,6 +622,11 @@ void emit_window(bool force)
             index, g.picture_decisions[unsigned(na::referee::Control::CoverageMove)]);
         const bool coverage_changed = expired ? control.coverage.CancelTrial(now) :
             current && control.coverage.Observe(cw, now, permission);
+        if (const uint64_t unexplained = control.coverage.Unexplained(); unexplained != control.coverage_unexplained_seen) {
+            // A new scene starts its count again: only a rise is passed on.
+            if (unexplained > control.coverage_unexplained_seen) g.coverage_unexplained[index].fetch_add(1, std::memory_order_relaxed);
+            control.coverage_unexplained_seen = unexplained;
+        }
         if (!control.coverage.HeldBack()) na::referee_ledger::Withdraw(na::referee::Control::CoverageMove, index);
         if (!coverage_changed && control.coverage.HeldBack()) ledger_sync(index);
         if (coverage_changed) {
@@ -2017,6 +2024,7 @@ CoverageDecision LastCoverageDecision(shadow::Path path)
     d.cls = g.coverage_last_class[index].load(std::memory_order_relaxed);
     d.kept = g.coverage_last_kept[index].load(std::memory_order_relaxed);
     d.trial = g.coverage_trial[index].load(std::memory_order_relaxed);
+    d.unexplained = g.coverage_unexplained[index].load(std::memory_order_relaxed);
     return d;
 }
 

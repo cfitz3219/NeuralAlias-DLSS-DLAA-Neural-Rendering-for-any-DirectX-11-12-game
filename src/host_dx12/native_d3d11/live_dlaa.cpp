@@ -1974,6 +1974,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             const auto decision = referee::gpu::LastCoverageDecision(referee::shadow::Path::Native11);
             native11::SetCoverage(referee::gpu::CoverageMoveMask(referee::shadow::Path::Native11), decision.trial, decision.decisions,
                                   decision.cls, decision.kept);
+            native11::AskWhoPainted(decision.unexplained);
         }
         const auto amount = !frame.raster.shader_depth_aligned && !still_meshes && !debug_jitter.value &&
             frame.recovery_tool == referee::RecoveryTool::None &&
