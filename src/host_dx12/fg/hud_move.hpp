@@ -44,6 +44,7 @@ public:
         uint64_t pixels_moving = 0, pixels_fixed = 0;    // interface pixels in tiles of each class
         double shift_px_sum = 0;                         // placement shift of the moving tiles (|(1-t) v|)
         uint64_t shift_n = 0;
+        double scene_vx_sum = 0, scene_vy_sum = 0;       // scene motion under the interface pixels of frame n (per pixel, summed)
         uint64_t fallback{0};                            // frames pasted the T2 way (reasons below)
         uint64_t fallback_pair = 0, fallback_reset = 0, fallback_motion = 0, fallback_off = 0, fallback_size = 0;
     };

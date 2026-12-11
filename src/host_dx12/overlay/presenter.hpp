@@ -208,6 +208,7 @@ struct LiveStats {
     uint32_t move_on = 1, move_ready = 0;
     uint64_t move_frames = 0, move_pictures = 0, move_tiles_moving = 0, move_tiles_fixed = 0, move_pixels_moving = 0, move_pixels_fixed = 0;
     float move_shift_px = 0;
+    float move_scene_vx = 0, move_scene_vy = 0; // mean scene motion Frame Generation was given under the interface
     uint64_t move_fb_pair = 0, move_fb_reset = 0, move_fb_motion = 0, move_fb_off = 0, move_fb_size = 0;
     char steady_why[112] = "";
     // Display: the refresh rate Windows reports now, the display's maximum (x2's ceiling), whether

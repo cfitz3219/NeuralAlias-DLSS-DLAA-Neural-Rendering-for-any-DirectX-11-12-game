@@ -15,7 +15,7 @@ using Microsoft::WRL::ComPtr;
 namespace na::fg {
 namespace {
 // Counters written per classified frame (zeroed before the frame, read back later).
-constexpr uint32_t kCounters = 8; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, -, -
+constexpr uint32_t kCounters = 8; // tiles_moving, tiles_fixed, pixels_moving, pixels_fixed, shift_sum (1/16 px), shift_n, scene motion x, y under the interface (1/16 px, signed)
 constexpr uint32_t kTileWords = 4; // tile class: class, vx, vy (float bits), interface pixels in the tile
 constexpr uint32_t kStatWords = 8; // tile stats: interface, moved, fixed, matched vx, vy (1/16 px), all vx, vy (1/16 px)
 constexpr uint32_t kSrvs = 5, kUavs = 6, kPerPage = kSrvs + kUavs;
@@ -215,6 +215,9 @@ void main(uint3 id : SV_DispatchThreadID)
     tile_class.Store(id.x * 16 + 8, asuint(v.y));
     tile_class.Store(id.x * 16 + 12, own);
     if (own) {
+        // The scene motion Frame Generation was given under this tile's interface (its own pixels only).
+        counters.InterlockedAdd(24, asuint(asint(tile_stats.Load(id.x * 32 + 20))));
+        counters.InterlockedAdd(28, asuint(asint(tile_stats.Load(id.x * 32 + 24))));
         if (cls) {
             counters.InterlockedAdd(0, 1); counters.InterlockedAdd(8, own);
             counters.InterlockedAdd(16, uint(round(speed * 8.0))); // |(1-t) v| at x2, in 1/16 px
@@ -536,6 +539,8 @@ void HudMove::collect()
         stats_.pixels_fixed += c[3];
         stats_.shift_px_sum += c[4] / 16.0;
         stats_.shift_n += c[5];
+        stats_.scene_vx_sum += static_cast<int32_t>(c[6]) / 16.0;
+        stats_.scene_vy_sum += static_cast<int32_t>(c[7]) / 16.0;
         submitted_[page] = 0;
     }
     D3D12_RANGE none{0, 0};

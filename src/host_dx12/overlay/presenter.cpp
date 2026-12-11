@@ -1925,6 +1925,8 @@ LiveStats GetLiveStats()
         s.move_tiles_moving = ms.tiles_moving; s.move_tiles_fixed = ms.tiles_fixed;
         s.move_pixels_moving = ms.pixels_moving; s.move_pixels_fixed = ms.pixels_fixed;
         s.move_shift_px = ms.shift_n ? float(ms.shift_px_sum / double(ms.shift_n)) : 0.f;
+        { const double px = double(ms.pixels_moving + ms.pixels_fixed);
+          s.move_scene_vx = px > 0 ? float(ms.scene_vx_sum / px) : 0.f; s.move_scene_vy = px > 0 ? float(ms.scene_vy_sum / px) : 0.f; }
         s.move_fb_pair = ms.fallback_pair; s.move_fb_reset = ms.fallback_reset; s.move_fb_motion = ms.fallback_motion;
         s.move_fb_off = ms.fallback_off; s.move_fb_size = ms.fallback_size;
     }
