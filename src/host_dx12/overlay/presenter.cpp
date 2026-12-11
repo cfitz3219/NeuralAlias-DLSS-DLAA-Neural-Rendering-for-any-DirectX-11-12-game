@@ -80,20 +80,7 @@ std::mutex g_metrics_m;
 na::latency::Samples g_intervals, g_present_calls, g_ready_ages, g_real_ages;
 na::latency::Samples g_gpu_first_copy, g_gpu_copy_interval;
 std::atomic<uint32_t> g_requested_sync{0}, g_requested_flags{0};
-// VARIANT: fg/our-own-screen-sync
-// On (default): while Frame Generation presents, every picture (real and generated) waits for the
-// display's refresh (sync interval 1, tearing flag removed), whatever the game asked for. The game's own
-// V-Sync may then stay off: a game that reads V-Sync as "lock to 60" no longer caps Frame Generation, and
-// the screen does not tear (Cort 2026-12-10, WWII x3: lines running up the screen = tearing, gone with the
-// game's V-Sync, which locked the game to 60). With VRR the refresh follows the pictures up to the
-// display's maximum, which the x2/x3 ceiling already respects. Off: the game's own sync and flags, as before.
-// Cort 2026-12-11 12:46 AM PT: "automatically on always, unless in game v-sync is detected", with a switch
-// hidden in the debugging menu. So when the game itself asks for V-Sync (sync interval 1 or more) we stand
-// aside and present exactly as the game asked; ours acts only while the game's V-Sync is off. The switch is
-// not remembered: every start is on.
-std::atomic<bool> g_screen_sync{true};
-std::atomic<uint64_t> g_screen_synced{0}; // presents we put on the refresh although the game asked for none
-std::atomic<int> g_screen_sync_state{0};   // ScreenSyncState: what the last frame with generated pictures did
+// VARIANT: fg/our-own-screen-sync: overlay/screen_sync.hpp (one state for every hook and this presenter).
 // Render-small (SetRenderScale).
 std::atomic<float> g_render_scale{1.f};
 std::atomic<UpscaleFn> g_upscale{nullptr};
@@ -1395,21 +1382,10 @@ DWORD WINAPI present_thread(LPVOID p)
         LONGLONG anchor = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
         if (anchor < ready.QuadPart) anchor = ready.QuadPart;
         uint32_t steps = job.count + 1;
-        // Our own screen sync (variant fg/our-own-screen-sync): a frame with generated pictures goes out on the refresh.
-        // The game's own V-Sync, when it asks for it, decides; ours stands aside.
-        const bool screen_sync = job.count && job.sync == 0 && g_screen_sync.load(std::memory_order_relaxed);
-        if (job.count) {
-            const int state = !g_screen_sync.load(std::memory_order_relaxed) ? kScreenSyncSwitchedOff
-                            : job.sync ? kScreenSyncGameVsync : kScreenSyncActive;
-            if (g_screen_sync_state.exchange(state, std::memory_order_relaxed) != state)
-                na::eventlog::Emit("fg_screen", "our own V-Sync %s (game asks for sync interval %u)",
-                                   state == kScreenSyncActive ? "ON: generated pictures wait for the display's refresh"
-                                   : state == kScreenSyncGameVsync ? "stands aside: the game's own V-Sync is on and decides"
-                                   : "OFF: switched off in the debugging menu", job.sync);
-        }
-        const UINT sync = screen_sync ? 1u : job.sync;
-        const UINT flags = screen_sync ? (job.flags & ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING)) : job.flags;
-        if (screen_sync && job.sync == 0) g_screen_synced.fetch_add(steps, std::memory_order_relaxed);
+        // Our own V-Sync (variant fg/our-own-screen-sync, overlay/screen_sync.hpp): every picture of this frame,
+        // real and generated, goes out on the refresh unless the game's own V-Sync is on.
+        UINT sync = job.sync, flags = job.flags;
+        ApplyScreenSync(job.sync, job.flags, sync, flags, steps);
         double interval_ms = static_cast<double>(job.frame_ms) / static_cast<double>(steps);
         for (uint32_t i = 0; i < steps; ++i) {
             LONGLONG target = anchor + static_cast<LONGLONG>(interval_ms * static_cast<double>(i) * ticks_per_ms);
@@ -1971,6 +1947,7 @@ void SetFrameGenModel(uint32_t model)
 void SetFrameGeneration(uint32_t generated)
 {
     na::fg::SetLiveChoice(generated);
+    if (generated) SetScreenSync(true, "because Frame Generation was switched on"); // Cort 2026-12-11 1:56 AM PT
     na::settings::Settings& st = na::settings::Get();
     const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
     const uint32_t ask = na::fglive::ModelToAskWhenTurnedOn(generated, st.fg_model.load(), nvidia);
@@ -3196,13 +3173,6 @@ void ForgetChain(IDXGISwapChain* sc)
     teardown_chain_locked(*c, 1000);
 }
 
-void SetScreenSync(bool on)
-{
-    if (g_screen_sync.exchange(on, std::memory_order_relaxed) != on)
-        na::eventlog::Emit("fg_screen", "our own V-Sync switched %s in the debugging menu", on ? "on" : "off");
-}
-bool ScreenSync() { return g_screen_sync.load(std::memory_order_relaxed); }
-int ScreenSyncState() { return g_screen_sync_state.load(std::memory_order_relaxed); }
 void SetDisplayHzForTest(float hz) { g_display_hz_override.store(hz, std::memory_order_relaxed); }
 void SetWorkerGateForTest(HANDLE entered, HANDLE resume)
 {
