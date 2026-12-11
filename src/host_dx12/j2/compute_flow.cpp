@@ -31,6 +31,7 @@
 namespace na::j2::compute_flow {
 std::atomic<uint32_t> g_loosen{settings::kObjectFlowLoosen}; // tests can exercise other thresholds
 std::atomic<bool> g_candidates{true}; // SetFrameCandidates; read at each Record
+std::atomic<bool> g_candidates_nvidia{true}; // SetFrameCandidatesForNvidia (variant flow/frame-candidates-for-nvidia)
 std::atomic<bool> g_screen_fit{true}; // SetScreenFit; read at each Record
 using Microsoft::WRL::ComPtr;using Lease=na::nr::native::RecordingLease;
 namespace {
@@ -59,7 +60,7 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=12,kUav=8; // descriptors per table: SRVs t0..t7, then UAVs u0..u3
-constexpr unsigned kTables=8; // per recording: encode, accept or measure, the scene-cut state, the scene-cut picture, the frame candidates, the screen fit's three programs
+constexpr unsigned kTables=10; // per recording (8, 9: the frame candidates on NVIDIA's grid, in and out): encode, accept or measure, the scene-cut state, the scene-cut picture, the frame candidates, the screen fit's three programs
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
@@ -93,6 +94,12 @@ struct Context {
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
     // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or none.
     ComPtr<ID3D12PipelineState> pso_cand_clear,pso_cand_count,pso_cand_pick,pso_cand_apply;
+    // VARIANT: flow/frame-candidates-for-nvidia
+    // The frame candidates also reconsider NVIDIA's grid (it locks onto a repeating texture as the AMD search does:
+    // a 5 px pan of a repeating map came back ~220 px wrong on most blocks, 2026-12-10). Needs an 8 px grid cell.
+    ComPtr<ID3D12PipelineState> pso_cand_engine_in,pso_cand_engine_out;
+    ComPtr<ID3D12Resource> engine_whole,engine_fixed; // R16G16_SINT: NVIDIA's grid in whole pixels (gw x gh); its reconsidered copy (the engine's size)
+    unsigned engine_fixed_w=0,engine_fixed_h=0;
     ComPtr<ID3D12Resource> votes,grid,top; // 256x256 R32_UINT, always UAV; the grid handed on (R16G16_SINT, one vector per 8x8 block); 48 bytes, always UAV
     // VARIANT: motion/screen-fit (flow_shaders.hpp fit_sample / fit_accum / fit_solve). All three programs or none.
     ComPtr<ID3D12PipelineState> pso_fit_sample,pso_fit_accum,pso_fit_solve,pso_fit_reduce;
@@ -253,6 +260,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     // The frame candidates are optional: without their programs or working memory the search's grid is used as it is.
     if(c.pso_cand_apply && !(c.tex(DXGI_FORMAT_R32_UINT,c.votes,256,256,U) && c.tex(DXGI_FORMAT_R16G16_SINT,c.grid,(w+7)/8,(h+7)/8,S) && c.buffer(48,D3D12_HEAP_TYPE_DEFAULT,U,c.top))){
         c.pso_cand_clear.Reset();c.pso_cand_count.Reset();c.pso_cand_pick.Reset();c.pso_cand_apply.Reset();}
+    if(c.pso_cand_engine_in && !(c.pso_cand_apply && c.tex(DXGI_FORMAT_R16G16_SINT,c.engine_whole,(w+7)/8,(h+7)/8,S))){c.pso_cand_engine_in.Reset();c.pso_cand_engine_out.Reset();}
     queue->GetTimestampFrequency(&c.frequency);c.used_ms=GetTickCount64();
     c.note_vram("measured motion at this picture size (8 kept pictures and the measuring textures)");return true;
 }
@@ -432,7 +440,45 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     ID3D12Resource* grid=c->engine.Grid();
     // The other engine's grid has its own cell size: the candidates pass (8x8 cells) is the AMD search's.
     stats.cand_on=!other_engine && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed);
-    if(stats.cand_on){
+    // NVIDIA's grid: the same candidates, when its cell is the search's 8 px (flow/frame-candidates-for-nvidia).
+    bool engine_cand=false;
+    if(other_engine && f.engine_block==8 && c->pso_cand_engine_in && c->pso_cand_engine_out && c->pso_cand_apply && g_candidates.load(std::memory_order_relaxed) && g_candidates_nvidia.load(std::memory_order_relaxed)){
+        const auto gd=f.engine_grid->GetDesc();
+        if(!c->engine_fixed || c->engine_fixed_w!=unsigned(gd.Width) || c->engine_fixed_h!=gd.Height){
+            c->engine_fixed.Reset();
+            if(c->tex(DXGI_FORMAT_R16G16_SINT,c->engine_fixed,unsigned(gd.Width),gd.Height,S)){c->engine_fixed_w=unsigned(gd.Width);c->engine_fixed_h=gd.Height;}
+        }
+        engine_cand=c->engine_fixed!=nullptr;
+    }
+    if(engine_cand){
+        stats.cand_on=true;++stats.engine_candidates;
+        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f; // whole pixels per engine step
+        const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
+        const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
+        move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);
+        c->srv(work,8,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);c->uav(work,8,kUav+1,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->bind_compute(l,work,8);c->dispatch_bound(l,c->pso_cand_engine_in.Get(),cc,false,groups_x,groups_y);order(l);
+        move(l,c->engine_whole.Get(),U,S);
+        move(l,c->grid.Get(),S,U);
+        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
+        c->srv(work,4,0,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->srv(work,4,5,im.tex.Get(),c->image_format);c->srv(work,4,6,prev.tex.Get(),c->image_format);
+        c->uav(work,4,kUav+0,c->votes.Get(),DXGI_FORMAT_R32_UINT);c->uav(work,4,kUav+1,c->grid.Get(),DXGI_FORMAT_R16G16_SINT);c->raw_uav(work,4,kUav+2,c->top.Get(),12);
+        c->bind_compute(l,work,4);
+        c->dispatch_bound(l,c->pso_cand_clear.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_count.Get(),cc,false,groups_x,groups_y);order(l);
+        c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l);
+        c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l);
+        move(l,c->grid.Get(),U,S);
+        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,40);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+        move(l,c->engine_fixed.Get(),S,U);
+        c->srv(work,9,0,f.engine_grid,DXGI_FORMAT_R16G16_SINT);c->srv(work,9,1,c->engine_whole.Get(),DXGI_FORMAT_R16G16_SINT);c->srv(work,9,2,c->grid.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->uav(work,9,kUav+1,c->engine_fixed.Get(),DXGI_FORMAT_R16G16_SINT);
+        c->bind_compute(l,work,9);c->dispatch_bound(l,c->pso_cand_engine_out.Get(),cc,false,(c->engine_fixed_w+7)/8,(c->engine_fixed_h+7)/8);order(l);
+        move(l,c->engine_fixed.Get(),U,S);move(l,f.engine_grid,S,kCommon0);
+        slot.candidates=true;
+    }
+    if(stats.cand_on && !engine_cand){
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         move(l,c->grid.Get(),S,U);
@@ -453,11 +499,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // AMD outputs integral pixels; FlowExpand decodes NVOFA S10.5. Cancel
     // its /32 here. Grid spacing and value scale are separate conventions.
     const auto kCommon=D3D12_RESOURCE_STATE_COMMON;
-    if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
+    if(engine_cand)grid=c->engine_fixed.Get(); // NVIDIA's grid, reconsidered (its own unit and cell)
+    else if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
     c->expand.SetVectorScale(other_engine?f.engine_scale:32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
     ep.image_to_raster_px[0]=encode.x;ep.image_to_raster_px[1]=encode.y;
     bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
-    order(l);if(other_engine)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
+    order(l);if(other_engine && !engine_cand)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
     // M3 (camera_fit_gpu.hpp): fit the rigid camera correction on this exact pair, on the GPU, before
     // the residual is derived, so the residual and the arbiter's tier 2 use the same corrected camera.
     ID3D12Resource* fix=nullptr;
@@ -626,6 +673,7 @@ void RecordCutShow(ID3D12GraphicsCommandList* l,const Ticket& t,ID3D12Resource* 
 }
 void SetLoosen(uint32_t percent){g_loosen.store(percent>100?100u:percent,std::memory_order_relaxed);}
 void SetFrameCandidates(bool on){g_candidates.store(on,std::memory_order_relaxed);}
+void SetFrameCandidatesForNvidia(bool on){g_candidates_nvidia.store(on,std::memory_order_relaxed);}
 void SetScreenFit(bool on){g_screen_fit.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     if(slot.cut_seed){c->cut_seeded=true;slot.cut_seed=false;}

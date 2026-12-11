@@ -16,6 +16,6 @@ struct FlowEntry {
 inline constexpr FlowEntry kFlowEntries[] = {
     {0, "encode"},     {0, "accept"},     {0, "measure"},   {0, "cut_state"},  {0, "cut_show"},
     {0, "fit_sample"}, {0, "fit_accum"},  {0, "fit_solve"}, {0, "fit_reduce"},
-    {1, "cand_clear"}, {1, "cand_count"}, {1, "cand_pick"}, {1, "cand_apply"},
+    {1, "cand_clear"}, {1, "cand_count"}, {1, "cand_pick"}, {1, "cand_apply"}, {1, "cand_engine_in"}, {1, "cand_engine_out"},
 };
 } // namespace na::j2

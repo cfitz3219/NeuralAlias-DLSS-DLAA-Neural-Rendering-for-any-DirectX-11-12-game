@@ -95,6 +95,8 @@ void SetLoosen(uint32_t percent);
 // vectors before anything reads it (core/flow_candidates.hpp); off, the grid is used as the search
 // left it. For the GPU fixtures' with/without comparison; no setting reaches it. Read at each Record.
 void SetFrameCandidates(bool on);
+// Variant flow/frame-candidates-for-nvidia (default on): the frame candidates also reconsider NVIDIA's grid.
+void SetFrameCandidatesForNvidia(bool on);
 // VARIANT: motion/screen-fit
 // On by default. Frame::total only: the screen's own motion is fitted to the block centres the
 // pictures can measure, and `measure` follows it where they cannot (core/screen_motion.hpp). Off,
@@ -140,6 +142,7 @@ struct Stats {
     // is exactly still when there is no model; 4 and 5, the search's vector handed on, are no longer
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
+    uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)
     uint64_t engine_pairs=0; // pairs whose vectors came from the other engine (Frame::engine_grid) instead of the AMD search
     uint64_t sampled_pairs=0; // total pairs whose `measure` decided only the pixels a folded level keeps (Frame::sample_x)
     bool total_mode=false; // the latest recording was a Frame::total one (the last sample's counts are then the measure codes)

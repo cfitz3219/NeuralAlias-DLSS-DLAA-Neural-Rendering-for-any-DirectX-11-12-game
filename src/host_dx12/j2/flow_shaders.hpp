@@ -1071,6 +1071,8 @@ Texture2D<float4> t_cur  : register(t5);
 Texture2D<float4> t_prev : register(t6);
 RWTexture2D<uint> u_votes : register(u0);
 RWTexture2D<int2> u_grid  : register(u1);
+Texture2D<int2>   t_whole  : register(t1); // cand_engine_out: the other engine's grid in whole pixels (cand_engine_in's answer)
+Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: the same after cand_apply
 RWByteAddressBuffer u_top : register(u2);
 SamplerState s_lin : register(s0);
 cbuffer C : register(b0) {
@@ -1088,6 +1090,28 @@ static const float kRatio = 0.8, kGain = 0.001;
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 bool votes(int2 v) { return any(v != 0) && abs(v.x) <= kWindow && abs(v.y) <= kWindow; }
 int2 vector_of(uint packed) { return int2(int(packed & 255u) - 128, int((packed >> 8) & 255u) - 128); }
+// The other engine (NVIDIA's) gives a grid with its own unit: snap_px holds the whole pixels one of its
+// steps is worth. cand_engine_in hands the candidates its vectors in whole pixels; cand_engine_out keeps
+// the engine's own fine vector wherever the candidates left the block alone, and puts the candidate,
+// in the engine's unit, where they changed it (an engine that locked onto a repeat of the texture).
+[numthreads(8, 8, 1)]
+void cand_engine_in(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= gw || id.y >= gh) return;
+    uint ww, hh; t_grid.GetDimensions(ww, hh);
+    int2 v = (id.x < ww && id.y < hh) ? t_grid.Load(int3(id.xy, 0)) : int2(0, 0);
+    u_grid[id.xy] = int2(round(float2(v) * snap_px));
+}
+[numthreads(8, 8, 1)]
+void cand_engine_out(uint3 id : SV_DispatchThreadID) {
+    uint ww, hh; t_grid.GetDimensions(ww, hh);
+    if (id.x >= ww || id.y >= hh) return;
+    int2 v = t_grid.Load(int3(id.xy, 0));
+    if (id.x < gw && id.y < gh) {
+        int2 whole = t_whole.Load(int3(id.xy, 0)), chosen = t_chosen.Load(int3(id.xy, 0));
+        if (any(chosen != whole)) v = int2(round(float2(chosen) / max(snap_px, 1e-6)));
+    }
+    u_grid[id.xy] = v;
+}
 [numthreads(8, 8, 1)]
 void cand_clear(uint3 id : SV_DispatchThreadID) {
     if (id.x < 256 && id.y < 256) u_votes[id.xy] = 0u;
