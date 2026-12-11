@@ -41,6 +41,7 @@ try {
         Check ($ini -match '(?m)^looking_glass=1\r?$') "$api the Loupe window is switched on in the game's settings"
         Check ($ini -match '(?m)^menu=glass\r?$' -and $ini -match '(?m)^installed_parts=dlss,fsr\r?$') "$api glass menu and installed parts written"
         Check ($ini -match '(?m)^build_commit=0123456789abcdef') "$api build hash written"
+        Check ($ini -match '(?m)^capture_frames=12\r?$' -and $ini -match '(?m)^capture_auto=0\r?$') "$api installs with 12-frame captures and automatic capture off"
         if ($api -eq 'Dx11') { Check ($ini -match '(?m)^dx11_proxy=1\r?$' -and $ini -match '(?ms)^\[native11\]\r?\nenabled=1') 'Dx11 settings are the DirectX 11 package settings' }
         else { Check ($ini -match '(?m)^graphics_api=auto\r?$' -and $ini -match '(?ms)^\[adapter\]\r?\nenabled=1') 'Dx12 settings are the DirectX 12 package settings' }
         Check (Test-Path (Join-Path $data 'builds\0123456\nvngx_dlssg.dll')) "$api the build is kept in its own folder on the PC"

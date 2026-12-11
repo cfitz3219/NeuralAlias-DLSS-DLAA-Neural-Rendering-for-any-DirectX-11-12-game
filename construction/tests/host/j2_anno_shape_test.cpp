@@ -15,6 +15,7 @@
 // The DLAA list must close (no latch), DLSS gets the frame, the result lands in
 // mip 0, J1 jitters the next frame, and the device survives.
 #include "test_support.hpp"
+#include "capture_scratch.hpp"
 #include "fake_ngx_runtime.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/host_observe.h"
@@ -904,6 +905,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
     // with its own slot, joined by the presented image (a stand-in in PRESENT state).
     const bool capture = auto_inline || auto_between || entry_test;
     test::ComPtr<ID3D12Resource> presented;
+    test::CaptureScratch capture_scratch;
     std::wstring cap_dir;
     if (capture) {
         D3D12_HEAP_PROPERTIES hp{};
@@ -914,9 +916,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
         pd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         pd.SampleDesc.Count = 1;
         REQUIRE(SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&presented))));
-        wchar_t tmp[MAX_PATH];
-        REQUIRE(GetTempPathW(MAX_PATH, tmp) > 0);
-        cap_dir = std::wstring(tmp) + L"na_j2_capture_" + std::to_wstring(GetCurrentProcessId()) + (entry_test ? L"_entry" : auto_inline ? L"_inline" : L"_between");
+        REQUIRE(capture_scratch.Open(entry_test ? L"na_j2_capture_entry_" : auto_inline ? L"na_j2_capture_inline_" : L"na_j2_capture_between_"));
+        cap_dir = capture_scratch.Path().native();
         na::capture::j2::Request(3, cap_dir.c_str(), 0);
     }
     test::ComPtr<ID3D12CommandSignature> indirect_signature;
@@ -1259,12 +1260,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
         CHECK(dev->GetDeviceRemovedReason() == S_OK);
         // Evidence capture: written only after each slot's fences completed.
         d.WaitIdle();
-        // The writer thread puts the frames on disk one after another, and Shutdown gives it two
-        // seconds. Three of these tests write at once in CI, and on a busy machine that was not
-        // always enough (3536dbba: recorded 3, written 2, in one of two runs of the same code). The
-        // check below is unchanged; the test only lets the writer finish first.
-        for (int wait = 0; wait < 400 && na::capture::j2::GetStats().written < na::capture::j2::GetStats().submitted; ++wait) Sleep(50);
-        na::capture::j2::Shutdown();
+        CHECK(test::WaitForCaptureWrites());
+        CHECK(capture_scratch.StopWriter());
         const auto cs = na::capture::j2::GetStats();
         std::printf("capture: recorded %u submitted %u written %u busy %u discarded %u retired %u no-present %u errors %u\n",
                     cs.recorded, cs.submitted, cs.written, cs.dropped_busy, cs.discarded, cs.retired, cs.without_present, cs.errors);
@@ -1287,6 +1284,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
             prev_ordinal = ordinal;
         }
         CHECK(FileSize(cap_dir + L"\\00003-meta.json") < 0); // bounded: exactly the requested frames
+        CHECK(capture_scratch.Close());
         return test::finish(auto_inline ? "j2_anno_shape_test (auto-inline)" : "j2_anno_shape_test (auto-between)");
     }
     if(entry_test){
@@ -1311,8 +1309,8 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
         CHECK(depth_total==st.frames && camera_total==st.frames); // count submissions, not attempts
         CHECK(evaluations()-evals0>=17 && evaluations()-evals0<=(entry_retire ? 40 : 24));
         CHECK(dev->GetDeviceRemovedReason()==S_OK);
-        for(int wait=0;wait<400&&na::capture::j2::GetStats().written<na::capture::j2::GetStats().submitted;++wait)Sleep(50); // let the writer finish first (see the same wait above)
-        na::capture::j2::Shutdown();
+        CHECK(test::WaitForCaptureWrites());
+        CHECK(capture_scratch.StopWriter());
         const auto cs=na::capture::j2::GetStats();
         CHECK(cs.written==3 && cs.errors==0 && cs.without_present==0);
         for(int i=0;i<3;++i){
@@ -1323,6 +1321,7 @@ float4 PS(float4 pos : SV_Position) : SV_Target { return image.Load(int4(int2(po
             CHECK(meta.find("\"operation\": 0")==std::string::npos);
             CHECK(meta.find("\"barrier\": 0")==std::string::npos);
         }
+        CHECK(capture_scratch.Close());
         return test::finish("j2 post entry delivery");
     }
     if (inline_list) {

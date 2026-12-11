@@ -3,7 +3,7 @@
 // landing in Sniper results because every game shares LocalAppData\NeuralAlias\captures).
 // If the original volume is below its free-space reserve, an existing sibling captures-overflow
 // folder (for example a junction to a dedicated directory on another disk) can receive the capture
-// under the same reserve. Automatic retention only scans the original captures directory.
+// under the same reserve. Retention recognizes only recorder-generated sessions in these two folders.
 // Each folder gets <kind>-YYYYMMDD-HHMMSS-<exe>-p<pid> as its name and a session.json with the
 // exe, its full path, the pid and the process start time; results scripts select by those.
 #include <cstddef>
@@ -18,18 +18,32 @@ struct Session {
     char started_iso[32] = {};   // the same, "YYYY-MM-DDTHH:MM:SSZ"
 };
 const Session& ThisProcess();
-// LocalAppData\NeuralAlias\captures\<kind>-<local time>-<exe>-p<pid> (directories created). False when
-// LocalAppData is unavailable or the drive has less than the floor left (the reason is logged).
-bool MakeDir(const wchar_t* kind, wchar_t* out, size_t out_chars, bool require_new = false);
-// Old captures are removed by build count (core/capture_retention.hpp; Cort 2026-11-17, after 819 GB
-// of captures filled his drive). Every capture folder's session.json names the build that made it
-// ([host] build_commit). MakeDir starts a background pass: when captures of `builds_trigger` builds
-// are present, only the newest `builds_keep` builds keep theirs. Folders made by this process or in
-// the last two hours, and their builds, are never removed. MakeDir also refuses a new capture when the
-// drive is nearly full. Read from `ini` at every MakeDir, so a change needs no restart:
-//   [capture] builds_trigger (default 10, 0 = keep everything), builds_keep (default 5),
-//             min_free_gb (default 20, 0 = no guard).
-// `log` receives one line per removal, per refusal and per pass, each with sizes and the reason.
+// Ordinary captures keep this much free beyond the new recording. Estimate the burst at admission
+// and check the actual bytes at write time. A custom directory outside the two recorder roots
+// (for example a fixture's explicitly supplied scratch directory) is managed by its caller.
+inline constexpr uint64_t kDefaultCaptureBytes = 2ull << 30;
+// Admission uses an estimate for GPU planes whose size is known only when a frame is ready.
+inline constexpr uint64_t EstimateCaptureBytes(uint32_t frames) { return frames * (192ull << 20); }
+enum class CaptureWriteMode { Recycle, TryOnly };
+bool MakeDir(const wchar_t* kind, wchar_t* out, size_t out_chars, bool require_new = false,
+             uint64_t expected_bytes = kDefaultCaptureBytes, CaptureWriteMode mode = CaptureWriteMode::TryOnly);
+// Interactive callers retry once background reclamation has checked/cleared the space.
+bool CaptureStoragePreparing();
+class CaptureWriteGuard {
+public:
+    CaptureWriteGuard(const wchar_t* dir, uint64_t bytes, CaptureWriteMode mode = CaptureWriteMode::Recycle);
+    ~CaptureWriteGuard();
+    CaptureWriteGuard(const CaptureWriteGuard&) = delete;
+    CaptureWriteGuard& operator=(const CaptureWriteGuard&) = delete;
+    explicit operator bool() const { return allowed_; }
+private:
+    void* mutex_ = nullptr;
+    bool allowed_ = false;
+};
+
+// Re-read [capture] min_free_gb (default 25) and recycle_oldest (default 1) on each request.
+// Oldest eligible recordings go only when more space is required. Place keep.txt in a capture
+// folder to protect it. Existing builds_trigger=0 still opts out unless recycle_oldest is set.
 using RetentionLog = void (*)(const char* line);
 void SetRetention(const wchar_t* ini, RetentionLog log);
 struct RetentionStats {
