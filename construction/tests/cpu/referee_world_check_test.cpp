@@ -36,7 +36,7 @@ WorldCheck::Verdict Look(WorldCheck& c, uint64_t& tag, const WorldGrid& ref0, co
     CHECK(c.Next() == WorldCheck::Frame::Reference && c.WantsSample());
     c.Drawn(WorldCheck::Frame::Reference, ++tag, inputs);
     CHECK(c.Next() == WorldCheck::Frame::Small && c.WantsSample());
-    c.Drawn(WorldCheck::Frame::Small, ++tag, inputs);
+    c.Drawn(WorldCheck::Frame::Private, ++tag, inputs);
     // While the pictures are on their way back, nothing unjudged is drawn small.
     CHECK(c.Next() == WorldCheck::Frame::Reference && !c.WantsSample());
     CHECK(c.Sampled(tag - 2, ref0) == WorldCheck::Verdict::None);
@@ -45,6 +45,20 @@ WorldCheck::Verdict Look(WorldCheck& c, uint64_t& tag, const WorldGrid& ref0, co
 }
 } // namespace
 int main() { return test::run({
+    {"a displayed candidate cannot supply private proof", [] {
+        WorldCheck c;
+        c.Begin();
+        c.Drawn(WorldCheck::Frame::Reference, 1, true);
+        c.Drawn(WorldCheck::Frame::Reference, 2, true);
+        c.Drawn(WorldCheck::Frame::Small, 3, true);
+        CHECK(c.PrivateCandidate());
+        CHECK(c.Sampled(3, Scene()) == WorldCheck::Verdict::None);
+        c.Drawn(WorldCheck::Frame::Private, 4, true);
+        CHECK(!c.PrivateCandidate() && !c.Steady());
+        CHECK(c.Sampled(1, Scene()) == WorldCheck::Verdict::None);
+        CHECK(c.Sampled(2, Scene()) == WorldCheck::Verdict::None);
+        CHECK(c.Sampled(4, Scene()) == WorldCheck::Verdict::Passed);
+    }},
     {"the same picture passes and the world stays small", [] {
         WorldCheck c; uint64_t tag = 0;
         c.Begin();
@@ -169,11 +183,11 @@ int main() { return test::run({
         c.Begin();
         c.Drawn(WorldCheck::Frame::Reference, ++tag, true);
         c.Drawn(WorldCheck::Frame::Reference, ++tag, true);
-        c.Drawn(WorldCheck::Frame::Small, ++tag, true);
+        c.Drawn(WorldCheck::Frame::Private, ++tag, true);
         for (uint32_t i = 0; i <= WorldCheck::kAwaitFrames; ++i) c.Drawn(WorldCheck::Frame::Reference, 0, true);
         CHECK(c.Looking() && c.WantsSample() && c.Next() == WorldCheck::Frame::Reference);
         // A frame not drawn as asked, or not sampled, does not move the look on.
-        c.Drawn(WorldCheck::Frame::Small, ++tag, true);
+        c.Drawn(WorldCheck::Frame::Private, ++tag, true);
         c.Drawn(WorldCheck::Frame::Reference, 0, true);
         CHECK(c.WantsSample() && c.Next() == WorldCheck::Frame::Reference);
     }},
@@ -275,6 +289,16 @@ int main() { return test::run({
         CHECK(!levels.Enter(1, 22, c, r, 240));
         CHECK(levels.Enter(1, 11, c, r, 240));
         CHECK(!levels.Enter(2, 11, c, r, 240));
+    }},
+    {"the first comparable contradiction withdraws a remembered recipe", [] {
+        WorldCheck c; uint64_t tag = 0;
+        c.Prefer(WorldInputs::AsDrawn, true);
+        c.Reset();
+        c.Begin();
+        CHECK(c.Inputs() == WorldInputs::AsDrawn);
+        CHECK(Look(c, tag, Scene(), Scene(), Wrong(Scene())) == WorldCheck::Verdict::NextInputs);
+        CHECK(c.WithdrewChoice() && c.Inputs() == WorldInputs::Corner && !c.HasQualified());
+        CHECK(Look(c, tag, Scene(), Scene(), Scene()) == WorldCheck::Verdict::Passed);
     }},
     {"launch memory: the way that held up before is looked at first, and when it fails every other way is still tried", [] {
         WorldCheck c; uint64_t tag = 0;

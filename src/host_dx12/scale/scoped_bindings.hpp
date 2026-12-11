@@ -118,6 +118,7 @@ public:
     virtual bool RecordingOwnsPlans()const noexcept{return false;}
     struct Changes{bool targets=true,viewports=true,scissors=true;uint64_t cbvs=~uint64_t(0);};
     virtual bool KeepNativeBindings()const noexcept{return false;}
+    virtual bool PrivateComparison(const na::observe::ShaderScope&) const noexcept { return false; }
     virtual Changes BindingChanges(const std::shared_ptr<const PreparedBindings>&,const na::observe::ShaderState&,const na::observe::ShaderScope&)noexcept{return {};}
     virtual void OperationScope(ID3D12GraphicsCommandList*,na::observe::ShaderScope&)noexcept{}
     virtual bool RecordConstants(ID3D12GraphicsCommandList*,const std::vector<ConstantUse>&,const na::observe::ShaderScope&)noexcept{return false;}

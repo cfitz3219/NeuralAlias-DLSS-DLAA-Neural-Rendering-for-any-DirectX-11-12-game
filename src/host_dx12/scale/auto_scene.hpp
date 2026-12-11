@@ -9,7 +9,8 @@ void ConfigureAutomaticScene(bool enabled, bool manage_levels = false);
 void PollAutomaticScene();
 bool AutomaticSceneWorkPending();
 void AutomaticScenePresent();
-void SampleAutomaticWorld(ID3D12CommandQueue*, ID3D12Resource*);
+void SampleAutomaticWorld(ID3D12CommandQueue*, ID3D12Resource*, const void* chain = nullptr, uint64_t ordinal = 0);
+void AutomaticWorldPresentResult(const void* chain, uint64_t ordinal, bool accepted);
 // True when the next recording belongs to a physical or comparison frame.
 bool AutomaticWorldOwnsNextFrame();
 uint32_t AutomaticWorldLevelNextFrame();
@@ -18,7 +19,7 @@ struct AutomaticSceneStats {
     bool enabled=false,active=false,reconstructed=false;
     bool manages_levels=false,held=false;
     uint32_t requested_level=0,delivered_level=0;
-    uint64_t small_frames=0,comparison_frames=0,held_frames=0;
+    uint64_t small_frames=0,comparison_frames=0,private_frames=0,held_frames=0;
     uint32_t render_w=0,render_h=0,out_w=0,out_h=0,members=0,plans=0;
     uint64_t generation=0,operations=0,redirected=0,checkpoints=0,misses=0,frames=0;
     uint64_t poll_builds=0,failed_plans=0,group_builds=0;

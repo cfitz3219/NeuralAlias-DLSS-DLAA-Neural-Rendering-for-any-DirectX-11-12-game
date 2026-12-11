@@ -610,6 +610,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             g.cover.Reset();
             {   // the split found before is tried first when the run looks the same
                 const bool same = g.known_run && sheet.run + 4 >= g.known_run && sheet.run <= g.known_run + 4;
+                na::referee_ledger::EndHudSearch(g.split, false);
                 g.split.Start(sheet.run, same ? g.known_skip : 0, na::fglive::CoverLimit(.25f, na::referee::belief::InterfaceShare()));
                 g.researches = 0;
             }
@@ -737,12 +738,8 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     }
     g.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     const auto measurement = g.split.ObserveMeasurement(g.frame, total_px && frames);
-    {
-        static uint64_t told = ~0ull;
-        const bool trying = g.split.state == SplitSearch::State::Trying;
-        const uint64_t now = (uint64_t(g.split.skip) << 1) | (trying ? 1u : 0u);
-        if (now != told) { told = now; na::referee_ledger::State(na::referee::Control::HudSplit, false, g.split.skip, trying); }
-    }
+
+    if (measurement == SplitSearch::Measurement::Lost) na::referee_ledger::EndHudSearch(g.split, false);
     if (measurement == SplitSearch::Measurement::Lost)
         na::eventlog::Emit("hud_split", "api=dx11 coverage measurements stopped; showing real pictures and retaining the copy point");
     if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
@@ -751,9 +748,11 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         if (g.split.state == SplitSearch::State::Settled) g.cover.clean_needed = 2;
     }
     if (g.split.state == SplitSearch::State::Trying) {
+        if (!total_px || !frames || !na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
         bool decided = false;
         const uint32_t tried = g.split.skip;
         const auto step = g.split.Feed(interface_px, total_px, frames, &decided);
+        if (step != SplitSearch::Step::Hold) na::referee_ledger::EndHudSearch(g.split, false);
         if (decided)
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
                                g.split.trials, tried, g.split.run, double(g.split.last_share) * 100.0, double(g.split.limit) * 100.0,
@@ -771,10 +770,12 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
     if (!g.cover.RecheckSplit(interface_px, total_px, frames))
         return g.cover.clean_needed ? kCoverHold : kCoverShow;
     if (g.split.HasOtherCopy() && g.researches < 2) {
+        if (!na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
         ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
         g.split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        g.split.holds_permit = true;
         return kCoverHold;
     }
     char what[160];
@@ -821,6 +822,7 @@ void Reset()
     g.picture.Reset(); g.pre.Reset(); g.save.Reset(); g.picture_rtv.Reset(); g.sheet_res.Reset(); g.shared_picture.reset();
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
+    na::referee_ledger::EndHudSearch(g.split, false);
     g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0;
 }
 

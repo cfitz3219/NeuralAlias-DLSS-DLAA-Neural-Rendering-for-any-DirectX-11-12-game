@@ -4,8 +4,10 @@
 #include "core/referee_memory.hpp"
 #include "core/referee_world_check.hpp"
 #include "core/referee_kind.hpp"
+#include "core/jitter_domain.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/settings.hpp"
 
@@ -14,6 +16,7 @@
 #include <cwctype>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 
 namespace na::referee {
@@ -79,9 +82,9 @@ struct Store {
     std::mutex m;
     bool enabled = false, dirty = false, saving = false, save_failed = false;
     bool (*submit)(std::function<void()>) = nullptr;
-    Memory record;
+    Memory record, startup;
     std::wstring path;
-    std::string game, runtime;
+    std::string game, runtime, build;
 };
 inline Store& State()
 {
@@ -98,6 +101,26 @@ inline std::string FileIdentity(const wchar_t* path)
                   data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
     return text;
 }
+// A fingerprint of the installed runtime file stays stable when the file is
+// copied or reinstalled. It qualifies hints, never a live decision.
+inline std::string BuildIdentity(const wchar_t* path)
+{
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    uint64_t hash = 14695981039346656037ull;
+    unsigned char buffer[16384];
+    DWORD bytes = 0;
+    BOOL ok;
+    while ((ok = ReadFile(file, buffer, sizeof buffer, &bytes, nullptr)) && bytes)
+        for (DWORD i = 0; i < bytes; ++i) hash = (hash ^ buffer[i]) * 1099511628211ull;
+    CloseHandle(file);
+    if (!ok) return {};
+    char text[40];
+    std::snprintf(text, sizeof text, "binary-%016llx", static_cast<unsigned long long>(hash));
+    return text;
+}
+inline void SaveProof(const Coordinator::ProvenRecipe& proof);
 inline void LoadLocked(Store& store)
 {
     std::string text;
@@ -109,12 +132,13 @@ inline void LoadLocked(Store& store)
         if (ReadFile(file, bytes, sizeof bytes, &got, nullptr)) text.assign(bytes, got);
         CloseHandle(file);
     }
-    const auto result = store.record.Decode(text, store.game, store.runtime);
+    const auto result = store.record.Decode(text, store.game, store.runtime, true);
+    store.startup = store.record;
     constexpr const char* names[] = {"loaded", "missing", "invalid", "stale"};
     eventlog::Emit("referee_memory", "action=load result=%s why=%s", names[static_cast<unsigned>(result)],
         result == Memory::Load::Loaded ? "hints from an earlier launch of this game and runtime order the live attempts" :
         result == Memory::Load::Missing ? "first launch for this game: nothing remembered, discovery runs as usual" :
-        result == Memory::Load::Stale ? "the game, the runtime or the record format changed: old hints discarded" :
+        result == Memory::Load::Stale ? "game or build identity changed; compatible recipe rows are hints only" :
                                         "the record could not be read: ignored, discovery runs as usual");
 }
 // Called once from host start-up, never from a presentation path: the record
@@ -133,6 +157,7 @@ inline void Enable(bool (*submit)(std::function<void()>))
         GetModuleFileNameW(self, runtime, MAX_PATH);
     store.game = FileIdentity(game);
     store.runtime = FileIdentity(runtime);
+    store.build = BuildIdentity(runtime);
     const wchar_t* user = settings::UserIniPath();
     if (store.game.empty() || store.runtime.empty() || !user || !user[0]) return;
     // The file is named by a hash of the game's full path: no path is stored inside it.
@@ -147,6 +172,20 @@ inline void Enable(bool (*submit)(std::function<void()>))
     store.submit = submit;
     LoadLocked(store);
     store.enabled = true;
+    if (store.build.empty()) return;
+    referee_ledger::SetRecipeWriter(&SaveProof);
+    jitter::Remembered().enabled.store(true, std::memory_order_release);
+    for (const auto stage : {jitter::kStageFlow, jitter::kStageFinal}) {
+        const auto id = stage == jitter::kStageFlow ? Control::FlowJitterConvention : Control::FinalJitterConvention;
+        if (const auto* recipe = store.startup.Remembered(id, kLaneShared))
+            if (recipe->value >= 1 && recipe->value <= 3) jitter::Remembered().Put(stage, 0, uint32_t(recipe->value));
+    }
+    jitter::OnRemember().store([](uint32_t stage, uint32_t convention) {
+        if (stage == jitter::kStageFlow || stage == jitter::kStageFinal)
+            referee_ledger::ObserveRecipe(stage == jitter::kStageFlow ? Control::FlowJitterConvention :
+                                                                       Control::FinalJitterConvention,
+                                          kLaneShared, convention);
+    }, std::memory_order_release);
 }
 // Runs on the background worker. Writes the newest record; notes that arrive
 // while it writes are picked up by the same job. A failed write keeps the
@@ -195,52 +234,20 @@ inline void ScheduleLocked(Store& store)
     store.saving = true;
     if (!store.submit(&SaveJob)) store.saving = false;
 }
-// Give this launch's recovery the remembered order for each stage.
-inline void Apply(StageRecovery& recovery)
+inline void SaveProof(const Coordinator::ProvenRecipe& proof)
 {
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled) return;
-    ScheduleLocked(store); // a save the worker could not take earlier
-    for (auto stage : {FlickerStage::Input, FlickerStage::Reconstruction, FlickerStage::Composition})
-        recovery.SetHints(stage, store.record.Preferred(recovery.Dx12(), stage), store.record.Avoided(recovery.Dx12(), stage));
-}
-// Record what a finished attempt established on the screen.
-inline void Collect(StageRecovery& recovery, uint64_t frame)
-{
-    StageRecovery::Result result;
-    if (!recovery.TakeResult(result)) return;
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled) return;
-    if (!store.record.Note(recovery.Dx12(), result.stage, result.tool, result.outcome, result.reduction)) return;
-    store.dirty = true;
-    store.save_failed = false; // a new result is the next attempt to write
-    ScheduleLocked(store);
-    eventlog::Emit("referee_memory", "action=note frame=%llu api=%s first_stage=%s tool=%s outcome=%s reduction=%.4f tried_first_from_memory=%u",
-                   (unsigned long long)frame, recovery.Dx12() ? "dx12" : "dx11", StageName(result.stage), ToolName(result.tool),
-                   TrialOutcomeName(result.outcome), result.reduction, unsigned(result.hinted));
-}
-// VARIANT: referee/coverage-trial: what a class trial established, and the hints for this launch's order.
-inline void NoteCoverage(bool dx12, unsigned cls, bool kept)
-{
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    if (!store.enabled || !store.record.NoteCoverage(dx12, cls, kept)) return;
+    if (!store.enabled || !store.record.Keep(proof.control, proof.lane, proof.value, proof.decision, store.build)) return;
     store.dirty = true;
     store.save_failed = false;
     ScheduleLocked(store);
-    eventlog::Emit("referee_memory", "action=note api=%s coverage_class=%s outcome=%s", dx12 ? "dx12" : "dx11", LeftClassName(cls),
-                   kept ? "kept" : "put_back");
+    eventlog::Emit("referee_memory", "action=keep control=%s lane=%s value=%llu decision=%llu build=%s why=\"the verified recipe held through the calm interval\"",
+        ControlName(proof.control), LaneName(proof.lane), static_cast<unsigned long long>(proof.value),
+        static_cast<unsigned long long>(proof.decision), store.build.c_str());
 }
-inline uint32_t CoverageAvoided(bool dx12)
-{
-    auto& store = State();
-    std::lock_guard<std::mutex> lock(store.m);
-    return store.enabled ? store.record.CoverageAvoided(dx12) : 0u;
-}
-// Named choices (core/referee_memory.hpp schema 3): any part of the Referee remembers whether a choice of its
-// own held up, and asks at the next launch. Hints only: the part still proves the choice on the screen.
+// Named choices (core/referee_memory.hpp): a part outside the Coordinator's recipes (the flow engine
+// verdict) remembers whether its choice held up, and asks at the next launch. Hints only.
 inline void NoteChoice(bool dx12, const char* name, bool kept)
 {
     auto& store = State();
@@ -251,11 +258,60 @@ inline void NoteChoice(bool dx12, const char* name, bool kept)
     ScheduleLocked(store);
     eventlog::Emit("referee_memory", "action=note api=%s choice=%s outcome=%s", dx12 ? "dx12" : "dx11", name, kept ? "held" : "did_not_hold");
 }
+constexpr Control RecoveryRecipe(FlickerStage stage)
+{
+    switch (stage) {
+    case FlickerStage::Input: return Control::RecoveryInputRecipe;
+    case FlickerStage::Reconstruction: return Control::RecoveryReconstructionRecipe;
+    case FlickerStage::Composition: return Control::RecoveryCompositionRecipe;
+    default: return Control::Count;
+    }
+}
+
+// Give this launch's recovery the remembered order for each stage.
+inline void Apply(StageRecovery& recovery)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled) return;
+    ScheduleLocked(store); // a save the worker could not take earlier
+    for (auto stage : {FlickerStage::Input, FlickerStage::Reconstruction, FlickerStage::Composition}) {
+        const auto* recipe = store.startup.Remembered(RecoveryRecipe(stage), recovery.Dx12() ? 1u : 0u);
+        const uint8_t preferred = recipe ? uint8_t(recipe->value) : store.startup.Preferred(recovery.Dx12(), stage);
+        recovery.SetHints(stage, preferred, store.startup.Avoided(recovery.Dx12(), stage));
+    }
+}
+// Record what a finished attempt established on the screen.
+inline void Collect(StageRecovery& recovery, uint64_t frame)
+{
+    StageRecovery::Result result;
+    if (!recovery.TakeResult(result)) return;
+    const auto control = RecoveryRecipe(result.stage);
+    const unsigned lane = recovery.Dx12() ? 1u : 0u;
+    if (result.outcome == TrialOutcome::Improved)
+        referee_ledger::ObserveRecipe(control, lane, uint64_t(result.tool));
+    else
+        referee_ledger::CancelRecipe(control, lane, uint64_t(result.tool));
+    eventlog::Emit("referee_recovery_result", "frame=%llu api=%s first_stage=%s tool=%s outcome=%s reduction=%.4f tried_first_from_memory=%u",
+                   (unsigned long long)frame, recovery.Dx12() ? "dx12" : "dx11", StageName(result.stage), ToolName(result.tool),
+                   TrialOutcomeName(result.outcome), result.reduction, unsigned(result.hinted));
+}
+// Coverage still reads earlier records. The Coordinator writes a new mask
+// only after the kept change has held through the quiet interval.
+inline void Apply(CoverageTrial& coverage, unsigned lane)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled) return;
+    const auto* recipe = store.startup.Remembered(Control::CoverageMove, lane);
+    const uint32_t preferred = recipe && recipe->value < (1u << kLeftClasses) ? uint32_t(recipe->value) : 0;
+    coverage.SetHints(preferred, store.startup.CoverageAvoided(lane == 1));
+}
 inline Memory::Hint ChoiceHint(bool dx12, const char* name)
 {
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
-    return store.enabled ? store.record.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
+    return store.enabled ? store.startup.ChoiceHint(dx12, name) : Memory::Hint::Unknown;
 }
 // The small world's inputs (core/referee_world_check.hpp): which way of giving a draw its full-size picture
 // held up in this game before, so that way is looked at first at the next launch. Each API has its own.
@@ -263,24 +319,28 @@ inline const char* WorldInputsChoice(WorldInputs way)
 {
     return way == WorldInputs::ByShader ? "world.inputs.by-shader" : way == WorldInputs::AsDrawn ? "world.inputs.as-drawn" : "world.inputs.corner";
 }
-inline WorldInputs PreferredWorldInputs(bool dx12)
+inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
 {
+    {
+        auto& store = State();
+        std::lock_guard<std::mutex> lock(store.m);
+        if (const auto* recipe = store.startup.Remembered(Control::WorldRoute, dx12 ? 1u : 0u))
+            if (recipe->value && recipe->value <= unsigned(WorldInputs::kCount)) return WorldInputs(recipe->value - 1);
+    }
     for (uint8_t w = 0; w < uint8_t(WorldInputs::kCount); ++w)
         if (ChoiceHint(dx12, WorldInputsChoice(WorldInputs(w))) == Memory::Hint::Preferred) return WorldInputs(w);
-    return WorldInputs::ByShader;
+    return std::nullopt;
 }
-// Noted once per way and outcome in a launch (a look repeats every few seconds; the count is per launch).
-inline void NoteWorldInputs(bool dx12, WorldInputs way, bool held)
-{
-    static std::atomic<uint32_t> noted{0};
-    if (way >= WorldInputs::kCount) return;
-    const uint32_t bit = 1u << ((dx12 ? 8u : 0u) + uint32_t(way) * 2u + (held ? 1u : 0u));
-    if (noted.fetch_or(bit, std::memory_order_relaxed) & bit) return;
-    NoteChoice(dx12, WorldInputsChoice(way), held);
-}
+
 // The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
 inline uint32_t RememberedKind()
 {
+    {
+        auto& store = State();
+        std::lock_guard<std::mutex> lock(store.m);
+        if (const auto* recipe = store.startup.Remembered(Control::SceneTraits, kLaneShared))
+            if (recipe->value < (1u << kTraits)) return uint32_t(recipe->value);
+    }
     uint32_t traits = 0;
     char name[32];
     for (unsigned t = 0; t < kTraits; ++t) {
@@ -289,12 +349,7 @@ inline uint32_t RememberedKind()
     }
     return traits;
 }
-inline void NoteKind(unsigned trait, bool raised)
-{
-    char name[32];
-    std::snprintf(name, sizeof name, "kind.%s", TraitName(trait));
-    NoteChoice(false, name, raised);
-}
+
 } // namespace memory
 
 // Both API adapters poll the same bounded GPU mailbox after closing a frame.
@@ -304,6 +359,25 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
                       bool candidate_submitted, StageRecovery& recovery, uint64_t frame, uint64_t now,
                       Reader read, Accept accept, TrialSample& sample, bool parity_seen = false)
 {
+    struct ReportPermit {
+        StageRecovery& recovery;
+        bool active;
+        uint64_t value;
+        FlickerStage stage;
+        ~ReportPermit()
+        {
+            const bool still_active = recovery.Comparison().Active();
+            const auto shown = uint64_t(recovery.ToolInUse());
+            if (value && (value != shown || stage != recovery.Origin()))
+                na::referee_ledger::CancelRecipe(memory::RecoveryRecipe(stage), recovery.Dx12() ? 1u : 0u, value);
+            if (active != still_active || value != shown)
+                na::referee_ledger::JudgeShared(Control::StageRecovery, shown, still_active);
+        }
+    } report{recovery, recovery.Comparison().Active(), uint64_t(recovery.ToolInUse()), recovery.Origin()};
+    if (report.active && na::referee_ledger::Expired(Control::StageRecovery, kLaneShared)) {
+        recovery.Suspend();
+        return;
+    }
     bool on_kept_route = false;
     // VARIANT: referee/proved-roles-kept
     // Both adapters offer `screen_proved` only for a rotating scene pair whose
@@ -367,11 +441,13 @@ void AdvancePlacement(PlacementTrial& placement, PlacementTrial::Scope scope, bo
         return;
     }
     if (got && !on_kept_route && previous == RecoveryTool::None) placement.ObserveIncumbent(sample);
-    if (got) recovery.Add(ticket, sample, frame + 1, now);
+    const auto permit = na::referee_ledger::Permission(Control::StageRecovery, kLaneShared);
+    if (got) recovery.Add(ticket, sample, frame + 1, now, permit);
     memory::Collect(recovery, frame);
     const bool exhausted_now = exhausted != recovery.Exhausted();
     if (exhausted_now || previous != recovery.Selected() ||
         (recovery.Busy() && phase != recovery.Comparison().Current())) {
+
         const auto& trial = recovery.Comparison();
         const float total = on_kept_route && recovery.Busy() && trial.VerifiedReduction() >= 0.f &&
             recovery.Region() == placement.RecoveryRegion() && placement.RecoveryBaseline() > 0.f

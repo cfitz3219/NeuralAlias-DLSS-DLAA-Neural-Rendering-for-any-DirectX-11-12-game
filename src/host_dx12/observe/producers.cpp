@@ -4,6 +4,7 @@
 #include "core/anisotropic_auto.hpp"
 #include "core/temporal_jitter.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/observe/producers.hpp"
 
@@ -132,7 +133,14 @@ struct ListState {
     std::atomic<uint64_t> generation{0};
     std::atomic<bool> generation_known{false};
     std::atomic<uint64_t> op_index{0};
-    std::atomic<uint8_t> work_tail{0}; // 0 unarmed, 1 watched, 2 followed by more work
+    static constexpr uint8_t kTailWatched = 1, kTailChanged = 2, kTerminalCopy = 4;
+    std::atomic<uint8_t> work_tail{0};
+    na_object_id copy_source = 0, copy_destination = 0; // under bind_m
+    void NoteWork() {
+        const auto tail = work_tail.load(std::memory_order_relaxed);
+        if (tail & (kTailWatched | kTerminalCopy))
+            work_tail.store((tail & (kTailWatched | kTailChanged)) ? kTailChanged : 0, std::memory_order_relaxed);
+    }
     std::atomic<bool> recording_observed{false}; // this recording began under observation
     std::atomic<bool> coverage_complete{false};  // the list's current table is fully hooked
     // C9: constant-data bindings of the current recording, snapshotted at submission.
@@ -3928,8 +3936,7 @@ bool begin_op(ID3D12GraphicsCommandList* l, Rec* r, bool work = true)
                 r->list = id;
                 r->gen = ls->generation_known.load() ? ls->generation.load() : NA_UNKNOWN_U64;
                 r->op_index = ls->op_index.fetch_add(1) + 1;
-                if (work && ls->work_tail.load(std::memory_order_relaxed)==1)
-                    ls->work_tail.store(2,std::memory_order_relaxed);
+                if (work) ls->NoteWork();
                 if (!ls->recording_observed.load() || !ls->coverage_complete.load() || r->gen == NA_UNKNOWN_U64)
                     r->flags |= NA_EVF_METHOD_UNOBSERVED;
                 return true;
@@ -3947,8 +3954,7 @@ bool recorded_locked(ID3D12GraphicsCommandList* l,Rec& r,Fn&& fn){
         {std::shared_lock<RegistryLock> lock(g_m);na_object_id id=0;
             if(auto* ls=list_state_locked(l,&id)){
                 r.list=id;r.gen=ls->generation_known.load()?ls->generation.load():NA_UNKNOWN_U64;r.op_index=ls->op_index.fetch_add(1)+1;
-                if (ls->work_tail.load(std::memory_order_relaxed)==1)
-                    ls->work_tail.store(2,std::memory_order_relaxed);
+                ls->NoteWork();
                 if(!ls->recording_observed.load()||!ls->coverage_complete.load()||r.gen==NA_UNKNOWN_U64)r.flags|=NA_EVF_METHOD_UNOBSERVED;
                 std::lock_guard<std::mutex> bind(ls->bind_m);fn(*ls);return true;
             }
@@ -4313,6 +4319,16 @@ struct On<sl::list::CopyResource> {
         Rec r;
         if (!begin_op(l, &r)) return;
         const na_object_id d = resource_id(dst), s = resource_id(src);
+        if (d && s) {
+            std::shared_lock<RegistryLock> lock(g_m);
+            na_object_id list_id = 0;
+            if (auto* state = list_state_locked(l, &list_id)) {
+                std::lock_guard<std::mutex> bindings(state->bind_m);
+                state->copy_source = s;
+                state->copy_destination = d;
+                state->work_tail.fetch_or(ListState::kTerminalCopy, std::memory_order_relaxed);
+            }
+        }
         emit_op(r, NA_OP_COPY_RESOURCE, {d, s}, nullptr, 0, 0, 0, NA_GROUP_RESOURCE_USE);
         note_uses(l, {d, s});
     }
@@ -8719,8 +8735,25 @@ bool ListWorkTailUnchanged(ID3D12CommandList* list, bool arm)
     if (!state || !state->recording_observed.load() || !state->coverage_complete.load()) return false;
     std::lock_guard<std::mutex> bindings(state->bind_m);
     if (!state->restorable || !state->evidence_complete || state->in_render_pass) return false;
-    if (arm) state->work_tail.store(1,std::memory_order_relaxed);
-    return state->work_tail.load(std::memory_order_relaxed)==1;
+    const auto tail = state->work_tail.load(std::memory_order_relaxed);
+    if (arm) state->work_tail.store((tail & ListState::kTerminalCopy) | ListState::kTailWatched, std::memory_order_relaxed);
+    return arm || (tail & ListState::kTailWatched);
+}
+na_object_id ListTerminalCopyDestination(ID3D12CommandList* list, na_object_id source)
+{
+    // A newly created list need not Reset before its first submission.
+    // Check its installed table even when Reset has never cached coverage.
+    using namespace na::hooking::variants;
+    if (!list || CoverageOf(Kind::CommandList, list) != Coverage::Complete) return 0;
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id list_id = 0;
+    auto* state = list_state_locked(list, &list_id);
+    if (!state || !state->recording_observed.load() || !state->generation_known.load()) return 0;
+    std::lock_guard<std::mutex> bindings(state->bind_m);
+    if (!state->evidence_complete || state->in_render_pass ||
+        !(state->work_tail.load(std::memory_order_relaxed) & ListState::kTerminalCopy) ||
+        state->copy_source != source) return 0;
+    return state->copy_destination;
 }
 bool ListStateRestorable(ID3D12CommandList* l)
 {
@@ -9744,13 +9777,25 @@ void SetSamplerAnisotropyPrebuild(uint32_t level) { SetSamplerAfActionPrebuild(l
 namespace {
 // 0 = not following (explicit calls only), 1 = load: creation follows the detector, 2 = live.
 std::atomic<int> g_af_follow{0};
+constexpr uint32_t kNoAfRequest = UINT32_MAX;
+std::atomic<uint32_t> g_af_request{kNoAfRequest};
+std::mutex g_af_request_mutex;
+
 void af_detector_changed(uint32_t action)
 {
     const int stage = g_af_follow.load(std::memory_order_acquire);
-    if (stage >= 1) SetSamplerAfActionPrebuild(action);
-    if (stage >= 2) SetSamplerAfAction(action);
+    if (stage == 1) SetSamplerAfActionPrebuild(action);
+    if (stage >= 2) {
+        g_af_request.store(action, std::memory_order_release);
+        // Startup and tools can create and use a sampler before their first
+        // Present. Try here and let Present retry anything still waiting.
+        TickSamplerAf();
+    }
 }
-void af_detector_report(const char* line) { na::eventlog::Emit("af", "%s", line); }
+void af_detector_report(const char* line)
+{
+    na::eventlog::Emit("af", "%s", line);
+}
 } // namespace
 void SetSamplerAfFollow(int stage)
 {
@@ -9773,9 +9818,35 @@ void SetSamplerAfFollow(int stage)
         const uint32_t action = stage ? detector.Current() : uint32_t(na::af::kKeep);
         if (action == applied) break;
         if (stage == 1) SetSamplerAfActionPrebuild(action);
-        else SetSamplerAfAction(action); // 0: the game's own (safe start); 2: live
+        else if (stage == 2) af_detector_changed(action);
+        else {
+            std::lock_guard lock(g_af_request_mutex);
+            g_af_request.store(kNoAfRequest, std::memory_order_release);
+            SetSamplerAfAction(action); // the user's opt-out always returns the original samplers
+        }
         applied = action;
     }
+}
+void TickSamplerAf()
+{
+    if (g_af_request.load(std::memory_order_acquire) == kNoAfRequest) return;
+    std::lock_guard lock(g_af_request_mutex);
+    if (g_af_follow.load(std::memory_order_acquire) != 2) return;
+    auto wanted = g_af_request.load(std::memory_order_acquire);
+    if (wanted == kNoAfRequest) return;
+    using na::referee::Control;
+    const uint32_t before = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
+    // Going from Force to Auto only gives already-filtered samplers back
+    // to the game. The experiment begins when we first add filtering.
+    const bool trying = before == na::af::kKeep && wanted == na::af::kAuto16;
+    if (trying && !na::referee_ledger::BeginChange(Control::Anisotropic, na::referee::kLaneShared, before,
+            "the sampler evidence supports a different filtering action")) return;
+    if (g_af_request.compare_exchange_strong(wanted, kNoAfRequest, std::memory_order_acq_rel)) {
+        SetSamplerAfActionPrebuild(wanted);
+        SetSamplerAfAction(wanted);
+    }
+    const uint32_t current = uint32_t(var_af(g_var_want.load(std::memory_order_relaxed)));
+    if (trying || current != before) na::referee_ledger::JudgeShared(Control::Anisotropic, current, false, false);
 }
 uint32_t SamplerAfActionWanted() { return uint32_t(var_af(g_var_want.load(std::memory_order_relaxed))); }
 AnisoStats GetAnisoStats()

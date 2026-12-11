@@ -29,19 +29,55 @@ enum class Control : uint8_t {
     HudSplit,       // where the interface is separated
     ObjectReplay,   // object motion by replay on or off
     GameMotion,     // which motion source is used
-    FrameGen,       // generated frames shown or not
+    FrameGen,       // generated frames shown or held back
+    StageRecovery,  // which repair tool the placement's stage recovery is trying
+    StartRetry,     // DLSS start: running, or down and waiting for the next try
+    Anisotropic,    // automatic anisotropic filtering reports
+    RecoveryInputRecipe, RecoveryReconstructionRecipe, RecoveryCompositionRecipe,
+    SceneTraits, FlowJitterConvention, FinalJitterConvention,
     Count
 };
 constexpr unsigned kControls = unsigned(Control::Count);
-constexpr unsigned kLanes = 2; // 0 = DirectX 11, 1 = DirectX 12
+constexpr unsigned kLanes = 3; // 0 = DirectX 11, 1 = DirectX 12, 2 = code both share that does not know which
+constexpr unsigned kLaneShared = 2;
+inline const char* LaneName(unsigned lane) { return lane == 0 ? ".dx11" : lane == 1 ? ".dx12" : ".shared"; }
 constexpr unsigned kSlots = kControls * kLanes;
 
 inline const char* ControlName(Control c)
 {
     static const char* const names[kControls] = {"jitter_amount", "still_mesh_move", "overlays", "coverage_move", "world_route",
-                                                 "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen"};
+                                                 "depth_copy", "hud_split", "object_replay", "game_motion", "frame_gen",
+                                                 "stage_recovery", "start_retry", "anisotropic", "recovery_input_recipe",
+                                                 "recovery_reconstruction_recipe", "recovery_composition_recipe",
+                                                 "scene_traits", "flow_jitter_convention", "final_jitter_convention"};
     return unsigned(c) < kControls ? names[unsigned(c)] : "?";
 }
+
+constexpr unsigned Urgency(Control control)
+{
+    switch (control) {
+    case Control::Overlays:
+    case Control::StillMeshMove:
+    case Control::StageRecovery: return 3;
+    case Control::WorldRoute:
+    case Control::DepthCopy:
+    case Control::HudSplit:
+    case Control::FrameGen:
+    case Control::StartRetry: return 2;
+    case Control::Anisotropic: return 0;
+    default: return 1;
+    }
+}
+
+struct TrialPermission {
+    bool (*claim)(Control, unsigned) = nullptr;
+    Control control = Control::Count;
+    unsigned lane = 0;
+    uint64_t (*retained)(Control, unsigned, uint64_t) = nullptr;
+
+    bool Begin() const { return !claim || claim(control, lane); }
+    uint64_t Restore(uint64_t fallback) const { return retained ? retained(control, lane, fallback) : fallback; }
+};
 
 class Ledger {
 public:
@@ -66,7 +102,7 @@ public:
 
     // The state of one control now. `value` is whatever is in force (compared for change only),
     // `experimenting` whether its decider is in the middle of a trial of it.
-    void State(Control c, unsigned lane, uint64_t value, bool experimenting, uint64_t now_ms)
+    void State(Control c, unsigned lane, uint64_t value, bool experimenting, uint64_t now_ms, bool take_back = false)
     {
         if (unsigned(c) >= kControls || lane >= kLanes) return;
         const unsigned i = unsigned(c) * kLanes + lane;
@@ -77,7 +113,7 @@ public:
         } else if (s.value != value) {
             s.value = value;
             ++s.n.changes;
-            if (s.changed_at && now_ms - s.changed_at < kCalmMs) ++s.n.rapid;
+            if (!take_back && s.changed_at && now_ms - s.changed_at < kCalmMs) ++s.n.rapid;
             if (OtherLive(i)) ++s.n.during_other;
             s.changed_at = now_ms ? now_ms : 1;
             dirty_ = true;
@@ -101,6 +137,12 @@ public:
             }
             dirty_ = true;
         }
+    }
+
+    void NewUserSetting(Control control, unsigned lane)
+    {
+        if (unsigned(control) < kControls && lane < kLanes)
+            slots_[unsigned(control) * kLanes + lane].changed_at = 0;
     }
 
     // A request the decider itself turned down: nothing changed, but it wanted to.
@@ -140,13 +182,13 @@ public:
         for (unsigned i = 0; i < kSlots; ++i)
             for (unsigned j = i + 1; j < kSlots; ++j)
                 if (pair_[i][j])
-                    add(" overlap{%s%s+%s%s=%u}", ControlName(Control(i / kLanes)), i % kLanes ? ".dx12" : ".dx11",
-                        ControlName(Control(j / kLanes)), j % kLanes ? ".dx12" : ".dx11", pair_[i][j]);
+                    add(" overlap{%s%s+%s%s=%u}", ControlName(Control(i / kLanes)), LaneName(i % kLanes),
+                        ControlName(Control(j / kLanes)), LaneName(j % kLanes), pair_[i][j]);
         for (unsigned i = 0; i < kSlots; ++i) {
             const Slot& s = slots_[i];
             if (!s.seen && !s.n.refused) continue;
             add(" %s%s{changes=%u rapid=%u during_other=%u trials=%u trial_ms=%llu refused=%u live=%d}", ControlName(Control(i / kLanes)),
-                i % kLanes ? ".dx12" : ".dx11", s.n.changes, s.n.rapid, s.n.during_other, s.n.trials,
+                LaneName(i % kLanes), s.n.changes, s.n.rapid, s.n.during_other, s.n.trials,
                 static_cast<unsigned long long>(s.n.trial_ms + (s.live && now_ > s.began_at ? now_ - s.began_at : 0)), s.n.refused,
                 s.live ? 1 : 0);
         }

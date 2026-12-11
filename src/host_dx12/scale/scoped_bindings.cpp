@@ -184,7 +184,8 @@ na::observe::ShaderScope BindingHook::Before(ID3D12GraphicsCommandList* list, na
     if(provider_->RecordingOwnsPlans()){
         if(!provider_->RecordResources(list,s.uses,scope))return refused("recording resources are not available");
     }else if (!p->enter_.empty()) list->ResourceBarrier(static_cast<UINT>(p->enter_.size()), p->enter_.data());
-    const auto changes=provider_->BindingChanges(p,native,scope);
+    const bool private_comparison = provider_->PrivateComparison(scope);
+    const auto changes = private_comparison ? BindingProvider::Changes{} : provider_->BindingChanges(p,native,scope);
     if (p->views_) {
         ID3D12DescriptorHeap* heaps[]{p->views_.Get(), native.samplers};
         list->SetDescriptorHeaps(native.samplers ? 2 : 1, heaps);
@@ -225,6 +226,20 @@ na::observe::ShaderScope BindingHook::Before(ID3D12GraphicsCommandList* list, na
         }else list->RSSetViewports(static_cast<UINT>(p->viewports_.size()),p->viewports_.data());
     }
     if (changes.scissors&&!p->scissors_.empty()) list->RSSetScissorRects(static_cast<UINT>(p->scissors_.size()), p->scissors_.data());
+    if (private_comparison) {
+        // Acquire admitted only a repeatable raster draw. Record it with
+        // the scratch bindings, then put every native binding back before
+        // the outer hook forwards the game's own draw.
+        if (call.kind == na::observe::ShaderKind::Draw)
+            list->DrawInstanced(UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), UINT(call.args[3]));
+        else
+            list->DrawIndexedInstanced(UINT(call.args[0]), UINT(call.args[1]), UINT(call.args[2]), INT(call.args[3]), UINT(call.args[4]));
+        na::observe::RestoreBindingState(list, false, !!p->views_, p->cbv_mask_,
+            !!p->rtvs_ || !!p->dsv_, !p->viewports_.empty(), !p->scissors_.empty());
+        provider_->RestoreConstants(list, s.constants);
+        provider_->AppliedScope(list, call, p, scope);
+        return {};
+    }
     if (p->dispatch_x_) { call.args[0] = p->dispatch_x_; call.args[1] = p->dispatch_y_; }
     return scope;
 }

@@ -48,6 +48,19 @@ std::vector<Op> on_screen(uint32_t hud_draws)
 }
 
 int main() { return test::run({
+    {"a damage hold revokes already queued generated pictures", [] {
+        constexpr uint64_t ordinary = 1, resumed = 2, revoked = 3, decision = 28;
+        CHECK(MayPresentGenerated(ordinary, ordinary, false, 0, 0));
+        CHECK(!MayPresentGenerated(ordinary, resumed, true, 0, 0));
+        CHECK(MayPresentGenerated(resumed, resumed, true, decision, decision));
+        CHECK(!MayPresentGenerated(resumed, resumed, true, decision, 0));
+        // The first generated picture finished its trial. A new hold still
+        // revokes the second picture of that job even with the decision cleared.
+        CHECK(MayPresentGenerated(resumed, resumed, false, 0, 0));
+        CHECK(!MayPresentGenerated(resumed, revoked, true, 0, 0));
+        CHECK(!MayPresentGenerated(resumed, revoked, false, 0, 0));
+        CHECK(NextOwner(false, Owner::PresenterThread, 1) == Owner::PresenterThread);
+    }},
     {"interface on the shown picture: the copy point is the draw after the composite", [] {
         const auto ops = on_screen(20);
         const Snapshot s = LearnSnapshot(ops, kShown);

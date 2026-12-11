@@ -14,6 +14,8 @@
 // small (a menu background, one stretch of water) may be followed by one that can.
 //
 // Pure logic, no graphics calls: construction/tests/cpu/referee_world_check_test.cpp.
+#include "core/referee_inquiry.hpp"
+
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -72,7 +74,7 @@ inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
 
 class WorldCheck {
 public:
-    enum class Frame : uint8_t { Small, Reference };
+    enum class Frame : uint8_t { Small, Reference, Private };
     enum class Verdict : uint8_t { None, Passed, Inconclusive, Retry, NextInputs, Failed };
     // More than this share of cells differing between the two comparison pictures: the view is moving too
     // fast to judge anything; look again.
@@ -95,15 +97,36 @@ public:
     void Begin()
     {
         if (phase_ == Phase::Failed) return;
+        if (phase_ == Phase::Unseen) {
+            inquiry_.Open(Unknown::WhereIsWorld, {{0, 1.f / 3.f, true}, {1, 1.f / 3.f, true}, {2, 1.f / 3.f, true}});
+            inquiry_.Choose(unsigned(inputs_));
+        }
         strikes_ = coarse_strikes_ = coarse_passes_ = fast_looks_ = 0;
         StartLook();
     }
+    // A new reader in this scene needs fresh reference pictures, while the
+    // operator's accumulated comparison count still describes this run.
+    void Requalify()
+    {
+        phase_ = Phase::Unseen;
+        ever_qualified_ = false;
+        withdrew_ = false;
+        tags_ = {};
+        have_ = {};
+    }
     // Another scene or another level: everything is to be looked at again, from the first way.
-    void Reset() { const auto first = first_; *this = {}; Prefer(first); }
+    void Reset()
+    {
+        const auto first = first_;
+        const bool remembered = first_is_remembered_;
+        *this = {};
+        Prefer(first, remembered);
+    }
     // The way that held up in an earlier launch of this game (launch memory) is looked at first. It is a
     // hint: the look still judges it, and when it fails the other ways are all tried before the world fails.
-    void Prefer(WorldInputs first)
+    void Prefer(WorldInputs first, bool remembered = false)
     {
+        first_is_remembered_ = remembered && first < WorldInputs::kCount;
         first_ = first < WorldInputs::kCount ? first : WorldInputs::ByShader;
         if (phase_ == Phase::Unseen && !looks_) inputs_ = first_;
     }
@@ -136,11 +159,17 @@ public:
 
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
+    // The host may render this recipe into owned storage. Only Steady
+    // authorizes changing the game's pictures.
+    bool PrivateCandidate() const { return phase_ == Phase::Test; }
+    bool HasQualified() const { return ever_qualified_; }
     bool Failed() const { return phase_ == Phase::Failed; }
     bool Inconclusive() const { return Failed() && inconclusive_; }
     bool Unjudged() const { return unjudged_; } // only a coarse check passed: look again for the finer verdict
     bool Coarse() const { return coarse_; }     // the last pass or failure was decided by the coarse comparison
     WorldInputs Inputs() const { return inputs_; }
+    const Inquiry& Questions() const { return inquiry_; }
+    bool WithdrewChoice() const { return withdrew_; }
     uint32_t Looks() const { return looks_; }
     float LastFraction() const { return last_.fraction; }
     float LastMotion() const { return base_.fraction; }
@@ -151,28 +180,31 @@ public:
     // Whether the coming frame's small picture is to be sampled (and its tag handed to Drawn).
     bool WantsSample() const { return phase_ == Phase::Ref0 || phase_ == Phase::Ref1 || phase_ == Phase::Test; }
 
-    // The frame that just ended: how its world was really drawn, and the tag its small picture was sampled
-    // under (0: not delivered small, or not sampled). policy_matters: some draw of it read a full-size picture.
+    // Bind a tag only to the kind of picture that produced it. A presented
+    // reduced frame never qualifies a candidate. policy_matters says whether
+    // supplying the shader's inputs a different way could change the result.
     void Drawn(Frame as, uint64_t tag, bool policy_matters)
     {
         if (phase_ == Phase::Await && ++waited_ > kAwaitFrames) { Begin(); return; }
         if (!tag) return;
         if (phase_ == Phase::Ref0 && as == Frame::Reference) { tags_[0] = tag; phase_ = Phase::Ref1; }
         else if (phase_ == Phase::Ref1 && as == Frame::Reference) { tags_[1] = tag; phase_ = Phase::Test; }
-        else if (phase_ == Phase::Test && as == Frame::Small) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
+        else if (phase_ == Phase::Test && as == Frame::Private) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
     }
 
     // A sampled picture came back.
-    Verdict Sampled(uint64_t tag, const WorldGrid& cells)
+    Verdict Sampled(uint64_t tag, const WorldGrid& cells, uint64_t now = 0)
     {
         if (!tag || !Looking()) return Verdict::None;
         for (int i = 0; i < 3; ++i)
             if (tags_[i] == tag) { grids_[i] = cells; have_[i] = true; }
         if (phase_ != Phase::Await || !have_[0] || !have_[1] || !have_[2]) return Verdict::None;
         ++looks_;
+        withdrew_ = false;
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
         coarse_ = false;
+        const bool remembered_candidate = first_is_remembered_ && inputs_ == first_ && !ever_qualified_;
         if (base_.fraction > kTooMuchMotion) {
             // The view moves too fast for the cells. Before: six such looks and the small picture went through
             // unjudged (DX11) or the route was put aside (DX12), for as long as the game kept moving, which a
@@ -189,13 +221,14 @@ public:
                     unjudged_ = true;
                     coarse_ = true;
                     phase_ = Phase::Steady;
+                    ever_qualified_ = true;
                     return Verdict::Passed;
                 }
             } else {
                 coarse_passes_ = 0;
                 ++coarse_strikes_;
             }
-            if (coarse_strikes_ < kStrikes) {
+            if (coarse_strikes_ < (remembered_candidate ? 1u : kStrikes)) {
                 if (fast_looks_ >= kFastLooks) {
                     inconclusive_ = true;
                     phase_ = Phase::Failed;
@@ -212,20 +245,32 @@ public:
                 strikes_ = 0;
                 unjudged_ = false;
                 phase_ = Phase::Steady;
+                ever_qualified_ = true;
+                inquiry_.Choose(unsigned(inputs_));
+                inquiry_.Result(int(inputs_), Inquiry::Bit(unsigned(inputs_)), 0, now);
                 return Verdict::Passed;
             }
-            if (++strikes_ < kStrikes) { StartLook(); return Verdict::Retry; }
+            if (++strikes_ < (remembered_candidate ? 1u : kStrikes)) { StartLook(); return Verdict::Retry; }
         }
         strikes_ = 0;
         // No draw read a full-size picture: the other ways would draw the very same frame.
         // Otherwise the next way not tried yet, in order after this one and round to the start (the first
         // way looked at may be one remembered from an earlier launch, not the first of the list).
-        tried_ |= uint8_t(1u << static_cast<uint8_t>(inputs_));
-        auto next = WorldInputs::kCount;
-        for (uint8_t i = 1; i < static_cast<uint8_t>(WorldInputs::kCount); ++i) {
-            const auto way = static_cast<uint8_t>((static_cast<uint8_t>(inputs_) + i) % static_cast<uint8_t>(WorldInputs::kCount));
-            if (!(tried_ & (1u << way))) { next = static_cast<WorldInputs>(way); break; }
+        withdrew_ = inquiry_.Result(int(inputs_), 0, Inquiry::Bit(unsigned(inputs_)), now);
+        constexpr unsigned count = unsigned(WorldInputs::kCount);
+        constexpr uint8_t all_routes = (1u << count) - 1;
+        const uint8_t alive = inquiry_.Alive(Unknown::WhereIsWorld);
+        std::array<Check, count - 1> checks{};
+        for (unsigned i = 0; i < checks.size(); ++i) {
+            const auto way = (unsigned(inputs_) + i + 1) % count;
+            // Each comparison runs the same probe. Equal cost keeps the existing
+            // cyclic order after the first, possibly remembered, recipe.
+            checks[i] = {uint8_t(i), 0.f, all_routes, (alive & Inquiry::Bit(way)) != 0, Control::WorldRoute};
         }
+        const int check = inquiry_.Next(checks);
+        const auto* remaining = inquiry_.Chosen(Unknown::WhereIsWorld);
+        const auto next = check >= 0 ? WorldInputs((unsigned(inputs_) + unsigned(check) + 1) % count) :
+                         remaining ? WorldInputs(remaining->id) : WorldInputs::kCount;
         if (!policy_matters_ || next == WorldInputs::kCount) {
             phase_ = Phase::Failed;
             return Verdict::Failed;
@@ -246,7 +291,8 @@ private:
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
     WorldInputs inputs_ = WorldInputs::ByShader, first_ = WorldInputs::ByShader;
-    uint8_t tried_ = 0;
+    Inquiry inquiry_;
+    bool withdrew_ = false, ever_qualified_ = false, first_is_remembered_ = false;
     std::array<uint64_t, 3> tags_{};
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};

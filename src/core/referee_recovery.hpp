@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/referee_ledger.hpp"
 #include "core/referee_trial.hpp"
 #include <tuple>
 
@@ -93,7 +94,7 @@ public:
         else if (trial_.Current() == RouteTrial::Phase::Kept && now - last_witness_ >= RouteTrial::maximum_ms)
             Finish(now, false, "no recent comparable screen evidence");
     }
-    void Add(uint64_t ticket, const TrialSample& s, uint64_t next_frame, uint64_t now)
+    void Add(uint64_t ticket, const TrialSample& s, uint64_t next_frame, uint64_t now, TrialPermission permit = {})
     {
         if (!ticket || ticket != Ticket(s.ordinal) || !s.ordinal || s.ordinal <= last_ || s.broad_light ||
             s.origin.region >= s.image.size() ||
@@ -174,6 +175,10 @@ public:
                     NextTool(s.origin.stage, uint8_t(available & ~e.ruled_out)) == Tool::None ?
                     "the available controls have been ruled out here" : "waiting before repeating an inconclusive comparison";
             }
+            return;
+        }
+        if (!permit.Begin()) {
+            tool_ = Tool::None;
             return;
         }
         e.reported = false;

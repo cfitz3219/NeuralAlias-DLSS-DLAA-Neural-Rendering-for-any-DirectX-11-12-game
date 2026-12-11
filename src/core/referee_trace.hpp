@@ -30,6 +30,101 @@ struct FlickerTransition {
     float recovery_floor = 0.f;
 };
 
+// A region whose mean brightness moved less than this (log2) between two frames is quiet.
+constexpr float kQuietChange = .055f;
+// Two frames show the same picture when their edges agree this well.
+constexpr float kSameStructure = .90f;
+
+// VARIANT: referee/steady-structure
+// Do two thumbnails of one stage show the same picture? First the edges of
+// the whole picture. A light that flashes in one place changes the edges
+// there as well as the brightness, and on a smooth, low-contrast picture that
+// one place can hold enough of the picture's edge to pull the whole-picture
+// agreement under the bar. That change is the symptom to be measured, not a
+// different view. So when the whole picture falls short, judge the structure
+// where the light held still: at least three quarters of the regions must
+// have kept their brightness; every part of a region whose brightness moved
+// is left out, together with the cells whose 3x3 neighbourhood touches it.
+// A region counts when both frames hold edge in what remains of it
+// (Params::screen_edges, the floor for comparing a screen thumbnail). The
+// pair is the same picture when the edges of the counted regions, taken
+// together, agree as well as a whole picture must, and at least half of the
+// picture is counted. Edge clearly present in one frame and absent in the
+// other is a change of layout and refuses the pair by itself. A cut, a
+// scroll or a moving camera loses agreement in the regions that kept their
+// brightness and is refused as before.
+// (Each region held to the bar on its own was tried on the RTX and refused a
+// quarter of the flashing pairs of an unchanged picture: the lowest of 63
+// small regions lay between .83 and .90 while together they agreed at .97.)
+struct PairStructure {
+    float whole = 0.f;    // edge agreement of the whole picture
+    float steady = 0.f;   // edge agreement where the light held still (judged only when the whole fell short)
+    unsigned regions = 0; // regions counted for it
+    bool same = false;
+};
+inline PairStructure SamePicture(const float* before, const float* after)
+{
+    using Region = FlickerTransition;
+    PairStructure result;
+    result.whole = EdgeCorrelation(before, after, kThumbW, kThumbH);
+    if (result.whole >= kSameStructure) { result.same = true; return result; }
+    constexpr unsigned n = Region::subdivisions;
+    constexpr unsigned cols = Region::columns * n, rows = Region::rows * n;
+    const auto part = [](uint32_t x, uint32_t y) { return (y * rows / kThumbH) * cols + x * cols / kThumbW; };
+    const auto region_of = [](unsigned p) { return (p / cols / n) * Region::columns + p % cols / n; };
+    std::array<float, cols * rows> change{};
+    std::array<uint16_t, cols * rows> cells{};
+    for (uint32_t y = 0; y < kThumbH; ++y)
+        for (uint32_t x = 0; x < kThumbW; ++x) {
+            const float shift = after[y * kThumbW + x] - before[y * kThumbW + x];
+            if (!std::isfinite(shift)) return result;
+            change[part(x, y)] += shift;
+            ++cells[part(x, y)];
+        }
+    std::array<float, Region::count> moved{};
+    for (unsigned p = 0; p < change.size(); ++p) {
+        change[p] /= float(cells[p]);
+        moved[region_of(p)] += std::fabs(change[p]) / float(n * n);
+    }
+    const auto quiet = std::count_if(moved.begin(), moved.end(), [](float m) { return m < kQuietChange; });
+    if (quiet < Region::count * 3 / 4) return result;
+    struct Sums { double a = 0, b = 0, aa = 0, bb = 0, ab = 0, ea = 0, eb = 0; uint32_t n = 0; };
+    std::array<Sums, Region::count> sums{};
+    for (uint32_t y = 1; y + 1 < kThumbH; ++y)
+        for (uint32_t x = 1; x + 1 < kThumbW; ++x) {
+            float sum_a = 0, sum_b = 0;
+            bool steady = true;
+            for (int dy = -1; steady && dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (std::fabs(change[part(x + dx, y + dy)]) >= kQuietChange) { steady = false; break; }
+                    sum_a += before[(y + dy) * kThumbW + (x + dx)];
+                    sum_b += after[(y + dy) * kThumbW + (x + dx)];
+                }
+            if (!steady) continue;
+            const float u = before[y * kThumbW + x] - sum_a / 9.f, v = after[y * kThumbW + x] - sum_b / 9.f;
+            auto& s = sums[region_of(part(x, y))];
+            s.a += u; s.b += v; s.aa += double(u) * u; s.bb += double(v) * v; s.ab += double(u) * v;
+            s.ea += std::fabs(u); s.eb += std::fabs(v);
+            ++s.n;
+        }
+    const float floor = Params{}.screen_edges;
+    Sums all;
+    for (const auto& s : sums) {
+        if (s.n < 16) continue;
+        const float edge_a = float(s.ea / s.n), edge_b = float(s.eb / s.n);
+        if ((std::max)(edge_a, edge_b) >= 2.f * floor && (std::min)(edge_a, edge_b) < floor) return result;
+        if ((std::min)(edge_a, edge_b) < floor) continue;
+        all.a += s.a; all.b += s.b; all.aa += s.aa; all.bb += s.bb; all.ab += s.ab; all.n += s.n;
+        ++result.regions;
+    }
+    if (result.regions * 2 < Region::count) return result;
+    const double va = all.aa - all.a * all.a / all.n, vb = all.bb - all.b * all.b / all.n;
+    if (va <= 1e-12 * all.n || vb <= 1e-12 * all.n) return result;
+    result.steady = float((all.ab - all.a * all.b / all.n) / std::sqrt(va * vb));
+    result.same = result.steady >= kSameStructure;
+    return result;
+}
+
 // VARIANT: referee/accepted-regional-trace
 inline FlickerTransition LocateTransition(const float* before, const float* after, const float* screen = nullptr,
                                           uint32_t recovery_region = 0, float recovery_floor = 0.f)
@@ -40,7 +135,7 @@ inline FlickerTransition LocateTransition(const float* before, const float* afte
         const float* a = before + stage * kThumbFloats;
         const float* b = screen && stage == 2 ? screen : after + stage * kThumbFloats;
         // Cuts and broadly moving pictures do not provide a still baseline.
-        if (!(EdgeCorrelation(a, b, kThumbW, kThumbH) >= .90f)) return {};
+        if (!SamePicture(a, b).same) return {};
         for (uint32_t y = 0; y < kThumbH; ++y)
             for (uint32_t x = 0; x < kThumbW; ++x) {
                 const uint32_t pixel = y * kThumbW + x;

@@ -337,7 +337,8 @@ ID3D11DepthStencilView *WorldRaster::DepthView(UINT flags) {
 }
 
 const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_w,
-                                    UINT native_h, UINT w, UINT h) {
+                                    UINT native_h, UINT w, UINT h,
+                                    ID3D11Texture2D *trial_source) {
   ComPtr<ID3D11Texture2D> native;
   if (!TextureOf(view, native)) return "not a 2D picture";
   D3D11_TEXTURE2D_DESC desc{};
@@ -369,10 +370,20 @@ const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_
   desc.Width = w;
   desc.Height = h;
   desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
-  if (FAILED(device->CreateTexture2D(&desc, nullptr, &low)) ||
-      FAILED(device->CreateRenderTargetView(low.Get(), &rv, &low_)) ||
-      !ReadView(device.Get(), low.Get(), rv.Format, small_view))
+  if (!trial_source && (FAILED(device->CreateTexture2D(&desc, nullptr, &low)) ||
+      FAILED(device->CreateRenderTargetView(low.Get(), &rv, &low_))))
     return "could not prepare the reduced picture";
+  if (!ReadView(device.Get(), trial_source ? trial_source : low.Get(), rv.Format, small_view))
+    return "could not read the reduced picture";
+
+  desc.Width = native_w;
+  desc.Height = native_h;
+  ComPtr<ID3D11Texture2D> trial_picture;
+  ComPtr<ID3D11RenderTargetView> trial_target;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &trial_picture)) ||
+      FAILED(device->CreateRenderTargetView(trial_picture.Get(), &rv, &trial_target)) ||
+      !ReadView(device.Get(), trial_picture.Get(), rv.Format, trial_view_))
+    return "could not prepare a private composition input";
 
   const char* integer_type = na::raster::IntegerValueType(rv.Format);
   const D3D_SHADER_MACRO macros[]{{"COLOR_TYPE", integer_type ? integer_type : "float4"}, {nullptr, nullptr}};
@@ -391,11 +402,12 @@ const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_
       FAILED(device->CreateRasterizerState(&raster, &rs)))
     return "could not prepare the transfer shaders";
 
-  for (bool seed : {true, false}) {
+  for (unsigned transfer = trial_source ? 2 : 0; transfer < 3; ++transfer) {
+    const bool seed = transfer == 0;
     ComPtr<ID3D11DeviceContext> dc;
     if (FAILED(device->CreateDeferredContext(0, &dc))) return "could not record transfers";
     if (seed && copy) dc->CopyResource(copy.Get(), native.Get());
-    auto *target = seed ? low_.Get() : view;
+    auto *target = seed ? low_.Get() : transfer == 1 ? view : trial_target.Get();
     auto *input = seed ? source.Get() : small_view.Get();
     dc->OMSetRenderTargets(1, &target, nullptr);
     dc->RSSetState(rs.Get());
@@ -406,7 +418,7 @@ const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_
     dc->PSSetShader(ps.Get(), nullptr, 0);
     dc->PSSetShaderResources(3, 1, &input);
     dc->Draw(3, 0);
-    if (FAILED(dc->FinishCommandList(FALSE, seed ? &seed_ : &restore_)))
+    if (FAILED(dc->FinishCommandList(FALSE, seed ? &seed_ : transfer == 1 ? &restore_ : &trial_)))
       return "could not finish recording transfers";
   }
   return nullptr;

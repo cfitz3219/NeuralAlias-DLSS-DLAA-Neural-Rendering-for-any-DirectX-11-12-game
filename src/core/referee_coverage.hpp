@@ -1,4 +1,6 @@
 #pragma once
+#include "core/referee_ledger.hpp"
+#include "core/referee_verdict.hpp"
 
 // VARIANT: referee/coverage-trial (coordinator 2026-11-27)
 // The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, when its own
@@ -148,8 +150,22 @@ public:
     Verdict VerdictOf(unsigned c) const { return c < kLeftClasses ? verdict_[c] : Verdict::Unknown; }
     // The jitter trial saw the same edges vibrate twice: try at the next window even with one window above.
     void Kick() { kicked_ = true; }
-    // Hints from earlier launches (core/referee_memory.hpp): classes that only did harm are tried after the rest.
-    void SetAvoided(uint32_t mask) { avoided_ = mask; }
+    // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
+    // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
+    void Allow(bool may_begin) { may_begin_ = may_begin; }
+    bool HeldBack() const { return held_back_; }
+    // Earlier launches order the candidates. Only a comparison in this
+    // launch can move a class onto the jitter and keep it there.
+    void SetHints(uint32_t preferred, uint32_t avoided)
+    {
+        preferred_ = preferred;
+        avoided_ = avoided;
+    }
+
+    bool CancelTrial(uint64_t now_ms)
+    {
+        return trial_ >= 0 && TakeBack(now_ms, CoverageWindow{}, "the comparison expired", false);
+    }
     const char* Why() const { return why_; }
     float Baseline() const { return base_share_; }
     float Measured() const { return measured_; }
@@ -160,8 +176,9 @@ public:
     uint64_t Decisions() const { return decisions_; }
 
     // One Referee window. Returns true when the phase or the moved classes changed (the caller logs and publishes).
-    bool Observe(const CoverageWindow& w, uint64_t now_ms)
+    bool Observe(const CoverageWindow& w, uint64_t now_ms, TrialPermission permit = {})
     {
+        held_back_ = false;
         for (unsigned c = 0; c < kLeftClasses; ++c)
             if (verdict_[c] == Verdict::Still && now_ms >= still_until_[c]) verdict_[c] = Verdict::Unknown;
         // The black a scene shows in quiet windows (nothing on trial): what the next scene's probation compares with.
@@ -196,11 +213,14 @@ public:
             const bool high = w.share >= kThreshold;
             if (!high) { high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false; return false; }
             ++high_;
+            evidence_.Baseline(w.share);
             high_sum_ += w.share;
             black_ev_sum_ += w.black_events;
             black_cells_sum_ += w.black_cells;
             black_fl_sum_ += w.black_flashes;
             if (high_ < kHighWindows && !(kicked_ && high_ >= 1)) return false;
+
+            if (!may_begin_) { held_back_ = true; return false; }
             const int c = Next(w);
             const float base = high_sum_ / float(high_);
             if (c < 0) {
@@ -213,8 +233,14 @@ public:
                 said_none_ = true;
                 return changed;
             }
+            if (!permit.Begin()) { held_back_ = true; return false; } // keep the evidence for the next window
             said_none_ = false;
+            // The retained recipe may only restore classes that still have
+            // a valid proof in this scene. Never revive an invalidated class.
+            kept_before_ = uint32_t(permit.Restore(KeptMask())) & KeptMask();
             trial_ = c;
+            coordinated_ = permit.claim != nullptr;
+            evidence_.Begin();
             base_share_ = base;
             base_black_events_ = black_ev_sum_ / float(high_);
             base_black_cells_ = black_cells_sum_ / float(high_);
@@ -240,12 +266,15 @@ public:
             if (Blacked(w)) return TakeBack(now_ms, w, BlackWhat(w, false), true);
             if (!w.judged) return false;
             sum_share_ += w.share;
+            evidence_.Candidate(w.share);
             sum_black_events_ += w.black_events;
             sum_black_cells_ += w.black_cells;
             if (++measured_n_ < kTrialWindows) return false;
             measured_ = sum_share_ / float(measured_n_);
             const bool improved = measured_ <= .6f * base_share_ && (measured_ < kThreshold || base_share_ - measured_ >= .003f);
-            if (!improved) return TakeBack(now_ms, w, "the unjittered-edge share did not drop enough", false);
+            const float needed = (std::max)(.4f * base_share_, (std::min)(.003f, base_share_ - kThreshold));
+            if (!improved || (coordinated_ && verdict::Finish(evidence_.Measure(), needed) != verdict::Verdict::Keep))
+                return TakeBack(now_ms, w, "the unjittered-edge share did not drop enough across comparable windows", false);
             const unsigned c = unsigned(trial_);
             verdict_[c] = Verdict::Move;
             put_backs_[c] = 0;
@@ -277,6 +306,9 @@ private:
     bool TakeBack(uint64_t now_ms, const CoverageWindow& w, const char* what, bool black)
     {
         const unsigned c = unsigned(trial_);
+        preferred_ &= ~(1u << c);
+        for (unsigned i = 0; i < kLeftClasses; ++i)
+            if (verdict_[i] == Verdict::Move && !(kept_before_ & (1u << i))) verdict_[i] = Verdict::Unknown;
         verdict_[c] = Verdict::Still;
         // Put back again and again: 5, 10, 20, then 40 minutes. Black is a fault the player sees, so it counts double.
         const unsigned count = put_backs_[c] + (black ? 1u : 0u);
@@ -304,6 +336,8 @@ private:
     int Next(const CoverageWindow& w) const
     {
         const auto ready = [&](unsigned c) { return verdict_[c] == Verdict::Unknown && w.left[c] > 0; };
+        for (unsigned c = 0; c < kLeftClasses; ++c)
+            if (c != unsigned(LeftClass::FullScreen) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
         for (int pass = 0; pass < 2; ++pass)
             for (unsigned c = 0; c < kLeftClasses; ++c) {
                 if (c == unsigned(LeftClass::FullScreen)) continue;
@@ -316,12 +350,16 @@ private:
     }
 
     Phase phase_ = Phase::Watch;
+    verdict::Windows<kTrialWindows, 1> evidence_;
+    bool coordinated_ = false;
+    bool may_begin_ = true, held_back_ = false;
     std::array<Verdict, kLeftClasses> verdict_{};
     std::array<uint64_t, kLeftClasses> still_until_{};
     int trial_ = -1, last_class_ = -1;
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
     uint64_t decisions_ = 0;
-    uint32_t avoided_ = 0, carried_ = 0;
+    uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
+    uint32_t kept_before_ = 0;
     unsigned probation_ = 0;
     unsigned high_ = 0, measured_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{};

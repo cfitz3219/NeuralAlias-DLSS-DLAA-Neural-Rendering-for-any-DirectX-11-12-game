@@ -104,7 +104,7 @@ bool WorldProbe::Prepare(ID3D12Device* device)
     return true;
 }
 
-bool WorldProbe::Submit(ID3D12CommandQueue* queue, ID3D12Resource* picture, uint64_t tag)
+bool WorldProbe::Submit(ID3D12CommandQueue* queue, ID3D12Resource* picture, uint64_t tag, bool owned)
 {
     if (failed_ || !tag || !queue || !picture || !fence_ || !observe::HostExecuteAvailable() ||
         queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -143,6 +143,7 @@ bool WorldProbe::Submit(ID3D12CommandQueue* queue, ID3D12Resource* picture, uint
     if (FAILED(list->Close())) return false;
     ID3D12CommandList* work = list;
     if (!observe::ExecuteHostCommands(queue, 1, &work)) return false;
+    if (owned) slot.owned_picture = picture;
     slot.tag = tag;
     slot.fence = next_++;
     failed_ = FAILED(queue->Signal(fence_.Get(), slot.fence));
@@ -164,6 +165,7 @@ bool WorldProbe::Poll(uint64_t& tag, referee::WorldGrid& cells)
     const bool available = SUCCEEDED(next->readback->Map(0, &bytes, &mapped)) && mapped;
     tag = next->tag;
     next->tag = 0;
+    next->owned_picture.Reset();
     if (!available) return false;
     const auto* values = static_cast<const uint32_t*>(mapped);
     for (size_t i = 0; i < cells.size(); ++i) cells[i] = static_cast<uint8_t>(values[i]);

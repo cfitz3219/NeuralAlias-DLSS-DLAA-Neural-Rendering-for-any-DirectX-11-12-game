@@ -187,7 +187,17 @@ public:
             for (unsigned t = 0; t < kTraits; ++t) {
                 const float v = n.value[t];
                 if (v < 0) continue; // not measured in this window: the trait stays as it is
-                const bool on = traits_ & (1u << t);
+                const uint32_t trait = 1u << t;
+                const bool on = traits_ & trait;
+                if (probation_ & trait) {
+                    run_[t] = v >= kOn[t] ? run_[t] + 1 : 0;
+                    if (v < kOff[t] || run_[t] == 3) {
+                        probation_ &= ~trait;
+                        run_[t] = 0;
+                        if (v < kOff[t]) traits_ &= ~trait;
+                    }
+                    continue;
+                }
                 if (!on) { run_[t] = v >= kOn[t] ? run_[t] + 1 : 0; if (run_[t] >= kRaise) { traits_ |= 1u << t; run_[t] = 0; } }
                 else { run_[t] = v < kOff[t] ? run_[t] + 1 : 0; if (run_[t] >= kDrop) { traits_ &= ~(1u << t); run_[t] = 0; } }
             }
@@ -227,15 +237,16 @@ public:
         bars_screen_ = 2.f;
         run_[unsigned(Trait::Interface)] = 0;
         traits_ &= ~Bit(Trait::Interface);
+        probation_ &= ~Bit(Trait::Interface);
         last_.value[unsigned(Trait::Interface)] = -1.f;
     }
     const KindNumbers& Last() const { return last_; }
     uint32_t Windows() const { return windows_; }
     // Another swap chain or another game picture: nothing is carried over.
     void Reset() { *this = {}; }
-    // Traits this game showed in earlier launches (launch memory) hold from the first frame. A hint: every
-    // window still measures them, and one that is no longer true is dropped like any other.
-    void Seed(uint32_t traits) { if (!windows_) traits_ = traits & ((1u << kTraits) - 1u); }
+    // Start with earlier traits until a measured window rules them out or
+    // three supporting windows confirm them here.
+    void Seed(uint32_t traits) { if (!windows_) probation_ = traits_ = traits & ((1u << kTraits) - 1u); }
 
     // `traits="dark,rush"` (or "ordinary") and the numbers behind them, for the status log.
     int Format(char* out, size_t size) const
@@ -281,7 +292,7 @@ private:
     float bars_picture_ = 2.f, bars_screen_ = 2.f, interface_ = 0, unexplained_ = 0; // bars: 2 = no sample yet
     double motion_ = 0;
     uint32_t screens_ = 0, interface_n_ = 0, motion_n_ = 0, rush_ = 0, unexplained_n_ = 0, size_changes_ = 0;
-    uint32_t last_w_ = 0, last_h_ = 0, traits_ = 0, windows_ = 0;
+    uint32_t last_w_ = 0, last_h_ = 0, traits_ = 0, probation_ = 0, windows_ = 0;
     std::vector<float> prev_in_, prev_screen_;
     std::vector<uint8_t> cells_, own_; // per screen cell: times kept while the input changed; and the 0/1 map from it
     uint32_t own_cells_ = 0;

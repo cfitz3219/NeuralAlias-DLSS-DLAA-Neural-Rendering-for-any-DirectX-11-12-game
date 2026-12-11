@@ -53,14 +53,17 @@ private:
 class WorldRasterColor {
 public:
   const char *Prepare(ID3D11RenderTargetView *view, UINT native_w, UINT native_h,
-                      UINT w, UINT h);
+                      UINT w, UINT h, ID3D11Texture2D *trial_source = nullptr);
+  ID3D11ShaderResourceView *TrialView() const { return trial_view_.Get(); }
+  void PromoteTrial(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(trial_.Get(), TRUE); }
   ID3D11RenderTargetView *Target() const { return low_.Get(); }
   void Seed(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(seed_.Get(), TRUE); }
   void Restore(ID3D11DeviceContext *ctx) const { ctx->ExecuteCommandList(restore_.Get(), TRUE); }
 
 private:
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> low_;
-  Microsoft::WRL::ComPtr<ID3D11CommandList> seed_, restore_;
+  Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> trial_view_;
+  Microsoft::WRL::ComPtr<ID3D11CommandList> seed_, restore_, trial_;
 };
 
 // Full-size pictures a world draw reads by pixel position (the frame copied for

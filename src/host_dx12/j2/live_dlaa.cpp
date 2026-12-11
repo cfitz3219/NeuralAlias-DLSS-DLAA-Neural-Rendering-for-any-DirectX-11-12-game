@@ -2984,13 +2984,25 @@ bool dlss_on()
     static na::retry::Ladder start_retry; // every caller holds g.m
     const uint64_t now_ms = GetTickCount64();
     bool retried = false;
-    if (start_retry.down && start_retry.MayRun(now_ms, &retried) && retried) {
+    if (start_retry.down) {
+        auto retry = start_retry;
+        if (!retry.MayRun(now_ms, &retried) ||
+            !na::referee_ledger::BeginChange(na::referee::Control::StartRetry, 1, 1,
+                "the failed start finished its wait and can be tried again")) return false;
+        start_retry = retry;
         na::dlss::ForgetFailedStart();
         na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.retries);
     }
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
     if (on) start_retry.Reset();
     else if (!start_retry.down) start_retry.Fail(now_ms);
+    {
+        static int told = -1; // the Referee's ledger: DLSS start running or down
+        if (retried || told != int(on)) {
+            told = int(on);
+            na::referee_ledger::Judge(na::referee::Control::StartRetry, true, on ? 0u : 1u, false, false);
+        }
+    }
     {
         static unsigned said = 0;
         const uint64_t ms = GetTickCount64() - began;
@@ -3212,12 +3224,13 @@ void update_depth_reads()
     const bool want = running && vpj_mode() && g.jitter_on;
     static bool on = false;
     if (want && !on) na::observe::SetRasterStateTracking(true);
-    if (want != on) na::referee_ledger::State(na::referee::Control::DepthCopy, true, want ? 1u : 0u, false);
+
     on = want;
     uint64_t depth = 0, color = 0;
     na::observe::GetLiveSelection(&depth, &color);
     na::observe::HostWorkScope own;
-    na::j2::depth_reads::Tick(g.queue.Get(), depth, want);
+    na::j2::depth_reads::Tick(g.queue.Get(), depth, want,
+        na::referee_ledger::Permission(na::referee::Control::DepthCopy, 1));
     static uint64_t next_log = 0, logs = 0;
     if (want && g.frame >= next_log) {
         next_log = g.frame + (logs ? 600 : 120);
@@ -5764,7 +5777,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 ++nc;
             }
             g.game_motion.SetForce(smear_mode() == 5);
-            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset);
+            const auto permit = na::referee_ledger::Permission(na::referee::Control::GameMotion, 1);
+            const auto gm = g.game_motion.Record(l, g.slot, cands, nc, g.color_in.Get(), rw, rh, hist_reset, g.game_motion_used, permit);
             if (gm.motion) { // the game's own vectors come before a measured field, and keep their own label
                 in_tier1_fed = true;
                 in.tier1_motion = gm.motion;
@@ -5773,13 +5787,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 in.tier1_source = na::motion::Tier1Source::Engine;
             }
             const auto gs = g.game_motion.GetStats();
-            const int used = gs.used_candidate < 0 ? -1 : gs.used_candidate * 16 + gs.used_encoding;
+            const int used = gm.recipe;
+            if (used >= 0 && used != g.game_motion_used)
+                na::referee_ledger::Judge(na::referee::Control::GameMotion, true, uint64_t(g.game_motion_used + 1), true, false);
             if (used != g.game_motion_used || (!g.game_motion_logged && gs.measured >= 64)) {
                 char text[sizeof g.stats.game_motion];
                 g.game_motion.Describe(text, sizeof text);
                 na::eventlog::Emit("game_motion", "%s %s", used != g.game_motion_used ? (used >= 0 ? "use" : "none") : "first", text);
                 g.game_motion_used = used;
-                na::referee_ledger::State(na::referee::Control::GameMotion, true, uint64_t(used + 1), false);
+                na::referee_ledger::Judge(na::referee::Control::GameMotion, true, uint64_t(used + 1), false, false);
                 if (gs.measured >= 64) g.game_motion_logged = true;
             }
         }
@@ -9846,6 +9862,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
                         const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
+                        na::referee_ledger::EndHudSearch(g_live_hud.split, true);
                         g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));
                         g_live_hud.researches=0;
                         g_live_hud.cover.Reset();
@@ -11132,12 +11149,8 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     g_live_hud.cover.limit = na::fglive::CoverLimit(.25f, screen_static);
     auto& split = g_live_hud.split;
     const auto measurement = split.ObserveMeasurement(g_live_hud.presents, total_px && frames);
-    {
-        static uint64_t told = ~0ull;
-        const bool trying = split.state == SplitSearch::State::Trying;
-        const uint64_t now = (uint64_t(split.skip) << 1) | (trying ? 1u : 0u);
-        if (now != told) { told = now; na::referee_ledger::State(na::referee::Control::HudSplit, true, split.skip, trying); }
-    }
+
+    if (measurement == SplitSearch::Measurement::Lost) na::referee_ledger::EndHudSearch(split, true);
     if (measurement == SplitSearch::Measurement::Lost)
         na::eventlog::Emit("hud_split", "api=dx12 coverage measurements stopped; showing real pictures and retaining the copy point");
     if (measurement == SplitSearch::Measurement::Lost || measurement == SplitSearch::Measurement::Missing) return kCoverHold;
@@ -11146,9 +11159,11 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         if (split.state == SplitSearch::State::Settled) g_live_hud.cover.clean_needed = 2;
     }
     if (split.state == SplitSearch::State::Trying) {
+        if (!total_px || !frames || !na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         bool decided = false;
         const uint32_t tried = split.skip;
         const auto step = split.Feed(interface_px, total_px, frames, &decided);
+        if (step != SplitSearch::Step::Hold) na::referee_ledger::EndHudSearch(split, true);
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         if (decided)
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
@@ -11168,10 +11183,12 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
     if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames))
         return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
     if (split.HasOtherCopy() && g_live_hud.researches < 2) {
+        if (!na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
         split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        split.holds_permit = true;
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         return kCoverHold;
     }

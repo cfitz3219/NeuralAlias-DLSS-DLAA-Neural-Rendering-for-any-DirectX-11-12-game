@@ -88,7 +88,9 @@ if(NA_HAVE_NGX_SDK)
   add_test(NAME host_auto_scene_world_levels_test COMMAND auto_scene_test --world-route)
   add_test(NAME host_auto_scene_world_reject_test COMMAND auto_scene_test --world-reject)
   add_test(NAME host_auto_scene_world_proxy_reject_test COMMAND auto_scene_test --world-proxy-reject)
+  add_test(NAME host_auto_scene_world_overwritten_test COMMAND auto_scene_test --world-overwritten)
   set_tests_properties(host_auto_scene_world_levels_test host_auto_scene_world_reject_test host_auto_scene_world_proxy_reject_test
+    host_auto_scene_world_overwritten_test
     PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu")
   if(NA_HAVE_NGX_LIB AND NA_DLSS_DLL)
     add_custom_command(TARGET auto_scene_test POST_BUILD
@@ -130,6 +132,14 @@ na_host_test(j2_flow_shaders_compile_test SOURCES j2_flow_shaders_compile_test.c
 na_host_test(referee_gpu_test SOURCES referee_gpu_test.cpp LIBS host_capture host_settings d3dcompiler dxgi)
 add_test(NAME host_referee_transient_history_test COMMAND referee_gpu_test --transient-history)
 set_tests_properties(host_referee_transient_history_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 LABELS host)
+# One experiment at a time (core/referee_coordinator.hpp): the jitter trial waits while another experiment runs.
+add_test(NAME host_referee_one_at_a_time_test COMMAND referee_gpu_test --one-at-a-time)
+add_test(NAME host_referee_one_at_a_time_native11_test COMMAND referee_gpu_test --one-at-a-time-native11)
+set_tests_properties(host_referee_one_at_a_time_test host_referee_one_at_a_time_native11_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS host)
+add_test(NAME host_referee_dropout_permit_test COMMAND referee_gpu_test --dropout-permit)
+add_test(NAME host_referee_overlay_permit_test COMMAND referee_gpu_test --overlay-permit)
+add_test(NAME host_referee_coverage_permit_test COMMAND referee_gpu_test --coverage-permit)
+set_tests_properties(host_referee_dropout_permit_test host_referee_overlay_permit_test host_referee_coverage_permit_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS host)
 add_test(NAME host_referee_jitter_gpu_test COMMAND referee_gpu_test --jitter)
 add_test(NAME host_referee_local_jitter_gpu_test COMMAND referee_gpu_test --local-jitter)
 add_test(NAME host_referee_quarter_jitter_gpu_test COMMAND referee_gpu_test --quarter)
@@ -679,6 +689,12 @@ if(TARGET host_native11)
       add_test(NAME host_native11_world_${layout}_proxy_test COMMAND native11_dlaa_test --world-${layout})
       set_tests_properties(host_native11_world_${layout}_proxy_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia" ENVIRONMENT "NA_TEST_PROXY_ON=1")
     endforeach()
+    add_test(NAME host_native11_world_mrt_late_write_test COMMAND native11_dlaa_test --world-mrt-late-write)
+    set_tests_properties(host_native11_world_mrt_late_write_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
+    add_test(NAME host_native11_world_memory_test
+      COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/native11/world_memory_test.ps1"
+        -Fixture "$<TARGET_FILE:native11_dlaa_test>")
+    set_tests_properties(host_native11_world_memory_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 LABELS "host;gpu;nvidia")
     add_test(NAME host_native11_dlaa_adaptive_screen_test COMMAND native11_dlaa_test --adaptive-screen)
     add_test(NAME host_native11_dlaa_rotating_lighting_test COMMAND native11_dlaa_test --lit-role)
     add_test(NAME host_native11_dlaa_rotating_padded_lighting_test COMMAND native11_dlaa_test --lit-role-padded)

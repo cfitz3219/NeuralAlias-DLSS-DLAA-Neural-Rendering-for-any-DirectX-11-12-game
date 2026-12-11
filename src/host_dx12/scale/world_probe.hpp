@@ -11,7 +11,7 @@ namespace na::scale {
 class WorldProbe {
 public:
     bool Prepare(ID3D12Device* device);
-    bool Submit(ID3D12CommandQueue*, ID3D12Resource*, uint64_t tag);
+    bool Submit(ID3D12CommandQueue*, ID3D12Resource*, uint64_t tag, bool owned = false);
     bool Poll(uint64_t& tag, referee::WorldGrid& cells);
 
 private:
@@ -20,7 +20,7 @@ private:
         Ptr<ID3D12CommandAllocator> allocator;
         Ptr<ID3D12GraphicsCommandList> list;
         Ptr<ID3D12DescriptorHeap> heap;
-        Ptr<ID3D12Resource> values, readback;
+        Ptr<ID3D12Resource> values, readback, owned_picture;
         uint64_t tag = 0, fence = 0;
     };
     std::array<Slot, 3> slots_;

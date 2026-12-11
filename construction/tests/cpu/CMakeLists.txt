@@ -84,8 +84,13 @@ na_add_cpu_test(referee_scene_switch)
 na_add_cpu_test(referee_restarts)
 # One clock and one record of every automatic change to the picture (core/referee_ledger.hpp), watching only.
 na_add_cpu_test(referee_ledger)
+# One experiment on the picture at a time, holds and rests (core/referee_coordinator.hpp).
+na_add_cpu_test(referee_coordinator)
 na_add_cpu_test(referee_dropout)
 na_add_cpu_test(referee_world_check)
+na_add_cpu_test(referee_inquiry)
+na_add_cpu_test(referee_verdict)
+na_add_cpu_test(referee_look_budget)
 # A found camera judged against the pictures: dropped when optical flow keeps correcting it (core/referee_camera_trust.hpp).
 na_add_cpu_test(referee_camera_trust)
 # Which optical flow engine measures a game, decided once and remembered (core/referee_flow_ladder.hpp).

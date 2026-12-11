@@ -14,6 +14,7 @@
 #include "core/referee_recovery.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "core/referee_placement.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/settings.hpp"
@@ -21,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include "core/referee_mixed_raster.hpp"
+#include "core/referee_dropout.hpp"
 #include <vector>
 
 namespace {
@@ -263,7 +265,10 @@ bool TakeSample(test::Device& d, test::List& l, uint64_t& ordinal, const Images&
     got = rg::GetLastSample();
     CHECK(got.screen == !late && got.tiles == (!late && !display_vectors && !im.unknown_geometry) &&
           got.pair == (im.motion && !changed_scene && !reset && !unsampled_reset));
-    CHECK(std::fabs(got.jitter_change - (got.pair ? rs::JitterChange() : 0.f)) < 1e-4f);
+    const float expected_jitter = trace && (trace->jitter_amount || trace->recorded_phase)
+        ? std::hypot(trace->after_jitter[0] - trace->before_jitter[0], trace->after_jitter[1] - trace->before_jitter[1])
+        : rs::JitterChange();
+    CHECK(std::fabs(got.jitter_change - (got.pair ? expected_jitter : 0.f)) < 1e-4f);
     CHECK(got.data.size() == na::referee::kResultFloats);
     return got.data.size() == na::referee::kResultFloats;
 }
@@ -296,19 +301,34 @@ void Report(const char* what, const na::referee::Verdicts& v)
 }
 
 
-int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, bool try_quarter = false)
+int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, bool try_quarter = false, int one_at_a_time = 0,
+                       na::referee::Control subject = na::referee::Control::JitterAmount)
 {
+    using na::referee::Control;
+    const bool dropout = subject == Control::StillMeshMove || subject == Control::Overlays;
+    const bool coverage = subject == Control::CoverageMove;
     uint64_t ordinal = 0;
+    unsigned confirms = 0; // jitter trials that left watching (`referee_jitter_trial ... phase=confirm`)
     rg::LastSample got;
     std::vector<ComPtr<ID3D12Resource>> keep;
     {
         using namespace na::referee;
         for (const auto path : {PlacementPath::Inline, PlacementPath::Native11}) {
+            // One path a run in that mode (1: DirectX 12, 2: DirectX 11): a trial begun on the first path would
+            // still hold the floor when the second one asked.
+            if (one_at_a_time && (one_at_a_time == 2) != (path == PlacementPath::Native11)) continue;
             rg::InvalidatePresentation(&d);
             const uint64_t proof = path == PlacementPath::Native11 ? 90010 : 0;
+            if (dropout) rg::NoteSceneMeshes(path, subject == Control::Overlays ? 40u : 0u, 0);
             const auto amount = [&] { return rg::SceneJitterAmount(&d, path, 1, 2, 3, ordinal, proof); };
             const auto window = [&](uint8_t strength) {
-                for (unsigned i = 0; i < 8; ++i) {
+                unsigned witnessed_black = 0;
+                for (unsigned i = 0; i < (dropout ? 48u : coverage ? 24u : 8u); ++i) {
+                    if (coverage) {
+                        uint64_t left[kLeftClasses]{};
+                        left[unsigned(LeftClass::OwnViewport)] = 40;
+                        rg::NoteLeftByClass(path, left);
+                    }
                     const float x = i % 2 ? -.004f * strength : .004f * strength;
                     const float y = i % 4 < 2 ? -.0035f * strength : .0035f * strength;
                     auto a = rs::Render(-x + 1.4f, -y, 0.f, 0), b = rs::Render(x + 1.52f, y, 0.f, 0);
@@ -329,6 +349,21 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                             e.v[at]=rs::Scene(u+.5f+vibration*x,v+.5f+vibration*y);
                         }
                     }
+                    if (coverage) {
+                        // The genuine scene motion is present in the source
+                        // and the supplied vectors. The raster shift is not.
+                        a = rs::Render(1.4f, 0.f, 0.f, 0);
+                        b = rs::Render(1.4f + rs::kU[0], rs::kU[1], 0.f, 0);
+                        c = rs::Render(0.f, 0.f, 0.f, 0);
+                        e = rs::Render(rs::kU[0], rs::kU[1], 0.f, 0);
+                    }
+                    if (dropout) {
+                        // Only the input has the small black island. Its onset and return
+                        // alternate while the two displayed views remain comparable.
+                        auto& dark = witnessed_black % 2 ? a : b;
+                        for (unsigned v = 73; v < 97; ++v)
+                            for (unsigned u = 110; u < 134; ++u) dark.v[v * rs::kW + u] = 0.f;
+                    }
                     auto old_input = Picture(d, l, a, NPSR, D3D12_RESOURCE_FLAG_NONE, keep);
                     auto new_input = Picture(d, l, b, NPSR, D3D12_RESOURCE_FLAG_NONE, keep);
                     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -337,7 +372,10 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                     auto new_output = Picture(d, l, e, uav, allow_uav, keep);
                     auto old_screen = ScreenTexture(d, l, rs::ScreenBytes(c), keep);
                     auto new_screen = ScreenTexture(d, l, rs::ScreenBytes(e), keep);
-                    if (!old_input || !new_input || !old_output || !new_output || !old_screen || !new_screen) return false;
+                    ComPtr<ID3D12Resource> motion;
+                    if (coverage) motion = MotionTexture(d, l, rs::Motion(), keep);
+                    if (!old_input || !new_input || !old_output || !new_output || !old_screen || !new_screen ||
+                        (coverage && !motion)) return false;
                     Run(d, l);
                     keep.clear();
                     TracePair trace{old_output.Get(), old_screen.Get(), true, 28160, 90};
@@ -347,17 +385,32 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                     trace.before_jitter[0] = -x; trace.before_jitter[1] = -y;
                     trace.after_jitter[0] = x; trace.after_jitter[1] = y;
                     Sleep(150);
-                    if (!TakeSample(d, l, ordinal, {old_input.Get(), new_input.Get(), new_output.Get(), nullptr, new_screen.Get()},
+                    if (!TakeSample(d, l, ordinal, {old_input.Get(), new_input.Get(), new_output.Get(), motion.Get(), new_screen.Get()},
                                     got, false, nullptr, nullptr, false, false, false, false, proof, false, &trace)) return false;
+                    if (dropout) {
+                        const auto pair = CountDropouts(got.local_phase.data(),
+                            unsigned(got.local_phase.size() / mixed_values), mixed_values, mixed_black_before, mixed_black_now);
+
+                        if (pair.Any()) ++witnessed_black;
+                    }
                     TrialSample sample;
                     if (trace.ticket) {
                         if (!rg::TakeTrialSample(trace.ticket, sample)) return false;
                         CHECK(sample.delivered);
                     } else CHECK(!got.local_phase.empty());
-                    for (const auto& line : na::eventlog::Drain())
+                    for (const auto& line : na::eventlog::Drain()) {
+                        const char* tag = subject == Control::StillMeshMove ? "referee_dropout" :
+                                          subject == Control::Overlays ? "referee_overlays" : coverage ? "referee_coverage_trial" : "referee_jitter_trial";
+                        const char* phase = subject == Control::StillMeshMove ? "phase=trial " :
+                                            subject == Control::Overlays ? "phase=trial_off" : coverage ? "phase=settle" : "phase=confirm";
+                        if (line.find(tag) != std::string::npos && line.find(phase) != std::string::npos) ++confirms;
                         if (line.find("referee_jitter_geometry") != std::string::npos ||
                             line.find("referee_jitter_trial") != std::string::npos ||
-                            line.find("referee_field_comparison") != std::string::npos) std::puts(line.c_str());
+                            line.find("referee_ledger") != std::string::npos ||
+                                                        line.find("referee_field_comparison") != std::string::npos ||
+                            (coverage && (line.find("src=code referee ") != std::string::npos ||
+                                          line.find("referee_coverage_trial") != std::string::npos))) std::puts(line.c_str());
+                    }
                     if (amount() != strength) return true;
                 }
                 return true;
@@ -365,6 +418,39 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
             // VARIANT: referee/no-strength-reduction: the same vibrating edges, window after window, never weaken
             // the jitter (the coverage trial answers them by moving draws left off the jitter).
             (void)try_quarter;
+            if (one_at_a_time) {
+                // The Referee's coordinator on the card (core/referee_coordinator.hpp): while another asking decider
+                // is in the middle of an experiment, the jitter trial has its evidence, is held back and says so;
+                // when that experiment ends, the same evidence lets it begin. The other decider here is the world
+                // route, which the Referee's own judges never report, so nothing but this test ends its experiment.
+                using na::referee::Control;
+                const unsigned lane = path == PlacementPath::Native11 ? 0u : 1u;
+                const auto counts = [&] {
+                    auto& book = na::referee_ledger::Get();
+                    std::lock_guard<std::mutex> lock(book.m);
+                    return book.ledger.Of(subject, lane);
+                };
+                const auto before = counts();
+                na::referee_ledger::Free(Control::WorldRoute, false);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 0, false, false);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 1, true, false);
+                confirms = 0;
+                REQUIRE(window(normal_jitter));
+                const auto held = counts();
+                CHECK(confirms == 0);                 // no trial began under another's experiment
+                CHECK(held.busy > before.busy);       // and it had wanted to: the evidence was there
+                CHECK(held.go == before.go);
+                CHECK(amount() == normal_jitter);
+                na::referee_ledger::Judge(Control::WorldRoute, false, 1, false, false); // the other experiment ends, kept
+                REQUIRE(window(normal_jitter));
+                const auto freed = counts();
+                CHECK(confirms >= 1);                 // the same vibration now begins the trial
+                CHECK(freed.go > held.go);
+                CHECK(freed.unasked == before.unasked);
+                std::printf("Referee one at a time %s: held back %u time(s) while another experiment ran, began %u time(s) after it ended\n",
+                            shadow::Name(path), held.busy - before.busy, freed.go - held.go);
+                continue;
+            }
             for (int round = 0; round < 4; ++round) {
                 REQUIRE(window(normal_jitter));
                 CHECK(amount() == normal_jitter);
@@ -576,6 +662,20 @@ int main(int argc, char** argv)
         REQUIRE(ReplayField(argv[2],d,l)==0);
         CHECK(na::background::Stop(3000));
         return test::finish("referee_gpu_capture_field");
+    }
+    if (argc > 1 && (std::strcmp(argv[1], "--one-at-a-time") == 0 || std::strcmp(argv[1], "--one-at-a-time-native11") == 0)) {
+        REQUIRE(TestAdaptiveJitter(d, l, false, false, std::strcmp(argv[1], "--one-at-a-time") == 0 ? 1 : 2) == 0);
+        CHECK(na::background::Stop(3000));
+        return test::finish("referee_one_at_a_time");
+    }
+    if (argc > 1 && (std::strcmp(argv[1], "--dropout-permit") == 0 || std::strcmp(argv[1], "--overlay-permit") == 0 ||
+                     std::strcmp(argv[1], "--coverage-permit") == 0)) {
+        using na::referee::Control;
+        const auto subject = std::strcmp(argv[1], "--dropout-permit") == 0 ? Control::StillMeshMove :
+                             std::strcmp(argv[1], "--overlay-permit") == 0 ? Control::Overlays : Control::CoverageMove;
+        REQUIRE(TestAdaptiveJitter(d, l, false, false, 1, subject) == 0);
+        CHECK(na::background::Stop(3000));
+        return test::finish("referee_picture_permit");
     }
     if (argc > 1 && (std::strcmp(argv[1], "--jitter") == 0 || std::strcmp(argv[1], "--local-jitter") == 0 || std::strcmp(argv[1], "--quarter") == 0)) {
         REQUIRE(TestAdaptiveJitter(d, l, std::strcmp(argv[1], "--jitter") != 0, std::strcmp(argv[1], "--quarter") == 0) == 0);
