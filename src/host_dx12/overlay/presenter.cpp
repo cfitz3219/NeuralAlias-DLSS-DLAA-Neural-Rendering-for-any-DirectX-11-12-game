@@ -1070,11 +1070,21 @@ void capture_write(Chain& c)
         if (fence && fence->GetCompletedValue() < last && ev) { fence->SetEventOnCompletion(last, ev); WaitForSingleObject(ev, 5000); }
         if (ev) CloseHandle(ev);
         if (!fence || fence->GetCompletedValue() < last) { set_live_text(g_cap_text, "Presented-picture capture failed: the graphics card did not finish the copies.", sizeof g_cap_text); return; }
-        wchar_t dir[MAX_PATH];
-        if (!na::capture::MakeDir(L"fgout", dir, MAX_PATH, true)) { set_live_text(g_cap_text, "Presented-picture capture failed: the captures folder could not be made (disk nearly full?).", sizeof g_cap_text); return; }
-        na::capture::TagDir(dir, "fgout");
         const uint32_t bpp = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u;
+        const uint64_t picture_bytes = uint64_t{w} * h * bpp;
+        const uint64_t expected_bytes = (picture_bytes + 4096) * shots.size() + 64 * 1024;
+        wchar_t dir[MAX_PATH];
+        if (!na::capture::MakeDir(L"fgout", dir, MAX_PATH, true, expected_bytes, na::capture::CaptureWriteMode::Recycle)) {
+            set_live_text(g_cap_text, "Presented-picture capture stopped: the captures folder could not be prepared. Check free space and the log.", sizeof g_cap_text);
+            return;
+        }
+        const na::capture::CaptureWriteGuard guard(dir, expected_bytes);
+        if (!guard) {
+            set_live_text(g_cap_text, "Presented-picture capture stopped: the disk could not fit the pictures and keep its free-space reserve.", sizeof g_cap_text);
+            return;
+        }
         uint64_t bytes = 0;
+        size_t saved_count = 0;
         std::string json = "{\n  \"width\": " + std::to_string(w) + ", \"height\": " + std::to_string(h) + ", \"format\": " + std::to_string(static_cast<unsigned>(format)) +
                            ", \"bytes_per_pixel\": " + std::to_string(bpp) + ", \"layout\": \"tight rows, top to bottom\",\n  \"pictures\": [\n";
         for (size_t i = 0; i < shots.size(); ++i) {
@@ -1097,13 +1107,21 @@ void capture_write(Chain& c)
                 if (f == INVALID_HANDLE_VALUE) snprintf(why, sizeof why, "file not created (error %lu)", GetLastError());
                 else if (FAILED(mhr)) snprintf(why, sizeof why, "readback Map 0x%08X", static_cast<unsigned>(mhr));
                 if (f != INVALID_HANDLE_VALUE && SUCCEEDED(mhr)) {
+                    const DWORD row_bytes = w * bpp;
+                    bool complete = true;
                     for (UINT y = 0; y < h; ++y) {
                         DWORD wr = 0;
-                        WriteFile(f, static_cast<const uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch, w * bpp, &wr, nullptr);
+                        complete = WriteFile(f, static_cast<const uint8_t*>(m) + fp.Offset + size_t(y) * fp.Footprint.RowPitch, row_bytes, &wr, nullptr) && wr == row_bytes;
                         bytes += wr;
+                        if (!complete) break;
                     }
                     D3D12_RANGE none{0, 0};
                     s.buffer->Unmap(0, &none);
+                    if (complete) ++saved_count;
+                    else {
+                        name[0] = 0;
+                        snprintf(why, sizeof why, "picture write did not complete");
+                    }
                 } else name[0] = 0;
                 if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
             }
@@ -1118,11 +1136,15 @@ void capture_write(Chain& c)
         wchar_t jp[MAX_PATH];
         swprintf_s(jp, L"%s\\presented.json", dir);
         HANDLE f = CreateFileW(jp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, json.data(), static_cast<DWORD>(json.size()), &wr, nullptr); CloseHandle(f); }
+        DWORD wr = 0;
+        const DWORD manifest_size = static_cast<DWORD>(json.size());
+        const bool manifest_saved = f != INVALID_HANDLE_VALUE && WriteFile(f, json.data(), manifest_size, &wr, nullptr) && wr == manifest_size;
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         char dir8[MAX_PATH] = {};
         WideCharToMultiByte(CP_UTF8, 0, dir, -1, dir8, sizeof dir8, nullptr, nullptr);
         char text[220];
-        snprintf(text, sizeof text, "Presented-picture capture saved: %zu pictures, %.0f MB, %s", shots.size(), double(bytes) / (1024.0 * 1024.0), dir8);
+        snprintf(text, sizeof text, "Presented-picture capture: %zu of %zu pictures saved%s (%.0f MB), %s",
+                 saved_count, shots.size(), manifest_saved ? "" : ", manifest write failed", double(bytes) / (1024.0 * 1024.0), dir8);
         set_live_text(g_cap_text, text, sizeof g_cap_text);
         na::eventlog::Emit("fg_capture", "%s", text);
     }).detach();

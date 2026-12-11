@@ -199,6 +199,7 @@ target_link_libraries(host_settings PUBLIC abundance_options PRIVATE shell32 ole
 add_library(host_capture STATIC src/host_dx12/capture/frame_capture.cpp src/host_dx12/capture/j2_capture.cpp src/host_dx12/capture/capture_session.cpp
   src/host_dx12/capture/referee_gpu.cpp src/host_dx12/capture/referee_route_a.cpp)
 target_link_libraries(host_capture PUBLIC abundance_options d3d12 dxgi PRIVATE host_settings d3dcompiler shell32 ole32)
+target_link_libraries(host_native11 PRIVATE host_capture)
 include(cmake/referee_shaders.cmake)
 
 add_library(core_gpu STATIC src/core/motion_arbiter_gpu.cpp src/core/camera_fit_gpu.cpp src/core/jitter_probe_gpu.cpp)

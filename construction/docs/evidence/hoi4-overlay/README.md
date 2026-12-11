@@ -12,3 +12,7 @@ and a 16x supersampled reference of the same frame.
 | Performance | 90.9 % → 0.00 % | 0.135 → 0.080 |
 
 These pictures come from our fixture only. No crops of game frames are kept in the repository.
+
+Ordinary fixture runs remove their raw frame files after the checks. To save a new
+set of evidence, set `NA_TEST_KEEP_CAPTURE=1` for the fixture run. The test prints
+the temporary directory containing the `before` and `after` files.

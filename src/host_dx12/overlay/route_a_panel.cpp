@@ -870,33 +870,32 @@ void DrawCaptureRow()
     // A44: the capture starts 6 s after the click and the menu closes itself,
     // so the user can turn the camera and the frames contain real movement.
     constexpr uint32_t kCaptureDelayMs = 6000;
+    constexpr uint32_t kFrames = 2;
+    static bool capture_unavailable = false;
     BeginRow("Save pictures for analysis",
              "Saves two frames for neural-rendering tests. The menu closes and the pictures are taken 6 seconds later: use that time to turn the camera.",
              ButtonWidth("Save 2 frames"));
-    ImGui::BeginDisabled(cap.frames_requested != 0 && cap.frames_written < cap.frames_requested);
+    ImGui::BeginDisabled(cap.busy);
     if (Button("Save 2 frames")) {
-        LARGE_INTEGER qpc;
-        QueryPerformanceCounter(&qpc);
-        wchar_t* local = nullptr;
-        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local)) && local) {
-            wchar_t dir[MAX_PATH];
-            swprintf_s(dir, L"%s\\NeuralAlias\\captures", local);
-            CreateDirectoryW(dir, nullptr);
-            swprintf_s(g_capture_dir, L"%s\\NeuralAlias\\captures\\%llu", local,
-                       static_cast<unsigned long long>(qpc.QuadPart));
-            CoTaskMemFree(local);
-            na::capture::Request(2, g_capture_dir, kCaptureDelayMs);
+        wchar_t dir[MAX_PATH];
+        capture_unavailable = !na::capture::MakeDir(L"frames", dir, MAX_PATH, true,
+                                                   na::capture::EstimatedBytes(kFrames, false)) ||
+                              !na::capture::Request(kFrames, dir, kCaptureDelayMs);
+        if (!capture_unavailable) {
+            wcscpy_s(g_capture_dir, dir);
             na::overlay::SetOpen(false); // let the user move straight away
         }
     }
     ImGui::EndDisabled();
     EndRow();
-    if (cap.frames_requested) {
+    if (capture_unavailable) {
+        Hint("Picture capture could not start. Check available storage and the status log.");
+    } else if (cap.frames_requested) {
         uint32_t wait_ms = na::capture::DelayRemainingMs();
         if (wait_ms) {
             snprintf(buf, sizeof(buf), "Pictures will be taken in %u seconds. Close the menu and turn the camera.", (wait_ms + 999) / 1000);
-        } else if (cap.frames_written < cap.frames_requested) {
-            snprintf(buf, sizeof(buf), "Saving picture %u of %u.", cap.frames_written + 1, cap.frames_requested);
+        } else if (cap.busy) {
+            snprintf(buf, sizeof(buf), "Saving pictures. %u of %u saved.", cap.frames_written, cap.frames_requested);
         } else if (cap.errors) {
             snprintf(buf, sizeof(buf), "Saved %u of %u pictures, with errors. Check the log.",
                      cap.frames_written, cap.frames_requested);
@@ -1173,6 +1172,14 @@ void DrawLiveDlaa()
         if (Button(lbl)) na::capture::j2::RequestTimestamped(n);
         ImGui::EndDisabled();
         EndRow();
+        if (n != na::settings::kLongJ2CaptureFrames) {
+            std::snprintf(lbl, sizeof lbl, "Capture %u frames", na::settings::kLongJ2CaptureFrames);
+            BeginRow("Long DLAA capture", "Saves a longer run of DLAA input and output frames. This uses more disk space.", ButtonWidth(lbl));
+            ImGui::BeginDisabled(!on || na::capture::j2::Armed());
+            if (Button(lbl)) na::capture::j2::RequestTimestamped(na::settings::kLongJ2CaptureFrames);
+            ImGui::EndDisabled();
+            EndRow();
+        }
         if (!native) {   // Smear test: DLAA variants back to back, 8 captured frames each (Cort 2026-11-06).
             const bool running = na::j2::SmearTestRunning();
             BeginRow("Smear test", "About 20 seconds: DLAA runs in 7 variants one after another (normal, no motion, current frame only, no sharpening, DLSS preset L, the game's own motion, normal) and saves 8 frames of each. The picture changes while it runs; keep the view still. Shift + the capture key starts it too.", ButtonWidth("Start smear test"));
@@ -1195,11 +1202,11 @@ void DrawLiveDlaa()
         const na::capture::Stats pc = na::capture::GetStats();
         constexpr uint32_t kPresentFrames = 40;
         BeginRow(native ? "Capture presented frames" : "Capture every presented frame", native ? "Saves up to 40 presented pictures without blocking the game for GPU readback." : "Saves the picture you saw for the next 40 frames in a row, whether DLAA ran on them or not, with a note of what DLAA did on each. For finding flashing. About 1.6 GB; to LocalAppData\\NeuralAlias\\captures.", ButtonWidth("Capture 40 presents"));
-        ImGui::BeginDisabled(pc.frames_requested != 0 && pc.frames_written < pc.frames_requested);
+        ImGui::BeginDisabled(pc.busy);
         if (Button("Capture 40 presents")) {
             wchar_t dir[MAX_PATH];
-            if (na::capture::MakeDir(L"presents", dir, MAX_PATH)) { // ...-<exe>-p<pid>, with session.json
-                na::capture::RequestPresents(kPresentFrames, dir, 3000);
+            if (na::capture::MakeDir(L"presents", dir, MAX_PATH, true, na::capture::EstimatedBytes(kPresentFrames, true)) &&
+                na::capture::RequestPresents(kPresentFrames, dir, 3000)) {
                 na::overlay::SetOpen(false);
             }
         }
@@ -1416,7 +1423,7 @@ void DrawDlssDebug()
     SectionTitle("Record");
     const na::capture::Stats pc = na::capture::GetStats();
     const auto cs = na::capture::j2::GetStats();
-    const bool busy = (pc.frames_requested != 0 && pc.frames_written < pc.frames_requested) || na::capture::j2::Armed();
+    const bool busy = pc.busy || na::capture::j2::Armed();
     BeginRow("Record the debugged view", "Saves the next 3 presented pictures exactly as shown (NVIDIA's overlay included; .bmp and .raw), what DLSS was given and produced on the next 3 evaluations, a copy of the status log and a note with the DLSS/HUD status lines, into one folder under LocalAppData\\NeuralAlias\\captures. The results CMD collects it.",
              ButtonWidth("Record now"));
     ImGui::BeginDisabled(busy);

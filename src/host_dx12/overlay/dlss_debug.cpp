@@ -44,6 +44,27 @@ wchar_t g_last_dir[260] = {};
 std::atomic<int> g_held_vk{0};
 std::atomic<uint32_t> g_held_presents{0};
 
+void copy_log_snapshot(const wchar_t* source, const wchar_t* destination, uint64_t bytes)
+{
+    HANDLE in = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (in == INVALID_HANDLE_VALUE) return;
+    HANDLE out = CreateFileW(destination, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out != INVALID_HANDLE_VALUE) {
+        constexpr DWORD kChunkBytes = 64 * 1024;
+        char buffer[kChunkBytes];
+        while (bytes) {
+            const DWORD chunk = bytes > kChunkBytes ? kChunkBytes : static_cast<DWORD>(bytes);
+            DWORD read = 0, written = 0;
+            if (!ReadFile(in, buffer, chunk, &read, nullptr) || !read ||
+                !WriteFile(out, buffer, read, &written, nullptr) || written != read) break;
+            bytes -= written;
+        }
+        CloseHandle(out);
+    }
+    CloseHandle(in);
+}
+
 bool sha256_file(const wchar_t* path, char out_hex[65])
 {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -199,32 +220,51 @@ const wchar_t* LastRecordDir() { return g_last_dir; }
 
 bool Record(uint32_t frames, wchar_t* dir_out, size_t dir_chars)
 {
-    wchar_t dir[MAX_PATH];
-    if (!na::capture::MakeDir(L"dlssdebug", dir, MAX_PATH)) return false;
-    const Info i = Query();
-    wchar_t path[MAX_PATH];
+    if (!frames || na::capture::GetStats().busy || na::capture::j2::GetStats().capture_busy) return false;
+    wchar_t status_log[MAX_PATH]{};
     {
         std::lock_guard<std::mutex> lock(g_m);
-        if (g_status_log[0]) {
-            swprintf_s(path, L"%s\\status-log.txt", dir);
-            CopyFileW(g_status_log, path, FALSE);
-        }
-        wcsncpy_s(g_last_dir, dir, _TRUNCATE);
+        wcscpy_s(status_log, g_status_log);
     }
-    swprintf_s(path, L"%s\\debug-note.txt", dir);
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
-        std::fprintf(fp, "dlss_dll loaded=%d path=%ls bytes=%llu version=%s build=%s sha256_16=%s\r\n", i.loaded ? 1 : 0, i.path,
-                     static_cast<unsigned long long>(i.bytes), i.version[0] ? i.version : "-",
-                     i.build == 2 ? "development" : i.build == 1 ? "release" : "unknown", i.sha256_16[0] ? i.sha256_16 : "-");
-        std::fprintf(fp, "dlss_indicator known=%d value=%u\r\n", i.indicator_known ? 1 : 0, i.indicator);
-        std::fprintf(fp, "%s\r\n", na::j2::hud_unblend::StatusLine().c_str());
-        std::fprintf(fp, "frames_requested=%u (frameN-backbuffer.raw/.bmp = what you saw, NNNNN-*.raw = DLSS's planes)\r\n", frames);
-        std::fclose(fp);
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    uint64_t log_bytes = 0;
+    if (status_log[0] && GetFileAttributesExW(status_log, GetFileExInfoStandard, &data))
+        log_bytes = (uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
+    constexpr uint64_t kMetadataBytes = 16 * 1024;
+    const uint64_t report_bytes = log_bytes + kMetadataBytes;
+    const uint64_t expected_bytes = report_bytes + na::capture::EstimatedBytes(frames, true) +
+                                    na::capture::EstimateCaptureBytes(frames);
+    wchar_t dir[MAX_PATH];
+    if (!na::capture::MakeDir(L"dlssdebug", dir, MAX_PATH, true, expected_bytes)) return false;
+    const Info i = Query();
+    const std::string hud_status = na::j2::hud_unblend::StatusLine();
+    {
+        const na::capture::CaptureWriteGuard guard(dir, report_bytes);
+        if (!guard) return false;
+        wchar_t path[MAX_PATH];
+        if (log_bytes) {
+            swprintf_s(path, L"%s\\status-log.txt", dir);
+            copy_log_snapshot(status_log, path, log_bytes);
+        }
+        swprintf_s(path, L"%s\\debug-note.txt", dir);
+        FILE* fp = nullptr;
+        if (_wfopen_s(&fp, path, L"wb") == 0 && fp) {
+            std::fprintf(fp, "dlss_dll loaded=%d path=%ls bytes=%llu version=%s build=%s sha256_16=%s\r\n", i.loaded ? 1 : 0, i.path,
+                         static_cast<unsigned long long>(i.bytes), i.version[0] ? i.version : "-",
+                         i.build == 2 ? "development" : i.build == 1 ? "release" : "unknown", i.sha256_16[0] ? i.sha256_16 : "-");
+            std::fprintf(fp, "dlss_indicator known=%d value=%u\r\n", i.indicator_known ? 1 : 0, i.indicator);
+            std::fprintf(fp, "%s\r\n", hud_status.c_str());
+            std::fprintf(fp, "frames_requested=%u (frameN-backbuffer.raw/.bmp = what you saw, NNNNN-*.raw = DLSS's planes)\r\n", frames);
+            std::fclose(fp);
+        }
     }
     na::capture::NotePresent("dlssdebug");
-    na::capture::RequestPresents(frames, dir, 0);
+    if (!na::capture::RequestPresents(frames, dir, 0)) return false;
     na::capture::j2::Request(frames, dir, 0);
+    {
+        std::lock_guard<std::mutex> lock(g_m);
+        wcsncpy_s(g_last_dir, dir, _TRUNCATE);
+    }
     if (dir_out && dir_chars) wcsncpy_s(dir_out, dir_chars, dir, _TRUNCATE);
     return true;
 }
