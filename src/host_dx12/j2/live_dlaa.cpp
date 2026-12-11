@@ -5208,8 +5208,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // VARIANT: camera/judged-by-pictures
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
-    const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
-                                !na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame);
+    using CameraDecision = na::camera_trust::Decision;
+    const auto camera_decision = !no_camera && camera_use == 1 && !cannot_measure
+        ? na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame,
+                                  (cam.camera_cut || cam.cut_deferred) && na::camera_trust::PoseJump(cam.cut_reason),
+                                  scene_changed || gap_restart || resize)
+        : CameraDecision::Camera;
+    const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
+    const bool camera_refuted = checking_camera_cut ||
+        (camera_decision == CameraDecision::Measured && !gap_restart && !resize && !g.measured_refused);
     const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
@@ -5342,7 +5349,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
-    const bool small_levels = na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    const bool small_levels = !checking_camera_cut &&
+        na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
     const bool levels_nvidia = !small_levels && na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // VARIANT: flow/nvidia-on-the-small-picture
     // A level drawn in blocks: NVIDIA's engine measures the level's small picture (read from the whole
@@ -5625,7 +5633,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
             // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
             // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
-            if (!no_camera && cam.valid && !cam.camera_cut && camera_use == 1) {
+            if (!no_camera && cam.valid && !cam.camera_cut && !cam.cut_deferred && camera_use == 1) {
                 const na::camera::Matrix composed = na::camera::ComposeReprojectionRow(cam.inv_view_proj_current_row, cam.view_proj_previous_row);
                 for (size_t i = 0; i < 16; ++i) frame.camera.clip_to_previous[i] = static_cast<float>(composed[i]);
                 frame.camera.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
@@ -5637,7 +5645,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             frame.residual=object_flow;frame.camera_reconstruct=reconstruct && !measured;
             // Draw replay can also consume the fit. Keep it out of a single-variable comparison.
             const bool compare_fit = !settings::Get().j2_draw_replay.load(std::memory_order_relaxed);
-            frame.use_screen_fit = tool != Tool::ScreenFit || !compare_fit;
+            frame.use_screen_fit = tool != Tool::ScreenFit || !compare_fit || checking_camera_cut;
             frame.total=measured;frame.last_reset_frame=g.last_reset_frame;
             na::j2::compute_flow::Tier3 tier;
             if (folded_flow || folded_prime) {
@@ -5887,7 +5895,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         if (measured_failed) { // not a fault of the list: nothing is latched, the next frame tries again
             ++g.stats.measured_unavailable;
-            if (!no_camera) g.measured_refused = true; // a camera is there: the next frame uses it, with a reset
+            if (!no_camera && !checking_camera_cut) g.measured_refused = true; // the next frame uses the trusted camera, with a reset
             reason(!pending.compute_flow.context ? "No camera in use, and motion could not be measured: the measuring pass is not available (see the j2measured line)."
                                                  : "No camera in use, and motion could not be measured: this pair's pass failed (see the j2measured line).");
             return false;

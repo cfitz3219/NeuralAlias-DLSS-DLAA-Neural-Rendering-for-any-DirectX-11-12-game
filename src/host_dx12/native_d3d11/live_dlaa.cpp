@@ -708,7 +708,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // VARIANT: camera/judged-by-pictures
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
-    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
+    using CameraDecision = camera_trust::Decision;
+    const auto camera_decision = camera_setting == 1 && cam.valid
+        ? camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame,
+                              cam.camera_cut && camera_trust::PoseJump(cam.cut_reason), frame.scene_changed)
+        : CameraDecision::Camera;
+    const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
+    const bool camera_refuted = camera_decision != CameraDecision::Camera;
     const bool measured = camera_setting != 2 &&
         (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
@@ -1016,7 +1022,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     bool folded_ready = false;
     if (measured) j2::compute_flow::Keep(ci.width, ci.height); // the whole picture's working set stays while motion is measured
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
-    const bool small_levels = settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    const bool small_levels = !checking_camera_cut &&
+        settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
     if (small_levels && fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
@@ -1096,7 +1103,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             ff.camera.valid = true;
         }
         ff.raster_sample = true; ff.raster_confirmed = measured || frame.raster.applied;
-        ff.use_screen_fit = tool != Tool::ScreenFit;
+        ff.use_screen_fit = tool != Tool::ScreenFit || checking_camera_cut;
         ff.total = measured; ff.last_reset_frame = s.last_reset_frame;
         {   // A folded frame (core/fold_shading.hpp): the picture is in blocks; strict acceptance rules (as on DX12).
             const na::fold::Mode drawn = !physical && g_fold_rate.load(std::memory_order_relaxed) && frame.frame > s.fold_rate_frame ? s.fold.hand.shown : na::fold::Mode::Off;

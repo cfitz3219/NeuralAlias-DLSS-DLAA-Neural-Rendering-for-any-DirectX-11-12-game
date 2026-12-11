@@ -90,6 +90,49 @@ na::motion::screen::Model PicturesFit(const ShadowCamera& truth, uint32_t w, uin
 }
 
 int main() { return test::run({
+    {"CK3: a camera between two translation jumps cannot supply a frame's motion", [] {
+        CameraCutRecovery recovery;
+        CHECK(!recovery.Pending());
+        recovery.Hold(15506);
+        CHECK(!recovery.Observe(15505, true) && recovery.Pending());
+        CHECK(!recovery.Observe(15507, false) && recovery.Pending());
+        recovery.Hold(15508);
+        CHECK(!recovery.Observe(15507, true) && recovery.Pending());
+        CHECK(!recovery.Observe(15508, true) && recovery.Pending());
+        CHECK(!recovery.Observe(15509, true) && recovery.Pending());
+        CHECK(!recovery.Observe(15509, true) && recovery.Pending());
+        CHECK(recovery.Observe(15510, true) && !recovery.Pending());
+    }},
+    {"a new jump, missing pair or disagreeing pair breaks recovery evidence", [] {
+        CameraCutRecovery recovery;
+        recovery.Hold(100);
+        CHECK(!recovery.Observe(101, true));
+        recovery.Hold(102);
+        CHECK(!recovery.Observe(101, true));
+        CHECK(!recovery.Observe(103, true));
+        CHECK(!recovery.Observe(105, true));
+        CHECK(!recovery.Observe(106, false));
+        CHECK(!recovery.Observe(107, true) && recovery.Pending());
+        CHECK(recovery.Observe(108, true) && !recovery.Pending());
+    }},
+    {"an independently measured moving picture can qualify the camera after a jump", [] {
+        constexpr uint32_t w = 480, h = 270;
+        const auto proj = Proj(true);
+        const auto a = Mul(View(0.03, 0.0, 0.0), proj);
+        const auto b = Mul(View(0.06, 0.04, 0.02), proj);
+        const auto c = Mul(View(0.09, 0.08, 0.04), proj);
+        CameraCutRecovery recovery;
+        recovery.Hold(100);
+        const auto agree = [&](const ShadowCamera& camera) {
+            bool speaks = false, against = false;
+            const auto fit = PicturesFit(camera, w, h, true);
+            const auto movement = ShadowVote(camera, fit, false, false, w, h, 0.5f, speaks, against);
+            CHECK(speaks && !against);
+            return movement.places >= ShadowRules{}.min_places && movement.disagree <= CameraTrust::Config{}.readmit_share;
+        };
+        CHECK(!recovery.Observe(101, agree(Camera(b, a, true))) && recovery.Pending());
+        CHECK(recovery.Observe(102, agree(Camera(c, b, true))) && !recovery.Pending());
+    }},
     {"a camera that is right keeps its trust: corrections stay the smaller share", [] {
         CameraTrust t;
         uint64_t now = 1000;

@@ -52,6 +52,36 @@
 
 namespace na::referee {
 
+// VARIANT: camera/verify-after-pose-jump
+// A pose may stay on the wrong camera for several frames after a jump. Keep
+// using measured motion until two consecutive picture pairs support it again.
+class CameraCutRecovery {
+public:
+    void Hold(uint64_t frame)
+    {
+        cut_frame_ = frame;
+        last_pair_ = 0;
+        agreeing_ = 0;
+    }
+
+    bool Pending() const { return cut_frame_ != 0; }
+
+    bool Observe(uint64_t frame, bool agrees)
+    {
+        if (!Pending() || frame <= cut_frame_ || frame <= last_pair_) return false;
+        agreeing_ = agrees ? (frame == last_pair_ + 1 ? agreeing_ + 1 : 1) : 0;
+        last_pair_ = frame;
+        if (agreeing_ < 2) return false;
+        *this = {};
+        return true;
+    }
+
+private:
+    uint64_t cut_frame_ = 0;
+    uint64_t last_pair_ = 0;
+    unsigned agreeing_ = 0;
+};
+
 class CameraTrust {
 public:
     struct Config {
