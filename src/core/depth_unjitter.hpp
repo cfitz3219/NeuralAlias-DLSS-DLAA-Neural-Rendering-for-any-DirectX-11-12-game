@@ -11,7 +11,7 @@
 // each is a threshold on the rebuilt place, and a whole patch crosses it with the jitter.
 //
 // What this gives: for a jittered depth picture D_j, where D_j(p) = D(p - j) (the picture moved by
-// +j pixels, +x right, +y down, |j| < 1), the depth the same surface has at the pixel's centre,
+// +j pixels, +x right, +y down), the depth the same surface has at the pixel's centre,
 //   D'(p) = D_j(p) + j . grad D_j(p).
 // Depth as the depth buffer stores it is a straight line across the screen on any flat surface, so
 // on a flat surface this is exact, not an approximation. The jittered depth itself is left alone:
@@ -68,6 +68,14 @@ inline float Pixel(const float* d, int w, int h, int x, int y, float jx, float j
     const auto at = [&](int sx, int sy) {
         return d[static_cast<size_t>((std::clamp)(sy, 0, h - 1)) * w + (std::clamp)(sx, 0, w - 1)];
     };
+    // A nudge of more than half a pixel (a level shaded in blocks moves the picture by up to a pixel and a
+    // half: core/fold_shading.hpp): its whole pixels are taken by reading that many pixels on, D(p) =
+    // D_j(p + n + f), and only the rest f, at most half a pixel, is carried along the slope. Below half a
+    // pixel n is 0 and nothing changes. (Until 2026-12-10 the DX11 route refused any nudge over half a pixel:
+    // at Performance three frames in four read the uncorrected depth, the fourth the corrected one.)
+    const int nx = static_cast<int>(std::floor(jx + 0.5f)), ny = static_cast<int>(std::floor(jy + 0.5f));
+    jx -= static_cast<float>(nx); jy -= static_cast<float>(ny);
+    x = (std::clamp)(x + nx, 0, w - 1); y = (std::clamp)(y + ny, 0, h - 1);
     const float c = at(x, y);
     const float gx = Slope(at(x - 2, y), at(x - 1, y), c, at(x + 1, y), at(x + 2, y), jx, p, x >= 2, x + 2 < w);
     const float gy = Slope(at(x, y - 2), at(x, y - 1), c, at(x, y + 1), at(x, y + 2), jy, p, y >= 2, y + 2 < h);

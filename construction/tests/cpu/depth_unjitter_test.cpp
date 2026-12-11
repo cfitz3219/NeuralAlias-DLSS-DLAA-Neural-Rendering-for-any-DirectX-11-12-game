@@ -202,6 +202,39 @@ void coarse_depth()
     CHECK(worst_steps < 2.5);
     CHECK(coarse_fixed.switching * 50 < coarse_fixed.touched + 50);
 }
+// 4. A level shaded in blocks nudges the picture by up to a pixel and a half: whole pixels are read on, the
+// rest carried along the slope. Flat surfaces stay exact, and the far mark does not switch.
+void wide_nudges()
+{
+    const float nudges[][2] = {{1.3f, -0.8f}, {1.5f, 1.5f}, {-0.5f, 1.1f}, {0.9f, 0.6f}, {0.2f, -0.3f}};
+    std::vector<Frame> frames;
+    double worst_flat = 0, worst_raw = 0;
+    for (const auto& j : nudges) {
+        frames.push_back(Draw(j[0], j[1], 0));
+        const Frame& f = frames.back();
+        for (int y = 4; y < kH - 4; ++y)
+            for (int x = 4; x < kW - 4; ++x) {
+                const size_t i = size_t(y) * kW + x;
+                const Hit centre = Scene(x + 0.5f, y + 0.5f);
+                // the same surface at the centre, at the sample, and where the whole pixels read on
+                const int rx = x + int(std::floor(j[0] + 0.5f)), ry = y + int(std::floor(j[1] + 0.5f));
+                if (centre.surface != f.surface[i] || centre.surface != f.surface[size_t(ry) * kW + rx]) continue;
+                const double scale = (std::max)(1e-9, double(centre.depth));
+                worst_flat = (std::max)(worst_flat, std::fabs(double(f.fixed[i]) - centre.depth) / scale);
+                worst_raw = (std::max)(worst_raw, std::fabs(double(f.raw[i]) - centre.depth) / scale);
+            }
+    }
+    const Mark far_mark = kFarMark;
+    const Count raw = Switching(frames, false, [&](const Place& p) { return InMark(far_mark, p); });
+    const Count fixed = Switching(frames, true, [&](const Place& p) { return InMark(far_mark, p); });
+    std::printf("nudges up to 1.5 px: flat surfaces to %.2e of the depth (as it is: %.2e); far mark as it is: found in %d pixels, switching %d; with the nudge taken out: found in %d, switching %d\n",
+        worst_flat, worst_raw, raw.touched, raw.switching, fixed.touched, fixed.switching);
+    CHECK(worst_flat < 2e-4);
+    CHECK(worst_raw > 50 * worst_flat);
+    // as it is, a nudge this wide rebuilds the far mark's ground off the ground altogether, or on it in some frames only
+    CHECK(fixed.touched > 100 && fixed.switching * 50 < fixed.touched + 50);
+    CHECK(raw.touched == raw.switching);
+}
 } // namespace
 
 int main()
@@ -210,6 +243,7 @@ int main()
         {"a far ground mark and lamp pool switch with the jitter, near ones do not; with the nudge taken out none do", symptom_and_its_end},
         {"flat surfaces are exact and silhouettes stay on their own surface's line", flat_is_exact_and_edges_stay_on_their_surface},
         {"a 24-bit depth buffer's steps are not amplified", coarse_depth},
+        {"a level's nudge of up to a pixel and a half: whole pixels read on, flat surfaces exact", wide_nudges},
         {"no nudge, no change", [] { const Frame still = Draw(0.0f, 0.0f, 0); CHECK(still.fixed == still.raw); }},
     });
 }
