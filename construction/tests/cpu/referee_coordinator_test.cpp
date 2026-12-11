@@ -290,4 +290,20 @@ int main() { return test::run({
         CHECK(c.Of(Control::CoverageMove, 0).busy > 0); // it wanted to and waited
         CHECK(c.Of(Control::StillMeshMove, 0).unasked == 0 && c.Of(Control::CoverageMove, 0).unasked == 0);
     }},
+    {"the camera's judge is told when our own experiment changes the picture, and when it ended", [] {
+        // VARIANT camera/own-trials-not-evidence: core/referee_camera_trust.hpp sets those pairs aside.
+        Coordinator c;
+        uint64_t since = 0, ended = 0;
+        c.State(Control::CoverageMove, 0, 0, false, 100);
+        CHECK(!c.PictureTrial(since, ended) && ended == 0);
+        c.State(Control::CoverageMove, 0, 7, true, 200); // a raster trial begins (asked or not)
+        CHECK(c.PictureTrial(since, ended) && since == 200);
+        c.State(Control::CoverageMove, 0, 0, false, 2400); // taken back
+        CHECK(!c.PictureTrial(since, ended) && ended == 2400);
+        // Generated frames are shown after the pictures the motion stage measures: not a picture experiment.
+        c.State(Control::FrameGen, 2, 1, true, 3000);
+        CHECK(!c.PictureTrial(since, ended) && ended == 2400);
+        c.State(Control::FrameGen, 2, 0, false, 3100);
+        CHECK(ended == 2400);
+    }},
 }); }

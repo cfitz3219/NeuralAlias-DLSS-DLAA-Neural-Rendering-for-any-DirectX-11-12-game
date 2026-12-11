@@ -81,4 +81,50 @@ int main() { return test::run({
         for (int i = 0; i < 4 && !dropped; ++i) dropped = t.Pair(Share(0.7), Share(0.05), kPixels);
         CHECK(dropped); // the eight before the scene still count: the camera was not heard anew
     }},
+    // VARIANT camera/own-trials-not-evidence (Cort's WWII runs 28752 and 45236, 2026-12-10).
+    {"the measured case: a right camera is not dropped by pairs measured during our own experiment", [] {
+        CameraTrust t;
+        uint64_t now = 1000;
+        for (int i = 0; i < 1800; ++i, now += 16) CHECK(!t.PairDuring(Share(0.08), Share(0.60), kPixels, false, 0, 0, now)); // 98% agreement
+        const uint64_t trial = now;
+        for (int i = 0; i < 200; ++i, now += 16) CHECK(!t.PairDuring(Share(0.70), Share(0.05), kPixels, true, trial, 0, now)); // our trial scrambles the picture
+        CHECK(t.Trusted() && t.Told().set_aside == 200 && t.Told().against == 0);
+        const uint64_t ended = now;
+        for (int i = 0; i < 20; ++i, now += 16) // still in flight just after the take-back: set aside too
+            if (now - ended < t.Rules().settle_ms) CHECK(!t.PairDuring(Share(0.70), Share(0.05), kPixels, false, 0, ended, now));
+        for (int i = 0; i < 500; ++i, now += 16) CHECK(!t.PairDuring(Share(0.08), Share(0.60), kPixels, false, 0, ended, now));
+        CHECK(t.Trusted() && t.Told().drops == 0);
+    }},
+    {"a camera the pictures really contradict is still dropped, before, between and after our experiments", [] {
+        CameraTrust t;
+        uint64_t now = 1000;
+        bool dropped = false;
+        unsigned counted = 0;
+        for (int i = 0; i < 60 && !dropped; ++i, now += 16) {
+            const bool live = (i / 5) % 2 == 1; // experiments come and go
+            dropped = t.PairDuring(Share(0.70), Share(0.05), kPixels, live, live ? now - 16 * (i % 5) : 0, live ? 0 : now - 2000, now);
+            if (!live) ++counted;
+        }
+        CHECK(dropped && !t.Trusted());
+        CHECK(counted == t.Rules().needed); // only the pairs outside our experiments spoke, and twelve were enough
+    }},
+    {"an experiment stuck live too long no longer shields the camera", [] {
+        CameraTrust t;
+        const uint64_t since = 1000;
+        uint64_t now = since;
+        bool dropped = false;
+        for (int i = 0; i < 5000 && !dropped; ++i, now += 16) dropped = t.PairDuring(Share(0.70), Share(0.05), kPixels, true, since, 0, now);
+        CHECK(dropped);
+        CHECK(now - since >= t.Rules().longest_aside_ms);
+        // It was dropped while that experiment was live: its end gives one new hearing, counted with the scenes'.
+        CHECK(t.TrialEnded() && t.Trusted() && t.Told().after_trial == 1 && t.Told().rehearings == 1);
+        CHECK(!t.TrialEnded()); // once
+    }},
+    {"a camera dropped outside our experiments is not heard again when one ends", [] {
+        CameraTrust t;
+        bool dropped = false;
+        for (int i = 0; i < 40 && !dropped; ++i) dropped = t.PairDuring(Share(0.70), Share(0.05), kPixels, false, 0, 0, 5000 + 16 * i);
+        CHECK(dropped);
+        CHECK(!t.TrialEnded() && !t.Trusted());
+    }},
 }); }

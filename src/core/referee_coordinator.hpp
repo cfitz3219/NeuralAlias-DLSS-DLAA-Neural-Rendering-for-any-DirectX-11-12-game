@@ -293,6 +293,7 @@ public:
             } else ++s.n.unasked;
             s.waiting = false;
             s.live = true;
+            s.live_since = now_ms;
             s.began_value = s.seen ? s.value : value;
             if (s.asks && holder_ < 0) holder_ = int(i);
             dirty_ = true;
@@ -301,6 +302,7 @@ public:
             const uint64_t finished_decision = s.decision;
             const bool expired_trial = was_live && s.asks && !finished_decision;
             const bool restored = value == s.began_value || (s.proven_at && value == s.proven_value);
+            if (was_live && ChangesPicture(c)) picture_ended_at_ = now_ms ? now_ms : 1;
             s.live = false;
             s.decision = 0;
             if (was_live && judged_by_value && (restored || expired_trial)) {
@@ -402,10 +404,36 @@ public:
     }
     uint64_t RestUntil(Control c, unsigned lane) const { return slots_[unsigned(c) * kLanes + lane].rest_until; }
 
+    // Does an experiment of this control change the pictures the motion stage measures? The ones that only
+    // decide what is shown after the pictures (generated frames), restart DLSS, or judge without changing
+    // the picture do not. VARIANT camera/own-trials-not-evidence.
+    static bool ChangesPicture(Control c)
+    {
+        return c != Control::FrameGen && c != Control::StartRetry && c != Control::Anisotropic && c != Control::SceneTraits &&
+               c != Control::GameMotion;
+    }
+    // Is one of our own experiments on the picture live now? `since`: when the oldest live one began;
+    // `ended`: when the last one ended (0 if none has). For the camera's judge: pairs measured while our
+    // own experiment changes the picture are not evidence about the game's camera.
+    bool PictureTrial(uint64_t& since, uint64_t& ended) const
+    {
+        since = 0;
+        bool live = false;
+        for (unsigned i = 0; i < kSlots; ++i) {
+            const Slot& s = slots_[i];
+            if (!s.live || !ChangesPicture(Control(i / kLanes))) continue;
+            if (!live || s.live_since < since) since = s.live_since;
+            live = true;
+        }
+        ended = picture_ended_at_;
+        return live;
+    }
+
 private:
     struct Slot {
         bool seen = false, live = false, asks = false;
         bool waiting = false, managed = false;
+        uint64_t live_since = 0; // when its current experiment began (asked or not)
         uint64_t value = 0, began_value = 0, changed_at = 0, rest_until = 0;
         uint64_t decision = 0, began_at = 0, want_at = 0, refresh_until = 0;
         uint64_t proven_value = 0, proven_at = 0, proven_decision = 0, pending_at = 0;
@@ -490,6 +518,7 @@ private:
     unsigned pending_proofs_ = 0;
     Slot slots_[kSlots];
     int holder_ = -1;
+    uint64_t picture_ended_at_ = 0; // when the last experiment that changes the picture ended
     uint64_t summary_at_ = 0, next_decision_ = 1;
     bool dirty_ = false;
 };

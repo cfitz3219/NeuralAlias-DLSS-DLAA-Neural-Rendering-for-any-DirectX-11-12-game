@@ -16,6 +16,18 @@
 // the frame's motion is measured on the pictures alone (the no-camera path), which needs no camera to be
 // right. A new scene gives the camera a new hearing, a limited number of times.
 //
+// Our own experiments are not evidence (2026-12-10, Cort's WWII runs 28752 and 45236): the camera agreed with
+// the pictures on 98% and 99.7% of pairs until one of the Referee's own trials changed the picture (a
+// full-screen raster trial; a trial on another target); about two seconds later 12 of 16 pairs spoke against
+// it and it was dropped for the rest of the session, although the trial itself was taken back. Now a pair
+// measured while one of our own experiments changes the picture (or within `settle_ms` after it ends, the
+// pairs still in flight) is set aside: it neither speaks for nor against the camera. A trial that stays live
+// longer than `longest_aside_ms` stops shielding it (a stuck experiment must never keep a wrong camera). A
+// camera dropped while it was not shielded stays dropped as before. If one was dropped while an experiment
+// was live (only possible past that limit), the end of that experiment gives it one new hearing, counted
+// with the scenes' hearings. A camera the pictures really contradict is still dropped within 16 pairs.
+// VARIANT camera/own-trials-not-evidence.
+//
 // Portable, no host calls: the hosts feed it the flow's own counters (j2/compute_flow Stats::sum).
 // VARIANT: camera/judged-by-pictures
 #include <cstdint>
@@ -30,10 +42,14 @@ public:
         unsigned window = 16;       // the newest speaking pairs kept
         unsigned needed = 12;       // of them, this many against: the camera is dropped
         unsigned hearings = 3;      // drops after which no new scene brings the camera back
+        uint64_t settle_ms = 500;   // after our own experiment ends, pairs this young are still its pictures
+        uint64_t longest_aside_ms = 60000; // an experiment live longer than this no longer shields the camera
     };
     struct Account {
         uint64_t pairs = 0, speaking = 0, against = 0; // every pair fed; those that could judge; those against the camera
         uint64_t drops = 0, rehearings = 0;
+        uint64_t set_aside = 0;     // pairs not counted: measured while our own experiment changed the picture
+        uint64_t after_trial = 0;   // of the rehearings, those given when our own experiment ended
         float last_share = 0;                         // corrected / judged of the newest speaking pair
         float drop_share = 0;                         // the share of the pair that completed the drop
     };
@@ -69,15 +85,46 @@ public:
         return false;
     }
 
+    // Is a pair measured now shielded by our own experiment? `live`: one is live, began at `since`;
+    // `ended`: when the last one ended (0: none yet). Milliseconds on one clock.
+    bool Shielded(bool live, uint64_t since, uint64_t ended, uint64_t now_ms) const
+    {
+        if (live) return now_ms < since || now_ms - since < cfg_.longest_aside_ms;
+        return ended && now_ms >= ended && now_ms - ended < cfg_.settle_ms;
+    }
+
+    // Count one pair with our own experiment's state: set aside when shielded, else as Pair(). A drop while an
+    // experiment is live is remembered, and its end gives the camera one new hearing.
+    bool PairDuring(uint64_t corrected, uint64_t agreed, uint64_t pixels, bool live, uint64_t since, uint64_t ended, uint64_t now_ms)
+    {
+        if (!pixels) return false;
+        if (trusted_ && Shielded(live, since, ended, now_ms)) {
+            ++acc_.pairs;
+            ++acc_.set_aside;
+            return false;
+        }
+        const bool dropped = Pair(corrected, agreed, pixels);
+        if (dropped && live) dropped_in_trial_ = true;
+        return dropped;
+    }
+
+    // Our own experiment ended. A camera dropped while it was live is heard again (within the hearings).
+    bool TrialEnded()
+    {
+        if (!dropped_in_trial_) return false;
+        dropped_in_trial_ = false;
+        if (trusted_ || acc_.drops >= cfg_.hearings) return false;
+        Rehear();
+        ++acc_.after_trial;
+        return true;
+    }
+
     // The pictures showed a new scene. A dropped camera is heard again there, a limited number of times:
     // another scene can come with another camera. Returns true when the camera came back.
     bool NewScene()
     {
         if (trusted_ || acc_.drops >= cfg_.hearings) return false;
-        trusted_ = true;
-        history_ = 0;
-        filled_ = 0;
-        ++acc_.rehearings;
+        Rehear();
         return true;
     }
 
@@ -87,11 +134,20 @@ public:
     const Config& Rules() const { return cfg_; }
 
 private:
+    void Rehear()
+    {
+        trusted_ = true;
+        history_ = 0;
+        filled_ = 0;
+        dropped_in_trial_ = false;
+        ++acc_.rehearings;
+    }
     Config cfg_{};
     Account acc_{};
     uint64_t history_ = 0; // newest speaking pair in bit 0: 1 = against the camera
     unsigned filled_ = 0;
     bool trusted_ = true;
+    bool dropped_in_trial_ = false;
 };
 
 } // namespace na::referee

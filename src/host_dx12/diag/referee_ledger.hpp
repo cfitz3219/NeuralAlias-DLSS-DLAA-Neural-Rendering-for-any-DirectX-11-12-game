@@ -68,6 +68,16 @@ inline void StateShared(Control control, uint64_t value, bool experimenting) { S
 
 
 
+// Is one of our own experiments that change the picture live? (core/referee_coordinator.hpp PictureTrial)
+// `now`: the ledger's clock, for the caller to compare against.
+inline bool PictureTrial(uint64_t& since, uint64_t& ended, uint64_t& now)
+{
+    auto& b = Get();
+    std::lock_guard<std::mutex> lock(b.m);
+    now = GetTickCount64();
+    return b.ledger.PictureTrial(since, ended);
+}
+
 inline bool Claim(Control control, unsigned lane)
 {
     auto& b = Get();

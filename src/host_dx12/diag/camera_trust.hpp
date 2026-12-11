@@ -2,6 +2,7 @@
 
 #include "core/referee_camera_trust.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
 #include <mutex>
@@ -13,6 +14,9 @@ struct Stream {
     std::mutex mutex;
     referee::CameraTrust judge;
     uint64_t source = 0, began = 0, latest = 0, last_result = 0;
+    bool shielding = false;      // our own experiment is shielding the camera (for the log: one line when it starts and ends)
+    bool trial_seen = false;     // an experiment was live at the last pair (its end may give a new hearing)
+    uint64_t aside_at_start = 0; // set_aside when the shielding began
 };
 
 inline Stream& State(CameraLane lane)
@@ -52,10 +56,34 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
     }
     uint64_t pixels = 0;
     for (unsigned i = 0; i < 7; ++i) pixels += counts[i];
-    if (s.judge.Pair(counts[0], counts[2], pixels))
-        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=dropped corrected_pct=%.1f pairs_judged=%llu against=%llu "
+    // VARIANT camera/own-trials-not-evidence: pairs measured while our own experiment changes the picture are set aside.
+    uint64_t since = 0, ended = 0, now = 0;
+    const bool live = referee_ledger::PictureTrial(since, ended, now);
+    if (s.trial_seen && !live && s.judge.TrialEnded())
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"our own experiment that was live when the camera was dropped has ended\"", api, frame);
+    s.trial_seen = live;
+    const bool shielded = s.judge.Trusted() && s.judge.Shielded(live, since, ended, now);
+    if (shielded != s.shielding) {
+        const auto& t = s.judge.Told();
+        if (shielded) {
+            s.aside_at_start = t.set_aside;
+            na::eventlog::Emit("camera_trust", "api=%s frame=%llu votes=set_aside why=\"our own experiment is changing the picture; its pairs are not evidence about the camera\" live=%d",
+                               api, frame, live ? 1 : 0);
+        } else
+            na::eventlog::Emit("camera_trust", "api=%s frame=%llu votes=counted again set_aside=%llu why=\"our own experiment ended and its pictures have settled%s\"",
+                               api, frame, t.set_aside - s.aside_at_start, live ? " (or it stayed live too long to shield the camera)" : "");
+        s.shielding = shielded;
+    }
+    const uint64_t against_before = s.judge.Told().against;
+    const bool dropped = s.judge.PairDuring(counts[0], counts[2], pixels, live, since, ended, now);
+    const auto& t = s.judge.Told();
+    if (t.against != against_before) // every vote against the camera, with what was going on
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu vote=against corrected_pct=%.1f trial_live=%d speaking=%llu against=%llu set_aside=%llu",
+                           api, frame, 100.0 * t.last_share, live ? 1 : 0, t.speaking, t.against, t.set_aside);
+    if (dropped)
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=dropped corrected_pct=%.1f pairs_judged=%llu against=%llu set_aside=%llu trial_live=%d "
                            "why=\"individually measured picture pairs repeatedly contradicted the camera\"",
-                           api, frame, 100.0 * s.judge.Told().drop_share, s.judge.Told().speaking, s.judge.Told().against);
+                           api, frame, 100.0 * t.drop_share, t.speaking, t.against, t.set_aside, live ? 1 : 0);
 }
 
 } // namespace na::camera_trust
