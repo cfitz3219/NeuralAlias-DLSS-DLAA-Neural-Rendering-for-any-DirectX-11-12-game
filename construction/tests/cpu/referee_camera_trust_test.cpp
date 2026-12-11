@@ -2,6 +2,7 @@
 // camera it has dropped (core/camera_shadow_vote.hpp).
 #include "test_support.hpp"
 #include "core/camera_shadow_vote.hpp"
+#include "core/motion_arbiter.hpp" // the arbiter's own reprojection makes the pictures: it checks the vote's copy of it
 #include "core/referee_camera_trust.hpp"
 #include <cmath>
 #include <vector>

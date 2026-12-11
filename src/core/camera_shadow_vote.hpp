@@ -22,7 +22,6 @@
 //
 // Universal: any game whose camera is found, any picture size, DX11 and DX12 (the same compute_flow).
 // Portable, no host calls. VARIANT: camera/kept-scoring-when-dropped
-#include "core/motion_arbiter.hpp"
 #include "core/screen_motion.hpp"
 #include <algorithm>
 #include <cmath>
@@ -71,17 +70,26 @@ inline float Median(float* v, unsigned n)
 }
 inline bool CameraAt(const ShadowCamera& cam, uint32_t w, uint32_t h, uint32_t x, uint32_t y, float nearness, float& vx, float& vy)
 {
-    motion::Tier2Input t2;
-    t2.valid = true;
-    t2.depth_clear = cam.depth_clear;
-    t2.depth_inverted = cam.depth_clear == 0.0f;
-    std::copy(cam.clip_to_previous, cam.clip_to_previous + 16, t2.inv_view_proj_current.m);
-    for (int i = 0; i < 16; ++i) t2.view_proj_previous.m[i] = i % 5 == 0 ? 1.0f : 0.0f;
-    t2.jitter_current_px[0] = cam.jitter_px[0];
-    t2.jitter_current_px[1] = cam.jitter_px[1];
-    // The fit's e is the depth value's distance from its far end: back to a raw depth value.
-    const float depth = nearness <= 0.0f ? cam.depth_clear : cam.depth_clear == 0.0f ? nearness : 1.0f - nearness;
-    return motion::ReprojectPixel(t2, w, h, x, y, depth, &vx, &vy, nullptr);
+    // The same arithmetic as core/motion_arbiter.cpp ReprojectPixel with the composed matrix and an identity second
+    // matrix (that header is not included here: the hosts have their own na::motion types beside it).
+    // The fit's e is the depth value's distance from its far end: back to a raw depth value; the sky (the clear
+    // value) is reprojected just inside the far end, as there.
+    float depth = nearness <= 0.0f ? cam.depth_clear : cam.depth_clear == 0.0f ? nearness : 1.0f - nearness;
+    if (depth == cam.depth_clear) depth = cam.depth_clear == 0.0f ? 1e-6f : 0.999999f;
+    if (!(depth >= 0.0f && depth <= 1.0f) || !w || !h) return false;
+    const float px = float(x) + 0.5f - cam.jitter_px[0], py = float(y) + 0.5f - cam.jitter_px[1];
+    const float ndc[4] = {px / float(w) * 2.0f - 1.0f, 1.0f - py / float(h) * 2.0f, depth, 1.0f};
+    float clip[4];
+    for (int j = 0; j < 4; ++j) {
+        clip[j] = 0.0f;
+        for (int k = 0; k < 4; ++k) clip[j] += ndc[k] * cam.clip_to_previous[k * 4 + j];
+    }
+    if (!std::isfinite(clip[3]) || std::fabs(clip[3]) < 1e-20f) return false;
+    const float nx = clip[0] / clip[3], ny = clip[1] / clip[3];
+    if (!std::isfinite(nx) || !std::isfinite(ny)) return false;
+    vx = (nx + 1.0f) * 0.5f * float(w) - px;
+    vy = (1.0f - ny) * 0.5f * float(h) - py;
+    return std::isfinite(vx) && std::isfinite(vy);
 }
 } // namespace shadow_detail
 
