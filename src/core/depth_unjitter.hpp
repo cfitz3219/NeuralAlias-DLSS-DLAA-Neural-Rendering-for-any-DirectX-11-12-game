@@ -42,6 +42,16 @@ namespace na::depth::unjitter {
 struct Params {
     float curve = 0.25f;              // second difference allowed, as a share of the first
     float noise = 1.0f / 1048576.0f;  // ... or as a share of the depth's own size (8 float steps)
+    // VARIANT: depth-reads/whole-pixels-read-on (off: depth-reads/registered-with-colour, the rule since 2026-12-11).
+    // A nudge of over half a pixel (a level shaded in blocks: up to a pixel and a half) can be taken out two ways.
+    // Reading its whole pixels on, D_j(p + n), gives the depth picture as it would be with no nudge at all: every
+    // outline moves by n pixels. The game's passes that read this depth lay their result (atmosphere, lighting)
+    // over a colour picture that still HAS the nudge, pixel for pixel, so the result's outlines then sit n pixels
+    // off the colour's, differently each frame: in Cort's WWII runs of 2026-12-11 the distant scenery, whose
+    // colour is mostly atmosphere, stopped following the jitter while its depth followed it, at levels most of
+    // all. Carrying the whole nudge along the surface's slope keeps every pixel on its own surface (registered
+    // with the colour) and is just as exact on a flat surface, where depth is a straight line across the screen.
+    bool whole_pixels = false;
 };
 
 // The slope of depth per +1 pixel at sample `c`, from the samples at -2, -1, +1, +2 on one axis.
@@ -69,11 +79,13 @@ inline float Pixel(const float* d, int w, int h, int x, int y, float jx, float j
         return d[static_cast<size_t>((std::clamp)(sy, 0, h - 1)) * w + (std::clamp)(sx, 0, w - 1)];
     };
     // A nudge of more than half a pixel (a level shaded in blocks moves the picture by up to a pixel and a
-    // half: core/fold_shading.hpp): its whole pixels are taken by reading that many pixels on, D(p) =
-    // D_j(p + n + f), and only the rest f, at most half a pixel, is carried along the slope. Below half a
-    // pixel n is 0 and nothing changes. (Until 2026-12-10 the DX11 route refused any nudge over half a pixel:
+    // half: core/fold_shading.hpp). With `whole_pixels`: its whole pixels are taken by reading that many
+    // pixels on, D(p) = D_j(p + n + f), and only the rest f, at most half a pixel, is carried along the slope.
+    // Without (the rule): the whole nudge is carried along the slope, so the pixel keeps its own surface. Below
+    // half a pixel n is 0 and the two are the same. (Until 2026-12-10 the DX11 route refused any nudge over half a pixel:
     // at Performance three frames in four read the uncorrected depth, the fourth the corrected one.)
-    const int nx = static_cast<int>(std::floor(jx + 0.5f)), ny = static_cast<int>(std::floor(jy + 0.5f));
+    const int nx = p.whole_pixels ? static_cast<int>(std::floor(jx + 0.5f)) : 0;
+    const int ny = p.whole_pixels ? static_cast<int>(std::floor(jy + 0.5f)) : 0;
     // At the picture's edge fewer whole pixels can be read on: only those actually taken leave the nudge.
     const int tx = (std::clamp)(x + nx, 0, w - 1), ty = (std::clamp)(y + ny, 0, h - 1);
     jx -= static_cast<float>(tx - x); jy -= static_cast<float>(ty - y);

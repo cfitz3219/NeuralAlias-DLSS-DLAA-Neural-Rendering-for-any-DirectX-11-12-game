@@ -237,6 +237,30 @@ void wide_nudges()
 }
 } // namespace
 
+// 5. Outlines stay where the colour picture has them (depth-reads/registered-with-colour). The game lays what it
+// works out from this depth over a colour picture that still has the nudge, pixel for pixel: a depth outline moved
+// by whole pixels puts atmosphere and lighting on the wrong side of every outline, differently each frame.
+void outlines_stay_registered()
+{
+    const int w = 24, h = 8, edge = 12; // a near wall left of column 12, far ground right of it
+    std::vector<float> d(size_t(w) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) d[size_t(y) * w + x] = x < edge ? 0.2f + 0.001f * x : 0.002f + 0.00001f * x;
+    Params whole;
+    whole.whole_pixels = true;
+    int moved_rule = 0, moved_whole = 0;
+    for (const float jx : {1.3f, -1.4f, 0.9f, -0.7f, 1.5f})
+        for (int y = 0; y < h; ++y)
+            for (int x = 3; x < w - 3; ++x) {
+                const bool near_side = x < edge;
+                moved_rule += (Pixel(d.data(), w, h, x, y, jx, 0.4f) > 0.1f) != near_side;
+                moved_whole += (Pixel(d.data(), w, h, x, y, jx, 0.4f, whole) > 0.1f) != near_side;
+            }
+    std::printf("nudges up to 1.5 px across an outline: pixels on the wrong side of it, along the slope: %d; whole pixels read on: %d\n",
+        moved_rule, moved_whole);
+    CHECK(moved_rule == 0);
+    CHECK(moved_whole > 0);
+}
 int main()
 {
     return test::run({
@@ -244,6 +268,7 @@ int main()
         {"flat surfaces are exact and silhouettes stay on their own surface's line", flat_is_exact_and_edges_stay_on_their_surface},
         {"a 24-bit depth buffer's steps are not amplified", coarse_depth},
         {"a level's nudge of up to a pixel and a half: whole pixels read on, flat surfaces exact", wide_nudges},
+        {"outlines keep their place under a wide nudge: the depth stays registered with the colour", outlines_stay_registered},
         {"no nudge, no change", [] { const Frame still = Draw(0.0f, 0.0f, 0); CHECK(still.fixed == still.raw); }},
     });
 }

@@ -101,6 +101,8 @@ na_add_cpu_test(referee_kind)
 na_add_cpu_test(dxbc_inputs)
 # The Referee's coverage trial: classes of draws left off the jitter tried on the sample, one at a time.
 na_add_cpu_test(referee_coverage)
+# The Referee asks who painted the pixels that ignore the jitter (core/referee_painter.hpp).
+na_add_cpu_test(referee_painter)
 add_executable(na_referee_replay referee_replay.cpp)
 target_link_libraries(na_referee_replay PRIVATE na_cpu_test_options)
 na_add_cpu_test(pass_map)

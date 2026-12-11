@@ -92,7 +92,8 @@ void NoteSceneMeshes(shadow::Path path, uint64_t overlays_moved, uint64_t left_u
 // trial), and its last decision (the host promotes or demotes the draw signatures it moved during that trial).
 void NoteLeftByClass(shadow::Path path, const uint64_t (&left)[na::referee::kLeftClasses]);
 uint32_t CoverageMoveMask(shadow::Path path);
-struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false; int trial = -1; };
+struct CoverageDecision { uint64_t decisions = 0; int cls = -1; bool kept = false; int trial = -1;
+                          uint64_t unexplained = 0; /* times the share stayed high with no class left to try */ };
 CoverageDecision LastCoverageDecision(shadow::Path path);
 void SetCoverageMaskForTests(shadow::Path path, uint32_t mask);
 bool SceneStillMeshes(const void* swapchain, shadow::Path path, uint64_t color, uint64_t depth,
