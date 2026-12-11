@@ -1175,7 +1175,7 @@ static const float kNbWitness[4] = {-12.0, -4.0, 4.0, 12.0};
 // The fit patch's mean squared residual at v (mean-subtracted previous picture against the current one).
 float nb_cost(float2 s0, float2 v, float cc[25], out float r[25]) {
     float m = 0;
-    [unroll] for (int k = 0; k < 25; ++k) { r[k] = nb_prev(s0 + float2(kNbFit[k % 5], kNbFit[k / 5]) + v); m += r[k]; }
+    [loop] for (int k = 0; k < 25; ++k) { r[k] = nb_prev(s0 + float2(kNbFit[k % 5], kNbFit[k / 5]) + v); m += r[k]; }
     m /= 25.0;
     float e = 0;
     [unroll] for (int q = 0; q < 25; ++q) { r[q] = r[q] - m - cc[q]; e += r[q] * r[q]; }
@@ -1184,7 +1184,7 @@ float nb_cost(float2 s0, float2 v, float cc[25], out float r[25]) {
 // The symmetric half-warp check on 16 places: each side mean-subtracted and divided by its own spread.
 float nb_check(float2 s0, float2 v) {
     float a[16], b[16], ma = 0, mb = 0;
-    [unroll] for (int k = 0; k < 16; ++k) {
+    [loop] for (int k = 0; k < 16; ++k) {
         const float2 o = float2(kNbCheck[k % 4], kNbCheck[k / 4]);
         a[k] = nb_cur(s0 + o - 0.5 * v); b[k] = nb_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
     }
@@ -1199,7 +1199,7 @@ float nb_check(float2 s0, float2 v) {
 // The same check on the 1/8-size pictures, 16 places eight pixels apart (the coarse witness).
 float nb_witness(float2 s0, float2 v) {
     float a[16], b[16], ma = 0, mb = 0;
-    [unroll] for (int k = 0; k < 16; ++k) {
+    [loop] for (int k = 0; k < 16; ++k) {
         const float2 o = float2(kNbWitness[k % 4], kNbWitness[k / 4]);
         a[k] = nb_coarse_cur(s0 + o - 0.5 * v); b[k] = nb_coarse_prev(s0 + o + 0.5 * v); ma += a[k]; mb += b[k];
     }
@@ -1243,7 +1243,7 @@ void nb_anchor(uint3 id : SV_DispatchThreadID) {
     if ((flags & 16u) == 0u || any(isnan(raw)) || any(isinf(raw)) || !(length(raw - hyp) < 64.0)) raw = hyp;
     const float2 s0 = float2(cpx) - float2(jitter_x, jitter_y);
     float cc[25], gx[25], gy[25], mc = 0, mgx = 0, mgy = 0;
-    [unroll] for (int k = 0; k < 25; ++k) {
+    [loop] for (int k = 0; k < 25; ++k) {
         const float2 s = s0 + float2(kNbFit[k % 5], kNbFit[k / 5]);
         cc[k] = nb_cur(s);
         gx[k] = 0.5 * (nb_cur(s + float2(1, 0)) - nb_cur(s - float2(1, 0)));
@@ -1268,7 +1268,7 @@ void nb_anchor(uint3 id : SV_DispatchThreadID) {
     float cost = e_h;
     if (e_r < e_h) { v = raw; cost = e_r; [unroll] for (int z = 0; z < 25; ++z) r[z] = r1[z]; }
     float2 best = v;
-    [unroll] for (int it = 0; it < 2; ++it) {
+    [loop] for (int it = 0; it < 2; ++it) { // [loop]: unrolled, the two steps' patch costs made nb_anchor take minutes to compile (CI timeout)
         float bx = 0, by = 0;
         [unroll] for (int k2 = 0; k2 < 25; ++k2) { bx += gx[k2] * r[k2]; by += gy[k2] * r[k2]; }
         bx /= 25.0; by /= 25.0;
@@ -1286,7 +1286,7 @@ void nb_anchor(uint3 id : SV_DispatchThreadID) {
     const float s_h = nb_witness(s0, hyp), s_v = nb_witness(s0, best);
     // Fine detail the coarse picture does not already carry (with its own exposure and offset fitted out).
     float f[25], l[25], mf = 0, ml = 0;
-    [unroll] for (int k3 = 0; k3 < 25; ++k3) {
+    [loop] for (int k3 = 0; k3 < 25; ++k3) {
         const float2 s = s0 + float2(-8.0 + 4.0 * float(k3 % 5), -8.0 + 4.0 * float(k3 / 5));
         f[k3] = nb_cur(s); l[k3] = nb_coarse_cur(s); mf += f[k3]; ml += l[k3];
     }
@@ -1400,7 +1400,8 @@ float2 nb_two_grid(uint2 px, float2 s0, float2 base, float2 o, bool engine_valid
         const float2 g = clamp((float2(px) - kNbHalfStep) / kNbStep, 0.0, float2(n) - 1.001);
         const int2 i = int2(g); const float2 fr = g - float2(i);
         const float e3 = nb_patch(s0, e, 3.0), e7 = nb_patch(s0, e, 7.0);
-        [unroll] for (int k = 0; k < 4; ++k) {
+        // [loop]: unrolled, the four anchors' patch checks made nb_apply take minutes to compile (CI timeout).
+        [loop] for (int k = 0; k < 4; ++k) {
             const int2 d = int2(k & 1, k >> 1), a = i + d;
             const float share = (d.x != 0 ? fr.x : 1.0 - fr.x) * (d.y != 0 ? fr.y : 1.0 - fr.y);
             const float4 wa = t_color.Load(int3(a, 0));

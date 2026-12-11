@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <vector>
 
@@ -39,13 +40,15 @@ int main()
         workers.emplace_back([&, i] {
             const Entry& e = kEntries[i];
             Microsoft::WRL::ComPtr<ID3DBlob> code, messages;
+            const auto began = std::chrono::steady_clock::now();
             const HRESULT hr = D3DCompile(e.source, e.size, "j2_flow", nullptr, nullptr, e.name,
                                           "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &messages);
             Outcome& o = outcomes[i];
             o.ok = SUCCEEDED(hr) && code && code->GetBufferSize() > 0;
             char line[256];
-            std::snprintf(line, sizeof line, "j2_flow_shaders_compile_test: %s %s (%zu bytes, hr=0x%08lx)\n", e.name, o.ok ? "compiles" : "DOES NOT COMPILE",
-                          code ? static_cast<size_t>(code->GetBufferSize()) : size_t(0), static_cast<unsigned long>(hr));
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+            std::snprintf(line, sizeof line, "j2_flow_shaders_compile_test: %s %s (%zu bytes, hr=0x%08lx, %.1f s)\n", e.name, o.ok ? "compiles" : "DOES NOT COMPILE",
+                          code ? static_cast<size_t>(code->GetBufferSize()) : size_t(0), static_cast<unsigned long>(hr), seconds);
             o.line = line;
             if (messages && messages->GetBufferSize()) { // warnings are shown too: they name the line
                 const char* text = static_cast<const char*>(messages->GetBufferPointer());
