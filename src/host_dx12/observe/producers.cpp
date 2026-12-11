@@ -5946,7 +5946,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // Variant jitter/screen-pass-on-the-game-grid, as on DX11: a
         // depth-tested pass of two triangles or fewer reads the scene's pictures pixel for pixel and stays on
         // the game's own viewport, shaded per pixel.
-        if (want && !overlay && vertices && vertices <= kVpjFullScreenVertices &&
+        if (want && !overlay && vertices && vertices <= kVpjFullScreenVertices && pc && pc->depth_write == 0 &&
             g_vpj_screen_pass_rule.load(std::memory_order_relaxed)) {
             want = false;
             g_vpj_screen_pass_still.fetch_add(1, std::memory_order_relaxed);
