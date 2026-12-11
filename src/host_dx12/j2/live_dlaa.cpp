@@ -146,6 +146,7 @@ struct PendingHistory {
     na::j2::InterloperFilter interlopers;
     bool has_interlopers = false;
     bool cut = false;
+    bool verify_camera_cut = false;
     uint32_t capture = 0; // J2 evidence capture token for this evaluation (0 = none)
     referee::StageRecovery::Scene recovery_scene{};
     uint8_t recovery_tools = 0, recovery_applied = 0;
@@ -2490,6 +2491,8 @@ void committed_sources(const PendingHistory& p) {
     g.stats.camera_age_max=(std::max)(g.stats.camera_age_max,p.camera_age);
     // Whose motion the delivered frame got, and the newest delivered DLSS reset.
     g.no_camera_last=p.no_camera;g.measured_refused=false;
+    if (p.verify_camera_cut && !p.keep_reset)
+        na::camera_trust::CommitCut(na::j2::compute_flow::CameraLane::Dx12, p.selection_version, p.frame);
     if(p.measured)++g.stats.supplied_measured;else ++g.stats.supplied_camera;
     if(p.reset)g.last_reset_frame=p.frame;
     // The hand-over is on the queue: the lists before it are this frame's depth evidence, the
@@ -5211,9 +5214,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     using CameraDecision = na::camera_trust::Decision;
     const auto camera_decision = !no_camera && camera_use == 1 && !cannot_measure
         ? na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame,
-                                  (cam.camera_cut || cam.cut_deferred) && na::camera_trust::PoseJump(cam.cut_reason),
                                   scene_changed || gap_restart || resize)
         : CameraDecision::Camera;
+    pending.verify_camera_cut = camera_cut_unconfirmed && !scene_changed && na::camera_trust::PoseJump(cam.cut_reason);
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
     const bool camera_refuted = checking_camera_cut ||
         (camera_decision == CameraDecision::Measured && !gap_restart && !resize && !g.measured_refused);

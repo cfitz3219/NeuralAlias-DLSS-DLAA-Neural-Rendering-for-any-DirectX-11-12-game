@@ -710,8 +710,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
     using CameraDecision = camera_trust::Decision;
     const auto camera_decision = camera_setting == 1 && cam.valid
-        ? camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame,
-                              cam.camera_cut && camera_trust::PoseJump(cam.cut_reason), frame.scene_changed)
+        ? camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame, frame.scene_changed)
         : CameraDecision::Camera;
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
     const bool camera_refuted = camera_decision != CameraDecision::Camera;
@@ -2067,6 +2066,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
     s.measured_last = measured;
+    if (camera_cut_unconfirmed && camera_trust::PoseJump(cam.cut_reason))
+        camera_trust::CommitCut(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
     (measured ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
     delivered.fetch_add(1, std::memory_order_relaxed);

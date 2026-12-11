@@ -43,7 +43,7 @@ enum class Decision { Camera, Measured, VerifyCut };
 
 inline bool PoseJump(uint8_t cut_reason) { return cut_reason >= 3 && cut_reason <= 5; }
 
-inline Decision Frame(CameraLane lane, uint64_t source, uint64_t frame, bool pose_jump, bool new_scene)
+inline Decision Frame(CameraLane lane, uint64_t source, uint64_t frame, bool new_scene)
 {
     auto& s = State(lane);
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -61,14 +61,21 @@ inline Decision Frame(CameraLane lane, uint64_t source, uint64_t frame, bool pos
     const bool enabled = settings::Get().referee_enabled.load(std::memory_order_relaxed);
     if (new_scene || !enabled) s.cut_recovery = {};
     if (!enabled) return Decision::Camera;
-    if (pose_jump && !new_scene) {
-        if (!s.cut_recovery.Pending())
-            na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=verify_cut why=\"a camera pose jumped; waiting for matching picture pairs\"",
-                               lane == CameraLane::Dx11 ? "dx11" : "dx12", static_cast<unsigned long long>(frame));
-        s.cut_recovery.Hold(frame);
-    }
     if (s.cut_recovery.Pending()) return Decision::VerifyCut;
     return s.judge.Trusted() ? Decision::Camera : Decision::Measured;
+}
+
+// A failed recording or evaluation does not enter camera history and cannot
+// start the hold. The cut frame itself already uses the measured-cut path.
+inline void CommitCut(CameraLane lane, uint64_t source, uint64_t frame)
+{
+    auto& s = State(lane);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (source != s.source || frame != s.latest || !settings::Get().referee_enabled.load(std::memory_order_relaxed)) return;
+    if (!s.cut_recovery.Pending())
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=verify_cut why=\"a delivered camera pose jumped; waiting for matching picture pairs\"",
+                           lane == CameraLane::Dx11 ? "dx11" : "dx12", static_cast<unsigned long long>(frame));
+    s.cut_recovery.Hold(frame);
 }
 
 inline void Moving(char* out, size_t size, const referee::Movement& m)
