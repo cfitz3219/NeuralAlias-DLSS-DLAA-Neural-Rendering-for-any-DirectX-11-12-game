@@ -63,6 +63,6 @@ Run `./build.ps1` in PowerShell with Visual Studio 2022 or newer and CMake. NVID
 
 ## Licences
 
-NeuralAlias uses NVIDIA DLSS and Streamline, AMD FidelityFX, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12 Memory Allocator and MinHook. Each keeps its own licence, listed in [third_party/README.md](third_party/README.md). The Poise interface font is based on Jost and released under the SIL Open Font License.
+NeuralAlias itself is released under the [MIT License](LICENSE). It uses NVIDIA DLSS and Streamline, AMD FidelityFX, Microsoft Detours, Dear ImGui, RmlUi, Taskflow, D3D12 Memory Allocator and MinHook. Each keeps its own licence, listed in [third_party/README.md](third_party/README.md). The NVIDIA DLSS runtime (`nvngx_dlss.dll`) included in downloads is not covered by the MIT License and is redistributed under NVIDIA's DLSS license terms. The Poise interface font is based on Jost and released under the SIL Open Font License.
 
 NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. NeuralAlias is an independent project and is not affiliated with or endorsed by NVIDIA or AMD.
