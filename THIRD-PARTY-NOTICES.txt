@@ -1,0 +1,43 @@
+NeuralAlias - Credits and third-party notices
+=============================================
+
+NeuralAlias is released under the MIT License (see LICENSE). The components
+below are used by NeuralAlias and keep their own licenses. Full license texts
+are in the third_party/ folder of the source repository.
+
+NVIDIA
+------
+NVIDIA DLSS (Deep Learning Super Sampling), DLAA and DLSS Frame Generation
+  Copyright (c) NVIDIA Corporation. All rights reserved.
+  The DLSS runtime (nvngx_dlss.dll) included in NeuralAlias downloads is
+  redistributed under NVIDIA's RTX SDKs / DLSS license terms. It is NOT
+  covered by the MIT License and may not be redistributed on its own.
+NVIDIA Streamline headers - Copyright (c) 2022 NVIDIA Corporation (MIT)
+NVIDIA NVAPI headers - Copyright (c) 2024 NVIDIA Corporation & Affiliates (MIT)
+NVIDIA Image Scaling (NIS) - Copyright (c) 2022 NVIDIA Corporation & Affiliates (MIT)
+NVIDIA Optical Flow SDK - Copyright (c) NVIDIA Corporation (NVIDIA SDK license)
+
+AMD
+---
+AMD FidelityFX Super Resolution 3.1 (FSR 3.1), FidelityFX API, Optical Flow,
+Breadcrumbs - Copyright (c) Advanced Micro Devices, Inc. (MIT)
+AMD D3D12 Memory Allocator - Copyright (c) 2019-2025 Advanced Micro Devices, Inc. (MIT)
+
+Others
+------
+Microsoft Detours - Copyright (c) Microsoft Corporation (MIT)
+Microsoft WebView2 SDK - Copyright (c) Microsoft Corporation (BSD-style)
+Dear ImGui - Copyright (c) 2014-2026 Omar Cornut (MIT)
+MinHook - Copyright (c) 2009-2017 Tsuda Kageyu (BSD-2-Clause)
+Taskflow - Copyright (c) 2018-2026 Dr. Tsung-Wei Huang (MIT)
+RmlUi - Copyright (c) The RmlUi Team and contributors (MIT)
+FreeType - Portions of this software are copyright (c) The FreeType Project
+  (www.freetype.org). All rights reserved.
+Poise interface font - based on Jost, SIL Open Font License 1.1
+
+Trademarks
+----------
+NVIDIA, DLSS, GeForce and RTX are trademarks and/or registered trademarks of
+NVIDIA Corporation. AMD, FidelityFX and FSR are trademarks of Advanced Micro
+Devices, Inc. NeuralAlias is an independent project and is not affiliated with
+or endorsed by NVIDIA or AMD.
