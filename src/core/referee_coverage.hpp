@@ -294,6 +294,7 @@ public:
             if (!improved || (coordinated_ && verdict::Finish(evidence_.Measure(), needed) != verdict::Verdict::Keep))
                 return TakeBack(now_ms, w, "the unjittered-edge share did not drop enough across comparable windows", false);
             const unsigned c = unsigned(trial_);
+            if (c >= kLeftClasses) return false;
             verdict_[c] = Verdict::Move;
             put_backs_[c] = 0;
             std::snprintf(why_buf_, sizeof why_buf_, "%s kept on the sample: unjittered-edge share %.2f %% -> %.2f %%, no new black "
@@ -324,6 +325,7 @@ private:
     bool TakeBack(uint64_t now_ms, const CoverageWindow& w, const char* what, bool black)
     {
         const unsigned c = unsigned(trial_);
+        if (c >= kLeftClasses) return false;
         preferred_ &= ~(1u << c);
         for (unsigned i = 0; i < kLeftClasses; ++i)
             if (verdict_[i] == Verdict::Move && !(kept_before_ & (1u << i))) verdict_[i] = Verdict::Unknown;
