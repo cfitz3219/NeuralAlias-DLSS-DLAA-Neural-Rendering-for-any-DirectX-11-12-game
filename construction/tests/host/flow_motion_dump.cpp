@@ -16,6 +16,8 @@
 //                   measures when it runs at the size DLSS gets.
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
 //   --nvidia          use the hardware optical grid for measured motion or camera residuals, as the live hosts do.
+//   --coverage-watch      log suspicious camera corrections without changing the motion field.
+//   --coverage-trial      replay the entire clip as one experimental draw mask and report the first rejection.
 //   --steady-background   use paired-picture stillness before writing the motion plane.
 //   --scene-votes         also grade the recorded camera on independent paired tiles and scene depth.
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
@@ -62,6 +64,8 @@
 //
 // A measuring tool: it reads files and runs our GPU programs on this machine's card. It touches no
 // game, install or setting.
+#include "host_dx12/diag/coverage_motion.hpp"
+#include "host_dx12/settings.hpp"
 #include "test_support.hpp"
 #include "core/motion_arbiter_gpu.hpp"
 #include "core/fold_shading.hpp"
@@ -294,7 +298,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--steady-background] [--scene-votes] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--steady-background] [--coverage-trial | --coverage-watch] [--scene-votes] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
     return 2;
 }
 } // namespace
@@ -311,6 +315,7 @@ int main(int argc, char** argv)
     na::fold::Block sample_block{};
     std::string compare_dir;
     bool nvidia = false;
+    bool coverage_trial = false, coverage_watch = false;
     bool steady_background = false, scene_votes = false;
     bool undecided_engine = true; // VARIANT motion/engine-answer-where-undecided, as the live build
     bool neighbour_motion = true; // VARIANT motion/neighbour-motion, as the live build
@@ -335,6 +340,8 @@ int main(int argc, char** argv)
             ++i;
         }
         else if (a == "--nvidia") nvidia = true;
+        else if (a == "--coverage-watch") coverage_watch = true;
+        else if (a == "--coverage-trial") coverage_trial = true;
         else if (a == "--steady-background") steady_background = true;
         else if (a == "--scene-votes") scene_votes = steady_background = true;
         else if (a == "--compare" && value) { compare_dir = value; ++i; }
@@ -475,6 +482,11 @@ int main(int argc, char** argv)
     std::vector<double> pair_ms;
     uint32_t written = 0;
     uint64_t last_frame = 0, last_reset = 0;
+    if (coverage_watch && coverage_trial) return Usage();
+    if (coverage_watch) na::settings::Get().referee_enabled.store(1);
+    auto& trial = na::referee::CoverageMotion(0);
+    const auto trial_id = coverage_trial ? trial.Start() : 0;
+    bool reported = false;
     for (uint32_t index = 0; !max_frames || index < max_frames; ++index) {
         if (!ReadBytes(FrameFile(folder, index, "meta.json"), &bytes)) break;
         meta.assign(bytes.begin(), bytes.end());
@@ -503,6 +515,7 @@ int main(int argc, char** argv)
         last_frame = f.frame;
         f.generation = 1;
         f.source_generation = 1;
+        if (trial_id || coverage_watch) { f.coverage_trial = trial_id; f.camera_lane = cf::CameraLane::Dx11; }
         // Captures of 8-bit SDR inputs must use the same transfer function as the live estimator.
         f.hdr = format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM;
         f.block_x = static_cast<uint8_t>(source_block.x);
@@ -676,6 +689,13 @@ int main(int argc, char** argv)
                     index,g.seen,g.matched,g.stable,g.contradicted,g.consistent,g.geometry,g.Still()?1:0,g.Refutes()?1:0);
             }
         }
+        if (trial_id && !reported) {
+            (void)cf::GetStats(); // offline dump has already waited for this submission
+            if (trial.Failed()) {
+                Log("coverage trial rejected at frame %u", index);
+                reported = true;
+            }
+        }
         if (index >= 5 && ticket.pair) {
             const auto pair_stats = cf::GetStats();
             if (pair_stats.sample_frame == f.frame && pair_stats.ms > 0) pair_ms.push_back(pair_stats.ms);
@@ -745,6 +765,8 @@ int main(int argc, char** argv)
     }
     char text[1024]{};
     const cf::Stats st = cf::GetStats();
+    if (trial_id) Log("coverage trial rejected=%u", unsigned(trial.Failed()));
+    if (coverage_watch) Log("passive camera fit warnings=%llu", static_cast<unsigned long long>(st.jitter_fit_warnings));
     cf::DescribeStats(st, text, sizeof text);
     Log("flow counters: %s", text);
     Log("neighbour motion: ran on %llu pairs, moved %llu pixels in all (%llu on the last pair)", static_cast<unsigned long long>(st.neighbour_pairs),

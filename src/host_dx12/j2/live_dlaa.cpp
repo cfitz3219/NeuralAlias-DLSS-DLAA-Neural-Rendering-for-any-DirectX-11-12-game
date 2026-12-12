@@ -1,3 +1,4 @@
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/background/work.hpp"
@@ -5708,6 +5709,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
+            frame.coverage_trial = na::referee::CoverageMotion(1).Current();
             frame.rank_camera = ranked_pair;
             // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
             // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).

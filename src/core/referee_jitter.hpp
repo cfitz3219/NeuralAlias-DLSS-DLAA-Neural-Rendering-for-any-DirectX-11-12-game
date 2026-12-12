@@ -64,6 +64,10 @@ public:
     // The same displayed edges vibrated twice and no scene mesh was left off the jitter by the dropout rule:
     // the Referee's coverage trial (core/referee_coverage.hpp) tries the classes of draws left still.
     bool ClassTrialWanted() const { return class_trial_; }
+    bool ClassTrialFresh(uint64_t now, uint64_t max_age) const
+    {
+        return class_trial_ && now >= class_trial_at_ && now - class_trial_at_ <= max_age;
+    }
     void ClassTrialTaken() { class_trial_ = false; }
     // Scene meshes the host left off the frame's sample on the frames being compared (0: none).
     void NoteUnjittered(uint64_t meshes) { unjittered_meshes_ = meshes; }
@@ -174,7 +178,8 @@ public:
                 return;
             }
             class_trial_ = true;
-            Reject(now, "the same displayed edges vibrated in a second independent window: the scene draws left off the jitter are tried, class by class (the jitter is never weakened)");
+            class_trial_at_ = now;
+            Reject(now, "the same displayed edges vibrated in a second independent window: check the share of scene edges left off the jitter before trying a class (the jitter is never weakened)");
         }
     }
 
@@ -222,6 +227,7 @@ private:
     unsigned move_pairs_ = 0, move_black_n_ = 0;
     uint64_t move_black_sum_ = 0;
     bool class_trial_ = false;
+    uint64_t class_trial_at_ = 0;
     const char* reason_ = "";
 };
 

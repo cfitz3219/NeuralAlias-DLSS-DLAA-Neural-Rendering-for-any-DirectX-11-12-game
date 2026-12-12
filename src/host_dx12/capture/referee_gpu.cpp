@@ -1,4 +1,5 @@
 #include "host_dx12/capture/referee_gpu.hpp"
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "core/referee.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
@@ -280,8 +281,29 @@ void ledger_sync(unsigned index)
         false);
 }
 
+// All writers hold g.m. A trial keeps its ticket across the settling and
+// measuring windows. Late completions cannot cancel another experiment.
+void publish_coverage(unsigned index, uint64_t before)
+{
+    const auto& control = g.jitter_controls[index];
+    auto& motion = CoverageMotion(index);
+    if (control.coverage.TrialClass() < 0) motion.Stop();
+    else if (!motion.Current()) motion.Start();
+    g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
+    g.coverage_trial[index].store(control.coverage.TrialClass(), std::memory_order_release);
+    ledger_sync(index);
+    if (control.coverage.Decisions() != before) {
+        g.coverage_last_class[index].store(control.coverage.LastClass(), std::memory_order_relaxed);
+        g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
+        g.coverage_decisions[index].store(control.coverage.Decisions(), std::memory_order_release);
+    }
+}
+
 void discard_jitter_recipes(unsigned index)
 {
+    CoverageMotion(index).Stop();
+    g.coverage_trial[index].store(-1, std::memory_order_release);
+    g.coverage_mask[index].store(0, std::memory_order_release);
     using na::referee::Control;
     for (const auto control : {Control::JitterAmount, Control::StillMeshMove, Control::Overlays, Control::CoverageMove})
         na::referee_ledger::EndScope(control, index);
@@ -601,6 +623,9 @@ void emit_window(bool force)
         const uint32_t decided = t.jitter_follows + t.jitter_reverse + t.jitter_none;
         CoverageWindow cw;
         cw.judged = verdicts.jitter != na::referee::Verdict::NotMeasured && verdicts.picture != na::referee::Verdict::Fail && decided >= 32;
+        cw.failed_check = verdicts.motion == na::referee::Verdict::Fail ||
+            verdicts.picture == na::referee::Verdict::Fail || verdicts.result == na::referee::Verdict::Fail ||
+            (decided >= 32 && t.jitter_reverse * 2 > decided);
         cw.share = decided ? float(t.jitter_none) / float(decided) : 0.f;
         cw.black_events = control.win_pairs ? control.win_black_events / float(control.win_pairs) : 0.f;
         cw.black_cells = control.win_pairs ? control.win_black_cells / float(control.win_pairs) : 0.f;
@@ -613,14 +638,22 @@ void emit_window(bool force)
             control.coverage_hinted = true;
             na::referee::memory::Apply(control.coverage, index);
         }
-        if (control.trial.ClassTrialWanted()) { control.coverage.Kick(); control.trial.ClassTrialTaken(); }
+        // A new source may arrive before it can provide its first screen pair.
+        // Do not spend a pending confirmation from the old scene on that source.
+        const bool same_scene = control.source && control.source == g.swapchain &&
+            same_jitter_scene(control.scene, g.captured_context);
+        if (control.source && !same_scene) cw.judged = false;
+        cw.confirmed_wobble = same_scene && control.trial.ClassTrialFresh(now, CoverageTrial::kEvidenceMs);
+        control.trial.ClassTrialTaken();
         const uint64_t before = control.coverage.Decisions();
         // One experiment at a time: the trial begins only when no other judge is in the middle of one.
         const auto permission = na::referee_ledger::Permission(na::referee::Control::CoverageMove, index);
-        const bool expired = na::referee_ledger::Expired(na::referee::Control::CoverageMove, index);
+        const bool expired = na::referee_ledger::Expired(na::referee::Control::CoverageMove, index) ||
+            (control.coverage.TrialClass() >= 0 && !same_scene);
         const bool current = na::referee_ledger::SampleFor(na::referee::Control::CoverageMove,
             index, g.picture_decisions[unsigned(na::referee::Control::CoverageMove)]);
-        const bool coverage_changed = expired ? control.coverage.CancelTrial(now) :
+        const bool coverage_changed = CoverageMotion(index).Failed() ? control.coverage.RejectMotion(now) :
+            expired ? control.coverage.CancelTrial(now) :
             current && control.coverage.Observe(cw, now, permission);
         if (const uint64_t unexplained = control.coverage.Unexplained(); unexplained != control.coverage_unexplained_seen) {
             // A new scene starts its count again: only a rise is passed on.
@@ -630,14 +663,7 @@ void emit_window(bool force)
         if (!control.coverage.HeldBack()) na::referee_ledger::Withdraw(na::referee::Control::CoverageMove, index);
         if (!coverage_changed && control.coverage.HeldBack()) ledger_sync(index);
         if (coverage_changed) {
-            g.coverage_mask[index].store(control.coverage.MoveMask(), std::memory_order_release);
-            g.coverage_trial[index].store(control.coverage.TrialClass(), std::memory_order_release);
-            ledger_sync(index);
-            if (control.coverage.Decisions() != before) {
-                g.coverage_last_class[index].store(control.coverage.LastClass(), std::memory_order_relaxed);
-                g.coverage_last_kept[index].store(control.coverage.LastKept(), std::memory_order_relaxed);
-                g.coverage_decisions[index].store(control.coverage.Decisions(), std::memory_order_release);
-            }
+            publish_coverage(index, before);
             char left[400] = "";
             int at = 0;
             for (unsigned c = 0; c < kLeftClasses && at < int(sizeof left) - 32; ++c)
@@ -1622,9 +1648,13 @@ bool Wanted()
         na::referee::belief::Clear(); // no part acts on a belief the Referee is no longer checking
         g.kind_screen_stale.store(true, std::memory_order_release);
         g.restarts_stale.store(true, std::memory_order_release);
-        if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire)) {
+        if (g.jitter_active.load(std::memory_order_acquire) || g.still_meshes_active.load(std::memory_order_acquire) ||
+            g.coverage_mask[0].load(std::memory_order_acquire) || g.coverage_mask[1].load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(g.m);
-            for (unsigned i = 0; i < g.jitter_controls.size(); ++i) remember_coverage(i);
+            for (unsigned i = 0; i < g.jitter_controls.size(); ++i) {
+                remember_coverage(i);
+                discard_jitter_recipes(i);
+            }
             g.jitter_controls = {};
             g.jitter_active.store(0, std::memory_order_release);
             g.still_meshes_active.store(0, std::memory_order_release);
@@ -2019,6 +2049,18 @@ uint32_t CoverageMoveMask(shadow::Path path)
 CoverageDecision LastCoverageDecision(shadow::Path path)
 {
     const unsigned index = jitter_index(path);
+    // Both hosts ask here before setting the next draw mask. A retired
+    // motion warning need not wait several seconds for another window.
+    if (CoverageMotion(index).Failed()) {
+        std::lock_guard<std::mutex> lock(g.m);
+        auto& coverage = g.jitter_controls[index].coverage;
+        const uint64_t before = coverage.Decisions();
+        if (CoverageMotion(index).Failed() && coverage.RejectMotion(GetTickCount64())) {
+            publish_coverage(index, before);
+            na::eventlog::Emit("referee_coverage_trial", "path=%s phase=watch moved_mask=0x%02x motion_rejected=1 why=\"%s\"",
+                               index == 0 ? "native11" : "dx12", coverage.MoveMask(), coverage.Why());
+        }
+    }
     CoverageDecision d;
     d.decisions = g.coverage_decisions[index].load(std::memory_order_acquire);
     d.cls = g.coverage_last_class[index].load(std::memory_order_relaxed);

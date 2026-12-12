@@ -55,6 +55,7 @@ struct Frame {
     // against this pair (diag/camera_trust.hpp; VARIANT camera/kept-scoring-when-dropped). Not valid: no camera,
     // or the camera reported a cut. Read on the CPU only, when the pair retires.
     na::referee::ShadowCamera camera;
+    uint64_t coverage_trial = 0; // draw experiment on this image, zero in ordinary play
 };
 struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back
@@ -200,6 +201,7 @@ struct Stats {
     // M3 camera fit (every completed pair): fits recorded, collected, accepted; the last collected
     // result (theta: translation x/y/z world units, rotation x/y/z rad; mean robust error before/after).
     uint64_t fit_recorded=0,fit_collected=0,fit_accepted=0;
+    uint64_t jitter_fit_warnings=0; // diagnostic only, outside a coverage trial
     float fit_theta[6]{};float fit_e0=0,fit_e=0;uint32_t fit_n0=0,fit_n=0;bool fit_last_accepted=false;
     double fit_e0_sum=0,fit_e_sum=0; // summed over accepted fits (mean = sum / fit_accepted)
     // Rejections of fits that passed the flow test: by the jitter-delta hypothesis (counted in

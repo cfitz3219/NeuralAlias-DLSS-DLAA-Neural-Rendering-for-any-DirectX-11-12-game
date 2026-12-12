@@ -3,8 +3,8 @@
 #include "core/referee_verdict.hpp"
 
 // VARIANT: referee/coverage-trial (coordinator 2026-11-27)
-// The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, when its own
-// measure says too many edges do not move with the jitter (Cort's 0f63301 Hearts of Iron IV run: the share of
+// The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, only after repeated visible wobble
+// and two windows with too many edges off the jitter (Cort's 0f63301 Hearts of Iron IV run: the share of
 // edges not following the jitter was 0.01-0.3 % in quiet stretches and 1-2.8 % exactly while 2 to 20 scene-colour
 // draws a frame were left off the jitter, the "fuzzy, noisy, comes and goes" picture).
 //
@@ -16,7 +16,7 @@
 //   left    the host's scene-colour draws left off the jitter this window, by class.
 // A trial: one class moved onto the sample, one window to settle, then two measured windows. It is kept when the
 // share drops to at most 60 % of what it was and below the threshold (or by 0.3 points), with no new black
-// (transition or lasting); otherwise the class goes back on the game's grid. Black during the trial takes it back
+// (transition or lasting); otherwise the class goes back on the game's grid. New black or repeated jitter entering the camera correction takes it back
 // at once. Full-screen passes are tried last, only while the measure still fails after every other class. A
 // class put back is not tried again for five minutes (a zoom level or map mode may differ by then). Classes the
 // host leaves still on purpose are never in the list: draws after the hand-over (not part of what DLSS resolves)
@@ -53,6 +53,8 @@ inline const char* LeftClassName(unsigned c)
 }
 
 struct CoverageWindow {
+    bool failed_check = false;     // independent motion, presentation, or reversed jitter check failed
+    bool confirmed_wobble = false; // same delivered detail vibrated with jitter in two independent observations
     bool judged = false;            // the jitter was measured (enough points, vectors not wrong, the picture matches)
     float share = 0;                // unjittered-edge share, 0..1
     float black_events = 0;         // pairs with a black onset or return, per measured pair
@@ -78,7 +80,7 @@ struct CoverageCarry {
 class CoverageTrial {
 public:
     static constexpr float kThreshold = .006f;   // above 0.6 %: quiet stretches measured 0.01-0.3 %, noisy ones 1-2.8 %
-    static constexpr unsigned kHighWindows = 2;  // consecutive windows above it before a trial
+    static constexpr uint64_t kEvidenceMs = 15000; // at most two normal sampling windows plus scheduling slack
     static constexpr unsigned kTrialWindows = 2; // measured windows after the settling one
     static constexpr uint64_t kRetryMs = 5 * 60 * 1000;
     static constexpr unsigned kRetryGrowth = 3;  // 5, 10, 20, then 40 minutes for a class put back again and again
@@ -152,8 +154,6 @@ public:
     uint64_t StillUntil(unsigned c) const { return c < kLeftClasses && verdict_[c] == Verdict::Still ? still_until_[c] : 0; }
     int TrialClass() const { return trial_; }
     Verdict VerdictOf(unsigned c) const { return c < kLeftClasses ? verdict_[c] : Verdict::Unknown; }
-    // The jitter trial saw the same edges vibrate twice: try at the next window even with one window above.
-    void Kick() { kicked_ = true; }
     // The Referee's coordinator (core/referee_coordinator.hpp): whether an experiment may begin on the next
     // sample. Told no, the judge keeps watching and keeps its evidence, and says that it was held back.
     void Allow(bool may_begin) { may_begin_ = may_begin; }
@@ -169,6 +169,10 @@ public:
     bool CancelTrial(uint64_t now_ms)
     {
         return trial_ >= 0 && TakeBack(now_ms, CoverageWindow{}, "the comparison expired", false);
+    }
+    bool RejectMotion(uint64_t now_ms)
+    {
+        return trial_ >= 0 && TakeBack(now_ms, CoverageWindow{}, "the camera correction followed the experimental jitter", false);
     }
     const char* Why() const { return why_; }
     float Baseline() const { return base_share_; }
@@ -213,34 +217,43 @@ public:
             if (w.judged && !--probation_) carried_ = 0;
             if (probation_) return false; // isolate carried decisions before moving another class
         }
+        // A failed check can leave jitter unmeasurable. Never wait for
+        // the missing metric while the changed draws are still on screen.
+        if (w.failed_check) {
+            previous_ = {};
+            return trial_ >= 0 && TakeBack(now_ms, w, "motion, delivery or jitter direction failed during the trial", false);
+        }
         switch (phase_) {
         case Phase::Watch: {
-            if (!w.judged) return false;
-            const bool high = w.share >= kThreshold;
-            if (!high) { high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false; return false; }
-            ++high_;
-            evidence_.Baseline(w.share);
-            high_sum_ += w.share;
-            black_ev_sum_ += w.black_events;
-            black_cells_sum_ += w.black_cells;
-            black_fl_sum_ += w.black_flashes;
-            if (high_ < kHighWindows && !(kicked_ && high_ >= 1)) return false;
-
-            if (!may_begin_) { held_back_ = true; return false; }
+            // A high share can come from intentional screen-space detail. Require a
+            // second, independent observation of visible wobble in this scene.
+            if (!w.judged || !(w.share >= kThreshold)) { previous_ = {}; return false; }
+            const CoverageWindow before = previous_;
+            const bool recent = before.judged && now_ms >= previous_ms_ && now_ms - previous_ms_ <= kEvidenceMs;
+            previous_ = w;
+            previous_ms_ = now_ms;
+            if (!recent) return false;
+            const bool confirmed = w.confirmed_wobble || before.confirmed_wobble;
+            if (!may_begin_) { held_back_ = confirmed; return false; }
             const int c = Next(w);
-            const float base = high_sum_ / float(high_);
+            const float base = .5f * (before.share + w.share);
             if (c < 0) {
                 std::snprintf(why_buf_, sizeof why_buf_, "unjittered-edge share %.2f %% above %.2f %%, but no class of draws left off the "
                               "jitter is waiting for a trial (all tried, put back for now, or none left this window)",
                               base * 100.f, kThreshold * 100.f);
                 why_ = why_buf_;
                 ++unexplained_; // the host is asked who painted the pixels (core/referee_painter.hpp)
-                high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false;
+                previous_ = {};
                 const bool changed = !said_none_;
                 said_none_ = true;
                 return changed;
             }
-            if (!permit.Begin()) { held_back_ = true; return false; } // keep the evidence for the next window
+            if (!confirmed) return false;
+            if (!permit.Begin()) { held_back_ = true; return false; }
+            previous_ = {};
+            evidence_ = {};
+            evidence_.Baseline(before.share);
+            evidence_.Baseline(w.share);
             said_none_ = false;
             // The retained recipe may only restore classes that still have
             // a valid proof in this scene. Never revive an invalidated class.
@@ -249,15 +262,13 @@ public:
             coordinated_ = permit.claim != nullptr;
             evidence_.Begin();
             base_share_ = base;
-            base_black_events_ = black_ev_sum_ / float(high_);
-            base_black_cells_ = black_cells_sum_ / float(high_);
-            base_black_flashes_ = black_fl_sum_ / float(high_);
+            base_black_events_ = .5f * (before.black_events + w.black_events);
+            base_black_cells_ = .5f * (before.black_cells + w.black_cells);
+            base_black_flashes_ = .5f * (before.black_flashes + w.black_flashes);
             sum_share_ = sum_black_events_ = sum_black_cells_ = 0;
             measured_n_ = 0;
             measured_ = 0;
-            kicked_ = false;
-            high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0;
-            std::snprintf(why_buf_, sizeof why_buf_, "unjittered-edge share %.2f %% above %.2f %% with %llu draws a window left off the jitter "
+            std::snprintf(why_buf_, sizeof why_buf_, "confirmed visible wobble and unjittered-edge share %.2f %% above %.2f %% with %llu draws a window left off the jitter "
                           "as %s: trying them on the sample", base_share_ * 100.f, kThreshold * 100.f,
                           static_cast<unsigned long long>(w.left[unsigned(c)]), LeftClassName(unsigned(c)));
             why_ = why_buf_;
@@ -322,7 +333,10 @@ private:
         const uint64_t wait = kRetryMs << (count < kRetryGrowth ? count : kRetryGrowth);
         still_until_[c] = now_ms + wait;
         put_backs_[c] = uint8_t(put_backs_[c] + (black ? 2 : 1) > 200 ? 200 : put_backs_[c] + (black ? 2 : 1));
-        std::snprintf(why_buf_, sizeof why_buf_, "%s put back on the game's grid: %s (share %.2f %% -> %.2f %%, onsets/returns %.2f -> %.2f a "
+        if (!w.judged && !black) {
+            std::snprintf(why_buf_, sizeof why_buf_, "%s put back on the game's grid: %s, retry in %u minutes",
+                          LeftClassName(c), what, unsigned(wait / 60000));
+        } else std::snprintf(why_buf_, sizeof why_buf_, "%s put back on the game's grid: %s (share %.2f %% -> %.2f %%, onsets/returns %.2f -> %.2f a "
                       "pair, lasting black cells %.2f -> %.2f, flashes of black %.3f -> %.3f a pair); tried again in %u minutes",
                       LeftClassName(c), what, base_share_ * 100.f,
                       measured_n_ ? sum_share_ / float(measured_n_) * 100.f : w.share * 100.f, base_black_events_, w.black_events,
@@ -372,14 +386,15 @@ private:
     std::array<Verdict, kLeftClasses> verdict_{};
     std::array<uint64_t, kLeftClasses> still_until_{};
     int trial_ = -1, last_class_ = -1;
-    bool last_kept_ = false, kicked_ = false, said_none_ = false;
+    bool last_kept_ = false, said_none_ = false;
     uint64_t decisions_ = 0, unexplained_ = 0;
     uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
     uint32_t kept_before_ = 0;
     unsigned probation_ = 0;
-    unsigned high_ = 0, measured_n_ = 0;
+    CoverageWindow previous_{};
+    uint64_t previous_ms_ = 0;
+    unsigned measured_n_ = 0;
     std::array<uint8_t, kLeftClasses> put_backs_{};
-    float high_sum_ = 0, black_ev_sum_ = 0, black_cells_sum_ = 0, black_fl_sum_ = 0;
     float base_share_ = 0, base_black_events_ = 0, base_black_cells_ = 0, base_black_flashes_ = 0;
     float carry_black_events_ = 0, carry_black_cells_ = 0, carry_black_flashes_ = 0;
     float seen_black_events_ = 0, seen_black_cells_ = 0, seen_black_flashes_ = 0;

@@ -1,3 +1,4 @@
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
 #include "host_dx12/fsr316/projection.hpp"
@@ -1103,6 +1104,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Measured: the sample is exactly known on every frame (zero when none was applied), so an
         // unjittered first picture pairs with the jittered one after it.
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
+        ff.coverage_trial = na::referee::CoverageMotion(0).Current();
         ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held &&
                          settings::Get().referee_enabled.load(std::memory_order_relaxed);
         // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
