@@ -124,7 +124,7 @@ struct PictureRebuild {
 };
 PictureRebuild GetPictureRebuild();
 
-// ---- A48 host seam for game adapters (COLLABORATION.md B-005 Â§2, amended) ----
+// ---- A48 host seam for game adapters ----
 // Submission scope: the host's ExecuteCommandLists detour calls `begin`
 // before forwarding and `end` after the ORIGINAL returned, with the same
 // context (exact queue, list array, a monotonic ticket, and how many of the

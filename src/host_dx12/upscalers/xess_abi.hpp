@@ -2,7 +2,7 @@
 // libxess.dll, written from Intel's public API documentation. Intel's SDK
 // headers are NOT vendored (their licence covers binary redistribution); the
 // CI job that fetches the public headers at build time checks that every size
-// and offset below matches them exactly (construction/tests/host/xess_abi_test.cpp).
+// and offset below matches them exactly.
 // Calling convention: the platform default (x64 has one).
 #pragma once
 

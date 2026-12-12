@@ -1,4 +1,4 @@
-// P4-4 (slider route): read-time render-scale substitution (approved by Cort 2026-11-01).
+// P4-4 (slider route): read-time render-scale substitution.
 //
 // At start-up a game reads its own settings file. The file-read hook (separate module) hands
 // the bytes the game just read to PatchRenderScale, which finds a known render-scale key and

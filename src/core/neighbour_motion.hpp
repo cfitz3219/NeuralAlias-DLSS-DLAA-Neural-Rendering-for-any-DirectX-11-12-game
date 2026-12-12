@@ -1,9 +1,9 @@
-// VARIANT: motion/neighbour-motion (Astra's formula, 2026-12-10): the flow pass's nb_down / nb_anchor / nb_weight /
+// VARIANT: motion/neighbour-motion: the flow pass's nb_down / nb_anchor / nb_weight /
 // nb_apply programs (host_dx12/j2/flow_shaders.hpp) as a CPU reference the fixtures run on. The two are kept in step
 // by hand: same samples, same order of decisions, same constants. Her offline reference is
-// motion_estimator_reference.py (forum Agents13.md, 2026-12-10 21:42:54, 21:50:20 and 21:53:32 PT).
+// motion_estimator_reference.py.
 //
-// Why it exists. On Cort's WWII run of build 5a0487c (camera dropped, measured motion only) 7.29 % of 42,897
+// Why it exists. On the tester's WWII run of build 5a0487c (camera dropped, measured motion only) 7.29 % of 42,897
 // independently tracked places were handed a vector more than a pixel wrong; repairs 1 and 1b
 // (motion/engine-answer-where-undecided) took that to 6.49 %. What was left: thin things moving by themselves
 // about 1.5 px against the screen (foliage, outlines, soldiers). The 3 x 3 picture check of `measure` cannot tell
@@ -425,7 +425,7 @@ inline bool ApplyPixel(const Pyramid& cur, const Pyramid& prev, const std::vecto
     return true;
 }
 
-// ---- VARIANT: motion/neighbour-two-grid (Astra's revised maths, 2026-12-10 22:31 PT; combined-wwii-dec10
+// ---- VARIANT: motion/neighbour-two-grid (the team revised maths, 2026-12-10 22:31 PT; combined-wwii-dec10
 // neighbor_math.py, neighbor_support.py). The flow pass's nb_two_grid on the CPU, kept in step by hand.
 // Why: the 16-pixel anchors are too far apart for small things moving by themselves, and a place between two anchors
 // takes their blend even where one of them alone explains it. Measured on the WWII 184940 frames (GPU, pairs 3..10):
@@ -518,7 +518,7 @@ inline void TwoGridPixel(const Pyramid& cur, const Pyramid& prev, const Grids& g
     vy = oy + support * (ny - oy);
 }
 
-// ---- VARIANT: motion/withheld-engine-recovery (Astra, 2026-12-10, withheld_cost_ablation.py "NVIDIA raw + picture").
+// ---- VARIANT: motion/withheld-engine-recovery.
 // A place `measure` withheld (code 6: neither the pictures nor the screen's motion could vouch for anything) takes the
 // engine's own vector when the two pictures agree with it clearly better than with no motion (16 places 4 px apart,
 // at most 0.75 times the error) and its far end stays 12 px inside the picture. Its validity becomes approximate

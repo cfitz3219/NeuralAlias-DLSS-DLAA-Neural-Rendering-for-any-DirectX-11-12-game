@@ -2,7 +2,7 @@
  * B-002 â€” DX12 host observation ABI. *** FROZEN at ABI 0.1 (2026-09-23) ***
  * Accepted by Route B at rev3 (B-002-REV3-ACK.md, route-b commit 73d2980).
  * Layout/semantics changes now require a MAJOR bump via a new
- * COLLABORATION.md proposal; MINOR additions are append-only per the rules
+ * the team rules proposal; MINOR additions are append-only per the rules
  * below. Companion prose: OBSERVATION-API.md.
  *
  * Platform/packing contract (R2):

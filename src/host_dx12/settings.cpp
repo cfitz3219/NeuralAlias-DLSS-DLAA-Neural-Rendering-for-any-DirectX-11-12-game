@@ -154,7 +154,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"texture_detail", L"auto", detail_text, 32, ini);
             wchar_t* detail_end = nullptr;
             const double detail_total = wcstod(detail_text, &detail_end);
-            // Cort 2026-11-28: the LOD bias sets itself for the level in use. A number picked in the menu
+            // The tester 2026-11-28: the LOD bias sets itself for the level in use. A number picked in the menu
             // lasts until the level is changed or the game is closed, so a saved one is not taken up
             // again: every launch starts automatic.
             (void)detail_total; (void)detail_end;
@@ -163,7 +163,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
         // number. Without it, the old [j2] preset key: its "L" was the old default (every save
         // wrote it), so it becomes Automatic (L for DLAA/Quality, M for Balanced/Performance,
-        // Cort 2026-11-04); any other old choice is kept.
+        // The tester 2026-11-04); any other old choice is kept.
         wchar_t pz[16] = {};
         GetPrivateProfileStringW(L"j2", L"preset_v2", L"", pz, 16, ini);
         const bool v2 = pz[0] != 0;
@@ -549,7 +549,7 @@ void ApplyAnisotropicMode()
 
 bool PollHiddenSettings()
 {
-    // Live without a menu or restart (Cort: no restarts for any setting): the hidden key is
+    // Live without a menu or restart: the hidden key is
     // re-read when either ini file changes, checked at most once a second.
     // Never destroyed: the discovery thread may still poll while the process exits.
     static std::mutex& m = *new std::mutex();

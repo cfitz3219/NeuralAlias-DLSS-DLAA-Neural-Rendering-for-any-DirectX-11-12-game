@@ -846,7 +846,7 @@ std::atomic<uint64_t> g_vpj_mixed_frames{0};
 // On (default): a depth-tested pass of two triangles or fewer that does not write the depth (a lighting, fog or sky pass drawn over the whole
 // picture and tested against the scene depth) keeps the game's own viewport and is shaded per pixel: it reads
 // pictures the scene's meshes already drew at this frame's sample, pixel for pixel. Moved with the sample it
-// read them displaced; with a level's blocks and offsets over one pixel it read the block before (Cort's WWII
+// read them displaced; with a level's blocks and offsets over one pixel it read the block before (the tester's WWII
 // run of 2026-12-10, Performance: a seam across the picture on half of all frames, one whole block of
 // displacement beyond it). Off: such a pass moves with the meshes, as before.
 std::atomic<bool> g_vpj_screen_pass_rule{true};
@@ -1650,7 +1650,7 @@ void CountPoseCheck(PoseCheck result)
 }
 
 // Diagnostics for a camera miss (under g_mu), at most every 5 s: what the scene draws read and why
-// each candidate was turned down, so one run names the failing link (Cort 2026-11-09: no guessing).
+// each candidate was turned down, so one run names the failing link.
 // One summary event, plus one event per candidate with the first 1 KB of its bound bytes in hex
 // for the first four rounds and then once a minute (offline match against the WWII layouts).
 uint64_t g_cam_diag_tick = 0;

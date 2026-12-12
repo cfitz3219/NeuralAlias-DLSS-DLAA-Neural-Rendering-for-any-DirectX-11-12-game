@@ -95,7 +95,7 @@ bool ExpireResize(uint32_t timeout_ms = 5000, uint64_t now_ms = 0);
 // Initial allocation or a natural game resize, with no pending live request.
 bool CommitBuffers(HWND hwnd, Size output, Size actual_render);
 
-// ONE virtual screen for every window mode (Cort 2026-11-06: windowed, borderless and the
+// ONE virtual screen for every window mode (the tester 2026-11-06: windowed, borderless and the
 // game's own fullscreen use the same mechanism, no per-mode paths). In render-small the game is
 // told the whole display is smaller by the render scale. Client and window rects, WM_SIZE,
 // monitor rect and work area, display modes, screen metrics, DXGI output desktop and mode

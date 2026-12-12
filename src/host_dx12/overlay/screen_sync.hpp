@@ -1,6 +1,6 @@
 #pragma once
 // VARIANT: fg/our-own-screen-sync
-// Our own V-Sync, for every game on DX11 and DX12, with or without Frame Generation (Cort 2026-12-11
+// Our own V-Sync, for every game on DX11 and DX12, with or without Frame Generation (the tester 2026-12-11
 // 1:56 AM PT: "we should run v sync always unless the game has it's own or it is turned off. if it's turned
 // off and THEN someone engages frame gen, v sync turns back on").
 //

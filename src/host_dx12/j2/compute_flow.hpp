@@ -100,7 +100,7 @@ void Committed(const Ticket&); // only after J2's actual submission, never on re
 // DLSS was given). The decision is made on the GPU in execution order, with no CPU wait. May be
 // recorded on another list than Record's, submitted after it on the same queue.
 void RecordCutShow(ID3D12GraphicsCommandList*,const Ticket&,ID3D12Resource* colour,ID3D12Resource* output);
-// Acceptance looseness 0..100 (Cort 2026-11-03): 0 = the original Anno-run gates; higher values
+// Acceptance looseness 0..100: 0 = the original Anno-run gates; higher values
 // widen the image, temporal and depth-neighbour tests and let objects against clear depth (sky)
 // through. Read at each Record.
 void SetLoosen(uint32_t percent);
@@ -126,12 +126,12 @@ void SetEngineAnswerWhereUndecided(bool on);
 // VARIANT: motion/neighbour-motion
 // On by default. Frame::total only: a place the pictures could not decide (it follows the screen's or its region's
 // motion, or measured as moving with it) borrows the motion its neighbourhood measured on a wider two-scale check,
-// as far as the engine's own vector there supports it (core/neighbour_motion.hpp, Astra's formula of 2026-12-10).
+// as far as the engine's own vector there supports it.
 // Off: the total field is measure's alone. For the replay's and the GPU fixtures' with/without comparison; no
 // setting reaches it. Read at each Record.
 void SetNeighbourMotion(bool on);
 // VARIANT: motion/neighbour-two-grid
-// Off by default: about +0.6 to 0.9 ms on an RTX 5070 Ti at 3440 x 1440 (with motion/neighbour-motion). Astra's revised maths (2026-12-10 22:31 PT): anchors also every 8 px,
+// Off by default: about +0.6 to 0.9 ms on an RTX 5070 Ti at 3440 x 1440 (with motion/neighbour-motion). The team revised maths (2026-12-10 22:31 PT): anchors also every 8 px,
 // whose answer competes with the 16-pixel one on two patch sizes; the four surrounding anchors' own motion
 // competes after that; all of it only as far as the place shows evidence of moving (core/neighbour_motion.hpp TwoGrid).
 // Off: the single 16-pixel grid. WWII 184940: 4.08 % -> 3.87 % over 1 px. For the replay's with/without comparison; no setting reaches it. Read at each Record.
@@ -139,13 +139,13 @@ void SetNeighbourTwoGrid(bool on);
 // VARIANT: motion/withheld-engine-recovery
 // On by default, with motion/neighbour-motion. A place measure withheld (code 6: nothing it could vouch for) takes the engine's own
 // vector when the two pictures agree with it clearly better than with no motion (16 places, at most 0.75 times the
-// error) and its far end stays 12 px inside the picture (Astra, 2026-12-10, "NVIDIA raw + picture").
+// error) and its far end stays 12 px inside the picture.
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
 // VARIANT: motion/flow-input-prefilter
 // Off by default: with the neighbour motion it did not help on WWII (4.08 % -> 4.11 %, more misses on still scenery),
 // because the neighbour motion then reads the filtered pictures too. The images the motion is measured on (NVIDIA's flow and the picture checks that read them) are a
-// four-sample average half a pixel off the centre at twice the intensity, before the fixed tone curve (Astra's input
+// four-sample average half a pixel off the centre at twice the intensity, before the fixed tone curve (the team input
 // study, 2026-12-10). The player's picture and the raw-grid colour are untouched. Off: today's images byte for byte.
 // For the replay's with/without comparison; no setting reaches it. Read at each Record.
 void SetFlowInputPrefilter(bool on);

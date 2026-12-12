@@ -1,4 +1,4 @@
-// Automatic anisotropic filtering, one rule for DX11 and DX12 (Cort 2026-11-20: "We should have
+// Automatic anisotropic filtering, one rule for DX11 and DX12 (the tester 2026-11-20: "We should have
 // it automatic. If the game has it, we turn it off.").
 //
 // No menu control. [j2] anisotropic_filter is a hidden setting: -1 = automatic (default),

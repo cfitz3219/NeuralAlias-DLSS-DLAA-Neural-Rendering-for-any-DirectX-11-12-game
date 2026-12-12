@@ -1,5 +1,5 @@
 #pragma once
-// J2 automatic route selection (COMMS-Continuation step 2, the team).
+// J2 automatic route selection.
 //
 // Decides, per selected view, WHERE live DLAA is integrated:
 //   Between   - after the frame's last scene-writing command list, as J2's own list
@@ -137,7 +137,7 @@ struct RouteDecision {
 
 class RouteSelector {
 public:
-    static constexpr uint32_t kMatchesToAccept = 3;  // engineering defaults (COMMS-Continuation)
+    static constexpr uint32_t kMatchesToAccept = 3;  // engineering defaults
     static constexpr uint32_t kWindowFrames = 120;
     // A single contradiction is a misplaced FRAME (the trigger's fault, handled by the
     // trigger: the class profile demotes, the boundary matcher relearns next frame), not

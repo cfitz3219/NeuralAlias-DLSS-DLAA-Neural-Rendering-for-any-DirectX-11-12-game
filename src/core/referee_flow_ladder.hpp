@@ -1,7 +1,7 @@
 #pragma once
 // Which optical flow engine measures a game: one decision, made once per game install and remembered.
 //
-// Cort, 2026-12-10 2:39 PM PT: "First, what GPU does the user use? Can NVIDIA's flow work on it? ...
+// The tester, 2026-12-10 2:39 PM PT: "First, what GPU does the user use? Can NVIDIA's flow work on it? ...
 // Second, does the game itself operate in a way that NVIDIA's flow can work with? ... When NVIDIA's flow
 // runs does it use extraordinary amounts of compute? If no proceed to next question. If yes, perform
 // trial of AMD's flow, if less compute than NVIDIA's- stay with AMD. If equal (within a reasonable level)
@@ -26,7 +26,7 @@ public:
     enum class Engine : uint8_t { Nvidia, Amd };
     enum class Phase : uint8_t { Watching, AmdTrial, Settled };
     struct Marks {
-        // Cort's WWII run of 2026-12-10 (build 154ab8da): with 0.10 and 1 ms the ladder called 2.35 ms on the
+        // The tester's WWII run of 2026-12-10 (build 154ab8da): with 0.10 and 1 ms the ladder called 2.35 ms on the
         // opening screens extraordinary and settled AMD, which then cost 2.1 to 4.1 ms at a level. A fifth of
         // the frame and two milliseconds: an ordinary engine cost at 60 to 80 fps is not extraordinary.
         double cost_share = 0.20;   // NVIDIA's cost is extraordinary above this share of the frame ...

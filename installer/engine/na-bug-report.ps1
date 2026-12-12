@@ -1,4 +1,4 @@
-# Report a Bug: sends the player's words with the last day's NeuralAlias logs (design: construction/docs/INSTALLER-BUILD-PLAN.md section 10).
+# Report a Bug: sends the player's words with the last day's NeuralAlias logs.
 # Delivery: an email-sending service (Resend) with a send-only key. mail.dat beside the installer holds the
 # owner's address and that key; it is never in this repository. The owner's mail password is never used.
 param(

@@ -2,7 +2,7 @@
 // The Referee asks "who painted this?" (2026-12-11).
 //
 // Why: the coverage trial (core/referee_coverage.hpp) moves classes of draws the host already knows were left
-// off the jitter. In Cort's WWII run of 89ec96a its measure stayed at 2-3 % of edges not following the jitter
+// off the jitter. In the tester's WWII run of 89ec96a its measure stayed at 2-3 % of edges not following the jitter
 // (limit 0.6 %) with "no class of draws left off the jitter waiting for a trial": the content that ignores the
 // jitter (the distant scenery; its depth follows the jitter, its colour does not) is painted by something
 // outside every class the host counts. The Referee could see the fault and had no way to ask where it comes

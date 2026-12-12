@@ -311,7 +311,7 @@ bool ListInRenderPass(ID3D12CommandList* list);
 // Texture LOD bias for the game's mip-mapped surface samplers (sampler descriptors and
 // root-signature static samplers); 0 = off. For J2 DLAA with jitter (temporal
 // reconstruction needs sharper per-frame texture samples).
-// Live sampler variants (Cort 2026-11-05: no restarts, and the saved choice must work from
+// Live sampler variants (the tester 2026-11-05: no restarts, and the saved choice must work from
 // the first frame): with live switching on, the game's own root signatures and pipelines
 // stay exactly as the game made them, and twins with the chosen mip bias and anisotropic
 // filtering are bound instead. Twins for the saved choice are built when the game creates

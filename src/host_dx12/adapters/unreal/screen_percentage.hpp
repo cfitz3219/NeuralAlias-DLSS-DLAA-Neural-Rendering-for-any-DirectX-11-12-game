@@ -49,7 +49,7 @@ void CancelScreenPercentage();
 bool HandBackScreenPercentage();
 
 // Expected Unreal render extent for an output extent and percentage (the
-// engine rounds up: 3440 * 58% = 1995.2 -> 1996, matching Cort's log).
+// engine rounds up: 3440 * 58% = 1995.2 -> 1996, matching the tester's log).
 uint32_t ExpectedExtent(uint32_t out, float percent);
 
 } // namespace na::unreal

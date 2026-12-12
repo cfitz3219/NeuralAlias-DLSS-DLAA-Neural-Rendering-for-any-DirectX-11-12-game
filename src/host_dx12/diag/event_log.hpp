@@ -1,5 +1,5 @@
 #pragma once
-// Event log (Cort 2026-11-06: the log must gather all data we may need). Transitions that
+// Event log. Transitions that
 // the 5 s status samples cannot time (DLSS delivered/not, route, HUD method, mip/AF, setting
 // changes and who made them, device removal) are queued here from any thread with the
 // present frame number and a millisecond timestamp, and drained into the status log by the

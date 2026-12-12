@@ -69,7 +69,7 @@ UINT LatencyFloor(IDXGISwapChain* sc);
 void SetEnabled(bool enabled);
 bool Enabled();
 
-// P4-4 render-small ("native present", plan COMMS 4e30a94/f0de8b4). With a scale below 1
+// P4-4 render-small. With a scale below 1
 // the game's proxies are render size (round(real * scale)) while the real chain stays at
 // the window's size, and every finished render-size picture goes through `upscale` into the
 // native slot texture before the menu, Frame Generation and presentation see it. The scale

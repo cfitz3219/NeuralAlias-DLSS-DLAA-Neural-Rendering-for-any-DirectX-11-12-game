@@ -1,4 +1,4 @@
-// Phase-1 frame capture for the NR design (docs/NR-INSERTION-DESIGN.md).
+// Phase-1 frame capture for the NR design.
 //
 // Records, for N consecutive frames, the DLSS inputs/output as seen at the
 // evaluate call (copied on the GAME's command list, transitioning around the

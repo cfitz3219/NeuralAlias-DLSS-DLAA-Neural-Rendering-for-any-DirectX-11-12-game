@@ -16,7 +16,7 @@
 // the frame's motion is measured on the pictures alone (the no-camera path), which needs no camera to be
 // right. A new scene gives the camera a new hearing, a limited number of times.
 //
-// Our own experiments are not evidence (2026-12-10, Cort's WWII runs 28752 and 45236): the camera agreed with
+// Our own experiments are not evidence: the camera agreed with
 // the pictures on 98% and 99.7% of pairs until one of the Referee's own trials changed the picture (a
 // full-screen raster trial; a trial on another target); about two seconds later 12 of 16 pairs spoke against
 // it and it was dropped for the rest of the session, although the trial itself was taken back. Now a pair
@@ -28,7 +28,7 @@
 // with the scenes' hearings. A camera the pictures really contradict is still dropped (see below for how long that takes).
 // VARIANT: camera/own-trials-not-evidence
 //
-// A disagreement that lasts in time, and a dropped camera that is kept scoring (2026-12-11, Cort's WWII run of
+// A disagreement that lasts in time, and a dropped camera that is kept scoring (2026-12-11, the tester's WWII run of
 // efa62198, pid 35836): the camera agreed on 858 speaking pairs, then 12 pairs against in 0.19 s with no trial live
 // dropped it for the whole session, and every frame after it was measured without it. The old rule counted
 // PAIRS (12 of the newest 16), so a fifth of a second at 60 fps was enough, and only a new scene could bring the

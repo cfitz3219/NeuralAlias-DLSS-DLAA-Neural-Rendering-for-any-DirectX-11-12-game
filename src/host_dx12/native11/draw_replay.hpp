@@ -1,4 +1,4 @@
-// Draw replay on the native DX11 route (Cort 2026-11-20: "make replay available on DX11. It should be
+// Draw replay on the native DX11 route (the tester 2026-11-20: "make replay available on DX11. It should be
 // almost identically implemented"). The DX12 producer (observe/producers.cpp, "Draw replay") replays
 // every qualifying scene draw with a stream-output twin of its pipeline; this is the same producer
 // for the game's own D3D11 device:

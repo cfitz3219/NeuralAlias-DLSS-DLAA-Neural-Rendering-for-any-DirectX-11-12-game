@@ -1,4 +1,4 @@
-// Draw-replay motion (Cort 2026-11-06, SE5 sweatshirt smear). The observe layer replays every
+// Draw-replay motion. The observe layer replays every
 // qualifying scene draw with stream output (producers.cpp, "Draw replay"), so each frame holds the
 // clip position of every vertex the game drew. Here each draw is matched to its twin of the frame
 // before (same pipeline, vertex shader, counts; same vertex buffers when they can tell identical

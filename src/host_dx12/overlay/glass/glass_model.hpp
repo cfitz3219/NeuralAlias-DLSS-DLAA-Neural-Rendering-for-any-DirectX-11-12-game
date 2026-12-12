@@ -1,6 +1,6 @@
 // The glass Home menu's view of the program: plain values in, plain requests out.
 // Nothing here knows about Direct3D, Windows or RmlUi, so the same menu document runs in the
-// game (glass_menu.cpp) and in the off-screen design harness (construction/tools/glass-preview).
+// game (glass_menu.cpp) and in the off-screen design harness.
 #pragma once
 
 #include <string>
@@ -23,7 +23,7 @@ inline const char* StatusLabel(PictureStatus status)
     switch (status) {
     case PictureStatus::Preparing: return "Preparing";
     case PictureStatus::Upscaled: return "Upscaled";
-    case PictureStatus::UpscaledShaders: return "Upscaled"; // one word for both methods (Cort 2026-12-09): the menu never names the method
+    case PictureStatus::UpscaledShaders: return "Upscaled"; // one word for both methods: the menu never names the method
     case PictureStatus::FailedToStart: return "Failed to start";
     case PictureStatus::Quiet: return "";
     }
@@ -74,7 +74,7 @@ struct Snapshot {
     bool nr_can = false;        // it can be switched on now
     bool nr_on = false;
     int nr_model = 0;           // 0 Fast (NVIDIA's newer model), 1 Quality (its original model)
-    // The upscaler family under More: "DLSS | FSR 3.1" (Cort 2026-12-02). Changing it ducks every menu
+    // The upscaler family under More: "DLSS | FSR 3.1". Changing it ducks every menu
     // under the screen's edge; the strip slides back with the other family's controls.
     bool upscaler_offered = false; // the control exists on this route (where NeuralAlias adds the upscaler itself)
     int upscaler = 0;              // the family in use: 0 DLSS, 1 FSR 3.1 (na::upscaler::Family)
@@ -82,14 +82,14 @@ struct Snapshot {
     bool fsr_offered = false;      // false: greyed out, FSR 3.1 was not installed
     int nr_style = 0;           // 0-based; shown as 1, 2, 3 ...
     int nr_style_count = 1;     // how many styles NVIDIA's file offers (the row shows from 2 up)
-    int nr_strength = 100;      // 0..100: the ONE strength control; everything Neural Rendering does follows it (Cort, 2026-12-01)
+    int nr_strength = 100;      // 0..100: the ONE strength control; everything Neural Rendering does follows it
     bool nr_hdr = false;        // the shown picture is HDR: only then does the HDR brightness reference apply
     int nr_paper_white = 200;   // nits, 80..1000 (HDR pictures only; greyed out on SDR)
     // LOD Bias as the TOTAL on the game's textures (what the game brings plus what NeuralAlias adds).
     int lod_x100 = 100;         // its size in hundredths: 158 is shown as -1.58
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
     std::string lod_word;       // "Applied", "Preparing" or empty
-    // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game (Cort 2026-12-06).
+    // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
     bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
     int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
     std::string reflex_note;     // what times it in this game, or the measured delay

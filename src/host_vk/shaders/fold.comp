@@ -1,7 +1,6 @@
 // The shaders method for Quality / Performance on Vulkan (core/fold_shading.hpp, DX: fold/fold_pass):
 // the game's scene draws were shaded once per block of pixels; one pixel of every block (the last)
 // is kept from the scene's colour and depth, which gives DLSS a smaller picture.
-// Regenerate the header: construction/scripts/gen-vk-shaders.sh
 #version 450
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 

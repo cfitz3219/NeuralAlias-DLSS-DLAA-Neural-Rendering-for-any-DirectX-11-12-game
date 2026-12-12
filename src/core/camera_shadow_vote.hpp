@@ -1,11 +1,11 @@
 #pragma once
 // What was moving when the Referee voted on a found camera, and the vote on a camera it has dropped
-// (2026-12-11, Cort: "The Referee keeps scoring a dropped camera and takes it back once it agrees again").
+//.
 //
 // While a camera has its trust, each pair is measured AGAINST it and says how much the pictures had to
 // correct it (core/referee_camera_trust.hpp). Once it is dropped the frame is measured on the pictures
 // alone and nothing was asked of the camera any more: a camera that was wrong for a fifth of a second
-// (Cort's WWII run of efa62198, pid 35836: 858 pairs agreed, then 12 against in 0.19 s with no trial
+// (the tester's WWII run of efa62198, pid 35836: 858 pairs agreed, then 12 against in 0.19 s with no trial
 // live) stayed dropped for the whole session, and every frame after it had to do without it.
 //
 // Nothing new is measured for this. The no-camera path already fits one whole-picture movement to the

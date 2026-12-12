@@ -103,7 +103,7 @@ constexpr bool SceneOverlayTakesJitter(const SceneOverlay& o)
 }
 // VARIANT: jitter/ramp-after-restart (default, [j2] restart_ramp frames) | jitter/full-after-restart (0)
 // After DLSS's history restarts, its first frames show the jittered input almost as it is: the wobble of the
-// jitter itself, "like jitter viewed straight on" (Cort, Hearts of Iron IV 2026-11-27, 104 restarts in a run, 25 in
+// jitter itself, "like jitter viewed straight on" (the tester, Hearts of Iron IV 2026-11-27, 104 restarts in a run, 25 in
 // two minutes). The frames after a restart therefore start with no offset and take the jitter back in steps:
 // frame k after the restart (k = 1 the first frame accumulated on the new history) gets k / ramp of the sample.
 // The restart frame itself was already drawn with its sample.

@@ -821,7 +821,7 @@ NgxResult EvaluateFeatureImpl(CoreSlot& s, void* cmd_list, const void* handle, c
             in.mv_scale_x = ep.mv_scale_x;
             in.mv_scale_y = ep.mv_scale_y;
             in.reset = ep.reset == 0xFFFFFFFFu ? 0 : ep.reset;
-            // the team audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
+            // The team audit #4.3: depth inversion from the DLSS create flags (1<<3), as for FG.
             uint32_t nflags = ep.create_flags;
             if (nflags == 0xFFFFFFFFu) {
                 std::lock_guard<std::mutex> lock(g_confirm_m);
@@ -1963,7 +1963,7 @@ bool StartModuleWatch(bool sync_loader_hook)
     }
     // Synchronous fast path (Init race): hook LoadLibraryExW so nvngx modules
     // are hooked before the loader call returns to the game. OPT-IN ONLY â€”
-    // correlated with early-startup crashes in TLOU (WORKLOG A12). Failure is
+    // correlated with early-startup crashes in TLOU. Failure is
     // not fatal; the async notification path still covers attachment.
     if (sync_loader_hook) {
         // Prefer kernelbase's function body: kernel32's export forwards there

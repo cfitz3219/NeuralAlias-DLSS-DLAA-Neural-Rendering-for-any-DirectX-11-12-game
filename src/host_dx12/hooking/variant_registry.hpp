@@ -1,5 +1,5 @@
 // A48/A49: implementation-variant registry for COM vtable observation
-// (COLLABORATION.md B-005/B-006 Â§3 as amended; corrections per
+// (the team rules B-005/B-006 Â§3 as amended; corrections per
 // A48-REGISTRY-REVIEW).
 //
 // Problem: a D3D12 command list starts on the runtime's generic vtable and,

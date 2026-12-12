@@ -187,7 +187,7 @@ void DrawPicture()
     // with a reference size (PBZ: 1000x1000) at startup. Used for guidance only.
     const bool game_sets_size = !engine_apply_status().available && valid_size(ngx.last_sr_out_w, ngx.last_sr_out_h) &&
                                 !na::ngx::OptimalQueriedFor(ngx.last_sr_out_w, ngx.last_sr_out_h);
-    // No longer locks the picture mode (Cort's 16:41 run: the game's only
+    // No longer locks the picture mode (the tester's 16:41 run: the game's only
     // queries were 1000x1000, possibly an engine reference size read at
     // startup, so "no display-size query" is not proof the size can't change).
     // Unreal games: live render-resolution control through the engine's own
@@ -815,7 +815,7 @@ void DrawFrameGenerationRow()
 // Which DLSS upscaler the game itself created (status only). Ray Reconstruction cannot
 // be switched on from outside: it replaces the game's ray-tracing denoiser and needs
 // the un-denoised lighting plus albedo / normal / roughness guides that only the game
-// produces. The former on/off switch saved a choice nothing read; removed (Cort).
+// produces. The former on/off switch saved a choice nothing read; removed.
 void DrawDlssInUseRow()
 {
     using namespace na::ui;
@@ -916,7 +916,7 @@ void DrawLiveDlaa()
     using namespace na::ui;
     // Our DLAA injector for games WITHOUT DLSS ([j2] enabled=1 per game). In a game
     // that runs its own DLSS it never starts, and "Not running yet ... 0 frames
-    // improved" only confused (Cort, Phantom Blade Zero): draw nothing there.
+    // improved" only confused: draw nothing there.
     if (!na::j2::Configured()) return;
     const na::j2::Stats st = na::j2::GetStats();
     const bool fsr = na::dlss::UsingFsr316();
@@ -953,9 +953,9 @@ void DrawLiveDlaa()
         // DLSS level, one control on both routes. First choice on every level: the game's own 3D picture drawn
         // small (native DX11 route; the true Quality / Balanced / Performance render sizes), which the Referee
         // watches. When that cannot be had, the Fold (shading in blocks, core/fold_shading.hpp) carries Quality
-        // and Performance, and Balanced stays in the list but cannot be chosen (Cort 2026-11-28). DLAA stays on
+        // and Performance, and Balanced stays in the list but cannot be chosen. DLAA stays on
         // screen until a chosen level has proven itself. Not saved: every launch starts on DLAA.
-        // Two levels only (Cort 2026-12-09: "I want 'balanced' taken out of the menu. Whether world drawn small
+        // Two levels only (the tester 2026-12-09: "I want 'balanced' taken out of the menu. Whether world drawn small
         // or shaders, we'll just have the 2 options").
         const char* kLevels[] = {fsr ? "FSR Native AA" : "DLAA", "Quality", "Performance"};
         constexpr uint32_t storage[]{0, 1, 2}; // the setting's values in the list's order
@@ -966,14 +966,14 @@ void DrawLiveDlaa()
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
         const auto dx12_world = native ? na::scale::AutomaticSceneStats{} : na::scale::GetAutomaticSceneStats();
-        // One word beside the list says which method is on screen (Cort 2026-11-28): "Upscaled" = the game's
+        // One word beside the list says which method is on screen: "Upscaled" = the game's
         // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
         // shading is done in blocks); "Preparing" until one of them is.
         const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
             : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
         // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
-        // (Cort's CK3 session 2026-11-29: MSAA x2 was on, nothing ran for hours, and the levels said "Preparing").
+        //.
         char dlaa_status[200]{};
         bool dlaa_stopped = false; // the same on both routes
         if (on && !na::j2::Paused()) {
@@ -984,7 +984,7 @@ void DrawLiveDlaa()
             }
         }
         const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
-            : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods (Cort 2026-12-09) */;
+            : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods */;
         BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
@@ -1124,7 +1124,7 @@ void DrawLiveDlaa()
     }
     if (!fsr) {
         // DLSS render preset. NGX values: J 10, K 11, L 12, M 13; 0 = NVIDIA's default;
-        // Automatic (Cort 2026-11-04): L for DLAA/Quality, M for Balanced/Performance.
+        // Automatic: L for DLAA/Quality, M for Balanced/Performance.
         static const char* kLivePresets[] = {"Automatic (L / M)", "L (all modes)", "M (all modes)", "K", "J", "NVIDIA default"};
         static const uint32_t kLiveValues[] = {na::j2::kPresetAuto, 12, 13, 11, 10, 0};
         na::settings::Settings& ss = na::settings::Get();
@@ -1181,7 +1181,7 @@ void DrawLiveDlaa()
             ImGui::EndDisabled();
             EndRow();
         }
-        if (!native) {   // Smear test: DLAA variants back to back, 8 captured frames each (Cort 2026-11-06).
+        if (!native) {   // Smear test: DLAA variants back to back, 8 captured frames each.
             const bool running = na::j2::SmearTestRunning();
             BeginRow("Smear test", "About 20 seconds: DLAA runs in 7 variants one after another (normal, no motion, current frame only, no sharpening, DLSS preset L, the game's own motion, normal) and saves 8 frames of each. The picture changes while it runs; keep the view still. Shift + the capture key starts it too.", ButtonWidth("Start smear test"));
             ImGui::BeginDisabled(!on || running || na::capture::j2::Armed());
@@ -1199,7 +1199,7 @@ void DrawLiveDlaa()
             StatusLine(0, cl);
         }
         // Every presented frame for a short burst, DLAA or not, with what J2 did on each: the
-        // only way to see WHICH presents flash (Cort, SE5 2026-11-02). Starts 3 s after the click.
+        // only way to see WHICH presents flash. Starts 3 s after the click.
         const na::capture::Stats pc = na::capture::GetStats();
         constexpr uint32_t kPresentFrames = 40;
         BeginRow(native ? "Capture presented frames" : "Capture every presented frame", native ? "Saves up to 40 presented pictures without blocking the game for GPU readback." : "Saves the picture you saw for the next 40 frames in a row, whether DLAA ran on them or not, with a note of what DLAA did on each. For finding flashing. About 1.6 GB; to LocalAppData\\NeuralAlias\\captures.", ButtonWidth("Capture 40 presents"));
@@ -1238,7 +1238,7 @@ void DrawLiveDlaa()
 }
 
 
-// Cort 2026-11-03: the DLAA enhancements (camera jitter, moving-object motion, texture detail)
+// The tester 2026-11-03: the DLAA enhancements (camera jitter, moving-object motion, texture detail)
 // live on the Enhancements page, the same for every game.
 void DrawLiveDlaaEnhancements()
 {
@@ -1281,7 +1281,7 @@ void DrawLiveDlaaEnhancements()
     {
         const auto ml = na::observe::GetMipLiveStats();
         na::settings::Settings& ss = na::settings::Get();
-        // LOD bias (Cort 2026-11-28): it sets itself for the level in use (DLAA -1.00, Quality -1.58, Balanced
+        // LOD bias: it sets itself for the level in use (DLAA -1.00, Quality -1.58, Balanced
         // -2.00, Performance -2.25, as totals that count what the game already applies). The list shows only
         // the number in use and still lets one be picked; one word beside it says whether it is on screen yet.
         const bool chooses = !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || ss.j2_scale_mode.load() == 0);
@@ -1315,7 +1315,7 @@ void DrawLiveDlaaEnhancements()
         if (!native && !ml.enabled) StatusLine(2, "Live texture adjustments are disabled for this session.");
     }
     {
-        // Anisotropic filtering has no control (Cort 2026-11-20): it is automatic for DX11 and
+        // Anisotropic filtering has no control: it is automatic for DX11 and
         // DX12 (core/anisotropic_auto.hpp), hidden [j2] anisotropic_filter, decisions in the log.
         // Only a driver override that forces filtering over every game is worth a line here.
         const auto drv = na::fg::preset::GetAnisoOverride();
@@ -1326,7 +1326,7 @@ void DrawLiveDlaaEnhancements()
         }
     }
     {
-        // Jitter sequence (Cort 2026-11-05): where inside each pixel DLAA/DLSS samples, frame
+        // Jitter sequence: where inside each pixel DLAA/DLSS samples, frame
         // by frame. Same number of positions either way (16 for DLAA); switches live.
         static const char* kSeq[] = {"Halton (NVIDIA's recommendation)", "R2 (Roberts)"};
         na::settings::Settings& ss = na::settings::Get();
@@ -1343,7 +1343,7 @@ void DrawLiveDlaaEnhancements()
 }
 
 // NVIDIA's development DLSS DLL: its debug views and hotkeys, and one button that records
-// what they show (Cort 2026-11-05: "a section of the overlay where I can use it, and a button
+// what they show (the tester 2026-11-05: "a section of the overlay where I can use it, and a button
 // to record images, data, logs from the debugged view").
 void DrawDlssDebug()
 {
@@ -1551,7 +1551,7 @@ void RegisterLiveDlaaMenu()
     na::menu::Register({"DLSS debug", na::menu::Availability::Available, nullptr, &DrawDlssDebug, na::menu::Page::Details});
     na::menu::Register({"DLAA enhancements", na::menu::Availability::Available, nullptr, &DrawLiveDlaaEnhancements, na::menu::Page::Enhancements});
     // Lighting runs inside live DLAA too, but its row was only registered with
-    // the Route A menu, so a live-DLAA-only game (Sniper Elite 5, Cort 2026-11-05) never showed
+    // the Route A menu, so a live-DLAA-only game never showed
     // it. Register them here unless the Route A menu already did.
     const auto registered = [](void (*draw)()) {
         for (int i = 0; i < na::menu::Count(); ++i)

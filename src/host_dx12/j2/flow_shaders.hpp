@@ -50,7 +50,7 @@ void encode(uint3 id : SV_DispatchThreadID) {
     if (half_block.x > 0 || half_block.y > 0)
         c = 0.25 * (t_color.SampleLevel(s_lin, uv + half_block * float2(-1, -1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, -1), 0).rgb +
                     t_color.SampleLevel(s_lin, uv + half_block * float2(-1, 1), 0).rgb + t_color.SampleLevel(s_lin, uv + half_block * float2(1, 1), 0).rgb);
-    // VARIANT: motion/flow-input-prefilter (bit 16 of has_cost, this pass only). Astra's input study (2026-12-10,
+    // VARIANT: motion/flow-input-prefilter (bit 16 of has_cost, this pass only). The team input study (2026-12-10,
     // combined-wwii-dec10 input_j2.cpp): four bilinear samples half a source pixel off the centre on both
     // diagonals, then twice the intensity before the tone curve. Only the motion images change; the raw-grid
     // colour below and the player's picture do not.
@@ -177,7 +177,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 
 )" R"(
 // ---- Measured total motion, no camera. core/total_motion.hpp is this program on the CPU (the
-// fixtures in construction/tests/cpu/total_motion_test.cpp run on it); the two are kept in step by hand: same
+// fixtures run on it); the two are kept in step by hand: same
 // samples, same order of decisions, same constants. None of the residual gates above are used and
 // the looseness slider does not reach it.
 //  - The block search's whole-pixel vector, zero included, is a hypothesis. Each hypothesis is
@@ -1095,7 +1095,7 @@ void cut_show(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
     }
 }
 )" R"(
-// ---- VARIANT: motion/neighbour-motion (Astra's formula, 2026-12-10). core/neighbour_motion.hpp is these
+// ---- VARIANT: motion/neighbour-motion. core/neighbour_motion.hpp is these
 // programs on the CPU and says why they exist; the two are kept in step by hand: same samples, same order,
 // same constants. In short: a place the pictures could not decide (it follows the screen's or its region's
 // motion, or was measured as moving with the screen) may borrow the motion its NEIGHBOURHOOD measured on a
@@ -1358,7 +1358,7 @@ float2 nb_guarded(float2 s0, float2 base, float2 proposed, bool engine_valid, fl
     }
     return admissible > 0.0 ? base + dir * admissible : base;
 }
-// ---- VARIANT: motion/neighbour-two-grid (Astra's revised maths, 2026-12-10 22:31 PT, combined-wwii-dec10
+// ---- VARIANT: motion/neighbour-two-grid (the team revised maths, 2026-12-10 22:31 PT, combined-wwii-dec10
 // neighbor_math.py and neighbor_support.py). core/neighbour_motion.hpp TwoGrid is the same on the CPU.
 // The reference's patch_score(): 3 x 3 places `scale` pixels apart, each side mean-subtracted, half-warped both ways.
 float nb_patch(float2 s0, float2 v, float scale) {
@@ -1470,7 +1470,7 @@ void nb_apply(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 InterlockedAdd(gs[0], 1u);
             }
         } else if ((nb_grid & 2u) != 0u && why == 6u && (flags & 16u) != 0u) {
-            // VARIANT: motion/withheld-engine-recovery (Astra, 2026-12-10, withheld_cost_ablation.py "NVIDIA raw +
+            // VARIANT: motion/withheld-engine-recovery (the team, 2026-12-10, withheld_cost_ablation.py "NVIDIA raw +
             // picture"): a place measure withheld takes the engine's own vector when the two pictures agree with it
             // clearly better than with no motion at all, and its far end stays 12 px inside the picture. A flat place
             // (no motion leaves an error under kWithheldFlat) cannot confirm anything: it stays withheld.
@@ -1687,7 +1687,7 @@ void cand_pick(uint3 id : SV_DispatchThreadID) {
 }
 // One thread group is one 8x8 block and one thread is one of its pixels, so a block's 64 pixels are
 // compared side by side (the first version walked them one after another in a single thread and
-// cost about 1.2 ms on a busy 1920x1080 pair on the RTX card; the timing, COMMS dc69b00a).
+// cost about 1.2 ms on a busy 1920x1080 pair on the RTX card; the timing).
 // The decisions are flow_candidates.hpp Decide exactly: each pixel writes its own differences, and
 // thread 0 adds them up in the same order (rows, then columns) the CPU reference does.
 //   step 1  per pixel: the block's own vector at whole pixels, and every candidate that may be offered

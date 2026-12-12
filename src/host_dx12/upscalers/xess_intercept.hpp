@@ -1,4 +1,4 @@
-// C7b (MASTER-PLAN Phase 2): XeSS call interception (libxess.dll, D3D12).
+// C7b: XeSS call interception (libxess.dll, D3D12).
 //
 // Hooks the game's libxess.dll exports in the game's process (the DLL file is
 // never touched): context creation, Init (output size, quality, flags), the
@@ -9,7 +9,7 @@
 //     texture, with XeSS skipped for that frame. Anything DLSS cannot do
 //     faithfully (no depth, sub-rectangle inputs, unknown context, DLSS
 //     unavailable) falls back to XeSS for that frame with a reason.
-// Licence note (Cort's decision, 2026-10-24): full replacement is implemented
+// Licence note: full replacement is implemented
 // knowingly despite the XeSS SDK licence's no-alteration clause.
 // XeSS's documented resource states (inputs NON_PIXEL_SHADER_RESOURCE, output
 // UNORDERED_ACCESS) are exactly DLSS's, so no barriers are needed.

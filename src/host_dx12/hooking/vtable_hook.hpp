@@ -12,7 +12,7 @@
 //    pointer is visible; a per-thread detour depth so an observer can tell an
 //    outermost call from a forwarded inner one; OriginalFor() lookup.
 //
-// Threading (A45 restatement, proposed to Route B in COLLABORATION.md B-005;
+// Threading (A45 restatement, proposed to Route B in the team rules B-005;
 // A46 adds the owner/partial-failure rules below):
 //  - Patching is safe against concurrent callers: MinHook suspends the other
 //    threads while writing and relocates instruction pointers that sit inside

@@ -8,7 +8,7 @@
 // effects path, and writes the result back. One program: this module is selected by the same
 // activation owner as the D3D11On12 route, never installed beside it.
 //
-// Ownership: the team fills this (D3D11 hooks, frame model reused from the PR #90 frame_model.hpp /
+// Ownership: The team fills this (D3D11 hooks, frame model reused from the PR #90 frame_model.hpp /
 // camera_pick.hpp, which already cover the ReShade depth rule, colour-drawn-with-depth, camera
 // buffer ranking, the "first read after the last scene draw" point, deferred contexts and indirect
 // draws). The team consumes it (B2) and owns the camera math contract (B3 review).

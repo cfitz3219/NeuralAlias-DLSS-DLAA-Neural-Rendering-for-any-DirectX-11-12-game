@@ -1546,7 +1546,7 @@ void note_descriptor_write(D3D12_CPU_DESCRIPTOR_HANDLE dst, uint32_t kind, IUnkn
         na_object_id rid = 0;
         if ((!resource || idc_get(resource, &rid)) && defer_descriptor_write(dst.ptr, rid, kind, format, first_sub)) return;
     }
-    // the team 7fec1c4: a resource first met through a view (DXGI swap-chain buffers are
+    // The team 7fec1c4: a resource first met through a view (DXGI swap-chain buffers are
     // created by DXGI, never through our creation hooks) is registered BEFORE the
     // descriptor metadata is published, outside the registry lock. Otherwise the view
     // keeps NA_UNKNOWN_U64 forever and the presenting draw's target is invisible.
@@ -2182,7 +2182,7 @@ void STDMETHODCALLTYPE D_CreateDepthStencilView(ID3D12Device* dev, ID3D12Resourc
 // use mips (linear / anisotropic mip filtering, MaxLOD > 0); never to
 // comparison (shadow) samplers or point-mip lookups. 0 = off.
 std::atomic<float> g_mip_bias{0.0f};
-// Live sampler variants (Cort 2026-11-03: compare without restarting; 2026-11-05: no
+// Live sampler variants (the tester 2026-11-03: compare without restarting; 2026-11-05: no
 // restarts at all, and the saved choice must work from the first frame). The game's static
 // samplers are baked into its root signatures and pipelines at load. Saved effects are only
 // activated once renderer recovery is known (971a7b3), which is AFTER the game builds them,
@@ -2191,9 +2191,9 @@ std::atomic<float> g_mip_bias{0.0f};
 // latched at their Reset. The saved choice (and the DLSS modes' automatic levels) get twins
 // at creation; any other choice is built by a background worker from copies of the creation
 // descriptions and goes live, for all lists at once, when complete.
-// Render-small's DLSS modes (Cort, 2026-11-03): Quality -1.585 (NVIDIA's -1 + log2(1/1.5)),
-// Balanced -2, Performance -2.25 (Cort 2026-11-04; was -2.5).
-// Level 6 (+4) is the menu's visible check (Cort 2026-11-06: "0 and -1 look the same"): if the
+// Render-small's DLSS modes: Quality -1.585 (NVIDIA's -1 + log2(1/1.5)),
+// Balanced -2, Performance -2.25.
+// Level 6 (+4) is the menu's visible check: if the
 // surfaces do not turn obviously blurry at +4, the samplers we change are not the ones the
 // game's materials use, whatever the counters say. Never saved.
 constexpr int kMipCount = 7;
@@ -2203,7 +2203,7 @@ static_assert(kMipCount <= 7, "Obj::Twins holds 7 levels");
 // 1 automatic (world samplers below 8x -> 16x), 2 forced 16x; 3 is unused. Levels for readouts.
 constexpr uint32_t kAfLevels[4] = {0, 16, 16, 0};
 std::atomic<uint32_t> g_mip_level_mask{0x7u}; // levels built at creation (bit i = kMipLevels[i])
-// Background warm-up (Cort 2026-11-06: "mip does nothing"; a choice not built at load took
+// Background warm-up (the tester 2026-11-06: "mip does nothing"; a choice not built at load took
 // 25-30 s, so a quick A/B never switched). After the chosen level is live, the worker builds the
 // menu's levels (0, -0.5, -1) and the DLSS modes' automatic levels at the in-use filtering, one
 // at a time at below-normal priority, so a later switch is immediate. [j2] mip_prewarm=0 = off.
@@ -2226,7 +2226,7 @@ std::atomic<uint64_t> g_var_aniso_changed[kMipCount * 4]; // AF changes only, no
 std::atomic<bool> g_mip_switched{false};   // a variant other than the game's has been in use (enables lookups)
 std::atomic<bool> g_mip_live_enabled{false}; // twins are built only when J2 enables live switching
 std::atomic<uint64_t> g_mip_twin_rs{0}, g_mip_twin_pso{0}, g_mip_untwinned{0}, g_mip_fallbacks{0}, g_mip_twin_fail{0};
-// Draw-time proof (Cort 2026-11-05: "x16 shows no difference"): binds that really went to the
+// Draw-time proof: binds that really went to the
 // driver as twins vs kept the game's object, summed once per recording at its next Reset.
 std::atomic<uint64_t> g_mip_bound_pso_twin{0}, g_mip_bound_pso_game{0}, g_mip_bound_rs_twin{0}, g_mip_bound_rs_game{0};
 int var_level(uint32_t v) { return static_cast<int>(v & 15u) < kMipCount ? static_cast<int>(v & 15u) : 0; }
@@ -2308,7 +2308,7 @@ bool sampler_wants_bias(const SD& d)
     const bool surface = aniso || (linear_min && (tiles(d.AddressU) || tiles(d.AddressV)));
     return surface && d.MaxLOD > 0.0f;
 }
-// Anisotropic filtering: one rule for DX11 and DX12, core/anisotropic_auto.hpp (Cort 2026-11-20).
+// Anisotropic filtering: one rule for DX11 and DX12, core/anisotropic_auto.hpp.
 // World samplers only: not comparison / min-max, not point, mips, WRAP/MIRROR on U or V.
 template <typename SD>
 na::af::Facts af_facts(const SD& d)
@@ -2353,7 +2353,7 @@ bool apply_aniso(SD& d)
     }
     return true;
 }
-// Cort's total-bias rule: DLAA automatically targets exactly -1, including the
+// The tester's total-bias rule: DLAA automatically targets exactly -1, including the
 // native value. Native -1 needs no change; native 0 -> -1, native -0.5 -> -1,
 // native -1.5 -> -1. Zero is the temporary comparison with the original sampler.
 float biased(float native, float target)
@@ -2393,7 +2393,7 @@ void note_native(float b,uint32_t anisotropy,bool bias_eligible)
     ++g_native_surface;if(anisotropy>=16)++g_native_af16;
 }
 
-// The game's own sampler table (event log, Cort 2026-11-06): every distinct sampler the game
+// The game's own sampler table: every distinct sampler the game
 // creates (heap, heap v2, static in a root signature) with how many times, so a log answers
 // "are the materials already 16x / already biased?" without a capture.
 struct SamplerRow { uint32_t kind, filter, aniso, u, v, w, cmp; float bias, min_lod, max_lod; uint64_t count; };
@@ -2467,7 +2467,7 @@ void STDMETHODCALLTYPE D_CreateSampler(ID3D12Device* dev, const D3D12_SAMPLER_DE
 #if defined(__ID3D12Device11_INTERFACE_DEFINED__)
 // ID3D12Device11::CreateSampler2 (Agility SDK games): the same sampler as CreateSampler with
 // integer border colours / flags. It was never hooked, so a game that creates its material
-// samplers this way got neither the mip bias nor anisotropic filtering (Cort 2026-11-05:
+// samplers this way got neither the mip bias nor anisotropic filtering (the tester 2026-11-05:
 // "x16 shows no difference", raised=0). Same rules as D_CreateSampler.
 void STDMETHODCALLTYPE D_CreateSampler2(ID3D12Device11* dev, const D3D12_SAMPLER_DESC2* d, D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
@@ -6063,7 +6063,7 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both.
         // The draws that take the scene's sample are the draws shaded coarse: one rule for both. (Build
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
-        // draws a frame, changed no frame rate, and Cort's picture broke. Removed.)
+        // draws a frame, changed no frame rate, and the tester's picture broke. Removed.)
         if (coarse_ever) coarse_decide(*ls, want ? coarse_rate : 0, coarse_set);
         if (want && !(ls->raster_viewports_known && ls->raster_viewport_count)) { g_vpj_unknown.fetch_add(1, std::memory_order_relaxed); want = false; }
         if (overlay && !want) { g_vpj_left_total.fetch_add(1, std::memory_order_relaxed); g_vpj_left_after_handover.fetch_add(1, std::memory_order_relaxed); }
@@ -6131,7 +6131,7 @@ uint64_t rp_mix(uint64_t h, uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h <<
 // (skinned characters too), the data a game with DLSS built in hands NVIDIA. Generic: no game data.
 // Slot layout: kRpCounters filled-size counters (16 bytes each), then float4 positions.
 constexpr uint32_t kRpSlots = 3, kRpCounters = 8192, kRpBlock = 256; // counters zeroed per list, a block at a time
-// the team (COMMS 0860a3b): a writer list that is closed but not reset can execute
+// The team: a writer list that is closed but not reset can execute
 // again and rewrite a reused slot's positions (any range, not only its own
 // stamp). A slot is reused only once every writer list is reset (Retired) AND
 // done on the GPU. SE5 keeps lists for several frames, so slots are added on
@@ -8672,7 +8672,7 @@ void RefreshReadFilter()
     GetLiveSelection(&d2, &c2);
     if (c2 != g_hot_color) return; // the colour moved during the scan: the next Present starts over
     {
-        // the team (2026-11-09): the pending check and the ready publication must be one step under
+        // The team (2026-11-09): the pending check and the ready publication must be one step under
         // g_hot_pending_m. mark_hot_candidate adds its id and stores ready=false under that mutex, so
         // a copy seen between an unlocked check and the store would have its false overwritten by our
         // true while its id and bits are absent (a false "no read" skip).
@@ -9539,7 +9539,7 @@ struct FillItem {
 };
 // One pass for variant (level, af). Returns how many objects lacked it, or SIZE_MAX when
 // the choice changed meanwhile (the caller starts over with the new one).
-// Background pool for pipeline compiles (Cort 2026-11-06: use the Taskflow workers). Set by the
+// Background pool for pipeline compiles. Set by the
 // host after it starts na::background; unset (tests, early boot) = everything on this thread.
 std::atomic<BackgroundSubmit> g_bg_submit{nullptr};
 void publish_variant(const FillItem& it, int af, std::shared_ptr<Obj::Twins> built)
@@ -10223,7 +10223,7 @@ bool ListNativeOperation(ID3D12GraphicsCommandList* list, bool compute, NativeOp
     out = std::move(next); return true;
 }
 // Read-only: 2D textures whose recorded creation has one of `formats` and exactly w x h
-// (the team 2026-11-06, Cort's OK: J2 captures a game velocity candidate). One bucket of the
+//. One bucket of the
 // (w, h) index under the shared lock, so it is cheap enough for every DLAA evaluation.
 uint32_t FindTextures(const uint32_t* formats, uint32_t format_count, uint32_t w, uint32_t h, na_object_id* out, uint32_t max)
 {

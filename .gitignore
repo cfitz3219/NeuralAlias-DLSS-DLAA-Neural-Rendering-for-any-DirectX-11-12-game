@@ -8,7 +8,7 @@
 *.dll
 *.exp
 
-# Machine-specific / private (team rules)
+# Machine-specific / private
 /local/
 captures/
 *.raw
@@ -22,7 +22,7 @@ pclstats.h
 nvngx*.dll
 *.lib
 
-# Agent worktrees
+# Worktrees
 /.worktrees/
 
 # Editors

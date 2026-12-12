@@ -82,7 +82,7 @@ bool Jitter();
 // targets; DLSS reads that corner and writes the full picture back at the DLAA point.
 // Viewports, screen-size constants and every resource stay native. Engages after DLAA
 // has run on 30 frames in a row; disengages on mode 0, a size change or repeated misses.
-// P4-4 render-small (native present, COMMS 4e30a94/f0de8b4): the game renders its WHOLE frame
+// P4-4 render-small: the game renders its WHOLE frame
 // at render size into the presenter's proxies, and the presenter shows it at the window's size.
 // J2 keeps jittering the camera and builds the frame's depth and motion at its usual point,
 // but leaves the scene colour as drawn; DLSS runs at Present on the finished render-size
@@ -102,8 +102,8 @@ void SetHudMaskView(bool on);
 void SetHudMaskEnabled(bool on);
 bool HudMaskEnabled();
 bool HudMaskView();
-// Render-small texture bias per DLSS mode (Cort, 2026-11-03; the menu is greyed out there):
-// Quality (67%) -1.585, Balanced (58%) -2, Performance (50%) -2.25 (Cort 2026-11-04: -2.5 was
+// Render-small texture bias per DLSS mode:
+// Quality (67%) -1.585, Balanced (58%) -2, Performance (50%) -2.25 (the tester 2026-11-04: -2.5 was
 // a little too strong). DLAA (scale 1) uses `dlaa_total`: the menu's Texture mip bias choice,
 // -1 when that is automatic (settings::DlaaMipBias). The reduced modes keep their own totals.
 inline float SmallMipBias(float dlaa_total, float scale)
@@ -111,7 +111,7 @@ inline float SmallMipBias(float dlaa_total, float scale)
     if (!(scale > 0.f && scale < 1.f)) return dlaa_total;
     return scale >= 0.62f ? -1.5849625f : (scale >= 0.54f ? -2.0f : -2.25f);
 }
-// DLSS preset setting "Automatic" (Cort 2026-11-04): L for DLAA and Quality, M for Balanced and
+// DLSS preset setting "Automatic": L for DLAA and Quality, M for Balanced and
 // Performance. Any other setting value is an explicit NGX preset (J 10, K 11, L 12, M 13, 0 =
 // NVIDIA's default) used in every mode.
 constexpr uint32_t kPresetAuto = 255;
@@ -188,7 +188,7 @@ struct NativeBridgeStats {
     // Depth snapshots at scene-list Close (the late-bound and deferred routes need one).
     uint64_t snap_closes=0,snap_depth_unknown=0,snap_format=0,snap_no_slot=0,snap_taken=0;
     char steps[720]{};
-    // the team bafa40a: deliveries confirmed at submission (first frame, current and
+    // The team bafa40a: deliveries confirmed at submission (first frame, current and
     // best consecutive run), producer-order refusals, deliveries whose target was
     // written again later in the same list, and every refusal reason with its count.
     uint64_t delivered=0,first_delivery_frame=0,streak=0,best_streak=0,order_refused=0,later_written=0;
@@ -216,7 +216,7 @@ void SetNativeTraceIntervalForTests(uint32_t presents, bool inspect_lighting = f
 bool StartVerifiedLightingArmForTests();
 // Quality stability gate: consecutive deliverable frames before DLSS is written (default 30).
 void SetQualityWarmupForTests(uint32_t frames);
-// P4-4 no-slider route (the Layer2, contract agreed on COMMS 2026-11-01): an optional
+// P4-4 no-slider route: an optional
 // immutable logical -> physical snapshot. Discovery, the camera and every identity stay on the
 // LOGICAL scene colour/depth ids; J2 evaluates the provider's PHYSICAL (reduced) companions and
 // writes the full-size output. The provider's resources are private host-owned textures, not
@@ -317,7 +317,7 @@ struct Stats {
     // block bound was reached.
     uint64_t camera_contested = 0, camera_alternatives = 0, jitter_slot_other_camera = 0;
     uint64_t camera_lost_unread = 0, camera_lost_no_vp = 0, camera_lost_no_inverse = 0, camera_lost_capped = 0;
-    // SE5 2026-11-02 (Cort: the camera fix changed nothing): per PRESENT, why the frame ended
+    // SE5 2026-11-02: per PRESENT, why the frame ended
     // without DLAA, and why a DLAA frame ran without J1's jitter. Counted once per present.
     uint64_t miss_no_camera = 0, miss_no_state = 0, miss_no_candidate = 0, miss_other = 0;
     uint64_t unjit_no_sample = 0;    // no jitter sample was started in any earlier batch
@@ -395,7 +395,7 @@ struct Stats {
                                    kRejCandidate, kRejDestination, kRejPipeline, kRejPending, kRejCount };
     uint64_t inline_rejects[kRejCount] = {};
     uint32_t inline_frame_rejects = 0; // rejections in the last closed frame
-    // Placement profile (role classes; construction/docs/PLACEMENT-DESIGN-RESPONSE.md, the revision).
+    // Placement profile.
     uint32_t profile_accepted = 0, profile_rejected = 0, profile_ambiguous = 0, profile_entries = 0;
     uint64_t profile_forgotten = 0; // learned patterns dropped because the table was full (0 in a healthy run)
     uint64_t class_matched = 0, class_pair_matched = 0, legacy_matched = 0; // inline recordings by trigger
@@ -426,7 +426,7 @@ struct Stats {
     uint32_t entry_shapes=0; // delivered frame shapes remembered (max 8)
     uint64_t entry_shapes_retired=0; // remembered endings disproved by subsequent scene writes
     uint32_t entry_keys=0;
-    // SE5 2026-11-02 (Cort: flicker only while panning): every frame whose DLAA ran and was then
+    // SE5 2026-11-02: every frame whose DLAA ran and was then
     // followed by more scene drawing, newest first: what placed it and what drew after it.
     uint64_t late_frames = 0;
     char late_detail[900] = {};
@@ -480,7 +480,7 @@ struct Stats {
     bool jitter_unseen = false;
     uint32_t depth_clears_last = 0;
     char small_present_why[96] = {};
-    // Size observation independent of evaluation (COMMS 4bd474c I1.1): the selected scene colour's
+    // Size observation independent of evaluation: the selected scene colour's
     // size whenever a submitted list wrote it, and the frame it was written in (frame = current).
     uint32_t seen_scene_w = 0, seen_scene_h = 0;
     uint64_t seen_scene_frame = 0, frame_now = 0;

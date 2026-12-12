@@ -1,4 +1,4 @@
-// Read-only size-query probe (COMMS 4bd474c I1.5, approved by the team in her 7f02ef4 review, point 7).
+// Read-only size-query probe.
 // Counts the Windows/DXGI calls a game can use to learn a size: window, client, monitor,
 // display modes, screen metrics, DXGI output desc / mode lists. Every call returns the
 // real value unchanged; the probe only records which call, which caller (module + RVA,

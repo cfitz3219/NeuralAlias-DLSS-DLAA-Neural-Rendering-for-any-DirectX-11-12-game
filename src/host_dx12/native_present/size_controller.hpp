@@ -1,4 +1,4 @@
-// Render-small changeover controller (COMMS 4bd474c I1.2/I1.3, the approval a066d76).
+// Render-small changeover controller.
 // Pure state, no Windows calls: the caller (overlay, presenter, J2) feeds events and carries out
 // the returned action through size_spoof / presenter. One pending change at a time:
 //

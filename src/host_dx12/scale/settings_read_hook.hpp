@@ -1,5 +1,5 @@
 // P4-4 (slider route): set the game's render scale as it reads its own settings file
-// (Cort, 2026-11-01: "set it to Quality and it just works"; the user's slider is the exception).
+//.
 //
 // Hooks CreateFileW / CreateFileA / ReadFile / WriteFile in KernelBase. For a small text
 // settings file (.ini .cfg .json .xml .txt .yaml .yml .conf .config, at most 1 MB) opened for
@@ -22,7 +22,7 @@
 //
 // Off until Configure(fraction > 0). Install from a worker thread (never under the loader lock),
 // before the game reads its settings. Every patched file is appended to the log file given to
-// Configure (Cort's rule: test packages save their own results).
+// Configure.
 #pragma once
 #include <cstdint>
 
