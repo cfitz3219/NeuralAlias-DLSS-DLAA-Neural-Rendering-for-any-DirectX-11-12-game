@@ -5575,8 +5575,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const na::fold::Mode shown = g_fold.pass.hand.shown;
         const na::fold::Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         if (shown != na::fold::Mode::Off && asked == shown && g_fold.pass.hand.preparing == na::fold::Mode::Off && g.arbiter_ok && !deferred &&
-            rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0 &&
-            !na::capture::j2::Armed()) {
+            rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = g_fold.pass.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(rw, blk.x) && planes.h == na::fold::Folded(rh, blk.y)) {
@@ -6009,7 +6008,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.camera_source = pending.camera_source; g.def.camera_age = pending.camera_age;
         g.def.selection_version = pending.selection_version;
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
-        g.def.flow_ran = flow_tier.residual != nullptr || flow_tier.fix != nullptr;
+        g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
         g.def.scene_color = g.color_in.Get();
         g.def.flow_jitter_x=pending.compute_flow.frame.jitter[0];g.def.flow_jitter_y=pending.compute_flow.frame.jitter[1];
         g.def.flow_jitter_convention=pending.compute_flow.colour_convention;g.def.flow_jitter_epoch=pending.compute_flow.colour_epoch;
@@ -6379,8 +6378,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     } else if (evaluated && e.reset) {
         na::referee::gpu::NotifyEvaluationReset();
     }
-    // Referee also reads the displayed folded inputs as SRVs in this command list.
-    if (fold_shown != na::fold::Mode::Off) fold_done(l, fold_shown);
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
@@ -6393,15 +6390,18 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated) ++g.stats.dlss_failed;
     else { std::lock_guard<std::mutex> retry_lock(g_latch_retry_m); g_latch_retry.Good(); } // a good stretch forgives an earlier stop
-    if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
     if (capture_armed) {
         // Evidence capture: copied in this same list right after the evaluate, so the GPU
         // order makes them exactly this evaluation's inputs and raw DLSS output.
         na::capture::j2::Planes cp;
-        cp.color = g.color_in.Get(); // the scene as drawn (scene_color below); DLSS got e.color
-        cp.depth = g.depth32.Get();
-        cp.motion = g.motion.Get();
-        cp.output = g.output.Get();
+        cp.color = e.color;
+        cp.depth = e.depth;
+        cp.motion = e.motion;
+        cp.output = e.output;
+        if (e.color != g.color_in.Get())
+            cp.extra[cp.extra_count++] = {"source_color", g.color_in.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        if (e.depth != g.depth32.Get())
+            cp.extra[cp.extra_count++] = {"source_depth", g.depth32.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         {   // last frame's HUD sheet as it stood before the game's first HUD draw (a capture's diagnostic)
             std::lock_guard<std::mutex> sheet_lock(g_hud_sheet.m);
             if (g_hud_sheet.has && g_hud_sheet.copy && g_hud_sheet_id.load(std::memory_order_relaxed))
@@ -6413,7 +6413,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.recording = inl ? na::observe::ListRecording(inl) : 0;
         ci.view_color = color_id;
         ci.view_depth = depth_id;
-        ci.view_id = static_cast<uint32_t>(kViewId);
+        ci.view_id = static_cast<uint32_t>(e.view_id);
         const auto& rd = g.router.Current();
         ci.route = static_cast<uint32_t>(inl ? na::j2::Route::Inline : na::j2::Route::Between);
         ci.route_mode = static_cast<uint32_t>(g.router.Mode());
@@ -6423,15 +6423,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.insertion_signature = inl ? (g.class_fired ? g.fired_class.root : rd.signature) : 0;
         ci.referee_boundary = pending.referee_boundary;
         ci.color_sub = csub;
-        ci.width = w;
-        ci.height = h;
-        ci.color_format = static_cast<uint32_t>(cf);
-        // The saved planes are the full-size ones, so their jitter and motion scale are the full-size
-        // values (in a folded mode DLSS got the folded ones; the "fold" log lines say which).
-        ci.jitter_x = declared.x;
-        ci.jitter_y = declared.y;
-        ci.mv_scale_x = fold_shown != na::fold::Mode::Off ? 1.f : e.mv_scale_x;
-        ci.mv_scale_y = fold_shown != na::fold::Mode::Off ? 1.f : e.mv_scale_y;
+        ci.width = e.render_w;
+        ci.height = e.render_h;
+        ci.color_format = static_cast<uint32_t>(e.color->GetDesc().Format);
+        ci.jitter_x = e.jitter_x;
+        ci.jitter_y = e.jitter_y;
+        ci.mv_scale_x = e.mv_scale_x;
+        ci.mv_scale_y = e.mv_scale_y;
         ci.reset = e.reset ? 1u : 0u;
         ci.camera_cut = cam.camera_cut ? 1u : 0u;
         ci.preset = static_cast<uint32_t>(e.preset);
@@ -6449,7 +6447,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.selection_version = pending.selection_version;
         ci.tracker_restart = tracker_restart ? 1u : 0u; ci.cut_reason = static_cast<uint32_t>(cam.cut_reason);
         ci.depth_reversed = reversed ? 1u : 0u;
-        ci.flow_ran = (flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
+        ci.flow_ran = (flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;
         ci.raster_jitter_x = static_cast<float>(cam.jitter_px_x); ci.raster_jitter_y = static_cast<float>(cam.jitter_px_y);
         ci.flow_jitter_x=pending.compute_flow.frame.jitter[0];ci.flow_jitter_y=pending.compute_flow.frame.jitter[1];
@@ -6529,6 +6527,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             pending.capture = na::capture::j2::RecordEvaluation(l, cp, ci);
         }
     }
+    if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
+    // Release the folded inputs after the evaluator and any capture have finished reading them.
+    if (fold_shown != na::fold::Mode::Off) fold_done(l, fold_shown);
     ID3D12Resource* result = g.output.Get();
     if (evaluated) {
         const int dv = g_debug_view.load(std::memory_order_relaxed);

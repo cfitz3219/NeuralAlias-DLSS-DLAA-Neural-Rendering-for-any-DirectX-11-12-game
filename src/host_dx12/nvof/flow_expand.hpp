@@ -40,7 +40,7 @@ struct ExpandParams {
     ID3D12Resource* depth = nullptr;      // R32_FLOAT raw z/w, full resolution (optional)
     ID3D12Resource* validity_out = nullptr; // R32_FLOAT, full resolution (optional; requires depth)
     float depth_clear = 1.0f;
-    float depth_tolerance = 0.02f;        // |Î” raw depth| accepted as "same surface" (relative to |depth|+0.01)
+    float depth_tolerance = 0.02f;        // |Î” raw depth| accepted as "same surface" (relative to |depth - clear|+0.01)
     float consistency_px = 2.0f;          // max spread among depth-matching neighbours before validity = 0
     bool sky = false;                     // clear depth counts as a surface (looser flow rules)
     // Encoded image pixel q is the raw raster pixel q + this offset. Expand

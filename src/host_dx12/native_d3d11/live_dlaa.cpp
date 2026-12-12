@@ -1018,7 +1018,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     {
         const na::fold::Mode shown = s.fold.hand.shown;
         if (shown != na::fold::Mode::Off && fold_setting == shown && s.fold.hand.preparing == na::fold::Mode::Off && s.fold.Ok() &&
-            !s.companion && !capture::j2::Armed()) {
+            !s.companion) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = s.fold.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(ci.width, blk.x) && planes.h == na::fold::Folded(ci.height, blk.y)) {
@@ -1801,23 +1801,34 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
         capture::j2::Planes planes;
         planes.color = eval.color;
-        planes.depth = shared_depth;
-        planes.motion = slot.motion.Get();
-        planes.output = slot.output.Effects();
+        planes.depth = eval.depth;
+        planes.motion = eval.motion;
+        planes.output = eval.output;
         // Flow saw the original scene, before optional AO/tone mapping. Keep
         // that source available in an armed capture instead of judging flow
         // against a differently shaded image. No extra live readback.
         if (eval.color != slot.color.Effects())
             planes.extra[planes.extra_count++] = {"source_color", slot.color.Effects(), kRead};
+        if (eval.depth != shared_depth)
+            planes.extra[planes.extra_count++] = {"source_depth", shared_depth, kRead};
         capture::j2::Identity id;
         id.present_ordinal = id.inputs_frame = frame.frame;
         id.view_color = c.incarnation;
         id.view_depth = d.incarnation;
-        id.width = ci.width;
-        id.height = ci.height;
-        id.color_format = cf;
+        id.width = eval.render_w;
+        id.height = eval.render_h;
+        id.color_format = static_cast<uint32_t>(eval.color->GetDesc().Format);
         id.jitter_x = eval.jitter_x;
         id.jitter_y = eval.jitter_y;
+        id.mv_scale_x = eval.mv_scale_x;
+        id.mv_scale_y = eval.mv_scale_y;
+        id.view_id = static_cast<uint32_t>(eval.view_id);
+        id.dlss_quality = static_cast<uint32_t>(eval.quality);
+        id.dlss_mv_lowres = !eval.mv_display_res;
+        id.dlss_mv_jittered = eval.mv_jittered;
+        id.dlss_pre_exposure = eval.pre_exposure;
+        id.dlss_exposure_scale = eval.exposure_scale;
+        id.dlss_bias_mask = eval.bias_current_color != nullptr;
         id.raster_jitter_x = in.jitter_current_px[0];
         id.raster_jitter_y = in.jitter_current_px[1];
         id.depth_reversed = frame.reversed_depth;
@@ -1832,7 +1843,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         id.preset = eval.preset;
         id.sharpness = settings::Get().j2_sharpness.load();
         id.dlss_hdr = eval.hdr;
-        id.dlss_auto_exposure = eval.auto_exposure;
+        id.dlss_auto_exposure = eval.auto_exposure && !eval.exposure;
         id.dlss_depth_inverted = frame.reversed_depth;
         id.reset = eval.reset;
         // Measured motion: the capture says there was no camera, and holds no matrices.

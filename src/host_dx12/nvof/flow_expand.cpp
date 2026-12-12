@@ -22,7 +22,7 @@ float2 cell(int2 c, int2 dim) {
 // Raw depth at a block centre (clamped to the frame).
 float cell_depth(int2 c, int2 dim) {
     c = clamp(c, int2(0, 0), dim - 1);
-    int2 p = int2(floor(float2(c * grid + grid / 2) + image_to_raster));
+    int2 p = int2(floor((float2(c) + 0.5) * float(grid) + image_to_raster));
     p = clamp(p,int2(0,0),int2(out_w - 1, out_h - 1));
     return t_depth[p];
 }
@@ -69,14 +69,15 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
     float bw[4] = { (1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y };
     float2 acc = 0; float wsum = 0;
     float2 vmin = 1e9, vmax = -1e9;
-    float tol = depth_tol * (abs(d) + 0.01);
+    // Nearness is independent of whether the depth buffer uses forward or reversed Z.
+    float tol = depth_tol * (abs(d - depth_clear) + 0.01);
     [unroll] for (int i = 0; i < 4; ++i) {
         float cd = cell_depth(cs[i], dim);
         float2 v = cell(cs[i], dim);
         bool same = same_surface(d, cd, tol);
         float w = same ? bw[i] : 0.0;
         acc += v * w; wsum += w;
-        if (same) { vmin = min(vmin, v); vmax = max(vmax, v); }
+        if (w > 0.0) { vmin = min(vmin, v); vmax = max(vmax, v); }
     }
     if (wsum > 0.0) {
         float2 spread = vmax - vmin;
@@ -86,9 +87,16 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
     } else if (sky != 0 && depth_fin(d)) {
         // A thin object whose neighbouring block centres all hit another surface: take the
         // blocks as they are, valid only when they agree with each other.
-        float2 v00 = cell(cs[0], dim), v10 = cell(cs[1], dim), v01 = cell(cs[2], dim), v11 = cell(cs[3], dim);
-        float2 lo = min(min(v00, v10), min(v01, v11)), hi = max(max(v00, v10), max(v01, v11));
-        u_out[id.xy] = lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+        float2 v = 0, lo = 1e9, hi = -1e9;
+        [unroll] for (int j = 0; j < 4; ++j) {
+            if (bw[j] > 0.0) {
+                float2 donor = cell(cs[j], dim);
+                v += bw[j] * donor;
+                lo = min(lo, donor);
+                hi = max(hi, donor);
+            }
+        }
+        u_out[id.xy] = v;
         u_valid[id.xy] = max(hi.x - lo.x, hi.y - lo.y) <= consistency_px ? 1.0 : 0.0;
     } else {
         // No block shares this pixel's surface (or invalid depth): not usable.

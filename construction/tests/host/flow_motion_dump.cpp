@@ -167,6 +167,22 @@ bool One(const std::string& s, const char* key, double* out)
     *out = v;
     return true;
 }
+// Each capture plane can have its own extent. Older evaluation captures described
+// the source in "size"; newer ones describe the planes actually passed to DLSS.
+std::string PlaneInfo(const std::string& meta, const char* name)
+{
+    const std::string value = std::string(1, '"') + name + '"';
+    for (size_t pos = 0; (pos = meta.find("\"name\"", pos)) != std::string::npos;) {
+        pos += 6;
+        const auto colon = meta.find_first_not_of(" \r\n\t", pos);
+        if (colon == std::string::npos || meta[colon] != ':') continue;
+        const auto at = meta.find_first_not_of(" \r\n\t", colon + 1);
+        if (at == std::string::npos || meta.compare(at, value.size(), value) != 0) continue;
+        const auto begin = meta.rfind('{', pos), end = meta.find('}', at);
+        if (begin != std::string::npos && end != std::string::npos) return meta.substr(begin, end - begin + 1);
+    }
+    return {};
+}
 std::string FrameFile(const std::string& folder, uint32_t index, const char* what)
 {
     char name[64];
@@ -378,7 +394,25 @@ int main(int argc, char** argv)
     std::string meta(bytes.begin(), bytes.end());
     float fw = 0, fh = 0, shear_x = 0, shear_y = 0;
     if (!Two(meta, "size", &fw, &fh) || fw < 16 || fh < 16) { Log("FATAL: the metadata gives no size"); return 1; }
-    const uint32_t source_w = static_cast<uint32_t>(fw + 0.5f), source_h = static_cast<uint32_t>(fh + 0.5f);
+    const auto source_plane = PlaneInfo(meta, "source_color");
+    const bool have_source = !source_plane.empty();
+    const bool have_source_depth = !PlaneInfo(meta, "source_depth").empty();
+    double color_format = 10, source_width = fw, source_height = fh;
+    One(meta, "color_format", &color_format);
+    if (have_source) {
+        REQUIRE(One(source_plane, "width", &source_width) && One(source_plane, "height", &source_height) &&
+                One(source_plane, "dxgi_format", &color_format));
+    }
+    const auto depth_plane = PlaneInfo(meta, have_source_depth ? "source_depth" : "depth");
+    if (!depth_plane.empty()) {
+        double dw = 0, dh = 0;
+        REQUIRE(One(depth_plane, "width", &dw) && One(depth_plane, "height", &dh));
+        if (dw != source_width || dh != source_height) {
+            Log("FATAL: recorded source colour and depth cover different grids");
+            return 1;
+        }
+    }
+    const uint32_t source_w = static_cast<uint32_t>(source_width), source_h = static_cast<uint32_t>(source_height);
     const uint32_t w = na::fold::Folded(source_w, input_block.x), h = na::fold::Folded(source_h, input_block.y);
     // The output's size: the flow's own, or with --sample the kept pixels' grid.
     const uint32_t ow = sampled ? na::fold::Folded(w, sample_block.x) : w, oh = sampled ? na::fold::Folded(h, sample_block.y) : h;
@@ -397,14 +431,14 @@ int main(int argc, char** argv)
     ID3D12Device* dev = d.device.Get();
 
     Input color, depth;
-    double color_format = 10;
-    One(meta, "color_format", &color_format);
-    // A game capture replays in every mode (the no-camera modes too: the question there is what the pictures alone give).
-    const bool packed_color = color_format == 26; // a game's scene colour, R11G11B10_FLOAT
-    const bool sdr = color_format == 28;
-    if (game && !sdr && !packed_color && color_format != 10) { Log("FATAL: unsupported capture colour format %g", color_format); return 1; }
-    const auto format = sdr ? DXGI_FORMAT_R8G8B8A8_UNORM : packed_color ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
-    REQUIRE(MakeInput(dev, w, h, format, sdr || packed_color ? 4 : 8, &color));
+    const auto format = static_cast<DXGI_FORMAT>(static_cast<uint32_t>(color_format));
+    const bool rgba16 = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!rgba16 && format != DXGI_FORMAT_R11G11B10_FLOAT && format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+        format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+        Log("FATAL: unsupported source colour format %g", color_format);
+        return 1;
+    }
+    REQUIRE(MakeInput(dev, w, h, format, rgba16 ? 8 : 4, &color));
     REQUIRE(MakeInput(dev, w, h, DXGI_FORMAT_R32_FLOAT, 4, &depth));
     Result motion, prov;
     REQUIRE(MakeResult(dev, ow, oh, DXGI_FORMAT_R32G32_FLOAT, 8, &motion));
@@ -447,12 +481,13 @@ int main(int argc, char** argv)
         float jx = 0, jy = 0;
         // A reduced DLSS input can occupy a different grid from the scene the
         // motion estimator saw. Replay its source and the matching raster sample.
-        const bool have_source = meta.find("\"source_color\"") != std::string::npos;
+        REQUIRE(have_source == !PlaneInfo(meta, "source_color").empty());
+        REQUIRE(have_source_depth == !PlaneInfo(meta, "source_depth").empty());
         if (!Two(meta, "raster_jitter_px", &jx, &jy))
             REQUIRE(Two(meta, "jitter_px", &jx, &jy));
         REQUIRE(ReadBytes(FrameFile(folder, index, have_source ? "source_color.raw" : "color.raw"), &bytes));
         REQUIRE(Fill(l.list.Get(), &color, bytes, source_w, source_h, input_block));
-        REQUIRE(ReadBytes(FrameFile(folder, index, "depth.raw"), &bytes));
+        REQUIRE(ReadBytes(FrameFile(folder, index, have_source_depth ? "source_depth.raw" : "depth.raw"), &bytes));
         REQUIRE(Fill(l.list.Get(), &depth, bytes, source_w, source_h, input_block));
         jx = na::fold::DeclaredJitter(input_block.x, input_block.x - 1, jx);
         jy = na::fold::DeclaredJitter(input_block.y, input_block.y - 1, jy);
@@ -468,7 +503,8 @@ int main(int argc, char** argv)
         last_frame = f.frame;
         f.generation = 1;
         f.source_generation = 1;
-        f.hdr = !sdr;
+        // Captures of 8-bit SDR inputs must use the same transfer function as the live estimator.
+        f.hdr = format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM;
         f.block_x = static_cast<uint8_t>(source_block.x);
         f.block_y = static_cast<uint8_t>(source_block.y);
         f.verify_stillness = steady_background;
