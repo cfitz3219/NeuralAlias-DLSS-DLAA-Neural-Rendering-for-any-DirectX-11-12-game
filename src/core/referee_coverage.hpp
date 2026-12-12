@@ -39,12 +39,16 @@
 
 namespace na::referee {
 
-enum class LeftClass : uint8_t { OtherTarget, OwnViewport, RuleOff, StationarySource, Deferred, Other, FullScreen, Count };
+// 2026-12-11 (core/screen_depth_reader.hpp): two classes for a full-screen pass that reads the scene depth onto a side
+// picture with no depth bound (fog, atmosphere): give it the game's real depth, or move it (not its copy-back) onto the
+// sample. Added at the end so a saved Referee memory keeps its meaning. Tried after every other class, before full_screen.
+enum class LeftClass : uint8_t { OtherTarget, OwnViewport, RuleOff, StationarySource, Deferred, Other, FullScreen,
+                                 DepthReaderRealDepth, DepthReaderOnSample, Count };
 constexpr unsigned kLeftClasses = unsigned(LeftClass::Count);
 inline const char* LeftClassName(unsigned c)
 {
     constexpr const char* names[kLeftClasses] = {"other_target", "own_viewport", "rule_off", "stationary_source", "deferred",
-                                                 "other", "full_screen"};
+                                                 "other", "full_screen", "depth_reader_real_depth", "depth_reader_on_sample"};
     return c < kLeftClasses ? names[c] : "none";
 }
 
@@ -174,6 +178,8 @@ public:
     int LastClass() const { return last_class_; }
     bool LastKept() const { return last_kept_; }
     uint64_t Decisions() const { return decisions_; }
+    // Times the share stayed high with no class left to try: the fault lies outside every class the host counts.
+    uint64_t Unexplained() const { return unexplained_; }
 
     // One Referee window. Returns true when the phase or the moved classes changed (the caller logs and publishes).
     bool Observe(const CoverageWindow& w, uint64_t now_ms, TrialPermission permit = {})
@@ -228,6 +234,7 @@ public:
                               "jitter is waiting for a trial (all tried, put back for now, or none left this window)",
                               base * 100.f, kThreshold * 100.f);
                 why_ = why_buf_;
+                ++unexplained_; // the host is asked who painted the pixels (core/referee_painter.hpp)
                 high_ = 0; high_sum_ = 0; black_ev_sum_ = black_cells_sum_ = black_fl_sum_ = 0; kicked_ = false;
                 const bool changed = !said_none_;
                 said_none_ = true;
@@ -333,20 +340,29 @@ private:
         trial_ = -1;
         phase_ = Phase::Watch;
     }
+    // Classes tried only once every ordinary class has had its turn, in this order: a depth-reading screen pass
+    // with the game's real depth (changes no position), then moved onto the sample, then full-screen passes.
+    static bool Late(unsigned c)
+    {
+        return c == unsigned(LeftClass::FullScreen) || c == unsigned(LeftClass::DepthReaderRealDepth) ||
+               c == unsigned(LeftClass::DepthReaderOnSample);
+    }
     int Next(const CoverageWindow& w) const
     {
         const auto ready = [&](unsigned c) { return verdict_[c] == Verdict::Unknown && w.left[c] > 0; };
         for (unsigned c = 0; c < kLeftClasses; ++c)
-            if (c != unsigned(LeftClass::FullScreen) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
+            if (!Late(c) && ((preferred_ >> c) & 1u) && ready(c)) return int(c);
         for (int pass = 0; pass < 2; ++pass)
             for (unsigned c = 0; c < kLeftClasses; ++c) {
-                if (c == unsigned(LeftClass::FullScreen)) continue;
+                if (Late(c)) continue;
                 const bool avoided = (avoided_ >> c) & 1u;
                 if ((pass == 0) == avoided) continue;
                 if (ready(c)) return int(c);
             }
-        // Full-screen passes last, only when nothing else is waiting.
-        return ready(unsigned(LeftClass::FullScreen)) ? int(LeftClass::FullScreen) : -1;
+        constexpr LeftClass late[] = {LeftClass::DepthReaderRealDepth, LeftClass::DepthReaderOnSample, LeftClass::FullScreen};
+        for (const LeftClass c : late)
+            if (ready(unsigned(c))) return int(c);
+        return -1;
     }
 
     Phase phase_ = Phase::Watch;
@@ -357,7 +373,7 @@ private:
     std::array<uint64_t, kLeftClasses> still_until_{};
     int trial_ = -1, last_class_ = -1;
     bool last_kept_ = false, kicked_ = false, said_none_ = false;
-    uint64_t decisions_ = 0;
+    uint64_t decisions_ = 0, unexplained_ = 0;
     uint32_t preferred_ = 0, avoided_ = 0, carried_ = 0;
     uint32_t kept_before_ = 0;
     unsigned probation_ = 0;

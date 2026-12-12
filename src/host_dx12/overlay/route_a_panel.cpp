@@ -771,6 +771,7 @@ void DrawFrameGenerationRow()
     if (Switch("fg", &on)) {
         st.fg_enabled.store(on ? 1u : 0u);
         if (on) { na::fg::ResetLatch(); st.fg_frozen_at.store(0); } // A69: re-enabling clears the safe-mode note
+        if (on) na::present::SetScreenSync(true, "because Frame Generation was switched on"); // our own V-Sync back on
         na::settings::Save();
     }
     ImGui::EndDisabled();
@@ -1374,11 +1375,11 @@ void DrawDlssDebug()
     {
         // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
         bool ours = na::present::ScreenSync();
-        BeginRow("Frame Gen V-Sync (ours)", "On at every start. While Frame Generation shows generated pictures and the game's own V-Sync is off, every picture waits for the display's refresh. Stands aside when the game's own V-Sync is on.", S(220));
+        BeginRow("V-Sync (ours)", "On at every start, with or without Frame Generation. While the game's own V-Sync is off, every picture waits for the display's refresh. Stands aside when the game's own V-Sync is on. Switching Frame Generation on switches it back on.", S(220));
         if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
         EndRow();
         const int st = na::present::ScreenSyncState();
-        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "Standing aside: the game's own V-Sync is on." : st == na::present::kScreenSyncActive ? "Pacing generated pictures to the display's refresh." : "Waiting for Frame Generation.");
+        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "Standing aside: the game's own V-Sync is on." : st == na::present::kScreenSyncActive ? "Pacing pictures to the display's refresh." : "Waiting for the game's first picture.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));

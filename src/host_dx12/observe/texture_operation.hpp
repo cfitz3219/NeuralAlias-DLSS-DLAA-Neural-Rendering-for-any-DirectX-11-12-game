@@ -59,6 +59,12 @@ void SetDepthReadableListener(DepthReadableListener);
 using DepthPendingListener = void (*)(ID3D12GraphicsCommandList* list);
 void SetDepthPendingListener(DepthPendingListener);
 void SetDepthReadPending(ID3D12GraphicsCommandList* list);
+// VARIANT: referee/depth-reading-screen-pass: called (as host work) right before a draw the Referee lets read the
+// game's own depth instead of the twin (core/screen_depth_reader.hpp); the twin is made current again after it.
+void SetDepthRealReadListener(DepthPendingListener);
+// Full-screen passes that read the scene depth onto a side picture, their copy-backs, those given the game's real
+// depth and those moved onto the sample, since start (for the status log).
+void DepthReaderPassStats(uint64_t& readers, uint64_t& copy_backs, uint64_t& real_depth, uint64_t& on_sample);
 // created: views made on the twin at creation; swept: existing views rewritten; readable: barriers
 // that made the depth shader-readable; other: barriers that left it not shader-readable;
 // unknown_view: existing views left alone because their exact description was not recorded;

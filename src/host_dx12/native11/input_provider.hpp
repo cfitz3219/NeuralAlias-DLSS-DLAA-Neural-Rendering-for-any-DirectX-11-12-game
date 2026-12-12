@@ -274,6 +274,10 @@ uint32_t UnjitteredSceneMeshes();
 // decision (a put-back trial's draw signatures stay on the game's grid from then on).
 void LeftByClass(uint64_t (&out)[na::referee::kLeftClasses]);
 void SetCoverage(uint32_t mask, int trial, uint64_t decisions, int last_class, bool last_kept);
+// The Referee's coverage trial found edges that ignore the jitter and no class of draws to try (`count` rises
+// each time): one frame's passes, and who painted the far and near pixels, are written to the log
+// (core/referee_painter.hpp). A few times a run at most.
+void AskWhoPainted(uint64_t count);
 struct CoverageStats { uint32_t mask = 0; int trial = -1; uint64_t moved_draws = 0, left_by_signature = 0; size_t still_signatures = 0;
                        uint64_t left_total[na::referee::kLeftClasses] = {}; };
 CoverageStats GetCoverageStats();
