@@ -1,5 +1,5 @@
 #pragma once
-// How much of a frame draw replay may run again (Cort's Sniper Elite Resistance runs, 2026-11-17:
+// How much of a frame draw replay may run again (the tester's Sniper Elite Resistance runs, 2026-11-17:
 // replay took the frame from 80 to about 41 fps because it expanded about 3 million vertices every
 // frame, filled its buffer with the first 50 to 80 draws in submission order, refused about 2,300
 // more, and still covered only a tenth of the screen).

@@ -1,4 +1,4 @@
-# Report a Bug: sends the player's words with the last day's NeuralAlias logs (design: construction/docs/INSTALLER-BUILD-PLAN.md section 10).
+# Report a Bug: sends the player's words with the last day's NeuralAlias logs.
 # The mail account is read from a small file placed beside the installer when it is put together; it is never in this repository.
 param(
     [Parameter(Mandatory = $true)] [string] $MessageFile,   # the player's words, UTF-8

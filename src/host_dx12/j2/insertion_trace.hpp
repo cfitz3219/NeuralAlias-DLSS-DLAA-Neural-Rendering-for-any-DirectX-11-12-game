@@ -46,7 +46,7 @@ struct InsertionEvent {
     bool write = false;
     Op op = Op::Unknown;
     uint64_t root = 0;      // structural hash of the consumer's root-signature layout (0 = unknown / copy)
-    // Role-class inputs of a consumer (placement design, construction/docs/PLACEMENT-DESIGN-RESPONSE.md):
+    // Role-class inputs of a consumer.
     uint32_t dst_w = 0, dst_h = 0, dst_fmt = 0; // destination texture (0 = unknown / buffer)
     uint8_t color_srvs = 0;  // descriptors of the scene colour in the bound tables
     uint8_t view_srvs = 0;   // other view-sized textures read alongside (history etc.)

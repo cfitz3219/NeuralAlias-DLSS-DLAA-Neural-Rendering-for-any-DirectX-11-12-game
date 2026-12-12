@@ -1,6 +1,6 @@
 // Scene depth with the raster jitter taken back out, for the GAME'S OWN shader reads of it.
 //
-// Why (Cort's Sniper Elite Resistance run on 7933efc, 2026-11-18: a ground mark and a lamp's pool
+// Why (the tester's Sniper Elite Resistance run on 7933efc, 2026-11-18: a ground mark and a lamp's pool
 // of light switched on and off with the jitter sample, far away only): viewport jitter moves the
 // scene's geometry, and so its depth, by a fraction of a pixel. A game that does not jitter by
 // itself does not know that. Its lighting, decal and shadow passes take a pixel's depth and rebuild
@@ -47,7 +47,7 @@ struct Params {
     // Reading its whole pixels on, D_j(p + n), gives the depth picture as it would be with no nudge at all: every
     // outline moves by n pixels. The game's passes that read this depth lay their result (atmosphere, lighting)
     // over a colour picture that still HAS the nudge, pixel for pixel, so the result's outlines then sit n pixels
-    // off the colour's, differently each frame: in Cort's WWII runs of 2026-12-11 the distant scenery, whose
+    // off the colour's, differently each frame: in the tester's WWII runs of 2026-12-11 the distant scenery, whose
     // colour is mostly atmosphere, stopped following the jitter while its depth followed it, at levels most of
     // all. Carrying the whole nudge along the surface's slope keeps every pixel on its own surface (registered
     // with the colour) and is just as exact on a flat surface, where depth is a straight line across the screen.

@@ -4,7 +4,7 @@
 
 // VARIANT: referee/coverage-trial (coordinator 2026-11-27)
 // The Referee moves scene draws left off the jitter onto the frame's sample, one class at a time, only after repeated visible wobble
-// and two windows with too many edges off the jitter (Cort's 0f63301 Hearts of Iron IV run: the share of
+// and two windows with too many edges off the jitter (the tester's 0f63301 Hearts of Iron IV run: the share of
 // edges not following the jitter was 0.01-0.3 % in quiet stretches and 1-2.8 % exactly while 2 to 20 scene-colour
 // draws a frame were left off the jitter, the "fuzzy, noisy, comes and goes" picture).
 //
@@ -23,7 +23,7 @@
 // and draws whose own signature was put back before (the host keeps those per draw signature).
 // The jitter's strength is never changed (referee/no-strength-reduction).
 //
-// 2026-12-03 (Cort: games not seen yet; on, off, on):
+// 2026-12-03:
 //   - A class put back again and again waits 5, 10, 20, then 40 minutes (black counts double): before, a class
 //     that turned surfaces black was moved again every five minutes for as long as the game ran.
 //   - Pictures where black is normal (night, space; the frame kind's trait dark): things moving in front of a

@@ -161,7 +161,7 @@ std::mutex mutex;
 // First-time set-up (our own DX12 device, DLSS start, the passes' programs) runs on a thread of its own
 // and holds `mutex` for all of it. The game's threads read this before they would take `mutex`, so they
 // never wait: 0 not started, 1 running, 2 finished (s.native set = ready, else it failed).
-// Cort 2026-11-27: this work froze a game for longer than Windows allows when it ran on the game's thread.
+// The tester 2026-11-27: this work froze a game for longer than Windows allows when it ran on the game's thread.
 std::atomic<int> g_first_setup{0};
 constexpr char kGettingReady[] = "DLAA is getting ready (first-time set-up runs beside the game; the game keeps drawing).";
 std::atomic<const char*> reason{"Waiting for a native scene."};
@@ -658,7 +658,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     D3D11_TEXTURE2D_DESC cd{}, dd{};
     UINT csub, dsub, cw, ch, dw, dh;
     if (!Subresource(color.Get(), c, cd, csub, cw, ch) || !Subresource(depth.Get(), d, dd, dsub, dw, dh)) {
-        // Cort 2026-11-21: one rule for every kind of game anti-aliasing, in these words. The sample
+        // The tester 2026-11-21: one rule for every kind of game anti-aliasing, in these words. The sample
         // counts go to the log so a results file still says what was seen.
         if (cd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1) {
             static unsigned said = 0;
@@ -991,7 +991,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             // Prepare only D3D11 surfaces here. Evaluate creates the NGX feature in queue
             // order on the first frame that actually supplies the smaller image.
             // The small picture's motion working set is built beside the game BEFORE the world is drawn small,
-            // and kept while the level is asked for (Cort's CK3 run 2026-11-29: it was only asked for by the first
+            // and kept while the level is asked for (the tester's CK3 run 2026-11-29: it was only asked for by the first
             // small frame, the two small frames after it were left out while it was built, the proven reader lost
             // its proof over that, and the Fold showed for seconds; on Balanced the set had been released again by
             // the next try, so that level never arrived).
@@ -1003,7 +1003,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
     }
     // Balanced exists only as a smaller 3D picture. Where that is held (not while it is being prepared), the
-    // level asked for becomes Quality, so the menu never names a level that is not on screen (Cort 2026-11-29).
+    // level asked for becomes Quality, so the menu never names a level that is not on screen.
     if (level == na::fold::kLevelBalanced) {
         static uint32_t held_frames = 0;
         const auto route = native11::WorldRoute();
@@ -1048,7 +1048,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const bool fsr = dlss::UsingFsr316();
     const bool levels_nvidia = !small_levels && settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // The asked level's own NVIDIA working set is made beside the game while the picture before it is still on
-    // screen (Cort 2026-11-25: a switch prepares in the waiting period; 2026-12-10: "Two working sets, no hitch").
+    // screen.
     // DLAA's set stays, so neither switch makes or releases anything on the game's frames.
     if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && small_levels && !fsr && j2::flow::Enabled()) {
         const auto ab = na::fold::BlockFor(fold_setting);
@@ -1864,7 +1864,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const uint32_t slider = (std::min)(settings::Get().j2_sharpness.load(), 100u);
     const bool reduced = tool == Tool::Sharpen;
     const uint32_t sharpness = settings::SharpenStrength(slider, reduced);
-    // Sharpening runs on every level, as on the DX12 route (Cort 2026-11-29: the slider did nothing on Quality,
+    // Sharpening runs on every level, as on the DX12 route (the tester 2026-11-29: the slider did nothing on Quality,
     // Balanced and Performance when the world was drawn small; such frames were left out here).
     auto& sharp_target = physical ? slot.sharp : slot.color;
     if (evaluated && sharpness && sharp_target.Effects()) {

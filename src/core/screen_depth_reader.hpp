@@ -1,10 +1,10 @@
 #pragma once
-// VARIANT: referee/depth-reading-screen-pass (Cort 2026-12-11 3:20 AM PT: "Can't we assume it IS that pass and assign fixes?")
+// VARIANT: referee/depth-reading-screen-pass
 //
 // A class of draws the Referee's coverage trial did not know: a full-screen pass that has NO depth buffer bound for
 // testing, reads the scene depth as a picture, and paints onto a side picture of the scene's size (not the scene
 // colour itself); later a full-screen pass copies that side picture back into the scene colour. Fog, atmosphere and
-// light scattering are commonly made this way, in any engine. The Referee's "who painted this" probe (Cort's WWII run
+// light scattering are commonly made this way, in any engine. The Referee's "who painted this" probe (the tester's WWII run
 // of 8d6892a, Dec 11) found such a pass and its copy-back had the last word on 99 % of the farthest pixels, whose
 // colour ignored the jitter, while every Referee class needed the scene depth bound to see a draw at all.
 //
@@ -13,7 +13,7 @@
 //                            instead of our jitter-removed copy of it;
 //   depth_reader_on_sample   the pass itself takes the frame's sample, like the meshes. Its copy-back is NOT moved:
 //                            the side picture it lays back already holds content drawn on the sample, and shifting the
-//                            whole copy moves that part twice (Astra's answer in the forum, 2026-12-11 03:31:34 PT: fix a
+//                            whole copy moves that part twice (the team answer in the forum, 2026-12-11 03:31:34 PT: fix a
 //                            view ray's sample where it is formed; a whole-triangle shift can move a registered layer
 //                            twice). The full_screen class still tries the copy-back on its own.
 // Nothing here names a game: the rule is the shape of the pass.

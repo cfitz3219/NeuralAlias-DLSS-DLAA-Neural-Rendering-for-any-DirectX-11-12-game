@@ -122,14 +122,14 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
-    std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2 (default, Cort 2026-12-01), 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
+    std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.
     std::atomic<uint32_t> j2_fold_mode{0};
     // The level that is on screen now (same values as j2_fold_mode: 0 DLAA, 1 Quality, 2 Performance,
     // 3 Balanced), written by the route that delivers it. Not saved. The LOD bias follows it.
     std::atomic<uint32_t> j2_level_shown{0};
-    // Anisotropic filtering on the game's world textures, no menu control (Cort 2026-11-20):
+    // Anisotropic filtering on the game's world textures, no menu control:
     // hidden [j2] anisotropic_filter = -1 automatic (default), 0 off (the game's own), 16 forced.
     // Re-read live when either ini changes (PollHiddenSettings). Rule: core/anisotropic_auto.hpp.
     std::atomic<int32_t> af_mode{-1};
@@ -138,7 +138,7 @@ struct Settings {
     std::atomic<int32_t> j2_mip_bias_x100{-100};
     // The menu's "Texture mip bias" choice ([j2] texture_detail): kTextureDetailAuto = the automatic
     // total (-1.00 at full resolution), otherwise the chosen total x 100 (0 = the game's own, -50,
-    // -158, -200, -225). Live; remembered per game (Cort 2026-11-16: bring the changer back, stronger).
+    // -158, -200, -225). Live; remembered per game.
     std::atomic<int32_t> j2_texture_detail_x100{kTextureDetailAuto};
     std::atomic<bool> j2_inline{false}; // legacy [j2] inline=1: same as route=inline (diagnostic override)
     std::atomic<uint32_t> j2_route{0};  // [j2] route: 0 auto (default), 1 between, 2 inline (diagnostic overrides)
@@ -154,39 +154,39 @@ struct Settings {
     // user ini ([j2] jitter_conv_flow / jitter_conv_final): the calibration starts from them.
     std::atomic<uint32_t> j2_jitter_conv_flow{0}, j2_jitter_conv_final{0};
     // [j2] jitter_shift: the colour DLSS gets is resampled by the declared jitter so the picture
-    // does not shake (1 = on, -1 = on with the opposite sign, 0 = off). Cort 2026-11-04.
+    // does not shake (1 = on, -1 = on with the opposite sign, 0 = off). The tester 2026-11-04.
     std::atomic<int32_t> j2_jitter_shift{1};
     // [j2] viewport_jitter: real sub-pixel samples. The game's scene draws (live scene depth bound,
     // depth test on) get viewports moved by the jitter, and DLSS is told exactly that value; the
     // camera-matrix write and jitter_shift are bypassed while on (1 = on, -1 = on, declared with
-    // the opposite sign, 0 = off: the camera-matrix route). Cort 2026-11-04. Loading the ini
+    // the opposite sign, 0 = off: the camera-matrix route). The tester 2026-11-04. Loading the ini
     // turns it on unless the ini says otherwise; without a Load (tests) the camera-matrix route stays.
     std::atomic<int32_t> j2_viewport_jitter{0};
     // VARIANT: jitter/ramp-after-restart: frames over which the jitter comes back after a DLSS history restart
     // (core/temporal_jitter.hpp RestartJitterScale); 0 = jitter/full-after-restart. Hidden: [j2] restart_ramp.
     std::atomic<uint32_t> j2_restart_ramp{8};
     // VARIANT: camera/optional
-    // [j2] camera: what the scene camera is to DLAA on the native DX11 route (2026-11-16, Cort:
+    // [j2] camera: what the scene camera is to DLAA on the native DX11 route (2026-11-16, the tester:
     // "eliminate the dependency"). 1 = used when found (default): a frame without one still gets DLAA,
     // with motion measured from the picture. 0 = never looked for: nothing camera-related runs.
     // 2 = required: a frame without a camera is left alone (the behaviour before this setting).
     // Live, saved per game.
     std::atomic<int32_t> j2_camera{1};
     // Draw replay: per-object motion from the game's own draws replayed with
-    // stream output, fed as engine motion (Cort 2026-11-06, SE5 sweatshirt smear). No menu entry and not saved
-    // (Cort 2026-11-28): the effective switch, written by the automatic control below.
+    // stream output, fed as engine motion. No menu entry and not saved
+    //: the effective switch, written by the automatic control below.
     std::atomic<uint32_t> j2_draw_replay{0};
     // 1: draw replay switches itself (diag/replay_auto.hpp writes j2_draw_replay once a second). Set by
     // Load from [j2] object_replay = auto (default) | 0 | 1; 0 here leaves j2_draw_replay as stored.
     std::atomic<uint32_t> j2_object_replay_auto{0};
     // Expanded vertices draw replay may run again per frame ([j2] replay_vertex_budget, 0 = no budget).
-    // 3 million a frame cost about 10 ms on an RTX 5070 Ti at 3440x1440 (Cort's Resistance run, 2026-11-17).
+    // 3 million a frame cost about 10 ms on an RTX 5070 Ti at 3440x1440.
     std::atomic<uint32_t> j2_replay_budget{1000000};
     // VARIANT: replay/movers-first ([j2] replay_movers, 1 = on): within the budget, draws known to move
     // by themselves are replayed first and the rest are tried in turn (core/replay_movers.hpp).
     // 0 = the budget's hashed sample alone.
     std::atomic<uint32_t> j2_replay_movers{1};
-    // The world drawn small is shelved (Cort 2026-12-09: "Do it. Shelve it."): Quality and Performance are
+    // The world drawn small is shelved: Quality and Performance are
     // shown by the shaders method (the Fold) on DX11 and DX12 alike. The world-drawn-small code is kept and
     // its tests switch it on; nothing else does. 0 = shelved, 1 = the world drawn small is tried first.
     std::atomic<uint32_t> world_small_offered{0};
@@ -194,10 +194,10 @@ struct Settings {
     // 1 (default since 2026-12-11): with no camera in use, Quality and Performance in the shaders method are
     // measured on the WHOLE picture, by NVIDIA's engine (its blocks averaged in the engine's encode, only the
     // kept pixels decided); where NVIDIA's engine cannot run, the AMD search measures the whole picture and
-    // stays. 0: the AMD search measures the whole picture. Why the whole picture: Cort's WWII run of
+    // stays. 0: the AMD search measures the whole picture. Why the whole picture: The tester's WWII run of
     // 2026-12-10 11:27 PM PT (camera dropped, Performance) replayed on the RTX card: places off by more than
     // a pixel after DLSS were 9.5 % and 5.2 % measured on the small picture (worse than no motion at all,
-    // 7.8 %) and 4.6 % and 3.2 % measured on the whole picture. Cort 2026-12-11 12:01 AM PT: "I'd prefer
+    // 7.8 %) and 4.6 % and 3.2 % measured on the whole picture. The tester 2026-12-11 12:01 AM PT: "I'd prefer
     // optical flow at full screen and live with the cost."
     std::atomic<uint32_t> flow_nvidia_on_levels{1};
     // VARIANT: flow/small-picture-at-levels
@@ -206,12 +206,12 @@ struct Settings {
     // search there. Cheaper (about 2 ms of GPU at Performance); its vectors are coarser than the output grid.
     std::atomic<uint32_t> flow_small_picture_at_levels{0};
     // VARIANT: flow/engine-ladder
-    // 1 (default): the Referee decides once per game install which optical flow engine measures (Cort
+    // 1 (default): the Referee decides once per game install which optical flow engine measures (the tester
     // 2026-12-10 2:39 PM PT; core/referee_flow_ladder.hpp, diag/flow_ladder.hpp). 0: NVIDIA's engine wherever
     // it can run, as before (the fixtures, which prove each engine by itself, set 0).
     std::atomic<uint32_t> flow_engine_ladder{1};
     // VARIANT: camera/disagreement-lasts-in-time (with camera/kept-scoring-when-dropped)
-    // 1 (default, Cort 2026-12-11 12:08 AM PT): the Referee drops a found camera only after the pictures have
+    // 1: the Referee drops a found camera only after the pictures have
     // contradicted it without a break for a second, keeps scoring a dropped camera against the pictures' own
     // movement and takes it back once it has agreed for two seconds, after a holding time that doubles with each
     // drop (core/referee_camera_trust.hpp). 0: the rule before, kept: 12 of the newest 16 speaking pairs against
@@ -244,7 +244,7 @@ struct Settings {
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
     std::atomic<uint32_t> fg_preset{1}; // NVIDIA driver-profile request: A=1 (default), B=2, C=3; restart after change
     std::atomic<uint32_t> fg_multiplier{2};
-    // Route B "Frame Gen Models" (Cort 2026-12-01): 0 = not chosen (NVIDIA's own default model), 2 = Quality
+    // Route B "Frame Gen Models": 0 = not chosen (NVIDIA's own default model), 2 = Quality
     // (NVIDIA's model B), 3 = Fast (NVIDIA's model C). Remembered per game; applied live, no restart.
     std::atomic<uint32_t> fg_model{0};
     std::atomic<uint32_t> fg_target_fps{0};
@@ -269,7 +269,7 @@ struct Settings {
 Settings& Get();
 // LOD bias (texture mip bias), as a TOTAL on the game's material samplers: a sampler the game already
 // biases is only given the difference, and one already at or beyond the total keeps its value.
-// Automatic (Cort 2026-11-28): each level has its own total, DLAA -1.00, Quality -1.58, Balanced -2.00,
+// Automatic: each level has its own total, DLAA -1.00, Quality -1.58, Balanced -2.00,
 // Performance -2.25. A number picked in the menu replaces it until the level is changed.
 constexpr int32_t LevelLodBiasX100(uint32_t level) { return level == 1 ? -158 : level == 3 ? -200 : level == 2 ? -225 : -100; }
 inline int32_t LodBiasX100(const Settings& s, uint32_t level)

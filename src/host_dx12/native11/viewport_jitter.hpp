@@ -64,7 +64,7 @@ inline std::array<double, 16> RasterViewProjection(std::array<double, 16> vp,
 }
 
 // The sample for a phase of a cycle of `positions` (core/fold_shading.hpp JitterCycle: DLAA 16, Quality 20,
-// Balanced 24, Performance 32). The same count for R2 and Halton (Cort 2026-11-30; Halton had 8 here).
+// Balanced 24, Performance 32). The same count for R2 and Halton.
 // Both stay inside the same [-.5, .5) pixel range.
 inline neural_alias::JitterSample DlaaJitterSample(uint32_t phase, bool r2, uint32_t positions = 16)
 {

@@ -9,7 +9,7 @@
 // SDK, used in a local-only build config later).
 //
 // Function typedefs below mirror the pinned SDK's signatures
-// (nvsdk_ngx.h, lines noted in WORKLOG-ROUTE-A A7). Pointer-typed parameters
+//. Pointer-typed parameters
 // are opaque here on purpose.
 //
 // Hot-path rules: detours touch atomics and a preallocated ring only, then
@@ -305,7 +305,7 @@ uint32_t DrainRecords(CallRecord* out, uint32_t capacity);
 // `sync_loader_hook` additionally patches kernelbase LoadLibraryExW so nvngx
 // modules are hooked synchronously inside the load call (closes the Init
 // race). DEFAULT OFF: correlated with early-startup crashes in TLOU
-// (windows.storage/ucrtbase faults, WORKLOG A12); re-enable only for a
+//; re-enable only for a
 // dedicated diagnosis session.
 bool StartModuleWatch(bool sync_loader_hook = false);
 void StopModuleWatch();   // unregisters, joins the worker; hooks stay until

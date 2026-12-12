@@ -1,5 +1,5 @@
 #pragma once
-// Which game and process produced a capture folder (the team/Cort 2026-11-03: Anno captures kept
+// Which game and process produced a capture folder (the team 2026-11-03: Anno captures kept
 // landing in Sniper results because every game shares LocalAppData\NeuralAlias\captures).
 // If the original volume is below its free-space reserve, an existing sibling captures-overflow
 // folder (for example a junction to a dedicated directory on another disk) can receive the capture

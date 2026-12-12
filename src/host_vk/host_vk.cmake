@@ -1,4 +1,4 @@
-# Vulkan host layer (src/host_vk, construction/docs/VULKAN-HOOKS.md). Built on Windows and
+# Vulkan host layer. Built on Windows and
 # Linux. The layer needs only the Vulkan headers (the loader loads it; it never
 # links the loader). The synthetic-game test needs the loader and a Vulkan
 # driver (CI: Mesa lavapipe), so it is added only where the loader is found.
@@ -83,7 +83,7 @@ if(WIN32 AND NA_HAVE_NGX_SDK)
 endif()
 
 # The layer's manifest beside it. Registered as an implicit layer by
-# construction/scripts/deploy-vulkan.ps1; tests enable it by name through VK_LAYER_PATH.
+# the deploy script; tests enable it by name through VK_LAYER_PATH.
 if(WIN32)
   # Backslash on Windows: the loader hands this text to LoadLibrary as it is, and "./x.dll" is
   # refused (error 87). A layer that fails to load makes vkCreateInstance fail for EVERY Vulkan

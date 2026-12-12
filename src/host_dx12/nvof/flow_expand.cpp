@@ -31,7 +31,7 @@ float cell_depth(int2 c, int2 dim) {
 bool depth_ok(float d) {
     return (asuint(d) & 0x7fffffffu) < 0x7f800000u && d != depth_clear && d >= 0.0 && d <= 1.0;
 }
-// sky != 0 (Cort 2026-11-03, flow looser): clear depth is a surface of its own (sky, distant
+// sky != 0: clear depth is a surface of its own (sky, distant
 // layers), so objects against it are not rejected for having no depth-written neighbours.
 bool depth_fin(float d) { return (asuint(d) & 0x7fffffffu) < 0x7f800000u && d >= 0.0 && d <= 1.0; }
 bool same_surface(float d, float cd, float tol) {

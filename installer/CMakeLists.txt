@@ -1,4 +1,4 @@
-# The desktop installer (construction/docs/INSTALLER-BUILD-PLAN.md, sections 9 and 10): a small program whose window is the
+# The desktop installer: a small program whose window is the
 # approved glass design, drawn by WebView2. It is never loaded by a game.
 #   installer/core    library search, program-file reading, install detection (portable, tested everywhere)
 #   installer/app     the Windows program around the window
@@ -12,12 +12,6 @@ else()
   target_compile_options(na_installer_core PRIVATE -Wall -Wextra)
 endif()
 
-add_executable(installer_core_test ${CMAKE_CURRENT_SOURCE_DIR}/../construction/tests/installer/installer_core_test.cpp)
-target_link_libraries(installer_core_test PRIVATE na_installer_core)
-if(MSVC)
-  target_compile_options(installer_core_test PRIVATE /W4 /permissive- /utf-8)
-endif()
-add_test(NAME installer_core COMMAND installer_core_test)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   return()

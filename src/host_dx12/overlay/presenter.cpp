@@ -86,7 +86,7 @@ std::atomic<float> g_render_scale{1.f};
 std::atomic<UpscaleFn> g_upscale{nullptr};
 // [present] present_dlaa=1: at full size (DLAA) the presenter still takes the game's frame and
 // J2 runs DLAA at Present, exactly like the render-small path but with render == output. For
-// comparing Present-time DLAA with in-frame DLAA on the same game (COMMS cc47232).
+// comparing Present-time DLAA with in-frame DLAA on the same game.
 std::atomic<bool> g_present_dlaa{false};
 std::atomic<void*> g_upscale_user{nullptr};
 std::atomic<uint64_t> g_upscaled{0}, g_upscale_failed{0};
@@ -437,7 +437,7 @@ bool ensure_proxies_locked(Chain& c)
         // Render-small: the proxies are the size the game is TOLD (size_spoof's advertisement:
         // the delivered request while one is pending, else the committed size), never a size
         // derived from the applied mode, so a game that has not rebuilt keeps buffers that fit
-        // what it draws (COMMS a066d76 point 1). Native boot advertises native.
+        // what it draws. Native boot advertises native.
         UINT aw = W, ah = H;
         if (g_upscale.load(std::memory_order_acquire)) {
             const na::native_present::Size adv = na::native_present::AdvertisedSize();
@@ -482,7 +482,7 @@ bool ensure_proxies_locked(Chain& c)
         } else if (!ours) np::CommitBuffers(c.desc.OutputWindow, out, act);
         np::ctl::Allocated({act.w, act.h}, GetTickCount64());
     }
-    // Display (Cort 2026-11-26: dynamic refresh raises the rate in game; the desktop reads 60 Hz). The
+    // Display. The
     // ceiling is the display's maximum refresh, never the reported desktop mode. Windows does not tell a
     // program whether its dynamic refresh is on, so that is logged as not readable.
     ComPtr<IDXGIOutput> output;
@@ -1229,7 +1229,7 @@ void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const Job& job, cons
                            static_cast<unsigned>(c.device ? c.device->GetDeviceRemovedReason() : 0), left);
 }
 
-// Named question (Cort 2026-12-10, WWII x3: "frame splits running up the screen as I walk"): does the
+// Named question: does the
 // screen tear, or drop pictures, while Frame Generation presents? The chain's statistics say how many
 // refreshes the display really made (its true rate, whatever Windows reports for the desktop) and how
 // many of our presents it took; the layout says whether tearing is possible at all (exclusive
@@ -1947,7 +1947,7 @@ void SetFrameGenModel(uint32_t model)
 void SetFrameGeneration(uint32_t generated)
 {
     na::fg::SetLiveChoice(generated);
-    if (generated) SetScreenSync(true, "because Frame Generation was switched on"); // Cort 2026-12-11 1:56 AM PT
+    if (generated) SetScreenSync(true, "because Frame Generation was switched on"); // The tester 2026-12-11 1:56 AM PT
     na::settings::Settings& st = na::settings::Get();
     const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
     const uint32_t ask = na::fglive::ModelToAskWhenTurnedOn(generated, st.fg_model.load(), nvidia);

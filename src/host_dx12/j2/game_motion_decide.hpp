@@ -1,4 +1,4 @@
-// Game motion (Cort 2026-11-06, SE5 menu: the swaying character's sweatshirt smears). Our
+// Game motion. Our
 // motion is camera reprojection plus flow; a skinned character that sways ~3.5 px/frame in a
 // still menu gets ~0, so DLSS blends its history into mush. Many engines keep their own
 // per-pixel motion in a two-channel texture at render size, even with motion blur off.

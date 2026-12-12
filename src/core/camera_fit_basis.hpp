@@ -1,5 +1,4 @@
-// M3 rigid camera correction basis (2026-11-04, camera_fit_gpu.hpp). Pure, no host types:
-// construction/tests/cpu/camera_fit_basis_test.cpp.
+// M3 rigid camera correction basis (2026-11-04, camera_fit_gpu.hpp). Pure, no host types.
 #pragma once
 
 #include <cmath>

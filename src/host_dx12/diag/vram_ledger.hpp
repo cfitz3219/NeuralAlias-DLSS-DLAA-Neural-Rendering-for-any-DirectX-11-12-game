@@ -1,5 +1,5 @@
 #pragma once
-// Our own video memory, item by item (coordinator 2026-11-27, after Cort saw 10 of 15 GB in use: the
+// Our own video memory, item by item (coordinator 2026-11-27, after the tester saw 10 of 15 GB in use: the
 // process figure Windows gives holds the game's memory and ours together, so ours is counted here).
 // Every module that makes or frees a large GPU resource of ours says so with Set(name, bytes, why):
 // one "vram_item" event per change (name, MB, why, and our total), and the status writer prints the

@@ -1,5 +1,5 @@
 #pragma once
-// Fold the shading (Cort 2026-11-25): the game keeps drawing at full size, but its scene
+// Fold the shading: the game keeps drawing at full size, but its scene
 // draws are shaded once per block of pixels (Direct3D coarse shading: 2x1 blocks = half the shading,
 // 2x2 = a quarter). One pixel of every block is then kept, which gives DLSS a smaller picture, and
 // DLSS rebuilds the full-size one. The game is never told and its HUD is never touched.
@@ -16,7 +16,7 @@ constexpr uint32_t kModes = 3;
 // small; asked for while that cannot be done, the Fold shows Quality, the nearest level that keeps more detail,
 // and never DLAA: a level never falls to full size by itself.
 constexpr uint32_t kLevelBalanced = 3;
-// Jitter positions per cycle, by level (Cort 2026-11-30): DLAA 16, Quality 20, Balanced 24, Performance 32.
+// Jitter positions per cycle, by level: DLAA 16, Quality 20, Balanced 24, Performance 32.
 // One table for both sequences (Halton and R2), both APIs and both upscaling methods (the 3D picture drawn
 // small, and the Fold, which has no Balanced).
 constexpr uint32_t kCycleDlaa = 16, kCycleQuality = 20, kCycleBalanced = 24, kCyclePerformance = 32;
@@ -48,7 +48,7 @@ constexpr uint32_t ShadingRateFor(Mode m) { return m == Mode::Performance ? 5u :
 constexpr uint32_t Folded(uint32_t full, uint32_t block) { return block ? full / block : full; }
 
 // The kept pixel of each block: always the same one, the last (2x2: the lower right). Live run
-// f98ae48c kept each pixel in turn and told DLSS the block's centre; Cort saw small objects shake.
+// f98ae48c kept each pixel in turn and told DLSS the block's centre; the tester saw small objects shake.
 // Under coarse shading only the inside of a surface is shaded per block: edges, depth and every
 // full-screen pass are still per pixel, so a kept pixel that moves makes them step half a block
 // against the declared sample. One fixed pixel has one true sample position. The last pixel is the
@@ -70,7 +70,7 @@ constexpr float DeclaredJitter(uint32_t block, uint32_t pick, float full)
 }
 // What the draws' offset needs added, in full-size pixels on one axis, so that the kept pixel's
 // sample moves around the block's centre and the declared jitter stays inside DLSS's half-pixel
-// range. (Build fb0d69cd left this out: it declared up to 0.74 and Cort saw dots and lines.)
+// range.
 // With draws offset by block * j + KeptPixelCentring, DeclaredJitter gives exactly j.
 constexpr float KeptPixelCentring(uint32_t block, uint32_t pick)
 {
@@ -104,7 +104,7 @@ constexpr uint32_t JitterPhases(Spacing s, uint32_t dlaa_phases)
     return blocks > 1 && want > dlaa_phases ? want : dlaa_phases;
 }
 
-// The hand-over. Cort: "Make sure that it keeps DLAA going until the handover is truly ready, no need to
+// The hand-over. The tester: "Make sure that it keeps DLAA going until the handover is truly ready, no need to
 // leave me sitting at a frozen picture wondering if it'll crash." While a new mode is asked for, the mode
 // on screen keeps running untouched and everything the new one needs is made beside it, off the frame:
 // its folded planes, its measured-motion working set, and last its DLSS feature (coordinator 2026-11-27:

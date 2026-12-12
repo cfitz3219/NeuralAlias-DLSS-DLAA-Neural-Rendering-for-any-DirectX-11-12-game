@@ -2,9 +2,9 @@
 <head>
 <title>NeuralAlias</title>
 <style>
-/* The glass Home menu (Cort's choice, 2026-12-01). One document for DX11 and DX12 games.
+/* The glass Home menu. One document for DX11 and DX12 games.
    Sizes are in em of the body text, which is set in dp, so the whole menu follows the menu scale.
-   Timings Cort set: the bar slides up in 1 s, the light glides across in 0.88 s, More fades in 0.5 s. */
+   Timings the tester set: the bar slides up in 1 s, the light glides across in 0.88 s, More fades in 0.5 s. */
 body {
 	font-family: Poise;
 	font-weight: 400;
@@ -45,7 +45,7 @@ div { display: block; }
 #bar.open { transform: translateY(0em); opacity: 1; }
 #bar > .glass, #bar > .frost, #bar > .sheen, #bar .spotwrap { border-radius: 2.75em; }
 /* Opening always starts from the closed look. While "snap" is set, taking "open" away moves nothing:
-   without it the bar would glide down for a moment and turn round (Cort saw it jerk and bounce), and
+   without it the bar would glide down for a moment and turn round, and
    cards left open last time would show while they faded out. */
 body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: none; }
 
@@ -176,7 +176,7 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 #sharpening-name { color: #DFF5E6; margin-right: 0.45em; }
 #sharpening-name.wordmark { font-family: NeuralAliasSharpening; font-size: 2.25em; line-height: 1em; margin-right: 0.13em; }
 /* the percentage sits at the end of the slider's own line, in a box wide enough for "100%", so the wordmark
-   above can never cover it and the line does not change length as the number changes (Cort, 2026-12-01) */
+   above can never cover it and the line does not change length as the number changes */
 .sharp-line { display: flex; align-items: center; }
 .sharpening-value { flex: 0 0 auto; width: 2.9em; text-align: right; color: #B8C2BB; font-size: 0.85em; }
 input.range { display: block; flex: 1 1 auto; height: 1.5em; }
@@ -185,7 +185,7 @@ input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 #sheet.open .rowl.na input.range { opacity: 0.35; }
 .rowl.na { color: #62675F; }
 .card h4.second { margin-top: 1.5em; }
-/* one small button in the card's corner closes the menu (Cort, 2026-12-01: less clutter than a row of its own) */
+/* one small button in the card's corner closes the menu */
 .card .body { position: relative; }
 .closebtn { position: absolute; right: 1.3em; top: 0.55em; padding: 0.35em 0.9em; border-radius: 1em; font-size: 0.72em; letter-spacing: 0.14em; text-transform: uppercase; color: #B8C2BB; border: 1dp #FFFFFF2A; }
 .closebtn:hover { background-color: #FFFFFF14; color: #F2F2EA; }
@@ -194,9 +194,9 @@ input.range { display: block; flex: 1 1 auto; height: 1.5em; }
 /* the track's see-through borders make the whole height of the control take a click, not only the thin line */
 input.range slidertrack { height: 0.14em; border-top: 0.68em #00000000; border-bottom: 0.68em #00000000; background-color: #FFFFFF30; }
 /* the lit line runs on to the middle of the knob (the padding), so it ends under the white circle and no
-   dark corners show between its round end and the circle (Cort, 2026-12-01) */
+   dark corners show between its round end and the circle */
 input.range sliderprogress { height: 0.14em; padding-right: 0.5em; border-radius: 0.07em; decorator: horizontal-gradient(#9BDBB5 #E6F4CC); }
-/* round knobs are a smooth-edged picture, not a shape cut from triangles (Cort saw the stair-steps) */
+/* round knobs are a smooth-edged picture, not a shape cut from triangles */
 input.range sliderbar { width: 1.0em; height: 1.0em; margin-top: 0.25em; decorator: image(na-dot); image-color: #FFFFFF; }
 input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 
@@ -207,7 +207,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .sw.on .knob { left: 1.6em; }
 /* Opacity does not multiply down the tree here: a child that sets its own replaces what its hidden parent
    gave it. So a dimmed control gets its dimming only while the part it sits in is shown; otherwise a
-   dimmed button would show through a hidden card (Cort saw "Capture", "Off", "Start" floating). */
+   dimmed button would show through a hidden card. */
 #bar.open .sw.na { opacity: 0.4; }
 /* the smaller sliding bars (Frame Generation: Off, x2, x3; Frame Gen Models: Fast, Quality): the level selector's
    look and glide, sized to sit under a caption or in a card row */
@@ -227,7 +227,7 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .pwl { color: #A9B4AD; font-size: 0.6em; font-weight: 500; letter-spacing: 0.18em; text-transform: uppercase; line-height: 1.3em; margin-top: 0.55em; }
 /* LOD Bias: the total as a number, and a slider to set any total */
 /* LOD Bias: the total as a number. Pressing the number opens a short list of totals above it;
-   choosing one sets it and the list goes away (Cort, 2026-12-01: no slider). */
+   choosing one sets it and the list goes away. */
 .lod { position: relative; }
 .lod .num { min-width: 5.4em; text-align: center; }
 .lod.open .num { decorator: linear-gradient(180deg, #FFFFFF40 0%, #FFFFFF22 100%); border-top-color: #FFFFFF50; }
@@ -258,7 +258,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 @keyframes breathe { from { opacity: 1; } to { opacity: 0.55; } }
 .word.in0, .word.in1 { animation: 0.22s cubic-out wordin; }
 .word.prep { animation: 0.8s sine-in-out infinite alternate breathe; }
-/* the small word beside a setting (Cort: keep it like this) */
+/* the small word beside a setting */
 .rw2 { color: #B7CF97; font-weight: 500; font-size: 0.66em; letter-spacing: 0.13em; text-transform: uppercase; margin-left: 1em; }
 
 .more, .val {
@@ -284,7 +284,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 .opt:focus-visible, .sw:focus-visible, input.range:focus-visible { border-color: #C7E4CE; }
 .more:focus-visible, .val:focus-visible { border-color: #C7E4CE; }
 
-/* the floating highlight: one white outline, no glow behind it (Cort 2026-12-01), that glides to whatever control
+/* the floating highlight: one white outline, no glow behind it, that glides to whatever control
    the pointer is over (glass_view PlaceHover) */
 #hov { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; opacity: 0; z-index: 8;
 	border: 1dp #FFFFFFA0; border-radius: 1.3em;

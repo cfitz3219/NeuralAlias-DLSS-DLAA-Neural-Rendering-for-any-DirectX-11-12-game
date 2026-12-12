@@ -395,7 +395,7 @@ na::observe::ShaderScope OnDraw(ID3D12GraphicsCommandList* l, const na::observe:
     const uint64_t verts = uint64_t(call.args[0]), inst = uint64_t(call.args[1]);
     const bool blend_known = st.pipeline_known && st.blend_mask != NA_UNKNOWN_U32;
     // Blending switched on but the destination replaced (DestBlend ZERO) is an opaque draw.
-    // Cort's p23896 run (2026-11-05): every replayed pixel came out independent of the
+    // The tester's p23896 run (2026-11-05): every replayed pixel came out independent of the
     // background (ui_px == opaque, 1.3M px a frame) and differed from the final picture, which
     // is what a full-screen post pass with blending "on" but ONE/ZERO factors looks like.
     const bool blended = blend_known && (st.blend_mask & 1u) != 0 && st.blend_class != 3;

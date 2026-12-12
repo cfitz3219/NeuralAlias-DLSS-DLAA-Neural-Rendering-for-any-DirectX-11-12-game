@@ -57,14 +57,14 @@ inline const char* ChoiceLabel(uint32_t generated)
 }
 
 // ---- The model choice ("Frame Gen Models: Fast | Quality") -------------------------------------
-// NVIDIA's Frame Generation has lettered models. Cort's mapping (2026-12-01): Quality = model B,
+// NVIDIA's Frame Generation has lettered models. The tester's mapping (2026-12-01): Quality = model B,
 // Fast = model C. The stored value is NVIDIA's own number for the letter (B = 2, C = 3), 0 = not
 // chosen: NVIDIA's default model is used and nothing is asked of it.
 constexpr uint32_t kModelNotChosen = 0, kModelQuality = 2, kModelFast = 3;
 inline uint32_t ModelFromStored(uint32_t stored) { return stored == kModelQuality || stored == kModelFast ? stored : kModelNotChosen; }
 inline const char* ModelLabel(uint32_t model) { return model == kModelFast ? "Fast" : model == kModelQuality ? "Quality" : "NVIDIA default"; }
 inline char ModelLetter(uint32_t model) { return model == kModelFast ? 'C' : model == kModelQuality ? 'B' : '-'; }
-// Cort's rule (2026-12-01): turning x2 or x3 on selects Fast by itself when no model was chosen yet for
+// The tester's rule (2026-12-01): turning x2 or x3 on selects Fast by itself when no model was chosen yet for
 // this game. A model the player chose stays. Returns the model to ask for, or kModelNotChosen = ask nothing.
 inline uint32_t ModelToAskWhenTurnedOn(uint32_t generated, uint32_t stored_model, bool nvidia_family)
 {
@@ -296,7 +296,7 @@ Snapshot LearnSnapshot(const Ops& ops, uint64_t shown, uint32_t min_run = 4)
     return r;
 }
 
-// Which HUD-free variant a traced frame supports (construction/docs/VARIANTS.md names): the separate sheet re-drawn first, else the
+// Which HUD-free variant a traced frame supports: the separate sheet re-drawn first, else the
 // snapshot before the first interface draw, else none (x2 waits with both reasons).
 enum class HudVariant { None, SheetRedraw, Snapshot, SheetAfterScene };
 inline const char* HudVariantName(HudVariant v)

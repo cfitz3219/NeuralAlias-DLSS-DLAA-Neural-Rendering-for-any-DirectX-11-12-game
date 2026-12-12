@@ -7,7 +7,7 @@ using na::tlou1::Choice;
 using na::tlou1::ApplyStatus;
 using na::tlou1::Stage;
 // Installed executable's GraphicsSettings POD, verified by its menu setter,
-// registry schema and native request/apply copies. See construction/docs/GHOST-LIVE-QUALITY.md.
+// registry schema and native request/apply copies.
 using GraphicsSettings = std::array<unsigned char, 0x148>;
 inline uint32_t Read(const GraphicsSettings& s, size_t offset) {
     uint32_t value; std::memcpy(&value, s.data()+offset, sizeof(value)); return value;

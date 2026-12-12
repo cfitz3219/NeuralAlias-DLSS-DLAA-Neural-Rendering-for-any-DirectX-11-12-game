@@ -1,6 +1,6 @@
 #pragma once
 // Which optical flow engine measured, counted per pair and written every few seconds. The `flow_engine`
-// event speaks only when the engine changes and at most once in 120 frames, so Cort's WWII logs of
+// event speaks only when the engine changes and at most once in 120 frames, so the tester's WWII logs of
 // 2026-12-10 showed NVIDIA's and AMD's engines taking turns but not how often. Deltas of this line
 // answer that for any stretch of a run. One line for the program: the flow and its counters are one.
 #include "host_dx12/diag/event_log.hpp"

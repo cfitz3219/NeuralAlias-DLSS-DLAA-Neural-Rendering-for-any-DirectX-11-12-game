@@ -1,7 +1,7 @@
 // Source identity "texture-subresources-v1": the SHA-256 of a texture's observed subresources in a
 // fixed byte order, for `Source.content_sha256` when `identity_domain` is "texture-subresources-v1"
-// (record.hpp). Agreed in COMMS 9b962d6f / fc0b110f. Owner of this serializer: the team; the preparer
-// checks against the same test vectors (construction/tests/cpu/texture_subresources_v1_test.cpp).
+// (record.hpp). Owner of this serializer: The team; the preparer
+// checks against the same test vectors.
 //
 // The stream, every integer unsigned 32-bit little-endian:
 //   "NA-TEXSUB-1" and one zero byte (twelve bytes)

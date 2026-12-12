@@ -16,7 +16,7 @@ struct Stats {
     bool started = false, available = false, failed = false;
     uint64_t frames = 0, refused = 0;
     uint64_t stale = 0; // replies that named a different frame or slot: never shown, never judged
-    // The handoff cost Cort asked to see as a number: time the game's thread spends per frame
+    // The handoff cost the tester asked to see as a number: time the game's thread spends per frame
     // between asking the companion and getting its answer, and the companion's own share of it.
     uint32_t last_wait_us = 0, max_wait_us = 0, last_companion_us = 0;
     uint64_t total_wait_us = 0;

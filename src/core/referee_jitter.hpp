@@ -58,7 +58,7 @@ public:
         return phase_ == Phase::Confirm || phase_ == Phase::Reduce || phase_ == Phase::Recheck || phase_ == Phase::Keep;
     }
     // VARIANT: referee/no-strength-reduction (coordinator 2026-11-27): the Referee never weakens the jitter.
-    // Halving it (22 times in Cort's 0f63301 Hearts of Iron IV run, 3 minutes of weaker anti-aliasing) fixed
+    // Halving it fixed
     // nothing; vibrating edges are answered by moving the scene draws left off the jitter onto the sample.
     uint8_t Amount() const { return normal_jitter; }
     // The same displayed edges vibrated twice and no scene mesh was left off the jitter by the dropout rule:

@@ -1,4 +1,4 @@
-// C6 (MASTER-PLAN Phase 2): the generic "feed DLSS" backend.
+// C6: the generic "feed DLSS" backend.
 //
 // Given colour, depth, motion vectors and jitter for a frame, this module
 // creates and evaluates NVIDIA DLSS Super Resolution (or DLAA) and writes the

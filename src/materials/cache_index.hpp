@@ -1,5 +1,5 @@
 // The runtime's view of the material cache: which game textures have a prepared map, asked in the
-// two steps the runtime can afford. Owner: the team. Portable C++17; no hooks, no files.
+// two steps the runtime can afford. Owner: The team. Portable C++17; no hooks, no files.
 //
 //  1. When the game creates a texture: WantedViews(shape). Almost every texture has no entry of its
 //     shape, and is then never hashed. For one that has, the answer lists the typed view formats

@@ -17,7 +17,7 @@
 //  - Where the picture cannot measure (flat, or no hypothesis explains it) the pixel follows the
 //    SCREEN'S OWN MOTION (core/screen_motion.hpp: one camera movement fitted to the places that can
 //    be measured), with validity kApproximate. The search's raw vector is never handed on: on a real
-//    frame most pixels are in this case, and that vector changes with every jitter sample (Cort's
+//    frame most pixels are in this case, and that vector changes with every jitter sample (the tester's
 //    Sniper Elite Resistance run, 2026-11-17: a still scene shimmered). The one exception, since
 //    2026-12-10, is a textured place where the engine's REFINED vector beats the screen's motion on the
 //    picture test by a clear margin, more than a pixel away from it (motion/engine-answer-where-undecided). With no screen motion to
@@ -31,7 +31,7 @@
 //    pictures are a jittered, point-sampled raster shifted back: anything thinner than a pixel (a
 //    distant light, a wire, a mast, a hard edge) lands on a different pixel with every jitter sample,
 //    so between two stabilised pictures it moves by up to a pixel either way while standing still.
-//    Measured as motion, that handed DLSS a different vector for a still light on every frame (Cort's
+//    Measured as motion, that handed DLSS a different vector for a still light on every frame (the tester's
 //    Sniper Elite Resistance run on 774fc12f, 2026-11-17: distant lights strobed and went solid up
 //    close, where they cover several pixels; his still captured pair: 3.1 % of the screen "moving",
 //    85 % of it within one pixel of the screen's motion). The screen's motion itself is fitted over
@@ -295,7 +295,7 @@ inline bool SamplePixel(const Image& cur, const Image& prev, float px, float py,
 
 // VARIANT: motion/engine-answer-where-undecided (2026-12-10). Where the picture check is undecided (the window
 // is textured, but neither the screen's motion nor the engine's vector explains it within `limit`), the place
-// used to follow the screen's motion whatever the engine said. Sol's measurement on Cort's WWII run of build
+// used to follow the screen's motion whatever the engine said. The team's measurement on the tester's WWII run of build
 // 5a0487c (camera dropped, measured motion only): of 3,129 tracked places more than a pixel wrong, 2,583 had
 // been given the screen's (or the region's) motion there, and at 1,675 of those NVIDIA's own vector was
 // already within a pixel of the truth (foliage, outlines, soldiers: true median 1.75 px, handed on 0.28).

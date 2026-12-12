@@ -1,6 +1,5 @@
 #pragma once
 // J2 placement: role classes and the learned per-game consumer profile.
-// Design: construction/docs/PLACEMENT-DESIGN-RESPONSE.md (the revision after the response).
 //
 //  * A consumer of the selected scene colour is recognised by its ROLE CLASS: operation
 //    kind, structural root-signature hash, destination size class relative to the scene,

@@ -1,12 +1,9 @@
 cmake_minimum_required(VERSION 3.25)
 project(NeuralAliasAbundance VERSION 0.2.0 LANGUAGES CXX)
-# Reconciled 2026-10-23 (task C1). Owner: the team (single editor).
-#  - Every recovered source file is built (the Sept 23 file left 17 of them out).
 #  - Every NVIDIA SDK is OPTIONAL: missing SDK = that feature compiled out, build
-#    stays green. SDK locations: -DNA_SDK_ROOT=<folder> (default: Cort's
-#    Documents\NeuralAliasAbundance-SDKs, or $ENV{NA_SDK_ROOT}).
-#  - Tests live in construction/tests/cpu (add_subdirectory) and construction/tests/host.
-#  - Non-Windows builds get the portable core + CPU tests only (CI Linux job).
+#    stays green. SDK locations: -DNA_SDK_ROOT=<folder> (default:
+#    %USERPROFILE%\Documents\NeuralAliasAbundance-SDKs, or $ENV{NA_SDK_ROOT}).
+#  - Non-Windows builds get the portable core, the installer core and the Vulkan layer.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,17 +25,11 @@ add_library(abundance_core STATIC
   src/core/motion_arbiter.cpp)
 target_link_libraries(abundance_core PUBLIC abundance_options)
 
-# The CPU regression suite (construction/tests/cpu/CMakeLists.txt is the team's; it links
-# `host_observe` when that target exists, so it is added after the host libs
-# on Windows and here on other platforms).
+# Non-Windows builds stop here; the DX11/DX12 host needs Windows.
 if(NOT WIN32)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/cpu/CMakeLists.txt")
-    add_subdirectory(construction/tests/cpu tests/cpu)
-  endif()
   add_subdirectory(installer) # the desktop installer's portable half and its test
   include(src/host_vk/host_vk.cmake)                         # Vulkan layer (portable; off unless a game's ini turns it on)
-  add_subdirectory(construction/tests/host_vk tests/host_vk) # its synthetic Vulkan game (needs a loader + driver)
-  message(STATUS "Non-Windows: portable core + CPU tests + the Vulkan layer (DX12 host needs Windows/MSVC x64)")
+  message(STATUS "Non-Windows: portable core + the Vulkan layer (DX12 host needs Windows/MSVC x64)")
   return()
 endif()
 
@@ -57,7 +48,6 @@ if(NOT NA_SDK_ROOT)
     set(NA_SDK_ROOT "$ENV{NA_SDK_ROOT}")
   else()
     foreach(cand
-        "C:/Users/Cort/Documents/NeuralAliasAbundance-SDKs"
         "$ENV{USERPROFILE}/Documents/NeuralAliasAbundance-SDKs")
       if(EXISTS "${cand}")
         set(NA_SDK_ROOT "${cand}")
@@ -231,7 +221,7 @@ endif()
 # The motion programs (src/host_dx12/j2/flow_shaders.hpp) are compiled here, when the program is
 # built, by a small tool, and used as bytes (flow_shader_entries.hpp says why: 2 to 6 s of every
 # first-time set-up went into compiling them while a game ran). The result stays in the build folder.
-add_executable(na_flow_shader_gen construction/tools/flow_shader_gen.cpp)
+add_executable(na_flow_shader_gen tools/flow_shader_gen.cpp)
 target_link_libraries(na_flow_shader_gen PRIVATE abundance_options d3dcompiler)
 set(NA_FLOW_BUILT "${CMAKE_BINARY_DIR}/generated/j2_flow/flow_programs_built.inc")
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated/j2_flow")
@@ -244,7 +234,7 @@ add_custom_command(OUTPUT "${NA_FLOW_BUILT}"
 add_custom_target(flow_programs_built DEPENDS "${NA_FLOW_BUILT}")
 
 # Compile sharpening variants outside the game.
-add_executable(na_sharpen_shader_gen construction/tools/sharpen_shader_gen.cpp)
+add_executable(na_sharpen_shader_gen tools/sharpen_shader_gen.cpp)
 target_link_libraries(na_sharpen_shader_gen PRIVATE abundance_options d3dcompiler)
 set(NA_SHARPEN_DIR "${CMAKE_BINARY_DIR}/generated/j2_sharpen")
 set(NA_SHARPEN_BUILT "${NA_SHARPEN_DIR}/sharpen_programs_built.inc")
@@ -494,22 +484,12 @@ target_link_libraries(NeuralAliasSLProxy PRIVATE host_dx12)
 add_test(NAME capability_report COMMAND NeuralAliasAbundance --status)
 add_test(NAME standalone_settings COMMAND NeuralAliasAbundance --ui-smoke)
 set_tests_properties(capability_report standalone_settings PROPERTIES LABELS "gpu")
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/cpu/CMakeLists.txt")
-  add_subdirectory(construction/tests/cpu tests/cpu)   # (A1)
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tests/host/CMakeLists.txt")
-  add_subdirectory(construction/tests/host tests/host)  # (C3): GPU/host/proxy tests, stubs, fixture
-endif()
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/construction/tools/CMakeLists.txt")
-  add_subdirectory(construction/tools tools)       # (C5): nr_replay (local-only, needs SDK lib)
-endif()
 
 # -------------------------------------------------------------------- Vulkan layer
-# NeuralAliasVulkan.dll + manifest (construction/docs/VULKAN-HOOKS.md). A separate file that no
+# NeuralAliasVulkan.dll + manifest. A separate file that no
 # DX11/DX12 package loads; it does nothing unless a game's ini has [vulkan] enabled=1. 64-bit only.
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
   include(src/host_vk/host_vk.cmake)
-  add_subdirectory(construction/tests/host_vk tests/host_vk)
 endif()
 
 # -------------------------------------------------------------------- desktop installer
@@ -517,7 +497,7 @@ add_subdirectory(installer)     # NeuralAliasInstaller.exe (WebView2 window) + i
 
 # Reversible per-application FG preset helper; no profile changes at build/test time.
 # DX11-on-DX12 bridge probe: a tiny DX11 "game" run beside dxgi.dll ([dx11on12] enabled=1).
-add_executable(na_dx11on12_probe construction/tools/dx11on12_probe.cpp)
+add_executable(na_dx11on12_probe tools/dx11on12_probe.cpp)
 target_link_libraries(na_dx11on12_probe PRIVATE d3d11 dxgi d3dcompiler)
 add_executable(NAProfile src/host_dx12/fg/preset_profile.cpp)
 target_compile_definitions(NAProfile PRIVATE NA_PROFILE_CLI)

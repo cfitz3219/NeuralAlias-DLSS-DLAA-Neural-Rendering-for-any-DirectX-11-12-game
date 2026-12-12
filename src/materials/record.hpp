@@ -1,6 +1,6 @@
 #pragma once
 // Material preparation contract v1. No hooks or rendering dependencies.
-// Disk representation: manifest.json, specified in construction/docs/MATERIAL-CACHE-V1.md.
+// Disk representation: manifest.json.
 #include <array>
 #include <cstdint>
 #include <string>

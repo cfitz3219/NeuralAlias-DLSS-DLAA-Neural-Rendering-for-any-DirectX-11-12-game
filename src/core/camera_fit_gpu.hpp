@@ -1,6 +1,6 @@
 // M3: rigid camera-motion correction fitted on the GPU in the same frame (2026-11-04).
 //
-// Cort's SE5 05dc62b run: the camera term of our motion vectors was ~0 while the player
+// The tester's SE5 05dc62b run: the camera term of our motion vectors was ~0 while the player
 // walked (the image translated by up to 11 px, depth-scaled); the selected matrix lacked the
 // camera translation. Rather than hunting a per-game origin, the camera motion between the
 // exact image pair the consumer uses is estimated from depth + reliable optical flow on
@@ -16,7 +16,7 @@
 //   * still guard: the correction is used only if the mean robust error at theta = 0 is
 //     above 0.05 (a still scene has nothing to fix) AND the fit lowers it by >= 30 % over at
 //     least 256 samples; otherwise the buffer says invalid and tier 2 stays unchanged;
-//   * jitter-convention guard (Cort's 0ce11a8 run, 2026-11-04): the flow pair is stabilised with
+//   * jitter-convention guard: the flow pair is stabilised with
 //     the declared jitter; when the colour carries none, the flow shows the jitter delta dj as a
 //     whole-screen ~1 px shift that is not motion. Besides the plain test, the fit must pass the
 //     same test with a half-pixel dead zone (AMD flow is integral) against the better of the two

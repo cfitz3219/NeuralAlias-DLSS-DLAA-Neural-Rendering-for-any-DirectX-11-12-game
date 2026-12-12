@@ -1,5 +1,5 @@
 /* NeuralAlias desktop installer window.
-   The look and the behaviour come from construction/design/installer/glass/installer-latest.html. What differs from that page:
+   The look and the behaviour follow the approved glass design. What differs from that design:
    the library, covers, graphics card, install state and every result come from the program (installer/app),
    and Install / Uninstall run the real install step. Nothing here is made up: without the program behind it the
    window stays on its first screen. */
@@ -159,7 +159,7 @@
     var chosen=[];
     KEYS.forEach(function(k){
       var r=runs(k),any=r.some(Boolean),box=$("c-"+k);
-      /* An installed game's switches stay live (Cort 2026-12-11: "both switches are locked, cannot be changed"):
+      /* An installed game's switches stay live:
          a change of parts, or a newer build than the one in the game, is an Update. Only a game that cannot
          be installed keeps them locked: it can only be uninstalled. */
       var held=!!g.inst&&!!g.block;

@@ -1,4 +1,4 @@
-// C7a (MASTER-PLAN Phase 2): FSR 3.1+ call interception (AMD FidelityFX API).
+// C7a: FSR 3.1+ call interception (AMD FidelityFX API).
 //
 // Many DX12 games without DLSS still hand an upscaler everything DLSS needs:
 // colour, depth, motion vectors, jitter, sizes and exposure, already labelled.

@@ -1,7 +1,7 @@
 // Which upscaler family works on the route where NeuralAlias adds it itself: NVIDIA DLSS or
 // AMD FSR 3.1. The pure decisions, kept apart from D3D12 and from the menu so tests can check them.
 //
-//  - The player's choice (Cort 2026-12-02): More has one control, "DLSS | FSR 3.1". A family that
+//  - The player's choice: More has one control, "DLSS | FSR 3.1". A family that
 //    cannot be used here is shown greyed out and cannot be picked: FSR 3.1 when it was not installed,
 //    DLSS when the graphics card is not NVIDIA's.
 //  - What is used: the choice where it can be used; otherwise the family that can.

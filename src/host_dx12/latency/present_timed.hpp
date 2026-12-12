@@ -1,5 +1,5 @@
 #pragma once
-// NVIDIA Reflex for every DX11 and DX12 game (Cort 2026-12-06: "a NVIDIA Reflex that works in all games").
+// NVIDIA Reflex for every DX11 and DX12 game.
 //
 // A game that ships Reflex calls the driver's Sleep at the start of each frame and marks its frame
 // phases itself. Most games do neither, so NeuralAlias times Reflex at the one point every game has:
