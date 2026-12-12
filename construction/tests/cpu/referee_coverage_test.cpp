@@ -1,16 +1,18 @@
 // The Referee's coverage trial (core/referee_coverage.hpp, VARIANT referee/coverage-trial): classes of scene draws
-// left off the jitter are tried on the sample one at a time when the unjittered-edge share stays high; a class is
+// left off the jitter are tried on the sample one at a time after repeated visible wobble and sustained high edge share; a class is
 // kept only when the share drops with no new black, put back otherwise, and full-screen passes are tried last.
 // Shares from Cort's 0f63301 Hearts of Iron IV run: quiet stretches 0.01-0.3 %, noisy ones 1-2.8 %.
 #include "test_support.hpp"
 #include <string>
 #include "core/referee_coverage.hpp"
+#include "core/referee_coverage_motion.hpp"
 using namespace na::referee;
 namespace {
 CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_t>> left, float black_events = 0, float black_cells = 0)
 {
     CoverageWindow w;
     w.judged = true;
+    w.confirmed_wobble = true; // positive trials have separate displayed-picture evidence
     w.share = share;
     w.black_events = black_events;
     w.black_cells = black_cells;
@@ -22,6 +24,89 @@ CoverageWindow W(float share, std::initializer_list<std::pair<LeftClass, uint64_
 int main()
 {
     return test::run({
+        {"eight high edge shares alone never move a draw class", [] {
+            CoverageTrial t;
+            uint64_t now = 0;
+            for (float share : {.0215f,.0786f,.0118f,.1325f,.0564f,.1138f,.0188f,.0965f}) {
+                CoverageWindow w;
+                w.judged = true;
+                w.share = share;
+                w.left.fill(10);
+                CHECK(!t.Observe(w, now) && t.MoveMask() == 0 && !t.HeldBack());
+                now += 5300;
+            }
+            CHECK(t.Decisions() == 0);
+        }},
+        {"an interruption, quiet window or stale observation discards the evidence", [] {
+            for (int gap = 0; gap < 3; ++gap) {
+                CoverageTrial t;
+                auto high = W(.08f, {{LeftClass::FullScreen, 10}});
+                CHECK(!t.Observe(high, 0));
+                auto stop = high;
+                if (gap == 0) stop.judged = false;
+                if (gap == 1) stop.share = .001f;
+                if (gap != 2) CHECK(!t.Observe(stop, 5000));
+                high.confirmed_wobble = false;
+                CHECK(!t.Observe(high, 16000));
+                CHECK(!t.Observe(high, 21000));
+                high.confirmed_wobble = true;
+                CHECK(t.Observe(high, 26000));
+            }
+        }},
+        {"failed direction, motion or presentation vetoes a trial even when jitter cannot be judged", [] {
+            CoverageTrial t;
+            auto high = W(.025f, {{LeftClass::Deferred, 40}});
+            auto bad = high;
+            bad.failed_check = true;
+            CHECK(!t.Observe(high, 0) && !t.Observe(bad, 5000));
+            CHECK(!t.Observe(high, 10000) && t.Observe(high, 15000));
+            bad.judged = false;
+            CHECK(t.Observe(bad, 20000) && !t.MoveMask() && !t.LastKept());
+        }},
+        {"motion damage restores only the proven classes even while settling", [] {
+            CoverageTrial t;
+            const auto high = W(.08f, {{LeftClass::FullScreen, 10}});
+            const unsigned proven = 1u << unsigned(LeftClass::OwnViewport);
+            t.Carry(proven);
+            t.Observe(high, 0);
+            t.Observe(high, 5000);
+            CHECK(t.Observe(high, 10000));
+            CHECK(t.RejectMotion(10010) && t.MoveMask() == proven && t.TrialClass() < 0);
+            CHECK(t.StillUntil(unsigned(LeftClass::FullScreen)) > 10010 && !t.LastKept());
+            CHECK(!t.RejectMotion(10020) && t.Decisions() == 1);
+        }},
+        {"only a repeated correction following opposing jitter steps rejects the current trial", [] {
+            CoverageSignal signal, other;
+            CoverageFit fit;
+            fit.trial = signal.Start();
+            fit.camera[0] = fit.camera[5] = fit.camera[10] = fit.camera[15] = 1;
+            fit.camera[12] = .4f; // real fast pan
+            fit.dx = .75f; fit.dy = -.5f;
+            float correction[16]{};
+            CHECK(!fit.FollowsSample(correction, 1920, 1080));
+            correction[12] = -fit.dx / 960.f;
+            correction[13] = fit.dy / 540.f;
+            CHECK(fit.FollowsSample(correction, 1920, 1080));
+            CoverageFitHistory h;
+            CHECK(!h.Observe(fit, 1, 2) && !h.Observe(fit, 1, 3));
+            fit.dx *= -1; fit.dy *= -1;
+            CHECK(!fit.FollowsSample(correction, 1920, 1080));
+            CHECK(!h.Observe(fit, 1, 2) && !h.Observe(fit, 1, 12));
+            fit.dx *= -1; fit.dy *= -1;
+            CHECK(!h.Observe(fit, 2, 13));
+            fit.dx *= -1; fit.dy *= -1;
+            CHECK(h.Observe(fit, 2, 14));
+            signal.Reject(fit.trial);
+            CHECK(signal.Failed() && !other.Failed());
+            signal.Stop();
+            CHECK(!signal.Failed() && !signal.Current());
+            auto next = signal.Start();
+            signal.Reject(fit.trial);
+            CHECK(!signal.Failed() && signal.Current() == next);
+            fit.trial = next;
+            fit.dx *= -1; fit.dy *= -1;
+            CHECK(!h.Observe(fit, 2, 15));
+        }},
         {"quiet stretches start nothing", [] {
             CoverageTrial t;
             for (int i = 0; i < 20; ++i) CHECK(!t.Observe(W(.003f, {{LeftClass::OwnViewport, 400}}), 1000 * i));
@@ -114,10 +199,12 @@ int main()
             t.Observe(high, 25000 + CoverageTrial::kRetryMs + 1);
             CHECK(t.TrialClass() == int(LeftClass::OtherTarget));
         }},
-        {"the jitter trial's request starts a trial after one high window", [] {
+        {"a repeated wobble still needs two consecutive high windows", [] {
             CoverageTrial t;
-            t.Kick();
-            CHECK(t.Observe(W(.01f, {{LeftClass::Deferred, 5}}), 0));
+            auto high = W(.01f, {{LeftClass::Deferred, 5}});
+            CHECK(!t.Observe(high, 0));
+            high.confirmed_wobble = false;
+            CHECK(t.Observe(high, 5000));
             CHECK(t.TrialClass() == int(LeftClass::Deferred));
         }},
         {"a previously verified class orders the trial and cannot survive current damage", [] {
@@ -187,9 +274,9 @@ int main()
             CoverageTrial t;
             t.Carry(1u << unsigned(LeftClass::OwnViewport));
             const auto high = W(.02f, {{LeftClass::OtherTarget, 30}});
-            t.Kick();
             CHECK(!t.Observe(high, 0) && t.TrialClass() < 0 && t.Carried());
-            CHECK(t.Observe(high, 5000) && t.TrialClass() == int(LeftClass::OtherTarget) && !t.Carried());
+            CHECK(!t.Observe(high, 5000) && !t.Carried());
+            CHECK(t.Observe(high, 10000) && t.TrialClass() == int(LeftClass::OtherTarget));
         }},
         {"a class put back again and again waits 5, 10, 20, then 40 minutes; black counts double", [] {
             const uint64_t minute = 60000;

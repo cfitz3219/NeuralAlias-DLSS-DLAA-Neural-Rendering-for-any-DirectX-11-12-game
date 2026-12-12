@@ -17,6 +17,7 @@
 #include "flow_fixture_pictures.hpp"
 #include "screen_motion_gpu_audit.hpp"
 #include "fold_planes_gpu.hpp"
+#include "flow_expand_coordinates_gpu.hpp"
 int main(int argc,char** argv){
     if(!na::ffx_flow::Built())return test::kSkip;
     const bool debug_mode=(argc>1 && !std::strcmp(argv[1],"--debug")) || (argc>2 && !std::strcmp(argv[2],"--debug"));
@@ -25,6 +26,7 @@ int main(int argc,char** argv){
     test::Device d;if(!test::CreateDevice(d))return test::kSkip;
     if(argc>1 && !std::strcmp(argv[1],"--fold-planes")) {
         REQUIRE(AuditFoldPlanes(d)==0);
+        REQUIRE(AuditFlowExpandCoordinates(d)==0);
         return test::finish("j2_fold_planes_gpu");
     }
     if(argc>1 && !std::strcmp(argv[1],"--screen-fit")) {

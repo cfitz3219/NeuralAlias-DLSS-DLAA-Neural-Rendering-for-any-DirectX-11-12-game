@@ -186,7 +186,8 @@ inline bool HasPerspectiveDirection(const uint8_t* bytes, Layout layout)
 // For callers that require a paired VP, retain FindMatrices' ordering,
 // exclusion of simple matrices and per-kind overflow rule. Classifying
 // inverse-only or rigid-view candidates cannot change this result.
-inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidate& paired)
+template<class Accept>
+inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidate& paired, Accept accept)
 {
     if (bytes.size() < 128 || bytes.size() % 4 || bytes.size() > 1024 * 1024) return false;
     std::vector<Candidate> candidates;
@@ -218,11 +219,15 @@ inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidat
         if (candidates.size() > 256) return false;
     }
     for (auto& candidate : candidates) {
-        if (!FindInversePair(bytes, 0, candidate)) continue;
+        if (!accept(candidate) || !FindInversePair(bytes, 0, candidate)) continue;
         paired = candidate;
         return true;
     }
     return false;
+}
+
+inline bool FindPairedViewProjection(const std::vector<uint8_t>& bytes, Candidate& paired) {
+    return FindPairedViewProjection(bytes, paired, [](const Candidate&) { return true; });
 }
 inline Scan FindMatrices(const Snapshot& s,bool allow_partial_hypotheses=false) {
     Scan result{}; result.sync = s.sync;result.partial_capture=!s.complete;

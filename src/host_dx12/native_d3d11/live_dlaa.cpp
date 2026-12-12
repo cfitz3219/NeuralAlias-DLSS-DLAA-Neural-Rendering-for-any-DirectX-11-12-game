@@ -1,3 +1,4 @@
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "live_dlaa.hpp"
 #include "shared_resources.hpp"
 #include "host_dx12/fsr316/projection.hpp"
@@ -95,6 +96,7 @@ struct Session {
     std::unique_ptr<Slot> slots[kSlots];
     camera::CameraTracker camera;
     native11::CameraPick pick;
+    camera::scene::Key selected_pair{};
     uint64_t stream = 0, scene_stream = 0, last_frame = 0; // the last delivered input identities
     uint32_t since_restart = 0;           // frames since DLSS's history last restarted (jitter/ramp-after-restart)
     uint64_t requested_jitter_frame = 0;
@@ -406,10 +408,13 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     // constant buffers. Keep their physical identities for binding discovery;
     // pair the normalized poses across those bindings only within the same scene.
     wwii::SceneCamera scene;
-    const bool packed_relative = !c.split_pose && !c.no_inverse_pose &&
+    const bool packed_relative = !c.split_pose && !c.no_inverse_pose && !c.paired_pose &&
                                  wwii::DecodeSceneCamera(bytes, static_cast<uint32_t>(length), w, h, scene);
     const bool relative = c.split_pose.has_value() || packed_relative;
-    const bool same_binding = frame.stream && frame.stream == s.stream;
+    const camera::scene::Key binding{c.vs_slot >= 0 ? uint64_t(c.vs_slot) : 0x10000ull + uint64_t(c.ps_slot + 1),
+                                     c.first_constant, c.num_constants, c.paired_offset};
+    const bool same_binding = frame.stream && frame.stream == s.stream &&
+                              (!c.paired_pose || (s.pick.found && s.selected_pair == binding));
     const bool same_scene = frame.scene_stream && frame.scene_stream == s.scene_stream;
     same_source = same_binding || (relative && s.relative_camera && same_scene);
     if (!same_binding) s.pick = {};
@@ -436,6 +441,12 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     } else if (c.no_inverse_pose) {
         // Admitted by the shared no-inverse rules in the provider: a proof over several frames.
         result = s.camera.Update(raster(*c.no_inverse_pose), frame.frame, w, h, jitter);
+    } else if (c.paired_pose) {
+        s.pick = {};
+        s.pick.found = true;
+        s.pick.offset = c.paired_offset;
+        s.selected_pair = binding;
+        result = s.camera.Update(raster(*c.paired_pose), frame.frame, w, h, jitter);
     } else if (packed_relative) {
         result = s.camera.UpdateCameraRelative(raster(scene.vp), scene.origin, frame.frame, w, h, jitter);
     } else {
@@ -537,7 +548,8 @@ void SyncCameraUse()
                                      options.j2_replay_movers.load(std::memory_order_relaxed) != 0);
     const int setting = settings::Get().j2_camera.load(std::memory_order_relaxed);
     native11::SetCameraUse(setting == 2 ? native11::CameraUse::Required :
-        setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off);
+        setting == 1 ? native11::CameraUse::Optional : native11::CameraUse::Off,
+        options.referee_enabled.load(std::memory_order_relaxed) != 0 && options.j2_fold_mode.load(std::memory_order_relaxed) != 0);
 }
 
 namespace {
@@ -708,7 +720,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // VARIANT: camera/judged-by-pictures
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
-    const bool camera_refuted = camera_setting == 1 && cam.valid && !na::camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
+    using CameraDecision = camera_trust::Decision;
+    const auto camera_decision = camera_setting == 1 && cam.valid
+        ? camera_trust::Frame(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame, frame.scene_changed)
+        : CameraDecision::Camera;
+    const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
+    const bool camera_refuted = camera_decision != CameraDecision::Camera ||
+        (frame.camera.withhold_pair && !frame.scene_changed && camera_setting == 1);
     const bool measured = camera_setting != 2 &&
         (camera_setting == 0 || !cam.valid || camera_cut_unconfirmed || camera_refuted ||
             (cam.camera_cut && s.measured_last && frame.frame == s.last_frame + 1 && !frame.scene_changed));
@@ -1001,7 +1019,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     {
         const na::fold::Mode shown = s.fold.hand.shown;
         if (shown != na::fold::Mode::Off && fold_setting == shown && s.fold.hand.preparing == na::fold::Mode::Off && s.fold.Ok() &&
-            !s.companion && !capture::j2::Armed()) {
+            !s.companion) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = s.fold.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(ci.width, blk.x) && planes.h == na::fold::Folded(ci.height, blk.y)) {
@@ -1016,7 +1034,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     bool folded_ready = false;
     if (measured) j2::compute_flow::Keep(ci.width, ci.height); // the whole picture's working set stays while motion is measured
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
-    const bool small_levels = settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    const bool small_levels = !checking_camera_cut && !frame.camera.withhold_pair &&
+        settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
     if (small_levels && fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
@@ -1085,6 +1104,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Measured: the sample is exactly known on every frame (zero when none was applied), so an
         // unjittered first picture pairs with the jittered one after it.
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
+        ff.coverage_trial = na::referee::CoverageMotion(0).Current();
+        ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held &&
+                         settings::Get().referee_enabled.load(std::memory_order_relaxed);
         // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
         // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
         if (cam.valid && !cam.camera_cut && camera_setting == 1) {
@@ -1096,7 +1118,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             ff.camera.valid = true;
         }
         ff.raster_sample = true; ff.raster_confirmed = measured || frame.raster.applied;
-        ff.use_screen_fit = tool != Tool::ScreenFit;
+        ff.use_screen_fit = tool != Tool::ScreenFit || checking_camera_cut;
         ff.total = measured; ff.last_reset_frame = s.last_reset_frame;
         {   // A folded frame (core/fold_shading.hpp): the picture is in blocks; strict acceptance rules (as on DX12).
             const na::fold::Mode drawn = !physical && g_fold_rate.load(std::memory_order_relaxed) && frame.frame > s.fold_rate_frame ? s.fold.hand.shown : na::fold::Mode::Off;
@@ -1104,6 +1126,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 const auto fb = na::fold::BlockFor(drawn);
                 ff.block_x = static_cast<uint8_t>(fb.x); ff.block_y = static_cast<uint8_t>(fb.y);
             }
+            ff.verify_stillness = !fsr && !reset_history && !s.companion &&
+                drawn != na::fold::Mode::Off && drawn == fold_setting;
             j2::compute_flow::SetLoosen(drawn != na::fold::Mode::Off ? 0u : settings::kObjectFlowLoosen);
             if (sampled_mode != na::fold::Mode::Off && !folded_flow) {
                 const auto sb = na::fold::BlockFor(sampled_mode);
@@ -1129,6 +1153,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             fold_in.depth = fp.depth.Get();
             j2::compute_flow::Frame fold_frame = ff;
             fold_frame.block_x = fold_frame.block_y = 1; // one shaded value a pixel in the folded picture
+            fold_frame.picture_scale_x = static_cast<uint8_t>(fold_blk.x);
+            fold_frame.picture_scale_y = static_cast<uint8_t>(fold_blk.y);
             fold_frame.camera.valid = false; // the Referee scores a camera on whole pictures only
             fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
             fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
@@ -1208,6 +1234,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         na::flow_pairs::Frame("dx11");
         na::flow_ladder::Frame(false);
         if (!folded_flow) flow = j2::compute_flow::Record(list, s.queue.Get(), slot.color.Effects(), shared_depth, in, ff, tier);
+        in.still_regions = tier.still_regions;
+        in.measured_decisions = tier.measured_decisions;
         screen_model = folded_flow ? nullptr : tier.screen_model; // a folded model is in folded pixels: nothing learned
         if (measured) {
             if (!flow.context || (flow.pair && !tier.total)) {
@@ -1775,23 +1803,34 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
         capture::j2::Planes planes;
         planes.color = eval.color;
-        planes.depth = shared_depth;
-        planes.motion = slot.motion.Get();
-        planes.output = slot.output.Effects();
+        planes.depth = eval.depth;
+        planes.motion = eval.motion;
+        planes.output = eval.output;
         // Flow saw the original scene, before optional AO/tone mapping. Keep
         // that source available in an armed capture instead of judging flow
         // against a differently shaded image. No extra live readback.
         if (eval.color != slot.color.Effects())
             planes.extra[planes.extra_count++] = {"source_color", slot.color.Effects(), kRead};
+        if (eval.depth != shared_depth)
+            planes.extra[planes.extra_count++] = {"source_depth", shared_depth, kRead};
         capture::j2::Identity id;
         id.present_ordinal = id.inputs_frame = frame.frame;
         id.view_color = c.incarnation;
         id.view_depth = d.incarnation;
-        id.width = ci.width;
-        id.height = ci.height;
-        id.color_format = cf;
+        id.width = eval.render_w;
+        id.height = eval.render_h;
+        id.color_format = static_cast<uint32_t>(eval.color->GetDesc().Format);
         id.jitter_x = eval.jitter_x;
         id.jitter_y = eval.jitter_y;
+        id.mv_scale_x = eval.mv_scale_x;
+        id.mv_scale_y = eval.mv_scale_y;
+        id.view_id = static_cast<uint32_t>(eval.view_id);
+        id.dlss_quality = static_cast<uint32_t>(eval.quality);
+        id.dlss_mv_lowres = !eval.mv_display_res;
+        id.dlss_mv_jittered = eval.mv_jittered;
+        id.dlss_pre_exposure = eval.pre_exposure;
+        id.dlss_exposure_scale = eval.exposure_scale;
+        id.dlss_bias_mask = eval.bias_current_color != nullptr;
         id.raster_jitter_x = in.jitter_current_px[0];
         id.raster_jitter_y = in.jitter_current_px[1];
         id.depth_reversed = frame.reversed_depth;
@@ -1806,7 +1845,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         id.preset = eval.preset;
         id.sharpness = settings::Get().j2_sharpness.load();
         id.dlss_hdr = eval.hdr;
-        id.dlss_auto_exposure = eval.auto_exposure;
+        id.dlss_auto_exposure = eval.auto_exposure && !eval.exposure;
         id.dlss_depth_inverted = frame.reversed_depth;
         id.reset = eval.reset;
         // Measured motion: the capture says there was no camera, and holds no matrices.
@@ -2061,6 +2100,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     s.scene_stream = frame.scene_stream;
     s.last_frame = frame.frame;
     s.measured_last = measured;
+    if (camera_cut_unconfirmed && camera_trust::PoseJump(cam.cut_reason))
+        camera_trust::CommitCut(j2::compute_flow::CameraLane::Dx11, frame.scene_stream, frame.frame);
     if (eval.reset) s.last_reset_frame = frame.frame; // submitted and delivered: this is the reset a measured cut waits for
     (measured ? supplied_measured : supplied_camera).fetch_add(1, std::memory_order_relaxed);
     delivered.fetch_add(1, std::memory_order_relaxed);

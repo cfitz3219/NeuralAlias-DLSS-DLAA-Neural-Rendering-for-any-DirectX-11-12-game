@@ -413,7 +413,14 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
     bu[0] = 1; bu[1] = X; bu[2] = Y; bu[3] = 0; bu[4] = 0; bu[5] = 0; bu[6] = X * X; bu[7] = X * Y; bu[8] = nearness; bu[9] = 0;   bu[10] = nearness * X;
     bv[0] = 0; bv[1] = 0; bv[2] = 0; bv[3] = 1; bv[4] = X; bv[5] = Y; bv[6] = X * Y; bv[7] = Y * Y; bv[8] = 0;   bv[9] = nearness; bv[10] = nearness * Y;
 }
-// One sample per 8x8 block, at its centre: the best vector itself, with no preference for
+// An even search stride on a two-pixel shading grid repeatedly measures just one
+// phase. Balance neighbouring cells on axes where the raster moved by an odd
+// shaded-pixel step. Only the fit uses frame_now as an axis mask. Use the exact
+// same point to measure the vector and to evaluate its projective basis.
+uint2 fit_location(uint2 cell) {
+    return cell * block + block / 2 + (cell & uint2(frame_now & 1u, (frame_now >> 1u) & 1u));
+}
+// One sample per 8x8 block, near its centre: the best vector itself, with no preference for
 // stillness (total_motion.hpp SamplePixel). t_color is bound as the depth; u_enc as the fit's grid
 // (RGBA32F, one texel per block): xy the vector, z the depth's distance from its far end, w 1 when
 // the pictures confirm the vector and 2 when its window also shows movement both ways (only such a
@@ -421,7 +428,7 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
 [numthreads(8, 8, 1)]
 void fit_sample(uint3 id : SV_DispatchThreadID) {
     if (id.x >= gw || id.y >= gh) return;
-    uint2 c = id.xy * block + block / 2;
+    uint2 c = fit_location(id.xy);
     float4 o = 0;
     bool cut = has_cost == 2 && (t_cost[int2(1, 0)] & 15u) != 0; // a scene change: no vector of this pair means anything
     if (!cut && c.x < w && c.y < h) {
@@ -460,7 +467,7 @@ void fit_accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         if (fit_usable(a) && fit_holds(a.z, asfloat(u_cnt.Load(FIT_SPLIT * 4)))) {
             used = a.w > 1.5 ? 3u : 1u; // bit 1: shows movement both ways, and may speak for the tile
             const uint base = gi * FIT_GATHER;
-            const float2 p = float2(cell * block + block / 2) + 0.5 - float2(jitter_x, jitter_y);
+            const float2 p = float2(fit_location(cell)) + 0.5 - float2(jitter_x, jitter_y);
             float bu[FIT_TERMS], bv[FIT_TERMS];
             fit_terms(p, a.z, bu, bv);
             float2 m = 0;
@@ -1481,6 +1488,114 @@ void nb_apply(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && gs[0] != 0) u_cnt.InterlockedAdd(cnt_off + 9 * 4, gs[0]);
+}
+)" R"(
+// Paired-picture stillness on the raw raster. Two blur scales suppress the Fold
+// grid before solving for subpixel translation. Shifts and kernel radii use
+// full-size pixels even when the pictures themselves were folded.
+float3 still_sample(Texture2D<float4> picture, float2 uv, float2 pixel, float sigma) {
+    const float weights[5] = {0.0544887, 0.2442013, 0.4026200, 0.2442013, 0.0544887};
+    float3 sum = 0;
+    [unroll] for (int y = 0; y < 5; ++y) {
+        [unroll] for (int x = 0; x < 5; ++x) {
+            const float2 tap = float2(x - 2, y - 2);
+            const float value = dot(picture.SampleLevel(s_lin, uv + tap * sigma * pixel, 0).rgb,
+                                    float3(54.213, 182.376, 18.411));
+            sum += weights[x] * weights[y] * value * float3(1.0, tap);
+        }
+    }
+    return float3(sum.x, sum.yz / (0.924312 * sigma));
+}
+groupshared float4 still_a[64];
+groupshared float4 still_b[64];
+float2 still_fit(float2 uv, float2 pixel, float sigma, uint lane, float2 phase) {
+    const float3 cur = still_sample(t_cur, uv - phase, pixel, sigma);
+    const float3 prev = still_sample(t_prev, uv + phase, pixel, sigma);
+    const float2 g = (cur.yz + prev.yz) * 0.5;
+    const float error = cur.x - prev.x;
+    still_a[lane] = float4(g.x * g.x, g.y * g.y, g.x * g.y, g.x * error);
+    still_b[lane] = float4(g.y * error, error * error, 0, 0);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint n = 32; n > 0; n /= 2) {
+        if (lane < n) {
+            still_a[lane] += still_a[lane + n];
+            still_b[lane] += still_b[lane + n];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    const float4 a = still_a[0] / 64.0;
+    const float2 b = still_b[0].xy / 64.0;
+    GroupMemoryBarrierWithGroupSync();
+    const float det = a.x * a.y - a.z * a.z;
+    const float lower = 0.5 * (a.x + a.y - length(float2(a.x - a.y, 2.0 * a.z)));
+    const float2 fit = float2(a.y * a.w - a.z * b.x, a.x * b.x - a.z * a.w) / max(det, 1e-6);
+    const float residual = b.y - dot(fit, float2(a.w, b.x));
+    return lower > 0.10 && residual < 16.0 && all(abs(fit) < 64.0) ? fit : float2(1000, 1000);
+}
+
+[numthreads(8, 8, 1)]
+void still_tile(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    const float2 margin = float2(0.03, 0.07);
+    const float2 uv = margin + (1.0 - 2.0 * margin) *
+        (float2(group.xy) + (float2(thread.xy) + 0.5) / 8.0) / float2(64, 16);
+    const float2 phase = 0.5 * float2(dj_x, dj_y) / float2(w, h);
+    const float2 pixel = 1.0 / float2(ew, eh);
+    const float2 fine = still_fit(uv, pixel, 2.5, lane, phase);
+    const float2 coarse = still_fit(uv, pixel, 4.0, lane, phase);
+    if (lane == 0)
+        u_enc[group.xy] = any(fine >= 1000.0) || any(coarse >= 1000.0)
+                       ? float4(1000, 1000, 1000, 1000) : float4(fine, coarse);
+}
+
+groupshared float4 still_sorted[128];
+groupshared uint still_count;
+[numthreads(128, 1, 1)]
+void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    // VARIANT: camera/scene-pair-ranking
+    // Reduce the already measured tiles to 40 independent neighbourhoods.
+    // No engine vectors, camera fit or downstream motion enter these votes.
+    const bool site = group.x >= 4;
+    const uint index = site ? group.x - 4 + 20*group.y : 0;
+    const uint2 cell = uint2(index % 8, index / 8);
+    if (lane == 0) still_count = 0;
+    const uint row = cell.y*16/5;
+    const uint rows = (cell.y+1)*16/5 - row;
+    const uint2 tile = site ? uint2(cell.x*8, row) + uint2(lane%8, lane/8)
+                            : group.xy * uint2(16, 8) + uint2(lane % 16, lane / 16);
+    const float4 v = site && lane >= 8*rows ? float4(1000,1000,1000,1000) : t_cur.Load(int3(tile,0));
+    still_sorted[lane] = v;
+    GroupMemoryBarrierWithGroupSync();
+    if (v.x < 1000.0) InterlockedAdd(still_count, 1);
+    for (uint size = 2; size <= 128; size *= 2) {
+        for (uint step = size / 2; step > 0; step /= 2) {
+            const uint peer = lane ^ step;
+            const float4 a = still_sorted[lane];
+            const float4 b = still_sorted[peer];
+            GroupMemoryBarrierWithGroupSync();
+            still_sorted[lane] = ((lane & size) == 0) == (lane < peer) ? min(a, b) : max(a, b);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (lane == 0) {
+        const uint n = max(still_count, 1u);
+        const float4 fit = (still_sorted[(n-1)/2]+still_sorted[n/2])*0.5;
+        if (!site) {
+            u_enc[group.xy] = n >= 28 ? fit : float4(1000,1000,1000,1000);
+            return;
+        }
+        const float2 uv = float2(0.03, 0.07) + float2(0.94, 0.86) * (float2(cell)+0.5) / float2(8,5);
+        const int2 p = int2(uv * float2(w,h) + float2(jitter_x,jitter_y));
+        const float z = t_color[p].x;
+        const float4 near_z = float4(t_color[p+int2(4,0)].x,t_color[p-int2(4,0)].x,
+                                     t_color[p+int2(0,4)].x,t_color[p-int2(0,4)].x);
+        const float2 slope = (near_z.xz - near_z.yw) / 8.0;
+        const float2 bend = abs((near_z.xz + near_z.yw)*0.5 - z);
+        const float2 mean = (fit.xy+fit.zw)*0.5;
+        const bool valid = n>=5 && length(fit.xy-fit.zw) < .25+.10*length(mean)
+                         && (t_cost[int2(1,0)] & 15u)==0;
+        u_cnt.Store4(24*index,asuint(float4(mean,valid ? z : -1.0,slope.x)));
+        u_cnt.Store2(24*index+16,asuint(float2(slope.y,max(bend.x,bend.y))));
+    }
 }
 )";
 

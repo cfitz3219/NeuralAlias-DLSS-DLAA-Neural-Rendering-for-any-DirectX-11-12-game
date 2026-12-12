@@ -4377,6 +4377,43 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         na::native_d3d11::FormatStatus(line11, sizeof line11);
         const char* gpu = std::strstr(line11, "gpu_ms{");
         const char* f11 = std::strstr(line11, "fold11{");
+        test::CaptureScratch motion_capture;
+        if (fold_nvidia && fold_measured && switched_at >= 0)
+            expect(motion_capture.Open(L"NA-fold-motion-"), "created a folder for the folded motion capture");
+        if (!motion_capture.Path().empty()) {
+            const auto& capture = motion_capture.Path();
+            na::capture::j2::Request(1, capture.c_str());
+            const auto status_count = []() {
+                char status[8192]{};
+                na::native_d3d11::FormatStatus(status, sizeof status);
+                const char* count = std::strstr(status, "sampled_motion=");
+                return count ? std::strtoull(count + std::strlen("sampled_motion="), nullptr, 10) : 0ull;
+            };
+            const auto before = status_count();
+            run(frame++);
+            expect(status_count() == before + 1, "capturing keeps the level's normal sampled motion on the recorded frame");
+            // Present until the GPU copy is collected. The file can exist while the worker is still writing it.
+            for (int i = 0; i < 80 && !na::capture::j2::GetStats().written; ++i) run(frame++);
+            expect(test::WaitForCaptureWrites() && na::capture::j2::GetStats().written == 1,
+                   "one complete frame reached the capture folder");
+            std::ifstream input(capture / "00000-meta.json");
+            const std::string meta{std::istreambuf_iterator<char>(input), {}};
+            input.close();
+            const auto block = na::fold::BlockFor(na::fold::ModeFrom(fold_level));
+            const auto size = "\"size\": [" + std::to_string(g.w / block.x) + ", " + std::to_string(g.h / block.y) + "]";
+            const auto plane = [&](const char* name, uint32_t w, uint32_t h) {
+                const auto entry = std::string("\"name\": \"") + name + "\", \"width\": " + std::to_string(w) +
+                                   ", \"height\": " + std::to_string(h) + ",";
+                return meta.find(entry) != std::string::npos;
+            };
+            const auto scale = block.y == 2 ? "\"mv_scale\": [0.5000, 0.5000]" : "\"mv_scale\": [0.5000, 1.0000]";
+            expect(meta.find(size) != std::string::npos && meta.find(scale) != std::string::npos,
+                   "capture describes the evaluated grid and both motion scales");
+            expect(plane("color", g.w / block.x, g.h / block.y) && plane("depth", g.w / block.x, g.h / block.y) &&
+                   plane("motion", g.w / block.x, g.h / block.y), "capture saves the three evaluated inputs together");
+            expect(plane("source_color", g.w, g.h) && plane("source_depth", g.w, g.h),
+                   "capture also saves original full-size color and depth");
+        }
         // E. The other level, straight from this one.
         const uint32_t other_level = fold_level == 1 ? 2u : 1u;
         const char* other_name = other_level == 2 ? "Performance" : "Quality";
@@ -4547,6 +4584,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
                         "the game's own picture changes by %.5f from frame to frame, DLAA's by %.5f\n",
                         kTruthFirst, kTruthFirst + n - 1, n ? against / n : 0.0, own_n ? own_change / own_n : 0.0, dlaa_change / dlaa_n);
         }
+        // This fixture uses ExitProcess, so automatic destructors will not run.
+        if (!motion_capture.Path().empty()) expect(motion_capture.Close(), "fold capture writer stopped and folder released");
         DeleteFileW(ini.c_str());
         if (g_failed) std::printf("FAIL: %d fold check(s) failed\n", g_failed);
         else std::printf("PASS: DLSS %s on the native DX11 route\n", level_name);

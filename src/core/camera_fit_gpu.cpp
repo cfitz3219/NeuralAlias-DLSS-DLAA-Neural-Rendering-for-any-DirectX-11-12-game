@@ -523,6 +523,7 @@ bool CameraFit::Collect(uint32_t slot, FitResult* out)
     auto f = [&](int i) { float v; std::memcpy(&v, &w[i], 4); return v; };
     *out = FitResult{};
     out->accepted = w[27] != 0;
+    if (out->accepted) std::memcpy(out->correction, w, sizeof out->correction);
     for (int k = 0; k < 6; ++k) out->theta[k] = f(17 + k);
     out->energy0 = f(23);
     out->samples0 = static_cast<uint32_t>(f(24));

@@ -3,6 +3,7 @@
 // provider both call these, so one test covers both. Synthetic data only.
 #include "test_support.hpp"
 #include "providers/camera/camera_admission.hpp"
+#include "host_dx12/native11/camera_pick.hpp"
 
 #include <cstring>
 
@@ -92,6 +93,98 @@ std::vector<uint8_t> Recorded()
 int main()
 {
     return test::run({
+        {"a square inverse pair cannot hide the scene camera later in the same buffer", [] {
+            const auto square = Camera(.15, {2,4,6}, 5.67, 1.);
+            const auto world = Camera(.18, {2,4,6});
+            Matrix inverse{};
+            auto bytes = Block(384, 0, square);
+            CHECK(Invert(square, inverse));
+            Store(bytes, 64, inverse);
+            Store(bytes, 192, world);
+            CHECK(Invert(world, inverse));
+            Store(bytes, 256, inverse);
+            const auto old = na::native11::FindCamera(bytes, 1);
+            CHECK(old.found && old.offset == 0);
+            const auto scene_pick = na::native11::FindCamera(bytes, 1, kW, kH);
+            CHECK(scene_pick.found && scene_pick.offset == 192);
+            CHECK(!scene::Fits(old.vp, kW, kH));
+            CHECK(scene::Fits(old.vp, 1024, 1024));
+            CHECK(scene::Fits(world, 1712, 720));
+            bytes.resize(128);
+            CHECK(!na::native11::FindCamera(bytes, 1, kW, kH).found);
+        }},
+        {"static depth and pictures contradict an oscillating view, even on the most draws", [] {
+            scene::Pictures pictures;
+            scene::Selector ballot, solo;
+            scene::Decision pick{}, single{};
+            scene::Choice pair[2]{{{1,0,256,0}, {}, 900, true}, {{2,0,256,0}, {}, 16, false}};
+            for (uint64_t frame=1; frame<=7; ++frame) {
+                pair[0].vp = Camera(frame%2 ? .0005 : 0., {1,2,3});
+                pair[1].vp = Camera(0., {1,2,3});
+                pick = ballot.Pick(pictures, 4, frame, kW, kH, pair, 2);
+                single = solo.Pick(pictures, 4, frame, kW, kH, pair, 1);
+                if (frame <= 4) CHECK(!single.withhold);
+                scene::Evidence e{4,frame,frame-1,kW,kH,{}};
+                for (auto& site : e.sites) site.z = .2f;
+                pictures.Publish(e);
+            }
+            CHECK(pick.index == 0 && pick.withhold && pick.sites == 40);
+            // Once the view moves, the less frequent binding predicts the
+            // measured displacement at BOTH depths and earns the selection.
+            for (uint64_t frame=8; frame<=12; ++frame) {
+                pair[0].vp = Camera(0., {1,2,3});
+                pair[1].vp = Camera(0., {1.+.001*double(frame-7),2,3});
+                pick = ballot.Pick(pictures, 4, frame, kW, kH, pair, 2);
+                scene::Evidence e{4,frame,frame-1,kW,kH,{}};
+                for (unsigned j=0; j<40; ++j) {
+                    const float z = j%2 ? .025f : .13f;
+                    e.sites[j] = {10.8f*z,0,z,0,0,0};
+                }
+                pictures.Publish(e);
+            }
+            CHECK(pick.index == 1 && !pick.withhold);
+            CHECK(single.withhold);
+            CHECK(!solo.Pick(pictures, 7, 8, kW, kH, pair, 1).withhold);
+            CHECK(!ballot.Pick(pictures, 4, 20, kW, kH, pair, 1).withhold);
+        }},
+        {"real 3D parallax, foreground movers and zoom do not count as false motion", [] {
+            scene::Evidence e{3,12,11,kW,kH,{}}, old{3,11,10,kW,kH,{}};
+            const auto prev = Camera(0., {1,2,3});
+            const auto cur = Camera(0., {1.001,2,3});
+            for (unsigned i=0; i<40; ++i) {
+                const float z = i%2 ? .025f : .13f;
+                // Translation proportional to inverse distance. The nearest
+                // strip moves independently of both world depths.
+                e.sites[i] = old.sites[i] = {i>=32 ? -1.4f : 10.8f*z,0,z,0,0,0};
+            }
+            auto g = scene::Compare(cur, prev, e, old);
+            CHECK(g.Broad() && g.matched == 32 && !g.Refutes());
+            for (unsigned i=0; i<40; ++i) {
+                auto& site = e.sites[i];
+                site.x = float(.94 * ((i%8+.5)/8.-.5) * kW * .001);
+                site.y = float(.86 * ((i/8+.5)/5.-.5) * kH * .001);
+            }
+            g = scene::Compare(prev, Camera(0., {1,2,3}, 1.5015), e, old);
+            CHECK(g.matched == 40 && !g.Refutes());
+            // A slow uniform turn and opposite motion at the edges are
+            // individually small enough to be noise. Their pattern is not.
+            for (unsigned i=0; i<40; ++i) {
+                e.sites[i] = old.sites[i] = {.10f,0,.2f,0,0,0};
+            }
+            CHECK(!scene::Compare(cur, prev, e, old).Still());
+            for (unsigned i=0; i<40; ++i)
+                e.sites[i].x = i%8<4 ? -.15f : .15f;
+            CHECK(!scene::Compare(cur, prev, e, old).Still());
+            // Unknown depth, too few patches, only one side of the screen,
+            // and discontinuities in depth must all abstain.
+            for (unsigned i=0; i<40; ++i) e.sites[i] = {0,0,i<19 ? .2f : -1.f,0,0,0};
+            const auto pan = Camera(.001, {1,2,3});
+            CHECK(!scene::Compare(pan, prev, e, old).Broad());
+            for (unsigned i=0; i<40; ++i) e.sites[i].z = i%8<4 ? .2f : -1.f;
+            CHECK(!scene::Compare(pan, prev, e, e).Broad());
+            for (auto& s : e.sites) { s.z = .2f; s.spread = .3f; }
+            CHECK(!scene::Compare(pan, prev, e, old).Refutes());
+        }},
         {"a camera that keeps its place for four scene frames starts the camera", [] {
             StartWithoutInverse start;
             const StartSlot slot{3, 0, 1280, 320};

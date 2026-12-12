@@ -15,6 +15,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "core/referee_placement.hpp"
 #include "core/referee_jitter.hpp"
 #include "host_dx12/settings.hpp"
@@ -321,6 +322,7 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
             const uint64_t proof = path == PlacementPath::Native11 ? 90010 : 0;
             if (dropout) rg::NoteSceneMeshes(path, subject == Control::Overlays ? 40u : 0u, 0);
             const auto amount = [&] { return rg::SceneJitterAmount(&d, path, 1, 2, 3, ordinal, proof); };
+            bool wobble = false;
             const auto window = [&](uint8_t strength) {
                 unsigned witnessed_black = 0;
                 for (unsigned i = 0; i < (dropout ? 48u : coverage ? 24u : 8u); ++i) {
@@ -350,12 +352,26 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                         }
                     }
                     if (coverage) {
-                        // The genuine scene motion is present in the source
-                        // and the supplied vectors. The raster shift is not.
-                        a = rs::Render(1.4f, 0.f, 0.f, 0);
-                        b = rs::Render(1.4f + rs::kU[0], rs::kU[1], 0.f, 0);
-                        c = rs::Render(0.f, 0.f, 0.f, 0);
-                        e = rs::Render(rs::kU[0], rs::kU[1], 0.f, 0);
+                        // The background follows the declared jitter. The moving
+                        // strip at the top misses it, with its true motion supplied.
+                        a = rs::Render(1.4f-x, -y, 0, 0);
+                        b = rs::Render(1.4f+x, y, 0, 0);
+                        c = e = rs::Render(0, 0, 0, 0);
+                        for (unsigned v = 0; v < 24; ++v) for (unsigned u = 0; u < rs::kW; ++u) {
+                            const auto at = v * rs::kW + u;
+                            a.v[at] = rs::Scene(u + .5f - 1.4f, v + .5f);
+                            b.v[at] = rs::Scene(u + .5f - 1.4f - rs::kU[0], v + .5f - rs::kU[1]);
+                            e.v[at] = rs::Scene(u + .5f - rs::kU[0], v + .5f - rs::kU[1]);
+                        }
+                        // The same static panel at input. Only the second
+                        // case vibrates in the delivered picture.
+                        const float scale = wobble ? .8f : 0.f;
+                        for (unsigned v = 90; v < 133; ++v) for (unsigned u = 126; u < 254; ++u) {
+                            const auto at = v * rs::kW + u;
+                            a.v[at] = b.v[at] = rs::Scene(u + .5f - 1.4f, v + .5f);
+                            c.v[at] = rs::Scene(u + .5f - scale*x, v + .5f - scale*y);
+                            e.v[at] = rs::Scene(u + .5f + scale*x, v + .5f + scale*y);
+                        }
                     }
                     if (dropout) {
                         // Only the input has the small black island. Its onset and return
@@ -373,7 +389,11 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                     auto old_screen = ScreenTexture(d, l, rs::ScreenBytes(c), keep);
                     auto new_screen = ScreenTexture(d, l, rs::ScreenBytes(e), keep);
                     ComPtr<ID3D12Resource> motion;
-                    if (coverage) motion = MotionTexture(d, l, rs::Motion(), keep);
+                    if (coverage) {
+                        auto vectors = rs::Motion();
+                        std::fill(vectors.begin() + 2 * 24 * rs::kW, vectors.end(), 0.f);
+                        motion = MotionTexture(d, l, vectors, keep);
+                    }
                     if (!old_input || !new_input || !old_output || !new_output || !old_screen || !new_screen ||
                         (coverage && !motion)) return false;
                     Run(d, l);
@@ -411,7 +431,7 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                             (coverage && (line.find("src=code referee ") != std::string::npos ||
                                           line.find("referee_coverage_trial") != std::string::npos))) std::puts(line.c_str());
                     }
-                    if (amount() != strength) return true;
+                    if (amount() != strength || (coverage && confirms)) return true;
                 }
                 return true;
             };
@@ -438,11 +458,25 @@ int TestAdaptiveJitter(test::Device& d, test::List& l, bool localized = false, b
                 REQUIRE(window(normal_jitter));
                 const auto held = counts();
                 CHECK(confirms == 0);                 // no trial began under another's experiment
-                CHECK(held.busy > before.busy);       // and it had wanted to: the evidence was there
+                if (coverage) CHECK(held.busy == before.busy); // edges alone cannot request an experiment
+                else CHECK(held.busy > before.busy);
                 CHECK(held.go == before.go);
                 CHECK(amount() == normal_jitter);
                 na::referee_ledger::Judge(Control::WorldRoute, false, 1, false, false); // the other experiment ends, kept
                 REQUIRE(window(normal_jitter));
+                if (coverage) {
+                    CHECK(confirms == 0 && counts().go == before.go);
+                    CHECK(!CoverageMotion(lane).Current() && !rg::CoverageMoveMask(path));
+                    wobble = true;
+                    REQUIRE(window(normal_jitter));
+                    const auto id = CoverageMotion(lane).Current();
+                    CHECK(id && rg::CoverageMoveMask(path) == (1u << unsigned(LeftClass::OwnViewport)));
+                    CHECK(!CoverageMotion(1u - lane).Current());
+                    CoverageMotion(lane).Reject(id);
+                    const auto decision = rg::LastCoverageDecision(path);
+                    CHECK(decision.trial < 0 && !decision.kept && decision.cls == int(LeftClass::OwnViewport));
+                    CHECK(!CoverageMotion(lane).Current() && !rg::CoverageMoveMask(path));
+                }
                 const auto freed = counts();
                 CHECK(confirms >= 1);                 // the same vibration now begins the trial
                 CHECK(freed.go > held.go);
@@ -674,6 +708,7 @@ int main(int argc, char** argv)
         const auto subject = std::strcmp(argv[1], "--dropout-permit") == 0 ? Control::StillMeshMove :
                              std::strcmp(argv[1], "--overlay-permit") == 0 ? Control::Overlays : Control::CoverageMove;
         REQUIRE(TestAdaptiveJitter(d, l, false, false, 1, subject) == 0);
+        if (subject == Control::CoverageMove) REQUIRE(TestAdaptiveJitter(d, l, false, false, 2, subject) == 0);
         CHECK(na::background::Stop(3000));
         return test::finish("referee_picture_permit");
     }

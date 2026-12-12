@@ -69,6 +69,11 @@ struct CameraFacts {
     // start or continue rule (providers/camera/camera_admission.hpp), or re-read at the place learned
     // from one. The consumer uses it as given; it cannot repeat a proof that spans several frames.
     std::optional<std::array<double, 16>> no_inverse_pose;
+    // Exact normalized pair chosen from this binding. A second scan might
+    // return another camera from the same buffer.
+    std::optional<std::array<double, 16>> paired_pose;
+    uint64_t paired_offset = 0;
+    bool withhold_pair = false;
 };
 
 // The raster sample of this frame's scene: how the scene was drawn, known whether or not any camera
@@ -311,7 +316,7 @@ void SetDepthReads(bool enabled);
 //             no matrix write. Every frame is handed over without a camera.
 // Live: takes effect on the next frame, either way round.
 enum class CameraUse : uint8_t { Required = 0, Optional = 1, Off = 2 };
-void SetCameraUse(CameraUse use);
+void SetCameraUse(CameraUse use, bool rank_scene = true);
 void SetEvaluationPaused(bool paused);
 ProviderStats Stats();
 int FormatStatus(char* out, unsigned long n); // one status line: "native11 frames= fired= ..."

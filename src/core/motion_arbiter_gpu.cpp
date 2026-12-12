@@ -21,10 +21,13 @@ ByteAddressBuffer t_fix      : register(t6);   // M3 correction G (16 floats) + 
 Texture2D<float2> t_est      : register(t7);   // measured total motion behind tier 1 (F_EST)
 Texture2D<float>  t_estvalid : register(t8);   // its validity (F_ESTMASK)
 Texture2D<float4> t_observations : register(t9); // W marks strong matches before the temporal filter
+Texture2D<float4> t_still : register(t10); // eight regions, two picture displacement witnesses each
+Texture2D<float4> t_estimated_decisions : register(t11);
 RWTexture2D<float2> u_xy     : register(u0);
 RWTexture2D<uint>   u_prov   : register(u1);
 RWByteAddressBuffer u_stats  : register(u2);
 RWTexture2D<float>  u_valid  : register(u3);   // DeriveResidual: per-pixel validity
+RWByteAddressBuffer u_background : register(u4); // validity, dominant XY, eight stillness weights
 
 cbuffer C : register(b0) {
     row_major float4x4 inv_vp_cur;   // row-major storage (same bytes as the CPU Mat4), row-vector algebra
@@ -61,6 +64,12 @@ cbuffer C : register(b0) {
 #define PROV_ESTIMATED 4u
 #define PROV_F_FILTERED 0x10u
 #define PROV_F_OFFSCREEN 0x20u
+
+uint2 sample_size() { return uint2(out_size & 65535u, out_size >> 16); }
+uint2 sample_step() { return uint2(max(sample & 255u, 1u), max((sample >> 8) & 255u, 1u)); }
+uint2 source_at(uint2 q) {
+    return sample == 0u ? q : q * sample_step() + uint2((sample >> 16) & 255u, sample >> 24);
+}
 
 // Bit test: exponent all ones = Inf or NaN. isnan()/isinf() can be folded away by compilers/drivers.
 bool finite1(float a) { return (asuint(a) & 0x7fffffffu) < 0x7f800000u; }
@@ -175,13 +184,115 @@ uint supported_motion(uint2 p, float d, float2 camera, out float2 motion) {
 }
 #endif
 
+#ifdef VERIFIED_STILLNESS
+// Measure's direct and recovered movers keep their own answer. A null
+// decisions texture never qualifies a measured estimate for suppression.
+bool measured_background(uint2 ep) {
+    const uint why = uint(t_estimated_decisions[ep].z + 0.5) & 15u;
+    return why == 2u || why == 3u || why == 7u;
+}
+float region_weight(uint2 at) {
+    return asfloat(u_background.Load((3u + at.y * 4u + at.x) * 4u));
+}
+float2 steady_motion(uint2 p, float2 v) {
+    [branch] if (u_background.Load(0) == 0u) return v;
+    const float2 dominant = asfloat(u_background.Load2(4));
+    const float support = (1.0 - smoothstep(0.13, 0.30, length(v - dominant))) *
+                          (1.0 - smoothstep(0.8, 1.0, length(v)));
+    if (support == 0.0) return v;
+    const float2 margin = float2(0.03, 0.07);
+    const float2 uv = (float2(p) + 0.5) / float2(width, height);
+    if (any(uv < margin) || any(uv > 1.0 - margin)) return v;
+    const float2 region = clamp((uv - margin) / (1.0 - 2.0 * margin) * float2(4, 2) - 0.5,
+                                0.0, float2(3, 1));
+    const uint2 a = uint2(region), b = min(a + 1, uint2(3, 1));
+    const float2 f = frac(region);
+    const float weight = lerp(lerp(region_weight(a), region_weight(uint2(b.x, a.y)), f.x),
+                              lerp(region_weight(uint2(a.x, b.y)), region_weight(b), f.x), f.y);
+    return v * (1.0 - weight * support);
+}
+
+groupshared float2 background_vectors[64];
+groupshared uint background_count, picture_still;
+[numthreads(64, 1, 1)]
+void still_background(uint lane : SV_GroupIndex) {
+    if (lane == 0) {
+        background_count = 0;
+        picture_still = 0;
+        u_background.Store(0, 0);
+        float4 sorted[8];
+        uint count = 0;
+        [unroll] for (uint i = 0; i < 8; ++i) {
+            float4 v = t_still[uint2(i % 4, i / 4)];
+            const bool known = all(abs(v) < 100.0);
+            const float weight = known
+                ? (1.0 - smoothstep(0.05, 0.105, max(length(v.xy), length(v.zw)))) *
+                  (1.0 - smoothstep(0.035, 0.085, length(v.xy - v.zw)))
+                : 0.0;
+            u_background.Store((3u + i) * 4u, asuint(weight));
+            if (known) {
+                // Independent component medians, as in the picture fit.
+                for (uint j = 0; j < count; ++j) {
+                    const float4 lower = min(sorted[j], v);
+                    v = max(sorted[j], v);
+                    sorted[j] = lower;
+                }
+                sorted[count++] = v;
+            }
+        }
+        if (count >= 5) {
+            const float4 scene = (sorted[(count - 1) / 2] + sorted[count / 2]) * 0.5;
+            picture_still = max(length(scene.xy), length(scene.zw)) <= 0.075;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (picture_still == 0u) return;
+    const uint2 grid = sample == 0u ? uint2(width, height) : sample_size();
+    const float2 uv = float2(0.12, 0.15) + (float2(lane % 8, lane / 8) + 0.5) * float2(0.66, 0.63) / 8.0;
+    const uint2 q = uint2(uv * float2(grid)), p = source_at(q);
+    float2 v = 0;
+    bool valid = false;
+    if (all(p < uint2(width, height))) {
+        if (flags & F_EST) {
+            const bool folded = (flags & F_ESTFOLD) != 0u;
+            const uint2 ep = folded ? q : p;
+            v = t_est[ep] * (folded ? float2(sample_step()) : float2(1, 1));
+            valid = measured_background(ep) && (!(flags & F_ESTMASK) || mask_state(t_estvalid[ep]) == 0u);
+        } else if (flags & F_T2) {
+            bool offscreen;
+            valid = reproject(p.x, p.y, t_depth[p], v, offscreen) && !offscreen;
+        }
+    }
+    valid = valid && finite2(v) && all(abs(v) < 100.0);
+    if (valid) InterlockedAdd(background_count, 1);
+    background_vectors[lane] = valid ? v : float2(1000, 1000);
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint size = 2; size <= 64; size *= 2) {
+        for (uint step = size / 2; step > 0; step /= 2) {
+            const uint peer = lane ^ step;
+            const float2 a = background_vectors[lane], b = background_vectors[peer];
+            GroupMemoryBarrierWithGroupSync();
+            background_vectors[lane] = ((lane & size) == 0) == (lane < peer) ? min(a, b) : max(a, b);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    if (lane == 0 && background_count >= 16) {
+        const float2 v = (background_vectors[(background_count - 1) / 2] + background_vectors[background_count / 2]) * 0.5;
+        if (length(v) < 1.0) {
+            u_background.Store2(4, asuint(v));
+            u_background.Store(0, 1);
+        }
+    }
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     // p: the full-size pixel decided (every input is read there); q: where its result is written.
     uint2 p = id.xy, q = id.xy;
     if (sample != 0u) {
-        if (id.x >= (out_size & 0xffffu) || id.y >= (out_size >> 16)) return;
-        p = id.xy * uint2(max(sample & 255u, 1u), max((sample >> 8) & 255u, 1u)) + uint2((sample >> 16) & 255u, sample >> 24);
+        if (any(id.xy >= sample_size())) return;
+        p = source_at(q);
     }
     if (p.x >= width || p.y >= height) return;
     float2 o = 0;
@@ -213,8 +324,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (ms == 0u) {
             float2 e = t_est[ep];
             // Folded pixels to the full-size pixels every other tier and the output are in.
-            if (est_fold) e *= float2(max(sample & 255u, 1u), max((sample >> 8) & 255u, 1u));
+            if (est_fold) e *= float2(sample_step());
             if (finite2(e)) {
+#ifdef VERIFIED_STILLNESS
+                if (measured_background(ep)) e = steady_motion(p, e);
+#endif
                 u_xy[q] = e;
                 u_prov[q] = PROV_ESTIMATED;
                 stat(8);
@@ -290,6 +404,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #endif
     o = c + r;
+#ifdef VERIFIED_STILLNESS
+    if (!have_res && !offscreen) o = steady_motion(p, o);
+#endif
     prov = have_res ? PROV_CAMERA_RESIDUAL : PROV_CAMERA;
     if (filtered) prov |= PROV_F_FILTERED;
     if (offscreen) { prov |= PROV_F_OFFSCREEN; stat(5); }
@@ -359,7 +476,7 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     ranges[0].BaseShaderRegister = 0;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-    ranges[1].NumDescriptors = 4;
+    ranges[1].NumDescriptors = kUavs;
     ranges[1].BaseShaderRegister = 0;
     ranges[1].OffsetInDescriptorsFromTableStart = kSrvs;
     D3D12_ROOT_PARAMETER params[2]{};
@@ -397,6 +514,11 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
         if (!make_pipeline("main", nullptr, pso_)) return false;
         const D3D_SHADER_MACRO verified[]{{"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
         make_pipeline("main", verified, pso_supported_); // optional; base arbitration remains available
+        const D3D_SHADER_MACRO still[]{{"VERIFIED_STILLNESS", "1"}, {nullptr, nullptr}};
+        const D3D_SHADER_MACRO both[]{{"VERIFIED_STILLNESS", "1"}, {"IMAGE_VERIFIED_RESIDUALS", "1"}, {nullptr, nullptr}};
+        if (make_pipeline("still_background", still, pso_still_background_) &&
+            make_pipeline("main", still, pso_still_))
+            make_pipeline("main", both, pso_still_supported_);
     }
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -432,6 +554,11 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                nullptr, IID_PPV_ARGS(&dummy_stats_))))
         return false;
+    if (pso_still_ && pso_still_background_) {
+        bd.Width = 48ull * slots_;
+        device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        nullptr, IID_PPV_ARGS(&still_background_));
+    }
     bd.Width = 256;
     bd.Flags = D3D12_RESOURCE_FLAG_NONE;
     return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -493,6 +620,8 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     if (residual && in.tier3_mask) flags |= 16u;
     if (residual && in.tier3_valid) flags |= 32u;
     const bool have_support = use2 && residual && in.tier3_mask && in.tier3_valid && in.image_verified_residuals && pso_supported_;
+    const bool still = in.still_regions && still_background_ && (have_support ? pso_still_supported_ : pso_still_) &&
+                       (use_est ? in.measured_decisions != nullptr : use2);
     if (out.stats) flags |= 64u;
     if (use2 && in.fix) flags |= 128u;
     if (use1 && in.tier1_source == Tier1Source::Estimated) flags |= 256u; // label and counter only
@@ -528,6 +657,8 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     srv(7, use_est ? in.estimated_motion : nullptr, DXGI_FORMAT_R32G32_FLOAT, dummy2_.Get());
     srv(8, use_est ? in.estimated_valid : nullptr, DXGI_FORMAT_R32_FLOAT, dummy_.Get());
     srv(9, have_support && extent_ok(in.pair_observations) ? in.pair_observations : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
+    srv(10, still ? in.still_regions : nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT, nullptr);
+    srv(11, still && use_est ? in.measured_decisions : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT, nullptr);
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -545,6 +676,9 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
         device_->CreateUnorderedAccessView(out.stats ? out.stats : dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 2));
         d.Format = DXGI_FORMAT_R32_FLOAT;
         device_->CreateUnorderedAccessView(dummy_uav_.Get(), nullptr, &d, cpu(kSrvs + 3)); // u3 unused by main
+        b.Buffer.FirstElement = still ? 12u * frame_slot : 0u;
+        b.Buffer.NumElements = still ? 12u : 8u;
+        device_->CreateUnorderedAccessView(still ? still_background_.Get() : dummy_stats_.Get(), nullptr, &b, cpu(kSrvs + 4));
     }
 
     Constants c{};
@@ -566,11 +700,21 @@ bool Arbiter::Dispatch(ID3D12GraphicsCommandList* list, const Inputs& in, const 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(root_.Get());
-    list->SetPipelineState(have_support ? pso_supported_.Get() : pso_.Get());
     D3D12_GPU_DESCRIPTOR_HANDLE g = heap_->GetGPUDescriptorHandleForHeapStart();
     g.ptr += static_cast<UINT64>(base) * stride_;
     list->SetComputeRootDescriptorTable(0, g);
     list->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);
+    if (still) {
+        D3D12_RESOURCE_BARRIER order{};
+        order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        order.UAV.pResource = still_background_.Get();
+        list->ResourceBarrier(1, &order);
+        list->SetPipelineState(pso_still_background_.Get());
+        list->Dispatch(1, 1, 1);
+        list->ResourceBarrier(1, &order);
+    }
+    list->SetPipelineState(still ? (have_support ? pso_still_supported_.Get() : pso_still_.Get())
+                                : (have_support ? pso_supported_.Get() : pso_.Get()));
     list->Dispatch((out.width + 7) / 8, (out.height + 7) / 8, 1);
     // Whole-tier rejections are known on the CPU side (extent checks) and are
     // added by DecodeStats, exactly like motion_arbiter.cpp:138-140.

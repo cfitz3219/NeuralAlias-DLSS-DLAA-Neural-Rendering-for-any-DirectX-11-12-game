@@ -249,6 +249,15 @@ Scene MakeScene(const Camera& c)
 int main()
 {
     return test::run({
+        {"balance only the folded axes that exchange sampling phases", [] {
+            CHECK(screen::FitPhaseMask(2,2,-.490245f,-.860319f) == 2u);
+            CHECK(screen::FitPhaseMask(2,2,1.509755f,1.139681f) == 2u);
+            CHECK(screen::FitPhaseMask(2,2,-.860319f,.490245f) == 1u);
+            CHECK(screen::FitPhaseMask(2,1,1.f,1.f) == 1u);
+            CHECK(screen::FitPhaseMask(2,2,1.f,-1.f) == 3u);
+            CHECK(screen::FitPhaseMask(2,2,0.f,0.f) == 0u);
+            CHECK(screen::FitPhaseMask(1,1,1.f,-1.f) == 0u);
+        }},
         {"perspective motion survives a distant contradiction only with local depth support", [] {
             screen::TileGrid tiles;
             tiles.Shape(192, 64, 64);

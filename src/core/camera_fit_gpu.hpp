@@ -45,6 +45,7 @@
 namespace na::motion::gpu {
 
 struct FitResult {
+    float correction[16]{}; // G from the existing retired readback
     bool accepted = false;
     float theta[6] = {};
     float energy0 = 0, energy = 0; // mean robust error at theta = 0 / at the fit

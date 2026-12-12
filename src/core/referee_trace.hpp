@@ -286,6 +286,7 @@ struct JitterVibration {
     struct Sample {
         float phase_x = 0, phase_y = 0;
         float presented = 0, reconstructed = 0;
+        float screen_projection = 0, output_projection = 0;
     };
     std::array<Sample, 8> pairs{};
     unsigned count = 0, cursor = 0, misses = 0;
@@ -297,7 +298,13 @@ struct JitterVibration {
             return;
         }
         misses = 0;
-        pairs[cursor] = {d.phase_x, d.phase_y, d.PhaseProjection(d.presented), d.PhaseProjection(d.reconstructed)};
+        // An erroneous input displacement alone can make PhaseProjection
+        // oscillate on a perfectly steady screen. Check actual motion as well.
+        const auto direct = [&](const TileShift& s) {
+            return (s.x * d.phase_x + s.y * d.phase_y) / std::hypot(d.phase_x, d.phase_y);
+        };
+        pairs[cursor] = {d.phase_x, d.phase_y, d.PhaseProjection(d.presented), d.PhaseProjection(d.reconstructed),
+                         direct(d.presented), direct(d.reconstructed)};
         cursor = (cursor + 1) % pairs.size();
         count = (std::min)(count + 1, static_cast<unsigned>(pairs.size()));
     }
@@ -306,18 +313,23 @@ struct JitterVibration {
     {
         if (count < 6) return {};
         float xmin = 0, xmax = 0, ymin = 0, ymax = 0, sum = 0;
-        unsigned same = 0, opposite = 0;
+        unsigned same = 0, opposite = 0, forward = 0, backward = 0;
+        float direct_sum = 0;
         for (unsigned i = 0; i < count; ++i) {
             const auto& sample = pairs[i];
             xmin = (std::min)(xmin, sample.phase_x); xmax = (std::max)(xmax, sample.phase_x);
             ymin = (std::min)(ymin, sample.phase_y); ymax = (std::max)(ymax, sample.phase_y);
             const float shift = output ? sample.reconstructed : sample.presented;
+            forward += sample.screen_projection >= .03f && sample.output_projection >= .03f;
+            backward += sample.screen_projection <= -.03f && sample.output_projection <= -.03f;
+            direct_sum += sample.screen_projection;
             same += shift >= .03f;
             opposite += shift <= -.03f;
             sum += shift;
         }
         if (xmin > -.15f || xmax < .15f || ymin > -.15f || ymax < .15f) return {};
-        return {sum / count, true, same >= count - 1 || opposite >= count - 1};
+        const bool visible = (forward >= count - 1 || backward >= count - 1) && std::fabs(direct_sum) / count >= .08f;
+        return {sum / count, true, visible && (same >= count - 1 || opposite >= count - 1)};
     }
 };
 

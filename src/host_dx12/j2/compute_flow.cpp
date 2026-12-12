@@ -1,4 +1,6 @@
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
+#include "providers/camera/scene_selection.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/flow_shaders.hpp"
 #include "host_dx12/j2/flow_shader_entries.hpp"
@@ -65,16 +67,19 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
 constexpr unsigned kTable=12,kUav=8; // descriptors per table: SRVs t0..t7, then UAVs u0..u3
-constexpr unsigned kTables=18; // 10..15: the neighbour motion (three levels down, anchors, weights, apply); 16, 17: its 8-pixel grid (anchors, weights); per recording (8, 9: the frame candidates on NVIDIA's grid, in and out): encode, accept or measure, the scene-cut state, the scene-cut picture, the frame candidates, the screen fit's three programs
+constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kTables=20;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
-constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
+constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
+constexpr unsigned kReadback=272+kGridBytes; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
-struct Image {ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;};
+struct Image {uint64_t coverage_trial=0;ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
+    bool verify_stillness=false;uint8_t block_x=1,block_y=1,picture_scale_x=1,picture_scale_y=1;};
 struct Slot {
+    na::referee::CoverageFit coverage_fit{};
     CameraLane camera_lane = CameraLane::None;
-    uint64_t camera_source = 0;
+    uint64_t camera_source = 0, grid_previous = 0;
     na::referee::ShadowCamera camera; // Frame::camera of this recording
     Lease lease;bool pair=false,submitted=false,fit_only=false,probe=false;uint64_t frame=0;
     bool total=false,cut_seed=false; // a measured-total recording; it also zeroes the scene-cut state for the first time
@@ -88,6 +93,8 @@ struct Slot {
     int hist_written=-1; // temporal history this recording's pair writes (published at Committed)
 };
 struct Context {
+    na::referee::CoverageFitHistory coverage_history[2];
+    uint64_t last_motion_warning[2]{};
     // Video memory (diag/vram_ledger.hpp): this context's item, and when it last measured a frame (an
     // unused context of another size is given back after kDropAfterMs).
     std::string vram_name;ULONGLONG used_ms=0;
@@ -97,6 +104,8 @@ struct Context {
     DXGI_FORMAT image_format=DXGI_FORMAT_R8G8B8A8_UNORM;
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
+    ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
+    ComPtr<ID3D12Resource> still_tiles,still_regions,scene_grid;
     ComPtr<ID3D12Resource> raw,expanded,residual,valid,mask,counters,zero,hist[2];
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
     // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or none.
@@ -259,6 +268,10 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     if(!programs(c) || !c.expand.Init(device,1) || !c.derive.Init(device,1,na::motion::gpu::Arbiter::Passes::DeriveResidual))return false;
     c.fit.Init(device); // optional: without it the camera motion is used unchanged (Ready() false)
     c.jitter_probe.Init(device);
+    if(c.pso_still_regions)c.buffer(kGridBytes,D3D12_HEAP_TYPE_DEFAULT,U,c.scene_grid);
+    if(c.pso_still_regions &&
+       !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_tiles,64,16,S) &&
+         c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_regions,4,2,S)))c.pso_still_regions.Reset();
     for(unsigned i=0;i<warm_images;++i){auto image=std::make_unique<Image>();if(!c.tex(c.image_format,image->tex) || !c.tex(DXGI_FORMAT_R8G8B8A8_UNORM,image->raw_color))return false;c.images.push_back(std::move(image));}
     if(!c.tex(DXGI_FORMAT_R32G32_FLOAT,c.raw) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.expanded) || !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.residual) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.valid) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.mask) ||
        !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.total) || !c.buffer(16,D3D12_HEAP_TYPE_DEFAULT,U,c.cut_state) ||
@@ -354,9 +367,37 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         }s.probe=false;
     }
     if(!s.pair)continue;
+    if(s.grid_previous){
+        D3D12_RANGE range{272,kReadback};void* data=nullptr;
+        if(SUCCEEDED(s.readback->Map(0,&range,&data))){
+            na::camera::scene::Evidence evidence{s.camera_source,s.frame,s.grid_previous,c.w,c.h,{}};
+            memcpy(evidence.sites.data(),static_cast<const unsigned char*>(data)+272,kGridBytes);
+            D3D12_RANGE none{};s.readback->Unmap(0,&none);
+            na::camera::scene::Retired(s.camera_lane==CameraLane::Dx11).Publish(evidence);
+        }
+    }
     {na::motion::gpu::FitResult r;if(c.fit.Collect(static_cast<uint32_t>(index),&r)){++stats.fit_collected;
         memcpy(stats.fit_theta,r.theta,sizeof r.theta);stats.fit_e0=r.energy0;stats.fit_e=r.energy;stats.fit_n0=r.samples0;stats.fit_n=r.samples;stats.fit_last_accepted=r.accepted;
         if(r.accepted){++stats.fit_accepted;stats.fit_e0_sum+=r.energy0;stats.fit_e_sum+=r.energy;}
+        if (r.accepted && s.coverage_fit.FollowsSample(r.correction, c.w, c.h)) {
+            const unsigned lane = s.camera_lane == CameraLane::Dx12 ? 1u : 0u;
+            auto& motion = na::referee::CoverageMotion(lane);
+            if (motion.Current() == s.coverage_fit.trial &&
+                c.coverage_history[lane].Observe(s.coverage_fit, s.camera_source, s.frame)) {
+                if (s.coverage_fit.trial) motion.Reject(s.coverage_fit.trial);
+                else {
+                    // Diagnostic only. A suspect fit outside an experiment does
+                    // not establish that any movement reached the player.
+                    auto& last = c.last_motion_warning[lane];
+                    if (!last || s.frame < last || s.frame - last >= 300) {
+                        last = s.frame;
+                        ++stats.jitter_fit_warnings;
+                        na::eventlog::Emit("referee_camera_fit", "path=%s frame=%llu correction_follows_jitter=1 trial=none action=observe",
+                                           lane ? "dx12" : "native11", static_cast<unsigned long long>(s.frame));
+                    }
+                }
+            }
+        }
         if(r.flow_accepted){++stats.fit_flow_passed;if(!r.accepted)++stats.fit_rejected_image;}
         else if(r.samples>=256 && r.samples0>=256 && r.energy0>.05f && r.energy<.7f*r.energy0)++stats.fit_rejected_jitter; // plain test passed, quantised/jitter test refused
         stats.fit_e_alt=r.energy_alt;stats.fit_photo_tested=r.photo_tested;stats.fit_photo_better=r.photo_better;stats.fit_photo_worse=r.photo_worse;
@@ -473,7 +514,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     int image=-1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)!=c->last && free(*c->images[j])){image=static_cast<int>(j);break;}
     if(image<0){auto next=std::make_unique<Image>();if(!c->tex(c->image_format,next->tex) || !c->tex(DXGI_FORMAT_R8G8B8A8_UNORM,next->raw_color)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
         image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
-    slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
+    slot.coverage_fit = {};
+    slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=static_cast<uint32_t>(c->images.size());
@@ -515,6 +557,45 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const bool other_engine=f.engine_grid && f.engine_block;
     if(other_engine)++stats.engine_pairs;
     if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+    // VARIANT: motion/fold-picture-stillness
+    if(f.verify_stillness && prev.verify_stillness && f.raster_confirmed && !t.cut_reset && c->pso_still_regions &&
+       prev.block_x==f.block_x && prev.block_y==f.block_y &&
+       prev.picture_scale_x==f.picture_scale_x && prev.picture_scale_y==f.picture_scale_y){
+        Constants still=cb;
+        still.dj_x=prev.raster_jitter[0]-raster.x;still.dj_y=prev.raster_jitter[1]-raster.y;
+        still.ew=w*f.picture_scale_x;still.eh=h*f.picture_scale_y;
+        move(l,c->still_tiles.Get(),S,U);
+        c->srv(work,kStillTileTable,5,im.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
+        c->srv(work,kStillTileTable,6,prev.raw_color.Get(),DXGI_FORMAT_R8G8B8A8_UNORM);
+        c->uav(work,kStillTileTable,kUav,c->still_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->dispatch(l,work,kStillTileTable,c->pso_still_tile.Get(),still,false,64,16);
+        move(l,c->still_tiles.Get(),U,S);
+        move(l,c->still_regions.Get(),S,U);
+        c->srv(work,kStillRegionsTable,5,c->still_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->srv(work,kStillRegionsTable,0,depth,DXGI_FORMAT_R32_FLOAT);
+        still.frame_reset=0;
+        if(f.rank_camera && c->scene_grid && w>=256 && h>=128 && f.picture_scale_x==1 && f.picture_scale_y==1 &&
+           prev.raster_confirmed && f.frame==prev.frame+1 && f.camera_lane!=CameraLane::None){
+            still.frame_reset=1;
+            still.jitter_x=raster.x;still.jitter_y=raster.y;
+            c->srv(work,kStillRegionsTable,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);
+            c->raw_uav(work,kStillRegionsTable,kUav+2,c->scene_grid.Get(),kGridBytes/4);
+        }
+        c->uav(work,kStillRegionsTable,kUav,c->still_regions.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->dispatch(l,work,kStillRegionsTable,c->pso_still_regions.Get(),still,false,still.frame_reset ? 24 : 4,2);
+        move(l,c->still_regions.Get(),U,S);
+        if(still.frame_reset){
+            move(l,c->scene_grid.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l->CopyBufferRegion(slot.readback.Get(),272,c->scene_grid.Get(),0,kGridBytes);
+            move(l,c->scene_grid.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+            slot.grid_previous=prev.frame;
+        }
+        out.still_regions=c->still_regions.Get();
+        if(f.frame % 600 == 0)na::eventlog::Emit("flow_stillness",
+            "api=%s frame=%llu checking paired pictures at %ux%u (full raster %ux%u)",
+            f.camera_lane==CameraLane::Dx11?"dx11":f.camera_lane==CameraLane::Dx12?"dx12":"offline",
+            static_cast<unsigned long long>(f.frame),w,h,still.ew,still.eh);
+    }
     // VARIANT: flow/frame-candidates
     // The search's grid reconsidered against the frame's own most common vectors (core/flow_candidates.hpp),
     // before the expansion, the camera fit and `measure` read it. A block keeps its own vector unless a
@@ -599,7 +680,25 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         fix=c->fit.Record(l,work,depth,c->raw.Get(),c->expanded.Get(),*camera.fit_basis,camera.jitter_current_px,camera.depth_clear,w,h,&images);
-        if(fix)++stats.fit_recorded;}
+        if (fix) {
+            ++stats.fit_recorded;
+            // A draw experiment can shift colour a second time without moving depth.
+            // Score the fit after retirement, but never turn that experiment into a
+            // global camera correction. Keep the measured local residuals running.
+            if ((f.coverage_trial || settings::Get().referee_enabled.load(std::memory_order_relaxed)) &&
+                f.coverage_trial == prev.coverage_trial && f.camera_lane != CameraLane::None &&
+                f.raster_confirmed && prev.raster_confirmed && !t.cut_reset) {
+                auto& probe = slot.coverage_fit;
+                probe.trial = f.coverage_trial;
+                probe.dx = raster.x - prev.raster_jitter[0];
+                probe.dy = raster.y - prev.raster_jitter[1];
+                memcpy(probe.camera, camera.fit_basis->C, sizeof probe.camera);
+                probe.far_depth = camera.depth_clear;
+            }
+        }
+    }
+    const bool recorded_fit = fix != nullptr;
+    if (f.coverage_trial || prev.coverage_trial) fix = nullptr; // includes both boundary pairs
     if(f.total){
         // VARIANT: motion/measured-total
         // No camera: no fit, no residual, nothing derived against a reprojection, none of the residual
@@ -621,6 +720,14 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(ok && stats.screen_on){
             const na::motion::screen::Params fp;
             Constants fc=cb;
+            // VARIANT: motion/fold-fit-phase
+            fc.frame_now=0;
+            if(f.raster_confirmed && prev.raster_confirmed && !t.cut_reset &&
+               f.block_x==prev.block_x && f.block_y==prev.block_y &&
+               f.picture_scale_x==1 && f.picture_scale_y==1 && prev.picture_scale_x==1 && prev.picture_scale_y==1){
+                fc.frame_now=na::motion::screen::FitPhaseMask(f.block_x,f.block_y,
+                    raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]);
+            }
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);c->srv(work,5,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,5,3,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);
@@ -676,8 +783,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             Constants mc=cb;mc.cost_max=g_undecided_engine.load(std::memory_order_relaxed)?1u:0u;
             // VARIANT: motion/neighbour-motion: measure also leaves each pixel's hypothesis and decision (flow_shaders.hpp neighbour_aux).
             const bool neighbour=c->pso_nb_apply && g_neighbour_motion.load(std::memory_order_relaxed);
-            mc.margin=neighbour?1.f:0.f;
-            if(neighbour){c->uav(work,1,kUav+3,c->nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);move(l,c->nb_aux.Get(),S,U);}
+            const bool decisions=neighbour || (out.still_regions && c->nb_aux);
+            mc.margin=decisions?1.f:0.f;
+            if(decisions){c->uav(work,1,kUav+3,c->nb_aux.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);move(l,c->nb_aux.Get(),S,U);}
             if(sampled && f.sample_pick_x<f.sample_x && f.sample_pick_y<f.sample_y){
                 // flow_shaders.hpp sample_code / sample_size (accept's two words; accept does not run here).
                 const unsigned sw=(w-f.sample_pick_x+f.sample_x-1)/f.sample_x,sh=(h-f.sample_pick_y+f.sample_y-1)/f.sample_y;
@@ -686,6 +794,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
                 c->dispatch(l,work,1,c->pso_measure.Get(),mc,false,(sw+7)/8,(sh+7)/8);++stats.sampled_pairs;
             }else c->dispatch(l,work,1,c->pso_measure.Get(),mc);
             if(neighbour){order(l);record_neighbour(*c,l,work,mc,im.tex.Get(),prev.tex.Get());slot.neighbour=true;++stats.neighbour_pairs;}
+            else if(decisions)move(l,c->nb_aux.Get(),U,S);
+            if(decisions)out.measured_decisions=c->nb_aux.Get();
         }
         order(l);move(l,c->mask.Get(),U,S);move(l,c->total.Get(),U,S);
         if(ok){
@@ -705,7 +815,10 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(!f.residual){ // camera reconstruction only: no residual, no acceptance, no temporal history
         c->engine.Finish(l);
         if(slot.timestamps){l->EndQuery(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);l->ResolveQueryData(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,slot.readback.Get(),48);}
-        if(ok && fix){out.fix=fix;slot.pair=true;++stats.pairs;++stats.fit_only;reason("AMD flow: camera motion reconstructed (object motion off)");}
+        if(ok && recorded_fit){
+            out.fix=fix;slot.pair=true;++stats.pairs;++stats.fit_only;
+            reason(fix ? "AMD flow: camera motion reconstructed (object motion off)" : "Coverage trial: camera fit for diagnosis only");
+        }
         else {++stats.unavailable;reason("AMD flow camera fit unavailable; camera motion used");}
         return t;
     }
@@ -727,7 +840,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(ok)c->dispatch(l,work,1,c->pso_accept.Get(),cb);order(l);move(l,c->mask.Get(),U,S);move(l,c->hist[hist_out].Get(),U,S);c->engine.Finish(l);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),0,c->counters.Get(),0,40);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     if(slot.timestamps){l->EndQuery(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);l->ResolveQueryData(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,2,slot.readback.Get(),48);}
-    if(ok){out={c->residual.Get(),c->valid.Get(),c->mask.Get(),fix};
+    if(ok){out.residual=c->residual.Get();out.valid=c->valid.Get();out.mask=c->mask.Get();out.fix=fix;
         out.pair_observations=c->hist[hist_out].Get();
         slot.pair=true;slot.hist_written=static_cast<int>(hist_out);++stats.pairs;reason("AMD same-frame optical flow recorded before DLAA");}
     else {++stats.unavailable;reason("AMD flow expansion/residual unavailable; camera motion used");}
@@ -769,7 +882,9 @@ void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_r
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
-void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
+void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
+    im.verify_stillness=t.frame.verify_stillness;im.block_x=t.frame.block_x;im.block_y=t.frame.block_y;
+    im.picture_scale_x=t.frame.picture_scale_x;im.picture_scale_y=t.frame.picture_scale_y;
     if(slot.cut_seed){c->cut_seeded=true;slot.cut_seed=false;}
     if(slot.pair && slot.hist_written>=0){c->hist_read=static_cast<unsigned>(slot.hist_written);c->hist_frame=t.frame.frame;c->hist_generation=t.frame.generation;slot.hist_written=-1;}stats.last_submitted_frame=t.frame.frame;last_submit_tick=GetTickCount64();}
 void Prepare(ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,unsigned h){

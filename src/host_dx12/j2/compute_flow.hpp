@@ -22,6 +22,12 @@ struct Frame {
     // then averages over one block, so the block grid, which stays put on the screen while the sample
     // moves, is not read as movement.
     uint8_t block_x=1,block_y=1;
+    // A stable block-shaded DLSS level can check for false background motion.
+    // These give the size of a picture pixel in the full raster (1 for the
+    // whole picture, the Fold block dimensions for its smaller picture).
+    bool verify_stillness=false;
+    bool rank_camera=false; // score generic viewport candidates against whole-picture evidence
+    uint8_t picture_scale_x=1,picture_scale_y=1;
     // total only. Sampled measuring (a folded DLSS level on screen, nothing else needing the whole
     // field): the search still runs on the whole picture, but `measure` decides only the pixel (pick)
     // of each sample_x x sample_y block, at its own full-size position in Tier3::total / total_valid;
@@ -49,6 +55,7 @@ struct Frame {
     // against this pair (diag/camera_trust.hpp; VARIANT camera/kept-scoring-when-dropped). Not valid: no camera,
     // or the camera reported a cut. Read on the CPU only, when the pair retires.
     na::referee::ShadowCamera camera;
+    uint64_t coverage_trial = 0; // draw experiment on this image, zero in ordinary play
 };
 struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back
@@ -79,6 +86,8 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
     // replay compares its draws with it (core/replay_movers.hpp).
     ID3D12Resource *screen_model=nullptr;
     ID3D12Resource *pair_observations=nullptr; // this pair's completed history write (RGBA16F)
+    ID3D12Resource *still_regions=nullptr; // 4x2 float4, two independent shift estimates per region
+    ID3D12Resource *measured_decisions=nullptr; // measure's per-pixel decision code in .z
 };
 // Called inside J2's restorable inline scope, AFTER its colour/depth resolve.
 // All inputs NPSR. No CPU waits; allocations/retirement reuse RecordingLease.
@@ -192,6 +201,7 @@ struct Stats {
     // M3 camera fit (every completed pair): fits recorded, collected, accepted; the last collected
     // result (theta: translation x/y/z world units, rotation x/y/z rad; mean robust error before/after).
     uint64_t fit_recorded=0,fit_collected=0,fit_accepted=0;
+    uint64_t jitter_fit_warnings=0; // diagnostic only, outside a coverage trial
     float fit_theta[6]{};float fit_e0=0,fit_e=0;uint32_t fit_n0=0,fit_n=0;bool fit_last_accepted=false;
     double fit_e0_sum=0,fit_e_sum=0; // summed over accepted fits (mean = sum / fit_accepted)
     // Rejections of fits that passed the flow test: by the jitter-delta hypothesis (counted in

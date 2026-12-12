@@ -157,7 +157,7 @@ void TestPictureScoring()
         check(translation.valid && std::fabs(translation.x - .36f) < .01f &&
               std::fabs(translation.y + .52f) < .01f && !MeasureTileShift(original.data(), unrelated.data()).valid,
               "geometry: recover subpixel translation under a flash, reject an unrelated picture");
-        JitterVibration leaking, steady, camera;
+        JitterVibration leaking, steady, camera, wrong_input, stable_screen;
         for (unsigned i = 0; i < 8; ++i) {
             const float x = i & 1 ? -.48f : .48f, y = i & 2 ? -.37f : .37f;
             const auto in = patch(x + .07f, y - .05f, .1f);
@@ -166,11 +166,17 @@ void TestPictureScoring()
             JitterDisplacement d{MeasureTileShift(original.data(), in.data()),
                 MeasureTileShift(original.data(), bad.data()), MeasureTileShift(original.data(), bad.data()), x, y};
             leaking.Add(d);
+            auto hidden = d;
+            hidden.presented = {0, 0, true};
+            stable_screen.Add(hidden);
+            wrong_input.Add({{0, 0, true}, {0, 0, true}, {0, 0, true}, x, y});
             d.reconstructed = d.presented = MeasureTileShift(original.data(), correct.data());
             steady.Add(d);
             d.presented.x += .24f;
             camera.Add(d);
         }
+        check(!wrong_input.Measure(false).locked && !stable_screen.Measure(false).locked,
+              "input mismatch or reconstruction movement behind a steady screen cannot authorize a draw trial");
         const auto faulty = leaking.Measure(false), good = steady.Measure(false);
         check(leaking.Measure(true).locked && faulty.valid && faulty.locked && faulty.shift > .22f &&
               good.valid && !good.locked && std::fabs(good.shift) <= .1f * faulty.shift && !camera.Measure(false).locked,
@@ -1768,6 +1774,7 @@ int main()
         jitter.Observe(edge, normal_jitter, 250);
         check(jitter.Amount() == normal_jitter && jitter.ClassTrialWanted() && !jitter.MoveUnjittered(),
               "the repeated displayed edge asks for the coverage trial and leaves the jitter at full strength");
+        check(jitter.ClassTrialFresh(5250, 15000) && !jitter.ClassTrialFresh(15251, 15000), "old wobble cannot authorize a new experiment");
         jitter.ClassTrialTaken();
         check(!jitter.ClassTrialWanted(), "the request is taken once");
         JitterTrial meshes;

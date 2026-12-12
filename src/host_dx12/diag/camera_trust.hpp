@@ -15,6 +15,7 @@ using j2::compute_flow::CameraLane;
 struct Stream {
     std::mutex mutex;
     referee::CameraTrust judge;
+    referee::CameraCutRecovery cut_recovery;
     uint64_t source = 0, began = 0, latest = 0, last_result = 0;
     bool shielding = false;      // our own experiment is shielding the camera (for the log: one line when it starts and ends)
     bool trial_seen = false;     // an experiment was live at the last pair (its end may give a new hearing)
@@ -38,7 +39,11 @@ inline Stream& State(CameraLane lane)
     return lane == CameraLane::Dx11 ? dx11 : dx12;
 }
 
-inline bool Frame(CameraLane lane, uint64_t source, uint64_t frame)
+enum class Decision { Camera, Measured, VerifyCut };
+
+inline bool PoseJump(uint8_t cut_reason) { return cut_reason >= 3 && cut_reason <= 5; }
+
+inline Decision Frame(CameraLane lane, uint64_t source, uint64_t frame, bool new_scene)
 {
     auto& s = State(lane);
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -49,10 +54,28 @@ inline bool Frame(CameraLane lane, uint64_t source, uint64_t frame)
         referee::CameraTrust::Config rules;
         rules.in_time = settings::Get().camera_trust_in_time.load(std::memory_order_relaxed) != 0;
         s.judge = referee::CameraTrust(rules);
+        s.cut_recovery = {};
         s.shadow_logged_ms = s.shadow_votes_since = s.shadow_against_since = 0;
     }
     s.latest = frame;
-    return !settings::Get().referee_enabled.load(std::memory_order_relaxed) || s.judge.Trusted();
+    const bool enabled = settings::Get().referee_enabled.load(std::memory_order_relaxed);
+    if (new_scene || !enabled) s.cut_recovery = {};
+    if (!enabled) return Decision::Camera;
+    if (s.cut_recovery.Pending()) return Decision::VerifyCut;
+    return s.judge.Trusted() ? Decision::Camera : Decision::Measured;
+}
+
+// A failed recording or evaluation does not enter camera history and cannot
+// start the hold. The cut frame itself already uses the measured-cut path.
+inline void CommitCut(CameraLane lane, uint64_t source, uint64_t frame)
+{
+    auto& s = State(lane);
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (source != s.source || frame != s.latest || !settings::Get().referee_enabled.load(std::memory_order_relaxed)) return;
+    if (!s.cut_recovery.Pending())
+        na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=verify_cut why=\"a delivered camera pose jumped; waiting for matching picture pairs\"",
+                           lane == CameraLane::Dx11 ? "dx11" : "dx12", static_cast<unsigned long long>(frame));
+    s.cut_recovery.Hold(frame);
 }
 
 inline void Moving(char* out, size_t size, const referee::Movement& m)
@@ -86,14 +109,30 @@ inline void Observe(CameraLane lane, uint64_t source, uint64_t frame, bool measu
     char moving[320];
     if (measured) {
         if (counts[8]) {
+            s.cut_recovery.Observe(frame, false);
             if (s.judge.NewScene()) na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=heard_again why=\"the pictures showed a new scene\"", api, frame);
             return; // a cut pair says nothing about the camera
         }
         // VARIANT camera/kept-scoring-when-dropped: a dropped camera is still scored, against the pictures' own movement.
-        if (s.judge.Trusted() || !facts || !facts->camera.valid) return;
+        const bool checking_cut = s.cut_recovery.Pending();
+        if (s.judge.Trusted() && !checking_cut) return;
+        if (!facts || !facts->camera.valid) {
+            s.cut_recovery.Observe(frame, false);
+            return;
+        }
         bool speaks = false, against = false;
         const auto m = referee::ShadowVote(facts->camera, facts->fit, facts->fit_not_one, facts->split, facts->width, facts->height,
                                            s.judge.Rules().contradicted, speaks, against);
+        if (checking_cut) {
+            // A supported still scene can clear the short cut hold. The long-term
+            // camera vote below still requires observable movement.
+            const bool agrees = m.places >= referee::ShadowRules{}.min_places &&
+                m.disagree <= s.judge.Rules().readmit_share && !s.judge.Shielded(live, since, ended, now);
+            if (s.cut_recovery.Observe(frame, agrees))
+                na::eventlog::Emit("camera_trust", "api=%s frame=%llu verdict=cut_verified why=\"two consecutive measured picture pairs agree\"",
+                                   api, static_cast<unsigned long long>(frame));
+        }
+        if (s.judge.Trusted()) return;
         const bool back = s.judge.ShadowDuring(speaks, against, live, since, ended, now);
         const auto& t = s.judge.Told();
         if (speaks) { ++s.shadow_votes_since; if (against) ++s.shadow_against_since; }

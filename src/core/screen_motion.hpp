@@ -46,6 +46,17 @@
 
 namespace na::motion::screen {
 
+// VARIANT: motion/fold-fit-phase
+// A step close to one pixel swaps the two shading phases. Use adjacent
+// cells to sample both phases on that axis. Leave the other axis alone.
+// This selects the measurement locations only, never the submitted vector.
+inline uint32_t FitPhaseMask(unsigned block_x, unsigned block_y, float dx, float dy) {
+    const auto swap = [](unsigned size, float step) {
+        return size == 2 && std::abs(std::abs(step) - 1.f) < .35f;
+    };
+    return (swap(block_x, dx) ? 1u : 0u) | (swap(block_y, dy) ? 2u : 0u);
+}
+
 constexpr int kTerms = 11;
 constexpr int kPairs = kTerms * (kTerms + 1) / 2; // the normal matrix's upper triangle, row by row
 // One sample's accumulators, in the GPU's layout: 0..65 H, 66..76 g (against what the current terms

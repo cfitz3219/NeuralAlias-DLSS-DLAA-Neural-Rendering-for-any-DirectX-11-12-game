@@ -246,6 +246,7 @@ int main() { return test::run({
         CoverageWindow w;
         w.judged = true;
         w.share = CoverageTrial::kThreshold * 3;
+        w.confirmed_wobble = true;
         w.left[unsigned(LeftClass::OwnViewport)] = 40;
         t.Allow(false);
         uint64_t now = 1000;
@@ -276,6 +277,7 @@ int main() { return test::run({
         CoverageWindow w;
         w.judged = true;
         w.share = CoverageTrial::kThreshold * 3;
+        w.confirmed_wobble = true;
         w.left[unsigned(LeftClass::OwnViewport)] = 40;
         uint64_t now = 1000;
         for (unsigned i = 0; i < 40; ++i, now += 500) {

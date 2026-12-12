@@ -1,3 +1,4 @@
+#include "host_dx12/diag/coverage_motion.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/background/work.hpp"
@@ -73,6 +74,7 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include "providers/camera/camera_admission.hpp"
+#include "providers/camera/scene_selection.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 
@@ -146,6 +148,7 @@ struct PendingHistory {
     na::j2::InterloperFilter interlopers;
     bool has_interlopers = false;
     bool cut = false;
+    bool verify_camera_cut = false;
     uint32_t capture = 0; // J2 evidence capture token for this evaluation (0 = none)
     referee::StageRecovery::Scene recovery_scene{};
     uint8_t recovery_tools = 0, recovery_applied = 0;
@@ -2490,6 +2493,8 @@ void committed_sources(const PendingHistory& p) {
     g.stats.camera_age_max=(std::max)(g.stats.camera_age_max,p.camera_age);
     // Whose motion the delivered frame got, and the newest delivered DLSS reset.
     g.no_camera_last=p.no_camera;g.measured_refused=false;
+    if (p.verify_camera_cut && !p.keep_reset)
+        na::camera_trust::CommitCut(na::j2::compute_flow::CameraLane::Dx12, p.selection_version, p.frame);
     if(p.measured)++g.stats.supplied_measured;else ++g.stats.supplied_camera;
     if(p.reset)g.last_reset_frame=p.frame;
     // The hand-over is on the queue: the lists before it are this frame's depth evidence, the
@@ -4200,10 +4205,46 @@ bool boot_camera(const Block* o, const na::camera::Candidate& c)
     const na::camera::StartSlot slot{uint64_t(o->param) | (o->table ? uint64_t(1) << 32 : 0), 0, o->size, c.byte_offset};
     return g_boot.Judge(slot, c.matrix, g.frame);
 }
-const CamPick* best_pick(const std::vector<CamPick>& v)
+// VARIANT: camera/scene-pair-ranking
+struct SceneBallot {
+    na::camera::scene::Selector selector;
+    uint64_t frame = 0, source = 0;
+    na::camera::Matrix winner{};
+    bool withhold = false, contested = false;
+    std::array<na::camera::scene::Key,4> bindings{};
+    unsigned count = 0;
+} g_ballot;
+
+const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, uint32_t w, uint32_t h)
 {
     const CamPick* best = nullptr;
     for (const auto& c : v) if (!best || c.score < best->score) best = &c;
+    if (rank && best && !best->injected && best->inv_delta != kDerivedInverse) {
+        std::array<na::camera::scene::Choice,4> choices{};
+        std::array<const CamPick*,4> picks{};
+        unsigned n = 0;
+        const auto add = [&](const CamPick& c) {
+            const auto& b = *c.block;
+            picks[n] = &c;
+            choices[n++] = {{uint64_t(b.param) | (uint64_t(b.table) << 32), 0, b.size, uint64_t(c.offset)},
+                            c.vp, b.uses, &c == best};
+        };
+        add(*best);
+        for (const auto& c : v) if (&c != best && !c.injected && n < 4) add(c);
+        const auto source = na::observe::LiveSelectionVersion();
+        const auto decision = g_ballot.selector.Pick(na::camera::scene::Retired(false), source, g.frame, w, h, choices.data(), n);
+        best = picks[decision.index];
+        if (decision.withhold != g_ballot.withhold || decision.index)
+            na::eventlog::Emit("camera_scene_vote", "api=dx12 frame=%llu candidates=%u selected=%u sites=%u withheld=%d",
+                               (unsigned long long)g.frame, n, decision.index, decision.sites, decision.withhold ? 1 : 0);
+        g_ballot.frame = g.frame;
+        g_ballot.source = source;
+        g_ballot.winner = best->vp;
+        g_ballot.withhold = decision.withhold;
+        g_ballot.contested = n > 1;
+        g_ballot.count = n;
+        for (unsigned i = 0; i < n; ++i) g_ballot.bindings[i] = choices[i].key;
+    }
     if (best && best != &v.front()) ++g.stats.camera_alternatives;
     if (v.size() > 1) ++g.stats.camera_contested;
     return best;
@@ -4413,6 +4454,10 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         unwindow(s.bytes.data(), s.bytes.size());
         return true;
     };
+    const uint32_t width = g.scene_w ? g.scene_w : g.w, height = g.scene_h ? g.scene_h : g.h;
+    const bool viewport_pair = camera_setting() == 1 && vpj_mode() && !window_now() && !window_frame_now() && width && height;
+    const bool rank = viewport_pair && fold_frame_mode() != na::fold::Mode::Off &&
+                      na::settings::Get().referee_enabled.load(std::memory_order_relaxed);
     // 1. The learned slot: every block bound there this frame is a candidate (bounded).
     std::vector<CamPick> picks;
     for (const Block* o : order) {
@@ -4422,12 +4467,22 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         CamPick c;
         if (!check_learned(s.bytes, &c.vp, &c.reversed)) continue;
         c.injected = holds_jittered(s.bytes, static_cast<size_t>(g.camera_offset));
+        c.offset = g.camera_offset;
+        c.inv_delta = g.camera_inv_delta;
+        if (viewport_pair && !c.injected && !na::camera::scene::Fits(c.vp, width, height)) continue;
         c.score = continuity(c.vp, c.injected);
         c.block = o;
         if (is_interloper(c.vp)) { ++g.stats.camera_interloper_picks; continue; } // the main camera may be among the others
         picks.push_back(c);
     }
-    if (const CamPick* p = picks.empty() ? nullptr : best_pick(picks)) {
+    // Revisit the other offsets during a contest. An uncontested learned
+    // camera keeps the existing fast path.
+    const bool contest = rank && !picks.empty() && g_ballot.frame + 1 >= g.frame &&
+                         g_ballot.source == na::observe::LiveSelectionVersion() &&
+                         (g_ballot.contested || g_ballot.withhold);
+    std::vector<CamPick> fallback;
+    if (contest) fallback.swap(picks);
+    if (const CamPick* p = picks.empty() ? nullptr : best_pick(picks, rank, width, height)) {
         ++g.stats.camera_learned_hits;
         *vp = p->vp;
         *reversed = p->reversed;
@@ -4457,7 +4512,11 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
                 else if (c.kind == na::camera::Kind::Projection) ++bn.proj;
                 else ++bn.view;
             }
-            if (c.kind == na::camera::Kind::ViewProjection) ++g_cd.vp;
+            if (c.kind == na::camera::Kind::ViewProjection) {
+                ++g_cd.vp;
+                if (viewport_pair && !na::camera::scene::Fits(c.matrix, width, height) &&
+                    !holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset))) continue;
+            }
             if (!recovering && c.kind == na::camera::Kind::ViewProjection && !c.has_inverse_pair && !boot_seen && !g_jit_cam.valid && !is_interloper(c.matrix)) {
                 boot_seen = true; // the best-ranked block's first camera-shaped matrix, once per frame
                 if (boot_camera(o, c)) {
@@ -4498,12 +4557,26 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             k.injected = holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset));
             k.score = continuity(k.vp, k.injected);
             picks.push_back(k);
-            break; // one per block
+            if (!rank || picks.size() >= 4) break;
         }
     };
     for (const Block* o : order) {
         if (picks.size() >= 4) break;
+        if (contest && !g_ballot.withhold) {
+            const uint64_t slot = uint64_t(o->param) | (uint64_t(o->table) << 32);
+            bool seen = false;
+            for (unsigned i = 0; i < g_ballot.count; ++i)
+                seen |= g_ballot.bindings[i].slot == slot && g_ballot.bindings[i].count == o->size;
+            if (!seen) continue;
+        }
         scan_block(o, false);
+    }
+    if (contest && picks.empty()) {
+        const auto* prior = best_pick(fallback, rank, width, height);
+        *vp = prior->vp;
+        *reversed = prior->reversed;
+        g_injected = prior->injected;
+        return true;
     }
     bool map_recovered = false;
     if (picks.empty() && !have_boot && !have_loose) {
@@ -4515,7 +4588,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             scan_block(order[i], true);
         map_recovered = !picks.empty();
     }
-    const CamPick* p = picks.empty() ? nullptr : best_pick(picks);
+    const CamPick* p = picks.empty() ? nullptr : best_pick(picks, rank, width, height);
     if (!p && have_boot) {
         // The first main camera, proven by persistence instead of an inverse pair. The slot is
         // learned from it so the next frames read it first; the tracker inverts it itself. The
@@ -5208,8 +5281,19 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // VARIANT: camera/judged-by-pictures
     // A camera the pictures keep contradicting is dropped by the Referee (diag/camera_trust.hpp): the frame is
     // measured, exactly as when no camera was found. A camera the setting requires is not judged.
-    const bool camera_refuted = !no_camera && camera_use == 1 && !cannot_measure && !gap_restart && !resize && !g.measured_refused &&
-                                !na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame);
+    using CameraDecision = na::camera_trust::Decision;
+    const auto camera_decision = !no_camera && camera_use == 1 && !cannot_measure
+        ? na::camera_trust::Frame(na::j2::compute_flow::CameraLane::Dx12, pending.selection_version, g.frame,
+                                  scene_changed || gap_restart || resize)
+        : CameraDecision::Camera;
+    pending.verify_camera_cut = camera_cut_unconfirmed && !scene_changed && na::camera_trust::PoseJump(cam.cut_reason);
+    const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
+    const bool ranked_pair = found && !held && !from_j1 && !world_camera.writes && !repeat_only &&
+        camera_use == 1 && g_ballot.frame == g.frame && g_ballot.source == pending.selection_version &&
+        g_ballot.winner == vp && na::settings::Get().referee_enabled.load(std::memory_order_relaxed);
+    const bool camera_refuted = checking_camera_cut ||
+        (ranked_pair && g_ballot.withhold && !scene_changed && !cannot_measure && !gap_restart && !resize && !g.measured_refused) ||
+        (camera_decision == CameraDecision::Measured && !gap_restart && !resize && !g.measured_refused);
     const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
                            !g.measured_refused);
@@ -5342,7 +5426,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
-    const bool small_levels = na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+    const bool small_levels = !checking_camera_cut && !(ranked_pair && g_ballot.withhold) &&
+        na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
     const bool levels_nvidia = !small_levels && na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // VARIANT: flow/nvidia-on-the-small-picture
     // A level drawn in blocks: NVIDIA's engine measures the level's small picture (read from the whole
@@ -5491,8 +5576,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const na::fold::Mode shown = g_fold.pass.hand.shown;
         const na::fold::Mode asked = na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
         if (shown != na::fold::Mode::Off && asked == shown && g_fold.pass.hand.preparing == na::fold::Mode::Off && g.arbiter_ok && !deferred &&
-            rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0 &&
-            !na::capture::j2::Armed()) {
+            rw == w && rh == h && ow == w && oh == h && !color_msaa && smear < 0 && g_debug_view.load(std::memory_order_relaxed) == 0) {
             const auto blk = na::fold::BlockFor(shown);
             const auto& planes = g_fold.pass.PlanesFor(shown);
             if (planes.motion && planes.w == na::fold::Folded(rw, blk.x) && planes.h == na::fold::Folded(rh, blk.y)) {
@@ -5610,6 +5694,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 if (folded && g_fold.rate_set != 0 && g.frame > g_fold.rate_frame) {
                     const auto fb = na::fold::BlockFor(fold_frame_mode());
                     frame.block_x = static_cast<uint8_t>(fb.x); frame.block_y = static_cast<uint8_t>(fb.y);
+                    frame.verify_stillness = !fsr && !hist_reset && fold_frame_mode() ==
+                        na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
                 }
                 na::j2::compute_flow::SetLoosen(folded ? 0u : na::settings::kObjectFlowLoosen);
                 if (sampled_mode != na::fold::Mode::Off && !folded_flow) {
@@ -5623,9 +5709,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
+            frame.coverage_trial = na::referee::CoverageMotion(1).Current();
+            frame.rank_camera = ranked_pair;
             // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
             // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
-            if (!no_camera && cam.valid && !cam.camera_cut && camera_use == 1) {
+            if (!no_camera && cam.valid && !cam.camera_cut && !cam.cut_deferred && camera_use == 1) {
                 const na::camera::Matrix composed = na::camera::ComposeReprojectionRow(cam.inv_view_proj_current_row, cam.view_proj_previous_row);
                 for (size_t i = 0; i < 16; ++i) frame.camera.clip_to_previous[i] = static_cast<float>(composed[i]);
                 frame.camera.jitter_px[0] = static_cast<float>(cam.jitter_px_x);
@@ -5637,7 +5725,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             frame.residual=object_flow;frame.camera_reconstruct=reconstruct && !measured;
             // Draw replay can also consume the fit. Keep it out of a single-variable comparison.
             const bool compare_fit = !settings::Get().j2_draw_replay.load(std::memory_order_relaxed);
-            frame.use_screen_fit = tool != Tool::ScreenFit || !compare_fit;
+            frame.use_screen_fit = tool != Tool::ScreenFit || !compare_fit || checking_camera_cut;
             frame.total=measured;frame.last_reset_frame=g.last_reset_frame;
             na::j2::compute_flow::Tier3 tier;
             if (folded_flow || folded_prime) {
@@ -5663,6 +5751,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 fold_frame.sample_x = fold_frame.sample_y = 1; fold_frame.sample_pick_x = fold_frame.sample_pick_y = 0;
                 fold_frame.jitter[0] = na::fold::DeclaredJitter(fold_blk.x, fold_pick.x, in.jitter_current_px[0]);
                 fold_frame.jitter[1] = na::fold::DeclaredJitter(fold_blk.y, fold_pick.y, in.jitter_current_px[1]);
+                fold_frame.picture_scale_x = static_cast<uint8_t>(fold_blk.x);
+                fold_frame.picture_scale_y = static_cast<uint8_t>(fold_blk.y);
                 fold_frame.raster_jitter[0] = fold_frame.jitter[0]; fold_frame.raster_jitter[1] = fold_frame.jitter[1];
                 fold_in.jitter_current_px[0] = fold_frame.jitter[0]; fold_in.jitter_current_px[1] = fold_frame.jitter[1];
                 // NVIDIA's vectors of the level's small picture, when its ticket measured this very fold.
@@ -5720,6 +5810,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::flow_ladder::Frame(true);
             if (!folded_flow)
             pending.compute_flow=na::j2::compute_flow::Record(l,g.queue.Get(),g.color_in.Get(),g.depth32.Get(),in,frame,tier);
+            in.still_regions = tier.still_regions;
+            in.measured_decisions = tier.measured_decisions;
             if(measured){
                 // Nothing can be measured at all (the programs or working memory are missing, or the
                 // pair's own pass failed): the frame is left as the game drew it, and tried again.
@@ -5887,7 +5979,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         if (measured_failed) { // not a fault of the list: nothing is latched, the next frame tries again
             ++g.stats.measured_unavailable;
-            if (!no_camera) g.measured_refused = true; // a camera is there: the next frame uses it, with a reset
+            if (!no_camera && !checking_camera_cut) g.measured_refused = true; // the next frame uses the trusted camera, with a reset
             reason(!pending.compute_flow.context ? "No camera in use, and motion could not be measured: the measuring pass is not available (see the j2measured line)."
                                                  : "No camera in use, and motion could not be measured: this pair's pass failed (see the j2measured line).");
             return false;
@@ -5918,7 +6010,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.camera_source = pending.camera_source; g.def.camera_age = pending.camera_age;
         g.def.selection_version = pending.selection_version;
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
-        g.def.flow_ran = flow_tier.residual != nullptr || flow_tier.fix != nullptr;
+        g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
         g.def.scene_color = g.color_in.Get();
         g.def.flow_jitter_x=pending.compute_flow.frame.jitter[0];g.def.flow_jitter_y=pending.compute_flow.frame.jitter[1];
         g.def.flow_jitter_convention=pending.compute_flow.colour_convention;g.def.flow_jitter_epoch=pending.compute_flow.colour_epoch;
@@ -6288,8 +6380,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     } else if (evaluated && e.reset) {
         na::referee::gpu::NotifyEvaluationReset();
     }
-    // Referee also reads the displayed folded inputs as SRVs in this command list.
-    if (fold_shown != na::fold::Mode::Off) fold_done(l, fold_shown);
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
@@ -6302,15 +6392,18 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (t_ic) t_ic->mark(kIcFinish);
     if (!evaluated) ++g.stats.dlss_failed;
     else { std::lock_guard<std::mutex> retry_lock(g_latch_retry_m); g_latch_retry.Good(); } // a good stretch forgives an earlier stop
-    if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
     if (capture_armed) {
         // Evidence capture: copied in this same list right after the evaluate, so the GPU
         // order makes them exactly this evaluation's inputs and raw DLSS output.
         na::capture::j2::Planes cp;
-        cp.color = g.color_in.Get(); // the scene as drawn (scene_color below); DLSS got e.color
-        cp.depth = g.depth32.Get();
-        cp.motion = g.motion.Get();
-        cp.output = g.output.Get();
+        cp.color = e.color;
+        cp.depth = e.depth;
+        cp.motion = e.motion;
+        cp.output = e.output;
+        if (e.color != g.color_in.Get())
+            cp.extra[cp.extra_count++] = {"source_color", g.color_in.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        if (e.depth != g.depth32.Get())
+            cp.extra[cp.extra_count++] = {"source_depth", g.depth32.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         {   // last frame's HUD sheet as it stood before the game's first HUD draw (a capture's diagnostic)
             std::lock_guard<std::mutex> sheet_lock(g_hud_sheet.m);
             if (g_hud_sheet.has && g_hud_sheet.copy && g_hud_sheet_id.load(std::memory_order_relaxed))
@@ -6322,7 +6415,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.recording = inl ? na::observe::ListRecording(inl) : 0;
         ci.view_color = color_id;
         ci.view_depth = depth_id;
-        ci.view_id = static_cast<uint32_t>(kViewId);
+        ci.view_id = static_cast<uint32_t>(e.view_id);
         const auto& rd = g.router.Current();
         ci.route = static_cast<uint32_t>(inl ? na::j2::Route::Inline : na::j2::Route::Between);
         ci.route_mode = static_cast<uint32_t>(g.router.Mode());
@@ -6332,15 +6425,13 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.insertion_signature = inl ? (g.class_fired ? g.fired_class.root : rd.signature) : 0;
         ci.referee_boundary = pending.referee_boundary;
         ci.color_sub = csub;
-        ci.width = w;
-        ci.height = h;
-        ci.color_format = static_cast<uint32_t>(cf);
-        // The saved planes are the full-size ones, so their jitter and motion scale are the full-size
-        // values (in a folded mode DLSS got the folded ones; the "fold" log lines say which).
-        ci.jitter_x = declared.x;
-        ci.jitter_y = declared.y;
-        ci.mv_scale_x = fold_shown != na::fold::Mode::Off ? 1.f : e.mv_scale_x;
-        ci.mv_scale_y = fold_shown != na::fold::Mode::Off ? 1.f : e.mv_scale_y;
+        ci.width = e.render_w;
+        ci.height = e.render_h;
+        ci.color_format = static_cast<uint32_t>(e.color->GetDesc().Format);
+        ci.jitter_x = e.jitter_x;
+        ci.jitter_y = e.jitter_y;
+        ci.mv_scale_x = e.mv_scale_x;
+        ci.mv_scale_y = e.mv_scale_y;
         ci.reset = e.reset ? 1u : 0u;
         ci.camera_cut = cam.camera_cut ? 1u : 0u;
         ci.preset = static_cast<uint32_t>(e.preset);
@@ -6358,7 +6449,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.selection_version = pending.selection_version;
         ci.tracker_restart = tracker_restart ? 1u : 0u; ci.cut_reason = static_cast<uint32_t>(cam.cut_reason);
         ci.depth_reversed = reversed ? 1u : 0u;
-        ci.flow_ran = (flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
+        ci.flow_ran = (flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;
         ci.raster_jitter_x = static_cast<float>(cam.jitter_px_x); ci.raster_jitter_y = static_cast<float>(cam.jitter_px_y);
         ci.flow_jitter_x=pending.compute_flow.frame.jitter[0];ci.flow_jitter_y=pending.compute_flow.frame.jitter[1];
@@ -6438,6 +6529,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             pending.capture = na::capture::j2::RecordEvaluation(l, cp, ci);
         }
     }
+    if (shifted) { add(b, g.jshift.Get(), NPSR, UAV); flush(l, b); }
+    // Release the folded inputs after the evaluator and any capture have finished reading them.
+    if (fold_shown != na::fold::Mode::Off) fold_done(l, fold_shown);
     ID3D12Resource* result = g.output.Get();
     if (evaluated) {
         const int dv = g_debug_view.load(std::memory_order_relaxed);
