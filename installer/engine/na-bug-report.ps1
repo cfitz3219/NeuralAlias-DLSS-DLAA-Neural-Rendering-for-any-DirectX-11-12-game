@@ -1,5 +1,6 @@
 # Report a Bug: sends the player's words with the last day's NeuralAlias logs.
-# The mail account is read from a small file placed beside the installer when it is put together; it is never in this repository.
+# Delivery: an email-sending service (Resend) with a send-only key. mail.dat beside the installer holds the
+# owner's address and that key; it is never in this repository. The owner's mail password is never used.
 param(
     [Parameter(Mandatory = $true)] [string] $MessageFile,   # the player's words, UTF-8
     [string] $Reply = '',
@@ -26,7 +27,7 @@ try {
     if ($CredFile -and (Test-Path -LiteralPath $CredFile)) {
         $t = Get-Content -LiteralPath $CredFile -Raw
         $m = [regex]::Match($t, '[\w.+-]+@[\w-]+\.[\w.-]+'); if ($m.Success) { $address = $m.Value }
-        $m = [regex]::Match($t, '(?i)(?<![a-z@.])(?:[a-z]{4}[ -]?){3}[a-z]{4}(?![a-z@.])'); if ($m.Success) { $secret = ($m.Value -replace '[ -]', '') }
+        $m = [regex]::Match($t, 're_[A-Za-z0-9_]{8,}'); if ($m.Success) { $secret = $m.Value }
     }
     if (-not $DryRun -and (-not $address -or -not $secret)) { Write-Result $false '' 'This copy of the installer is not set up to send reports.'; exit 1 }
 
@@ -86,11 +87,13 @@ try {
 
     if ($DryRun) { Write-Result $true $id ''; Write-Host "DRYRUN $id $zip"; exit 0 }
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $cred = New-Object Management.Automation.PSCredential($address, (ConvertTo-SecureString $secret -AsPlainText -Force))
-    $mail = @{ SmtpServer = 'smtp.gmail.com'; Port = 587; UseSsl = $true; Credential = $cred; From = $address; To = $address
-               Subject = "[NA-BUG] $id"; Body = $body; Encoding = [Text.Encoding]::UTF8; WarningAction = 'SilentlyContinue' }
-    if ($zip) { $mail.Attachments = $zip }
-    Send-MailMessage @mail
+    $mail = [ordered]@{ from = 'NeuralAlias Bug Report <onboarding@resend.dev>'; to = @($address); subject = "[NA-BUG] $id"; text = $body }
+    if ($Reply -match '^[\w.+-]+@[\w-]+\.[\w.-]+$') { $mail.reply_to = $Reply }
+    if ($zip) { $mail.attachments = @(@{ filename = "$id-logs.zip"; content = [Convert]::ToBase64String([IO.File]::ReadAllBytes($zip)) }) }
+    $json = $mail | ConvertTo-Json -Depth 4 -Compress
+    $headers = @{ Authorization = "Bearer $secret" }
+    Invoke-RestMethod -Method Post -Uri 'https://api.resend.com/emails' -Headers $headers -ContentType 'application/json; charset=utf-8' `
+        -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 120 | Out-Null
     Set-Content -LiteralPath $stamp -Value $id
     Write-Result $true $id ''
     exit 0
