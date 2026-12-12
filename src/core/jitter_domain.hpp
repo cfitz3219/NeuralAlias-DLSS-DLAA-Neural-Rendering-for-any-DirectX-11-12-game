@@ -18,7 +18,7 @@ struct Sample { float x = 0, y = 0; };
 struct Evidence {
     uint64_t frame = 0, tested = 0, unshifted = 0, raster = 0, opposite = 0;
 };
-// Remembered verdicts (Cort 2026-11-04: re-learning after every scene change is not
+// Remembered verdicts (the tester 2026-11-04: re-learning after every scene change is not
 // acceptable). A qualified convention belongs to the game's pipeline stage, not to one
 // selection generation or render size: a new source of the same stage starts from the last
 // verdict for its format and keeps observing. A verdict from an earlier launch is provisional

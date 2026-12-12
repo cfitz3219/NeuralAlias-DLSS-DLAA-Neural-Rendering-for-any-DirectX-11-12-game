@@ -49,7 +49,7 @@ uint32_t g_dead_count = 0;
 
 thread_local int t_detour_depth = 0;
 
-// ---- Hooking engine (Cort 2026-11-05: Microsoft Detours as an opt-in alternative).
+// ---- Hooking engine.
 // MinHook (default): create disabled with a trampoline at once, then enable / disable / remove.
 // Detours: a hook exists only while attached, so "create" records the target and publishes
 // the TARGET itself as the original (calling it directly is correct while nothing is

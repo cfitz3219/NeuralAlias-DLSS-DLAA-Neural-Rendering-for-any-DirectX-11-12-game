@@ -59,7 +59,7 @@ struct Proxy {
     DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN;
     uint32_t scene = 0, redirected = 0, forwarded = 0;
     uint32_t depth_draws = 0, blended = 0, covered = 0, world = 0, masks = 0; // of `redirected`: with a depth target / with RT0 blending
-    // H1b (COMMS b07e083 / the team 16bbca8): an UPSTREAM target is one the game composes the whole
+    // H1b: an UPSTREAM target is one the game composes the whole
     // picture in (scene composite, then its HUD) before handing it to the back buffer in one
     // full-screen copy or draw. It is learned from structure and then handled exactly like the
     // back buffer: its HUD draws go to the native layers, so the copy carries the scene only.
@@ -74,7 +74,7 @@ struct Proxy {
     bool source_ambiguous = false;
     bool source_copy = false;    // that hand-off was a whole-resource Copy* (a transfer), not a draw (processing)
     // Upstream only: presents in a row whose hand-off did not come from it (current lineage,
-    // the team 20cddb8 H1b point 3), and paused = its HUD draws stay in it (the original full
+    // The team 20cddb8 H1b point 3), and paused = its HUD draws stay in it (the original full
     // picture is preserved) until the hand-off comes from it again.
     uint32_t lineage_miss = 0;
     bool paused = false;
@@ -880,7 +880,7 @@ void draw(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& c)
 // drawn natively: UI clipping masks (stencil) and depth pre-passes of UI 3D models. Our native
 // depth mirrors must get them too, or the masked text and the model fail their tests in the
 // layers (Anno: menu text visible only in some places, the main menu's character head and the
-// loading tips missing, Cort 2026-11-03). The game's own draw still runs.
+// loading tips missing, the tester 2026-11-03). The game's own draw still runs.
 void mirror_depth_only(ID3D12GraphicsCommandList* l, const na::observe::ShaderCall& call, const na::observe::DrawInfo& st)
 {
     if (!st.ds || !st.pipeline_known || st.pso_rt_count != 0 || st.dsv_format == DXGI_FORMAT_UNKNOWN ||
@@ -974,7 +974,7 @@ na::observe::ShaderScope redirect(ID3D12GraphicsCommandList* l, na::observe::Sha
     }
     // A draw bound to the camera block J2 jitters is drawn with the (jittered) camera: part of the
     // picture, whatever its order. In the native layer it would keep its jitter and shimmer
-    // (Anno's foliage flicker, 2026-11-03: Cort saw it stop when those draws left the layer).
+    //.
     {
         na::observe::LiveBinding cb[16];
         const uint32_t n = na::observe::ListCurrentGraphicsCbvs(l, cb, 16);
@@ -1024,7 +1024,7 @@ na::observe::ShaderScope redirect(ID3D12GraphicsCommandList* l, na::observe::Sha
                CoversTarget(st.viewport_count ? st.viewports[0] : nullptr, st.scissor_count ? st.scissors[0] : nullptr, p->rw, p->rh)) {
         // A full-screen draw after the HUD started (Anno's pause menu: a blurred copy of the scene,
         // read by pixel position, so at native size it showed the render-size picture in the top-left
-        // corner and edge streaks elsewhere, Cort 2026-11-03). Full-screen passes belong with the
+        // corner and edge streaks elsewhere, the tester 2026-11-03). Full-screen passes belong with the
         // picture: it goes to the proxy, where DLSS takes it. An opaque one hides everything drawn
         // before it, so the layers start again; a blended one leaves the earlier HUD on top.
         if (shaped && p->cleared) {

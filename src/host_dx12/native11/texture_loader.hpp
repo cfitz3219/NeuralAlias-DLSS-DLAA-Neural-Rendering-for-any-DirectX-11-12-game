@@ -1,5 +1,5 @@
 // Native DX11 route: prepared material textures from the cache into the game (the publisher that
-// textures.hpp's swap was built for). The cache is construction/docs/MATERIAL-CACHE-V1.md: one folder per entry,
+// textures.hpp's swap was built for). The cache is: one folder per entry,
 // named by its entry_key, holding manifest.json and one DDS per map.
 //
 // How a game texture gets its prepared map, without a GPU read-back and without work in a game call:

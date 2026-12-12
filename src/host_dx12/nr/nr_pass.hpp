@@ -1,6 +1,5 @@
 // NR routing: native_fg.hpp handles paired real-frame processing before native FG.
 // This module provides the non-FG Present fallback and submitted input snapshots.
-// Design, primary sources, automated evidence and limits: construction/docs/PBZ-PRE-FG-NR.md.
 #pragma once
 
 #include <d3d12.h>

@@ -1,4 +1,4 @@
-// J2 evidence capture (COMMS-Continuation, the team; requested by the team).
+// J2 evidence capture.
 //
 // Bounded, asynchronous, per-submission capture of what live DLAA actually ran on:
 // J2's colour input, depth32, motion and DLSS output (copied in the SAME command list
@@ -47,7 +47,7 @@ struct Identity {
     uint32_t preset = 0, sharpness = 0, debug_view = 0;
     uint64_t entry_pipeline=0,entry_root=0,entry_destination=0,entry_operation=0;
     uint32_t entry_barrier=0,entry_kind=0;
-    // 2026-11-04 capture work (Cort: as much data as possible; the team 20cddb8 point 6).
+    // 2026-11-04 capture work.
     // The evaluation records its own final output (render-small: the DLSS output + HUD), so the
     // overlay's Present copy must not be attached to it (the old pairing put frame N+1's
     // presented picture into frame N's slot).

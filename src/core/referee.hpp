@@ -2,7 +2,7 @@
 
 #include "core/presentation_extent.hpp"
 // The referee, stage 1: the program checks its own picks and only writes down what it found
-// (plan "One program that adapts on its own", 2026-11-16; Cort 2026-11-17: "Begin on the referee").
+//.
 // It changes nothing about what is shown. A few times a second the graphics card makes small
 // samples of what DLSS was given and of the image that reached the screen; this file scores them.
 // The same scoring runs on the processor for tests and on saved captures (stage 2), so the card

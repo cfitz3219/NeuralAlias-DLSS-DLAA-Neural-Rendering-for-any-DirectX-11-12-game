@@ -374,7 +374,7 @@ void writer_main()
                 else ++g.stats.errors;
                 if (storage_refused && g.armed.exchange(false))
                     na::eventlog::Emit("capture", "j2 stopped requesting frames: capture storage reserve reached");
-                // Cort, build fb0d69cd: "the captures no longer show if the capture was successful", and
+                // The tester, build fb0d69cd: "the captures no longer show if the capture was successful", and
                 // the log said nothing either. The log now says when a capture's last frame is on disk.
                 if (g.stats.requested && g.stats.written + g.stats.errors == g.stats.requested)
                     na::eventlog::Emit("capture", "j2 capture finished: %u of %u frames saved, %u errors", g.stats.written, g.stats.requested, g.stats.errors);

@@ -463,7 +463,7 @@ void Start(const wchar_t* ini, LogFn log)
 {
     g_log = log;
     // Packages that offer live Frame Generation ([fg] live=1) present a DX11 game's chain through our
-    // queue from its creation, so x2 can be switched on and off with no restart (Cort's rule). Others
+    // queue from its creation, so x2 can be switched on and off with no restart. Others
     // keep the game's own chain until a real game has run through the proxy; dx11_proxy=0/1 overrides.
     const int proxy_key = static_cast<int>(GetPrivateProfileIntW(L"present", L"dx11_proxy", -1, ini));
     const bool fg_live = GetPrivateProfileIntW(L"fg", L"live", 0, ini) == 1;
@@ -1124,7 +1124,7 @@ std::atomic<uint64_t> g_translated{0}, g_untranslated{0}, g_tcopies{0}, g_tcopy_
 std::atomic<uint64_t> g_tcopies_d3d11{0};
 // Where a present's time goes (CPU, this thread), since the last status line: the
 // D3D11->D3D12 handoff (release + flush), our copy submission, the reacquire, and the
-// DXGI Present itself. Cort 2026-11-09: main menu 17-20 fps, GPU 0%, two busy threads.
+// DXGI Present itself. The tester 2026-11-09: main menu 17-20 fps, GPU 0%, two busy threads.
 std::atomic<uint64_t> g_t_release_us{0}, g_t_release_max{0}, g_t_copy_us{0}, g_t_copy_max{0}, g_t_acquire_us{0}, g_t_acquire_max{0},
     g_t_present_us{0}, g_t_present_max{0}, g_t_presents{0}, g_t_handoffs{0};
 std::atomic<long> g_tlast_hr{0};

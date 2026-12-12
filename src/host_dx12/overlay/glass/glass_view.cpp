@@ -51,7 +51,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("lod_can", &lod_can_);
     c.Bind("lod_word", &lod_word_);
     c.Bind("lod_text", &lod_text_);
-    // LOD Bias: the number is a button; pressing it opens a short list of totals (Cort's list).
+    // LOD Bias: the number is a button; pressing it opens a short list of totals.
     if (auto row = c.RegisterStruct<LodOption>()) {
         row.RegisterMember("x100", &LodOption::x100);
         row.RegisterMember("text", &LodOption::text);
@@ -226,7 +226,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((m != 255 && (m < 10 || m > 13)) || m == dlss_model_) return;
         if (actions_.set_dlss_model) actions_.set_dlss_model(m);
     });
-    // DLSS | FSR 3.1 (Cort 2026-12-02): every menu ducks under the bottom of the screen, the program switches
+    // DLSS | FSR 3.1: every menu ducks under the bottom of the screen, the program switches
     // while nothing of the menu is seen, and the strip slides back out with the other family's controls.
     c.BindEventCallback("set_upscaler", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty() || swap_wanted_ >= 0) return;

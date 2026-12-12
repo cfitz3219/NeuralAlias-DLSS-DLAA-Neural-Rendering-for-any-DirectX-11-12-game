@@ -210,7 +210,7 @@ std::atomic<ID3D12CommandQueue*> g_direct_queue{nullptr};
 // and waits on this queue before presenting). g_direct_queue is only "the last
 // direct queue that submitted", which in a two-queue game with native Frame
 // Generation (Phantom Blade Zero) is often not the presenting queue: the menu then
-// wrote the back buffer unsynchronised with FG and the GPU faulted (Cort, 2026-10-29).
+// wrote the back buffer unsynchronised with FG and the GPU faulted.
 struct SwapQueue { void* sc = nullptr; PresentQueues queues; int color_space=DXGI_COLOR_SPACE_CUSTOM; bool on12_owned=false; };
 std::mutex g_swap_queue_m;
 SwapQueue g_swap_queues[8];
@@ -280,7 +280,7 @@ CreateForHwndFn g_orig_create_for_hwnd = nullptr;
 CreateForCoreWindowFn g_orig_create_for_core_window = nullptr;
 CreateForCompositionFn g_orig_create_for_composition = nullptr;
 
-// Render-small (S1 integration, construction/docs/NATIVE-PRESENT-SIZING.md): the REAL chain is always created at
+// Render-small: the REAL chain is always created at
 // the window's physical size. A game that already learned the advertised render size and passes it
 // back gets the physical size instead (else the presenter would scale an already small chain again).
 // The presenter's rounding (presenter.cpp ensure_proxies_locked): round(real * scale), full size
@@ -1521,7 +1521,7 @@ void write_status_line()
             WriteFile(f, j2.depth_state_evidence, static_cast<DWORD>(std::strlen(j2.depth_state_evidence)), &written, nullptr);
             WriteFile(f, "\r\n", 2, &written, nullptr);
         }
-        {   // Why DLSS history restarted (Cort: a blink every ~30 s while standing still).
+        {   // Why DLSS history restarted.
             char cl2[600];
             const int cn2 = snprintf(cl2, sizeof cl2, "j2_cuts restarts=%llu gap=%llu motion=%llu bridged=%llu interlopers{kept_main=%llu skipped=%llu} velocity_capture{candidates=%llu captured=%llu unknown_state=%llu} now=%llu recent=%s\r\n",
                 (unsigned long long)j2.cut_restarts, (unsigned long long)j2.cut_gap, (unsigned long long)j2.cut_motion, (unsigned long long)j2.gap_bridged,
@@ -2502,7 +2502,7 @@ void nudge_restore(HWND hwnd)
 
 // Every message the GAME's window procedure receives, after our own input handling.
 // Render-small: a posted live-size request becomes the game's virtual WM_SIZE, and mouse
-// coordinates are mapped once into the game's render-size client (construction/docs/NATIVE-PRESENT-SIZING.md).
+// coordinates are mapped once into the game's render-size client.
 LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (na::j2::RenderSmall()) {
@@ -2519,7 +2519,7 @@ LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     return CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp);
 }
-// ---- Fill screen (render-small, Cort 2026-11-06) ----
+// ---- Fill screen ----
 // In borderless or exclusive full screen the game sizes itself from the monitor and ignores
 // our smaller-size request (p36120: resize asked 3, ok 1, failed 2, stayed DLAA). In a window
 // it follows every request. So the game stays in its windowed mode and we make that window
@@ -3568,7 +3568,7 @@ bool glass_frame_locked(bool just_opened, bool frost)
     return !g_state.glass_full; // handed over: the earlier menu draws from the next frame
 }
 
-// What the glass menu costs, in the log (Cort asked 2026-12-01): at the first frame after opening
+// What the glass menu costs, in the log: at the first frame after opening
 // has settled and then every few seconds while it stays open.
 void glass_note_cost()
 {
@@ -3630,7 +3630,7 @@ bool imgui_frame_locked(bool just_opened, ID3D12Resource* back_buffer, ImDrawDat
     draw->FramebufferScale = ImVec2(float(menu_target.Width) / draw->DisplaySize.x,
                                    float(menu_target.Height) / draw->DisplaySize.y);
     // New glyphs, a new text size or a regrown font image must never cost the
-    // menu a frame (Cort 2026-11-20: the whole menu flickered on page switches,
+    // menu a frame (the tester 2026-11-20: the whole menu flickered on page switches,
     // slider drags and switches). The private upload queue still never writes
     // an image an unfinished menu draw may sample: while such draws exist the
     // keeper moves the request to a fresh image and releases the old one by
@@ -4354,7 +4354,7 @@ void presenter_menu_cb(IDXGISwapChain* sc, ID3D12CommandQueue* queue, ID3D12Reso
     menu_step(sc, queue, context.menu_open, frame, context.receipt);
 }
 
-// Render-small mode changes (COMMS 4bd474c I1.2, the team a066d76): one change at a time through the
+// Render-small mode changes: one change at a time through the
 // size controller. A choice only ASKS the game (virtual WM_SIZE); the mode, mip bias and status
 // apply when the game's scene is seen at the new size (3 fresh samples after its buffers were
 // rebuilt). A game that ignores the request keeps native DLAA and the whole picture; one that

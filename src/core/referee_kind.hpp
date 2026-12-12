@@ -1,6 +1,6 @@
 // Referee: what kind of frames is this game showing?
 //
-// (Cort 2026-12-02: the Referee is to respond properly to a game it has not seen before, and to be prepared
+// (the tester 2026-12-02: the Referee is to respond properly to a game it has not seen before, and to be prepared
 // for kinds of game that have not shown up yet.) Every part of the Referee so far answers one question about
 // one decision. None of them says what the game in front of it is LIKE, so a part meeting an unusual game
 // cannot know that its usual pass marks do not fit. This file is that description: a handful of traits read
@@ -23,7 +23,7 @@
 // A trait is raised after kRaise windows in a row above its mark and dropped after kDrop windows in a row
 // below a lower mark, so a part that reads it is not flipped on and off by one odd scene.
 //
-// Pure logic: construction/tests/cpu/referee_kind_test.cpp.
+// Pure logic.
 #pragma once
 #include "core/referee.hpp"
 

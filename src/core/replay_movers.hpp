@@ -1,5 +1,5 @@
 #pragma once
-// Which draws draw replay keeps replaying (Cort 2026-11-17: "Yes on one"; his Sniper Elite
+// Which draws draw replay keeps replaying (the tester 2026-11-17: "Yes on one"; his Sniper Elite
 // Resistance runs showed replay expanding about 3 million vertices every frame for a tenth of the
 // screen, and heavy areas turning choppy).
 // Replay earns its cost only on things that move by themselves: a still scene under a moving

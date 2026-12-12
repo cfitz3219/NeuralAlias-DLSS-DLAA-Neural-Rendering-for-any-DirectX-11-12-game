@@ -1,4 +1,4 @@
-// Camera interlopers (Cort 2026-11-06, SE5 main menu: the sweatshirt smears and pulses).
+// Camera interlopers.
 // Run p25748 cut DLSS history on ~19% of frames in a static menu: 5612 cuts with a translation
 // of exactly 356.5, and fov cuts of exactly +1.378 then -1.378 on the next frame. Runs of 1-3
 // frames, then back. That is a second camera (another view's constants in the same slot), not

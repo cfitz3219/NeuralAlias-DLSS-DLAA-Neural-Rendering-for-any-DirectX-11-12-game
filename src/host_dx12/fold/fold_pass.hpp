@@ -102,7 +102,7 @@ struct Status {
     void Format(char* out, size_t n);
 };
 
-// A level that cannot save the game's shading is refused (Cort: a level that is not clearly faster
+// A level that cannot save the game's shading is refused (the tester: a level that is not clearly faster
 // than DLAA is a fail). The reason, in plain words, for both routes.
 constexpr const char* kNoCoarseShading =
     "this graphics card or driver cannot shade the game's picture in blocks (coarse shading), so the level would not be faster than DLAA";

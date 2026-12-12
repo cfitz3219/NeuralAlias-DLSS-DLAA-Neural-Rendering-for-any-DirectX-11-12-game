@@ -1,5 +1,5 @@
 // Native-resolution HUD for render-small (P4-4). The plan, built after her review of the
-// pixel-mask build (construction/docs/reviews/ANNO-HUD-a6f3f18-through-01653ff.md on team/native-hud-review).
+// pixel-mask build.
 //
 // In render-small the game draws its whole frame, HUD included, into a render-size proxy back
 // buffer, and DLSS upscales that at Present. Upscaled HUD text looks soft, and the HUD was

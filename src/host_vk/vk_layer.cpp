@@ -1,4 +1,4 @@
-// Vulkan host layer (see vk_layer.hpp and construction/docs/VULKAN-HOOKS.md).
+// Vulkan host layer.
 //
 // How a frame flows:
 //  1. Recording (any thread, per command buffer): every draw, depth clear and

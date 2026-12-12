@@ -81,7 +81,7 @@ inline Matrix TransposeMatrix(const Matrix& m) {
 // p_prev = p_cur * InvVPcur * VPprev). Uploading InvVPcur and VPprev separately
 // as floats and chaining them per pixel through large world coordinates loses
 // precision: Anno's still camera produced ~0.09 px of false motion, which DLAA
-// accumulated into a persistent blur (construction/docs/ANNO-BLUR-DIAGNOSIS.md).
+// accumulated into a persistent blur.
 // Composed first, a still camera gives exactly identity.
 inline Matrix ComposeReprojectionRow(const Matrix& inv_view_proj_current_row, const Matrix& view_proj_previous_row) {
     Matrix m{};
@@ -200,11 +200,11 @@ public:
         double max_rotation = 0.65;      // radians per frame
         // Radians per frame. Zooming (scope, binoculars, aim) is continuous camera motion that the
         // depth + projection reprojection describes exactly; SE5's scope changed the FOV by
-        // 0.17-0.54 rad in one frame and each reset DLSS history: Cort's periodic "blink"
+        // 0.17-0.54 rad in one frame and each reset DLSS history: The tester's periodic "blink"
         // (2026-11-02). Only an extreme change (a different camera) counts as a cut.
         double max_fov_change = 1.0;
         uint64_t max_frame_gap = 4;      // frames without a camera before history is stale
-        // 2026-11-07 (Cort's f905099 run: 418 motion cuts in ~3 minutes of play,
+        // 2026-11-07 (the tester's f905099 run: 418 motion cuts in ~3 minutes of play,
         // each one a DLSS history reset = a flash): a translation/rotation/FOV
         // jump resets history only once the NEXT camera confirms it. A one-frame
         // blip (another camera read for a frame) keeps the accepted camera and

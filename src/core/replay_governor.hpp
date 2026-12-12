@@ -1,5 +1,5 @@
 #pragma once
-// Object motion (draw replay) decides for itself when it runs (Cort 2026-11-28: no menu entry; "shut
+// Object motion (draw replay) decides for itself when it runs (the tester 2026-11-28: no menu entry; "shut
 // it off when either optical flow is enough, or framerate drops to 51").
 // One step a second, from three numbers with no game in them:
 //   - the frames the game drew in that second;

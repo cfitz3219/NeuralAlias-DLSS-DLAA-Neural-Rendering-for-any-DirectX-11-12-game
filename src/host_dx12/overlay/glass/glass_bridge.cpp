@@ -37,7 +37,7 @@
 namespace na::glass {
 namespace {
 
-// The strip shows DLAA and two levels (Cort 2026-12-09: "I want 'balanced' taken out of the menu. Whether
+// The strip shows DLAA and two levels (the tester 2026-12-09: "I want 'balanced' taken out of the menu. Whether
 // world drawn small or shaders, we'll just have the 2 options"). `stored`: the value of j2_fold_mode behind
 // the entry. A stored Balanced from an earlier build (3) is shown and run as Quality.
 struct LevelEntry { const char* name; uint32_t stored; };
@@ -200,7 +200,7 @@ void SetReflex(int mode)
 }
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
-// LOD Bias is a TOTAL on the game's textures (Cort 2026-12-01): the menu shows what the game brings plus
+// LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
 // what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
 // difference to the game's own value is added (settings::LodBias and the sampler code do that part).
 bool LodChooses()

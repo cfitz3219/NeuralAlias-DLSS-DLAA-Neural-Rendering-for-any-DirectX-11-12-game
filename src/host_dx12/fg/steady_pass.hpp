@@ -1,4 +1,4 @@
-// Still-area steadying for x2 and x3 Frame Generation (construction/research/fg-wire-shimmer, PR 202, 2026-11-26).
+// Still-area steadying for x2 and x3 Frame Generation.
 //
 // On the generated world picture, before the HUD paste: where the motion around a pixel is under
 // one display pixel AND the two real HUD-free frames agree on the local brightness pattern, the

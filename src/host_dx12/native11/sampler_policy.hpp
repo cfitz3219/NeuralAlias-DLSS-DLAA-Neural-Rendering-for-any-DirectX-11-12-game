@@ -5,7 +5,7 @@
 // address encodings are numerically the same as D3D12's:
 //  - bias: standard reduction, anisotropic or linear minification, tiling
 //    (WRAP / MIRROR / MIRROR_ONCE) on U or V, and mips (MaxLOD > 0). Screen-space
-//    passes clamp and stay untouched. Cort's total rule: a non-zero target
+//    passes clamp and stay untouched. The tester's total rule: a non-zero target
 //    replaces the game's own bias (native -0.5 or 0 -> -1); 0 = the original.
 //  - AF: core/anisotropic_auto.hpp, the one rule both APIs share (world samplers
 //    only: not comparison, not point, mips, WRAP/MIRROR; automatic by default).

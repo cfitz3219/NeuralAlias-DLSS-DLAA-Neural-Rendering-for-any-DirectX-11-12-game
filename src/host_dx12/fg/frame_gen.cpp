@@ -706,7 +706,7 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
         return;
     }
     g.mv_size_mismatch.store(0, std::memory_order_relaxed);
-    if (!na::depth::PlaneZeroCopiesToR32F(dd.Format)) { // the team audit #2: never issue an invalid depth copy
+    if (!na::depth::PlaneZeroCopiesToR32F(dd.Format)) { // The team audit #2: never issue an invalid depth copy
         char buf[112];
         snprintf(buf, sizeof(buf), "Frame Generation is not available in this game yet: it uses %s depth.", na::depth::DepthKind(dd.Format));
         latch(buf);
@@ -943,7 +943,7 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         set_reason("Frame Generation is paused: camera and displayed frame do not match.");
         return 0;
     }
-    // the team audit #3: DLSS-G needs the real camera. Never feed zero (singular)
+    // The team audit #3: DLSS-G needs the real camera. Never feed zero (singular)
     // matrices / zero near-far-FOV; without a validated camera, do not generate.
     if (!g.last_in.camera_valid && !g.last_in.camera_free) {
         g.need_reset = 1; g.active.store(0); g.skipped.fetch_add(1);

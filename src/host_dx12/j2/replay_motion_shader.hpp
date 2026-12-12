@@ -1,5 +1,5 @@
 // The draw-replay motion pass's programs (replay_motion.cpp): `vs` (vs_5_0) and `ps` (ps_5_0).
-// In a header of its own so the compile check (construction/tests/host/j2_flow_shaders_compile_test.cpp) builds
+// In a header of its own so the compile check builds
 // them with the real HLSL compiler in CI, where no graphics card runs the pass itself.
 #pragma once
 

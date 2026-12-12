@@ -13,7 +13,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace na::fg {
 namespace {
-// Based on fg_static_midpoint.hlsl (construction/research/fg-wire-shimmer, 93d279ca).
+// Based on fg_static_midpoint.hlsl.
 // Added: the cbuffer carries mvScale (each motion sample is decoded to render pixels with it before the
 // existing render-to-display scale), and a count of the pixels it changed (one atomic per 16x16 group
 // into `touched` at `countAt`; the early return became an `inside` test so every lane reaches the

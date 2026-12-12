@@ -15,7 +15,7 @@
 // History: both rules were written inside host_dx12/j2/live_dlaa.cpp (2026-11-09,
 // for Call of Duty WWII through the DX11 bridge) and only DX12 had them. Moved
 // here unchanged on 2026-11-11 so the native DX11 provider uses the same rules
-// (Cort: "DX11 should have been exactly the same as DX12").
+//.
 //
 // Portable C++17 (Linux-tested).
 #pragma once
@@ -45,7 +45,7 @@ inline bool operator==(const StartSlot& a, const StartSlot& b)
 inline bool operator!=(const StartSlot& a, const StartSlot& b) { return !(a == b); }
 
 // The same lens: both of its scales, the horizontal one as much as the vertical one.
-// Until 2026-11-17 only the vertical scale was compared. Cort's Sniper Elite Resistance captures of
+// Until 2026-11-17 only the vertical scale was compared. The tester's Sniper Elite Resistance captures of
 // that day (build 3621e3a8) hold a matrix that is no camera of the scene picture at all: vertical
 // scale 2.096 beside the camera's 2.145, the same forward direction, a position 0.23 away, and a
 // horizontal scale of 0.0027 where the camera's is 0.898 (its x axis lies along the view direction).

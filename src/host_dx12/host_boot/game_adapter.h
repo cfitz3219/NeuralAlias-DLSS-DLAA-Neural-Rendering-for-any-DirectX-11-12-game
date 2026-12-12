@@ -1,5 +1,5 @@
 /* A54: the contract between the shared host bootstrap and a game adapter
- * linked into the same proxy DLL (COLLABORATION.md B-005 Â§2, packaging).
+ * linked into the same proxy DLL.
  *
  * The host owns startup: it runs on its own init thread after the loader
  * lock, initialises the hooking core and settings, starts the overlay (which

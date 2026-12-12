@@ -665,7 +665,7 @@ LONG NTAPI nt_map_ex(HANDLE sec, HANDLE proc, PVOID* base, PLARGE_INTEGER off, P
 // A value in the game's save is one we put there: the substituted text, or (any formatting)
 // the substituted value or a live value we wrote, or that value ROUNDED to the game's own slider
 // step (SE5 2026-11-02: given 0.666668 it used and saved 0.65, its 5 % step, which a strict match
-// missed and Cort's file kept 65 %). Within 5 % (one coarse slider step) of a value we wrote counts
+// missed and the tester's file kept 65 %). Within 5 % (one coarse slider step) of a value we wrote counts
 // as ours; a user who moves the game's slider to within 5 % of our value gets the original back.
 bool ours_value(const Patched& p, const std::string& text, double v)
 {

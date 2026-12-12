@@ -3,7 +3,7 @@
 // `fit_accum` and `fit_solve` programs (host_dx12/j2/flow_shaders.hpp); the two are kept in step by
 // hand: same samples, same terms, same weights, same order of decisions, same constants.
 //
-// Why it exists (Cort's Sniper Elite Resistance run of 2026-11-17, build 3621e3a8). Measured total
+// Why it exists. Measured total
 // motion decided every pixel by itself. On a real frame about two thirds of the pixels cannot be
 // measured (sky, haze, dark ground: local contrast under total_motion.hpp's texture_min, or neither
 // hypothesis explains the pictures), and those were handed the block search's raw vector. With jitter
@@ -31,7 +31,7 @@
 // scale s starts wide and halves down to robust_px. Its pull on the fit falls as 1 / r^3: something
 // moving by itself across a corner of the screen, where a sample has the most leverage, lets go of
 // the fit. The plain 1 / (1 + r^2 / s^2) keeps a pull of 1 / r and was still bent by it after forty
-// steps (construction/tests/cpu/screen_motion_test.cpp, the vehicle case).
+// steps.
 // Things that move by themselves are down-weighted and keep their own measured vectors later.
 // The model is used only when enough samples agree with it. It is never asked about a depth nearer
 // than the nearest sample that agrees: beyond that it has no evidence, and the parallax terms would
@@ -133,8 +133,7 @@ inline void Evaluate(const Model& m, float px, float py, float nearness, uint32_
 // Why. The fit is one camera movement. A side view built from flat layers that scroll at speeds an
 // artist chose is not one. Any two layers are a camera's movement as far as two pictures can tell
 // (a walk sideways and a turn), so the fit settles on two of them, and a place nobody could measure
-// (the sky above them) is handed that camera's turn: 9 px under layers scrolling at 2, 5 and 14
-// (construction/tests/cpu/screen_motion_test.cpp). The fit is valid by every count of its own.
+// (the sky above them) is handed that camera's turn: 9 px under layers scrolling at 2, 5 and 14 The fit is valid by every count of its own.
 //
 // What shows it is the third layer: a whole region of the picture, measured, moving together, and
 // not where the fit says. The picture's regions are the tiles of "Things that move by themselves"
@@ -261,7 +260,7 @@ inline bool Usable(const Sample& s, const Params& p)
 
 // Things that move by themselves by less than a pixel.
 //
-// Why (Cort's Shadow of War character screen, 2026-11-18, measured 2026-11-19). A figure that bends
+// Why. A figure that bends
 // as it moves, by 0.3 to 1.6 px a frame, is inside robust_px at every one of its samples: each keeps
 // its full weight, and together they bend the fit, so the still scene around the figure is handed
 // motion it does not have. robust_px cannot be made small enough to tell them apart: a single
@@ -582,7 +581,7 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
         for (int k = 0; k < kTerms; ++k) theta[k] += delta[k];
         ++m.steps;
         // Once the weights have their final scales, a step that no longer moves its samples is the last:
-        // further steps would repeat it. (Measured on Cort's captured frames: 6 to 9 solves of 12.)
+        // further steps would repeat it.
         const bool final_scales = scale > 0 && scale <= p.robust_px && (!use || (tile_scale > 0 && tile_scale <= p.tile_final_px));
         if (final_scales && StepSize(sums, delta) < p.converged_px) break;
     }
@@ -604,7 +603,7 @@ inline Model Fit(const Sample* samples, size_t count, uint32_t width, uint32_t h
 // ------------------------------------------------------------------------------------------------
 // Depth layers (VARIANT motion/screen-fit/depth-layers).
 //
-// Why (Cort's Shadow of War run of 2026-11-18, build 2e062ef, measured 2026-11-19). On a character
+// Why. On a character
 // screen an animated figure covered 28% of the picture and held more than half of the fit's samples;
 // the still scene far behind it held the rest. The figure moved by itself, not rigidly, by 0.3 to
 // 1.6 px a frame: inside robust_px, so its samples agreed with the fit and kept their full weight.

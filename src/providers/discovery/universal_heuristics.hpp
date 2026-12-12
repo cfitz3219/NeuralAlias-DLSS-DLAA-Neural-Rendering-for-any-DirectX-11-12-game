@@ -1,4 +1,4 @@
-// C13: discovery heuristics (construction/docs/DROPIN-HEURISTICS.md), checked against
+// C13: discovery heuristics, checked against
 // their claimed sources (2026-10-25):
 //  - Depth: ReShade's generic_depth add-on (crosire/reshade,
 //    examples/09-depth/generic_depth_addon.cpp, BSD-3), reproduced exactly in

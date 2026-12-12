@@ -1,7 +1,6 @@
 // NeuralAlias Sharpening on Vulkan: the DX11/DX12 pass (src/host_dx12/j2/sharpen_edge_shader.inc),
 // line for line. The same twelve settings arrive as push constants, in the same order. Keep the
 // two files in step: a change to one is a change to both.
-// Regenerate the header: construction/scripts/gen-vk-shaders.sh
 #version 450
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 

@@ -422,7 +422,7 @@ int32_t aniso_session(int job, AnisoOverride& out, const wchar_t* exe_override =
 }
 // Read-only: every driver texture-filtering setting for this executable's profile and the
 // global profile, with value, where it comes from (location) and whether it is predefined.
-// For the run log only (Cort 2026-11-06: gather all data); never writes.
+// For the run log only; never writes.
 std::string g_driver_texture_line;
 std::string read_texture_driver_settings() {
     if (!load_api()) return "driver_texture available=0";

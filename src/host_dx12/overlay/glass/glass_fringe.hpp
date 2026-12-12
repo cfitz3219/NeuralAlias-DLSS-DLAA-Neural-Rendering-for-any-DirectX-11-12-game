@@ -1,6 +1,6 @@
 // Smooth edges for shapes RmlUi cuts from triangles (rounded panels, pills, switch tracks).
 // RmlUi's meshes have hard edges and rely on the renderer's multisampling; the game's back buffer
-// has none, so curved edges showed stair-steps (Cort, 2026-12-01). This adds a one-pixel skirt
+// has none, so curved edges showed stair-steps. This adds a one-pixel skirt
 // around a mesh's outline whose outer vertices are fully transparent, so coverage fades across
 // the last pixel. Only meshes with a slanted or curved outline get one: text and plain upright
 // rectangles are left exactly as they are.

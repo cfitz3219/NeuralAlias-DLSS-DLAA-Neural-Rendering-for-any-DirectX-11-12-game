@@ -18,7 +18,7 @@ Re-vendored 2026-10-23 after the crash, at the same pins the original project re
 Streamline rule (unchanged): TLOU ships interposer 1.4.7; no public 1.4.7 tag exists. Wrappers may forward
 without interpreting SL structs; interpreting any field requires runtime validation evidence first.
 
-## NOT vendored (local only, never committed, per COLLABORATION.md rule 5)
+## NOT vendored (local only, never committed)
 
 Their licenses forbid redistribution in a public repo. Each developer keeps them in one folder
 (`NA_SDK_ROOT`; default `Documents\NeuralAliasAbundance-SDKs`, override with `-DNA_SDK_ROOT=` or the

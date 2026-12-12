@@ -1,4 +1,4 @@
-// DX11 games through the DX12 program (Cort, 2026-11-08: "a way to bridge that
+// DX11 games through the DX12 program (the tester, 2026-11-08: "a way to bridge that
 // program to a DX11 program").
 //
 // Windows ships a DX11-on-DX12 translation layer (D3D11On12). When [dx11on12]

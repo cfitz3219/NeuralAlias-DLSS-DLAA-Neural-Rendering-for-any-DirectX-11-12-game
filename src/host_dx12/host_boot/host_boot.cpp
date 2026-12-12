@@ -198,7 +198,7 @@ DWORD WINAPI InitThread(LPVOID)
     // bias choice (automatic = total -1); the old [j2] mip_bias key does not override it.
     if (GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1) {
         na::observe::SetSamplerMipBias(0.f); // defer the saved effect until renderer recovery is known
-        // Live switching (no restarts, Cort 2026-11-05): the game's own root signatures and
+        // Live switching: the game's own root signatures and
         // pipelines are left as the game made them; twins carry the mip bias and anisotropic
         // filtering. [j2] mip_bias_live=0 turns it off. The saved choice's twins (and, for
         // render-small, the DLSS modes' automatic levels) are built as the game creates its
@@ -250,7 +250,7 @@ DWORD WINAPI InitThread(LPVOID)
     startup_checkpoint("startup: read anisotropic profile begin");
     na::fg::preset::ReadAnisoOverride();
     startup_checkpoint("startup: read anisotropic profile end");
-    // NOTE (Cort, 2026-12-04): the route for games that already ship DLSS must be
+    // NOTE: the route for games that already ship DLSS must be
     // explicitly disabled. It stays off unless [route_a] enabled=1; keep the default 0,
     // and no package or installer may write enabled=1.
     bool route_a = GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) == 1;
@@ -382,7 +382,7 @@ DWORD WINAPI InitThread(LPVOID)
         GetPrivateProfileIntW(L"dx11on12", L"enabled", 0, g_ini) == 1);
     // P4-4 projection window ([j2] window=1): the no-slider route that windows J1's camera;
     // Layer2 stays off with it (both would change the scene's render size).
-    // P4-4 render-small ([present] render_small=1, plan COMMS 4e30a94): the game renders its whole
+    // P4-4 render-small: the game renders its whole
     // frame at render size into the presenter's proxies; J2 upscales it at Present. Needs the
     // presenter and J2; the projection window and Layer2 stay off with it.
     // Scene-resource provision does not virtualize window/display geometry.
@@ -509,7 +509,7 @@ DWORD WINAPI InitThread(LPVOID)
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);
      if(profile||GetPrivateProfileIntW(L"observe",L"usage_log",0,g_ini)==1)na::usage::Start();} // CPU/GPU usage + busiest threads in the status log; cheap (5 s background sample), so test packages keep it on with profile_hooks=0
-    // Read-only size-query probe (COMMS 4bd474c I1.5): which window/monitor/display-mode/DXGI
+    // Read-only size-query probe: which window/monitor/display-mode/DXGI
     // output calls the game uses to learn a size. Changes no answer. [present] size_probe=1.
     if (GetPrivateProfileIntW(L"present", L"size_probe", 0, g_ini) == 1)
         boot_log(na::native_present::InstallSizeProbe() ? "size probe: installed" : "size probe: FAILED to install");
@@ -535,7 +535,7 @@ DWORD WINAPI InitThread(LPVOID)
         const bool present_dlaa = GetPrivateProfileIntW(L"present", L"present_dlaa", 0, g_ini) == 1;
         na::present::SetPresentDlaa(present_dlaa);
         if (present_dlaa) boot_log("render-small: DLAA runs at Present too ([present] present_dlaa=1)");
-        // Native start (COMMS 4bd474c I1.3): the game is first told its real size and runs native
+        // Native start: the game is first told its real size and runs native
         // DLAA; the controller asks for the mode's size once a scene has been seen, and applies the
         // mode only when the game's scene follows. A game that ignores the request never shows a crop.
         na::present::SetRenderScale(1.f, &na::j2::PresentUpscale, nullptr);

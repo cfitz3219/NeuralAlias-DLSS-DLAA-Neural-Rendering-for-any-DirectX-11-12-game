@@ -26,7 +26,7 @@ namespace na::j2::flow {
 namespace {
 
 // Room for a graphics card that runs several frames behind the game (Frame Generation on a card at its
-// limit, Cort's WWII runs of 2026-12-10: with three images and two outputs the engine had "no pair, the
+// limit, the tester's WWII runs of 2026-12-10: with three images and two outputs the engine had "no pair, the
 // previous motion result is still in use" every few frames, and the AMD search filled in between).
 constexpr uint32_t kInputs = 5;  // encoded images: current, previous, and those still read by frames in flight
 constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read by frames in flight
@@ -40,7 +40,7 @@ constexpr uint32_t kCostMax = 160;     // engine cost above this rejects the blo
 // between the engine and camera+jitter on still scenery, not objects. The half-size
 // engine cannot resolve the DLAA jitter shift (<= 1 px between frames); moving ships
 // and people move several pixels per frame.
-// fda517d Anno run (Cort): with the 1 px snap AND the temporal test, 88-99 % of the picture was
+// fda517d Anno run: with the 1 px snap AND the temporal test, 88-99 % of the picture was
 // "small" and 0.00 % accepted: at ~100 fps most real movement in Anno is under 1 px per frame.
 // The temporal direction test now carries the flicker rejection, so the snap drops to 0.5 px
 // (above the engine's ~0.5 px flat-area fill, which the texture gate also removes).
@@ -55,13 +55,13 @@ constexpr float kSnapPx = 0.5f;
 // the same object point has carried an agreeing residual (same direction, within kAgreePx or
 // half its size) for kAgreeMin consecutive pairs; the history is looked up at the pixel the
 // flow says the point came from. Jitter flicker reverses every frame and never qualifies.
-// Middle ground (Cort, fda517d Anno run: "nearly everything is rejected now, 0.0 % moving"):
+// Middle ground:
 // the capture showed the flicker's direction agreement at -0.97..-1.00, so DIRECTION is the
 // discriminating test. Slow movers (1-3 px/frame) carry the same +-1-2 px misread on top of
 // their true motion, so a tight magnitude match rejected them. Now: one previous agreeing pair
 // (accepted from the second pair on), direction within 60 degrees, magnitude loosely bounded.
 constexpr uint32_t kAgreeMin = 1; // NVOFA needs a previous agreeing pair at every strength.
-// Jitter-stabilised input (COMMS 6cb1720, idea B). J1 renders frame t with its raster
+// Jitter-stabilised input. J1 renders frame t with its raster
 // sample at pixel centre - j_t in the unjittered projection, so the scene point that belongs
 // at unjittered position q is found at texel q + j_t. The encode samples there: both images
 // of a pair are then in the SAME (unjittered) frame, the engine never sees the shake, and
@@ -375,7 +375,7 @@ struct State {
     uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
     bool slot_has_ts[kSlots] = {};
     bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
-    // Size-dependent working sets (Cort 2026-12-10, "Two working sets, no hitch"): one for DLAA's whole
+    // Size-dependent working sets: one for DLAA's whole
     // picture and one for each level's small picture, each with its own engine session, so a change of mode
     // finds its set ready instead of tearing one down and making it again on the game's frames.
     Set sets[kSets];
@@ -401,7 +401,7 @@ void latch(const char* r)
     g.latched = true;
 }
 // VARIANT: flow/one-engine-no-cycling
-// Cort 2026-12-10: "2 engines were never meant to run together or in tandem. if NVIDIA can't run it falls
+// The tester 2026-12-10: "2 engines were never meant to run together or in tandem. if NVIDIA can't run it falls
 // back to AMD and stays there. No cycling". Once the engine has measured a pair, a frame it cannot measure
 // because its own earlier work is still in use on the card ends its part in this run: every caller then
 // gets no ticket, measures with the AMD search (on the folded picture at a level), and the log says so once.
