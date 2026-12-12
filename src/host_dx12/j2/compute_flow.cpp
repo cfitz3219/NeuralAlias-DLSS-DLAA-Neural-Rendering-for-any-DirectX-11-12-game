@@ -1,4 +1,5 @@
 #include "host_dx12/diag/camera_trust.hpp"
+#include "providers/camera/scene_selection.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/flow_shaders.hpp"
 #include "host_dx12/j2/flow_shader_entries.hpp"
@@ -68,14 +69,15 @@ constexpr unsigned kTable=12,kUav=8; // descriptors per table: SRVs t0..t7, then
 constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kTables=20;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
-constexpr unsigned kReadback=272; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
+constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
+constexpr unsigned kReadback=272+kGridBytes; // counters 0..39, timestamps 48..63, the frame candidates' words 64..103, the screen fit's head 112..191 (the far group, or the one fit of every depth), the near group's 192..271
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
     bool verify_stillness=false;uint8_t block_x=1,block_y=1,picture_scale_x=1,picture_scale_y=1;};
 struct Slot {
     CameraLane camera_lane = CameraLane::None;
-    uint64_t camera_source = 0;
+    uint64_t camera_source = 0, grid_previous = 0;
     na::referee::ShadowCamera camera; // Frame::camera of this recording
     Lease lease;bool pair=false,submitted=false,fit_only=false,probe=false;uint64_t frame=0;
     bool total=false,cut_seed=false; // a measured-total recording; it also zeroes the scene-cut state for the first time
@@ -99,7 +101,7 @@ struct Context {
     ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> pso_encode,pso_accept;
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
-    ComPtr<ID3D12Resource> still_tiles,still_regions;
+    ComPtr<ID3D12Resource> still_tiles,still_regions,scene_grid;
     ComPtr<ID3D12Resource> raw,expanded,residual,valid,mask,counters,zero,hist[2];
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
     // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or none.
@@ -262,6 +264,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     if(!programs(c) || !c.expand.Init(device,1) || !c.derive.Init(device,1,na::motion::gpu::Arbiter::Passes::DeriveResidual))return false;
     c.fit.Init(device); // optional: without it the camera motion is used unchanged (Ready() false)
     c.jitter_probe.Init(device);
+    if(c.pso_still_regions)c.buffer(kGridBytes,D3D12_HEAP_TYPE_DEFAULT,U,c.scene_grid);
     if(c.pso_still_regions &&
        !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_tiles,64,16,S) &&
          c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_regions,4,2,S)))c.pso_still_regions.Reset();
@@ -360,6 +363,15 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         }s.probe=false;
     }
     if(!s.pair)continue;
+    if(s.grid_previous){
+        D3D12_RANGE range{272,kReadback};void* data=nullptr;
+        if(SUCCEEDED(s.readback->Map(0,&range,&data))){
+            na::camera::scene::Evidence evidence{s.camera_source,s.frame,s.grid_previous,c.w,c.h,{}};
+            memcpy(evidence.sites.data(),static_cast<const unsigned char*>(data)+272,kGridBytes);
+            D3D12_RANGE none{};s.readback->Unmap(0,&none);
+            na::camera::scene::Retired(s.camera_lane==CameraLane::Dx11).Publish(evidence);
+        }
+    }
     {na::motion::gpu::FitResult r;if(c.fit.Collect(static_cast<uint32_t>(index),&r)){++stats.fit_collected;
         memcpy(stats.fit_theta,r.theta,sizeof r.theta);stats.fit_e0=r.energy0;stats.fit_e=r.energy;stats.fit_n0=r.samples0;stats.fit_n=r.samples;stats.fit_last_accepted=r.accepted;
         if(r.accepted){++stats.fit_accepted;stats.fit_e0_sum+=r.energy0;stats.fit_e_sum+=r.energy;}
@@ -479,7 +491,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     int image=-1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)!=c->last && free(*c->images[j])){image=static_cast<int>(j);break;}
     if(image<0){auto next=std::make_unique<Image>();if(!c->tex(c->image_format,next->tex) || !c->tex(DXGI_FORMAT_R8G8B8A8_UNORM,next->raw_color)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
         image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
-    slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
+    slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=static_cast<uint32_t>(c->images.size());
@@ -536,9 +548,24 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         move(l,c->still_tiles.Get(),U,S);
         move(l,c->still_regions.Get(),S,U);
         c->srv(work,kStillRegionsTable,5,c->still_tiles.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
+        c->srv(work,kStillRegionsTable,0,depth,DXGI_FORMAT_R32_FLOAT);
+        still.frame_reset=0;
+        if(f.rank_camera && c->scene_grid && w>=256 && h>=128 && f.picture_scale_x==1 && f.picture_scale_y==1 &&
+           prev.raster_confirmed && f.frame==prev.frame+1 && f.camera_lane!=CameraLane::None){
+            still.frame_reset=1;
+            still.jitter_x=raster.x;still.jitter_y=raster.y;
+            c->srv(work,kStillRegionsTable,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);
+            c->raw_uav(work,kStillRegionsTable,kUav+2,c->scene_grid.Get(),kGridBytes/4);
+        }
         c->uav(work,kStillRegionsTable,kUav,c->still_regions.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->dispatch(l,work,kStillRegionsTable,c->pso_still_regions.Get(),still,false,4,2);
+        c->dispatch(l,work,kStillRegionsTable,c->pso_still_regions.Get(),still,false,still.frame_reset ? 24 : 4,2);
         move(l,c->still_regions.Get(),U,S);
+        if(still.frame_reset){
+            move(l,c->scene_grid.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            l->CopyBufferRegion(slot.readback.Get(),272,c->scene_grid.Get(),0,kGridBytes);
+            move(l,c->scene_grid.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+            slot.grid_previous=prev.frame;
+        }
         out.still_regions=c->still_regions.Get();
         if(f.frame % 600 == 0)na::eventlog::Emit("flow_stillness",
             "api=%s frame=%llu checking paired pictures at %ux%u (full raster %ux%u)",
@@ -651,6 +678,14 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(ok && stats.screen_on){
             const na::motion::screen::Params fp;
             Constants fc=cb;
+            // VARIANT: motion/fold-fit-phase
+            fc.frame_now=0;
+            if(f.raster_confirmed && prev.raster_confirmed && !t.cut_reset &&
+               f.block_x==prev.block_x && f.block_y==prev.block_y &&
+               f.picture_scale_x==1 && f.picture_scale_y==1 && prev.picture_scale_x==1 && prev.picture_scale_y==1){
+                fc.frame_now=na::motion::screen::FitPhaseMask(f.block_x,f.block_y,
+                    raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]);
+            }
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);c->srv(work,5,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,5,3,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "providers/camera/matrix_candidates.hpp"
+#include "providers/camera/scene_selection.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -28,6 +29,7 @@ struct CameraPick {
     // Admitted by the shared no-inverse rules (providers/camera/camera_admission.hpp): the game
     // uploads no inverse, so the matrix's own shape at the learned place is the re-read's proof.
     bool derived_inverse = false;
+    bool withhold = false; // transient, never authorizes re-use of a pose
 };
 
 // Re-reads a learned camera at `learned` (same layout); true if it still is a
@@ -59,11 +61,15 @@ inline bool CheckLearned(const std::vector<uint8_t>& bytes, const CameraPick& le
     return true;
 }
 
-inline CameraPick FindCamera(const std::vector<uint8_t>& bytes, uint64_t identity)
+inline CameraPick FindCamera(const std::vector<uint8_t>& bytes, uint64_t identity,
+                             uint32_t width = 0, uint32_t height = 0, uint64_t exclude = UINT64_MAX)
 {
     CameraPick r;
     na::camera::Candidate c{};
-    if (!na::camera::Known(identity) || !na::camera::FindPairedViewProjection(bytes, c)) return r;
+    if (!na::camera::Known(identity) || !na::camera::FindPairedViewProjection(bytes, c,
+        [&](const na::camera::Candidate& vp) {
+            return vp.byte_offset != exclude && na::camera::scene::Fits(vp.matrix, width, height);
+        })) return r;
     r.found = true;
     r.offset = c.byte_offset;
     r.inverse_delta = static_cast<int64_t>(c.inverse_byte_offset) - static_cast<int64_t>(c.byte_offset);

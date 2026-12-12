@@ -73,6 +73,7 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/scale/settings_read_hook.hpp"
 #include "providers/camera/camera_admission.hpp"
+#include "providers/camera/scene_selection.hpp"
 #include "providers/camera/camera_tracker.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 
@@ -4203,10 +4204,46 @@ bool boot_camera(const Block* o, const na::camera::Candidate& c)
     const na::camera::StartSlot slot{uint64_t(o->param) | (o->table ? uint64_t(1) << 32 : 0), 0, o->size, c.byte_offset};
     return g_boot.Judge(slot, c.matrix, g.frame);
 }
-const CamPick* best_pick(const std::vector<CamPick>& v)
+// VARIANT: camera/scene-pair-ranking
+struct SceneBallot {
+    na::camera::scene::Selector selector;
+    uint64_t frame = 0, source = 0;
+    na::camera::Matrix winner{};
+    bool withhold = false, contested = false;
+    std::array<na::camera::scene::Key,4> bindings{};
+    unsigned count = 0;
+} g_ballot;
+
+const CamPick* best_pick(const std::vector<CamPick>& v, bool rank, uint32_t w, uint32_t h)
 {
     const CamPick* best = nullptr;
     for (const auto& c : v) if (!best || c.score < best->score) best = &c;
+    if (rank && best && !best->injected && best->inv_delta != kDerivedInverse) {
+        std::array<na::camera::scene::Choice,4> choices{};
+        std::array<const CamPick*,4> picks{};
+        unsigned n = 0;
+        const auto add = [&](const CamPick& c) {
+            const auto& b = *c.block;
+            picks[n] = &c;
+            choices[n++] = {{uint64_t(b.param) | (uint64_t(b.table) << 32), 0, b.size, uint64_t(c.offset)},
+                            c.vp, b.uses, &c == best};
+        };
+        add(*best);
+        for (const auto& c : v) if (&c != best && !c.injected && n < 4) add(c);
+        const auto source = na::observe::LiveSelectionVersion();
+        const auto decision = g_ballot.selector.Pick(na::camera::scene::Retired(false), source, g.frame, w, h, choices.data(), n);
+        best = picks[decision.index];
+        if (decision.withhold != g_ballot.withhold || decision.index)
+            na::eventlog::Emit("camera_scene_vote", "api=dx12 frame=%llu candidates=%u selected=%u sites=%u withheld=%d",
+                               (unsigned long long)g.frame, n, decision.index, decision.sites, decision.withhold ? 1 : 0);
+        g_ballot.frame = g.frame;
+        g_ballot.source = source;
+        g_ballot.winner = best->vp;
+        g_ballot.withhold = decision.withhold;
+        g_ballot.contested = n > 1;
+        g_ballot.count = n;
+        for (unsigned i = 0; i < n; ++i) g_ballot.bindings[i] = choices[i].key;
+    }
     if (best && best != &v.front()) ++g.stats.camera_alternatives;
     if (v.size() > 1) ++g.stats.camera_contested;
     return best;
@@ -4416,6 +4453,10 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         unwindow(s.bytes.data(), s.bytes.size());
         return true;
     };
+    const uint32_t width = g.scene_w ? g.scene_w : g.w, height = g.scene_h ? g.scene_h : g.h;
+    const bool viewport_pair = camera_setting() == 1 && vpj_mode() && !window_now() && !window_frame_now() && width && height;
+    const bool rank = viewport_pair && fold_frame_mode() != na::fold::Mode::Off &&
+                      na::settings::Get().referee_enabled.load(std::memory_order_relaxed);
     // 1. The learned slot: every block bound there this frame is a candidate (bounded).
     std::vector<CamPick> picks;
     for (const Block* o : order) {
@@ -4425,12 +4466,22 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
         CamPick c;
         if (!check_learned(s.bytes, &c.vp, &c.reversed)) continue;
         c.injected = holds_jittered(s.bytes, static_cast<size_t>(g.camera_offset));
+        c.offset = g.camera_offset;
+        c.inv_delta = g.camera_inv_delta;
+        if (viewport_pair && !c.injected && !na::camera::scene::Fits(c.vp, width, height)) continue;
         c.score = continuity(c.vp, c.injected);
         c.block = o;
         if (is_interloper(c.vp)) { ++g.stats.camera_interloper_picks; continue; } // the main camera may be among the others
         picks.push_back(c);
     }
-    if (const CamPick* p = picks.empty() ? nullptr : best_pick(picks)) {
+    // Revisit the other offsets during a contest. An uncontested learned
+    // camera keeps the existing fast path.
+    const bool contest = rank && !picks.empty() && g_ballot.frame + 1 >= g.frame &&
+                         g_ballot.source == na::observe::LiveSelectionVersion() &&
+                         (g_ballot.contested || g_ballot.withhold);
+    std::vector<CamPick> fallback;
+    if (contest) fallback.swap(picks);
+    if (const CamPick* p = picks.empty() ? nullptr : best_pick(picks, rank, width, height)) {
         ++g.stats.camera_learned_hits;
         *vp = p->vp;
         *reversed = p->reversed;
@@ -4460,7 +4511,11 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
                 else if (c.kind == na::camera::Kind::Projection) ++bn.proj;
                 else ++bn.view;
             }
-            if (c.kind == na::camera::Kind::ViewProjection) ++g_cd.vp;
+            if (c.kind == na::camera::Kind::ViewProjection) {
+                ++g_cd.vp;
+                if (viewport_pair && !na::camera::scene::Fits(c.matrix, width, height) &&
+                    !holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset))) continue;
+            }
             if (!recovering && c.kind == na::camera::Kind::ViewProjection && !c.has_inverse_pair && !boot_seen && !g_jit_cam.valid && !is_interloper(c.matrix)) {
                 boot_seen = true; // the best-ranked block's first camera-shaped matrix, once per frame
                 if (boot_camera(o, c)) {
@@ -4501,12 +4556,26 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             k.injected = holds_jittered(s.bytes, static_cast<size_t>(c.byte_offset));
             k.score = continuity(k.vp, k.injected);
             picks.push_back(k);
-            break; // one per block
+            if (!rank || picks.size() >= 4) break;
         }
     };
     for (const Block* o : order) {
         if (picks.size() >= 4) break;
+        if (contest && !g_ballot.withhold) {
+            const uint64_t slot = uint64_t(o->param) | (uint64_t(o->table) << 32);
+            bool seen = false;
+            for (unsigned i = 0; i < g_ballot.count; ++i)
+                seen |= g_ballot.bindings[i].slot == slot && g_ballot.bindings[i].count == o->size;
+            if (!seen) continue;
+        }
         scan_block(o, false);
+    }
+    if (contest && picks.empty()) {
+        const auto* prior = best_pick(fallback, rank, width, height);
+        *vp = prior->vp;
+        *reversed = prior->reversed;
+        g_injected = prior->injected;
+        return true;
     }
     bool map_recovered = false;
     if (picks.empty() && !have_boot && !have_loose) {
@@ -4518,7 +4587,7 @@ bool find_camera_scan(ID3D12CommandList* const* lists, UINT scene, na_object_id 
             scan_block(order[i], true);
         map_recovered = !picks.empty();
     }
-    const CamPick* p = picks.empty() ? nullptr : best_pick(picks);
+    const CamPick* p = picks.empty() ? nullptr : best_pick(picks, rank, width, height);
     if (!p && have_boot) {
         // The first main camera, proven by persistence instead of an inverse pair. The slot is
         // learned from it so the next frames read it first; the tracker inverts it itself. The
@@ -5218,7 +5287,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         : CameraDecision::Camera;
     pending.verify_camera_cut = camera_cut_unconfirmed && !scene_changed && na::camera_trust::PoseJump(cam.cut_reason);
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
+    const bool ranked_pair = found && !held && !from_j1 && !world_camera.writes && !repeat_only &&
+        camera_use == 1 && g_ballot.frame == g.frame && g_ballot.source == pending.selection_version &&
+        g_ballot.winner == vp && na::settings::Get().referee_enabled.load(std::memory_order_relaxed);
     const bool camera_refuted = checking_camera_cut ||
+        (ranked_pair && g_ballot.withhold && !scene_changed && !cannot_measure && !gap_restart && !resize && !g.measured_refused) ||
         (camera_decision == CameraDecision::Measured && !gap_restart && !resize && !g.measured_refused);
     const bool measured = no_camera || camera_cut_unconfirmed || camera_refuted ||
                           (tracker_stale && cam.camera_cut && camera_use != 2 && !cannot_measure && !gap_restart && !resize &&
@@ -5352,7 +5425,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // camera-only, as before.
     const bool fsr = na::dlss::UsingFsr316();
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
-    const bool small_levels = !checking_camera_cut &&
+    const bool small_levels = !checking_camera_cut && !(ranked_pair && g_ballot.withhold) &&
         na::settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
     const bool levels_nvidia = !small_levels && na::settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // VARIANT: flow/nvidia-on-the-small-picture
@@ -5636,6 +5709,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             // draw carried one, so an unjittered first picture pairs with the jittered one after it.
             frame.raster_confirmed=measured ? (vpj_mode() || (frame.jitter[0]==0.f && frame.jitter[1]==0.f)) : viewport_sample_known;
             frame.camera_lane = na::j2::compute_flow::CameraLane::Dx12;
+            frame.rank_camera = ranked_pair;
             // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
             // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
             if (!no_camera && cam.valid && !cam.camera_cut && !cam.cut_deferred && camera_use == 1) {

@@ -26,6 +26,7 @@ struct Frame {
     // These give the size of a picture pixel in the full raster (1 for the
     // whole picture, the Fold block dimensions for its smaller picture).
     bool verify_stillness=false;
+    bool rank_camera=false; // score generic viewport candidates against whole-picture evidence
     uint8_t picture_scale_x=1,picture_scale_y=1;
     // total only. Sampled measuring (a folded DLSS level on screen, nothing else needing the whole
     // field): the search still runs on the whole picture, but `measure` decides only the pixel (pick)

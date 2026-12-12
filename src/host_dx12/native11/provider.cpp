@@ -673,6 +673,12 @@ bool CameraTracking()
 DepthDirection g_depth_dir;
 
 CameraPick g_camera;
+std::atomic<bool> g_rank_scene{true};
+camera::scene::Selector g_scene_selector;
+// Extra offsets are learned by logical binding, then verified from this
+// frame's own bytes. Never keep a pointer into an old upload.
+struct PairSlot { camera::scene::Key key{}; CameraPick pick{}; };
+std::array<PairSlot,4> g_scene_pairs{};
 // VARIANT: camera11/held
 // The last camera delivered, kept so a frame or two on which the game's camera could not be read
 // still gets DLAA with that camera instead of a gap (a gap resets the temporal history, which shows
@@ -1183,7 +1189,9 @@ CameraPick PickForScene(const std::vector<uint8_t>& bytes, const CameraPick& lea
     // The general rules first: the learned place re-read, then a view-projection with its inverse.
     // A camera learned without an inverse stays the camera only while it still fills the scene picture.
     CameraPick pick;
+    const bool viewport_pair = CameraSetting() == CameraUse::Optional && g_vpj_route.load(std::memory_order_relaxed);
     if (CheckLearned(bytes, learned, &pick, learned_binding) &&
+        (!viewport_pair || camera::scene::Fits(pick.vp, width, height)) &&
         (!pick.derived_inverse || camera::MatchesSceneAspect(pick.vp, width, height))) {
         // VARIANT: camera/positioned-twin (the rule is providers/camera/camera_admission.hpp)
         camera::Candidate twin;
@@ -1194,10 +1202,11 @@ CameraPick PickForScene(const std::vector<uint8_t>& bytes, const CameraPick& lea
             pick.vp = twin.matrix;
             pick.reversed = twin.reversed;
         }
+        pick.withhold = false;
         check = pick.derived_inverse ? PoseCheck::NoInverse : PoseCheck::Generic;
         return pick;
     }
-    pick = FindCamera(bytes, frame);
+    pick = FindCamera(bytes, frame, viewport_pair ? width : 0, viewport_pair ? height : 0);
     if (pick.found) {
         check = PoseCheck::Generic;
         return pick;
@@ -1444,8 +1453,28 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
         *upload_out = f.upload;
         *version_out = f.binding->version;
     };
+    // VARIANT: camera/scene-pair-ranking
+    // Always keep the verified split path and the positioned-twin search.
+    // Compare up to four ordinary candidates, bounded even in draw-heavy games.
+    const bool rank = viewport && CameraSetting() == CameraUse::Optional && g_rank_scene.load(std::memory_order_relaxed);
+    std::array<Found,4> finalists{};
+    std::array<camera::scene::Choice,4> choices{};
+    unsigned n = 0, extra = 0;
+    const bool discover = !g_camera.found || g_camera.withhold || g_frame % 60 == 0;
+    const auto enter = [&](const Found& f) {
+        const auto& b = *f.binding;
+        finalists[n] = f;
+        choices[n++] = {{static_cast<uint64_t>(b.slot), b.first, b.count, f.pick.offset}, f.pick.vp, b.draws,
+                        is_learned(b) && g_camera.found && g_camera.offset == f.pick.offset};
+    };
     std::optional<Found> relative_first;
     for (const auto& b : bindings) {
+        if (n && (n == choices.size() || ++extra > 6)) break;
+        const auto in_range = [&](const PairSlot& prior) {
+            return prior.pick.found && prior.key.slot == static_cast<uint64_t>(b.slot) &&
+                   prior.key.start == b.first && prior.key.count == b.count;
+        };
+        if (n && !discover && std::none_of(g_scene_pairs.begin(), g_scene_pairs.end(), in_range)) continue;
         const auto it = g_scene_uploads.find({b.buffer, b.slot, b.first, b.count});
         if (it == g_scene_uploads.end() || it->second.version != b.version || !it->second.bytes) continue;
         const auto& upload = it->second;
@@ -1458,6 +1487,22 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
             if (!relative_first) result = std::max(result, check);
             continue;
         }
+        if (rank && !relative_first && check == PoseCheck::Generic && !camera::IsCameraRelative(p.vp)) {
+            enter({p, &b, &upload, check});
+            // A different offset in the same binding can be the world view.
+            if (n < choices.size() && bound.size() >= 256) {
+                CameraPick other{};
+                for (const auto& prior : g_scene_pairs)
+                    if (in_range(prior) && prior.pick.offset != p.offset &&
+                        CheckLearned(bound, prior.pick, &other)) break;
+                if (!other.found && (discover || !is_learned(b)))
+                    other = FindCamera(bound, g_frame + 1, w, h, p.offset);
+                if (other.found && camera::scene::Fits(other.vp, w, h) && !camera::IsCameraRelative(other.vp))
+                    enter({other, &b, &upload, check});
+            }
+            continue;
+        }
+        if (n) continue;
         // VARIANT: camera/positioned-twin (across ranges)
         // A game may upload its camera twice in different ranges: once with its position and once
         // relative to the camera. Which range most draws read changes with what is on screen, so
@@ -1475,6 +1520,18 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
             ++g_stats.twin_across_ranges;
         }
         accept(Found{p, &b, &upload, check});
+        return true;
+    }
+    if (n) {
+        const auto decision = g_scene_selector.Pick(camera::scene::Retired(true), g_scene_stream, g_frame, w, h, choices.data(), n);
+        g_scene_pairs = {};
+        for (unsigned i = 0; i < n; ++i) g_scene_pairs[i] = {choices[i].key, finalists[i].pick};
+        auto winner = finalists[decision.index];
+        winner.pick.withhold = decision.withhold;
+        if (decision.withhold != g_camera.withhold || decision.index)
+            na::eventlog::Emit("camera_scene_vote", "api=dx11 frame=%llu candidates=%u selected=%u sites=%u withheld=%d",
+                               (unsigned long long)g_frame, n, decision.index, decision.sites, decision.withhold ? 1 : 0);
+        accept(winner);
         return true;
     }
     if (relative_first) {
@@ -1896,6 +1953,11 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
         f.camera.bytes_first_constant = upload->first_constant;
         f.camera.split_pose = split_pose;
         if (cam.derived_inverse) f.camera.no_inverse_pose = cam.vp;
+        else if (!cam.camera_relative && !split_pose && g_vpj_route.load(std::memory_order_relaxed) && use == CameraUse::Optional) {
+            f.camera.paired_pose = cam.vp;
+            f.camera.paired_offset = cam.offset;
+            f.camera.withhold_pair = !held && cam.withhold && g_rank_scene.load(std::memory_order_relaxed);
+        }
         f.camera.bytes = camera_bytes.data();
         f.camera.size = static_cast<uint32_t>(camera_bytes.size());
     }
@@ -6624,6 +6686,8 @@ void SetDepthReads(bool enabled)
 
 static void ResetCameraAcquisition()
 {
+    g_scene_pairs = {};
+    g_scene_selector = {};
     g_camera_failures = g_camera_retry_frames = 0;
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_held.valid = false;
@@ -6653,8 +6717,9 @@ void SetEvaluationPaused(bool paused)
     }
 }
 
-void SetCameraUse(CameraUse use)
+void SetCameraUse(CameraUse use, bool rank_scene)
 {
+    g_rank_scene.store(rank_scene, std::memory_order_relaxed);
     const auto next = static_cast<uint8_t>(use);
     if (g_camera_use.exchange(next, std::memory_order_relaxed) == next) return;
     std::lock_guard<std::mutex> l(g_mu);

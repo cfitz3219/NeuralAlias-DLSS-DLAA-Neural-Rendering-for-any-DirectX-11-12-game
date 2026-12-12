@@ -17,6 +17,7 @@
 //   --fold-source L   the full-size picture was shaded in level L's blocks (the flow smooths over a block).
 //   --nvidia          use the hardware optical grid for measured motion or camera residuals, as the live hosts do.
 //   --steady-background   use paired-picture stillness before writing the motion plane.
+//   --scene-votes         also grade the recorded camera on independent paired tiles and scene depth.
 //   --sample L        the whole-picture search, but `measure` and the arbiter decide only the pixel level L
 //                   keeps of each block (the plan, COMMS 2026-11-25): the output is folded size, and
 //                   each kept vector should be exactly the whole-picture run's vector at that pixel.
@@ -70,6 +71,7 @@
 #include "host_dx12/j2/j2_flow.hpp"
 #include "host_dx12/nr/native_fg.hpp"
 #include "providers/camera/camera_tracker.hpp"
+#include "providers/camera/scene_selection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -276,7 +278,7 @@ bool ReadOut(Result* r, std::vector<uint8_t>* rows)
 
 int Usage()
 {
-    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--steady-background] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
+    std::printf("flow_motion_dump <capture folder> <out folder> --mode none|camera|game|total [--loosen 0..100] [--frames N] [--residual-max PX] [--fold-source quality|performance | --fold-input quality|performance | --sample quality|performance] [--compare DIR] [--nvidia] [--steady-background] [--scene-votes] [--undecided-engine on|off] [--neighbour-motion on|off] [--input-prefilter on|off] [--two-grid on|off] [--withheld-recovery on|off]\n");
     return 2;
 }
 } // namespace
@@ -293,7 +295,7 @@ int main(int argc, char** argv)
     na::fold::Block sample_block{};
     std::string compare_dir;
     bool nvidia = false;
-    bool steady_background = false;
+    bool steady_background = false, scene_votes = false;
     bool undecided_engine = true; // VARIANT motion/engine-answer-where-undecided, as the live build
     bool neighbour_motion = true; // VARIANT motion/neighbour-motion, as the live build
     bool two_grid = false; // VARIANT motion/neighbour-two-grid, as the live build
@@ -318,6 +320,7 @@ int main(int argc, char** argv)
         }
         else if (a == "--nvidia") nvidia = true;
         else if (a == "--steady-background") steady_background = true;
+        else if (a == "--scene-votes") scene_votes = steady_background = true;
         else if (a == "--compare" && value) { compare_dir = value; ++i; }
         else if (a == "--loosen" && value) { loosen = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
         else if (a == "--frames" && value) { max_frames = static_cast<uint32_t>(std::strtoul(value, nullptr, 10)); ++i; }
@@ -469,6 +472,7 @@ int main(int argc, char** argv)
         f.block_x = static_cast<uint8_t>(source_block.x);
         f.block_y = static_cast<uint8_t>(source_block.y);
         f.verify_stillness = steady_background;
+        if (scene_votes) { f.rank_camera = true; f.camera_lane = cf::CameraLane::Dx11; }
         f.picture_scale_x = static_cast<uint8_t>(input_block.x);
         f.picture_scale_y = static_cast<uint8_t>(input_block.y);
         f.jitter[0] = f.raster_jitter[0] = jx;
@@ -623,6 +627,19 @@ int main(int argc, char** argv)
         }
         na::nr::native::Reset(l.list.Get());
         na::nr::native::Maintain();
+        if (scene_votes && ticket.pair) {
+            // Offline: the test utility waited for this frame above. In-game
+            // collection is strictly asynchronous and can lag several frames.
+            (void)cf::GetStats();
+            std::array<na::camera::scene::Evidence,3> grids{};
+            na::camera::Matrix current{}, prior{};
+            if (na::camera::scene::Retired(true).Latest(f.source_generation,f.frame+1,w,h,grids) &&
+                grids[0].frame == f.frame && Sixteen(meta,"vp_current_row",&current) && Sixteen(meta,"vp_previous_row",&prior)) {
+                const auto g = na::camera::scene::Compare(na::camera::TransposeMatrix(current),na::camera::TransposeMatrix(prior),grids[0],grids[1]);
+                Log("scene votes: frame=%u seen=%u matched=%u stable=%u contradicted=%u depth=%u/%u still=%d veto=%d",
+                    index,g.seen,g.matched,g.stable,g.contradicted,g.consistent,g.geometry,g.Still()?1:0,g.Refutes()?1:0);
+            }
+        }
         if (index >= 5 && ticket.pair) {
             const auto pair_stats = cf::GetStats();
             if (pair_stats.sample_frame == f.frame && pair_stats.ms > 0) pair_ms.push_back(pair_stats.ms);
