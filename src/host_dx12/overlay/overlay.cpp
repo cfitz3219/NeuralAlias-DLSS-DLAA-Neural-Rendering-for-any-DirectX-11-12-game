@@ -3031,12 +3031,21 @@ bool ensure_init_locked(IDXGISwapChain* sc)
     sc->GetDesc(&desc);
     g_state.hwnd = desc.OutputWindow;
     {
-        // Game name for the title bar: the window title, trimmed of symbols
-        // ImGui's default glyph range cannot draw (e.g. the trademark sign).
-        wchar_t wt[96] = {};
-        GetWindowTextW(g_state.hwnd, wt, 96);
+        // GetWindowText sends WM_GETTEXT inside this process. The window
+        // thread can be waiting for this Present, so never ask it to reply.
+        wchar_t wt[MAX_PATH] = {};
+        const wchar_t* name = wt;
+        if (GetWindowThreadProcessId(g_state.hwnd, nullptr) == GetCurrentThreadId())
+            GetWindowTextW(g_state.hwnd, wt, 96);
+        if (!wt[0]) {
+            const DWORD n = GetModuleFileNameW(nullptr, wt, MAX_PATH);
+            if (n == MAX_PATH) wt[0] = 0;
+            if (const wchar_t* slash = wcsrchr(wt, L'\\')) name = slash + 1;
+            if (wchar_t* dot = wcsrchr(wt, L'.'); dot && dot >= name) *dot = 0;
+        }
+        // Keep only symbols the title bar can draw.
         char* o = g_game_name;
-        for (const wchar_t* c = wt; *c && o < g_game_name + sizeof(g_game_name) - 1; ++c)
+        for (const wchar_t* c = name; *c && o < g_game_name + sizeof(g_game_name) - 1; ++c)
             if (*c >= 0x20 && *c < 0x7F) *o++ = static_cast<char>(*c);
         *o = 0;
         while (o > g_game_name && o[-1] == ' ') *--o = 0;

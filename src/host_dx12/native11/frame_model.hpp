@@ -629,6 +629,7 @@ private:
     struct Cand {
         uint64_t draws = 0, vertices = 0, clears = 0, last_clear = 0;
         bool indirect = false;
+        bool drew_color = false;
         uint64_t compact_draws = 0, broad_draws = 0;
         float viewport_w = 0.f, viewport_h = 0.f;
         na::presentation::RasterExtent extent = na::presentation::RasterExtent::Unknown;
@@ -676,6 +677,7 @@ private:
                 d.broad_draws += d.extent == na::presentation::RasterExtent::Broad;
             }
             if (e.rt0) {
+                d.drew_color = true;
                 PairCount& c = color_[{e.depth, e.rt0}];
                 ++c.draws;
                 if (e.rt_count > 1) ++c.multi_target_draws;
@@ -792,6 +794,9 @@ private:
         uint64_t best_v = 0;
         Id noncompact_depth = 0;
         uint64_t noncompact_vertices = 0;
+        // A depth prepass and the colour pass can draw identical geometry.
+        // On a tie prefer the one that actually had a colour target.
+        bool best_paired = false, noncompact_paired = false;
         bool observed_broad = false;
         for (const auto& kv : depth_) {
             const Cand& c = kv.second;
@@ -799,11 +804,15 @@ private:
             const auto it = info_.find(kv.first);
             if (it == info_.end() || !AspectOk(it->second)) continue;
             const uint64_t v = c.vertices ? c.vertices : c.draws; // indirect-only: rank by draws
-            if (v > best_v) { best_v = v; best_depth = kv.first; }
+            if (v > best_v || (v == best_v && c.drew_color && !best_paired)) {
+                best_v = v; best_depth = kv.first; best_paired = c.drew_color;
+            }
             observed_broad |= c.broad_draws > 8;
-            if (c.compact_draws != c.draws && v > noncompact_vertices) {
+            if (c.compact_draws != c.draws && (v > noncompact_vertices ||
+                (v == noncompact_vertices && c.drew_color && !noncompact_paired))) {
                 noncompact_vertices = v;
                 noncompact_depth = kv.first;
+                noncompact_paired = c.drew_color;
             }
         }
         // Require more than a loading frame's worth of broad draws before demoting an inset.
