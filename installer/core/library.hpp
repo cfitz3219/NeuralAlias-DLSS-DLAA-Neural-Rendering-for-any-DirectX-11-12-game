@@ -29,7 +29,13 @@ struct LauncherGame {
     fs::path root;         // the game's install folder
     std::string exe_hint;  // the launcher's own idea of the program, relative to root; may be empty
     fs::path cover;        // a cover picture on disk; may be empty
-    bool xbox = false;     // Xbox app game in a protected Windows folder
+    bool xbox = false;     // a game in a protected Windows folder (WindowsApps): nothing can be added beside it
+    fs::path exe_path;     // the exact program, when the hand that found the game knows it (shortcut, Windows' records, the player)
+    std::string hand;      // which hand found it first (shown in the scan log, never in the window)
+    bool added = false;    // the player added it themselves
+    bool generic = false;  // found by a hand that also sees programs that are not games: needs game evidence
+    int vouched = 0;       // game evidence the hand's own record carries (Windows listing it as a game, for example)
+    std::string caveat;    // something to know before installing, shown yellow when nothing more important applies
 };
 // Library folders named by Steam's libraryfolders.vdf text (the Steam folder itself is added by the caller).
 std::vector<fs::path> steam_library_folders(std::string_view libraryfolders_vdf);
@@ -50,6 +56,7 @@ struct Catalog {
     std::map<std::string, CatalogEntry> games;
     std::vector<std::string> anticheat_names;  // file or folder names that mean anti-cheat is present
     std::vector<std::string> addon_names;      // words found inside another add-on's dxgi.dll / d3d11.dll
+    std::vector<std::string> not_game_programs; // program names (lower case, no .exe) that are launchers or tools, never games
     std::string min_nvidia_driver;             // "" = unknown: the driver note is always shown
 };
 bool load_catalog(std::string_view json_text, Catalog& out);
@@ -80,6 +87,11 @@ Build read_build(std::string_view package_json);
 
 // The game as the window wants it (one JSON object). `cover_url` is where the window can load the cover from.
 std::string game_json(const LauncherGame& game, const Facts& facts, const Catalog& catalog, const Build& build, std::string_view cover_url);
+// Programs in game folders that are not the game: set-up, crash reporting, launchers, redistributables. `title`
+// (letters only, lower case) lets a game whose own name holds such a word keep its program.
+bool helper_program(std::string_view stem_lower, std::string_view title = {});
+// Letters and digits only, lower case.
+std::string letters(std::string_view text);
 // "steam:476600" -> "steam-476600": the name of this game's record folder.
 std::string label_for(std::string_view id);
 // Lower case, ASCII only (file names and library names).

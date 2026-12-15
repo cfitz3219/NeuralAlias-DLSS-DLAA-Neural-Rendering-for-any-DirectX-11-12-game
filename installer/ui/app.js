@@ -185,6 +185,7 @@
     else{goBtn.dataset.c="green";goBtn.textContent="Install";tip.textContent="Ready to install "+chosen.map(function(k){return NAMES[k]}).join(" and ")+"."}
     if(tip.textContent===shortWhy)tip.textContent=""; /* the line under the bar already says it */
     var rl=$("why");rl.textContent=shortWhy;rl.dataset.c=goBtn.dataset.c;
+    $("forget").hidden=!!g.inst;
     var nInst=0;G.forEach(function(gg,i){var b=cards[i].querySelector(".inb");
       if(gg.inst){nInst++;b.style.display="";b.className="inb";b.innerHTML=CHK+"Installed"}else b.style.display="none"});
     $("instchip").textContent=nInst+" installed";$("instchip").style.display=nInst?"":"none";
@@ -222,7 +223,11 @@
   $("instchip").onclick=function(){var n=G.length;for(var k=1;k<=n;k++){var j=(target+k)%n;if(G[j].inst){go(j);return}}};
   $("sync").onclick=function(){var b=this;b.classList.remove("spin");void b.offsetWidth;b.classList.add("spin");send({cmd:"sync"})};
   $("rescan").onclick=function(){firstScan=true;send({cmd:"sync"})};
-  $("addfolder").onclick=function(){send({cmd:"addfolder"})};
+  /* Add a game: the player picks the game's program; the program checks it like any found game. */
+  var wantId=null,noteT=0;
+  function addNote(text,bad){[$("addnote"),$("addnote2")].forEach(function(n){n.textContent=text||"";n.classList.toggle("bad",!!bad)});clearTimeout(noteT);if(text)noteT=setTimeout(function(){addNote("")},9000)}
+  $("addfolder").onclick=$("add").onclick=function(){addNote("");send({cmd:"addgame"})};
+  $("forget").onclick=function(){var g=G[target];if(!g||g.inst)return;addNote(g.n+(g.added?" was removed from the list.":" was removed from the list. Add it again with the + button."));send({cmd:"forget",id:g.id})};
   $("folder").onclick=function(){if(G[target])send({cmd:"openfolder",id:G[target].id})};
 
   /* ---------- pages ---------- */
@@ -387,8 +392,10 @@
   window.addEventListener("contextmenu",function(e){if(!e.target.closest("textarea,input"))e.preventDefault()});
 
   /* ---------- what the program tells the window ---------- */
-  var firstScan=true,LAUNCHERS=["Steam","Epic Games","GOG","EA app","Ubisoft Connect","Xbox app"],lstate={};
+  /* Each hand of the search reports itself as it starts, so the list shows every place that was looked in. */
+  var firstScan=true,LAUNCHERS=[],lstate={};
   function launchers(){
+    $("launchers").classList.toggle("many",LAUNCHERS.length>7);
     $("launchers").innerHTML=LAUNCHERS.map(function(n){var s=lstate[n]||{};
       return'<li class="'+(s.state||"")+'"><span>'+n+'</span><em>'+(s.state==="now"?"looking…":s.state==="done"?(s.count+(s.count===1?" game":" games")):"")+'</em></li>'}).join("");
   }
@@ -405,6 +412,7 @@
     if(!G.length){show("empty");return}
     if(cur!=="inst"){show("lib");fit();refresh()}
   }
+  function pickId(id){for(var i=0;i<G.length;i++)if(G[i].id===id){wantId=null;if(cur!=="inst"){show("lib");fit()}go(i);addNote(G[i].n+" is in your library.");return true}return false}
   function onMsg(m){
     if(!m||!m.ev)return;
     if(m.ev==="hello"){
@@ -413,8 +421,9 @@
       $("note-driver").style.display=m.gpu&&m.gpu.driverCurrent?"none":"";
       notesOnce(!!m.notesNever);
     }
-    else if(m.ev==="scan"){lstate[m.launcher]={state:m.state,count:m.count||0};launchers();if(firstScan&&!G.length&&cur!=="inst")show("scan")}
-    else if(m.ev==="library"){firstScan=false;setLibrary(m.games||[])}
+    else if(m.ev==="scan"){if(LAUNCHERS.indexOf(m.launcher)<0)LAUNCHERS.push(m.launcher);lstate[m.launcher]={state:m.state,count:m.count||0};launchers();if(firstScan&&!G.length&&cur!=="inst")show("scan")}
+    else if(m.ev==="library"){firstScan=false;setLibrary(m.games||[]);if(wantId)pickId(wantId)}
+    else if(m.ev==="added"){if(m.ok){wantId=m.id;pickId(m.id)}else addNote(m.why||"That game could not be added.",true)}
     else if(m.ev==="progress")onProgress(m);
     else if(m.ev==="done")onDone(m);
     else if(m.ev==="bugdone")onBug(m);
