@@ -593,66 +593,21 @@ void job(std::string id, std::string parts, bool install)
     g_busy = false;
 }
 
-fs::path reports_folder()
+void send_bug(std::string message, std::string reply)
 {
-    const auto docs = known_folder(FOLDERID_Documents);
-    return docs.empty() ? fs::path{} : docs / L"NeuralAlias Reports";
-}
-
-bool report_id(const std::string& id)
-{
-    return id.size() == 11 && id.compare(0, 3, "NA-") == 0 &&
-           id.find_first_not_of("0123456789ABCDEF", 3) == std::string::npos;
-}
-
-void prepare_bug(std::string message)
-{
-    const auto folder = reports_folder();
-    const auto prefix = "report-" + std::to_string(GetCurrentProcessId()) + "-";
-    const auto words = g_state / (prefix + "words.txt"), result = g_state / (prefix + "result.json");
+    const fs::path words = g_state / "report-words.txt", result = g_state / "report-result.json";
     std::error_code ec;
     fs::remove(result, ec);
-    json::Value v;
-    bool saved = false;
-    if (!ec && !folder.empty() && !message.empty() && message.size() <= 16000) {
-        write_file(words, message);
-        if (read_file(words, 16000) == message) {
-            const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -OutputDir " + arg(folder.wstring()) +
-                L" -ResultFile " + arg(result.wstring()) + L" -Build " + arg(widen(g_build.hash)) +
-                L" -Gpu " + arg(widen(g_gpu_text)) + L" -DataRoot " + arg(g_data.wstring());
-            const Run run = run_script(g_exe_dir / "engine" / "na-bug-report.ps1", args, false, nullptr);
-            saved = run.started && json::parse(read_file(result, 1u << 16), v) && run.code == 0 &&
-                v.boolean("ok") && report_id(v.str("id")) && fs::is_regular_file(folder / (v.str("id") + ".zip"), ec);
-        }
-    }
+    write_file(words, message);
+    const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) + L" -CredFile " + arg((g_exe_dir / "mail.dat").wstring()) +
+        L" -ResultFile " + arg(result.wstring()) + L" -Build " + arg(widen(g_build.hash)) + L" -Gpu " + arg(widen(g_gpu_text)) + L" -DataRoot " + arg(g_data.wstring());
+    const Run run = run_script(g_exe_dir / "engine" / "na-bug-report.ps1", args, false, nullptr);
     fs::remove(words, ec);
-    fs::remove(result, ec);
-    g_busy = false;
-    if (!saved) {
-        const auto why = v.str("why");
-        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(why.empty() ?
-             "Could not save the report. Check write access to Documents and try again." : why) + "}");
-        return;
-    }
-    auto count = [&](const char* name) {
-        const auto* value = v.get(name);
-        return std::to_string(value && value->type == json::Value::Num && value->n >= 0 && value->n <= 1000000 ?
-                              static_cast<int>(value->n) : 0);
-    };
-    post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) +
-         ",\"summary\":" + json::quote(v.str("summary")) + ",\"logs\":" + count("logs") +
-         ",\"shortened\":" + count("shortened") + ",\"skipped\":" + count("skipped") + "}");
-}
-
-bool show_bug(const std::string& id)
-{
-    const auto dir = reports_folder();
-    if (dir.empty() || !report_id(id)) return false;
-    const auto file = dir / (id + ".zip");
-    std::error_code ec;
-    if (!fs::is_regular_file(file, ec)) return false;
-    const auto args = L"/select," + arg(file.wstring());
-    return reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) > 32;
+    json::Value v;
+    if (run.started && json::parse(read_file(result, 1u << 16), v) && v.boolean("ok"))
+        post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) + "}");
+    else
+        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(v.str("why", "The report could not be sent. Check your internet connection and try again.")) + "}");
 }
 
 void save_report()
@@ -720,17 +675,7 @@ void on_message(const std::string& text)
             for (const auto& e : p->a) if (e.s == "dlss" || e.s == "fsr") parts += (parts.empty() ? "" : ",") + e.s;
         std::thread(job, m.str("id"), parts, cmd == "install").detach();
     } else if (cmd == "bug") {
-        if (g_busy.exchange(true))
-            post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":\"Wait for the current operation to finish and try again.\"}");
-        else
-            std::thread(prepare_bug, m.str("msg")).detach();
-    } else if (cmd == "showbug") {
-        if (!show_bug(m.str("id"))) post("{\"ev\":\"bugmissing\"}");
-    } else if (cmd == "bugissue") {
-        // Never put player text or diagnostic data into a URL.
-        const auto url = L"https://github.com/cfitz3219/NeuralAlias-DLSS-DLAA-Neural-Rendering-for-any-DirectX-11-12-game/issues/new";
-        if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            post("{\"ev\":\"issueerror\"}");
+        std::thread(send_bug, m.str("msg"), m.str("mail")).detach();
     } else if (cmd == "savereport") {
         save_report();
     } else if (cmd == "addfolder") {

@@ -237,7 +237,7 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .pcard.confirm{width:min(100%,460px);text-align:center}
 .pcard .q{font:300 22px/1.35 var(--display);margin:4px 0 0;color:var(--ink);text-wrap:balance}
 .pcard.confirm .pbtns{justify-content:center;margin-top:22px}
-.pcard.bugcard{width:min(100%,560px);display:flex;flex-direction:column;max-height:100%;overflow-y:auto}
+.pcard.bugcard{width:min(100%,560px);display:flex;flex-direction:column}
 .bug{display:flex;flex-direction:column;gap:14px;width:100%;margin:0}
 .bhead{display:flex;justify-content:space-between;align-items:center}
 .bhead h3{margin:0}
@@ -252,11 +252,8 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .buglogs{font-size:15px;color:var(--muted);margin:-4px 0 0}
 .bugerr{color:#F2AFA5;font-size:15.5px;margin:0}
 .bugerr[hidden],#bug-done[hidden],#bugform[hidden]{display:none}
-.bugcard #bug-done p{margin:0}
-.bugcard #bug-note{color:var(--accent-hi)}
-.bugcard #bug-note:empty{display:none}
-.bugcard #bug-id{font-weight:500;color:var(--accent-hi);user-select:text}
-.bugcard .pbtns{margin-top:6px}
+.bugcard #bug-done{height:auto;padding:14px 0 4px;gap:10px}
+.bugcard #bug-done h2{font-size:24px}
 .big.ok{color:var(--ok-a)}
 
 /* ---- arriving: the window fades up and its parts follow one after another ---- */

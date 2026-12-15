@@ -293,65 +293,20 @@
   $("report").onclick=function(){send({cmd:"savereport",id:job?job.id:""})};
 
   /* ---------- Report a Bug ---------- */
-  var bugBusy=false,bugId="",bugPanel=$("bpop"),bugText=$("bug-msg");
-  function bugState(){
-    $("bug-save").disabled=bugBusy||!bugText.value.trim();
-    $("bug-save").textContent=bugBusy?"Saving…":"Save report";
-    bugText.readOnly=bugBusy;
-    $("bug-cancel").disabled=$("bug-x").disabled=bugBusy;
-  }
-  function openBug(){
-    if(bugBusy)return;
-    $("bugform").reset();bugState();$("bug-err").hidden=true;
-    $("bugform").hidden=false;$("bug-done").hidden=true;
-    bugPanel.classList.add("show");lock(true);bugText.focus();
-  }
-  function closeBug(){
-    if(bugBusy)return;
-    bugPanel.classList.remove("show");lock(false);
-    bugText.value=$("bug-summary").value="";bugId="";
-    $("buglink").focus({preventScroll:true});
-    if(notesPending)showPop();
-  }
-  $("buglink").onclick=openBug;
-  $("bug-x").onclick=$("bug-cancel").onclick=$("bug-again").onclick=closeBug;
-  bugPanel.addEventListener("keydown",function(e){if(e.key==="Escape")closeBug()});
-  bugText.addEventListener("input",bugState);
-  $("bugform").addEventListener("submit",function(e){
-    e.preventDefault();
-    if(bugBusy||!bugText.value.trim())return;
-    bugBusy=true;$("bug-err").hidden=true;bugState();
-    if(host)send({cmd:"bug",msg:bugText.value.trim()});
-    else onBug({ok:false,why:"Please open NeuralAliasInstaller.exe to save a report."});
-  });
+  function bugState(){$("bug-send").disabled=!$("bug-msg").value.trim()||bugBusy}
+  var bugBusy=false;
+  function openBug(){$("bugform").reset();bugBusy=false;$("bug-send").textContent="Send report";$("bug-err").hidden=true;bugState();$("bugform").hidden=false;$("bug-done").hidden=true;$("bpop").classList.add("show");lock(true);setTimeout(function(){$("bug-msg").focus({preventScroll:true})},80)}
+  function closeBug(){if(bugBusy)return;$("bpop").classList.remove("show");lock(false)}
+  $("buglink").onclick=openBug;$("bug-x").onclick=closeBug;$("bug-cancel").onclick=closeBug;$("bug-again").onclick=closeBug;
+  $("bug-msg").addEventListener("input",bugState);
+  $("bugform").addEventListener("submit",function(e){e.preventDefault();if(bugBusy)return;if(!$("bug-msg").value.trim()){$("bug-msg").focus();return}
+    bugBusy=true;$("bug-err").hidden=true;$("bug-send").textContent="Sending…";bugState();
+    send({cmd:"bug",msg:$("bug-msg").value.trim(),mail:$("bug-mail").value.trim()})});
   function onBug(m){
-    if(!bugBusy)return;
-    bugBusy=false;bugState();
-    if(!m.ok){
-      $("bug-err").textContent=m.why||"Could not save the report. Please try again.";
-      $("bug-err").hidden=false;bugText.focus();return;
-    }
-    bugId=m.id;$("bug-id").textContent=m.id+".zip";
-    $("bug-logs").textContent=m.logs===0?"No recent logs were available. Your description and system details are saved.":
-      [m.logs===1?"1 log":(m.logs||0)+" logs",m.shortened?m.shortened+" shortened":"",m.skipped?m.skipped+" skipped":""].filter(Boolean).join(" · ");
-    $("bug-summary").value=m.summary;$("bug-note").textContent="";
-    $("bugform").hidden=true;$("bug-done").hidden=false;
-    $("bug-copy").focus({preventScroll:true});
+    bugBusy=false;$("bug-send").textContent="Send report";bugState();
+    if(m.ok){$("bug-id").textContent=m.id;$("bugform").hidden=true;$("bug-done").hidden=false}
+    else{$("bug-err").textContent=m.why||"The report could not be sent. Check your internet connection and try again.";$("bug-err").hidden=false}
   }
-  $("bug-copy").onclick=async function(){
-    var field=$("bug-summary");
-    try{
-      await navigator.clipboard.writeText(field.value);
-      $("bug-note").textContent="Summary copied. Paste it into your bug report.";
-    }catch(e){
-      field.focus();field.select();
-      $("bug-note").textContent="Press Ctrl+C to copy the selected summary.";
-    }
-  };
-  $("bug-issue").onclick=function(){send({cmd:"bugissue"})};
-  $("bug-show").onclick=function(){
-    $("bug-note").textContent="";send({cmd:"showbug",id:bugId});
-  };
 
   /* ---------- colour from the cover; the chosen game's art, frosted, behind the glass ---------- */
   var artwork=$("artbd"), backdropLayer=null, requestedCover=null, coverRequest=0, requestedHue=null;
@@ -412,8 +367,8 @@
   function openWin(){win.classList.remove("opening");void win.offsetWidth;win.classList.add("opening")}
 
   /* ---------- first-open notes ---------- */
-  var pop=$("pop"),NEVER="na-installer-notes-never",notesShown=false,notesPending=false;
-  function showPop(){if(bugPanel.classList.contains("show")){notesPending=true;return}notesPending=false;pop.classList.add("show");lock(true);setTimeout(function(){$("pop-ok").focus({preventScroll:true})},60)}
+  var pop=$("pop"),NEVER="na-installer-notes-never",notesShown=false;
+  function showPop(){pop.classList.add("show");lock(true);setTimeout(function(){$("pop-ok").focus({preventScroll:true})},60)}
   $("pop-ok").onclick=function(){pop.classList.remove("show");lock(false)};
   $("pop-never").onclick=function(){try{localStorage.setItem(NEVER,"1")}catch(e){}send({cmd:"notesnever"});pop.classList.remove("show");lock(false)};
   function notesOnce(never){
@@ -463,8 +418,6 @@
     else if(m.ev==="progress")onProgress(m);
     else if(m.ev==="done")onDone(m);
     else if(m.ev==="bugdone")onBug(m);
-    else if(m.ev==="issueerror")$("bug-note").textContent="Open the NeuralAlias repository on GitHub and choose Issues.";
-    else if(m.ev==="bugmissing")$("bug-note").textContent="Could not show the ZIP. Check the NeuralAlias Reports folder in Documents.";
     else if(m.ev==="report"){$("inst-note").textContent=m.path?"Report saved to "+m.path:"The report could not be saved."}
   }
   if(host)host.addEventListener("message",function(e){onMsg(e.data)});
