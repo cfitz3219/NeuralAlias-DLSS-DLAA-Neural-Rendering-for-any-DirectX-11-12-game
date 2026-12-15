@@ -99,23 +99,24 @@
   </div>
   <div class="pop" id="bpop" role="dialog" aria-modal="true" aria-label="Report a Bug">
     <div class="pcard bugcard">
-<form class="bug" id="bugform" novalidate>
+      <form class="bug" id="bugform">
         <div class="bhead"><h3>Report a Bug</h3><button type="button" class="bclose" id="bug-x" aria-label="Close">×</button></div>
         <label class="fld"><span>What happened?</span>
-          <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
-        <label class="fld"><span>Your email <em>(optional)</em></span>
-          <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email"></label>
-        <p class="buglogs">NeuralAlias logs from the last 6 hours are added automatically.</p>
-        <p class="bugerr" id="bug-err" hidden></p>
-            <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
+          <textarea id="bug-msg" rows="5" maxlength="4000" required placeholder="Which game, which settings, and what did you see? Tell us how to make it happen again."></textarea></label>
+        <p class="buglogs">The ZIP includes your description, graphics card, driver, build and recent NeuralAlias logs from the last 6 hours. Nothing is sent automatically.</p>
+        <p class="bugerr" id="bug-err" role="alert" hidden></p>
+        <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-save" disabled>Save report</button></div>
       </form>
-      <div class="center" id="bug-done" hidden>
-        <svg class="big ok" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="32" cy="32" r="22"/><path d="M22 33l7 7 14-15"/></svg>
-        <h2>Thank you! Feedback is always appreciated.</h2>
-        <p>Report number <b id="bug-id"></b></p>
-        <div class="pbtns" style="justify-content:center"><button type="button" class="ok" id="bug-again">Close</button></div>
+      <div class="bug" id="bug-done" hidden>
+        <div class="bhead"><h3>Report saved</h3><button type="button" class="bclose" id="bug-again" aria-label="Close">×</button></div>
+        <p>In Documents, open NeuralAlias Reports to find <strong id="bug-id"></strong>. Nothing has been sent.</p>
+        <p class="buglogs" id="bug-logs"></p>
+        <label class="fld"><span>Summary for GitHub or Nexus Mods</span>
+          <textarea id="bug-summary" rows="5" readonly></textarea></label>
+        <p class="buglogs">Review and copy the summary, then paste it into a GitHub issue. Issues are public. Keep the ZIP private.</p>
+        <p class="buglogs" id="bug-note" role="status"></p>
+        <div class="pbtns"><button type="button" id="bug-issue">Open GitHub</button><button type="button" id="bug-show">Show ZIP</button><button type="button" class="ok" id="bug-copy">Copy summary</button></div>
       </div>
-    
     </div>
   </div>
   <div class="pop" id="pop" role="dialog" aria-modal="true" aria-labelledby="pop-h">
