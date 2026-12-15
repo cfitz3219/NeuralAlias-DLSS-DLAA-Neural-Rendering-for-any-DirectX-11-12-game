@@ -4,8 +4,19 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 namespace na::installer {
+
+std::string letters(std::string_view text)
+{
+    std::string out;
+    for (const char ch : text) {
+        const char c = (ch >= 'A' && ch <= 'Z') ? char(ch + 32) : ch;
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
+    }
+    return out;
+}
 
 std::string lower(std::string_view text)
 {
@@ -159,6 +170,7 @@ bool load_catalog(std::string_view text, Catalog& out)
     }
     out.anticheat_names = strings(root.get("anticheat_names"), true);
     out.addon_names = strings(root.get("addon_names"), false);
+    out.not_game_programs = strings(root.get("not_game_programs"), true);
     out.min_nvidia_driver = root.str("min_nvidia_driver");
     return true;
 }
@@ -169,9 +181,10 @@ namespace {
 const char* const kHelperWords[] = { "unins", "setup", "install", "crash", "redist", "vcredist", "vc_redist", "dxsetup", "dxwebsetup",
     "dotnet", "updater", "helper", "launcher", "anticheat", "battleye", "beservice", "touchup", "activation", "cleanup",
     "subprocess", "bootstrapper", "prereq", "dotnetfx", "netframework", "reporter", "report" };
-bool helper_name(const std::string& stem)
+bool helper_name(const std::string& stem, std::string_view title = {})
 {
-    for (const char* w : kHelperWords) if (contains(stem, w)) return true;
+    // A game whose own name holds such a word keeps its program ("crash" in a racing game's title, for example).
+    for (const char* w : kHelperWords) if (contains(stem, w) && (title.empty() || !contains(title, w))) return true;
     return false;
 }
 void note_apis(const pe::Info& info, Facts& f)
@@ -234,22 +247,17 @@ struct Candidate {
     bool imports_directx() { read(); return info.imports_any("d3d11.dll") || info.imports_any("d3d12.dll") || info.imports_any("dxgi.dll") || info.imports_any("d3d9.dll"); }
 };
 
-std::string letters(std::string_view text)
-{
-    std::string out;
-    for (const char ch : text) {
-        const char c = (ch >= 'A' && ch <= 'Z') ? char(ch + 32) : ch;
-        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) out += c;
-    }
-    return out;
-}
 
 // The game's program among several. In order: a program named like the game (its folder or its title), then the
 // largest program that shows DirectX (in its import table, or by name inside the three largest), then the largest.
 // Set-up, crash and launcher programs never count. A 64-bit program wins over a 32-bit one of the same standing.
 Candidate* choose(std::vector<Candidate*> pool, const std::vector<std::string>& titles)
 {
-    pool.erase(std::remove_if(pool.begin(), pool.end(), [](Candidate* c) { return helper_name(lower(u8(c->path.stem()))); }), pool.end());
+    pool.erase(std::remove_if(pool.begin(), pool.end(), [&](Candidate* c) {
+        const std::string stem = lower(u8(c->path.stem()));
+        for (const std::string& t : titles) if (!t.empty() && !helper_name(stem, t)) return false; // the game's own name holds the word
+        return helper_name(stem);
+    }), pool.end());
     std::sort(pool.begin(), pool.end(), [](const Candidate* a, const Candidate* b) { return a->size > b->size; });
     const auto best64 = [](std::vector<Candidate*>& some) -> Candidate* {
         for (Candidate* c : some) if (c->read().bits == 64) return c;
@@ -327,6 +335,8 @@ void read_install(Facts& f)
 }
 } // namespace
 
+bool helper_program(std::string_view stem_lower, std::string_view title) { return helper_name(std::string(stem_lower), title); }
+
 Facts inspect(const LauncherGame& game, const Catalog& catalog)
 {
     Facts f;
@@ -389,7 +399,22 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // already beside; otherwise the choice above.
     const std::vector<std::string> titles = { letters(u8(game.root.filename())), letters(game.name) };
     Candidate* pick = nullptr;
-    if (!wanted.empty()) {
+    // The exact program, when the player or one of Windows' own records named it: it may sit deeper than the walk goes.
+    if (!game.exe_path.empty() && fs::is_regular_file(game.exe_path, ec)) {
+        const std::string full = lower(u8(game.exe_path));
+        for (Candidate& c : exes) if (lower(u8(c.path)) == full) { pick = &c; break; }
+        if (!pick) {
+            Candidate c;
+            c.path = game.exe_path;
+            c.size = fs::file_size(game.exe_path, ec);
+            exes.push_back(std::move(c));
+            pick = &exes.back();
+        }
+        // Our own tests (the catalog) know better than a record, but never better than the player's own choice.
+        const bool catalog_exe = entry != catalog.games.end() && !entry->second.exe.empty();
+        if (!game.added && catalog_exe && lower(u8(pick->path.filename())) != lower(entry->second.exe)) pick = nullptr;
+    }
+    if (!pick && !wanted.empty()) {
         const std::string leaf = lower(u8(from_u8(wanted).filename()));
         for (Candidate& c : exes) if (lower(u8(c.path.filename())) == leaf) { pick = &c; break; }
     }
@@ -472,12 +497,22 @@ Build read_build(std::string_view package_json)
 std::string label_for(std::string_view id)
 {
     std::string out;
+    bool cut = false;
     for (const char c : id) {
+        if (out.size() >= 48) { cut = true; break; }
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) out += c;
         else if (!out.empty() && out.back() != '-') out += '-';
-        if (out.size() >= 48) break;
     }
     while (!out.empty() && out.back() == '-') out.pop_back();
+    // Games found by their folder have long ids that can begin alike: a short fingerprint of the whole id keeps
+    // their record folders apart. Launcher ids are short and keep the names they always had.
+    if (cut && (id.rfind("path:", 0) == 0 || id.rfind("added:", 0) == 0)) {
+        uint32_t h = 2166136261u;
+        for (const char c : id) { h ^= (unsigned char)c; h *= 16777619u; }
+        char tail[16];
+        std::snprintf(tail, sizeof tail, "-%08x", (unsigned)h);
+        out = out.substr(0, 40) + tail;
+    }
     return out.empty() ? "game" : out;
 }
 
@@ -494,6 +529,7 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
     else if (f.dx9) api = "DX9";
 
     std::string out = "{\"id\":" + quote(game.id) + ",\"n\":" + quote(game.name) + ",\"api\":" + quote(api) + ",\"cover\":" + quote(cover_url);
+    if (game.added) out += ",\"added\":true";
     const auto reason = [&](const char* kind, const std::string& why, const std::string& tip) {
         out += std::string(",\"") + kind + "\":{\"why\":" + quote(why) + (tip.empty() ? "" : ",\"tip\":" + quote(tip)) + "}";
     };
@@ -526,6 +562,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
                "Check the publisher's rules on graphics add-ons. Select Install only if you accept the risk of account restrictions.");
     else if (!known.note.empty())
         reason("cav", known.note, "");
+    else if (!game.caveat.empty())
+        reason("cav", game.caveat, "");
     else if (known.verdict != "ok")
         reason("cav", "Not tried yet on this game.", "");
     out += "}";

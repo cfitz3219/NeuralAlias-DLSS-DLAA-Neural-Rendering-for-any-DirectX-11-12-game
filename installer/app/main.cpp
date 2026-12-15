@@ -26,6 +26,7 @@
 #include "WebView2.h"
 
 #include "json.hpp"
+#include "finders.hpp"
 #include "library.hpp"
 #include "pe.hpp"
 
@@ -173,6 +174,8 @@ struct Entry {
     LauncherGame game;
     Facts facts;
     std::string cover_url;
+    std::string root_key; // the game's top folder, through any link (finders.hpp path_key)
+    std::string dir_key;  // the folder its program sits in, the same way
 };
 
 HWND g_hwnd = nullptr;
@@ -267,39 +270,115 @@ void read_gpu()
 // ---- finding the games ----------------------------------------------------------------------------------------
 using Found = std::vector<LauncherGame>;
 
+// ---- the hands ------------------------------------------------------------------------------------------------
+// Every hand looks for games by a different trace. Launcher hands read the launcher's own records and are trusted.
+// The other hands also see programs that are not games, so what they find must show enough game evidence
+// (installer/core/finders.cpp) before it is inspected; Windows' own game list vouches for what it lists.
+
+const REGSAM kViews[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+
+// Value names and their text, for registry keys whose value names are program paths.
+std::vector<std::pair<std::wstring, std::wstring>> reg_values(HKEY root, const wchar_t* key, REGSAM view = 0)
+{
+    std::vector<std::pair<std::wstring, std::wstring>> out;
+    HKEY h = nullptr;
+    if (RegOpenKeyExW(root, key, 0, KEY_QUERY_VALUE | view, &h) != ERROR_SUCCESS) return out;
+    DWORD max_name = 0, max_data = 0;
+    RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &max_name, &max_data, nullptr, nullptr);
+    std::wstring name(max_name + 2, L'\0');
+    std::vector<BYTE> data(std::min<DWORD>(max_data, 1u << 16) + 4);
+    for (DWORD i = 0; i < 20000; ++i) {
+        DWORD n = (DWORD)name.size(), size = (DWORD)data.size() - 2, type = 0;
+        const LSTATUS st = RegEnumValueW(h, i, name.data(), &n, nullptr, &type, data.data(), &size);
+        if (st == ERROR_NO_MORE_ITEMS) break;
+        if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA) continue;
+        std::wstring text;
+        if (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ)) { data[size] = 0; data[size + 1] = 0; text = (const wchar_t*)data.data(); }
+        out.emplace_back(std::wstring(name.c_str(), n), std::move(text));
+    }
+    RegCloseKey(h);
+    return out;
+}
+DWORD reg_dword(HKEY root, const wchar_t* key, const wchar_t* value, REGSAM view = 0)
+{
+    DWORD v = 0, size = sizeof v;
+    return RegGetValueW(root, key, value, RRF_RT_REG_DWORD | (view == KEY_WOW64_32KEY ? RRF_SUBKEY_WOW6432KEY : view == KEY_WOW64_64KEY ? RRF_SUBKEY_WOW6464KEY : 0), nullptr, &v, &size) == ERROR_SUCCESS ? v : 0;
+}
+std::vector<fs::path> fixed_drives()
+{
+    std::vector<fs::path> out;
+    wchar_t drives[512] = {};
+    GetLogicalDriveStringsW(511, drives);
+    for (const wchar_t* d = drives; *d; d += wcslen(d) + 1) if (GetDriveTypeW(d) == DRIVE_FIXED) out.emplace_back(d);
+    return out;
+}
+// A program path as Windows writes it in its records: quotes, an icon index after a comma, arguments, "%VAR%".
+fs::path program_from(std::wstring text)
+{
+    if (text.empty()) return {};
+    if (text.find(L'%') != std::wstring::npos) {
+        wchar_t buf[2048] = {};
+        if (ExpandEnvironmentStringsW(text.c_str(), buf, 2047)) text = buf;
+    }
+    if (text[0] == L'"') { const size_t end = text.find(L'"', 1); text = text.substr(1, end == std::wstring::npos ? std::wstring::npos : end - 1); }
+    std::wstring low = text;
+    for (wchar_t& c : low) c = (wchar_t)towlower(c);
+    const size_t at = low.find(L".exe");
+    if (at == std::wstring::npos) return {};
+    return fs::path(text.substr(0, at + 4));
+}
+std::wstring lower_w(std::wstring s)
+{
+    for (wchar_t& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+// Steam: every library folder Steam lists (both copies of its list), each library's install records.
 void find_steam(Found& out)
 {
-    std::wstring root = reg_string(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
-    if (root.empty()) root = reg_string(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", KEY_WOW64_32KEY);
-    if (root.empty()) return;
-    std::replace(root.begin(), root.end(), L'/', L'\\');
-    const fs::path steam(root);
-    std::vector<fs::path> libraries{ steam };
-    for (const fs::path& p : steam_library_folders(read_file(steam / "steamapps" / "libraryfolders.vdf"))) libraries.push_back(p);
-    std::vector<std::wstring> seen;
+    std::vector<fs::path> roots;
+    for (const std::wstring& r : { reg_string(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath"),
+                                   reg_string(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", KEY_WOW64_32KEY),
+                                   reg_string(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", KEY_WOW64_64KEY) }) {
+        if (r.empty()) continue;
+        std::wstring w = r;
+        std::replace(w.begin(), w.end(), L'/', L'\\');
+        roots.emplace_back(w);
+    }
+    for (const fs::path& pf : { known_folder(FOLDERID_ProgramFilesX86), known_folder(FOLDERID_ProgramFiles) }) if (!pf.empty()) roots.push_back(pf / "Steam");
     std::error_code ec;
-    for (const fs::path& lib : libraries) {
-        std::wstring key = lib.wstring();
-        for (wchar_t& c : key) c = (wchar_t)towlower(c);
-        while (!key.empty() && key.back() == L'\\') key.pop_back();
-        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
-        seen.push_back(key);
-        const fs::path apps = lib / "steamapps";
-        for (const auto& e : fs::directory_iterator(apps, fs::directory_options::skip_permission_denied, ec)) {
-            const std::wstring name = e.path().filename().wstring();
-            if (name.rfind(L"appmanifest_", 0) != 0 || e.path().extension() != L".acf") continue;
-            LauncherGame g;
-            if (!steam_game_from_manifest(read_file(e.path(), 1u << 20), apps, g)) continue;
-            g.cover = steam_cover(steam, g.id.substr(6));
-            out.push_back(std::move(g));
+    std::vector<std::string> seen_roots;
+    std::vector<std::string> seen;
+    for (const fs::path& steam : roots) {
+        if (!fs::is_directory(steam / "steamapps", ec)) continue;
+        const std::string rk = path_key(steam);
+        if (std::find(seen_roots.begin(), seen_roots.end(), rk) != seen_roots.end()) continue;
+        seen_roots.push_back(rk);
+        std::vector<fs::path> libraries{ steam };
+        for (const fs::path& list : { steam / "steamapps" / "libraryfolders.vdf", steam / "config" / "libraryfolders.vdf" })
+            for (const fs::path& p : steam_library_folders(read_file(list))) libraries.push_back(p);
+        for (const fs::path& lib : libraries) {
+            const std::string key = path_key(lib);
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            seen.push_back(key);
+            const fs::path apps = lib / "steamapps";
+            for (const auto& e : fs::directory_iterator(apps, fs::directory_options::skip_permission_denied, ec)) {
+                const std::wstring name = e.path().filename().wstring();
+                if (name.rfind(L"appmanifest_", 0) != 0 || e.path().extension() != L".acf") continue;
+                LauncherGame g;
+                if (!steam_game_from_manifest(read_file(e.path(), 1u << 20), apps, g)) continue;
+                g.cover = steam_cover(steam, g.id.substr(6));
+                out.push_back(std::move(g));
+            }
         }
     }
 }
+// Epic: the launcher's per-game records, then its own list of installed items (which survives a broken record).
 void find_epic(Found& out)
 {
-    const fs::path dir = known_folder(FOLDERID_ProgramData) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests";
+    const fs::path data = known_folder(FOLDERID_ProgramData);
     std::error_code ec;
-    for (const auto& e : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec)) {
+    for (const auto& e : fs::directory_iterator(data / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests", fs::directory_options::skip_permission_denied, ec)) {
         if (e.path().extension() != L".item") continue;
         json::Value v;
         if (!json::parse(read_file(e.path(), 1u << 20), v)) continue;
@@ -312,83 +391,270 @@ void find_epic(Found& out)
         g.exe_hint = v.str("LaunchExecutable");
         out.push_back(std::move(g));
     }
+    for (LauncherGame& g : epic_installed_list(read_file(data / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat", 4u << 20))) out.push_back(std::move(g));
 }
 void find_gog(Found& out)
 {
     const wchar_t* base = L"SOFTWARE\\GOG.com\\Games";
-    for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, KEY_WOW64_32KEY)) {
-        const std::wstring key = std::wstring(base) + L"\\" + id;
-        const std::wstring name = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"gameName", KEY_WOW64_32KEY);
-        const std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"path", KEY_WOW64_32KEY);
-        if (name.empty() || where.empty() || !reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"dependsOn", KEY_WOW64_32KEY).empty()) continue;
-        LauncherGame g;
-        g.id = "gog:" + narrow(id);
-        g.name = narrow(name);
-        g.root = where;
-        g.exe_hint = narrow(reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"exeFile", KEY_WOW64_32KEY));
-        out.push_back(std::move(g));
-    }
+    for (const REGSAM view : kViews)
+        for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, view)) {
+            const std::wstring key = std::wstring(base) + L"\\" + id;
+            const std::wstring name = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"gameName", view);
+            const std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"path", view);
+            if (name.empty() || where.empty() || !reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"dependsOn", view).empty()) continue;
+            LauncherGame g;
+            g.id = "gog:" + narrow(id);
+            g.name = narrow(name);
+            g.root = where;
+            g.exe_hint = narrow(reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"exeFile", view));
+            out.push_back(std::move(g));
+        }
 }
 void find_ea(Found& out)
 {
-    for (const wchar_t* base : { L"SOFTWARE\\EA Games", L"SOFTWARE\\Electronic Arts" }) {
-        for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, KEY_WOW64_32KEY)) {
-            const std::wstring key = std::wstring(base) + L"\\" + id;
-            const std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"Install Dir", KEY_WOW64_32KEY);
-            if (where.empty()) continue;
-            std::wstring name = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"DisplayName", KEY_WOW64_32KEY);
-            if (name.empty()) name = id;
-            LauncherGame g;
-            g.id = "ea:" + narrow(id);
-            g.name = narrow(name);
-            g.root = where;
-            out.push_back(std::move(g));
+    for (const REGSAM view : kViews)
+        for (const wchar_t* base : { L"SOFTWARE\\EA Games", L"SOFTWARE\\Electronic Arts", L"SOFTWARE\\Origin Games", L"SOFTWARE\\Electronic Arts\\EA Games" }) {
+            for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, view)) {
+                const std::wstring key = std::wstring(base) + L"\\" + id;
+                std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"Install Dir", view);
+                if (where.empty()) where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallDir", view);
+                if (where.empty()) continue;
+                std::wstring name = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"DisplayName", view);
+                if (name.empty()) name = id;
+                LauncherGame g;
+                g.id = "ea:" + narrow(id);
+                g.name = narrow(name);
+                g.root = where;
+                out.push_back(std::move(g));
+            }
         }
-    }
 }
 void find_ubisoft(Found& out)
 {
     const wchar_t* base = L"SOFTWARE\\Ubisoft\\Launcher\\Installs";
-    for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, KEY_WOW64_32KEY)) {
-        const std::wstring key = std::wstring(base) + L"\\" + id;
-        std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallDir", KEY_WOW64_32KEY);
-        if (where.empty()) continue;
-        std::replace(where.begin(), where.end(), L'/', L'\\');
-        while (!where.empty() && where.back() == L'\\') where.pop_back();
-        LauncherGame g;
-        g.id = "ubisoft:" + narrow(id);
-        g.root = where;
-        g.name = narrow(g.root.filename().wstring());
-        out.push_back(std::move(g));
-    }
+    for (const REGSAM view : kViews)
+        for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, base, view)) {
+            const std::wstring key = std::wstring(base) + L"\\" + id;
+            std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallDir", view);
+            if (where.empty()) continue;
+            std::replace(where.begin(), where.end(), L'/', L'\\');
+            while (!where.empty() && where.back() == L'\\') where.pop_back();
+            LauncherGame g;
+            g.id = "ubisoft:" + narrow(id);
+            g.root = where;
+            g.name = name_for_root(g.root);
+            out.push_back(std::move(g));
+        }
 }
+// Xbox app: the folders each drive's .GamingRoot names (XboxGames unless the player chose another), plus
+// ModifiableWindowsApps. Games there can take an add-on; games inside WindowsApps cannot.
 void find_xbox(Found& out)
 {
-    wchar_t drives[512] = {};
-    GetLogicalDriveStringsW(511, drives);
     std::error_code ec;
-    for (const wchar_t* d = drives; *d; d += wcslen(d) + 1) {
-        if (GetDriveTypeW(d) != DRIVE_FIXED) continue;
-        const fs::path root = fs::path(d) / "XboxGames";
-        for (const auto& e : fs::directory_iterator(root, fs::directory_options::skip_permission_denied, ec)) {
-            if (!e.is_directory(ec) || !fs::is_directory(e.path() / "Content", ec)) continue;
+    for (const fs::path& drive : fixed_drives()) {
+        std::vector<fs::path> homes{ drive / "XboxGames" };
+        for (const std::string& f : gaming_root_folders(read_file(drive / ".GamingRoot", 1u << 16))) homes.push_back(drive / fs::path(widen(f)));
+        homes.push_back(drive / "Program Files" / "ModifiableWindowsApps");
+        std::vector<std::string> seen;
+        for (const fs::path& home : homes) {
+            const std::string hk = path_key(home);
+            if (std::find(seen.begin(), seen.end(), hk) != seen.end()) continue;
+            seen.push_back(hk);
+            for (const auto& e : fs::directory_iterator(home, fs::directory_options::skip_permission_denied, ec)) {
+                if (!e.is_directory(ec)) continue;
+                LauncherGame g;
+                g.id = "xbox:" + narrow(e.path().filename().wstring());
+                g.name = narrow(e.path().filename().wstring());
+                g.root = fs::is_directory(e.path() / "Content", ec) ? e.path() / "Content" : e.path();
+                g.xbox = path_key(g.root).find("\\windowsapps\\") != std::string::npos;
+                g.caveat = "Xbox app game: if Install is refused, allow mods for it in the Xbox app first.";
+                out.push_back(std::move(g));
+            }
+        }
+    }
+}
+// Launchers that keep their list in a text file or a registry key of their own: Legendary and Heroic (Epic and GOG
+// games through another launcher), itch, Rockstar.
+void find_other_launchers(Found& out)
+{
+    const fs::path roaming = known_folder(FOLDERID_RoamingAppData), home = known_folder(FOLDERID_Profile);
+    for (const fs::path& f : { roaming / "heroic" / "legendaryConfig" / "legendary" / "installed.json", home / ".config" / "legendary" / "installed.json",
+                               roaming / "legendary" / "installed.json" })
+        for (LauncherGame& g : legendary_installed(read_file(f, 8u << 20))) out.push_back(std::move(g));
+    for (LauncherGame& g : heroic_gog_installed(read_file(roaming / "heroic" / "gog_store" / "installed.json", 8u << 20))) out.push_back(std::move(g));
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(roaming / "itch" / "apps", fs::directory_options::skip_permission_denied, ec)) {
+        if (!e.is_directory(ec)) continue;
+        LauncherGame g;
+        g.id = "itch:" + narrow(e.path().filename().wstring());
+        g.root = e.path();
+        g.name = name_for_root(g.root);
+        out.push_back(std::move(g));
+    }
+    for (const REGSAM view : kViews)
+        for (const std::wstring& id : reg_subkeys(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Rockstar Games", view)) {
+            const std::wstring key = L"SOFTWARE\\Rockstar Games\\" + id;
+            const std::wstring where = reg_string(HKEY_LOCAL_MACHINE, key.c_str(), L"InstallFolder", view);
+            if (where.empty()) continue;
             LauncherGame g;
-            g.id = "xbox:" + narrow(e.path().filename().wstring());
-            g.name = narrow(e.path().filename().wstring());
-            g.root = e.path() / "Content";
-            g.xbox = true;
+            g.id = "rockstar:" + narrow(id);
+            g.root = where;
+            g.name = narrow(id);
+            out.push_back(std::move(g));
+        }
+}
+// Windows' list of installed programs (what Settings > Apps shows). Every launcher writes here, and so does every
+// other program, so these need game evidence.
+void find_installed_programs(Found& out)
+{
+    struct Place { HKEY root; REGSAM view; };
+    for (const Place p : { Place{ HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY }, Place{ HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY }, Place{ HKEY_CURRENT_USER, 0 } }) {
+        const wchar_t* base = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+        for (const std::wstring& id : reg_subkeys(p.root, base, p.view)) {
+            const std::wstring key = std::wstring(base) + L"\\" + id;
+            if (reg_dword(p.root, key.c_str(), L"SystemComponent", p.view) == 1) continue;
+            if (!reg_string(p.root, key.c_str(), L"ParentKeyName", p.view).empty()) continue; // an update to another program
+            const std::wstring name = reg_string(p.root, key.c_str(), L"DisplayName", p.view);
+            if (name.empty()) continue;
+            LauncherGame g;
+            g.generic = true;
+            g.name = narrow(name);
+            std::error_code ec;
+            const fs::path icon = program_from(reg_string(p.root, key.c_str(), L"DisplayIcon", p.view));
+            std::wstring where = reg_string(p.root, key.c_str(), L"InstallLocation", p.view);
+            if (!where.empty() && where.front() == L'"') where = where.substr(1, where.find(L'"', 1) - 1);
+            while (!where.empty() && (where.back() == L'\\' || where.back() == L'/')) where.pop_back();
+            if (!where.empty() && fs::is_directory(where, ec)) g.root = where;
+            if (!icon.empty() && fs::is_regular_file(icon, ec) && !helper_program(lower(narrow(icon.stem().wstring())))) {
+                if (g.root.empty() || path_inside(path_key(icon), path_key(g.root))) { g.exe_path = icon; if (g.root.empty()) g.root = game_root_for_exe(icon); }
+            }
+            if (g.root.empty()) continue;
             out.push_back(std::move(g));
         }
     }
 }
-void find_added_folders(Found& out)
+// Program paths from Windows' own records. `vouch` is how far the record itself says "this is a game".
+void from_programs(Found& out, const std::vector<std::pair<fs::path, std::string>>& programs, int vouch)
 {
-    const std::string text = read_file(g_state / "folders.txt", 1u << 20);
+    std::error_code ec;
+    std::vector<std::string> roots;
+    for (const auto& pr : programs) {
+        const fs::path& exe = pr.first;
+        if (exe.empty() || lower_w(exe.extension().wstring()) != L".exe" || system_path(exe) || !fs::is_regular_file(exe, ec)) continue;
+        const std::string stem = lower(narrow(exe.stem().wstring()));
+        if (helper_program(stem)) continue;
+        if (std::find(g_catalog.not_game_programs.begin(), g_catalog.not_game_programs.end(), stem) != g_catalog.not_game_programs.end()) continue;
+        const fs::path root = game_root_for_exe(exe);
+        const std::string key = path_key(root);
+        if (std::find(roots.begin(), roots.end(), key) != roots.end()) continue;
+        roots.push_back(key);
+        LauncherGame g;
+        g.generic = true;
+        g.vouched = vouch;
+        g.root = root;
+        g.exe_path = exe;
+        g.name = pr.second.empty() ? name_for_root(root) : pr.second;
+        out.push_back(std::move(g));
+    }
+}
+// Windows' own game list: every program the Game Bar has recognised as a game, with the exact program.
+void find_windows_game_list(Found& out)
+{
+    std::vector<std::pair<fs::path, std::string>> programs;
+    const wchar_t* base = L"System\\GameConfigStore\\Children";
+    for (const std::wstring& id : reg_subkeys(HKEY_CURRENT_USER, base)) {
+        const std::wstring key = std::wstring(base) + L"\\" + id;
+        const fs::path exe = program_from(reg_string(HKEY_CURRENT_USER, key.c_str(), L"MatchedExeFullPath"));
+        if (!exe.empty()) programs.emplace_back(exe, std::string());
+    }
+    from_programs(out, programs, kGameEvidence);
+}
+// Shortcuts in the Start menu and on the desktop, the player's and everyone's.
+void find_shortcuts(Found& out)
+{
+    std::vector<std::pair<fs::path, std::string>> programs;
+    IShellLinkW* link = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link)) || !link) return;
+    IPersistFile* file = nullptr;
+    if (FAILED(link->QueryInterface(IID_IPersistFile, (void**)&file)) || !file) { link->Release(); return; }
+    std::error_code ec;
+    for (const fs::path& top : { known_folder(FOLDERID_Programs), known_folder(FOLDERID_CommonPrograms), known_folder(FOLDERID_Desktop), known_folder(FOLDERID_PublicDesktop) }) {
+        if (top.empty()) continue;
+        int looked = 0;
+        for (fs::recursive_directory_iterator it(top, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it.depth() > 3) { it.disable_recursion_pending(); continue; }
+            if (++looked > 4000) break;
+            if (lower_w(it->path().extension().wstring()) != L".lnk") continue;
+            wchar_t target[MAX_PATH * 2] = {};
+            if (FAILED(file->Load(it->path().c_str(), STGM_READ)) || FAILED(link->GetPath(target, MAX_PATH * 2 - 1, nullptr, SLGP_RAWPATH)) || !target[0]) continue;
+            programs.emplace_back(program_from(target), narrow(it->path().stem().wstring()));
+        }
+    }
+    file->Release();
+    link->Release();
+    from_programs(out, programs, 0);
+}
+// Programs this PC has run that Windows wrote down: per-program graphics settings (players set these for games),
+// the names Explorer shows for programs, the compatibility records.
+void find_programs_run(Found& out)
+{
+    std::vector<std::pair<fs::path, std::string>> chosen_gpu, others;
+    for (const auto& v : reg_values(HKEY_CURRENT_USER, L"Software\\Microsoft\\DirectX\\UserGpuPreferences")) chosen_gpu.emplace_back(program_from(v.first), std::string());
+    from_programs(out, chosen_gpu, 1);
+    for (const auto& v : reg_values(HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache")) {
+        const std::wstring suffix = L".FriendlyAppName";
+        if (v.first.size() <= suffix.size() || v.first.compare(v.first.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        others.emplace_back(program_from(v.first.substr(0, v.first.size() - suffix.size())), narrow(v.second));
+    }
+    for (const auto& v : reg_values(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store")) others.emplace_back(program_from(v.first), std::string());
+    for (const HKEY root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE })
+        for (const auto& v : reg_values(root, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers")) others.emplace_back(program_from(v.first), std::string());
+    from_programs(out, others, 0);
+}
+// The folders games are kept in on every drive, for games no record names (copied, moved, or from a store this
+// installer does not know).
+void find_on_drives(Found& out)
+{
+    wchar_t windir[MAX_PATH] = {};
+    GetWindowsDirectoryW(windir, MAX_PATH);
+    const std::string system = path_key(fs::path(windir).root_path());
+    for (const fs::path& drive : fixed_drives()) {
+        for (const fs::path& dir : sweep_drive(drive, path_key(drive) == system)) {
+            LauncherGame g;
+            g.generic = true;
+            g.root = dir;
+            g.name = name_for_root(dir);
+            out.push_back(std::move(g));
+        }
+    }
+}
+// Games the player added: their own program choice, which also stands for a game a launcher knows.
+void find_added(Found& out)
+{
+    const std::string text = read_file(g_state / "added.txt", 1u << 20);
     size_t at = 0;
     while (at < text.size()) {
         size_t end = text.find('\n', at);
         if (end == std::string::npos) end = text.size();
         std::string line = text.substr(at, end - at);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        at = end + 1;
+        if (line.empty()) continue;
+        LauncherGame g;
+        g.exe_path = fs::path(widen(line));
+        g.root = game_root_for_exe(g.exe_path);
+        g.id = "added:" + path_key(g.root);
+        g.name = name_for_root(g.root);
+        g.added = true;
+        out.push_back(std::move(g));
+    }
+    // Folders added by older installers.
+    const std::string folders = read_file(g_state / "folders.txt", 1u << 20);
+    at = 0;
+    while (at < folders.size()) {
+        size_t end = folders.find('\n', at);
+        if (end == std::string::npos) end = folders.size();
+        std::string line = folders.substr(at, end - at);
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         at = end + 1;
         if (line.empty()) continue;
@@ -419,41 +685,140 @@ std::string place_cover(const LauncherGame& g)
     return "covers/" + leaf + "?" + std::to_string((unsigned long long)size);
 }
 
+// A folder as one comparable text, through any link or junction it is reached by.
+std::string real_key(const fs::path& p)
+{
+    std::error_code ec;
+    fs::path real = fs::canonical(p, ec);
+    if (ec) real = p;
+    std::wstring w = real.wstring();
+    if (w.rfind(L"\\\\?\\", 0) == 0) w = w.substr(4);
+    return path_key(fs::path(w));
+}
+
+// Games the player removed from the list: "<id>\t<folder>" per line.
+std::vector<std::pair<std::string, std::string>> read_hidden()
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    const std::string text = read_file(g_state / "hidden.txt", 1u << 20);
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(at, end - at);
+        at = end + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        const size_t tab = line.find('\t');
+        if (!line.empty()) out.emplace_back(line.substr(0, tab), tab == std::string::npos ? std::string() : line.substr(tab + 1));
+    }
+    return out;
+}
+
+// Puts what one hand found into the library. The same game reached by several hands is kept once: the first
+// hand's record wins (launchers come first, so their names and covers stay), except that the player's own program
+// choice replaces the program a launcher pointed at.
+struct Merger {
+    std::vector<Entry>& all;
+    std::vector<std::pair<std::string, std::string>> hidden;
+    std::string log;
+    int add(Found& found, const char* hand)
+    {
+        int count = 0, looked = 0, weak = 0;
+        const auto began = GetTickCount64();
+        bool late = false;
+        for (LauncherGame& g : found) {
+            // A hand that sees other programs gets a minute; a slow disk never holds the library back for long.
+            if (g.generic && GetTickCount64() - began > 60000) { late = true; break; }
+            try {
+                ++looked;
+                g.hand = hand;
+                const std::string rkey = real_key(g.root);
+                if (rkey.empty() || (g.generic && system_path(g.root))) continue;
+                // The player's program for a game already in the list replaces the program that was chosen for it.
+                if (g.added) {
+                    bool merged = false;
+                    const std::string ekey = real_key(g.exe_path);
+                    for (Entry& e : all) {
+                        if (!path_inside(ekey, e.root_key) && !path_inside(ekey, e.dir_key)) continue;
+                        LauncherGame again = e.game;
+                        again.exe_path = g.exe_path;
+                        again.added = true;
+                        const Facts f = inspect(again, g_catalog);
+                        if (f.found) { e.game = std::move(again); e.facts = f; e.dir_key = real_key(f.dir); }
+                        merged = true;
+                        break;
+                    }
+                    if (merged) { ++count; continue; }
+                }
+                bool hide = false;
+                for (const auto& h : hidden) if (h.first == g.id || (!h.second.empty() && h.second == rkey)) hide = true;
+                if (hide && !g.added) continue;
+                // A hand that also sees other programs: nothing inside a game already listed, nothing that holds one.
+                bool known = false;
+                if (g.generic)
+                    for (const Entry& e : all) if (path_inside(rkey, e.root_key) || path_inside(e.root_key, rkey)) { known = true; break; }
+                if (known) continue;
+                if (g.generic) {
+                    const Evidence ev = game_evidence(g.root, g.exe_path);
+                    if (ev.score + g.vouched < kGameEvidence) { ++weak; continue; }
+                    std::string signs;
+                    for (const std::string& s : ev.signs) signs += (signs.empty() ? "" : ", ") + s;
+                    log += std::string("  ") + hand + ": " + u8(g.root) + " (evidence " + std::to_string(ev.score + g.vouched) + ": " + signs + ")\r\n";
+                }
+                Entry e;
+                e.facts = inspect(g, g_catalog);
+                if (!e.facts.found) continue;
+                std::string root_key = rkey;
+                if (g.generic) {
+                    // The game's own top folder, from the program that was picked; the same game seen from inside
+                    // one of its folders becomes one entry.
+                    g.root = game_root_for_exe(e.facts.dir / widen(e.facts.exe));
+                    root_key = real_key(g.root);
+                    if (g.name.empty()) g.name = name_for_root(g.root);
+                    for (const Entry& o : all) if (path_inside(root_key, o.root_key) || path_inside(o.root_key, root_key)) { known = true; break; }
+                    if (known) continue;
+                    if (g.id.empty()) g.id = "path:" + root_key;
+                    for (const auto& h : hidden) if (h.first == g.id || h.second == root_key) known = true;
+                    if (known) continue;
+                }
+                const std::string dir = real_key(e.facts.dir);
+                bool twice = false;
+                for (const Entry& o : all) if (o.dir_key == dir) { twice = true; break; } // the same game known to two launchers
+                if (twice) continue;
+                e.root_key = root_key;
+                e.dir_key = dir;
+                e.cover_url = place_cover(g);
+                e.game = std::move(g);
+                all.push_back(std::move(e));
+                ++count;
+            } catch (...) {
+                // One unreadable game never costs the rest of this hand's games.
+            }
+        }
+        log += std::string(hand) + ": " + std::to_string(looked) + " looked at, " + std::to_string(count) + " new" + (weak ? ", " + std::to_string(weak) + " not games" : std::string()) + (late ? ", stopped after a minute" : "") + "\r\n";
+        return count;
+    }
+};
+
 void scan()
 {
     if (g_scanning.exchange(true)) return;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const auto started = GetTickCount64();
     struct Source { const char* name; void (*find)(Found&); };
-    const Source sources[] = { { "Steam", find_steam }, { "Epic Games", find_epic }, { "GOG", find_gog }, { "EA app", find_ea }, { "Ubisoft Connect", find_ubisoft }, { "Xbox app", find_xbox } };
+    const Source sources[] = { { "Steam", find_steam }, { "Epic Games", find_epic }, { "GOG", find_gog }, { "EA app", find_ea }, { "Ubisoft Connect", find_ubisoft },
+        { "Xbox app", find_xbox }, { "Other launchers", find_other_launchers }, { "Windows game list", find_windows_game_list },
+        { "Installed programs", find_installed_programs }, { "Shortcuts", find_shortcuts }, { "Programs you have run", find_programs_run },
+        { "Game folders on every drive", find_on_drives }, { "Games you added", find_added } };
     std::vector<Entry> all;
-    std::vector<std::wstring> dirs;
-    const auto add = [&](Found& found) {
-        int count = 0;
-        for (LauncherGame& g : found) {
-            Entry e;
-            e.facts = inspect(g, g_catalog);
-            if (!e.facts.found) continue;
-            std::wstring key = e.facts.dir.wstring();
-            for (wchar_t& c : key) c = (wchar_t)towlower(c);
-            if (std::find(dirs.begin(), dirs.end(), key) != dirs.end()) continue; // the same game known to two launchers
-            dirs.push_back(std::move(key));
-            e.cover_url = place_cover(g);
-            e.game = std::move(g);
-            all.push_back(std::move(e));
-            ++count;
-        }
-        return count;
-    };
+    Merger merge{ all, read_hidden(), {} };
     for (const Source& s : sources) {
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"now\"}");
         Found found;
         try { s.find(found); } catch (...) { }
-        int count = 0;
-        try { count = add(found); } catch (...) { }
+        const int count = merge.add(found, s.name);
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"done\",\"count\":" + std::to_string(count) + "}");
     }
-    Found extra;
-    find_added_folders(extra);
-    try { add(extra); } catch (...) { }
 
     std::string list = "[";
     for (size_t i = 0; i < all.size(); ++i) list += (i ? "," : "") + entry_json(all[i]);
@@ -463,7 +828,9 @@ void scan()
         g_games = std::move(all);
     }
     write_file(g_state / "library.json", list);
+    write_file(g_state / "scan-log.txt", merge.log + "Took " + std::to_string((GetTickCount64() - started) / 1000) + " s\r\n");
     post("{\"ev\":\"library\",\"games\":" + list + "}");
+    CoUninitialize();
     g_scanning = false;
 }
 
@@ -622,14 +989,82 @@ void save_report()
     post("{\"ev\":\"report\",\"path\":" + json::quote(ec ? "" : "Documents\\" + narrow(name)) + "}");
 }
 
-void add_folder()
+// "Add a game": the player picks the game's program, as with other graphics add-ons. It goes through the same
+// checks as every found game (DirectX version, 64-bit, own DLSS, anti-cheat) and is remembered for every later scan.
+void post_library_locked()
+{
+    std::string list = "[";
+    for (size_t i = 0; i < g_games.size(); ++i) list += (i ? "," : "") + entry_json(g_games[i]);
+    list += "]";
+    write_file(g_state / "library.json", list);
+    post("{\"ev\":\"library\",\"games\":" + list + "}");
+}
+void remember_line(const fs::path& file, const std::string& line, bool keep)
+{
+    const std::string text = read_file(file, 1u << 20);
+    std::string out;
+    bool had = false;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        std::string l = text.substr(at, end - at);
+        at = end + 1;
+        while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
+        if (l.empty()) continue;
+        if (lower(l) == lower(line)) { had = true; if (!keep) continue; }
+        out += l + "\r\n";
+    }
+    if (keep && !had) out += line + "\r\n";
+    write_file(file, out);
+}
+void add_game_from(fs::path exe)
+{
+    for (int waited = 0; g_scanning && waited < 1200; ++waited) Sleep(100);
+    std::error_code ec;
+    const auto fail = [](const char* why) { post(std::string("{\"ev\":\"added\",\"ok\":false,\"why\":") + json::quote(why) + "}"); };
+    const pe::Info info = pe::read(exe);
+    if (!fs::is_regular_file(exe, ec) || !info.ok) { fail("That file is not a program NeuralAlias can read. Choose the game's .exe file."); return; }
+    LauncherGame g;
+    g.exe_path = exe;
+    g.root = game_root_for_exe(exe);
+    g.id = "added:" + path_key(g.root);
+    g.name = name_for_root(g.root);
+    g.added = true;
+    remember_line(g_state / "added.txt", u8(exe), true);
+    // Taking a game back that was removed from the list.
+    {
+        const std::string rkey = real_key(g.root);
+        std::string keep;
+        for (const auto& h : read_hidden()) if (h.second != rkey && h.first != g.id) keep += h.first + "\t" + h.second + "\r\n";
+        write_file(g_state / "hidden.txt", keep);
+    }
+    std::lock_guard<std::mutex> hold(g_lock);
+    Merger merge{ g_games, {}, {} };
+    Found one{ g };
+    merge.add(one, "Games you added");
+    // Which entry now holds this program.
+    const std::string ekey = real_key(exe);
+    for (const Entry& e : g_games) {
+        if (real_key(e.facts.dir / widen(e.facts.exe)) == ekey || (e.game.added && path_inside(ekey, e.root_key))) {
+            post_library_locked();
+            post("{\"ev\":\"added\",\"ok\":true,\"id\":" + json::quote(e.game.id) + "}");
+            return;
+        }
+    }
+    remember_line(g_state / "added.txt", u8(exe), false);
+    fail("NeuralAlias could not find a game program there. Choose the game's own .exe file, not a launcher.");
+}
+void add_game()
 {
     IFileOpenDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void**)&dialog)) || !dialog) return;
     DWORD options = 0;
     dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-    dialog->SetTitle(L"Choose the game's folder");
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS);
+    const COMDLG_FILTERSPEC kinds[] = { { L"Game program (*.exe)", L"*.exe" } };
+    dialog->SetFileTypes(1, kinds);
+    dialog->SetTitle(L"Choose the game's program (.exe)");
     std::wstring chosen;
     if (SUCCEEDED(dialog->Show(g_hwnd))) {
         IShellItem* item = nullptr;
@@ -642,10 +1077,34 @@ void add_folder()
     }
     dialog->Release();
     if (chosen.empty()) return;
-    std::string text = read_file(g_state / "folders.txt", 1u << 20);
-    const std::string line = narrow(chosen);
-    if (text.find(line) == std::string::npos) write_file(g_state / "folders.txt", text + line + "\r\n");
-    std::thread(scan).detach();
+    std::thread(add_game_from, fs::path(chosen)).detach();
+}
+void add_folder() { add_game(); } // older windows' name for the same button
+
+// "Remove from list": a game the player added is forgotten; any other game is hidden from later scans until the
+// player adds it again. Installed games stay, so they can always be uninstalled.
+void forget_game(const std::string& id)
+{
+    for (int waited = 0; g_scanning && waited < 1200; ++waited) Sleep(100);
+    bool rescan = false;
+    {
+        std::lock_guard<std::mutex> hold(g_lock);
+        for (size_t i = 0; i < g_games.size(); ++i) {
+            Entry& e = g_games[i];
+            if (e.game.id != id || e.facts.installed) continue;
+            if (e.game.added) {
+                remember_line(g_state / "added.txt", u8(e.game.exe_path), false);
+                // A launcher's game with the player's own program: it goes back to the launcher's program.
+                if (id.rfind("added:", 0) != 0) { rescan = true; break; }
+            } else {
+                remember_line(g_state / "hidden.txt", id + "\t" + e.root_key, true);
+            }
+            g_games.erase(g_games.begin() + (std::ptrdiff_t)i);
+            post_library_locked();
+            break;
+        }
+    }
+    if (rescan) scan();
 }
 
 // ---- messages from the window ---------------------------------------------------------------------------------
@@ -666,6 +1125,10 @@ void on_message(const std::string& text)
         json::Value check;
         if (!cached.empty() && json::parse(cached, check) && check.type == json::Value::Arr && !check.a.empty()) post("{\"ev\":\"library\",\"games\":" + cached + "}");
         std::thread(scan).detach();
+    } else if (cmd == "addgame") {
+        add_game();
+    } else if (cmd == "forget") {
+        std::thread(forget_game, m.str("id")).detach();
     } else if (cmd == "sync") {
         if (!g_busy) std::thread(scan).detach();
     } else if (cmd == "install" || cmd == "uninstall") {

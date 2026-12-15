@@ -4,7 +4,7 @@
 #   installer/app     the Windows program around the window
 #   installer/ui      the window itself (the approved page, wired to the program)
 #   installer/engine  the install / uninstall step and Report a Bug, as PowerShell (same transaction as the test packages)
-add_library(na_installer_core STATIC core/json.cpp core/pe.cpp core/library.cpp)
+add_library(na_installer_core STATIC core/json.cpp core/pe.cpp core/library.cpp core/finders.cpp)
 target_include_directories(na_installer_core PUBLIC core)
 if(MSVC)
   target_compile_options(na_installer_core PRIVATE /W4 /permissive- /utf-8)
