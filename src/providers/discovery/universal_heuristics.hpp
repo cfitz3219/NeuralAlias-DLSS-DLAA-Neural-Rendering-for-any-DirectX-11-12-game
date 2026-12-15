@@ -43,6 +43,7 @@ struct DepthCandidate {
     uint32_t width{}, height{}, format{};
     uint64_t draws{}, vertices{}, clears{}, mid_frame_clears{}, best_segment_draws{};
     bool aspect_match{}, exact_match{}, swapchain_known{};
+    bool drew_color{};
     double score{};
     ExecutionIdentity last;
     std::vector<std::string> reasons;
@@ -177,6 +178,7 @@ public:
             c.swapchain_known = swap_w_ && swap_h_;
             c.aspect_match = SimilarAspect(c.width, c.height);
             c.exact_match = c.swapchain_known && c.width == swap_w_ && c.height == swap_h_;
+            c.drew_color = t.drew_color;
             bool eligible = true;
             if (t.draws == 0 || (t.vertices <= 3 && t.indirect == 0)) {
                 eligible = false;
@@ -208,7 +210,12 @@ public:
                 c.reasons.emplace_back("Only a compact viewport with a broader observed candidate");
             }
         }
-        std::stable_sort(out.begin(), out.end(), [](const DepthCandidate& a, const DepthCandidate& b) { return a.score > b.score; });
+        // Equal geometry can appear first in a depth-only pass and again
+        // with colour. Resource allocation order cannot tell those apart.
+        std::stable_sort(out.begin(), out.end(), [](const DepthCandidate& a, const DepthCandidate& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.score > 0 && a.drew_color && !b.drew_color;
+        });
         if (out.size() > n) out.resize(n);
         return out;
     }
@@ -424,7 +431,7 @@ private:
         uint64_t first{}, last{}, draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{}, hud_draws{};
         uint64_t segment_vertices{}, best_segment_vertices{};
         uint64_t compact_draws{}, broad_draws{};
-        bool depth{}, color{}, depth_known{true};
+        bool depth{}, color{}, depth_known{true}, drew_color{};
         std::map<uint64_t, uint64_t> with_depth; // colour targets: depth resource -> draws drawn with it bound (bounded)
     };
     struct Recording {
@@ -439,7 +446,7 @@ private:
     };
     struct DepthStat {
         uint64_t draws{}, indirect{}, vertices{}, clears{}, mid_clears{}, segment{}, best_segment{};
-        bool depth_known{true};
+        bool depth_known{true}, drew_color{};
         uint64_t compact_draws{}, broad_draws{};
         ExecutionIdentity last;
     };
@@ -612,6 +619,7 @@ private:
                 if (v.descriptor_kind == NA_DESC_DSV) {
                     if (known && (ps->second.depth_enable == 0 || ps->second.depth_write == 0)) continue; // tested but not written
                     s->depth = true;
+                    s->drew_color |= has_color && !hud;
                     s->depth_known = s->depth_known && known;
                     if (known && r.viewport_w >= 1.f && r.viewport_h >= 1.f) {
                         const auto info = resources_.find(v.resource);
@@ -691,6 +699,7 @@ private:
                     d.mid_clears += s.mid_clears;
                     d.best_segment = std::max({d.best_segment, s.best_segment, s.segment});
                     d.depth_known = d.depth_known && s.depth_known;
+                    d.drew_color |= s.drew_color;
                     if (s.draws) d.last = id;
                 }
                 if (s.color) {

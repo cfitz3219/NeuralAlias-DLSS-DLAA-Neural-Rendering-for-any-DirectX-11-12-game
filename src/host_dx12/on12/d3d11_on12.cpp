@@ -64,6 +64,7 @@ std::mutex g_auto_native_m;
 ComPtr<ID3D11Device> g_auto_native_device;
 std::atomic<bool> g_auto_native_attempted{false};
 std::atomic<uint32_t> g_native_installs{0}, g_native_install_failures{0};
+std::atomic<bool> g_confirm_native_device{false};
 // [dx11on12] menu_buffer: 1 (default) the menu draws into a canvas texture of ours, which the
 // game's own D3D11 context then blends onto the back buffer; 2 the menu draws straight into the
 // borrowed back buffer (D3D12 writes to an 11on12 swap chain's presented buffer make the D3D11
@@ -314,6 +315,7 @@ bool wanted(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, UINT flags, void* out_d
 }
 
 bool setup_native_menu(ID3D11Device* d11); // below, with the menu canvas
+bool is_native_device(IUnknown* device);
 ID3D12CommandQueue* native_present_queue(ID3D11Device* d11); // below, with the DX11 proxy
 void proxy_note(const char* why, bool refused); // below, with the DX11 proxy
 
@@ -365,7 +367,10 @@ HRESULT WINAPI DetourCreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, H
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create(adapter, type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) install_native(*out_device);
+        if (SUCCEEDED(hr) && *out_device) {
+            install_native(*out_device);
+            g_confirm_native_device.store(true, std::memory_order_release);
+        }
         --t_inside;
         return hr;
     }
@@ -393,7 +398,10 @@ HRESULT WINAPI DetourCreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create_sc(adapter, type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) install_native(*out_device);
+        if (SUCCEEDED(hr) && *out_device) {
+            install_native(*out_device);
+            g_confirm_native_device.store(true, std::memory_order_release);
+        }
         --t_inside;
         return hr;
     }
@@ -556,6 +564,20 @@ GraphicsApi SwapchainApi(IDXGISwapChain* chain)
 
 void AttachNativePresentation(IDXGISwapChain* chain)
 {
+    // The explicit DX11 route observes device creation early for shader
+    // capture. A probe device can be created last. Confirm the owner at
+    // presentation before treating that device's contexts as the game.
+    if (!Automatic() && g_route_native.load(std::memory_order_acquire)) {
+        if (!g_confirm_native_device.load(std::memory_order_acquire)) return;
+        auto device = swapchain_device(chain);
+        if (!device || !g_confirm_native_device.exchange(false, std::memory_order_acq_rel)) return;
+        if (!is_native_device(device.Get())) {
+            na::host::InternalFactoryScope internal;
+            note("native DX11 route: switching to the device that presents the picture");
+            install_native(device.Get());
+        }
+        return;
+    }
     if (!Automatic() || g_auto_native_attempted.load(std::memory_order_acquire) ||
         g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
     std::lock_guard<std::mutex> lock(g_auto_native_m);

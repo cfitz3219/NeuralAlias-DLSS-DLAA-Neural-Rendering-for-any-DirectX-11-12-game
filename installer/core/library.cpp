@@ -187,14 +187,17 @@ bool helper_name(const std::string& stem, std::string_view title = {})
     for (const char* w : kHelperWords) if (contains(stem, w) && (title.empty() || !contains(title, w))) return true;
     return false;
 }
-void note_apis(const pe::Info& info, Facts& f)
+// Return whether this particular module imports a competing graphics API.
+bool note_apis(const pe::Info& info, Facts& f)
 {
+    bool other = false;
     for (const std::string& n : info.imports) {
         if (n == "d3d11.dll") f.dx11 = true;
         else if (n == "d3d12.dll") f.dx12 = true;
-        else if (n == "d3d9.dll" || n == "d3d8.dll" || n == "ddraw.dll") f.dx9 = true;
-        else if (n == "vulkan-1.dll" || n == "opengl32.dll") f.other_api = true;
+        else if (n == "d3d9.dll" || n == "d3d8.dll" || n == "ddraw.dll") f.dx9 = other = true;
+        else if (n == "vulkan-1.dll" || n == "opengl32.dll") f.other_api = other = true;
     }
+    return other;
 }
 std::string ini_value(const std::string& text, std::string_view key)
 {
@@ -437,6 +440,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     f.bits = pick->read().bits;
     note_apis(pick->read(), f);
     // Engines often keep the renderer in a library beside the program: read those too when the program names no DirectX.
+    std::vector<fs::path> renderers;
     if (!f.dx11 && !f.dx12) {
         int looked = 0;
         for (const auto& e : fs::directory_iterator(f.dir, fs::directory_options::skip_permission_denied, ec)) {
@@ -445,7 +449,10 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
             if (name.size() < 5 || name.compare(name.size() - 4, 4, ".dll") != 0 || name == "dxgi.dll" || name == "d3d11.dll") continue;
             if (e.file_size(ec) < 512 * 1024) continue;
             if (++looked > 60) break;
-            note_apis(pe::read(e.path()), f);
+            const auto lib = pe::read(e.path());
+            const bool other = note_apis(lib, f);
+            if ((other || name == "unityplayer.dll") && f.bits && lib.bits == f.bits && pick->info.imports_any(name))
+                renderers.push_back(e.path());
         }
     }
     // Still nothing: the program loads DirectX while running. Its name is then written inside the program.
@@ -468,6 +475,17 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
                 if (data.find(word) != std::string::npos || data.find(wide) != std::string::npos) { f.foreign = word; break; }
             }
             break;
+        }
+    }
+    // UnityPlayer, for example, imports OpenGL but resolves Direct3D at runtime.
+    // Skip expensive reads when an existing add-on or native DLSS already blocks installation.
+    if (f.foreign.empty() && (f.installed || !f.own_dlss)) {
+        for (const auto& renderer : renderers) {
+            if (f.dx11 || f.dx12) break;
+            // Both names must come from the same library and the same Direct3D version.
+            const auto hit = pe::find_texts(renderer, { "d3d11.dll", "d3d11createdevice", "d3d12.dll", "d3d12createdevice" });
+            f.dx11 = hit[0] && hit[1];
+            f.dx12 = hit[2] && hit[3];
         }
     }
     return f;
