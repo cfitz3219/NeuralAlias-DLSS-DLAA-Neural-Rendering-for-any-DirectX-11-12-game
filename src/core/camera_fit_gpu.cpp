@@ -34,6 +34,10 @@ cbuffer K : register(b0) {
 };
 
 #define NV 32
+float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+float previous_luma(float2 p) {
+    return luma(t_prev.SampleLevel(s_lin, p / float2(width, height), 0).rgb);
+}
 // AMD flow is integral: a prediction within half a pixel per axis matches it exactly.
 float qenergy(float2 r, float c2) { const float2 q = max(abs(r) - 0.5, 0.0); return 0.5 * c2 * log(1.0 + dot(q, q) / c2); }
 // Held-out split (photo != 0): the fit uses the even cells of the 8x8 grid, validation the odd ones.
@@ -87,21 +91,40 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     J1[k] = -(dc[k].y * clip.w - clip.y * dc[k].w) * iw * iw * 0.5 * height;
                 }
                 const float rr = dot(r, r), c2 = robust * robust;
-                // The first four steps find the broad consensus. Only tighten the last
-                // two solves when that consensus includes real fractional motion.
-                // Keep the original radius for every validation energy below.
-                const bool refine = photo == 2u && iteration + 2 >= iterations &&
-                                    iteration < iterations && u_fix.Load(28 * 4) != 0u;
-                const float w = 1.0 / (1.0 + rr / (refine ? 0.0625 * 0.0625 : c2));
+                // The first four steps find the broad consensus. Only the final
+                // two solves can change. All validation energies below stay in flow units.
+                uint finish = 0;
+                [branch] if ((photo & 6u) && iteration + 2 >= iterations && iteration < iterations)
+                    finish = u_fix.Load(28 * 4);
+                float w = 1.0 / (1.0 + rr / (finish == 1 ? 0.0625 * 0.0625 : c2));
+                float2 residual = r;
+                [branch] if (finish == 2) {
+                    // Even a tight cluster can follow the wrong phase of a texture.
+                    // Align the training cells directly in the stabilised pictures.
+                    // Never sample the held-out cells as additional fit points.
+                    float2 q = float2(x, y) + 0.5 + raster_to_image;
+                    float2 p = q + pred - float2(px, py);
+                    float2 grad = 0.5 * float2(previous_luma(p + float2(1,0)) - previous_luma(p - float2(1,0)),
+                                               previous_luma(p + float2(0,1)) - previous_luma(p - float2(0,1)));
+                    float de = luma(t_cur.SampleLevel(s_lin, q / float2(width, height), 0).rgb) - previous_luma(p);
+                    // Damp large brightness changes, weak gradients and remote matches.
+                    w = all(p >= 1.5) && all(p <= float2(width, height) - 1.5) && rr < 4.0 ?
+                        1.0 / (dot(grad, grad) + 0.0001 + 2.0 * de * de) : 0.0;
+                    [unroll] for (uint t = 0; t < 6; ++t) {
+                        J0[t] = dot(grad, float2(J0[t], J1[t]));
+                        J1[t] = 0;
+                    }
+                    residual = float2(de, 0);
+                }
                 if (finite1(rr)) {
                     uint idx = 0;
                     [unroll] for (uint a = 0; a < 6; ++a)
                         [unroll] for (uint b = a; b < 6; ++b) v[idx++] = w * (J0[a] * J0[b] + J1[a] * J1[b]);
-                    [unroll] for (uint a2 = 0; a2 < 6; ++a2) v[21 + a2] = w * (J0[a2] * r.x + J1[a2] * r.y);
+                    [unroll] for (uint a2 = 0; a2 < 6; ++a2) v[21 + a2] = w * (J0[a2] * residual.x + J1[a2] * residual.y);
                     v[27] = 0.5 * c2 * log(1.0 + rr / c2);
                     v[28] = 1.0;
                     // Reuse the spare count in the existing reduction.
-                    if (photo == 2u && iteration + 3 == iterations)
+                    if ((photo & 6u) && iteration + 3 == iterations)
                         v[29] = rr < 0.25 * 0.25 && any(abs(f - round(f)) >= 0.375) ? 1.0 : 0.0;
                     // Quantisation-aware energies: v[30] at this theta; v[31] the second camera
                     // hypothesis (meaningful at theta = 0): the colour carries no jitter, so the
@@ -153,8 +176,14 @@ void solve(uint gi : SV_GroupIndex) {
         for (uint z = 30; z < 55; ++z) u_fix.Store(z * 4, 0u);
     }
     // Word 28 is cleared on entry and overwritten by the final acceptance test.
-    if (photo == 2u && iteration + 3 == iterations)
-        u_fix.Store(28 * 4, n >= 256 && 2 * tot[29] > n ? 1u : 0u);
+    if ((photo & 6u) && iteration + 3 == iterations && n >= 256) {
+        // The image step is local. Require a slow correction (about two
+        // pixels or less), low remaining error and fractional support.
+        float initial = asfloat(u_fix.Load(23 * 4));
+        bool align = (photo & 4u) && initial > 0.05 && initial < 1.2 && e < 0.05 && 8 * tot[29] >= n;
+        bool tight = (photo & 2u) && 2 * tot[29] > n;
+        u_fix.Store(28 * 4, align ? 2u : tight ? 1u : 0u);
+    }
     if (iteration < iterations) {
         float A[6][6], b[6], sc[6];
         uint idx = 0;
@@ -231,7 +260,6 @@ void solve(uint gi : SV_GroupIndex) {
 // moving foreground must not become the camera). Per cell: mean |luma| difference over 5x5
 // between the current image at q and the previous image at q + v for v = the fitted vector and
 // v = each camera hypothesis (camera, camera + dj). Counted per 3x3 screen region.
-float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 float image_error(float2 q, float2 v) {
     const float2 inv = 1.0 / float2(width, height);
     float e = 0;
@@ -490,7 +518,7 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     for (uint32_t it = 0; it <= kIterations; ++it) {
         c.iteration = it;
         // Enter fine mode for the support count and the last two solves.
-        if (it + 3 == kIterations && photo && images->fine_grid) c.photo = 2u;
+        if (it + 3 == kIterations && photo) c.photo |= images->fine_fit & 6u;
         l->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);
         l->SetPipelineState(pso_accum_.Get());
         l->Dispatch(groups, 1, 1);

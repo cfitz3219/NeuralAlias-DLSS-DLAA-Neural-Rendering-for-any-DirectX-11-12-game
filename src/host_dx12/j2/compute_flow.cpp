@@ -687,7 +687,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
     if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
-        images.fine_grid=(fractions & 2u)!=0;
+        images.fine_fit=fractions & 6u;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         fix=c->fit.Record(l,work,depth,c->raw.Get(),c->expanded.Get(),*camera.fit_basis,camera.jitter_current_px,camera.depth_clear,w,h,&images);
         if (fix) {

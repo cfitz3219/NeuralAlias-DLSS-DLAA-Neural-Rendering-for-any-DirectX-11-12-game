@@ -63,7 +63,7 @@ struct FitImages {
     ID3D12Resource* current = nullptr;
     ID3D12Resource* previous = nullptr;
     float jitter_delta_px[2] = {};
-    bool fine_grid = false; // allow a tighter finish only on confirmed subpixel flow
+    uint32_t fine_fit = 0; // bit 1: fractional consensus, bit 2: slow image alignment
     // Fit samples and depth use the raster grid. These validation images can
     // use a stabilised grid; image pixel = raster pixel + this offset.
     float raster_to_image_px[2] = {};
