@@ -53,6 +53,7 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 
 - **Turn off ALL of the game's own anti-aliasing, especially TAA.** NeuralAlias replaces it and cannot run on top of it. TAA and similar anti-aliasing distort the picture our DLAA or DLSS processes, and the result becomes unbearable to look at. With game anti-aliasing on, NeuralAlias will not turn DLAA on.
 - **Only for games that do not already have DLSS.** NeuralAlias is not designed for games that ship with their own DLSS and will refuse to install on them. Use the game's built-in DLSS there.
+- ** Extremely important! There must be no other DLSS mods installed, especially Reshade. You will only see a black screen at best if another rendering injector exists in the install folder!
 - **Check the game's anti-cheat policy.** Anti-cheat may flag graphics add-ons. Using NeuralAlias could lead to account restrictions. Install only if you accept that risk.
 - **Update your graphics driver.** Older drivers can refuse Frame Generation or Neural Rendering.
 - **Requirements:** Windows 10 or 11 and a DirectX 11 or 12 game. DLSS, Neural Rendering and DLSS Frame Generation need an NVIDIA RTX graphics card; FSR 3.1 runs on other modern cards.

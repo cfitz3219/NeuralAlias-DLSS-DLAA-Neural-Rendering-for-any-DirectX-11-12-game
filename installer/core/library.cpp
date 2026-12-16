@@ -461,6 +461,16 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
         f.dx11 = pick->text11;
         f.dx12 = pick->text12;
     }
+    // Only DirectX 11 named: a game with a DirectX 11 / 12 choice in its own settings links one and loads the
+    // other while running (the player's choice decides which one draws). The second name is then written inside
+    // the program, or the game carries Microsoft's DirectX 12 runtime in a D3D12 folder beside it. Such a game
+    // gets the program that serves both and picks the API the game actually presents with; the DirectX 11
+    // program alone left a game drawing with DirectX 12 on a black screen.
+    // (A program that names DirectX 12 already gets that program, which serves DirectX 11 too.)
+    if (f.dx11 && !f.dx12) {
+        if (fs::is_regular_file(f.dir / "D3D12" / "D3D12Core.dll", ec)) f.dx12 = true;
+        else if (pick->info.ok) { pick->search(); f.dx12 = pick->text12; }
+    }
 
     read_install(f);
     if (!f.installed) {
