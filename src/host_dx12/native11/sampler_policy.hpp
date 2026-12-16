@@ -27,24 +27,7 @@ struct SamplerFacts {
     float max_lod = 3.402823466e+38f;
 };
 
-namespace sampler_bits {
-constexpr uint32_t kAnisotropicBit = 0x40;   // D3D11_ANISOTROPIC_FILTERING_BIT
-constexpr uint32_t kAnisotropic = 0x55;      // D3D11_FILTER_ANISOTROPIC
-inline uint32_t Reduction(uint32_t f) { return (f >> 7) & 3u; } // 0 = standard
-inline uint32_t MinFilter(uint32_t f) { return (f >> 4) & 3u; } // 1 = linear
-inline bool Anisotropic(uint32_t f) { return (f & kAnisotropicBit) != 0; }
-inline bool Tiles(uint32_t mode) { return mode == 1 || mode == 2 || mode == 5; } // WRAP, MIRROR, MIRROR_ONCE
-} // namespace sampler_bits
-
-inline bool WantsBias(const SamplerFacts& s)
-{
-    using namespace sampler_bits;
-    if (Reduction(s.filter) != 0) return false;
-    const bool aniso = Anisotropic(s.filter);
-    const bool linear_min = MinFilter(s.filter) == 1;
-    const bool surface = aniso || (linear_min && (Tiles(s.address_u) || Tiles(s.address_v)));
-    return surface && s.max_lod > 0.0f;
-}
+namespace sampler_bits = af::bits;
 
 inline af::Facts AfFacts(const SamplerFacts& s)
 {
@@ -57,6 +40,7 @@ inline af::Facts AfFacts(const SamplerFacts& s)
     f.mip_lod_bias = s.mip_lod_bias;
     return f;
 }
+inline bool WantsBias(const SamplerFacts& s) { return af::WantsMipBias(AfFacts(s)); }
 inline bool WantsAniso(const SamplerFacts& s) { return af::IsWorld(AfFacts(s)); }
 
 inline float ClampLod(float v) { return v < -16.0f ? -16.0f : (v > 15.99f ? 15.99f : v); }

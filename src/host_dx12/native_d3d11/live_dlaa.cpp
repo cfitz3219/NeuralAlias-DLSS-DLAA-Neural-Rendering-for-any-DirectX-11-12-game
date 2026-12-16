@@ -2096,7 +2096,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const uint32_t shown = physical ? frame.world_level
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Quality) ? 1u
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Performance) ? 2u : 0u;
-        settings::Get().j2_level_shown.store(shown, std::memory_order_relaxed);
+        settings::SetTextureLevel(settings::Get(), shown, !physical && rate && !fsr);
     }
     s.jitter_history = jitter_history;
     if (jitter_switched) resets_jitter_switch.fetch_add(1, std::memory_order_relaxed);

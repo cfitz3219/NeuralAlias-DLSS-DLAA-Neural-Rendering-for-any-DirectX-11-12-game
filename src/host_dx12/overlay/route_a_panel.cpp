@@ -1281,9 +1281,7 @@ void DrawLiveDlaaEnhancements()
     {
         const auto ml = na::observe::GetMipLiveStats();
         na::settings::Settings& ss = na::settings::Get();
-        // LOD bias: it sets itself for the level in use (DLAA -1.00, Quality -1.58, Balanced
-        // -2.00, Performance -2.25, as totals that count what the game already applies). The list shows only
-        // the number in use and still lets one be picked; one word beside it says whether it is on screen yet.
+        // Show the total for the current drawing method, or the user's chosen total.
         const bool chooses = !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || ss.j2_scale_mode.load() == 0);
         static const char* kNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
         static const int32_t kNumbersX100[] = {0, -50, -100, -158, -200, -225};
@@ -1296,7 +1294,7 @@ void DrawLiveDlaaEnhancements()
         bool applied = false;
         if (native) {
             const auto bound = na::native11::GetSamplerStats();
-            applied = bound.material_binds && bound.bias <= float(in_use) / 100.f + 0.005f; // a sampler already beyond the total keeps its value
+            applied = bound.BiasApplied(in_use);
         } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
         BeginRow("LOD Bias", "How much sharper the game's textures are sampled. It sets itself for the DLSS level in use.", S(220));
         ImGui::SetNextItemWidth(S(110));
@@ -1304,7 +1302,7 @@ void DrawLiveDlaaEnhancements()
         if (ImGui::Combo("##j2detail", &idx, kNumbers, 6)) {
             // The level's own number is "automatic"; any other is a hand pick until the level changes.
             const uint32_t level_now = ss.j2_level_shown.load();
-            ss.j2_texture_detail_x100.store(kNumbersX100[idx] == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : kNumbersX100[idx]);
+            ss.j2_texture_detail_x100.store(kNumbersX100[idx] == na::settings::AutomaticLodBiasX100(ss, level_now) ? na::settings::kTextureDetailAuto : kNumbersX100[idx]);
             ss.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(ss));
             // With DLAA switched off the game's own sampling stays; the choice applies when it is switched on.
             if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(ss));

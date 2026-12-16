@@ -61,6 +61,11 @@ struct SamplerStats {
     float bias = 0.0f;             // actual total bias at the last eligible material bind
     uint32_t af = 0;               // level of the last eligible world sampler bound (1 = not anisotropic)
     bool installed = false;
+    bool BiasApplied(int32_t target_x100) const
+    {
+        const float target = target_x100 ? float(target_x100) / 100.f : original_bias;
+        return material_binds && bias >= target - 0.005f && bias <= target + 0.005f;
+    }
 };
 SamplerStats GetSamplerStats();
 int FormatSamplerStatus(char* out, unsigned long n); // "native11_samplers{...}"

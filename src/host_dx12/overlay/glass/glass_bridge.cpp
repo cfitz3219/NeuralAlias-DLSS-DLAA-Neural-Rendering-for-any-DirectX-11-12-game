@@ -225,7 +225,7 @@ void SetLod(int x100)
     const int32_t total = -static_cast<int32_t>((std::clamp)(x100, 0, 300));
     // The level's own number is "automatic"; any other is a hand pick until the level changes.
     const uint32_t level_now = st.j2_level_shown.load();
-    st.j2_texture_detail_x100.store(x100 < 0 || total == na::settings::LevelLodBiasX100(level_now) ? na::settings::kTextureDetailAuto : total);
+    st.j2_texture_detail_x100.store(x100 < 0 || total == na::settings::AutomaticLodBiasX100(st, level_now) ? na::settings::kTextureDetailAuto : total);
     st.j2_mip_bias_x100.store(na::settings::DlaaMipBiasX100(st));
     if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
     static int32_t logged = 1;
@@ -485,7 +485,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         bool applied = false;
         if (native11) {
             const auto bound = na::native11::GetSamplerStats();
-            applied = bound.material_binds && bound.bias <= float(in_use) / 100.f + 0.005f;
+            applied = bound.BiasApplied(in_use);
         } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
         s.lod_word = !s.enabled ? "" : applied ? "Applied" : "Preparing";
     }

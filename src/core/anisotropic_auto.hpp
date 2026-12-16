@@ -68,6 +68,15 @@ inline bool Anisotropic(uint32_t f) { return (f & kAnisotropicBit) != 0; }
 inline bool Tiles(uint32_t mode) { return mode == 1 || mode == 2 || mode == 5; } // WRAP, MIRROR, MIRROR_ONCE
 } // namespace bits
 
+// Mip choice only depends on minification. A point magnification filter is fine.
+// Require tiling even on anisotropic samplers to leave clamped screen passes alone.
+inline bool WantsMipBias(const Facts& s)
+{
+    using namespace bits;
+    return Reduction(s.filter) == 0 && (Anisotropic(s.filter) || MinFilter(s.filter) == 1) &&
+           s.max_lod > 0.0f && (Tiles(s.address_u) || Tiles(s.address_v));
+}
+
 // Why a sampler is (not) a world sampler; the first failing rule wins.
 enum class Kind : uint8_t { World = 0, Comparison, MinMax, Point, NoMips, NotTiled, Count };
 inline const char* KindName(Kind k)
