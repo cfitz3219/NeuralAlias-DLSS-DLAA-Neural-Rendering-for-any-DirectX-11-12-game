@@ -88,32 +88,27 @@ void encode(uint3 id : SV_DispatchThreadID) {
     u_hist[id.xy] = float4(raw_color, surface);
 }
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
-// Mean luma difference over 3x3 encoded texels between the current image at p
-// and the previous image at p + v (v = p_previous - p_current, full-size pixels).
-float image_error(float2 p, float2 v) {
+// One 3x3 window for contrast and both motion hypotheses. The camera
+// has a second, distinct position only for unconfirmed jitter.
+void image_scores(float2 p, float2 raw, float2 camera, bool shifted,
+                  out float contrast, out float flow_error, out float camera_error) {
     float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float e = 0;
+    float lo = 1e9, hi = -1e9, ef = 0, ec = 0, ej = 0;
     [unroll] for (int j = -1; j <= 1; ++j) {
         [unroll] for (int i = -1; i <= 1; ++i) {
-            float2 o = float2(i * step_x, j * step_y);
-            float2 uc = (p + o) / float2(w, h);
-            float2 up = (p + o + v) / float2(w, h);
-            e += abs(luma(t_cur.SampleLevel(s_lin, uc, 0).rgb) - luma(t_prev.SampleLevel(s_lin, up, 0).rgb));
+            float2 at = p + float2(i * step_x, j * step_y);
+            float2 size = float2(w, h);
+            float c = luma(t_cur.SampleLevel(s_lin, at / size, 0).rgb);
+            lo = min(lo, c); hi = max(hi, c);
+            ef += abs(c - luma(t_prev.SampleLevel(s_lin, (at + raw) / size, 0).rgb));
+            ec += abs(c - luma(t_prev.SampleLevel(s_lin, (at + camera) / size, 0).rgb));
+            if (shifted)
+                ej += abs(c - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(dj_x,dj_y))) / size, 0).rgb));
         }
     }
-    return e / 9.0;
-}
-// Local contrast of the current image around p (same 3x3 encoded texels).
-float texture_at(float2 p) {
-    float step_x = float(w) / float(ew), step_y = float(h) / float(eh);
-    float lo = 1e9, hi = -1e9;
-    [unroll] for (int j = -1; j <= 1; ++j) {
-        [unroll] for (int i = -1; i <= 1; ++i) {
-            float l = luma(t_cur.SampleLevel(s_lin, (p + float2(i * step_x, j * step_y)) / float2(w, h), 0).rgb);
-            lo = min(lo, l); hi = max(hi, l);
-        }
-    }
-    return hi - lo;
+    contrast = hi - lo;
+    flow_error = ef / 9.0;
+    camera_error = (shifted ? min(ec, ej) : ec) / 9.0;
 }
 // A moving surface may momentarily travel at exactly the sample step that
 // depth rejected for the camera. Look for measurements on this surface that
@@ -124,11 +119,19 @@ bool surface_track(int2 p, int2 from, float2 r) {
     if (d == 0) return false;
     const int2 offsets[8] = {int2(-4,0),int2(4,0),int2(0,-4),int2(0,4),
                              int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4)};
+    // First collect history in one batch. With fewer than two plausible
+    // tracks, depth and neighbouring residuals cannot change the verdict.
+    uint possible = 0;
+    [unroll] for (uint n=0; n<8; ++n) {
+        float2 prior = t_hist[from+offsets[n]].xy;
+        if (!(length(prior-r) > 0.25)) possible |= 1u << n;
+    }
+    [branch] if (countbits(possible) < 2) return false;
     uint support = 0;
-    [loop] for (uint k=0; k<8; ++k) {
-        int2 o = offsets[k];
-        float2 prior = t_hist[from+o].xy;
-        if (length(prior-r) > 0.25 || t_valid[p+o] <= 0 || length(t_res[p+o]-r) > 0.25) continue;
+    [loop] while (possible != 0) {
+        int2 o = offsets[firstbitlow(possible)];
+        possible &= possible - 1;
+        if (t_valid[p+o] <= 0 || length(t_res[p+o]-r) > 0.25) continue;
         if (abs(t_color[p+o].a-d) > 1.5/255.0 || abs(t_color[p+o/2].a-d) > 1.5/255.0) continue;
         if (++support == 2) return true;
     }
@@ -145,10 +148,12 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
                            t_color[p+int2(0,-2)].a,t_color[p+int2(0,2)].a);
     const float gap = 3.0/255.0, close = 1.5/255.0;
     if (!any(abs(cross_z-d) >= gap)) return 0;
+    // A rejected match can only be reinstated on the foreground.
+    bool front = any(d-cross_z >= gap);
+    [branch] if (!passed && !front) return 0;
     float2 base = float2(p)+0.5+float2(history_dx,history_dy);
     float2 a = base+flow, b = base+camera;
     if (any(min(a,b)<3) || any(max(a,b)>=float2(w,h)-3)) return 0;
-    bool front = any(d-cross_z >= gap);
     uint n=0, nf=0, nc=0, agreeing=0;
     float ef=0, ec=0, lo=1, hi=0;
     [loop] for (int y=-2;y<=2;y+=2) {
@@ -223,16 +228,17 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 }
             }
         }
-        if (why == 0) {
+        [branch] if (why == 0) {
             float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y);
             float2 q = p + raw;
             if (q.x < 0.0 || q.y < 0.0 || q.x > float(w) || q.y > float(h)) why = 4;
             else {
-                bool flat = texture_at(p) < texture_min;
-                float e_flow = image_error(p, raw);
-                // Camera alone, under both jitter conventions: when the colour carries no jitter,
-                // the stabilised pair is shifted by dj and that shift is not object motion.
-                float e_cam = min(image_error(p, raw - r), image_error(p, raw - r + float2(dj_x, dj_y)));
+                float contrast, e_flow, e_cam;
+                [branch] if (dj_x != 0 || dj_y != 0)
+                    image_scores(p, raw, raw-r, true, contrast, e_flow, e_cam);
+                else
+                    image_scores(p, raw, raw-r, false, contrast, e_flow, e_cam);
+                bool flat = contrast < texture_min;
                 // A decal, reflection or transparent surface can move across
                 // unrelated depth. Keep an already accepted, close image
                 // match that clearly beats the camera across the whole patch.
@@ -1735,12 +1741,12 @@ Texture2D<float4> t_prev : register(t6);
 RWTexture2D<uint> u_votes : register(u0);
 RWTexture2D<int2> u_grid  : register(u1);
 Texture2D<int2>   t_whole  : register(t1); // cand_engine_out: the other engine's grid in whole pixels (cand_engine_in's answer)
-Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: the same after cand_apply
+Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: in half pixels if half_steps is set
 RWByteAddressBuffer u_top : register(u2);
 SamplerState s_lin : register(s0);
 cbuffer C : register(b0) {
     uint w, h, ew, eh;
-    uint mode, block, has_cost, cost_max;
+    uint half_steps, block, has_cost, cost_max;
     uint cnt_off, gw, gh; float image_ratio;
     float snap_px, image_margin, image_abs, texture_min;
     uint have_hist, agree_min; float dj_x, dj_y;
@@ -1771,7 +1777,9 @@ void cand_engine_out(uint3 id : SV_DispatchThreadID) {
     int2 v = t_grid.Load(int3(id.xy, 0));
     if (id.x < gw && id.y < gh) {
         int2 whole = t_whole.Load(int3(id.xy, 0)), chosen = t_chosen.Load(int3(id.xy, 0));
-        if (any(chosen != whole)) v = int2(round(float2(chosen) / max(snap_px, 1e-6)));
+        // Compare in the temporary grid's units. Never quantize an unchanged engine vector.
+        int units = half_steps != 0 ? 2 : 1;
+        if (any(chosen != whole * units)) v = int2(round(float2(chosen) / (units * max(snap_px, 1e-6))));
     }
     u_grid[id.xy] = v;
 }
@@ -1805,16 +1813,28 @@ void cand_pick(uint3 id : SV_DispatchThreadID) {
 // compared side by side (the first version walked them one after another in a single thread and
 // cost about 1.2 ms on a busy 1920x1080 pair on the RTX card; the timing).
 // The decisions are flow_candidates.hpp Decide exactly: each pixel writes its own differences, and
-// thread 0 adds them up in the same order (rows, then columns) the CPU reference does.
+// one thread per score adds them in the same order (rows, then columns) as the CPU reference.
 //   step 1  per pixel: the block's own vector at whole pixels, and every candidate that may be offered
 //   thread 0: the candidate with the least block error; nothing more to do when there is none, or
 //           when the own vector's whole-pixel error is already under kGain (no candidate can then
 //           be better by kGain: the exact shortcut the team pointed out)
 //   step 2  per pixel: the own vector and that candidate at their nine half-pixel places
 //   thread 0: the decision, the grid and the two counters
-// Dispatched as gw x gh groups. No thread leaves before the last barrier.
+// Dispatched as gw x gh groups. The only early exit applies to an entire
+// group. No per-pixel condition can skip a barrier within a block.
 float prev_at(uint2 q, float2 v) { return luma(t_prev.SampleLevel(s_lin, (float2(q) + 0.5 + v) / float2(w, h), 0).rgb); }
-groupshared float gc_err[18 * 64]; // step 1: slot 0 the own vector, slots 1..8 the candidates; step 2: slots 0..8 own, 9..17 the candidate
+// Give concurrent readers different banks. Each score still visits the 64
+// pixels in order, including zero padding at a partial block.
+#define GC_STRIDE 65
+groupshared float gc_sum[18];
+groupshared int2 gc_candidates[8];
+groupshared uint gc_allowed[8];
+groupshared float gc_err[18 * GC_STRIDE]; // step 1: slot 0 the own vector, slots 1..8 the candidates; step 2: slots 0..8 own, 9..17 the candidate
+float score_sum(uint slot) {
+    float sum = 0;
+    [unroll] for (uint i = 0; i < 64; ++i) sum += gc_err[slot * GC_STRIDE + i];
+    return sum;
+}
 groupshared int gc_pick;           // the candidate chosen for step 2 (its index), or -1
 groupshared uint gc_step2;         // 1 when step 2 is needed
 [numthreads(8, 8, 1)]
@@ -1826,75 +1846,97 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
     int2 own = in_grid ? t_grid.Load(int3(b, 0)) : int2(0, 0);
     bool moving = in_grid && any(own != 0);
     int2 lo = int2(b) * 8, hi = min(lo + 8, int2(w, h));
-    uint offered = 0; // bit k: candidate k may be offered to this block (the same in every thread of the group)
-    if (moving) {
-        [unroll] for (uint k = 0; k < kCount; ++k) {
-            uint packed = u_top.Load(k * 4);
-            int2 cv = vector_of(packed);
-            int2 d = abs(cv - own);
-            // The search already compared nearby vectors. The whole block must have a source inside the picture.
-            if (packed != 0u && max(d.x, d.y) > kReach && all(lo + cv >= 0) && all(hi + cv <= int2(w, h))) offered |= 1u << k;
-        }
-    }
-    float c = 0;
-    if (offered != 0) {
-        c = inside ? luma(t_cur.Load(int3(q, 0)).rgb) : 0.0;
-        gc_err[lane] = inside ? abs(c - prev_at(q, float2(own))) : 0.0;
-        [unroll] for (uint slot = 0; slot < kCount; ++slot) {
-            if ((offered >> slot) & 1u) {
-                int2 cv = vector_of(u_top.Load(slot * 4));
-                gc_err[(slot + 1) * 64 + lane] = inside ? abs(c - prev_at(q, float2(cv))) : 0.0;
-            }
-        }
+    if (lane < kCount) {
+        uint packed = u_top.Load(lane * 4);
+        int2 cv = vector_of(packed);
+        int2 d = abs(cv - own);
+        gc_candidates[lane] = cv;
+        gc_allowed[lane] = moving && packed != 0u && max(d.x, d.y) > kReach &&
+            all(lo + cv >= 0) && all(hi + cv <= int2(w,h)) ? 1u << lane : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
+    uint offered = 0;
+    [unroll] for (uint k = 0; k < kCount; ++k) offered |= gc_allowed[k];
+    // All threads read the same eight shared flags after the barrier.
+    if (offered == 0) {
+        if (lane == 0 && in_grid) u_grid[b] = (half_steps != 0 ? 2 : 1) * own;
+        return;
+    }
+    float c = inside ? luma(t_cur.Load(int3(q, 0)).rgb) : 0.0;
+    gc_err[lane] = inside ? abs(c - prev_at(q, float2(own))) : 0.0;
+    [loop] for (uint remaining = offered; remaining != 0; remaining &= remaining - 1u) {
+        uint slot = firstbitlow(remaining);
+        int2 cv = gc_candidates[slot];
+        gc_err[(slot + 1) * GC_STRIDE + lane] = inside ? abs(c - prev_at(q, float2(cv))) : 0.0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint active = (offered << 1) | 1u;
+    [branch] if (lane <= kCount && ((active >> lane) & 1u))
+        gc_sum[lane] = score_sum(lane);
+    GroupMemoryBarrierWithGroupSync();
     float pixels = float(max(hi.x - lo.x, 0) * max(hi.y - lo.y, 0));
-    if (lane == 0 && offered == 0) { gc_pick = -1; gc_step2 = 0; }
-    if (lane == 0 && offered != 0) {
+    if (lane == 0) {
         int pick = -1;
         float least = 1e9;
-        [loop] for (uint k1 = 0; k1 < kCount; ++k1) {
-            if ((offered >> k1) & 1u) {
-                float e = 0;
-                [loop] for (uint i1 = 0; i1 < 64; ++i1) e += gc_err[(k1 + 1) * 64 + i1];
-                e /= max(pixels, 1.0);
-                if (e < least) { least = e; pick = int(k1); }
-            }
+        [loop] for (uint mask = offered; mask != 0; mask &= mask - 1u) {
+            uint k1 = firstbitlow(mask);
+            float e = gc_sum[k1 + 1] / max(pixels, 1.0);
+            if (e < least) { least = e; pick = int(k1); }
         }
-        float e_whole = 0;
-        [loop] for (uint i0 = 0; i0 < 64; ++i0) e_whole += gc_err[i0];
-        e_whole /= max(pixels, 1.0);
+        float e_whole = gc_sum[0] / max(pixels, 1.0);
+        // Reuse both centre scores. Save the chosen slot before slot 4
+        // is repurposed, since slot 4 can itself be the winner.
+        if (pick >= 0) gc_sum[13] = gc_sum[pick + 1];
+        gc_sum[4] = gc_sum[0];
         gc_pick = pick;
         gc_step2 = pick >= 0 && !(e_whole < kGain) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     int picked = gc_pick;
     bool step2 = gc_step2 != 0u;
-    int2 best = picked >= 0 ? vector_of(u_top.Load(uint(max(picked, 0)) * 4)) : own;
-    if (step2) { // the slots are read only when step 2 ran
+    int2 best = picked >= 0 ? gc_candidates[max(picked, 0)] : own;
+    [branch] if (step2) { // the slots are read only when step 2 ran
         [unroll] for (int sj = -1; sj <= 1; ++sj) {
             [unroll] for (int si = -1; si <= 1; ++si) {
                 uint s = uint((sj + 1) * 3 + (si + 1));
                 float2 half_pixel = 0.5 * float2(si, sj);
-                gc_err[s * 64 + lane] = inside ? abs(c - prev_at(q, float2(own) + half_pixel)) : 0.0;
-                gc_err[(9 + s) * 64 + lane] = inside ? abs(c - prev_at(q, float2(best) + half_pixel)) : 0.0;
+                if (s == 4u) continue; // Whole-pixel scores were already measured.
+                gc_err[s * GC_STRIDE + lane] = inside ? abs(c - prev_at(q, float2(own) + half_pixel)) : 0.0;
+                gc_err[(9 + s) * GC_STRIDE + lane] = inside ? abs(c - prev_at(q, float2(best) + half_pixel)) : 0.0;
             }
         }
     }
     GroupMemoryBarrierWithGroupSync();
+    [branch] if (step2 && lane < 18 && lane != 4 && lane != 13) gc_sum[lane] = score_sum(lane);
+    GroupMemoryBarrierWithGroupSync();
     if (lane == 0 && in_grid) {
-        int2 chosen = own;
+        int units = half_steps != 0 ? 2 : 1;
+        int2 chosen = units * own;
         if (picked >= 0) u_top.InterlockedAdd(36, 1u); // the block had a candidate to compare
         if (step2) {
             // each vector at its best of the nine half-pixel places
             float e_own = 1e9, e_best = 1e9;
+            uint winner = 4u, priority = 0u;
             [loop] for (uint s2 = 0; s2 < 9; ++s2) {
-                float a = 0, o = 0;
-                [loop] for (uint i2 = 0; i2 < 64; ++i2) { o += gc_err[s2 * 64 + i2]; a += gc_err[(9 + s2) * 64 + i2]; }
+                float o = gc_sum[s2], a = gc_sum[9 + s2];
                 e_own = min(e_own, o / max(pixels, 1.0));
-                e_best = min(e_best, a / max(pixels, 1.0));
+                float e = a / max(pixels, 1.0);
+                // On equal scores prefer centre, then an axis, then a corner.
+                // A stripe with no detail along its length must not drift sideways.
+                uint rank = s2 == 4u ? 2u : (s2 & 1u);
+                if (e < e_best || (e == e_best && rank > priority)) {
+                    e_best = e; winner = s2; priority = rank;
+                }
             }
-            if (e_best <= kRatio * e_own && e_own - e_best >= kGain) { chosen = best; u_top.InterlockedAdd(32, 1u); }
+            if (e_best <= kRatio * e_own && e_own - e_best >= kGain) {
+                // Preserve the winning offset of the existing nine tests on a fine grid.
+                // A clamped edge sample must not pull the block outside the picture.
+                chosen = units * best;
+                int2 delta = int2(winner % 3u, winner / 3u) - 1;
+                if (half_steps && all(2 * lo + chosen + delta >= 0) && all(2 * hi + chosen + delta <= 2 * int2(w, h)))
+                    chosen += delta;
+                u_top.InterlockedAdd(32, 1u);
+            }
         }
         u_grid[b] = chosen;
     }

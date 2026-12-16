@@ -74,7 +74,10 @@ constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..107, screen fit 112..271
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
-struct Image {uint64_t coverage_trial=0;ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
+struct Image {
+    ComPtr<ID3D12Resource> scene;
+    bool has_scene=false;
+    uint64_t coverage_trial=0;ComPtr<ID3D12Resource> tex,raw_color;std::vector<Lease> uses;Lease producer;uint64_t frame=0,colour_epoch=0;unsigned generation=0;float jitter[2]{},raster_jitter[2]{};bool raster_confirmed=false;
     uint64_t source_generation=0;
     CameraLane lane=CameraLane::None;
     uint8_t depth_encoding=0;
@@ -153,6 +156,13 @@ struct Context {
         d.Width=width;d.Height=height;d.DepthOrArraySize=d.MipLevels=1;d.SampleDesc.Count=1;d.Format=f;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         return SUCCEEDED(device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,state,nullptr,IID_PPV_ARGS(&r)));
     }
+    bool allocate_image(Image& image){
+        if(!tex(image_format,image.tex) || !tex(DXGI_FORMAT_R8G8B8A8_UNORM,image.raw_color))return false;
+        // Optional, owned by the same recording as the encoded picture. A
+        // missing histogram simply means the next pair measures both images.
+        tex(DXGI_FORMAT_R32_FLOAT,image.scene,na::ffx_flow::PairFlow::kHistogramBins,1,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        return true;
+    }
     bool buffer(unsigned bytes,D3D12_HEAP_TYPE type,D3D12_RESOURCE_STATES state,ComPtr<ID3D12Resource>& r){
         D3D12_HEAP_PROPERTIES hp{};hp.Type=type;D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;d.Width=bytes;d.Height=d.DepthOrArraySize=d.MipLevels=1;d.SampleDesc.Count=1;d.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         if(type==D3D12_HEAP_TYPE_DEFAULT)d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -216,7 +226,7 @@ void Context::note_vram(const char* why){
     uint64_t bytes=0;
     for(auto* r:{raw.Get(),expanded.Get(),residual.Get(),valid.Get(),mask.Get(),counters.Get(),zero.Get(),hist[0].Get(),hist[1].Get(),total.Get(),cut_state.Get(),nb_aux.Get(),nb_level[0][0].Get(),nb_level[0][1].Get(),nb_level[1][0].Get(),nb_level[1][1].Get(),nb_level[2][0].Get(),nb_level[2][1].Get(),nb_anchor_v.Get(),nb_anchor_c.Get(),nb_weight.Get(),nb8_anchor_v.Get(),nb8_anchor_c.Get(),nb8_weight.Get(),nb8_wplane.Get(),
                   votes.Get(),grid.Get(),top.Get(),fit_grid.Get(),fit_model.Get(),fit_state.Get()})bytes+=na::vram::SizeOf(r);
-    for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get());
+    for(const auto& i:images)if(i)bytes+=na::vram::SizeOf(i->tex.Get())+na::vram::SizeOf(i->raw_color.Get())+na::vram::SizeOf(i->scene.Get());
     if(vram_name.empty()){char n[48];std::snprintf(n,sizeof n,"motion_context_%ux%u",w,h);vram_name=n;}
     na::vram::Set(vram_name.c_str(),bytes,why);
 }
@@ -291,7 +301,11 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     if(c.pso_still_regions &&
        !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_tiles,64,16,S) &&
          c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_regions,4,2,S)))c.pso_still_regions.Reset();
-    for(unsigned i=0;i<warm_images;++i){auto image=std::make_unique<Image>();if(!c.tex(c.image_format,image->tex) || !c.tex(DXGI_FORMAT_R8G8B8A8_UNORM,image->raw_color))return false;c.images.push_back(std::move(image));}
+    for(unsigned i=0;i<warm_images;++i){
+        auto image=std::make_unique<Image>();
+        if(!c.allocate_image(*image))return false;
+        c.images.push_back(std::move(image));
+    }
     if(!c.tex(DXGI_FORMAT_R32G32_FLOAT,c.raw) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.expanded) || !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.residual) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.valid) || !c.tex(DXGI_FORMAT_R32_FLOAT,c.mask) ||
        !c.tex(DXGI_FORMAT_R32G32_FLOAT,c.total) || !c.buffer(16,D3D12_HEAP_TYPE_DEFAULT,U,c.cut_state) ||
        !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[0]) || !c.tex(DXGI_FORMAT_R16G16B16A16_FLOAT,c.hist[1]) ||
@@ -565,7 +579,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     {uint32_t busy=1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)==c->last || !free(*c->images[j]))++busy; // +1: the one this recording takes
      if(busy>stats.images_busy_peak)stats.images_busy_peak=busy;}
     int image=-1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)!=c->last && free(*c->images[j])){image=static_cast<int>(j);break;}
-    if(image<0){auto next=std::make_unique<Image>();if(!c->tex(c->image_format,next->tex) || !c->tex(DXGI_FORMAT_R8G8B8A8_UNORM,next->raw_color)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
+    if(image<0){auto next=std::make_unique<Image>();if(!c->allocate_image(*next)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
         image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
     slot.coverage_fit = {};
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
@@ -574,6 +588,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.active=0;slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
     slot.depth_encoding=0;slot.raster_dx=slot.raster_dy=0;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
+    im.has_scene=false;
     slot.color_input=color;slot.depth_input=depth;
     stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=static_cast<uint32_t>(c->images.size());
     stats.stabilized_format=static_cast<uint32_t>(c->image_format);
@@ -637,7 +652,11 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         {raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]},{});
     const bool other_engine=f.engine_grid && f.engine_block;
     if(other_engine)++stats.engine_pairs;
-    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine)){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine,
+                          prev.has_scene?prev.scene.Get():nullptr,im.scene.Get())){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
+    // Only Committed publishes this image. Its existing lease also owns
+    // the histogram through every recording which reads the exact pair.
+    im.has_scene=other_engine && im.scene.Get()!=nullptr;
     // VARIANT: motion/fold-picture-stillness
     if(f.verify_stillness && prev.verify_stillness && f.raster_confirmed && !t.cut_reset && c->pso_still_regions &&
        prev.block_x==f.block_x && prev.block_y==f.block_y &&
@@ -694,9 +713,18 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         }
         engine_cand=c->engine_fixed!=nullptr;
     }
+    // Only a camera fit consumes these offsets. Leave the measured-only and
+    // object-only paths on their original grid, including when fitting is unavailable.
+    const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
+    const bool fine_pair = engine_cand && can_fit && !t.cut_reset && f.frame == prev.frame + 1 &&
+        f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial &&
+        f.block_x == prev.block_x && f.block_y == prev.block_y &&
+        f.picture_scale_x == prev.picture_scale_x && f.picture_scale_y == prev.picture_scale_y;
+    const unsigned fractions = fine_pair ? settings::Get().motion_fraction.load(std::memory_order_relaxed) : 0u;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
-        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f; // whole pixels per engine step
+        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f;
+        cc.mode=fractions & 1u; // candidate shader: half_steps, independent of HDR
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
         move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);
@@ -722,7 +750,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         slot.candidates=true;
     }
     if(stats.cand_on && !engine_cand){
-        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
+        Constants cc=cb;cc.mode=0;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         move(l,c->grid.Get(),S,U);
         move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
@@ -773,8 +801,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const float dj[2]={encode.x-prev.jitter[0],encode.y-prev.jitter[1]};
     cb.dj_x=f.raster_confirmed?0.f:dj[0];cb.dj_y=f.raster_confirmed?0.f:dj[1];
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
-    if(ok && !f.total && camera.fit_basis && c->fit.Ready()){
+    if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
+        images.fine_fit=fractions & 6u;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         if (depth_pair && (slot.requested & Policy::kCameraDepth)) {
             images.raster_current = im.raw_color.Get();
