@@ -15,7 +15,7 @@ constexpr unsigned tables=32,desc=64,per_slot=tables*desc,permanent=64;
 // accidentally validate a new heap. A new PairFlow has a new scratch identity.
 const GUID binding_stamp_guid={0xc05725f3,0x399b,0x4f15,{0x8a,0x29,0xd3,0x6e,0xc1,0xd1,0x30,0x91}};
 std::atomic<uint64_t> next_binding_owner{1};
-struct BindingStamp {uint64_t owner=0;uint32_t slots=0;};
+struct BindingStamp {uint64_t owner=0;uint32_t slots=0, full_slots=0, current_slots=0;};
 struct Tex {ComPtr<ID3D12Resource> r;DXGI_FORMAT f=DXGI_FORMAT_UNKNOWN;};
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b){
     D3D12_RESOURCE_BARRIER t{};t.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -116,12 +116,12 @@ bool PairFlow::Init(ID3D12Device* dev,unsigned w,unsigned h,unsigned slots){
         const unsigned scale=8u<<level;
         if(!p->add((w+scale-1)/scale,(h+scale-1)/scale,DXGI_FORMAT_R16G16_SINT,p->flow[image][level]))return false;
     }
-    if(!p->add(2304,1,DXGI_FORMAT_R32_UINT,p->hist) || !p->add(2304,1,DXGI_FORMAT_R32_FLOAT,p->previous_hist) ||
+    if(!p->add(kHistogramBins,1,DXGI_FORMAT_R32_UINT,p->hist) || !p->add(kHistogramBins,1,DXGI_FORMAT_R32_FLOAT,p->previous_hist) ||
        !p->add(3,1,DXGI_FORMAT_R32_UINT,p->temp) || !p->add(3,1,DXGI_FORMAT_R32_UINT,p->scd))return false;
     p->initialized=true;p->error="";return true;
 }
 bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Resource* prev,unsigned slot,
-                     ComPtr<ID3D12DescriptorHeap>* recording_heap,bool search){
+                     ComPtr<ID3D12DescriptorHeap>* recording_heap,bool search,ID3D12Resource* previous_scene,ID3D12Resource* current_scene){
     if(!l || !cur || !prev || !p->initialized || slot>=p->slots)return false;
     for(auto r:{cur,prev}){auto d=r->GetDesc();if(d.Width!=p->w || d.Height!=p->h || d.SampleDesc.Count!=1 || d.DepthOrArraySize!=1 || d.MipLevels!=1)return false;}
     if(recording_heap && !*recording_heap){auto hd=p->heap->GetDesc();
@@ -130,7 +130,11 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
     BindingStamp stamp{};UINT stamp_bytes=sizeof stamp;
     if(FAILED(p->active_heap->GetPrivateData(binding_stamp_guid,&stamp_bytes,&stamp))||stamp_bytes!=sizeof stamp||stamp.owner!=p->binding_owner)
         stamp={p->binding_owner,0};
-    p->bind_tables=(stamp.slots&(1u<<slot))==0;
+    // An exact cached image needs only the current scene tables. Never
+    // mark the previous or search tables ready when those passes did not run.
+    const bool reuse=!search && previous_scene;
+    const uint32_t ready=search?stamp.full_slots:reuse?stamp.current_slots:stamp.slots;
+    p->bind_tables=(ready&(1u<<slot))==0;
     if(recording_heap&&p->bind_tables)p->device->CopyDescriptorsSimple(static_cast<UINT>(p->tex.size()),p->cpu(0),p->template_cpu(0),D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     ID3D12DescriptorHeap* heap=p->active_heap;l->SetDescriptorHeaps(1,&heap);
     p->table=permanent+slot*per_slot;
@@ -138,18 +142,45 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
     // group, dispatch rounded up). The scene-change scratch is cleared below,
     // immediately before each divergence pass. Neither needs an initial clear.
     for(unsigned i=0;i<p->tex.size();++i){
+        if(reuse && i==p->previous_hist)continue;
+        // The scene test reads only full-resolution luma and the histograms.
+        if(!search && i!=p->hist && i!=p->previous_hist)continue;
         if(i!=p->luma[0][0]&&i!=p->luma[1][0]&&i!=p->scd&&i!=p->temp)p->clear(l,i);
     }
     p->barrier(l);
-    for(unsigned image=0;image<2;++image){
+    auto* filtered=p->tex[p->previous_hist].r.Get();
+    if(reuse){
+        auto before=transition(filtered,U,D3D12_RESOURCE_STATE_COPY_DEST);
+        l->ResourceBarrier(1,&before);
+        l->CopyResource(filtered,previous_scene);
+        auto after=transition(filtered,D3D12_RESOURCE_STATE_COPY_DEST,U);
+        l->ResourceBarrier(1,&after);
+        // Skip the prior image's four fixed descriptor slots. The saved
+        // value is the filter output for that image, independent of the
+        // earlier scene decision. Reset the cut history as usual below.
+        p->table+=4*desc;
+    }
+    for(unsigned image=reuse?1u:0u;image<2;++image){
         const auto q=p->luma[image];
         p->run(l,Pass::PrepareLuma,{},{{0,q[0]}},0,(p->w+31)/32,(p->h+31)/32,1,image?cur:prev);
-        p->run(l,Pass::LuminancePyramid,{},{{0,q[0]},{1,q[1]},{2,q[2]},{3,q[3]},{4,q[4]},{5,q[5]},{6,q[6]}},0,(p->w+63)/64,(p->h+63)/64);
+        if(search)p->run(l,Pass::LuminancePyramid,{},{{0,q[0]},{1,q[1]},{2,q[2]},{3,q[3]},{4,q[4]},{5,q[5]},{6,q[6]}},0,(p->w+63)/64,(p->h+63)/64);
+        else p->table+=desc; // Keep the same ordinal for every later descriptor template.
         p->run(l,Pass::ScdHistogram,{{0,q[0]}},{{0,p->hist}},0,((p->w/4)/3+31)/32,16,9);
         // Seed previous histogram from the supplied previous image, then compare
         // current against it. Do not retain a cut bit from seeding against zero.
         p->clear(l,p->scd);p->clear(l,p->temp);p->barrier(l);
         p->run(l,Pass::ScdDivergence,{},{{0,p->hist},{1,p->previous_hist},{2,p->temp},{3,p->scd}},0,9,3);
+    }
+    // Save the current filtered histogram only after divergence finishes.
+    // Every recording leaves both image resources in COPY_SOURCE.
+    if(!search && current_scene){
+        D3D12_RESOURCE_BARRIER before[]={transition(filtered,U,D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(current_scene,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)};
+        l->ResourceBarrier(2,before);
+        l->CopyResource(current_scene,filtered);
+        D3D12_RESOURCE_BARRIER after[]={transition(filtered,D3D12_RESOURCE_STATE_COPY_SOURCE,U),
+            transition(current_scene,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)};
+        l->ResourceBarrier(2,after);
     }
     for(int level=search?6:-1;level>=0;--level){
         const unsigned a=static_cast<unsigned>(level)&1u,b=1u-a,n=static_cast<unsigned>(level),scale=8u<<n;
@@ -161,7 +192,12 @@ bool PairFlow::Record(ID3D12GraphicsCommandList* l,ID3D12Resource* cur,ID3D12Res
                 ((p->w+next-1)/next+3)/4,((p->h+next-1)/next+3)/4);
         }
     }
-    if(p->bind_tables){stamp.slots|=1u<<slot;p->active_heap->SetPrivateData(binding_stamp_guid,sizeof stamp,&stamp);}
+    if(p->bind_tables){
+        stamp.current_slots|=1u<<slot;
+        if(!reuse)stamp.slots|=1u<<slot;
+        if(search)stamp.full_slots|=1u<<slot;
+        p->active_heap->SetPrivateData(binding_stamp_guid,sizeof stamp,&stamp);
+    }
     auto a=transition(Grid(),U,S),b=transition(SceneChange(),U,S);l->ResourceBarrier(1,&a);l->ResourceBarrier(1,&b);return true;
 }
 ID3D12Resource* PairFlow::Grid()const{return p->tex.empty()?nullptr:p->tex[p->flow[1][0]].r.Get();}
