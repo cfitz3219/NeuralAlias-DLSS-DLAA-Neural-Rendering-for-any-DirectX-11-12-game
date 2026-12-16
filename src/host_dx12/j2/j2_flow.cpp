@@ -1,5 +1,6 @@
 #include "host_dx12/j2/j2_flow.hpp"
 
+#include "core/fold_shading.hpp"
 #include "core/motion_arbiter_gpu.hpp"
 
 #include "host_dx12/j2/compute_flow.hpp"
@@ -105,12 +106,11 @@ float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * 
 [numthreads(8, 8, 1)]
 void encode(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ew || id.y >= eh) return;
-    // pad2: a level's fold (x | y << 8 | pick x << 16 | pick y << 24). The engine's picture is then the
-    // level's small picture: texel id covers small-picture position qs, whose kept pixel is at
-    // qs * block + pick in the whole picture (block-shaded: the block's pixels share its colour).
+    // Only complete blocks enter the folded colour and depth planes. Raster jitter already
+    // includes the kept pixel's displacement from the block centre. Adding it again would
+    // move the motion image half a display pixel along each blocked axis.
     const uint fx = max(pad2 & 255u, 1u), fy = max((pad2 >> 8) & 255u, 1u);
-    float2 q = (float2(id.xy) + 0.5) * float2((w + fx - 1) / fx, (h + fy - 1) / fy) / float2(ew, eh);
-    if (fx > 1 || fy > 1) q = (q - 0.5) * float2(fx, fy) + float2((pad2 >> 16) & 255u, (pad2 >> 24) & 255u) + 0.5;
+    float2 q = (float2(id.xy) + 0.5) * float2((w / fx) * fx, (h / fy) * fy) / float2(ew, eh);
     float2 uv = (q + float2(jitter_x, jitter_y)) / float2(w, h);
     float3 c = t_color.SampleLevel(s_lin, uv, 0).rgb;
     // pad1 carries the block the picture was shaded in (x | y << 8). A block-shaded picture is
@@ -717,7 +717,11 @@ void show_set(uint32_t i)
 bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char* err, size_t cap)
 {
     // The measured picture: a level's small one when folded, else the whole one.
-    const uint32_t w = (cw + fold.x - 1) / fold.x, h = (ch + fold.y - 1) / fold.y;
+    const uint32_t w = na::fold::Folded(cw, fold.x), h = na::fold::Folded(ch, fold.y);
+    if (!w || !h) {
+        std::snprintf(err, cap, "Motion needs at least one complete shading block.");
+        return false;
+    }
     const na::settings::Settings& st = na::settings::Get();
     uint32_t grid = st.motion_grid.load(), perf = st.motion_perf.load(), ds = st.motion_downscale.load();
     if (grid != 1 && grid != 2 && grid != 4) grid = 4;
@@ -1137,7 +1141,7 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     c.jitter_y = src.jitter_px[1];
     c.pad1 = src.fold.On() ? (1u | (1u << 8)) // the small picture: one kept pixel a block, nothing to average
                            : (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
-    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8) | (uint32_t(src.fold.pick_x) << 16) | (uint32_t(src.fold.pick_y) << 24);
+    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8);
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());

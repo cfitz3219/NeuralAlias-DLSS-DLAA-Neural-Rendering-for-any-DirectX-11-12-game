@@ -1993,7 +1993,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
             na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
                                spaced ? "upscaled-shading" : physical ? "upscaled" : "dlaa", spaced ? uint32_t(level) : physical ? frame.world_level : 0u);
-        const auto sample = native11::DlaaJitterSample(phase, r2, positions);
+        const auto sample = native11::DlaaJitterSample(phase, r2, positions, fsr);
         // The matched depth and material raster can use the full sequence.
         // VARIANT: referee/sample-locked-dropout
         // The Referee's reaction to pixels that drop out on some samples: the meshes the fixed rules

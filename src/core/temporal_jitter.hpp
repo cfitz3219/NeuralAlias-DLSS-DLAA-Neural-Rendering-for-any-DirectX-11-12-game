@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -174,12 +175,22 @@ inline JitterSample temporal_jitter(uint32_t phase, uint32_t period) {
 // Martin Roberts' R2 low-discrepancy sequence (plastic constant), on the same cycle as
 // temporal_jitter (index wraps at period, so every consumer that assumes a repeating
 // pattern keeps working): x = frac(0.5 + n*a1) - 0.5, y = frac(0.5 + n*a2) - 0.5.
+inline constexpr double r2_step_x=0.7548776662466927, r2_step_y=0.5698402909980532;
 inline JitterSample temporal_jitter_r2(uint32_t phase, uint32_t period) {
     if(period<2 || period>4096) throw std::invalid_argument("jitter period must be 2..4096");
-    const double a1=0.7548776662466927, a2=0.5698402909980532;
     const double n=double(phase%period+1);
     const auto frac=[](double v){ return v-double(static_cast<int64_t>(v)); };
-    return {frac(0.5+n*a1)-0.5,frac(0.5+n*a2)-0.5};
+    return {frac(0.5+n*r2_step_x)-0.5,frac(0.5+n*r2_step_y)-0.5};
+}
+// The first 16 R2 samples average (-0.08354, -0.03136) pixels. For DLAA,
+// shift the origin so phases i and 15-i cancel. Wrap Y half a turn from X
+// for better vertical coverage. The R2 steps and the cycle length stay fixed.
+inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool fsr) {
+    if (!r2) return temporal_jitter(phase, period);
+    if (fsr || period != 16) return temporal_jitter_r2(phase, period);
+    const double n = double(phase % period) - 7.5;
+    const auto wrap = [](double v) { return v - std::floor(v + 0.5); };
+    return {wrap(n * r2_step_x), wrap(n * r2_step_y + 0.5)};
 }
 // Explicit convention: row-major storage, column-vector multiplication, D3D viewport.
 // Pixel X points right and pixel Y down. Translate clip X/Y by W so displacement

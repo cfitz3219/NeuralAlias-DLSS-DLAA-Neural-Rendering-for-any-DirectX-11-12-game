@@ -3066,12 +3066,11 @@ bool state_after(ID3D12CommandList* const* lists, UINT last, na_object_id id, ui
 // Runs only while DLAA is producing frames, so the shake is never left
 // unresolved on screen.
 constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the levels: core/fold_shading.hpp JitterCycle
-// The sample for a phase: Halton 2,3 (default) or Martin Roberts' R2 ([j2] jitter_sequence,
-// menu, live). Both jitter routes and the value declared to DLSS come from this one function.
+// R2 (default) or Halton 2,3. Projection, viewport and DLSS use the same sample as DX11.
 neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 {
-    return na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed)
-        ? neural_alias::temporal_jitter_r2(phase, period) : neural_alias::temporal_jitter(phase, period);
+    return neural_alias::scene_jitter(phase, period,
+        na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) != 0, na::dlss::UsingFsr316());
 }
 uint32_t jitter_phases()
 {
