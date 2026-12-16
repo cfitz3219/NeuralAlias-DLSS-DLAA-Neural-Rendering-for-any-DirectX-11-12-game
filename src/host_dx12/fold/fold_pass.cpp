@@ -85,7 +85,7 @@ bool Pass::Init(ID3D12Device* device, uint32_t ring)
     p[0].DescriptorTable.NumDescriptorRanges = 2;
     p[0].DescriptorTable.pDescriptorRanges = r;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants.Num32BitValues = 5;
+    p[1].Constants.Num32BitValues = 6;
     D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
@@ -188,7 +188,7 @@ void Pass::Describe(const dlss::EvalDesc& base, Mode m, uint64_t view_base, uint
 }
 
 void Pass::Dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion,
-                    const Planes& planes, Block blk, Block pick, uint32_t table, bool motion_ready)
+                    const Planes& planes, Block blk, Block pick, uint32_t table, bool motion_ready, bool coarse)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE c = heap_->GetCPUDescriptorHandleForHeapStart();
     c.ptr += static_cast<SIZE_T>(table) * 6 * inc_;
@@ -215,19 +215,19 @@ void Pass::Dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* color, ID3D12R
     l->SetComputeRootSignature(root_.Get());
     l->SetPipelineState(pso_.Get());
     l->SetComputeRootDescriptorTable(0, gh);
-    const uint32_t k[5] = {blk.x, blk.y, pick.x, pick.y, motion_ready ? 1u : 0u};
-    l->SetComputeRoot32BitConstants(1, 5, k, 0);
+    const uint32_t k[6] = {blk.x, blk.y, pick.x, pick.y, motion_ready ? 1u : 0u, coarse ? 1u : 0u};
+    l->SetComputeRoot32BitConstants(1, 6, k, 0);
     l->Dispatch((planes.w + 7) / 8, (planes.h + 7) / 8, 1);
 }
 
 void Pass::Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode m, uint32_t slot, bool warming,
-                  dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready)
+                  dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready, bool coarse)
 {
     const auto blk = BlockFor(m);
     const auto pick = Pick(m);
     auto& p = planes_[static_cast<uint32_t>(m)];
     const uint32_t table = (slot % ring_) * 2 + (warming ? 1u : 0u);
-    Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready);
+    Dispatch(l, base.color, base.depth, base.motion, p, blk, pick, table, motion_ready, coarse);
     D3D12_RESOURCE_BARRIER b[3];
     UINT n = 0;
     for (ID3D12Resource* r : {p.color.Get(), p.depth.Get(), p.motion.Get()})
