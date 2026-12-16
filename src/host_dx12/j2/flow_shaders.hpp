@@ -193,6 +193,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cost = 0;
         bool costed = false;
         bool strong_match = false;
+        bool clear_motion = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -232,6 +233,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // Camera alone, under both jitter conventions: when the colour carries no jitter,
                 // the stabilised pair is shifted by dj and that shift is not object motion.
                 float e_cam = min(image_error(p, raw - r), image_error(p, raw - r + float2(dj_x, dj_y)));
+                // A decal, reflection or transparent surface can move across
+                // unrelated depth. Keep an already accepted, close image
+                // match that clearly beats the camera across the whole patch.
+                clear_motion = e_flow <= 0.02 && 2.0 * e_flow < e_cam;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
@@ -258,7 +263,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // frame_now contains the active diagnostic mask for this pass only.
         if ((frame_now & 2u) && t_expansion[id.xy] == 0.5) InterlockedAdd(gs[7],1u);
         bool restored=false;
-        [branch] if ((frame_now & 4u) && (why==0 || why==5)) {
+        [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
             uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
             if (verdict==1u) { why=5;strong_match=false;InterlockedAdd(gs[10],1u); }
             if (verdict==2u) { why=0;restored=true; }
