@@ -46,6 +46,9 @@ struct ExpandParams {
     // Encoded image pixel q is the raw raster pixel q + this offset. Expand
     // onto the RAW depth grid; neighbours' depth must use the inverse mapping.
     float image_to_raster_px[2] = {};
+    // Separate distant surfaces that share the absolute depth tolerance only
+    // when a closer donor exists. 0.5 marks those valid pixels for diagnostics.
+    bool separate_far_layers = false;
 };
 
 class FlowExpand {

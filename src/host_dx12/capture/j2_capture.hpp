@@ -25,6 +25,8 @@
 
 #include <cstdint>
 
+#include "host_dx12/diag/motion_origin.hpp"
+
 namespace na::capture::j2 {
 
 // Identity of one evaluation, as J2 knew it while recording.
@@ -65,6 +67,7 @@ struct Identity {
     uint32_t tracker_restart = 0, cut_reason = 0;
     uint32_t depth_reversed = 0;
     uint32_t flow_loosen = 0, flow_ran = 0;
+    na::diag::MotionOrigin motion_origin{};
     float raster_jitter_x = 0, raster_jitter_y = 0;
     uint32_t jitter_convention = 0;
     uint8_t referee_jitter_amount = 0;
