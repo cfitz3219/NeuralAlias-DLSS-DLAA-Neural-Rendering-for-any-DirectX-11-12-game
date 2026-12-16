@@ -8,7 +8,12 @@ The JSON report goes to stdout. Missing or conflicting evidence returns 1.
 For controlled comparisons, the game-specific [diagnostics] motion_checks
 mask selects camera depth (1), separate far layers (2) and outline checks (4).
 Default 7 enables all. Use 1 for camera only, 3 for camera plus far layers,
-5 for camera plus outlines, 6 for both local checks and 0 for no checks.
+5 for camera plus outlines, 6 for both local checks and 0 for none of those three.
+motion_repeat=0 separately disables the repeat check on eligible NVIDIA
+grids. repeat_run means the GPU check was recorded. With motion_trace=1,
+repeat_changed counts replaced cells before depth and final acceptance.
+A count of -1 means unavailable. Direct DX12 fusion writes motion_repeat
+events separately and cannot be joined by the shared recording ID.
 Use separate runs of the same build with the same settings and scene. Set
 motion_trace=1 for all retired pairs during a short comparison. Captured
 recordings request their own trace automatically. A late or dropped event
@@ -85,6 +90,9 @@ def trace(meta, events, runtimes, expected_binary=None):
     if any(k not in event for k in keys):
         return dict(row, result="incomplete decision")
     row["decision"] = {k: event[k] for k in keys}
+    for k in ("repeat_run", "repeat_changed"):
+        if k in event:
+            row["decision"][k] = event[k]
     return dict(row, result="matched")
 
 
