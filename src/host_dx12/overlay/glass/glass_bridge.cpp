@@ -485,7 +485,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         bool applied = false;
         if (native11) {
             const auto bound = na::native11::GetSamplerStats();
-            applied = bound.material_binds && bound.bias <= float(in_use) / 100.f + 0.005f;
+            applied = bound.BiasApplied(in_use);
         } else applied = ml.enabled && !ml.preparing && ml.want_bias == ml.live_bias;
         s.lod_word = !s.enabled ? "" : applied ? "Applied" : "Preparing";
     }

@@ -2854,7 +2854,6 @@ bool jshift_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Res
 // same output DLAA uses, so everything after DLSS is unchanged. Each folded mode has its own DLSS
 // view (history); DLAA's view is never released by a mode change.
 constexpr uint64_t kFoldViewId = kViewId + 0x10; // + mode
-using FoldPlanes = na::fold::Planes;
 struct FoldPass {
     na::fold::Pass pass; // the fold's D3D12 work, shared with the native DX11 route (fold/fold_pass.hpp)
     bool vrs_checked = false, vrs_ok = false;
@@ -2879,11 +2878,6 @@ bool fold_init() { const bool ok = g_fold.pass.Init(g.device.Get(), kRing); g_fo
 bool fold_targets(na::fold::Mode m, uint32_t w, uint32_t h, DXGI_FORMAT color_format, uint32_t ow, uint32_t oh, DXGI_FORMAT out_format)
 {
     return g_fold.pass.Targets(m, w, h, color_format, ow, oh, out_format);
-}
-void fold_dispatch(ID3D12GraphicsCommandList* l, const na::dlss::EvalDesc& base, const FoldPlanes& planes,
-                   na::fold::Block blk, na::fold::Block pick, UINT table, bool motion_ready)
-{
-    g_fold.pass.Dispatch(l, base.color, base.depth, base.motion, planes, blk, pick, table, motion_ready);
 }
 void fold_done(ID3D12GraphicsCommandList* l, na::fold::Mode m) { g_fold.pass.Done(l, m); }
 na::fold::Mode fold_frame_mode() { return g_fold.frame_mode; }
@@ -3075,12 +3069,11 @@ bool state_after(ID3D12CommandList* const* lists, UINT last, na_object_id id, ui
 // Runs only while DLAA is producing frames, so the shake is never left
 // unresolved on screen.
 constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the levels: core/fold_shading.hpp JitterCycle
-// The sample for a phase: Halton 2,3 (default) or Martin Roberts' R2 ([j2] jitter_sequence,
-// menu, live). Both jitter routes and the value declared to DLSS come from this one function.
+// R2 (default) or Halton 2,3. Projection, viewport and DLSS use the same sample as DX11.
 neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 {
-    return na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed)
-        ? neural_alias::temporal_jitter_r2(phase, period) : neural_alias::temporal_jitter(phase, period);
+    return neural_alias::scene_jitter(phase, period,
+        na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) != 0, na::dlss::UsingFsr316());
 }
 uint32_t jitter_phases()
 {
@@ -5626,6 +5619,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     const bool folded_flow = folded_ready && folded_last_mode == sampled_mode && folded_last_frame != 0 && folded_last_frame == g.submitted_frame;
     const bool folded_prime = folded_ready && !folded_flow;
+    // Match the already drawn scene during level handover, including the flow input.
+    const uint32_t material_rate = !fsr && g.frame > g_fold.rate_frame ? g_fold.rate_set : 0u;
     {
         static int was_folded_flow = -1;
         if (static_cast<int>(folded_flow) != was_folded_flow) {
@@ -5733,9 +5728,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 const auto fold_blk = na::fold::BlockFor(sampled_mode);
                 const auto fold_pick = na::fold::Pick(sampled_mode);
                 auto& fold_planes = g_fold.pass.PlanesFor(sampled_mode);
-                na::dlss::EvalDesc fold_src{};
-                fold_src.color = g.color_in.Get(); fold_src.depth = g.depth32.Get(); fold_src.motion = g.motion.Get();
-                fold_dispatch(l, fold_src, fold_planes, fold_blk, fold_pick, (g.slot % kRing) * 2 + 1, true);
+                g_fold.pass.Dispatch(l, g.color_in.Get(), g.depth32.Get(), g.motion.Get(), fold_planes, fold_blk, fold_pick,
+                                     (g.slot % kRing) * 2 + 1, true, material_rate == na::fold::ShadingRateFor(sampled_mode));
                 std::vector<D3D12_RESOURCE_BARRIER> fold_bars;
                 fold_bars.push_back(uav_barrier(fold_planes.color.Get())); fold_bars.push_back(uav_barrier(fold_planes.depth.Get()));
                 add(fold_bars, fold_planes.color.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -6200,9 +6194,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::eventlog::Emit("fold", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(g.frame), na::fold::Name(step.show));
         }
+        const bool align_material = step.show != Mode::Off && material_rate == na::fold::ShadingRateFor(step.show);
         if (step.show != Mode::Off) {
             na::dlss::EvalDesc fe{};
-            g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok);
+            g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok, align_material);
             e = fe;
             fold_shown = step.show;
             ++(coarse ? g_fold.coarse_frames : g_fold.fine_frames);
@@ -6216,7 +6211,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                na::fold::Name(asked), static_cast<unsigned long long>(g_fold.pass.hand.switches), static_cast<unsigned long long>(g_fold.pass.hand.refusals));
         if ((asked != Mode::Off || step.show != Mode::Off) && g.frame % 600 == 0)
             na::eventlog::Emit("fold", "asked=%s shown=%s warming=%s good=%u | frames dlaa=%llu quality=%llu performance=%llu warm=%llu warm_failed=%llu drawn_in_blocks=%llu drawn_per_pixel=%llu unable=%llu | "
-                               "coarse rate=%u draws=%llu sets=%llu restores=%llu no_interface=%llu | jitter phases=%u declared=%.4f,%.4f input=%ux%u kept_pixel=last flow_rules=strict motion=%s sampled_pairs=%llu folded_nvidia=%llu",
+                               "coarse rate=%u draws=%llu sets=%llu restores=%llu no_interface=%llu | jitter phases=%u declared=%.4f,%.4f input=%ux%u kept_pixel=last flow_rules=strict motion=%s sampled_pairs=%llu folded_nvidia=%llu material_alignment_eligible=%d",
                                na::fold::Name(asked), na::fold::Name(step.show), na::fold::Name(g_fold.pass.hand.preparing), g_fold.pass.hand.waited,
                                static_cast<unsigned long long>(g_fold.shown_frames[0]), static_cast<unsigned long long>(g_fold.shown_frames[1]),
                                static_cast<unsigned long long>(g_fold.shown_frames[2]), static_cast<unsigned long long>(g_fold.warm_frames),
@@ -6226,7 +6221,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                static_cast<unsigned long long>(cs.restores), static_cast<unsigned long long>(cs.unavailable),
                                jitter_phases(), e.jitter_x, e.jitter_y, e.render_w, e.render_h,
                                folded_flow ? "folded-search" : sampled_mode != Mode::Off ? "sampled" : "whole", static_cast<unsigned long long>(na::j2::compute_flow::GetStats().sampled_pairs),
-                               static_cast<unsigned long long>(g_folded_nvidia_pairs.load(std::memory_order_relaxed)));
+                               static_cast<unsigned long long>(g_folded_nvidia_pairs.load(std::memory_order_relaxed)), align_material);
         g_fold.st.asked.store(static_cast<uint32_t>(asked), std::memory_order_relaxed);
         g_fold.st.shown.store(static_cast<uint32_t>(step.show), std::memory_order_relaxed);
         g_fold.st.warming.store(static_cast<uint32_t>(g_fold.pass.hand.preparing), std::memory_order_relaxed);

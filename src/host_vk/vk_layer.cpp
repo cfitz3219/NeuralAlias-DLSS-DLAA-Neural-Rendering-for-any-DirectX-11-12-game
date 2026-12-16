@@ -3973,7 +3973,7 @@ inline LodState LodNow()
 }
 inline bool BearsSampler(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_SAMPLER || t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; }
 
-// The DX rule on Vulkan's fields: a surface sampler (anisotropic, or linear and tiling) with mip levels.
+// Vulkan retains its existing rule for anisotropic samplers: a surface sampler (anisotropic, or linear and tiling) with mip levels.
 bool SamplerWantsBias(const VkSamplerCreateInfo& ci)
 {
     if (ci.pNext || ci.compareEnable || ci.unnormalizedCoordinates) return false; // conversions, custom borders, shadow maps: left alone
@@ -3981,7 +3981,8 @@ bool SamplerWantsBias(const VkSamplerCreateInfo& ci)
         return m == VK_SAMPLER_ADDRESS_MODE_REPEAT || m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT || m == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
     };
     na::native11::SamplerFacts f;
-    f.filter = ci.anisotropyEnable ? na::native11::sampler_bits::kAnisotropic : ci.minFilter == VK_FILTER_LINEAR ? 0x10u : 0u;
+    if (ci.anisotropyEnable) return ci.maxLod > 0.0f;
+    f.filter = ci.minFilter == VK_FILTER_LINEAR ? 0x10u : 0u;
     f.address_u = tiles(ci.addressModeU) ? 1u : 3u;
     f.address_v = tiles(ci.addressModeV) ? 1u : 3u;
     f.max_lod = ci.maxLod;

@@ -267,10 +267,11 @@ struct Settings {
 };
 
 Settings& Get();
-// LOD bias (texture mip bias), as a TOTAL on the game's material samplers: a sampler the game already
-// biases is only given the difference, and one already at or beyond the total keeps its value.
-// Automatic: each level has its own total, DLAA -1.00, Quality -1.58, Balanced -2.00,
-// Performance -2.25. A number picked in the menu replaces it until the level is changed.
+// Both smaller render targets and block shading use the same per-level totals.
+// NVIDIA DLSS SR guide 3.5 gives log2(render width / output width) - 1 at zero
+// native bias and epsilon. Standard Quality gives -1.58 and Performance -2.00.
+// NeuralAlias deliberately uses -2.25 for Performance and -2.00 for Balanced.
+// A nonzero target replaces the game's sampler bias. Zero keeps the original.
 constexpr int32_t LevelLodBiasX100(uint32_t level) { return level == 1 ? -158 : level == 3 ? -200 : level == 2 ? -225 : -100; }
 inline int32_t LodBiasX100(const Settings& s, uint32_t level)
 {

@@ -2286,30 +2286,7 @@ void copy_sampler_changes(uint64_t dst, uint64_t src, uint32_t count)
         mark_sampler(dest, ds + i, source && !source->changed_samplers.empty() && source->changed_samplers[ss + i]);
 }
 std::atomic<uint64_t> g_biased_samplers{0}, g_biased_static{0};
-template <typename SD>
-bool sampler_wants_bias(const SD& d)
-{
-    // Standard filtering only: comparison (shadow maps) and min/max reductions
-    // (depth pyramids) are data lookups, never biased.
-    if (D3D12_DECODE_FILTER_REDUCTION(d.Filter) != D3D12_FILTER_REDUCTION_TYPE_STANDARD) return false;
-    // Material textures: anisotropic, or linear minification (with linear OR point
-    // mip selection: the bias moves the chosen mip either way). All-point samplers
-    // are data/UI lookups and stay as they are. No mips (MaxLOD 0): nothing to bias.
-    const bool aniso = D3D12_DECODE_IS_ANISOTROPIC_FILTER(d.Filter);
-    const bool linear_min = D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_LINEAR;
-    // Screen-space passes (bloom/blur mip chains, SSAO, depth of field, tonemap
-    // LUTs) sample with CLAMP/BORDER addressing; biasing those makes the whole
-    // image harsh and noisy (Sniper Elite Resistance: every sampler is static).
-    // Surface textures tile (WRAP/MIRROR). So a linear sampler is biased only
-    // when it tiles; anisotropic filtering is a surface-texture choice anyway.
-    const auto tiles = [](D3D12_TEXTURE_ADDRESS_MODE m) {
-        return m == D3D12_TEXTURE_ADDRESS_MODE_WRAP || m == D3D12_TEXTURE_ADDRESS_MODE_MIRROR || m == D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
-    };
-    const bool surface = aniso || (linear_min && (tiles(d.AddressU) || tiles(d.AddressV)));
-    return surface && d.MaxLOD > 0.0f;
-}
-// Anisotropic filtering: one rule for DX11 and DX12, core/anisotropic_auto.hpp.
-// World samplers only: not comparison / min-max, not point, mips, WRAP/MIRROR on U or V.
+// Share both eligibility checks with native DX11, including static samplers.
 template <typename SD>
 na::af::Facts af_facts(const SD& d)
 {
@@ -2322,6 +2299,8 @@ na::af::Facts af_facts(const SD& d)
     f.mip_lod_bias = d.MipLODBias;
     return f;
 }
+template <typename SD>
+bool sampler_wants_bias(const SD& d) { return na::af::WantsMipBias(af_facts(d)); }
 template <typename SD>
 bool sampler_wants_aniso(const SD& d) { return na::af::IsWorld(af_facts(d)); }
 // The anisotropic part of a variant (no counters): `action` (af::Action) on one sampler.
