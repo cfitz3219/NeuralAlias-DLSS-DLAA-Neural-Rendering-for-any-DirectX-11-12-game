@@ -93,6 +93,8 @@ enum class GraphicsApi : unsigned { Unknown, Dx11, Dx12, Dx11On12 };
 bool AutomaticRequested(const wchar_t* ini);
 bool Automatic();
 GraphicsApi SwapchainApi(IDXGISwapChain* chain);
+// Fixed DX11 install: the game made this chain on its own D3D12 queue (a game with a DX11/DX12 choice).
+bool GameChainOnD3D12(IDXGISwapChain* chain);
 void AttachNativePresentation(IDXGISwapChain* chain);
 bool AcceptPresentation(GraphicsApi api);
 
