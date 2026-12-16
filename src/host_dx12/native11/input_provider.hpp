@@ -25,6 +25,8 @@
 #include <optional>
 #include "core/referee_coverage.hpp"
 
+struct ID3D11Texture2D;
+
 namespace na::referee { struct TrialSample; struct PlacementScope; enum class RecoveryTool : uint8_t; }
 
 namespace na::native11 {
@@ -268,6 +270,16 @@ uint64_t ScreenPassesLeftStill();
 // test off and the scene depth bound takes the frame's full sample too (core/temporal_jitter.hpp,
 // StillMeshTakesJitter). The DX11 side of na::observe::SetStillMeshJitter.
 void SetStillMeshJitter(bool asked);
+// VARIANT: dlss/see-through-mask (j2/see_through.hpp), the DX11 side. While wanted, the scene colour is
+// copied once a frame on the immediate context, right before the first draw that blends over it while
+// testing the scene depth without writing it (smoke, fire, glass, water). Draws recorded on deferred
+// contexts are not followed: a frame whose first such draw is one of those has no copy.
+void SetSeeThroughWanted(bool wanted);
+// The copy made in provider frame `frame` (the whole scene colour picture, its first subresource), or
+// null when none was made in it. Valid until the next frame's copy.
+ID3D11Texture2D* SeeThroughBelow(uint64_t frame);
+// One line for the status log.
+int FormatSeeThrough(char* out, size_t capacity);
 // VARIANT: jitter/scene-overlays (core/temporal_jitter.hpp SceneOverlayTakesJitter): on by default; off chooses
 // jitter/depth-tested-only (logged with `why`). The last frame's scene meshes that kept the game's grid.
 void SetSceneOverlayJitter(bool on, const char* why);

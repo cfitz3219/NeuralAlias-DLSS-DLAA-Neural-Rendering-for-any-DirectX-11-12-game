@@ -30,6 +30,7 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
@@ -69,6 +70,9 @@ constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
 struct Slot {
     SharedTexture color, depth, output;
+    // VARIANT: dlss/see-through-mask: the scene before its first see-through draw (copied on the DX11 side), and the mask.
+    SharedTexture below;
+    na::j2::see_through::Targets see;
     // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
     SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
@@ -92,6 +96,7 @@ struct Session {
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
     motion::gpu::Arbiter arbiter;
+    na::j2::see_through::Pass see_pass;
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
     camera::CameraTracker camera;
@@ -1630,6 +1635,44 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_fold_status.w.store(eval.render_w, std::memory_order_relaxed);
         g_fold_status.h.store(eval.render_h, std::memory_order_relaxed);
     }
+    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): where the game painted something see-through over the scene.
+    ID3D11Texture2D* below11 = nullptr;
+    {
+        namespace st = na::j2::see_through;
+        static uint64_t see_masks = 0, see_no_copy = 0, see_last_frame = 0;
+        const char* see_why = nullptr;
+        if (!settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
+        else if (physical || s.companion) see_why = "the picture is not made on this path";
+        else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
+        native11::SetSeeThroughWanted(!see_why);
+        if (!see_why) {
+            const auto& see_cdsc = slot.color.Description();
+            const auto& see_bdsc = slot.below.Description();
+            if (!slot.below.Effects() || see_bdsc.width != see_cdsc.width || see_bdsc.height != see_cdsc.height || see_bdsc.format != see_cdsc.format) {
+                slot.below.Reset();
+                if (FAILED(slot.below.Create(s.native.Get(), s.device.Get(), see_cdsc))) slot.below.Reset();
+            }
+            if (slot.below.Effects() && !slot.see.Fits(slot.color.Effects()) && !st::Make(s.device.Get(), slot.color.Effects(), false, slot.see))
+                slot.see = st::Targets{};
+            if (slot.below.Effects() && slot.see.mask) {
+                // Only a copy see_made in this very frame counts; with none, the mask is all zero and DLSS runs as before.
+                below11 = native11::SeeThroughBelow(frame.frame);
+                Barrier(list, slot.below.Effects(), kCommon, kRead);
+                const bool see_made = st::Mask(s.see_pass, list, slot.see, slot.color.Effects(), cf, cf, index, kSlots, slot.below.Effects(), below11 != nullptr);
+                Barrier(list, slot.below.Effects(), kRead, kCommon);
+                if (see_made) { eval.bias_current_color = slot.see.mask.Get(); ++(below11 ? see_masks : see_no_copy); }
+                else below11 = nullptr;
+            }
+        }
+        if (frame.frame - see_last_frame >= 600) {
+            see_last_frame = frame.frame;
+            char see_provider[160] = "";
+            native11::FormatSeeThrough(see_provider, sizeof see_provider);
+            na::eventlog::Emit("see_through", "api=dx11 state=%s why=\"%s\" masks_given=%llu frames_without_a_copy=%llu %s",
+                               see_why ? "off" : "on", see_why ? see_why : "", static_cast<unsigned long long>(see_masks), static_cast<unsigned long long>(see_no_copy), see_provider);
+        }
+    }
     gpu_mark(kGpuFold);
     // Companion route: this recording ends here with every shared image handed back in the common
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
@@ -1904,6 +1947,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // Do not keep a game backbuffer reference across ResizeBuffers.
     D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
     ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
+    if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
     CopyDepth(s, slot, ctx, depth.Get(), dsub);
     if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
         capture::j2::Discard(capture_token, false);

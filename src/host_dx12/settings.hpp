@@ -122,6 +122,8 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
+    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): 1 on (default), 0 off; [j2] see_through; live (Debug menu).
+    std::atomic<uint32_t> j2_see_through{1};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.

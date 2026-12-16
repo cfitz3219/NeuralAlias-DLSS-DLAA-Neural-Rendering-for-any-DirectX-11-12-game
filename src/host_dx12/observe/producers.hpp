@@ -153,6 +153,14 @@ void SetEntryCallback(EntryCallback cb);
 using BeginSceneBlend = void* (*)(ID3D12GraphicsCommandList*);
 using EndSceneBlend = void (*)(ID3D12GraphicsCommandList*, void*);
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end);
+// VARIANT: dlss/see-through-mask (j2/see_through.hpp). Called on the recording thread, as host work with no
+// observer locks held, right before a draw that blends over the selected scene colour (alone, its first
+// subresource, in a known state outside a render pass) while it tests the selected scene depth without
+// writing it: smoke, fire, glass, water. `pixel_shader` = the draw's pixel shader hash. Returns true
+// when this recording needs no further calls (the picture below was copied, or cannot be). At most one
+// listener; null = none (default).
+using SeeThroughDraw = bool (*)(ID3D12GraphicsCommandList* list, uint64_t pixel_shader);
+void SetSeeThroughListener(SeeThroughDraw listener);
 na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_object_id color);
 // P4-0D consumer anchor: the first actual consumer of `color` after its final write in
 // this recording (learned at submission), and the latest event as seen by a live trigger.

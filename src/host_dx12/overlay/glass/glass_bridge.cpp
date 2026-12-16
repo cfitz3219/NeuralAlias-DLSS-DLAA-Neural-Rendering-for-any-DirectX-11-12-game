@@ -233,7 +233,7 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync, kDbgSeeThrough };
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -266,6 +266,13 @@ void DebugAction(int id)
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
+    case kDbgSeeThrough: { // dlss/see-through-mask, live
+        const uint32_t on = na::settings::Get().j2_see_through.load() ? 0u : 1u;
+        na::settings::Get().j2_see_through.store(on);
+        na::settings::Save();
+        na::eventlog::Emit("glass_menu", "action=see_through value=%u", on);
+        break;
+    }
     case kDbgScreenSync: na::present::SetScreenSync(!na::present::ScreenSync()); break; // our own V-Sync for Frame Gen
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
@@ -305,6 +312,7 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
+        {kDbgSeeThrough, "Smoke, fire and glass mask", na::settings::Get().j2_see_through.load() ? "On" : "Off", false, true},
     };
     {
         // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
@@ -429,7 +437,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
         return item.id == kDbgCaptureDlaa || item.id == kDbgCaptureDlaaLong;
     }), s.debug_capture.end());
     s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
-        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter;
+        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter || item.id == kDbgSeeThrough;
     }), s.debug_diagnose.end());
 }
 
