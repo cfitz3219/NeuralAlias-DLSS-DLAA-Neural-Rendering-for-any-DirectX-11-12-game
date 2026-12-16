@@ -97,6 +97,17 @@ constexpr Spacing JitterSpacing(Mode shown, Mode warming)
     }
     return {b, {b.x - 1, b.y - 1}}; // the kept pixel is the last of each block (Pick)
 }
+// How far a scene viewport that covers its whole target is widened on each side while it carries the sample,
+// in pixels. The sample moves the picture by block * j + KeptPixelCentring with j in [-0.5, 0.5): from half a
+// pixel one way to (block - 0.5) pixels the other. A border smaller than that leaves the target's first column
+// or row without any scene on the frames with the largest offsets (with the half pixel DLAA needs, a 2-pixel
+// block left them undrawn on a quarter of its frames). One number for both axes, so the picture keeps its shape.
+constexpr float kRasterBorderDlaa = 0.5f;
+constexpr float RasterBorder(Spacing s)
+{
+    const uint32_t b = s.block.x > s.block.y ? s.block.x : s.block.y;
+    return static_cast<float>(b ? b : 1) - 0.5f;
+}
 constexpr uint32_t JitterPhases(Spacing s, uint32_t dlaa_phases)
 {
     const uint32_t blocks = s.block.x * s.block.y; // 2 = Quality's blocks, 4 = Performance's

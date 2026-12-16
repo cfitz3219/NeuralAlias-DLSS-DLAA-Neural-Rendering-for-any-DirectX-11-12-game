@@ -90,7 +90,8 @@ std::atomic<bool> g_coarse_ever{false};
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_unavailable{0};
 // What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
 // whether its one full-size viewport was widened (that is part of where the picture landed).
-struct VpjPinned { uint64_t sample = 0, depth = 0; bool expanded = false; };
+struct VpjPinned { uint64_t sample = 0, depth = 0; float border = 0.f; };
+std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (SetSceneViewportJitter)
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
 ResolvedRaster g_vpj_submitted; // protected by the observation registry lock
@@ -287,7 +288,8 @@ struct ListState {
     bool vpj_applied = false;
     uint32_t coarse_rate = 0; // the shading rate we set on this recording (0: the default, nothing to hand back)
     uint64_t vpj_value = 0, vpj_scene = 0, vpj_depth = 0;
-    bool vpj_scene_expanded = false, vpj_scene_mixed = false; // the pinned scene draws' raster shape; mixed = not one shape
+    float vpj_scene_border = 0.f; // the pinned scene draws' raster shape: the border their viewport was widened by (0: none)
+    bool vpj_scene_mixed = false; // not one shape
     DepthWrites de; // this recording's depth-writing draws and clears of the scene depth (bind_m)
     ~ListState() { if (vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release); }
 };
@@ -5798,7 +5800,7 @@ void vpj_viewports_replaced(GL* l, bool reset)
     ls->vpj_applied = false;
     if (reset) {
         if (ls->vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release);
-        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_expanded = ls->vpj_scene_mixed = false;
+        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
     }
 }
 // The shading rate the draw that follows gets. Called under the recording's bind lock; the call to the
@@ -6060,25 +6062,28 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             const float dx = vpj_axis(sample, 16), dy = vpj_axis(sample, 0);
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
-            // Fractional translation can truncate the hardware viewport's
-            // right/bottom coverage, leaving a row or column of clear pixels.
-            // Give a full-depth scene viewport half a pixel on each side.
+            // A translation can truncate the hardware viewport's coverage, leaving a
+            // row or column of clear pixels. Give a full-depth scene viewport a border
+            // on each side as wide as the largest offset the sample can have: half a
+            // pixel for DLAA, more when the sample spans a shading block (with half a
+            // pixel there, the first column and row had no scene on a quarter of the
+            // frames). A recording keeps the border of its first scene draw.
             // The depth attachment and original scissor still clip writes,
             // and the centred expansion keeps the declared jitter unchanged.
             uint32_t width = 0, height = 0, format = 0;
-            bool expanded = false;
+            float border = 0.f;
             if (n == 1 && v[0].TopLeftX == 0.f && v[0].TopLeftY == 0.f &&
                 ls->cur_ds_sub == 0 && resource_dims_locked(sel_depth, &width, &height, &format) &&
                 v[0].Width == static_cast<float>(width) && v[0].Height == static_cast<float>(height)) {
-                v[0].TopLeftX -= .5f;
-                v[0].TopLeftY -= .5f;
-                v[0].Width += 1.f;
-                v[0].Height += 1.f;
-                expanded = true;
+                border = !first_pin && ls->vpj_scene_border > 0.f ? ls->vpj_scene_border : g_vpj_border.load(std::memory_order_relaxed);
+                v[0].TopLeftX -= border;
+                v[0].TopLeftY -= border;
+                v[0].Width += 2.f * border;
+                v[0].Height += 2.f * border;
             }
-            if (!first_pin && ls->vpj_scene_expanded != expanded) ls->vpj_scene_mixed = true;
-            ls->vpj_scene_expanded = expanded;
-            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, expanded}; }
+            if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
+            ls->vpj_scene_border = border;
+            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, border}; }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
                 v[i].TopLeftY += dy;
@@ -10396,8 +10401,9 @@ CoarseShadingStats GetCoarseShadingStats()
     s.unavailable = g_coarse_unavailable.load(std::memory_order_relaxed);
     return s;
 }
-void SetSceneViewportJitter(uint64_t frame, float x, float y)
+void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)
 {
+    if (frame) g_vpj_border.store(border > 0.f ? border : .5f, std::memory_order_relaxed);
     if (!frame) {
         if (g_vpj.exchange(0, std::memory_order_acq_rel)) {
             std::unique_lock<RegistryLock> lock(g_m);
@@ -10596,7 +10602,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
                 if (ls->vpj_scene_mixed) return false;
-                out = {ls->vpj_scene, ls->vpj_scene_expanded, true};
+                out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
         }
@@ -10606,7 +10612,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
     if (!current || g_vpj_pinned.sample != current || g_vpj_pinned.depth != depth) return false;
-    out = {g_vpj_pinned.sample, g_vpj_pinned.expanded, false};
+    out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
     return true;
 }
 uint64_t ListSceneViewportJitter(ID3D12CommandList* list,uint64_t scene_depth)

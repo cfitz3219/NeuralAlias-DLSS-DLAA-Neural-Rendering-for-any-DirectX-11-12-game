@@ -57,7 +57,7 @@ struct CameraFacts {
     bool held = false;             // this frame's camera range could not be read: the previous frame's camera, at most 3 frames
     bool raster_jitter_qualified = false; // this vertex binding and layout support the jitter write
     bool viewport_jitter = false;  // the raster sample is external to the camera matrix
-    bool viewport_expanded = false; // executed scene viewport includes the half-pixel border on each side
+    float viewport_border = 0.f; // executed scene viewport includes this border on each side, in pixels (0: none)
     bool jitter_applied = false;   // the provider wrote this frame's jitter into the scene camera
     float jitter_px[2] = {0, 0};   // the jitter written, in pixels of the scene extent (DLSS convention)
     struct RelativePose {
@@ -81,7 +81,7 @@ struct CameraFacts {
 struct RasterFacts {
     bool qualified = false;  // a sample asked for with SetNextJitter can reach the next frame's scene draws
     bool viewport = false;   // the sample moves the game's viewports: no camera is involved
-    bool expanded = false;   // executed scene viewport includes the half-pixel border on each side
+    float border = 0.f;      // executed scene viewport includes this border on each side, in pixels (0: none)
     bool applied = false;    // this frame's scene draws carried jitter_px (false: the picture is exactly unjittered)
     float jitter_px[2] = {0, 0}; // the sample, in pixels of the scene extent (DLSS convention)
     bool shader_depth_aligned = false; // full grid shared by the depth layer and its material draws
@@ -258,7 +258,9 @@ void Uninstall();
 // only: a frame with no request (missed or failed evaluation) renders with the game's own camera. The provider writes
 // it into the camera bytes the game uploads (the same write the DX12 route makes) and reports it back
 // in CameraFacts so colour, depth, camera and jitter always belong to one scene.
-void SetNextJitter(float x_px, float y_px);
+// border: how far a scene viewport covering its whole target is widened on each side while it carries the
+// sample, the largest offset the sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
+void SetNextJitter(float x_px, float y_px, float border_px = .5f);
 // Variant jitter/screen-pass-on-the-game-grid: a depth-tested pass of two triangles or fewer keeps the game's own
 // viewport (on by default); how many were left so.
 void SetScreenPassStill(bool on);

@@ -29,14 +29,14 @@ public:
     // descriptor writes, allocation, compilation or readback.
     //
     // The corrected depth. jitter = how far the picture was moved, in pixels (+x right, +y down);
-    // expanded = the scene's one full-size viewport was also widened by half a pixel on each side.
+    // border = how far the scene's one full-size viewport was also widened on each side, in pixels (0: not).
     // Changes the list's graphics pipeline state: the caller hands the game's back afterwards.
-    bool RecordRefresh(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, bool expanded,
+    bool RecordRefresh(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, float border,
         D3D12_RESOURCE_STATES game_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, bool all_planes = true) const;
     // The game's depth plane as it is (what the game reads today). Touches no pipeline state.
     bool RecordCopy(ID3D12GraphicsCommandList* list, D3D12_RESOURCE_STATES game_state, bool all_planes) const;
     // The draw alone: game depth's depth plane readable by a pixel shader, twin in DEPTH_WRITE.
-    bool Record(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, bool expanded = false) const;
+    bool Record(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, float border = 0.f) const;
 private:
     Microsoft::WRL::ComPtr<ID3D12Resource> depth_, twin_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;

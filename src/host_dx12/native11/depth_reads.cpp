@@ -134,7 +134,7 @@ bool DepthReadTwin::Prepare(ID3D11Resource* depth)
 }
 
 bool DepthReadTwin::Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth, float jitter_x, float jitter_y,
-                            bool expanded, UINT active_width, UINT active_height)
+                            float border, UINT active_width, UINT active_height)
 {
     if (!context || !depth || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
         !std::isfinite(jitter_x) || !std::isfinite(jitter_y) || std::fabs(jitter_x) > kMaxNudge || std::fabs(jitter_y) > kMaxNudge) {
@@ -163,7 +163,7 @@ bool DepthReadTwin::Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth,
     }
     const na::depth::unjitter::Params defaults;
     const Constants args{jitter_x, jitter_y, static_cast<int>(active_width) - 1, static_cast<int>(active_height) - 1,
-        defaults.curve, defaults.noise, expanded ? 1.f / float(active_width) : 0.f, expanded ? 1.f / float(active_height) : 0.f};
+        defaults.curve, defaults.noise, 2.f * border / float(active_width), 2.f * border / float(active_height)}; // W + 2 border pixels across
     context->UpdateSubresource(constants_.Get(), 0, nullptr, &args, 0, 0);
     context->ExecuteCommandList(draw_.Get(), TRUE);
     reason_ = "current scene depth corrected";

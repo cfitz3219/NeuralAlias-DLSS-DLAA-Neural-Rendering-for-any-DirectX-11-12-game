@@ -419,7 +419,9 @@ uint64_t LiveSelectionVersion();
 // The offset is kept in steps of 1 / kSceneViewportJitterUnits of a pixel (whole range: two pixels
 // each way); a caller that compares what it asked for with what was drawn rounds to that step first.
 constexpr float kSceneViewportJitterUnits = 16384.f;
-void SetSceneViewportJitter(uint64_t frame, float x, float y);
+// border: how far a scene viewport covering its whole target is widened on each side while it is moved, the
+// largest offset this frame's sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
+void SetSceneViewportJitter(uint64_t frame, float x, float y, float border = .5f);
 // Coarse shading of the scene (core/fold_shading.hpp). While rate != 0 (a D3D12_SHADING_RATE), the
 // draws that take the scene's sample (selected scene depth bound and tested) are shaded once per block
 // of pixels; every other draw of the game keeps one shading per pixel. 0 hands the game's own back.

@@ -101,13 +101,13 @@ std::shared_ptr<const DepthUnjitter> DepthUnjitter::Create(ID3D12Device* device,
     if (FAILED(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pass->pso_)))) return fail("pipeline preparation failed");
     return pass;
 }
-bool DepthUnjitter::Record(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, bool expanded) const
+bool DepthUnjitter::Record(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, float border) const
 {
     if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
     const na::depth::unjitter::Params defaults;
     struct Args { float jx, jy; int32_t last_x, last_y; float curve, noise, inverse_width, inverse_height; };
     const Args args{jitter_x, jitter_y, static_cast<int32_t>(size_.width) - 1, static_cast<int32_t>(size_.height) - 1, defaults.curve,
-        defaults.noise, expanded ? 1.f / static_cast<float>(size_.width) : 0.f, expanded ? 1.f / static_cast<float>(size_.height) : 0.f};
+        defaults.noise, 2.f * border / static_cast<float>(size_.width), 2.f * border / static_cast<float>(size_.height)}; // W + 2 border pixels across
     static_assert(sizeof(Args) == 32, "eight 32-bit root constants");
     ID3D12DescriptorHeap* heaps[]{srv_.Get()};
     list->SetDescriptorHeaps(1, heaps);
@@ -131,7 +131,7 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* resource, UINT subresource, D3
     return b;
 }
 }
-bool DepthUnjitter::RecordRefresh(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, bool expanded,
+bool DepthUnjitter::RecordRefresh(ID3D12GraphicsCommandList* list, float jitter_x, float jitter_y, float border,
     D3D12_RESOURCE_STATES game_state, bool all_planes) const
 {
     if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
@@ -142,7 +142,7 @@ bool DepthUnjitter::RecordRefresh(ID3D12GraphicsCommandList* list, float jitter_
         transition(twin_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, kTwinRest, D3D12_RESOURCE_STATE_DEPTH_WRITE),
         transition(depth_.Get(), planes, game_state, game_state | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
     list->ResourceBarrier(lend ? 2 : 1, b);
-    const bool ok = Record(list, jitter_x, jitter_y, expanded);
+    const bool ok = Record(list, jitter_x, jitter_y, border);
     for (auto& x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
     list->ResourceBarrier(lend ? 2 : 1, b);
     return ok;

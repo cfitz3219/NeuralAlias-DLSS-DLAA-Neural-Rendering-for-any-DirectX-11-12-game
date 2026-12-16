@@ -1212,7 +1212,8 @@ struct Host {
     std::unordered_map<uint64_t, std::vector<CopySrc>> copies; // dst buffer -> copies into it (this and last frame)
     std::unordered_map<Id, std::vector<uint8_t>> written;      // camera bytes as we last wrote them (jitter)
     std::unordered_map<Id, std::vector<uint8_t>> unjittered;   // ... and as the game had them
-    bool jitter_written_this_frame = false, inj_expanded = false;
+    bool jitter_written_this_frame = false;
+    float inj_border = 0.f; // the border the scene viewport was widened by on each side, in pixels (0: none)
     uint32_t jitter_phase = 0, since_restart = 0, said_positions = 0;
     bool said_r2 = false;
     uint32_t said_method = 0;
@@ -2971,14 +2972,17 @@ void EmitViewports(CbState& cs, bool smaller, bool jit, uint64_t sample)
             v[i].height *= cs.small_sy;
         }
     }
-    bool expanded = false;
+    float border = 0.f;
     if (jit) {
         float jx = 0, jy = 0;
         UnpackSample(sample, &jx, &jy);
         na::native11::ViewportRect r[CbState::kViewports];
         // A viewport with a negative height (the usual way to turn Vulkan's Y up) covers y+height .. y.
         for (uint32_t i = 0; i < n; ++i) r[i] = {v[i].x, v[i].height < 0.f ? v[i].y + v[i].height : v[i].y, v[i].width, std::fabs(v[i].height)};
-        expanded = na::native11::JitterViewports(r, n, jx, jy, smaller ? cs.small_w : cs.pass_w, smaller ? cs.small_h : cs.pass_h);
+        // Widened by the largest offset the sample can have: half a pixel, or a 2-pixel block's one and a half
+        // (core/fold_shading.hpp RasterBorder), so the first column and row stay drawn.
+        border = na::native11::JitterViewports(r, n, jx, jy, smaller ? cs.small_w : cs.pass_w, smaller ? cs.small_h : cs.pass_h,
+                                               g_fold_pub.load(std::memory_order_relaxed) ? 1.5f : na::fold::kRasterBorderDlaa);
         for (uint32_t i = 0; i < n; ++i) {
             const bool flip = v[i].height < 0.f;
             v[i].x = r[i].x;
@@ -3001,7 +3005,7 @@ void EmitViewports(CbState& cs, bool smaller, bool jit, uint64_t sample)
             RecEvent e;
             e.t = RecEvent::Jitter;
             e.so = sample;
-            e.a = expanded ? 1u : 0u;
+            e.a = static_cast<uint32_t>(border * 2.f + .5f); // in half pixels
             cs.ev.push_back(e);
             g_vpj_applied_frame.store(frame, std::memory_order_release);
         }
@@ -3191,7 +3195,7 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
             UnpackSample(r.so, &jx, &jy);
             h.inj_jx = jx;
             h.inj_jy = jy;
-            h.inj_expanded = r.a != 0;
+            h.inj_border = static_cast<float>(r.a) * .5f;
             if (!h.jitter_written_this_frame) ++h.stats.jitter_writes;
             h.jitter_written_this_frame = true;
             break;
@@ -3215,8 +3219,8 @@ void Replay(Host& h, CbState& cs, Id inherit_rt, Id inherit_depth, int depth_gua
                 h.stats.depth_reversed = cam.reversed;
                 if (h.tracker_reset) h.tracker.Reset();
                 // The camera as the game wrote it, on the raster grid the scene was really drawn on
-                // (a full-picture viewport is widened by half a pixel each side while it is moved; DX: jitter11/expanded-raster).
-                const auto raster_vp = na::native11::RasterViewProjection(cam.vp, h.jitter_written_this_frame && h.inj_expanded, slot.raster_w, slot.raster_h);
+                // (a full-picture viewport is widened by its border each side while it is moved; DX: jitter11/expanded-raster).
+                const auto raster_vp = na::native11::RasterViewProjection(cam.vp, h.jitter_written_this_frame ? h.inj_border : 0.f, slot.raster_w, slot.raster_h);
                 const na::camera::CameraFrame f = h.tracker.Update(raster_vp, h.frame, slot.w, slot.h, nullptr);
                 const bool same = slot.jittered ? h.jitter_written_this_frame && static_cast<float>(h.inj_jx) == static_cast<float>(slot.jx) &&
                                                       static_cast<float>(h.inj_jy) == static_cast<float>(slot.jy)

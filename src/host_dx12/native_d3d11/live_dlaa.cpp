@@ -433,7 +433,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const double jitter[2]{matrix_jitter ? rf.jitter_px[0] : 0, matrix_jitter ? rf.jitter_px[1] : 0};
     camera::CameraFrame result;
     const auto raster = [&](const camera::Matrix& vp) {
-        return native11::RasterViewProjection(vp, rf.viewport && rf.expanded, w, h);
+        return native11::RasterViewProjection(vp, rf.viewport ? rf.border : 0.f, w, h);
     };
     if (c.split_pose) {
         result = s.camera.UpdateCameraRelative(raster(c.split_pose->projection), c.split_pose->origin,
@@ -1383,7 +1383,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool viewport_sample = frame.raster.applied && frame.raster.viewport;
         const float viewport_jitter[2] = {viewport_sample ? frame.raster.jitter_px[0] : 0.f, viewport_sample ? frame.raster.jitter_px[1] : 0.f};
         const auto rm = s.replay.Record(list, s.queue.Get(), shared_depth, ci.width, ci.height, frame.reversed_depth, reset_history,
-                                        viewport_jitter, &learn, rf, viewport_sample && frame.raster.expanded);
+                                        viewport_jitter, &learn, rf, viewport_sample ? frame.raster.border : 0.f);
         if (rm.motion) {
             in.tier1_motion = rm.motion;
             in.tier1_valid = rm.valid;
@@ -2035,8 +2035,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
         s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
                                na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+        // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
         native11::SetNextJitter(s.requested_jitter_x * (float(out_w) / ci.width),
-                                s.requested_jitter_y * (float(out_h) / ci.height));
+                                s.requested_jitter_y * (float(out_h) / ci.height), na::fold::RasterBorder(spacing));
     };
     s.since_restart = reset_history ? 0u : s.since_restart + 1u;
     // Measured: the next frame's sample is asked for here, not at delivery, so one failed DLSS step

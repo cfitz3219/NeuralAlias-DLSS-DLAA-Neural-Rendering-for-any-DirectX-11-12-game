@@ -3374,7 +3374,8 @@ void vpj_advance()
     // Exactly what the draws will carry, so the request and the drawn sample compare equal.
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
-    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y);
+    // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
+    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing));
     ++g.stats.vpj_frames;
 }
 // Only the scene recording's actual draw sample may be declared. A frame-table
@@ -5919,9 +5920,21 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 learn.mode = 2;
                 learn.model = flow_tier.screen_model;
             }
+            // The scene's own raster grid: the viewport its draws went through was widened by a border
+            // (observe/producers.cpp vpj_before_draw; one and a half pixels under a 2-pixel block). Known from
+            // the scene's own recording; unknown (present-time acquisition) leaves the pass on the target's grid.
+            float replay_border = 0.f;
+            if (viewport_sample_known && lists) {
+                uint64_t live_depth = 0, live_color = 0;
+                na::observe::GetLiveSelection(&live_depth, &live_color);
+                na::observe::SceneRaster drawn;
+                for (UINT i = scene + 1; i-- > 0;)
+                    if (lists[i] && na::observe::SceneRasterFor(lists[i], live_depth, drawn) && drawn.own) { replay_border = drawn.border; break; }
+            }
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
                                             hist_reset || in_tier1_fed ||
-                                            depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn);
+                                            depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn,
+                                            replay_border);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;
