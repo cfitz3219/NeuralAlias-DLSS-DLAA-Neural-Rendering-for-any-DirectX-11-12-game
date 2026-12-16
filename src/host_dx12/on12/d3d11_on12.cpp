@@ -562,6 +562,33 @@ GraphicsApi SwapchainApi(IDXGISwapChain* chain)
     return api;
 }
 
+// Games with a DirectX 11 / DirectX 12 choice in their own settings can draw with either. An install made for
+// DX11 (the fixed native DX11 route) then meets a chain the game made on its own D3D12 queue. That chain is not
+// a DX11 chain: the presenter has already given the game its stand-in back buffers, and only the DX12 present
+// path copies them to the screen. Read from the chain itself, never from the install's setting.
+bool GameChainOnD3D12(IDXGISwapChain* chain)
+{
+    if (!chain || Automatic() || NativeProxy(chain)) return false;
+    constexpr GUID kChainOnD3D12{0x5e0c2a71, 0x3b6d, 0x4f1e, {0x8a, 0x27, 0x41, 0xc9, 0x0d, 0x6e, 0x95, 0x13}};
+    unsigned char known = 0;
+    UINT bytes = sizeof(known);
+    if (SUCCEEDED(chain->GetPrivateData(kChainOnD3D12, &bytes, &known)) && bytes == sizeof(known)) return known == 2;
+    ComPtr<ID3D11Device> d11;
+    ComPtr<ID3D12Device> d12;
+    const bool on_d3d12 = FAILED(chain->GetDevice(IID_PPV_ARGS(&d11))) && SUCCEEDED(chain->GetDevice(IID_PPV_ARGS(&d12))) && d12;
+    known = on_d3d12 ? 2 : 1;
+    // A chain's device never changes; the mark expires with the chain, also when a new chain reuses its address.
+    chain->SetPrivateData(kChainOnD3D12, sizeof(known), &known);
+    if (on_d3d12) {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true) && g_log)
+            g_log("graphics API: the game draws with DirectX 12, but NeuralAlias was installed for a DirectX 11 game. "
+                  "Its picture is shown through the DirectX 12 path; DLAA cannot start with this install. "
+                  "Install again with the NeuralAlias installer to get the program that serves both.");
+    }
+    return on_d3d12;
+}
+
 void AttachNativePresentation(IDXGISwapChain* chain)
 {
     // The explicit DX11 route observes device creation early for shader

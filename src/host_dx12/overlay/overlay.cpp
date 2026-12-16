@@ -4592,7 +4592,10 @@ void acknowledge_picture(na::referee::gpu::Presentation receipt, UINT flags, HRE
 na::on12::GraphicsApi presentation_api(IDXGISwapChain* chain)
 {
     if (na::on12::Automatic()) return na::on12::SwapchainApi(chain);
-    return na::on12::NativeRoute() ? na::on12::GraphicsApi::Dx11 : na::on12::GraphicsApi::Unknown;
+    if (!na::on12::NativeRoute()) return na::on12::GraphicsApi::Unknown;
+    // A DX11 install whose game chose DirectX 12 in its own settings: that chain takes the DX12 path, which
+    // shows the stand-in back buffers the game drew into (as DX11 it was presented unwritten: a black screen).
+    return na::on12::GameChainOnD3D12(chain) ? na::on12::GraphicsApi::Unknown : na::on12::GraphicsApi::Dx11;
 }
 
 struct Native11Present {
