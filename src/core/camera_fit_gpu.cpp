@@ -87,7 +87,12 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     J1[k] = -(dc[k].y * clip.w - clip.y * dc[k].w) * iw * iw * 0.5 * height;
                 }
                 const float rr = dot(r, r), c2 = robust * robust;
-                const float w = 1.0 / (1.0 + rr / c2); // Cauchy IRLS weight
+                // The first four steps find the broad consensus. Only tighten the last
+                // two solves when that consensus includes real fractional motion.
+                // Keep the original radius for every validation energy below.
+                const bool refine = photo == 2u && iteration + 2 >= iterations &&
+                                    iteration < iterations && u_fix.Load(28 * 4) != 0u;
+                const float w = 1.0 / (1.0 + rr / (refine ? 0.0625 * 0.0625 : c2));
                 if (finite1(rr)) {
                     uint idx = 0;
                     [unroll] for (uint a = 0; a < 6; ++a)
@@ -95,7 +100,9 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     [unroll] for (uint a2 = 0; a2 < 6; ++a2) v[21 + a2] = w * (J0[a2] * r.x + J1[a2] * r.y);
                     v[27] = 0.5 * c2 * log(1.0 + rr / c2);
                     v[28] = 1.0;
-                    v[29] = rr < 4.0 ? 1.0 : 0.0;
+                    // Reuse the spare count in the existing reduction.
+                    if (photo == 2u && iteration + 3 == iterations)
+                        v[29] = rr < 0.25 * 0.25 && any(abs(f - round(f)) >= 0.375) ? 1.0 : 0.0;
                     // Quantisation-aware energies: v[30] at this theta; v[31] the second camera
                     // hypothesis (meaningful at theta = 0): the colour carries no jitter, so the
                     // stabilised pair is shifted by the jitter delta dj, and that is not motion.
@@ -145,6 +152,9 @@ void solve(uint gi : SV_GroupIndex) {
         u_fix.Store(28 * 4, 0u);
         for (uint z = 30; z < 55; ++z) u_fix.Store(z * 4, 0u);
     }
+    // Word 28 is cleared on entry and overwritten by the final acceptance test.
+    if (photo == 2u && iteration + 3 == iterations)
+        u_fix.Store(28 * 4, n >= 256 && 2 * tot[29] > n ? 1u : 0u);
     if (iteration < iterations) {
         float A[6][6], b[6], sc[6];
         uint idx = 0;
@@ -476,7 +486,7 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     c.iterations = kIterations; c.groups = groups; c.samples = samples;
     if (images) { c.djx = images->jitter_delta_px[0]; c.djy = images->jitter_delta_px[1]; }
     if(images){c.raster_to_image[0]=images->raster_to_image_px[0];c.raster_to_image[1]=images->raster_to_image_px[1];}
-    c.photo = photo ? 1u : 0u;
+    c.photo = photo ? (images->fine_grid ? 2u : 1u) : 0u;
     for (uint32_t it = 0; it <= kIterations; ++it) {
         c.iteration = it;
         l->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);

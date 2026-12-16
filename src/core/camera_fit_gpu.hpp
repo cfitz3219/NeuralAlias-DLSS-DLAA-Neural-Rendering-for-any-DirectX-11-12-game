@@ -66,6 +66,7 @@ struct FitImages {
     // Fit samples and depth use the raster grid. These validation images can
     // use a stabilised grid; image pixel = raster pixel + this offset.
     float raster_to_image_px[2] = {};
+    bool fine_grid = false; // allow a tighter finish only on confirmed subpixel flow
 };
 
 class CameraFit {

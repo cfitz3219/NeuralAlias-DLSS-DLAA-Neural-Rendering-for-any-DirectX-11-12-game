@@ -99,11 +99,19 @@ inline float BlockError(const Picture& current, const Picture& previous, uint32_
 
 // A whole-pixel vector judged fairly: motion is rarely a whole number of pixels, so the vector is
 // tried at itself and at the eight half-pixel places around it, and the best of the nine counts.
-inline float BestOfNine(const Picture& current, const Picture& previous, uint32_t bx, uint32_t by, Vector v)
+inline float BestOfNine(const Picture& current, const Picture& previous, uint32_t bx, uint32_t by, Vector v, Vector* half_offset = nullptr)
 {
     float least = 1e9f;
+    Vector delta{};
     for (int sj = -1; sj <= 1; ++sj)
-        for (int si = -1; si <= 1; ++si) least = (std::min)(least, BlockError(current, previous, bx, by, float(v.x) + 0.5f * float(si), float(v.y) + 0.5f * float(sj)));
+        for (int si = -1; si <= 1; ++si) {
+            const float e = BlockError(current, previous, bx, by, float(v.x) + 0.5f * float(si), float(v.y) + 0.5f * float(sj));
+            if (e < least || (e == least && si*si + sj*sj < delta.x*delta.x + delta.y*delta.y)) {
+                least = e;
+                delta = {si, sj};
+            }
+        }
+    if (half_offset) *half_offset = delta;
     return least;
 }
 
@@ -135,8 +143,11 @@ inline Result Pick(const Vector* grid, uint32_t gw, uint32_t gh)
 }
 
 // One block's decision (cand_apply). `offered`: the block had a candidate to compare.
-inline Vector Decide(const Result& top, Vector own, const Picture& current, const Picture& previous, uint32_t bx, uint32_t by, bool* offered = nullptr)
+inline Vector Decide(const Result& top, Vector own, const Picture& current, const Picture& previous, uint32_t bx, uint32_t by, bool* offered = nullptr, Vector* half_offset = nullptr)
 {
+    // Whole pixels for integer grids. The fine-grid caller can also keep the
+    // offset of an accepted replacement, measured in half pixels on each axis.
+    if (half_offset) *half_offset = {};
     if (offered) *offered = false;
     if (own.x == 0 && own.y == 0) return own;
     const int lo_x = int(bx * kBlock), lo_y = int(by * kBlock);
@@ -156,8 +167,13 @@ inline Vector Decide(const Result& top, Vector own, const Picture& current, cons
     // Exact shortcut: the own vector's best of nine is never above its
     // whole-pixel error, and no error is below zero, so under kGain no candidate can be better by kGain.
     if (BlockError(current, previous, bx, by, float(own.x), float(own.y)) < kGain) return own;
-    const float e_own = BestOfNine(current, previous, bx, by, own), e_best = BestOfNine(current, previous, bx, by, best);
-    return e_best <= kRatio * e_own && e_own - e_best >= kGain ? best : own;
+    Vector delta{};
+    const float e_own = BestOfNine(current, previous, bx, by, own), e_best = BestOfNine(current, previous, bx, by, best, &delta);
+    if (!(e_best <= kRatio * e_own && e_own - e_best >= kGain)) return own;
+    if (half_offset && 2*(lo_x + best.x) + delta.x >= 0 && 2*(lo_y + best.y) + delta.y >= 0 &&
+        2*(hi_x + best.x) + delta.x <= 2*int(current.width) && 2*(hi_y + best.y) + delta.y <= 2*int(current.height))
+        *half_offset = delta;
+    return best;
 }
 
 // The whole pass. `out` may be `grid`.

@@ -613,9 +613,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         }
         engine_cand=c->engine_fixed!=nullptr;
     }
+    // Only compare fractions in consecutive pictures on the same confirmed raster.
+    const bool fine_pair = engine_cand && !t.cut_reset && f.frame == prev.frame + 1 &&
+        f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial &&
+        f.block_x == prev.block_x && f.block_y == prev.block_y &&
+        f.picture_scale_x == prev.picture_scale_x && f.picture_scale_y == prev.picture_scale_y;
+    const unsigned fractions = fine_pair ? settings::Get().motion_fraction.load(std::memory_order_relaxed) : 0u;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
-        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f; // whole pixels per engine step
+        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f;
+        cc.mode=fractions & 1u; // candidate shader: half_steps, independent of HDR
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
         move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);
@@ -642,7 +649,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         slot.candidates=true;
     }
     if(stats.cand_on && !engine_cand){
-        Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
+        Constants cc=cb;cc.mode=0;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u); // the support a vector needs to be offered (flow_candidates.hpp MinimumSupport)
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         move(l,c->grid.Get(),S,U);
         move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->top.Get(),0,c->zero.Get(),0,48);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
@@ -678,6 +685,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
     if(ok && !f.total && camera.fit_basis && c->fit.Ready()){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
+        images.fine_grid=(fractions & 2u)!=0;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         fix=c->fit.Record(l,work,depth,c->raw.Get(),c->expanded.Get(),*camera.fit_basis,camera.jitter_current_px,camera.depth_clear,w,h,&images);
         if (fix) {

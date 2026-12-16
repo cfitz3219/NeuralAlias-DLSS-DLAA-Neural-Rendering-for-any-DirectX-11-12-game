@@ -1619,12 +1619,12 @@ Texture2D<float4> t_prev : register(t6);
 RWTexture2D<uint> u_votes : register(u0);
 RWTexture2D<int2> u_grid  : register(u1);
 Texture2D<int2>   t_whole  : register(t1); // cand_engine_out: the other engine's grid in whole pixels (cand_engine_in's answer)
-Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: the same after cand_apply
+Texture2D<int2>   t_chosen : register(t2); // cand_engine_out: in half pixels if half_steps is set
 RWByteAddressBuffer u_top : register(u2);
 SamplerState s_lin : register(s0);
 cbuffer C : register(b0) {
     uint w, h, ew, eh;
-    uint mode, block, has_cost, cost_max;
+    uint half_steps, block, has_cost, cost_max;
     uint cnt_off, gw, gh; float image_ratio;
     float snap_px, image_margin, image_abs, texture_min;
     uint have_hist, agree_min; float dj_x, dj_y;
@@ -1655,7 +1655,9 @@ void cand_engine_out(uint3 id : SV_DispatchThreadID) {
     int2 v = t_grid.Load(int3(id.xy, 0));
     if (id.x < gw && id.y < gh) {
         int2 whole = t_whole.Load(int3(id.xy, 0)), chosen = t_chosen.Load(int3(id.xy, 0));
-        if (any(chosen != whole)) v = int2(round(float2(chosen) / max(snap_px, 1e-6)));
+        // Compare in the temporary grid's units. Never quantize an unchanged engine vector.
+        int units = half_steps != 0 ? 2 : 1;
+        if (any(chosen != whole * units)) v = int2(round(float2(chosen) / (units * max(snap_px, 1e-6))));
     }
     u_grid[id.xy] = v;
 }
@@ -1767,18 +1769,34 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
     }
     GroupMemoryBarrierWithGroupSync();
     if (lane == 0 && in_grid) {
-        int2 chosen = own;
+        int units = half_steps != 0 ? 2 : 1;
+        int2 chosen = units * own;
         if (picked >= 0) u_top.InterlockedAdd(36, 1u); // the block had a candidate to compare
         if (step2) {
             // each vector at its best of the nine half-pixel places
             float e_own = 1e9, e_best = 1e9;
+            uint winner = 4u, priority = 0u;
             [loop] for (uint s2 = 0; s2 < 9; ++s2) {
                 float a = 0, o = 0;
                 [loop] for (uint i2 = 0; i2 < 64; ++i2) { o += gc_err[s2 * 64 + i2]; a += gc_err[(9 + s2) * 64 + i2]; }
                 e_own = min(e_own, o / max(pixels, 1.0));
-                e_best = min(e_best, a / max(pixels, 1.0));
+                float e = a / max(pixels, 1.0);
+                // On equal scores prefer centre, then an axis, then a corner.
+                // A stripe with no detail along its length must not drift sideways.
+                uint rank = s2 == 4u ? 2u : (s2 & 1u);
+                if (e < e_best || (e == e_best && rank > priority)) {
+                    e_best = e; winner = s2; priority = rank;
+                }
             }
-            if (e_best <= kRatio * e_own && e_own - e_best >= kGain) { chosen = best; u_top.InterlockedAdd(32, 1u); }
+            if (e_best <= kRatio * e_own && e_own - e_best >= kGain) {
+                // Preserve the winning offset of the existing nine tests on a fine grid.
+                // A clamped edge sample must not pull the block outside the picture.
+                chosen = units * best;
+                int2 delta = int2(winner % 3u, winner / 3u) - 1;
+                if (half_steps && all(2 * lo + chosen + delta >= 0) && all(2 * hi + chosen + delta <= 2 * int2(w, h)))
+                    chosen += delta;
+                u_top.InterlockedAdd(32, 1u);
+            }
         }
         u_grid[b] = chosen;
     }
