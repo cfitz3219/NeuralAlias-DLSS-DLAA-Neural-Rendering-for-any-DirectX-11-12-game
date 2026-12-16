@@ -162,8 +162,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
         }
         // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
         // number. Without it, the old [j2] preset key: its "L" was the old default (every save
-        // wrote it), so it becomes Automatic (L for DLAA/Quality, M for Balanced/Performance,
-        // The tester 2026-11-04); any other old choice is kept.
+        // wrote it), so it becomes Automatic. Keep all other legacy choices.
         wchar_t pz[16] = {};
         GetPrivateProfileStringW(L"j2", L"preset_v2", L"", pz, 16, ini);
         const bool v2 = pz[0] != 0;
