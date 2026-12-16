@@ -486,9 +486,11 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     c.iterations = kIterations; c.groups = groups; c.samples = samples;
     if (images) { c.djx = images->jitter_delta_px[0]; c.djy = images->jitter_delta_px[1]; }
     if(images){c.raster_to_image[0]=images->raster_to_image_px[0];c.raster_to_image[1]=images->raster_to_image_px[1];}
-    c.photo = photo ? (images->fine_grid ? 2u : 1u) : 0u;
+    c.photo = photo ? 1u : 0u;
     for (uint32_t it = 0; it <= kIterations; ++it) {
         c.iteration = it;
+        // Enter fine mode for the support count and the last two solves.
+        if (it + 3 == kIterations && photo && images->fine_grid) c.photo = 2u;
         l->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);
         l->SetPipelineState(pso_accum_.Get());
         l->Dispatch(groups, 1, 1);
