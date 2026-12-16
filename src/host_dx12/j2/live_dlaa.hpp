@@ -23,6 +23,7 @@
 // waits; a busy ring slot skips. Jitter injection (J1) is a separate step:
 // without it DLSS gets jitter 0 (temporally stable, not super-sampled).
 #pragma once
+#include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include <d3d12.h>
 #include <cstdint>
@@ -111,16 +112,27 @@ inline float SmallMipBias(float dlaa_total, float scale)
     if (!(scale > 0.f && scale < 1.f)) return dlaa_total;
     return scale >= 0.62f ? -1.5849625f : (scale >= 0.54f ? -2.0f : -2.25f);
 }
-// DLSS preset setting "Automatic": L for DLAA and Quality, M for Balanced and
-// Performance. Any other setting value is an explicit NGX preset (J 10, K 11, L 12, M 13, 0 =
-// NVIDIA's default) used in every mode.
+// Both APIs use the level delivered to DLSS. Folded Quality and Performance
+// have the same width, so a width threshold cannot distinguish them.
 constexpr uint32_t kPresetAuto = 255;
-inline uint32_t PresetFor(uint32_t setting, uint32_t render_w, uint32_t out_w)
+constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality)
 {
-    if (setting != kPresetAuto) return setting;
-    const bool below_quality = render_w && out_w && double(render_w) / double(out_w) < 0.62;
-    return below_quality ? 13u : 12u;
+    if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default.
+    return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
+           quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
 }
+// The game's reduced-resolution world has an explicit level on both APIs.
+constexpr dlss::Quality WorldQuality(uint32_t level)
+{
+    return level == 0 ? dlss::Quality::DLAA : level == 1 ? dlss::Quality::MaxQuality :
+           level == 2 ? dlss::Quality::MaxPerformance : dlss::Quality::Balanced;
+}
+static_assert(PresetFor(kPresetAuto, WorldQuality(0)) == 11u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 11u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 13u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(3)) == 13u);
+static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
+static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
 // Exact original batch, before application fences: reuse the normal upscale

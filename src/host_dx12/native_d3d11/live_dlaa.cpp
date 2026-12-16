@@ -742,15 +742,17 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     using Tool = referee::RecoveryTool;
     const uint32_t preset = settings::Get().j2_preset.load();
+    const auto base_quality = j2::WorldQuality(frame.world_level);
     const bool jitter_requested = j2::Jitter();
     const neural_alias::JitterDiagnostic debug_jitter{settings::Get().j2_debug_jitter.load(std::memory_order_relaxed)};
-    const auto configuration = [&] {
-        return referee::EvaluationConfiguration(preset == 255 ? 12u : preset, cf, df, hdr, frame.reversed_depth,
+    const auto configuration = [&](uint32_t effective_preset) {
+        return referee::EvaluationConfiguration(effective_preset, cf, df, hdr, frame.reversed_depth,
             camera_setting, measured, jitter_requested, j2::flow::Enabled(), debug_jitter.value);
     };
     // Settings changes take precedence even between GPU observations.
+    const auto shown_quality = frame.world_level ? base_quality : fold::ShownQuality(base_quality, s.fold.hand.shown);
     const Tool tool = frame.recovery_tool != Tool::None && settings::Get().referee_enabled.load() &&
-        frame.recovery_configuration == configuration() ? frame.recovery_tool : Tool::None;
+        frame.recovery_configuration == configuration(j2::PresetFor(preset, shown_quality)) ? frame.recovery_tool : Tool::None;
     uint8_t recorded_tools = 0, applied_tool = 0;
     const auto recorded = [&](Tool alternative) {
         recorded_tools |= referee::Bit(alternative);
@@ -812,9 +814,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         return Skip(kGettingReady);
     const uint32_t level = settings::Get().j2_fold_mode.load(std::memory_order_relaxed);
     const bool physical = frame.world_level != 0;
-    const auto quality = [](uint32_t mode) {
-        return mode == 1 ? dlss::Quality::MaxQuality : mode == 2 ? dlss::Quality::MaxPerformance : dlss::Quality::Balanced;
-    };
     ID3D11Resource* destination = cr;
     UINT out_w = ci.width, out_h = ci.height;
     if (physical) {
@@ -836,7 +835,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     } else if (!s.companion && level && level <= 3 && frame.screen_proof && frame.scaled_reader.target) {
         if (s.optimal_level != level || s.optimal_w != cw || s.optimal_h != ch) {
             s.optimal = {};
-            if (dlss::QueryOptimal(cw, ch, quality(level), &s.optimal)) {
+            if (dlss::QueryOptimal(cw, ch, j2::WorldQuality(level), &s.optimal)) {
                 s.optimal_level = level; s.optimal_w = cw; s.optimal_h = ch;
             }
         }
@@ -1454,7 +1453,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     eval.output = slot.output.Effects();
     eval.render_w = ci.width; eval.out_w = out_w;
     eval.render_h = ci.height; eval.out_h = out_h;
-    eval.quality = physical ? quality(frame.world_level) : dlss::Quality::DLAA;
+    eval.quality = base_quality;
     eval.hdr = eval.auto_exposure = hdr;
     eval.depth_inverted = frame.reversed_depth;
     if (fsr && cam.valid) fsr316::SetPerspective(eval, cam.view_proj_current_row);
@@ -1462,7 +1461,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     eval.jitter_x = declared.x;
     eval.jitter_y = declared.y;
     eval.reset = reset_history;
-    eval.preset = preset == 255 ? 12 : preset;
+    eval.preset = j2::PresetFor(preset, eval.quality);
     eval.view_id = physical ? kNativeView + 0x100 + frame.world_level : kNativeView;
     eval.ordered_feature_group = kNativeView; // the folded levels' features are created in the safe order (dlss_backend)
     // DLSS Quality / Performance (the fold, fold/fold_pass.hpp, the same as on the DX12 route). The level
@@ -1777,7 +1776,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             {referee::shadow::Path::Native11, static_cast<uint64_t>(frame.boundary)},
             frame.color.incarnation, frame.depth.incarnation, frame.scene_stream, csub, 0, 0, frame.screen_proof};
         identity.trial_ticket = frame.trial_ticket;
-        identity.trial_configuration = configuration();
+        identity.trial_configuration = configuration(eval.preset);
         identity.recovery_region = frame.recovery_region;
         identity.recovery_floor = frame.recovery_floor;
         capture_token = capture::j2::RecordReferee(list, planes, id, eval.render_w, eval.render_h, eval.out_w, eval.out_h, identity);

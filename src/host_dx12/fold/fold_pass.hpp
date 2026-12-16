@@ -17,6 +17,12 @@
 
 namespace na::fold {
 
+constexpr dlss::Quality ShownQuality(dlss::Quality base, Mode shown)
+{
+    return shown == Mode::Off ? base : shown == Mode::Performance
+        ? dlss::Quality::MaxPerformance : dlss::Quality::MaxQuality;
+}
+
 struct Planes {
     Microsoft::WRL::ComPtr<ID3D12Resource> color, depth, motion;
     uint32_t w = 0, h = 0;

@@ -2885,12 +2885,6 @@ void fold_dispatch(ID3D12GraphicsCommandList* l, const na::dlss::EvalDesc& base,
 {
     g_fold.pass.Dispatch(l, base.color, base.depth, base.motion, planes, blk, pick, table, motion_ready);
 }
-// motion_ready: this mode's motion plane already holds this frame's kept vectors (sampled motion).
-void fold_record(ID3D12GraphicsCommandList* l, const na::dlss::EvalDesc& base, na::fold::Mode m, UINT slot, bool warming,
-                 na::dlss::EvalDesc* out, bool motion_ready = false)
-{
-    g_fold.pass.Record(l, base, m, slot, warming, out, kFoldViewId, na::settings::Get().j2_preset.load(), motion_ready);
-}
 void fold_done(ID3D12GraphicsCommandList* l, na::fold::Mode m) { g_fold.pass.Done(l, m); }
 na::fold::Mode fold_frame_mode() { return g_fold.frame_mode; }
 void fold_why(const char* text) { g_fold.st.Why("fold", text); }
@@ -5370,8 +5364,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         pending.recovery_scene.generation = g.router.Current().history_generation;
         pending.recovery_scene.selection = pending.selection_version;
     }
-    const auto current_configuration = [&] {
-        return referee::EvaluationConfiguration(PresetFor(settings::Get().j2_preset.load(), rw, ow), cf, dd.Format,
+    const auto preset_setting = settings::Get().j2_preset.load();
+    const auto base_quality = phys && phys->world_level ? WorldQuality(phys->world_level)
+                                                      : na::dlss::QualityForScale(rw, rh, ow, oh);
+    const auto current_configuration = [&](uint32_t effective_preset) {
+        return referee::EvaluationConfiguration(effective_preset, cf, dd.Format,
             is_float_color(cf), reversed, camera_use, measured, g.jitter_on, flow::Enabled(), debug_jitter.value);
     };
     const bool same_recovery = recover && g.recovery.Matches(pending.recovery_scene);
@@ -5380,7 +5377,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                                    pending.selection_version, g.placement_lighting});
     Tool tool = same_recovery && !hist_reset && (!g.placement_trial.OwnsComparison() || recovering_kept)
         ? g.recovery.ToolInUse() : Tool::None;
-    if (tool != Tool::None && g.recovery.Configuration() != current_configuration()) tool = Tool::None;
+    const auto shown_quality = phys && phys->world_level ? base_quality : fold::ShownQuality(base_quality, g_fold.pass.hand.shown);
+    if (tool != Tool::None && g.recovery.Configuration() != current_configuration(PresetFor(preset_setting, shown_quality)))
+        tool = Tool::None;
     const auto recorded = [&](Tool option) {
         pending.recovery_tools |= referee::Bit(option);
         if (option == tool) pending.recovery_applied |= referee::Bit(option);
@@ -6058,12 +6057,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     e.render_h = e.max_render_h = rh;
     e.out_w = ow;
     e.out_h = oh;
-    e.quality = na::dlss::QualityForScale(rw, rh, ow, oh); // DLAA when equal
-    e.preset = na::j2::PresetFor(na::settings::Get().j2_preset.load(), rw, ow); // Automatic: L for DLAA/Quality, M for Balanced/Performance
+    e.quality = base_quality;
+    e.preset = PresetFor(preset_setting, e.quality);
     e.view_id = kViewId;
     if (phys && phys->world_level) {
         const auto level = phys->world_level;
-        e.quality = level == 1 ? na::dlss::Quality::MaxQuality : level == 2 ? na::dlss::Quality::MaxPerformance : na::dlss::Quality::Balanced;
         e.view_id = kViewId + 0x100 + level;
     }
     const auto declared = debug_jitter.Declared(static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y));
@@ -6159,7 +6157,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if (others) {
                 na::dlss::EvalDesc want{};
                 if (target == Mode::Off) want = e;
-                else na::fold::Pass::Describe(e, target, kFoldViewId, na::settings::Get().j2_preset.load(), &want);
+                else na::fold::Pass::Describe(e, target, kFoldViewId, preset_setting, &want);
                 auto st = na::dlss::PreparedState(want);
                 if (st == na::dlss::Prepared::Making) {
                     st = na::dlss::WaitPrepared(want, &g_fold.prepare_wait_ms);
@@ -6204,7 +6202,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         }
         if (step.show != Mode::Off) {
             na::dlss::EvalDesc fe{};
-            fold_record(l, e, step.show, g.slot, false, &fe, sampled_ok);
+            g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok);
             e = fe;
             fold_shown = step.show;
             ++(coarse ? g_fold.coarse_frames : g_fold.fine_frames);
@@ -6250,8 +6248,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             warmed_w = e.out_w;
             warmed_h = e.out_h;
             na::dlss::EvalDesc q{}, p{};
-            na::fold::Pass::Describe(e, na::fold::Mode::Quality, kFoldViewId, na::settings::Get().j2_preset.load(), &q);
-            na::fold::Pass::Describe(e, na::fold::Mode::Performance, kFoldViewId, na::settings::Get().j2_preset.load(), &p);
+            na::fold::Pass::Describe(e, na::fold::Mode::Quality, kFoldViewId, preset_setting, &q);
+            na::fold::Pass::Describe(e, na::fold::Mode::Performance, kFoldViewId, preset_setting, &p);
             na::dlss::WarmLevels(q, p);
         }
     }
@@ -6364,7 +6362,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const auto logical_color = pending.referee_logical_color ? pending.referee_logical_color : color_id;
         na::referee::shadow::Context context{
             {inl ? Path::Inline : Path::Between, pending.referee_boundary}, logical_color, depth_id, route.history_generation, csub};
-        context.trial_configuration = current_configuration();
+        context.trial_configuration = current_configuration(e.preset);
         if (recover && !recovering_kept && g.placement_trial.Matches({logical_color, depth_id, route.history_generation,
                                                                     pending.selection_version, g.placement_lighting})) {
             if (g.placement_trial.UsesCandidate() == pending.referee_handoff)
@@ -9205,6 +9203,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_layer = layer_frame && !layer.picture && (!layer.unblend || (layer.compose && unblended)) && hud_init() && small_sharp_target(ow, oh, of);
     if (layer_frame && !layer.picture && !hud_layer) small_note("Render-small: the native HUD could not be laid on (no composite pass); HUD missing this frame.");
     bool draw_picture=probe_replay; // native/check discovery replay, without a second DLSS evaluation
+    const auto small_quality = na::dlss::QualityForScale(rw, rh, ow, oh);
+    const auto small_preset = PresetFor(na::settings::Get().j2_preset.load(), small_quality);
     bool hud_mask = false; // mask holds this frame's HUD and is applied
     bool hud_ran = false;  // the fallback passes ran (mask in NON_PIXEL_SHADER_RESOURCE until the end)
     const DXGI_FORMAT ff = typed(frame->GetDesc().Format);
@@ -9326,8 +9326,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.render_h = e.max_render_h = rh;
         e.out_w = ow;
         e.out_h = oh;
-        e.quality = na::dlss::QualityForScale(rw, rh, ow, oh);
-        e.preset = na::j2::PresetFor(na::settings::Get().j2_preset.load(), rw, ow);
+        e.quality = small_quality;
+        e.preset = small_preset;
         e.view_id = kSmallViewId;
         e.jitter_x = declared.x;
         e.jitter_y = declared.y;
@@ -9530,7 +9530,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         ci.jitter_convention = static_cast<uint32_t>(g_small.final_jitter.Get());
         ci.jitter_epoch = g_small.final_jitter.Epoch();
         ci.reset = evaluation_reset ? 1u : 0u;
-        ci.preset = na::j2::PresetFor(na::settings::Get().j2_preset.load(), rw, ow);
+        ci.preset = small_preset;
         ci.sharpness = na::settings::Get().j2_sharpness.load(std::memory_order_relaxed);
         // 2026-11-04: this evaluation's output IS the presented picture (no overlay pairing),
         // plus the camera the motion shader used and the planes behind each motion vector.
