@@ -30,6 +30,7 @@
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/j2_flow.hpp"
@@ -69,6 +70,9 @@ constexpr auto kCommon = D3D12_RESOURCE_STATE_COMMON;
 
 struct Slot {
     SharedTexture color, depth, output;
+    // VARIANT: dlss/see-through-mask: the scene before its first see-through draw (copied on the DX11 side), and the mask.
+    SharedTexture below;
+    na::j2::see_through::Targets see;
     // The sharpened picture of an upscaled frame (the world drawn small): full size, where `color` is the small one.
     SharedTexture sharp;
     ComPtr<ID3D12Resource> motion, provenance;
@@ -92,6 +96,7 @@ struct Session {
     ComPtr<ID3D12CommandQueue> queue;
     SharedFences fences;
     motion::gpu::Arbiter arbiter;
+    na::j2::see_through::Pass see_pass;
     ComPtr<ID3D11ComputeShader> convert_depth;
     std::unique_ptr<Slot> slots[kSlots];
     camera::CameraTracker camera;
@@ -433,7 +438,7 @@ camera::CameraFrame Pose(Session& s, const native11::SceneFrame& frame, UINT w, 
     const double jitter[2]{matrix_jitter ? rf.jitter_px[0] : 0, matrix_jitter ? rf.jitter_px[1] : 0};
     camera::CameraFrame result;
     const auto raster = [&](const camera::Matrix& vp) {
-        return native11::RasterViewProjection(vp, rf.viewport && rf.expanded, w, h);
+        return native11::RasterViewProjection(vp, rf.viewport ? rf.border : 0.f, w, h);
     };
     if (c.split_pose) {
         result = s.camera.UpdateCameraRelative(raster(c.split_pose->projection), c.split_pose->origin,
@@ -1383,7 +1388,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool viewport_sample = frame.raster.applied && frame.raster.viewport;
         const float viewport_jitter[2] = {viewport_sample ? frame.raster.jitter_px[0] : 0.f, viewport_sample ? frame.raster.jitter_px[1] : 0.f};
         const auto rm = s.replay.Record(list, s.queue.Get(), shared_depth, ci.width, ci.height, frame.reversed_depth, reset_history,
-                                        viewport_jitter, &learn, rf, viewport_sample && frame.raster.expanded);
+                                        viewport_jitter, &learn, rf, viewport_sample ? frame.raster.border : 0.f);
         if (rm.motion) {
             in.tier1_motion = rm.motion;
             in.tier1_valid = rm.valid;
@@ -1630,6 +1635,44 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_fold_status.w.store(eval.render_w, std::memory_order_relaxed);
         g_fold_status.h.store(eval.render_h, std::memory_order_relaxed);
     }
+    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): where the game painted something see-through over the scene.
+    ID3D11Texture2D* below11 = nullptr;
+    {
+        namespace st = na::j2::see_through;
+        static uint64_t see_masks = 0, see_no_copy = 0, see_last_frame = 0;
+        const char* see_why = nullptr;
+        if (!settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
+        else if (physical || s.companion) see_why = "the picture is not made on this path";
+        else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
+        native11::SetSeeThroughWanted(!see_why);
+        if (!see_why) {
+            const auto& see_cdsc = slot.color.Description();
+            const auto& see_bdsc = slot.below.Description();
+            if (!slot.below.Effects() || see_bdsc.width != see_cdsc.width || see_bdsc.height != see_cdsc.height || see_bdsc.format != see_cdsc.format) {
+                slot.below.Reset();
+                if (FAILED(slot.below.Create(s.native.Get(), s.device.Get(), see_cdsc))) slot.below.Reset();
+            }
+            if (slot.below.Effects() && !slot.see.Fits(slot.color.Effects()) && !st::Make(s.device.Get(), slot.color.Effects(), false, slot.see))
+                slot.see = st::Targets{};
+            if (slot.below.Effects() && slot.see.mask) {
+                // Only a copy see_made in this very frame counts; with none, the mask is all zero and DLSS runs as before.
+                below11 = native11::SeeThroughBelow(frame.frame);
+                Barrier(list, slot.below.Effects(), kCommon, kRead);
+                const bool see_made = st::Mask(s.see_pass, list, slot.see, slot.color.Effects(), cf, cf, index, kSlots, slot.below.Effects(), below11 != nullptr);
+                Barrier(list, slot.below.Effects(), kRead, kCommon);
+                if (see_made) { eval.bias_current_color = slot.see.mask.Get(); ++(below11 ? see_masks : see_no_copy); }
+                else below11 = nullptr;
+            }
+        }
+        if (frame.frame - see_last_frame >= 600) {
+            see_last_frame = frame.frame;
+            char see_provider[160] = "";
+            native11::FormatSeeThrough(see_provider, sizeof see_provider);
+            na::eventlog::Emit("see_through", "api=dx11 state=%s why=\"%s\" masks_given=%llu frames_without_a_copy=%llu %s",
+                               see_why ? "off" : "on", see_why ? see_why : "", static_cast<unsigned long long>(see_masks), static_cast<unsigned long long>(see_no_copy), see_provider);
+        }
+    }
     gpu_mark(kGpuFold);
     // Companion route: this recording ends here with every shared image handed back in the common
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
@@ -1842,6 +1885,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         id.cut_reason = measured ? 0u : static_cast<uint32_t>(cam.cut_reason);
         id.flow_ran = in.tier3_valid_flag || in.tier1_valid_flag || in.estimated_valid_flag;
         id.flow_loosen = settings::kObjectFlowLoosen;
+        id.motion_origin = flow.origin;
         id.flow_jitter_x = flow.frame.jitter[0];
         id.flow_jitter_y = flow.frame.jitter[1];
         id.flow_jitter_convention = flow.colour_convention;
@@ -1904,6 +1948,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // Do not keep a game backbuffer reference across ResizeBuffers.
     D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
     ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
+    if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
     CopyDepth(s, slot, ctx, depth.Get(), dsub);
     if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
         capture::j2::Discard(capture_token, false);
@@ -2035,8 +2080,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
         s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
                                na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+        // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
         native11::SetNextJitter(s.requested_jitter_x * (float(out_w) / ci.width),
-                                s.requested_jitter_y * (float(out_h) / ci.height));
+                                s.requested_jitter_y * (float(out_h) / ci.height), na::fold::RasterBorder(spacing));
     };
     s.since_restart = reset_history ? 0u : s.since_restart + 1u;
     // Measured: the next frame's sample is asked for here, not at delivery, so one failed DLSS step

@@ -30,6 +30,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/overlay/screen_sync.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
@@ -168,7 +169,8 @@ struct DepthReads {
     uint32_t frame = 0;
     uint64_t sample = 0;
     UINT width = 0, height = 0;
-    bool cleared = false, seen = false, mixed = false, dirty = true, deferred = false, expanded = false;
+    bool cleared = false, seen = false, mixed = false, dirty = true, deferred = false;
+    float border = 0.f; // the widening of the viewport the depth was drawn through (0: none)
     // Qualify recovery for each clearing/lighting role independently. A late
     // unsafe read must not make a stable earlier reader change texture.
     struct Reader {
@@ -192,17 +194,18 @@ struct DepthReads {
         resource = depth;
         sample = 0;
         width = height = 0;
-        cleared = seen = mixed = deferred = expanded = false;
+        cleared = seen = mixed = deferred = false;
+        border = 0.f;
         dirty = true;
     }
-    void Write(uint64_t raster_sample, bool expanded_viewport, UINT w, UINT h)
+    void Write(uint64_t raster_sample, float viewport_border, UINT w, UINT h)
     {
         if (!raster_sample || !w || !h ||
-            (seen && (sample != raster_sample || expanded != expanded_viewport || width != w || height != h))) mixed = true;
+            (seen && (sample != raster_sample || border != viewport_border || width != w || height != h))) mixed = true;
         sample = raster_sample;
         width = w;
         height = h;
-        expanded = expanded_viewport;
+        border = viewport_border;
         seen = dirty = true;
     }
     void Report(Reader& reader, const char* state, const char* reason)
@@ -255,7 +258,7 @@ struct DepthReads {
             if (!twin) twin = std::make_unique<DepthReadTwin>();
             float offset[2];
             std::memcpy(offset, &sample, sizeof offset);
-            if (!twin->Refresh(context, depth, offset[0], offset[1], expanded, width, height)) return refuse(twin->Reason());
+            if (!twin->Refresh(context, depth, offset[0], offset[1], border, width, height)) return refuse(twin->Reason());
             dirty = false;
         }
         Report(reader, "on", "current scene depth corrected");
@@ -454,7 +457,7 @@ struct Ctx {
     bool vpj_want = false;             // the draw being decided takes the scene's sample (VpjBeforeDraw)
     uint32_t coarse_rate = 0;          // the shading rate we set on this context (0: one per pixel); never cleared by the
                                        // game's state calls (NVAPI keeps it), reset by FinishCommandList
-    bool vpj_expanded = false;
+    float vpj_border = 0.f;           // the border the moved viewports were widened by (0: none)
     uint64_t vpj_sample = 0;          // the exact sample they carry
     uint32_t cb_num[kCbBindSlots] = {};   // *SSetConstantBuffers1 constant count per slot (0 = whole buffer)
     std::vector<Event> events;        // deferred recording
@@ -707,6 +710,8 @@ camera::NoInverseCamera g_no_inverse; // the shared start and continue rules (th
 Selection g_last_selection;
 uint64_t g_frame = 0;
 float g_next_jitter[2] = {0, 0};
+float g_next_border = .5f;            // with g_next_jitter (SetNextJitter)
+std::atomic<float> g_vpj_border{.5f}; // the widening this frame's sample needs; published with g_vpj_sample
 bool g_jitter_requested = false;
 neural_alias::JitterSample g_jitter{0, 0};
 bool g_jitter_active = false;
@@ -839,7 +844,7 @@ constexpr uint64_t kFullScreenPassVertices = 6; // two triangles: more than this
 std::atomic<uint64_t> g_vpj_unshifted{0};
 std::atomic<uint64_t> g_vpj_told{0}; // the sample last handed to the consumer (two floats, pixels)
 uint64_t g_vpj_executed_sample = 0;
-bool g_vpj_executed_expanded = false;
+float g_vpj_executed_border = 0.f;
 bool g_vpj_seen_draw = false, g_vpj_mixed = false;
 std::atomic<uint64_t> g_vpj_mixed_frames{0};
 // VARIANT: jitter/screen-pass-on-the-game-grid
@@ -1973,7 +1978,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     f.raster.shader_depth_aligned = vpj_route && g_vpj_frame_shader_depth != 0;
     f.raster.still_meshes_moved = vpj_route ? g_vpj_frame_still_moved : 0;
     f.raster.qualified = vpj_route || (have_camera && f.camera.vs_slot >= 0 && cam.raster_jitter_qualified);
-    f.raster.expanded = vpj_route && g_vpj_executed_expanded;
+    f.raster.border = vpj_route ? g_vpj_executed_border : 0.f;
     f.raster.applied = vpj_route ? g_vpj_executed_sample != 0 : (f.raster.qualified && g_jitter_written);
     if (vpj_route) {
         static_assert(sizeof(f.raster.jitter_px) == sizeof(g_vpj_executed_sample));
@@ -1985,7 +1990,7 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     // The same facts where the camera's readers have always found them.
     f.camera.raster_jitter_qualified = f.raster.qualified;
     f.camera.viewport_jitter = f.raster.viewport;
-    f.camera.viewport_expanded = f.raster.expanded;
+    f.camera.viewport_border = f.raster.border;
     f.camera.jitter_applied = f.raster.applied;
     std::memcpy(f.camera.jitter_px, f.raster.jitter_px, sizeof(f.camera.jitter_px));
     {
@@ -2355,8 +2360,8 @@ void NoteViewportDraw(const Event& e)
     if (!g_vpj_seen_draw) {
         g_vpj_seen_draw = true;
         g_vpj_executed_sample = e.viewport_sample;
-        g_vpj_executed_expanded = e.viewport_expanded;
-    } else if (g_vpj_executed_sample != e.viewport_sample || g_vpj_executed_expanded != e.viewport_expanded) {
+        g_vpj_executed_border = e.viewport_border;
+    } else if (g_vpj_executed_sample != e.viewport_sample || g_vpj_executed_border != e.viewport_border) {
         g_vpj_mixed = true;
     }
     if (e.viewport_sample) ++g_vpj_frame_draws;
@@ -2669,8 +2674,9 @@ void VpjBeforeDraw(ID3D11DeviceContext* c, Ctx* x, uint64_t vertices = 0)
     if (want) {
         ViewportRect r[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
         for (UINT i = 0; i < n; ++i) r[i] = {x->vps[i].TopLeftX, x->vps[i].TopLeftY, x->vps[i].Width, x->vps[i].Height};
-        x->vpj_expanded = JitterViewports(r, n, offset[0], offset[1],
-            g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed));
+        x->vpj_border = JitterViewports(r, n, offset[0], offset[1],
+            g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
+            g_vpj_border.load(std::memory_order_relaxed));
         for (UINT i = 0; i < n; ++i) {
             v[i] = x->vps[i];
             v[i].TopLeftX = r[i].x;
@@ -3146,7 +3152,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         e.viewport_h = x->vp_h;
     }
     e.viewport_sample = x->vpj_applied ? x->vpj_sample : 0;
-    e.viewport_expanded = x->vpj_applied && x->vpj_expanded;
+    e.viewport_border = x->vpj_applied ? x->vpj_border : 0.f;
     e.viewport_shader_depth = x->vpj_shader_depth;
     e.viewport_still_mesh = x->vpj_still_mesh && x->vpj_applied;
     e.viewport_overlay = x->vpj_overlay && x->vpj_applied;
@@ -3765,7 +3771,7 @@ void ForwardDepthRead(ID3D11DeviceContext* context, Ctx* state, bool dispatch, F
         };
         const bool picture = state->vp_n == 1 && state->vp_x == 0.f && state->vp_y == 0.f &&
             valid(state->vp_w, width) && valid(state->vp_h, height);
-        reads.Write(state->vpj_applied ? state->vpj_sample : 0, state->vpj_applied && state->vpj_expanded,
+        reads.Write(state->vpj_applied ? state->vpj_sample : 0, state->vpj_applied ? state->vpj_border : 0.f,
                     picture ? static_cast<UINT>(state->vp_w) : 0, picture ? static_cast<UINT>(state->vp_h) : 0);
     }
 }
@@ -4890,7 +4896,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
         auto& layer = state->raster_depth_layer;
         const auto sample = g_vpj_sample.load(std::memory_order_relaxed);
         const auto depth = g_sel_depth.load(std::memory_order_relaxed);
-        if (sample && state->vpj_applied && state->vpj_expanded &&
+        if (sample && state->vpj_applied && state->vpj_border > 0.f &&
             state->vpj_sample == sample && state->depth_test && state->depth == depth &&
             state->target_width == g_sel_depth_w.load(std::memory_order_relaxed) &&
             state->target_height == g_sel_depth_h.load(std::memory_order_relaxed)) {
@@ -4936,9 +4942,112 @@ void NoteListDrawWrites(ID3D11DeviceContext* c, Ctx* x)
     for (auto* r : v) if (r) { NoteListWrite(x, ResourceOfView(r)); r->Release(); }
 }
 
+// VARIANT: dlss/see-through-mask (input_provider.hpp SetSeeThroughWanted; j2/see_through.hpp says why).
+struct SeeThrough11 {
+    std::atomic<bool> wanted{false};
+    std::atomic<uint64_t> done_frame{~0ull};   // the provider frame whose copy was made (or cannot be)
+    ComPtr<ID3D11Texture2D> below;             // immediate-context thread only
+    uint64_t below_frame = ~0ull;
+    std::unordered_map<ID3D11PixelShader*, bool> shading; // pixel shader -> part of the solid scene's own shading
+    std::atomic<uint64_t> copies{0}, shading_draws{0}, not_plain{0}, failures{0};
+};
+SeeThrough11& g_see11 = *new SeeThrough11;
+void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
+{
+    namespace st = na::j2::see_through;
+    if (!x || x->deferred || t_inside || !g_see11.wanted.load(std::memory_order_relaxed)) return;
+    if (x->depth_writes || !x->depth_test || x->rt_count != 1 || !x->rt0 || g_see11.done_frame.load(std::memory_order_relaxed) == g_frame) return;
+    if (x->rt0 != g_sel_color.load(std::memory_order_relaxed) || !x->depth || x->depth != g_sel_depth.load(std::memory_order_relaxed)) return;
+    Inside st_own;
+    {
+        ComPtr<ID3D11BlendState> st_blend;
+        FLOAT st_factor[4];
+        UINT st_mask = 0;
+        c->OMGetBlendState(&st_blend, st_factor, &st_mask);
+        if (!st_blend) return;
+        D3D11_BLEND_DESC d{};
+        st_blend->GetDesc(&d);
+        const auto& b = d.RenderTarget[0];
+        if (!st::BlendsOver(b.BlendEnable != FALSE, static_cast<int>(b.SrcBlend), static_cast<int>(b.DestBlend), static_cast<int>(b.BlendOp))) return;
+    }
+    ComPtr<ID3D11RenderTargetView> st_view;
+    c->OMGetRenderTargets(1, &st_view, nullptr);
+    ComPtr<ID3D11Resource> st_resource;
+    if (st_view) st_view->GetResource(&st_resource);
+    ComPtr<ID3D11Texture2D> st_scene;
+    if (!st_resource || FAILED(st_resource.As(&st_scene))) return;
+    D3D11_TEXTURE2D_DESC sd{};
+    st_scene->GetDesc(&sd);
+    D3D11_RENDER_TARGET_VIEW_DESC vd{};
+    st_view->GetDesc(&vd);
+    if (sd.SampleDesc.Count != 1 || sd.ArraySize != 1 || vd.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice != 0) {
+        g_see11.not_plain.fetch_add(1, std::memory_order_relaxed);
+        g_see11.done_frame.store(g_frame, std::memory_order_relaxed); // not a plain picture: nothing to copy this frame
+        return;
+    }
+    ComPtr<ID3D11PixelShader> st_shader;
+    c->PSGetShader(&st_shader, nullptr, nullptr);
+    auto st_known = g_see11.shading.find(st_shader.Get());
+    if (st_known == g_see11.shading.end()) {
+        ID3D11ShaderResourceView* st_views[32] = {};
+        c->PSGetShaderResources(0, 32, st_views);
+        bool st_reads_scene_layer = false;
+        uint32_t st_read = 0;
+        for (auto* v : st_views) {
+            if (!v) continue;
+            ++st_read;
+            ComPtr<ID3D11Resource> r;
+            v->GetResource(&r);
+            v->Release();
+            ComPtr<ID3D11Texture2D> t;
+            if (st_reads_scene_layer || !r || FAILED(r.As(&t))) continue;
+            D3D11_TEXTURE2D_DESC td{};
+            t->GetDesc(&td);
+            st::ReadPicture p;
+            p.drawable = (td.BindFlags & D3D11_BIND_RENDER_TARGET) != 0;
+            p.scene_size = td.Width == sd.Width && td.Height == sd.Height;
+            p.is_scene_colour = t.Get() == st_scene.Get();
+            st_reads_scene_layer = st::IsSceneShading(p);
+        }
+        if (g_see11.shading.size() >= 4096) g_see11.shading.clear();
+        st_known = g_see11.shading.emplace(st_shader.Get(), st_reads_scene_layer).first;
+        if (g_see11.shading.size() <= 48)
+            na::eventlog::Emit("see_through", "api=dx11 shader=%p class=%s why=\"%s\" pictures_read=%u", static_cast<void*>(st_shader.Get()),
+                               st_reads_scene_layer ? "scene-shading" : "see-through",
+                               st_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
+                                                 : "blends over the scene, tests depth without writing it, reads no scene-size layer", st_read);
+    }
+    if (st_known->second) { g_see11.shading_draws.fetch_add(1, std::memory_order_relaxed); return; }
+    if (g_see11.below) {
+        D3D11_TEXTURE2D_DESC bd{};
+        g_see11.below->GetDesc(&bd);
+        if (bd.Width != sd.Width || bd.Height != sd.Height || bd.Format != sd.Format) g_see11.below.Reset();
+    }
+    if (!g_see11.below) {
+        D3D11_TEXTURE2D_DESC bd = sd;
+        bd.MipLevels = 1;
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        bd.CPUAccessFlags = 0;
+        bd.MiscFlags = 0;
+        ComPtr<ID3D11Device> st_device;
+        c->GetDevice(&st_device);
+        if (!st_device || FAILED(st_device->CreateTexture2D(&bd, nullptr, &g_see11.below))) {
+            g_see11.failures.fetch_add(1, std::memory_order_relaxed);
+            g_see11.done_frame.store(g_frame, std::memory_order_relaxed);
+            return;
+        }
+    }
+    c->CopySubresourceRegion(g_see11.below.Get(), 0, 0, 0, 0, st_scene.Get(), 0, nullptr);
+    g_see11.below_frame = g_frame;
+    g_see11.done_frame.store(g_frame, std::memory_order_relaxed);
+    g_see11.copies.fetch_add(1, std::memory_order_relaxed);
+}
+
 void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
 {
     TscScope timed(g_tsc_part_hud);
+    SeeThroughBeforeDraw(c, x);
     if (x && x->deferred && !t_inside) NoteListDrawWrites(c, x);
     if (!hud_free::Wanted() || !x || x->deferred || t_inside) return;
     hud_free::DrawFacts f;
@@ -6149,7 +6258,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     }
     g_vpj_seen_draw = g_vpj_mixed = false;
     g_vpj_executed_sample = 0;
-    g_vpj_executed_expanded = false;
+    g_vpj_executed_border = 0.f;
     g_vpj_last_frame_draws.store(jittered_draws, std::memory_order_relaxed);
     {   // said on the first frame that has one, then every 3000 frames: how many such passes a frame holds
         static uint64_t told = 0, told_frame = 0;
@@ -6194,6 +6303,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     if (region_ready && g_vpj_route.load(std::memory_order_relaxed) && g_jitter_requested && s.valid() &&
         (g_next_jitter[0] != 0.f || g_next_jitter[1] != 0.f)) {
         std::memcpy(&sample, g_next_jitter, sizeof(sample));
+        g_vpj_border.store(g_next_border, std::memory_order_relaxed);
     }
     g_vpj_sample.store(sample, std::memory_order_release);
     PainterFrame(sample != 0);
@@ -6729,6 +6839,18 @@ void SetCameraUse(CameraUse use, bool rank_scene)
 }
 
 void SetStillMeshJitter(bool asked) { g_vpj_still_asked.store(asked, std::memory_order_relaxed); }
+void SetSeeThroughWanted(bool wanted)
+{
+    if (g_see11.wanted.exchange(wanted, std::memory_order_relaxed) != wanted)
+        na::eventlog::Emit("see_through", "api=dx11 %s", wanted ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
+}
+ID3D11Texture2D* SeeThroughBelow(uint64_t frame) { return g_see11.below && g_see11.below_frame == frame ? g_see11.below.Get() : nullptr; }
+int FormatSeeThrough(char* out, size_t capacity)
+{
+    return std::snprintf(out, capacity, "copies=%llu scene_shading_draws=%llu not_plain=%llu failures=%llu",
+                         static_cast<unsigned long long>(g_see11.copies.load()), static_cast<unsigned long long>(g_see11.shading_draws.load()),
+                         static_cast<unsigned long long>(g_see11.not_plain.load()), static_cast<unsigned long long>(g_see11.failures.load()));
+}
 std::atomic<int> g_vpj_overlays_forced{-1}; // tests: -1 the Referee decides, 0 the earlier rule, 1 overlays
 void ForceSceneOverlayJitterForTests(int forced) { g_vpj_overlays_forced.store(forced, std::memory_order_relaxed); }
 void SetSceneOverlayJitter(bool on, const char* why)
@@ -6803,11 +6925,12 @@ CoarseShadingStats GetCoarseShadingStats()
 void SetScreenPassStill(bool on) { g_vpj_screen_pass_rule.store(on, std::memory_order_relaxed); }
 uint64_t ScreenPassesLeftStill() { return g_vpj_screen_pass_still.load(std::memory_order_relaxed); }
 
-void SetNextJitter(float x_px, float y_px)
+void SetNextJitter(float x_px, float y_px, float border_px)
 {
     std::lock_guard<std::mutex> l(g_mu);
     g_next_jitter[0] = x_px;
     g_next_jitter[1] = y_px;
+    g_next_border = border_px > 0.f ? border_px : .5f;
     g_jitter_requested = true;
 }
 

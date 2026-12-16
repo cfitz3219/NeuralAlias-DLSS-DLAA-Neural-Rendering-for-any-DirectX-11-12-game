@@ -133,7 +133,7 @@ struct Event {
     uint16_t cb_first[kCbBindSlots] = {}, cb_count[kCbBindSlots] = {}; // in 16-byte constants
     float viewport_w = 0.f, viewport_h = 0.f; // original single viewport, or unknown
     uint64_t viewport_sample = 0; // Draw: actual native viewport offset encoded as two floats
-    bool viewport_expanded = false; // Draw: actual viewport border expansion, travels with deferred recording
+    float viewport_border = 0.f; // Draw: actual viewport border expansion in pixels, travels with deferred recording
     bool viewport_shader_depth = false; // Draw: shares the raster of a proved shader-readable depth layer
     bool viewport_still_mesh = false;   // Draw: an untested mesh moved at the Referee's ask (counted, not classified)
     bool viewport_overlay = false;      // Draw: an untested mesh into the scene colour moved as a scene overlay (jitter/scene-overlays)

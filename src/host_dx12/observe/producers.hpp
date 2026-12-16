@@ -153,6 +153,14 @@ void SetEntryCallback(EntryCallback cb);
 using BeginSceneBlend = void* (*)(ID3D12GraphicsCommandList*);
 using EndSceneBlend = void (*)(ID3D12GraphicsCommandList*, void*);
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end);
+// VARIANT: dlss/see-through-mask (j2/see_through.hpp). Called on the recording thread, as host work with no
+// observer locks held, right before a draw that blends over the selected scene colour (alone, its first
+// subresource, in a known state outside a render pass) while it tests the selected scene depth without
+// writing it: smoke, fire, glass, water. `pixel_shader` = the draw's pixel shader hash. Returns true
+// when this recording needs no further calls (the picture below was copied, or cannot be). At most one
+// listener; null = none (default).
+using SeeThroughDraw = bool (*)(ID3D12GraphicsCommandList* list, uint64_t pixel_shader);
+void SetSeeThroughListener(SeeThroughDraw listener);
 na::j2::InsertionDecision ListInsertionDecision(ID3D12CommandList* list, na_object_id color);
 // P4-0D consumer anchor: the first actual consumer of `color` after its final write in
 // this recording (learned at submission), and the latest event as seen by a live trigger.
@@ -419,7 +427,9 @@ uint64_t LiveSelectionVersion();
 // The offset is kept in steps of 1 / kSceneViewportJitterUnits of a pixel (whole range: two pixels
 // each way); a caller that compares what it asked for with what was drawn rounds to that step first.
 constexpr float kSceneViewportJitterUnits = 16384.f;
-void SetSceneViewportJitter(uint64_t frame, float x, float y);
+// border: how far a scene viewport covering its whole target is widened on each side while it is moved, the
+// largest offset this frame's sample can have (core/fold_shading.hpp RasterBorder; half a pixel for DLAA).
+void SetSceneViewportJitter(uint64_t frame, float x, float y, float border = .5f);
 // Coarse shading of the scene (core/fold_shading.hpp). While rate != 0 (a D3D12_SHADING_RATE), the
 // draws that take the scene's sample (selected scene depth bound and tested) are shaded once per block
 // of pixels; every other draw of the game keeps one shading per pixel. 0 hands the game's own back.

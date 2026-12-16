@@ -266,6 +266,12 @@ bool write_slot(const Slot& s, bool& storage_refused)
         std::fprintf(fp, "  },\n  \"referee_boundary\": %llu,\n  \"selection_version\": %llu,\n  \"tracker_restart\": %u,\n  \"cut_reason\": %u,\n  \"depth_reversed\": %u,\n  \"flow\": {\"ran\": %u, \"loosen\": %u, \"colour_jitter\": [%.6f, %.6f], \"convention\": %u, \"epoch\": %llu},\n",
             (unsigned long long)id.referee_boundary, (unsigned long long)id.selection_version, id.tracker_restart, id.cut_reason, id.depth_reversed, id.flow_ran, id.flow_loosen,
             id.flow_jitter_x,id.flow_jitter_y,id.flow_jitter_convention,(unsigned long long)id.flow_jitter_epoch);
+        const auto& origin=id.motion_origin;
+        std::fprintf(fp, "  \"motion_origin\": {\"v\":1,\"session\":%llu,\"id\":%llu,\"api\":%u,\"source\":%llu,\"previous\":%llu,\"frame\":%llu,"
+                         "\"checks\":%u,\"active\":%u,\"no_pair\":%u,\"block\":[%u,%u]},\n",
+            na::diag::MotionSession(),(unsigned long long)origin.id,unsigned(origin.api),(unsigned long long)origin.source,
+            (unsigned long long)origin.previous,(unsigned long long)origin.frame,origin.checks,origin.active,
+            unsigned(origin.no_pair),unsigned(origin.block_x),unsigned(origin.block_y));
         std::fprintf(fp, "  \"dlss\": {\"hdr\": %s, \"depth_inverted\": %s, \"auto_exposure\": %s, \"mv_lowres\": %s, \"mv_jittered\": %s, "
             "\"pre_exposure\": %.6g, \"exposure_scale\": %.6g, \"quality\": %u, \"bias_current_color\": %s, \"jitter_shifted\": %s},\n"
             "  \"game_motion_fed\": %s,\n  \"smear_mode\": %d,\n",
@@ -532,6 +538,7 @@ uint32_t RecordEvaluation(ID3D12GraphicsCommandList* list, const Planes& p, cons
     }
     s->state = SlotState::Recorded;
     s->id = id;
+    na::diag::RequestMotionTrace(id.motion_origin.id);
     s->index = g.stats.recorded++;
     s->session = g.session;
     s->eval_fence = s->present_fence = 0;

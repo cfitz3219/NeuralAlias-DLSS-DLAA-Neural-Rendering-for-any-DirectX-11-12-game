@@ -19,42 +19,45 @@ struct ViewportRect {
 };
 
 // Moves `n` viewports by (dx, dy) pixels. A single full-target viewport is first
-// widened by half a pixel on each side: a fractional translation would otherwise
-// truncate the right/bottom coverage and leave a row or column of clear pixels.
+// widened by `border` pixels on each side: a translation would otherwise
+// truncate the coverage and leave a row or column of clear pixels. The border is
+// the largest offset the frame's sample can have (core/fold_shading.hpp
+// RasterBorder: half a pixel for DLAA, more when the sample spans a block).
 // The expansion is centred, so the declared jitter is unchanged; the depth
 // attachment and the game's scissor still clip writes.
-// Returns whether the border expansion was applied. Carry this with the executed
+// Returns the border applied (0: none). Carry this with the executed
 // draw, including deferred lists: it is part of the raster projection, not jitter.
-inline bool JitterViewports(ViewportRect* v, uint32_t n, float dx, float dy, uint32_t target_w, uint32_t target_h)
+inline float JitterViewports(ViewportRect* v, uint32_t n, float dx, float dy, uint32_t target_w, uint32_t target_h,
+                             float border = .5f)
 {
-    if (!v || !n) return false;
-    const bool expanded = n == 1 && target_w && target_h && v[0].x == 0.f && v[0].y == 0.f &&
+    if (!v || !n) return 0.f;
+    const bool expanded = border > 0.f && n == 1 && target_w && target_h && v[0].x == 0.f && v[0].y == 0.f &&
         v[0].w == static_cast<float>(target_w) && v[0].h == static_cast<float>(target_h);
     if (expanded) {
-        v[0].x -= .5f;
-        v[0].y -= .5f;
-        v[0].w += 1.f;
-        v[0].h += 1.f;
+        v[0].x -= border;
+        v[0].y -= border;
+        v[0].w += 2.f * border;
+        v[0].h += 2.f * border;
     }
     for (uint32_t i = 0; i < n; ++i) {
         v[i].x += dx;
         v[i].y += dy;
     }
-    return expanded;
+    return expanded ? border : 0.f;
 }
 
 // VARIANT: jitter11/expanded-raster
 // Column-vector VP in the original W x H viewport -> the same unjittered
-// geometry as viewport (-.5, -.5, W+1, H+1). The centre is unchanged; clip X/Y
+// geometry as viewport (-border, -border, W + 2 border, H + 2 border). The centre is unchanged; clip X/Y
 // scale, while depth and W do not. Apply BEFORE the camera tracker so its
 // current, inverse and previous matrices all describe the actual raster grid,
 // including the transition back to the original viewport when jitter turns off.
 // The separately declared pixel jitter is not scaled or baked into this matrix.
 inline std::array<double, 16> RasterViewProjection(std::array<double, 16> vp,
-                                                  bool expanded, uint32_t w, uint32_t h)
+                                                  float border, uint32_t w, uint32_t h)
 {
-    if (expanded && w && h) {
-        const double sx = (double(w) + 1.0) / w, sy = (double(h) + 1.0) / h;
+    if (border > 0.f && w && h) {
+        const double sx = (double(w) + 2.0 * border) / w, sy = (double(h) + 2.0 * border) / h;
         for (uint32_t c = 0; c < 4; ++c) {
             vp[c] *= sx;
             vp[4 + c] *= sy;

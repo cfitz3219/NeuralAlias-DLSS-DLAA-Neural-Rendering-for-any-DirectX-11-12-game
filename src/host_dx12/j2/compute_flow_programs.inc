@@ -11,11 +11,11 @@
         compile("measure",cs_measure) && compile("cut_state",cs_cut_state) && compile("cut_show",cs_cut_show);
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 8;
+    ranges[0].NumDescriptors = kUav;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
     ranges[1].NumDescriptors = 4;
-    ranges[1].OffsetInDescriptorsFromTableStart = 8;
+    ranges[1].OffsetInDescriptorsFromTableStart = kUav;
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable.NumDescriptorRanges = 2;

@@ -90,7 +90,8 @@ std::atomic<bool> g_coarse_ever{false};
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_unavailable{0};
 // What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
 // whether its one full-size viewport was widened (that is part of where the picture landed).
-struct VpjPinned { uint64_t sample = 0, depth = 0; bool expanded = false; };
+struct VpjPinned { uint64_t sample = 0, depth = 0; float border = 0.f; };
+std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (SetSceneViewportJitter)
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
 ResolvedRaster g_vpj_submitted; // protected by the observation registry lock
@@ -261,6 +262,7 @@ struct ListState {
     bool index_known=false;
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
+    uint64_t see_through_done=~0ull; // dlss/see-through-mask: the recording (generation) that needs no further calls
     uint32_t active_queries=0;
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
@@ -287,7 +289,8 @@ struct ListState {
     bool vpj_applied = false;
     uint32_t coarse_rate = 0; // the shading rate we set on this recording (0: the default, nothing to hand back)
     uint64_t vpj_value = 0, vpj_scene = 0, vpj_depth = 0;
-    bool vpj_scene_expanded = false, vpj_scene_mixed = false; // the pinned scene draws' raster shape; mixed = not one shape
+    float vpj_scene_border = 0.f; // the pinned scene draws' raster shape: the border their viewport was widened by (0: none)
+    bool vpj_scene_mixed = false; // not one shape
     DepthWrites de; // this recording's depth-writing draws and clears of the scene depth (bind_m)
     ~ListState() { if (vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release); }
 };
@@ -5798,7 +5801,7 @@ void vpj_viewports_replaced(GL* l, bool reset)
     ls->vpj_applied = false;
     if (reset) {
         if (ls->vpj_scene) g_vpj_recordings.fetch_sub(1, std::memory_order_release);
-        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_expanded = ls->vpj_scene_mixed = false;
+        ls->vpj_scene = 0; ls->vpj_depth = 0; ls->vpj_scene_border = 0.f; ls->vpj_scene_mixed = false;
     }
 }
 // The shading rate the draw that follows gets. Called under the recording's bind lock; the call to the
@@ -5824,6 +5827,19 @@ void coarse_apply(GL* l, uint32_t rate)
     l5->Release();
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
+// VARIANT: dlss/see-through-mask: the listener, and the draw the body below found for it (same thread).
+std::atomic<SeeThroughDraw> g_see_through{nullptr};
+thread_local GL* t_see_through = nullptr;
+thread_local uint64_t t_see_through_shader = 0;
+void see_through_done(GL* l)
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id id = 0;
+    auto* ls = list_state_locked(l, &id);
+    if (!ls) return;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    ls->see_through_done = ls->generation.load();
+}
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
@@ -5841,7 +5857,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool moving = vpj && (cur || g_vpj_recordings.load(std::memory_order_acquire));
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
-    if (!moving && !evidence && !coarse_ever) return;
+    const bool see_through = g_see_through.load(std::memory_order_relaxed) != nullptr;
+    if (!moving && !evidence && !coarse_ever && !see_through) return;
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -5856,6 +5873,15 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
         if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) ls->de.write(sel_depth, pc->depth_func);
+        // VARIANT: dlss/see-through-mask: a draw that blends over the scene colour while it tests the scene depth
+        // without writing it. Found here, where the draw's facts are already in hand; told after the locks are gone.
+        if (see_through && pc && pc->depth_enable == 1 && pc->depth_write != 1 && sel_color && ls->cur_rt == sel_color &&
+            ls->cur_nrt == 1 && ls->cur_rt_sub == 0 && !ls->predicate && !ls->in_render_pass && ls->active_queries == 0 &&
+            ls->coverage_complete.load() && ls->evidence_complete && ls->restorable &&
+            ls->see_through_done != ls->generation.load()) {
+            const Obj* pipeline = pso_obj_locked(*ls);
+            if (pipeline && pipeline->blend_class == 2) { t_see_through = l; t_see_through_shader = pc->stage_hash[NA_STAGE_PS]; }
+        }
         if (!moving) { // counted only: no viewport of the game's is touched
             // Coarse shading without viewport jitter (the sample rides in the camera): the same draws,
             // the selected scene depth bound and tested.
@@ -6060,25 +6086,28 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             const float dx = vpj_axis(sample, 16), dy = vpj_axis(sample, 0);
             n = ls->raster_viewport_count;
             std::copy_n(ls->raster_viewports, n, v);
-            // Fractional translation can truncate the hardware viewport's
-            // right/bottom coverage, leaving a row or column of clear pixels.
-            // Give a full-depth scene viewport half a pixel on each side.
+            // A translation can truncate the hardware viewport's coverage, leaving a
+            // row or column of clear pixels. Give a full-depth scene viewport a border
+            // on each side as wide as the largest offset the sample can have: half a
+            // pixel for DLAA, more when the sample spans a shading block (with half a
+            // pixel there, the first column and row had no scene on a quarter of the
+            // frames). A recording keeps the border of its first scene draw.
             // The depth attachment and original scissor still clip writes,
             // and the centred expansion keeps the declared jitter unchanged.
             uint32_t width = 0, height = 0, format = 0;
-            bool expanded = false;
+            float border = 0.f;
             if (n == 1 && v[0].TopLeftX == 0.f && v[0].TopLeftY == 0.f &&
                 ls->cur_ds_sub == 0 && resource_dims_locked(sel_depth, &width, &height, &format) &&
                 v[0].Width == static_cast<float>(width) && v[0].Height == static_cast<float>(height)) {
-                v[0].TopLeftX -= .5f;
-                v[0].TopLeftY -= .5f;
-                v[0].Width += 1.f;
-                v[0].Height += 1.f;
-                expanded = true;
+                border = !first_pin && ls->vpj_scene_border > 0.f ? ls->vpj_scene_border : g_vpj_border.load(std::memory_order_relaxed);
+                v[0].TopLeftX -= border;
+                v[0].TopLeftY -= border;
+                v[0].Width += 2.f * border;
+                v[0].Height += 2.f * border;
             }
-            if (!first_pin && ls->vpj_scene_expanded != expanded) ls->vpj_scene_mixed = true;
-            ls->vpj_scene_expanded = expanded;
-            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, expanded}; }
+            if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
+            ls->vpj_scene_border = border;
+            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, border}; }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
                 v[i].TopLeftY += dy;
@@ -6801,6 +6830,12 @@ struct ListHook<Slot, R(A...)> {
                     if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced)
                         vertices = std::get<0>(std::forward_as_tuple(a...));
                     vpj_before_draw(l, vertices);
+                    if (t_see_through == l) {
+                        t_see_through = nullptr;
+                        bool done = false;
+                        if (const auto listen = g_see_through.load(std::memory_order_acquire)) { HostWorkScope own; done = listen(l, t_see_through_shader); }
+                        if (done) see_through_done(l);
+                    } else t_see_through = nullptr;
                     // VARIANT: referee/depth-reading-screen-pass: this draw reads the game's own depth, not the twin.
                     if (t_side_real_depth == l) {
                         t_side_real_depth = nullptr;
@@ -8796,6 +8831,7 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     out = r;
     return true;
 }
+void SetSeeThroughListener(SeeThroughDraw listener) { g_see_through.store(listener, std::memory_order_release); }
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end)
 {
     if (begin && end) g_scene_blend_end.store(end, std::memory_order_relaxed);
@@ -10396,8 +10432,9 @@ CoarseShadingStats GetCoarseShadingStats()
     s.unavailable = g_coarse_unavailable.load(std::memory_order_relaxed);
     return s;
 }
-void SetSceneViewportJitter(uint64_t frame, float x, float y)
+void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)
 {
+    if (frame) g_vpj_border.store(border > 0.f ? border : .5f, std::memory_order_relaxed);
     if (!frame) {
         if (g_vpj.exchange(0, std::memory_order_acq_rel)) {
             std::unique_lock<RegistryLock> lock(g_m);
@@ -10596,7 +10633,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
             std::lock_guard<std::mutex> bl(ls->bind_m);
             if (ls->vpj_scene && ls->vpj_depth == depth) {
                 if (ls->vpj_scene_mixed) return false;
-                out = {ls->vpj_scene, ls->vpj_scene_expanded, true};
+                out = {ls->vpj_scene, ls->vpj_scene_border, true};
                 return true;
             }
         }
@@ -10606,7 +10643,7 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
     if (!current || g_vpj_pinned.sample != current || g_vpj_pinned.depth != depth) return false;
-    out = {g_vpj_pinned.sample, g_vpj_pinned.expanded, false};
+    out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
     return true;
 }
 uint64_t ListSceneViewportJitter(ID3D12CommandList* list,uint64_t scene_depth)

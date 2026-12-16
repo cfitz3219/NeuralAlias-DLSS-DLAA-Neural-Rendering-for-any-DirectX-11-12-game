@@ -32,6 +32,9 @@
 // 30 image cells tested, 31 better, 32 worse, 33/34 summed image error fit/camera (x4096),
 // 35..43 better per region, 44..52 worse per region, 53 regions with evidence, 54 good regions,
 // 55 quantised E0 (camera), 56 quantised E0 (camera + dj), 57 quantised E at the fit.
+// 58..61 votes for original, for alternative, regions backing original, action
+// (0 abstain, 1 reject global fit and matching local flow, 2 local flow only).
+// 62..63 rejected raster shift in pixels, only when word 61 is set.
 #pragma once
 
 #include "core/motion_arbiter_gpu.hpp"
@@ -55,6 +58,8 @@ struct FitResult {
     float energy_q0 = 0, energy_qfit = 0; // quantised (half-pixel dead zone) at theta = 0 / at the fit
     uint32_t photo_tested = 0, photo_better = 0, photo_worse = 0, photo_regions = 0, photo_regions_good = 0;
     float photo_e_fit = 0, photo_e_cam = 0; // mean image error on the tested cells
+    uint32_t depth_camera = 0, depth_fit = 0, depth_regions = 0;
+    bool depth_veto = false, depth_local_only = false;
 };
 
 // The pair's typed, float-sampleable encoded images (w x h, NON_PIXEL_SHADER_RESOURCE) for the image
@@ -67,6 +72,11 @@ struct FitImages {
     // Fit samples and depth use the raster grid. These validation images can
     // use a stabilised grid; image pixel = raster pixel + this offset.
     float raster_to_image_px[2] = {};
+    // Optional raw RGBA8 pair, alpha holds quantised raster depth. Unlike the
+    // encoded images, these have NOT had the raster sample shift removed.
+    ID3D12Resource* raster_current = nullptr;
+    ID3D12Resource* raster_previous = nullptr;
+    float raster_delta_px[2] = {}; // current minus previous, in these textures' pixels
 };
 
 class CameraFit {

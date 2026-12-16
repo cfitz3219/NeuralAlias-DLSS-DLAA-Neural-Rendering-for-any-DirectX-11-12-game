@@ -19,6 +19,7 @@
 #include "host_dx12/j2/camera_interloper.hpp"
 #include "host_dx12/j2/game_motion.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
+#include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/j2/late_input.hpp"
 #include "host_dx12/j2/replay_motion.hpp"
 #include "host_dx12/j2/depth_reads.hpp"
@@ -487,6 +488,7 @@ struct State {
         uint32_t camera_source = 0, cut_reason = 0;
         uint64_t camera_age = 0, selection_version = 0;
         bool tracker_restart = false, flow_ran = false;
+        na::diag::MotionOrigin motion_origin{};
         ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
         float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
         ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
@@ -2847,6 +2849,90 @@ bool jshift_dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* in, ID3D12Res
     ++g.stats.jitter_shifted;
     return true;
 }
+// ---- See-through mask (j2/see_through.hpp; VARIANT: dlss/see-through-mask) ----------
+struct SeeThroughState {
+    std::shared_ptr<na::j2::see_through::Targets> targets; // read by recording threads: std::atomic_load / atomic_store
+    na::j2::see_through::Pass pass;
+    uint64_t last_frame = 0;       // g.frame of the last mask pass (a gap means the copy below is not this frame's)
+    bool listening = false;
+    std::mutex m;
+    std::unordered_map<uint64_t, bool> shading; // pixel shader -> part of the solid scene's own shading
+    std::atomic<uint64_t> copies{0}, shading_draws{0}, unknown_reads{0}, other_state{0}, not_kept{0}, masks{0}, not_used{0};
+};
+SeeThroughState& g_see = *new SeeThroughState; // recordings may still call in during process teardown
+// The listener (observe::SetSeeThroughListener): right before a draw that blends over the scene colour.
+bool see_through_draw(ID3D12GraphicsCommandList* list, uint64_t shader)
+{
+    namespace st = na::j2::see_through;
+    if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return true;
+    const auto t = std::atomic_load(&g_see.targets);
+    if (!t || !t->below) return true;
+    uint64_t see_depth = 0, see_color = 0;
+    bool see_region = false;
+    na::observe::GetLiveSelection(&see_depth, &see_color, &see_region);
+    if (!see_color || see_region) return true;
+    int see_shading = -1;
+    {
+        std::lock_guard<std::mutex> see_lock(g_see.m);
+        const auto see_it = g_see.shading.find(shader);
+        if (see_it != g_see.shading.end()) see_shading = see_it->second ? 1 : 0;
+    }
+    if (see_shading < 0) {
+        na_object_id see_ids[64] = {};
+        bool see_incomplete = false;
+        const uint32_t n = na::observe::ListCurrentGraphicsSrvs(list, see_ids, 64, &see_incomplete);
+        bool see_reads_scene_layer = false;
+        for (uint32_t i = 0; i < n && i < 64 && !see_reads_scene_layer; ++i) {
+            if (!see_ids[i]) continue;
+            ComPtr<ID3D12Resource> r;
+            r.Attach(na::observe::AcquireResource(see_ids[i]));
+            if (!r) continue;
+            const auto d = r->GetDesc();
+            st::ReadPicture p;
+            p.drawable = (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+            p.scene_size = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == t->width && d.Height == t->height;
+            p.is_scene_colour = see_ids[i] == see_color;
+            see_reads_scene_layer = st::IsSceneShading(p);
+        }
+        if (!see_reads_scene_layer && see_incomplete) { // what it reads is not fully known: this draw is left alone, the next is asked again
+            g_see.unknown_reads.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        size_t see_known = 0;
+        {
+            std::lock_guard<std::mutex> see_lock(g_see.m);
+            if (g_see.shading.size() < 4096) g_see.shading.emplace(shader, see_reads_scene_layer);
+            see_known = g_see.shading.size();
+        }
+        if (see_known <= 48)
+            na::eventlog::Emit("see_through", "api=dx12 shader=%016llx class=%s why=\"%s\" pictures_read=%u", static_cast<unsigned long long>(shader),
+                               see_reads_scene_layer ? "scene-shading" : "see-through",
+                               see_reads_scene_layer ? "reads a scene-size picture the game draws into, so it is lighting or an effect laid over the solid scene"
+                                                 : "blends over the scene, tests depth without writing it, reads no scene-size layer", n);
+        see_shading = see_reads_scene_layer ? 1 : 0;
+    }
+    if (see_shading) { g_see.shading_draws.fetch_add(1, std::memory_order_relaxed); return false; }
+    ComPtr<ID3D12Resource> see_scene;
+    see_scene.Attach(na::observe::AcquireResource(see_color));
+    if (see_scene.Get() != t->scene.Get()) return true; // the targets follow at the next DLAA frame
+    uint32_t see_state = 0;
+    if (na::observe::ListStateSub(list, see_color, 0, &see_state) != na::observe::StateLookup::Known || see_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        g_see.other_state.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (!na::nr::native::RetainRecording(list, t)) { g_see.not_kept.fetch_add(1, std::memory_order_relaxed); return true; }
+    st::Snapshot(list, *t);
+    g_see.copies.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+void see_through_listen(bool on)
+{
+    if (g_see.listening == on) return;
+    g_see.listening = on;
+    na::observe::SetSeeThroughListener(on ? &see_through_draw : nullptr);
+    if (!on) { std::atomic_store(&g_see.targets, std::shared_ptr<na::j2::see_through::Targets>()); g_see.last_frame = 0; }
+    na::eventlog::Emit("see_through", "api=dx12 %s", on ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
+}
 // ---- Fold the shading ---------------------
 // The game draws at full size with its scene shaded once per block (coarse shading, set on the
 // scene's draws by na::observe::SetSceneCoarseShading). Here one pixel of every block is kept from
@@ -3374,7 +3460,8 @@ void vpj_advance()
     // Exactly what the draws will carry, so the request and the drawn sample compare equal.
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
-    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y);
+    // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
+    na::observe::SetSceneViewportJitter(g.frame, e.x, e.y, na::fold::RasterBorder(g_fold.spacing));
     ++g.stats.vpj_frames;
 }
 // Only the scene recording's actual draw sample may be declared. A frame-table
@@ -5919,9 +6006,21 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 learn.mode = 2;
                 learn.model = flow_tier.screen_model;
             }
+            // The scene's own raster grid: the viewport its draws went through was widened by a border
+            // (observe/producers.cpp vpj_before_draw; one and a half pixels under a 2-pixel block). Known from
+            // the scene's own recording; unknown (present-time acquisition) leaves the pass on the target's grid.
+            float replay_border = 0.f;
+            if (viewport_sample_known && lists) {
+                uint64_t live_depth = 0, live_color = 0;
+                na::observe::GetLiveSelection(&live_depth, &live_color);
+                na::observe::SceneRaster drawn;
+                for (UINT i = scene + 1; i-- > 0;)
+                    if (lists[i] && na::observe::SceneRasterFor(lists[i], live_depth, drawn) && drawn.own) { replay_border = drawn.border; break; }
+            }
             const auto rm = g.replay.Record(l, g.queue.Get(), g.depth32.Get(), rw, rh, reversed,
                                             hist_reset || in_tier1_fed ||
-                                            depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn);
+                                            depth_msaa || !vpj_mode() || (g.jitter_on && !viewport_sample_known), viewport_jitter, &learn,
+                                            replay_border);
             if (rm.motion && !in_tier1_fed && na::settings::Get().j2_draw_replay.load(std::memory_order_relaxed)) {
                 in_tier1_fed = true;
                 use_replay_motion = true;
@@ -6004,6 +6103,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.selection_version = pending.selection_version;
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
         g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
+        g.def.motion_origin = pending.compute_flow.origin;
         g.def.scene_color = g.color_in.Get();
         g.def.flow_jitter_x=pending.compute_flow.frame.jitter[0];g.def.flow_jitter_y=pending.compute_flow.frame.jitter[1];
         g.def.flow_jitter_convention=pending.compute_flow.colour_convention;g.def.flow_jitter_epoch=pending.compute_flow.colour_epoch;
@@ -6230,6 +6330,46 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g_fold.st.w.store(e.render_w, std::memory_order_relaxed);
         g_fold.st.h.store(e.render_h, std::memory_order_relaxed);
     }
+    {   // VARIANT: dlss/see-through-mask: where the game painted something see-through over the scene this frame.
+        namespace st = na::j2::see_through;
+        const char* see_why = nullptr;
+        if (!na::settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
+        else if (smear >= 0) see_why = "a smear test is running";
+        else if (color_msaa || csub != 0) see_why = "the scene picture is multisampled or not a plain picture";
+        else if (rw != w || rh != h || (phys && phys->world_level)) see_why = "the picture is not at full size on this path";
+        see_through_listen(!see_why); // nothing is copied while the mask is not used
+        if (!see_why) {
+            auto see_t = g_see.targets;
+            if (!see_t || !see_t->below || !see_t->Fits(color.Get())) {
+                see_t = std::make_shared<st::Targets>();
+                if (!st::Make(g.device.Get(), color.Get(), true, *see_t)) see_t.reset();
+                std::atomic_store(&g_see.targets, see_t);
+                g_see.last_frame = 0;
+                na::eventlog::Emit("see_through", "api=dx12 working pictures %s for %ux%u", see_t ? "made" : "COULD NOT be made", w, h);
+            }
+            if (see_t) {
+                const bool see_follows = g_see.last_frame && g.frame == g_see.last_frame + 1;
+                if (inl) na::gputime::Begin(l, 3);
+                const bool see_made = st::Mask(g_see.pass, l, *see_t, g.color_in.Get(), typed(g.color_in->GetDesc().Format), typed(cf), g.slot, 2 * kRing);
+                if (inl) na::gputime::End(l, 3);
+                g_see.last_frame = g.frame;
+                if (see_made && see_follows) { e.bias_current_color = see_t->mask.Get(); g_see.masks.fetch_add(1, std::memory_order_relaxed); }
+                else g_see.not_used.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (g.frame % 600 == 0) {
+            const auto see_gt = na::gputime::GetStats(3);
+            na::eventlog::Emit("see_through", "api=dx12 state=%s why=\"%s\" masks_given=%llu frames_not_used=%llu copies_recorded=%llu scene_shading_draws=%llu "
+                               "unknown_reads=%llu other_state=%llu not_kept=%llu shaders_judged=%zu mask_gpu_ms last=%.3f avg=%.3f samples=%llu",
+                               see_why ? "off" : "on", see_why ? see_why : "", static_cast<unsigned long long>(g_see.masks.load()),
+                               static_cast<unsigned long long>(g_see.not_used.load()), static_cast<unsigned long long>(g_see.copies.load()),
+                               static_cast<unsigned long long>(g_see.shading_draws.load()), static_cast<unsigned long long>(g_see.unknown_reads.load()),
+                               static_cast<unsigned long long>(g_see.other_state.load()), static_cast<unsigned long long>(g_see.not_kept.load()),
+                               [] { std::lock_guard<std::mutex> see_lock(g_see.m); return g_see.shading.size(); }(), see_gt.last_ms, see_gt.avg_ms,
+                               static_cast<unsigned long long>(see_gt.samples));
+        }
+    }
     if (t_ic) t_ic->mark(kIcEvaluate);
     bool history_reset = false;
     // DLSS's own GPU time in the status line (dlss_gpu_ms; it read 0.00 on this path, so a slow stretch could
@@ -6443,6 +6583,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.tracker_restart = tracker_restart ? 1u : 0u; ci.cut_reason = static_cast<uint32_t>(cam.cut_reason);
         ci.depth_reversed = reversed ? 1u : 0u;
         ci.flow_ran = (flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
+        ci.motion_origin = pending.compute_flow.origin;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;
         ci.raster_jitter_x = static_cast<float>(cam.jitter_px_x); ci.raster_jitter_y = static_cast<float>(cam.jitter_px_y);
         ci.flow_jitter_x=pending.compute_flow.frame.jitter[0];ci.flow_jitter_y=pending.compute_flow.frame.jitter[1];
@@ -9541,6 +9682,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         ci.camera_cut = d.reset ? 1u : 0u;
         ci.depth_reversed = d.reversed ? 1u : 0u;
         ci.flow_ran = d.flow_ran ? 1u : 0u;
+        ci.motion_origin = d.motion_origin;
         ci.flow_jitter_x=d.flow_jitter_x;ci.flow_jitter_y=d.flow_jitter_y;
         ci.flow_jitter_convention=d.flow_jitter_convention;ci.flow_jitter_epoch=d.flow_jitter_epoch;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;

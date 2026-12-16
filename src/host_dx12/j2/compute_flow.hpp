@@ -4,6 +4,7 @@
 #include <memory>
 #include <cstddef>
 #include "core/camera_shadow_vote.hpp"
+#include "host_dx12/diag/motion_origin.hpp"
 namespace na::motion::gpu {struct Inputs;}
 namespace na::j2::compute_flow {
 enum class CameraLane { None, Dx11, Dx12 };
@@ -65,7 +66,10 @@ struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;
     // yet, 3 the last picture is not the frame before, 4 another source generation, 5 the colour's
     // jitter convention was relearned, 6 the raster facts changed kind, 7 the last picture's
     // recording has not been submitted.
-    uint8_t no_pair=0;};
+    uint8_t no_pair=0;
+    uint8_t depth_encoding=0; // private raster alpha: 0 unavailable, 1 ordinary, 2 reversed
+    na::diag::MotionOrigin origin{};
+};
 // fix: the M3 camera correction buffer of this recording (camera_fit_gpu.hpp), or nullptr. The
 // residual was derived against the corrected camera, so the arbiter must use the same fix.
 struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix=nullptr;
@@ -208,6 +212,8 @@ struct Stats {
     // fit_flow_rejected_jitter when the plain test alone would have accepted) and by the image check.
     bool camera_reconstruct=false;uint64_t reconstruct_frames=0;
     uint64_t fit_flow_passed=0,fit_rejected_jitter=0,fit_rejected_image=0,fit_only=0;
+    uint64_t fit_depth_pairs=0,fit_rejected_depth=0,fit_depth_local_only=0;
+    uint64_t far_pairs=0,edge_pairs=0,far_separated=0,edge_rejected=0,edge_restored=0;
     float fit_e_alt=0;uint32_t fit_photo_tested=0,fit_photo_better=0,fit_photo_worse=0,fit_photo_regions=0,fit_photo_good=0;float fit_photo_e_fit=0,fit_photo_e_cam=0;
     // VARIANT flow/frame-candidates (core/flow_candidates.hpp), over completed pairs: pairs the pass ran
     // on, pairs where a block took a candidate, blocks that had a candidate to compare, blocks that

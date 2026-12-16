@@ -122,6 +122,8 @@ struct Settings {
     // kept out of DLSS and upscaled by NIS at this sharpness. [j2] hud_nis.
     std::atomic<uint32_t> j2_hud_nis{50};
     std::atomic<uint32_t> j2_upscaler{0}; // the upscaler family asked for: 0 DLSS, 1 FSR 3.1 (core/upscaler_choice.hpp); [j2] upscaler; live (More: DLSS | FSR 3.1, no restart)
+    // VARIANT: dlss/see-through-mask (j2/see_through.hpp): 1 on (default), 0 off; [j2] see_through; live (Debug menu).
+    std::atomic<uint32_t> j2_see_through{1};
     std::atomic<uint32_t> j2_jitter_r2{1}; // jitter sequence: 1 R2, 0 Halton 2,3; [j2] jitter_sequence_v2; live (Debug menu)
     // Fold the shading, live test (core/fold_shading.hpp): 0 DLAA, 1 Quality (2x1 blocks), 2 Performance
     // (2x2 blocks). Menu only and never saved: every launch starts on DLAA.
@@ -221,6 +223,13 @@ struct Settings {
     std::atomic<uint32_t> camera_trust_in_time{1};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
+    // Per-game diagnostic controls. A fresh run can isolate one motion change
+    // without changing the model, sampling, camera provider or other settings.
+    static constexpr uint32_t kCameraDepth=1, kFarLayers=2, kDepthEdges=4;
+    static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
+    std::atomic<uint32_t> motion_checks{kMotionChecks};
+    std::atomic<bool> motion_trace{false};
+    std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.

@@ -19,6 +19,9 @@ Texture2D<uint>   t_cost  : register(t4);
 Texture2D<float4> t_cur   : register(t5);
 Texture2D<float4> t_prev  : register(t6);
 Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidate, z agreeing pairs so far
+ByteAddressBuffer t_camera : register(t8); // accept only: decision from camera_fit_gpu.hpp
+Texture2D<float4> t_prior_raster : register(t9); // raw RGB and quantised depth from the preceding frame
+Texture2D<float> t_expansion : register(t10); // 0.5 marks a valid separated far layer
 RWTexture2D<float4> u_enc : register(u0);
 RWTexture2D<float>  u_mask : register(u1);
 RWByteAddressBuffer u_cnt : register(u2);
@@ -71,7 +74,18 @@ void encode(uint3 id : SV_DispatchThreadID) {
     if (any(isnan(raw_color)) || any(isinf(raw_color))) raw_color = 0;
     if (mode == 1) { raw_color = max(raw_color, 0.0); raw_color = srgb_encode(raw_color / (1.0 + raw_color)); }
     else raw_color = saturate(raw_color);
-    u_hist[id.xy] = float4(raw_color, 1.0); // encode pass's private raw-colour UAV
+    // Only this private raw raster has spare alpha. RGB is still used by the
+    // jitter and stillness probes. Keep eight levels per octave of distance
+    // from clear depth (exponent + top three mantissa bits). Zero abstains.
+    float surface = 0;
+    if ((has_cost & 0x20000u) != 0) {
+        float z = t_valid[id.xy]; // encode only: the current raster depth
+        if (z > 0.0 && z < 1.0) {
+            float d = (has_cost & 0x40000u) ? z : 1.0 - z;
+            surface = clamp(int(asuint(d) >> 20) - 96*8, 1, 255) / 255.0;
+        }
+    }
+    u_hist[id.xy] = float4(raw_color, surface);
 }
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // Mean luma difference over 3x3 encoded texels between the current image at p
@@ -101,10 +115,77 @@ float texture_at(float2 p) {
     }
     return hi - lo;
 }
-groupshared uint gs[10];
+// A moving surface may momentarily travel at exactly the sample step that
+// depth rejected for the camera. Look for measurements on this surface that
+// already followed the same motion on the preceding pair. Never borrow
+// another pixel's vector. Only the current pixel's raw match can pass.
+bool surface_track(int2 p, int2 from, float2 r) {
+    float d = t_color[p].a; // accept binds the raw raster with packed depth
+    if (d == 0) return false;
+    const int2 offsets[8] = {int2(-4,0),int2(4,0),int2(0,-4),int2(0,4),
+                             int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4)};
+    uint support = 0;
+    [loop] for (uint k=0; k<8; ++k) {
+        int2 o = offsets[k];
+        float2 prior = t_hist[from+o].xy;
+        if (length(prior-r) > 0.25 || t_valid[p+o] <= 0 || length(t_res[p+o]-r) > 0.25) continue;
+        if (abs(t_color[p+o].a-d) > 1.5/255.0 || abs(t_color[p+o/2].a-d) > 1.5/255.0) continue;
+        if (++support == 2) return true;
+    }
+    return false;
+}
+// At an outline a rectangular colour patch can score the surface behind
+// the pixel. Compare the same surface on both raw rasters. Only reconsider
+// an existing measured vector. Missing evidence leaves the old result alone.
+// 0 abstain, 1 reject the local match, 2 support it.
+uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
+    float d = t_color[p].a;
+    if (d == 0.0 || any(p < 3) || any(p >= int2(w,h)-3)) return 0;
+    float4 cross_z = float4(t_color[p+int2(-2,0)].a,t_color[p+int2(2,0)].a,
+                           t_color[p+int2(0,-2)].a,t_color[p+int2(0,2)].a);
+    const float gap = 3.0/255.0, close = 1.5/255.0;
+    if (!any(abs(cross_z-d) >= gap)) return 0;
+    float2 base = float2(p)+0.5+float2(history_dx,history_dy);
+    float2 a = base+flow, b = base+camera;
+    if (any(min(a,b)<3) || any(max(a,b)>=float2(w,h)-3)) return 0;
+    bool front = any(d-cross_z >= gap);
+    uint n=0, nf=0, nc=0, agreeing=0;
+    float ef=0, ec=0, lo=1, hi=0;
+    [loop] for (int y=-2;y<=2;y+=2) {
+        [unroll] for (int x=-2;x<=2;x+=2) {
+            int2 o=int2(x,y);
+            float4 now=t_color[p+o];
+            if (abs(now.a-d)>close) continue;
+            if (!passed && (x || y) && t_valid[p+o]>0 &&
+                length(t_raw[p+o]-flow)<=0.5) ++agreeing;
+            float zf=t_prior_raster[int2(a)+o].a, zc=t_prior_raster[int2(b)+o].a;
+            float c=luma(now.rgb);
+            lo=min(lo,c);hi=max(hi,c);++n;
+            if (abs(zf-d)<=close) {
+                ++nf;ef+=abs(c-luma(t_prior_raster.SampleLevel(s_lin,(a+o)/float2(w,h),0).rgb));
+            }
+            if (abs(zc-d)<=close) {
+                ++nc;ec+=abs(c-luma(t_prior_raster.SampleLevel(s_lin,(b+o)/float2(w,h),0).rgb));
+            }
+        }
+    }
+    if (n<3) return 0;
+    if (passed) {
+        // A previously hidden background cannot be validated by borrowing
+        // a nearer moving silhouette. Leave it with the camera.
+        // Sub-pixel coverage changes can cost two taps on a curved foreground.
+        // Do not discard a measured foreground match on that ambiguity alone.
+        if (front ? (nf<=1 && nc>=4) : (nf+2<=nc || nf*2<n)) return 1;
+        if (!front && nf<=nc && ec*nf <= ef*nc && nc>=3) return 1;
+    } else if (front && agreeing>=2 && nf>=3 && nf>=nc && nf*4>=3*n && hi-lo>=texture_min && ef < 0.045*nf) {
+        if (nf>=nc+2 || (nc>=3 && ef*nc<0.5*ec*nf)) return 2;
+    }
+    return 0;
+}
+groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 10) gs[gi] = 0;
+    if (gi < 12) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
         uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
@@ -112,6 +193,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cost = 0;
         bool costed = false;
         bool strong_match = false;
+        bool clear_motion = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -125,6 +207,22 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             costed = true;
             if (cost > cost_max) why = 3;
         }
+        bool disputed = t_camera.Load(61 * 4) != 0u;
+        bool tracked = false;
+        int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + float2(history_dx,history_dy)));
+        [branch] if (why == 0 && disputed) {
+            float2 rejected = asfloat(t_camera.Load2(62 * 4));
+            float2 diff = r - rejected;
+            if (dot(diff,diff) <= max(0.09, 0.1225*dot(rejected,rejected))) {
+                // A rejected sample step must not leak through local flow or
+                // start its own history. Preserve independently tracked motion.
+                if (have_hist == 0) why = 1;
+                else if (length(t_hist[origin].xy-r) > 0.25) {
+                    tracked = surface_track(id.xy,origin,r);
+                    if (!tracked) why = 1;
+                }
+            }
+        }
         if (why == 0) {
             float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y);
             float2 q = p + raw;
@@ -135,6 +233,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // Camera alone, under both jitter conventions: when the colour carries no jitter,
                 // the stabilised pair is shifted by dj and that shift is not object motion.
                 float e_cam = min(image_error(p, raw - r), image_error(p, raw - r + float2(dj_x, dj_y)));
+                // A decal, reflection or transparent surface can move across
+                // unrelated depth. Keep an already accepted, close image
+                // match that clearly beats the camera across the whole patch.
+                clear_motion = e_flow <= 0.02 && 2.0 * e_flow < e_cam;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
@@ -146,12 +248,25 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // own contrast. It can still refute the camera: when the camera's vector lands on a picture that
                 // differs by more than twice that contrast and the measured one matches four times better, the
                 // camera does not describe this pixel (a dark weapon or hand held in front of the camera, drawn
-                // with its own depth range). Anything less stays refused as before.
-                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
+                // with its own depth range). Weaker contrast needs independent surface support below.
+                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) {
+                    // Losing a whole-screen correction also removes the fallback
+                    // for dimmer parts of an independently moving object.
+                    if (!(disputed && have_hist != 0 && e_cam > 0.002 && e_flow <= 0.25 * e_cam)) why = 5;
+                    else if (!tracked && !surface_track(id.xy,origin,r)) why = 5;
+                }
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
                 else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
+        }
+        // frame_now contains the active diagnostic mask for this pass only.
+        if ((frame_now & 2u) && t_expansion[id.xy] == 0.5) InterlockedAdd(gs[7],1u);
+        bool restored=false;
+        [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
+            uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
+            if (verdict==1u) { why=5;strong_match=false;InterlockedAdd(gs[10],1u); }
+            if (verdict==2u) { why=0;restored=true; }
         }
         if (why == 0) {
             // Temporal agreement: the previous pair's candidate where this point came from.
@@ -167,12 +282,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (streak < float(agree_min)) why = 6;
         }
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
+        if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
+    if (gi < 12 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
 }
 
 )" R"(

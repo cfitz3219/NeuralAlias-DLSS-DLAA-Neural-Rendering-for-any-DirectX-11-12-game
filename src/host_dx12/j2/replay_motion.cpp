@@ -226,27 +226,27 @@ void Pass::harvest()
 }
 
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue* q, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference)
+                    const float viewport_jitter[2], const Reference* reference, float border)
 {
     Output out;
     if (!Ready() || !l || !depth || !rw || !rh) return out;
     harvest();
     na::observe::ReplayFrame f;
     if (!na::observe::ReplayTakeFrame(l, q, &f)) return out;
-    return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, false);
+    return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 
 Output Pass::Record(ID3D12GraphicsCommandList* l, ID3D12CommandQueue*, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, bool expanded)
+                    const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, float border)
 {
     Output out;
     if (!Ready() || !l || !depth || !rw || !rh || !f.cur || f.cur_draws.empty()) return out;
     harvest();
-    return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, expanded);
+    return record(l, depth, rw, rh, reversed, reset, viewport_jitter, reference, f, border);
 }
 
 Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_t rw, uint32_t rh, bool reversed, bool reset,
-                    const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, bool expanded)
+                    const float viewport_jitter[2], const Reference* reference, const na::observe::ReplayFrame& f, float border)
 {
     Output out;
     ++stats_.frames;
@@ -355,11 +355,13 @@ Output Pass::record(ID3D12GraphicsCommandList* l, ID3D12Resource* depth, uint32_
     Globals g{};
     g.w = rw; g.h = rh;
     g.jx = viewport_jitter ? viewport_jitter[0] : 0.f; g.jy = viewport_jitter ? viewport_jitter[1] : 0.f;
-    if (expanded) {
-        // The game's grid: clip -1..1 spans W+1 pixels starting half a pixel left of (and above) the
-        // target. The shader's pixel arithmetic then works on that grid unchanged.
-        g.w = rw + 1; g.h = rh + 1;
-        g.jx -= 0.5f; g.jy -= 0.5f;
+    if (border > 0.f) {
+        // The game's grid: clip -1..1 spans W + 2 border pixels starting `border` pixels left of (and above)
+        // the target (a whole number: the border is a half-integer). The shader's pixel arithmetic then works
+        // on that grid unchanged.
+        const uint32_t extra = static_cast<uint32_t>(2.f * border + .5f);
+        g.w = rw + extra; g.h = rh + extra;
+        g.jx -= border; g.jy -= border;
     }
     g.ref_mode = ref.mode | (fix ? 256u : 0u);
     g.depth_far = ref.depth_far; g.apart_px = ref.apart_px; g.apart_rel = ref.apart_rel;

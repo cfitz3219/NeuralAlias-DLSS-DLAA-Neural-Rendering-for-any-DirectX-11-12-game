@@ -2244,10 +2244,17 @@ void write_menu_progress(HANDLE log)
     {char line[160];const int n=snprintf(line,sizeof line,"j2jitter source=flow convention=%u epoch=%llu changes=%llu\r\n",
         cf.colour_jitter_convention,(unsigned long long)cf.colour_jitter_epoch,(unsigned long long)cf.colour_jitter_changes);
         if(n>0)WriteFile(log,line,DWORD((std::min)(n,int(sizeof(line)-1))),&cfw,nullptr);}
+    {char line[360];DWORD wrote=0;
+        const auto& cfg=na::settings::Get();
+        const int n=snprintf(line,sizeof line,"j2motion v=1 checks=%u trace=%u repeat=%u r2=%u far_pairs=%llu far_separated=%llu edge_pairs=%llu edge_rejected=%llu edge_restored=%llu\r\n",
+            cfg.motion_checks.load(),unsigned(cfg.motion_trace.load()),unsigned(cfg.motion_repeat.load()),cfg.j2_jitter_r2.load(),
+            (unsigned long long)cf.far_pairs,(unsigned long long)cf.far_separated,(unsigned long long)cf.edge_pairs,
+            (unsigned long long)cf.edge_rejected,(unsigned long long)cf.edge_restored);
+        if(n>0&&n<int(sizeof line))WriteFile(log,line,DWORD(n),&wrote,nullptr);}
     {char fl[700];DWORD fw=0;const double acc=cf.fit_accepted?1.0/double(cf.fit_accepted):0.0;
-        const int fn=snprintf(fl,sizeof fl,"j2camfit recorded=%llu collected=%llu accepted=%llu flow_passed=%llu rejected_jitter=%llu rejected_image=%llu fit_only=%llu reconstruct=%d reconstruct_frames=%llu accepted_e0_mean=%.4f accepted_e_mean=%.4f last{accepted=%d e0=%.4f e0_jitter=%.4f n0=%u e=%.4f n=%u t=[%.5f %.5f %.5f] r=[%.6f %.6f %.6f] image{tested=%u better=%u worse=%u e_fit=%.4f e_cam=%.4f regions=%u good=%u}}\r\n",
+        const int fn=snprintf(fl,sizeof fl,"j2camfit recorded=%llu collected=%llu accepted=%llu flow_passed=%llu rejected_jitter=%llu rejected_image=%llu depth_pairs=%llu rejected_depth=%llu depth_local_only=%llu fit_only=%llu reconstruct=%d reconstruct_frames=%llu accepted_e0_mean=%.4f accepted_e_mean=%.4f last{accepted=%d e0=%.4f e0_jitter=%.4f n0=%u e=%.4f n=%u t=[%.5f %.5f %.5f] r=[%.6f %.6f %.6f] image{tested=%u better=%u worse=%u e_fit=%.4f e_cam=%.4f regions=%u good=%u}}\r\n",
             (unsigned long long)cf.fit_recorded,(unsigned long long)cf.fit_collected,(unsigned long long)cf.fit_accepted,
-            (unsigned long long)cf.fit_flow_passed,(unsigned long long)cf.fit_rejected_jitter,(unsigned long long)cf.fit_rejected_image,(unsigned long long)cf.fit_only,
+            (unsigned long long)cf.fit_flow_passed,(unsigned long long)cf.fit_rejected_jitter,(unsigned long long)cf.fit_rejected_image,(unsigned long long)cf.fit_depth_pairs,(unsigned long long)cf.fit_rejected_depth,(unsigned long long)cf.fit_depth_local_only,(unsigned long long)cf.fit_only,
             cf.camera_reconstruct?1:0,(unsigned long long)cf.reconstruct_frames,cf.fit_e0_sum*acc,cf.fit_e_sum*acc,
             cf.fit_last_accepted?1:0,cf.fit_e0,cf.fit_e_alt,cf.fit_n0,cf.fit_e,cf.fit_n,cf.fit_theta[0],cf.fit_theta[1],cf.fit_theta[2],cf.fit_theta[3],cf.fit_theta[4],cf.fit_theta[5],
             cf.fit_photo_tested,cf.fit_photo_better,cf.fit_photo_worse,cf.fit_photo_e_fit,cf.fit_photo_e_cam,cf.fit_photo_regions,cf.fit_photo_good);
