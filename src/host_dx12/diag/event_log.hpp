@@ -74,6 +74,21 @@ inline std::string Recent()
     return out;
 }
 
+// For a fault handler: the newest lines, oldest first, written straight to `file` with no allocation, only if
+// the lock is free (the faulting thread may hold it inside Emit). False: nothing written.
+inline bool WriteRecentTo(HANDLE file)
+{
+    std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);
+    if (!lk.owns_lock() || file == INVALID_HANDLE_VALUE) return false;
+    const size_t first = (g_recent_next + kRecent - g_recent_count) % kRecent;
+    for (size_t i = 0; i < g_recent_count; ++i) {
+        const std::string& line = g_recent[(first + i) % kRecent];
+        DWORD written = 0;
+        if (!line.empty()) WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    }
+    return true;
+}
+
 // Edge detector: emits only when the value changes, so per-frame callers stay cheap.
 struct Edge {
     std::atomic<int64_t> last{INT64_MIN};

@@ -3324,7 +3324,7 @@ void draw_panel(bool just_opened)
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(pad_x,S(15)));
     ImGui::BeginChild("##content",{w,(std::max)(S(36),h-chrome_h-foot_h)},ImGuiChildFlags_AlwaysUseWindowPadding);
     if(na::settings::SafeStart()) {
-        na::ui::StatusLine(2,"The last session didn't end normally, so NeuralAlias started off. Your settings are saved; turn features back on when ready.");
+        na::ui::StatusLine(2,"The last session didn't end normally, so NeuralAlias started off. Your settings are saved; turn features back on when ready. What happened was saved: Report a Bug in the NeuralAlias app sends it.");
         const auto profile=na::fg::preset::GetStatus();
         if(profile.available && profile.result!=0)na::ui::StatusLine(2,"The driver preset could not be restored. Check Frame Generation details.");
     }

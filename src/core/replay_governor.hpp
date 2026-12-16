@@ -17,7 +17,10 @@
 //     but where nothing moves by itself (fog, water) is not switched on and off once a minute for ever.
 //     The wait returns to a minute as soon as replay finds something moving by itself;
 //   - a second without a flow measurement counts as "flow is not enough" (there is nothing else to
-//     describe things that move by themselves).
+//     describe things that move by themselves);
+//   - while the card's memory is short (core/memory_pressure.hpp) replay stops and does not start: its
+//     buffers are released by the routes a few seconds after it stops. When memory is enough again the
+//     picture is looked at afresh.
 #include <cstdint>
 
 namespace na::replay_governor {
@@ -31,6 +34,7 @@ enum class Why : uint32_t {
     NoRoom,     // off: flow is short, but the frame rate is too near the floor to start
     SparseInterface, // off: this mostly flat interface has no fresh motion measurement
     ScoutInconclusive, // off: the interface scout got neither a flow nor a mover measurement
+    MemoryShort, // off: the graphics card's memory is short; replay's buffers are released
 };
 
 inline const char* Name(Why w)
@@ -43,6 +47,7 @@ inline const char* Name(Why w)
     case Why::NoRoom: return "frame rate too near the floor to start";
     case Why::SparseInterface: return "waiting for motion evidence on a mostly flat interface";
     case Why::ScoutInconclusive: return "flat-interface scout received no motion evidence";
+    case Why::MemoryShort: return "graphics memory is short: replay's buffers are released";
     default: return "starting";
     }
 }
@@ -67,10 +72,16 @@ public:
     // One second. `unmeasured_pct` < 0: no flow measurement in that second. `movers` < 0: not known.
     // Returns true when the
     // decision or its reason changed (the caller logs it).
-    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false)
+    bool Step(uint32_t fps, int32_t unmeasured_pct, int64_t movers = -1, bool sparse_interface = false, bool memory_short = false)
     {
         const bool was_on = on_;
         const Why was = why_;
+        if (memory_short) {
+            on_ = false; why_ = Why::MemoryShort;
+            short_run_ = enough_run_ = low_run_ = still_run_ = quiet_run_ = 0;
+            return on_ != was_on || why_ != was;
+        }
+        if (why_ == Why::MemoryShort) why_ = Why::Starting; // memory is enough again: looked at afresh
         const uint32_t share = unmeasured_pct < 0 ? 100u : uint32_t(unmeasured_pct);
         // A blank panel often produces no flow receipts at all. Allow a
         // bounded scout for moving sprites even if the panel never changes.

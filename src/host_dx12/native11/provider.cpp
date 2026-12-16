@@ -30,6 +30,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/overlay/screen_sync.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
@@ -5037,6 +5038,11 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
             g_see11.done_frame.store(g_frame, std::memory_order_relaxed);
             return;
         }
+        const uint64_t st_bpp = bd.Format == DXGI_FORMAT_R32G32B32A32_FLOAT || bd.Format == DXGI_FORMAT_R32G32B32A32_TYPELESS ? 16
+                              : bd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || bd.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+                                        bd.Format == DXGI_FORMAT_R16G16B16A16_UNORM ? 8 : 4;
+        na::vram::Set("see_through_dx11_copy", uint64_t(bd.Width) * bd.Height * st_bpp,
+                      "the see-through mask: the game-side copy of the scene before its first see-through draw");
     }
     c->CopySubresourceRegion(g_see11.below.Get(), 0, 0, 0, 0, st_scene.Get(), 0, nullptr);
     g_see11.below_frame = g_frame;
@@ -6841,8 +6847,15 @@ void SetCameraUse(CameraUse use, bool rank_scene)
 void SetStillMeshJitter(bool asked) { g_vpj_still_asked.store(asked, std::memory_order_relaxed); }
 void SetSeeThroughWanted(bool wanted)
 {
-    if (g_see11.wanted.exchange(wanted, std::memory_order_relaxed) != wanted)
-        na::eventlog::Emit("see_through", "api=dx11 %s", wanted ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
+    if (g_see11.wanted.exchange(wanted, std::memory_order_relaxed) == wanted) return;
+    na::eventlog::Emit("see_through", "api=dx11 %s", wanted ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
+    // Called by DLAA on the immediate context's thread, like every user of `below`. Direct3D 11 keeps the
+    // texture alive until the graphics card has finished with it, so releasing here is safe at any time.
+    if (!wanted && g_see11.below) {
+        g_see11.below.Reset();
+        g_see11.below_frame = ~0ull;
+        na::vram::Set("see_through_dx11_copy", 0, "the see-through mask is not used: the game-side copy of the scene is released");
+    }
 }
 ID3D11Texture2D* SeeThroughBelow(uint64_t frame) { return g_see11.below && g_see11.below_frame == frame ? g_see11.below.Get() : nullptr; }
 int FormatSeeThrough(char* out, size_t capacity)

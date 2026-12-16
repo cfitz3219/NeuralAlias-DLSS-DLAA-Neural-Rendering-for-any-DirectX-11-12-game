@@ -40,6 +40,8 @@ try {
     # Logs from the last 6 hours, with the Windows user name taken out.
     $user = $env:USERNAME
     $since = (Get-Date).AddHours(-6)
+    $crashSince = (Get-Date).AddDays(-7)
+    $crashFiles = New-Object System.Collections.Generic.List[IO.FileInfo]
     $budget = 20MB
     $installed = New-Object System.Collections.Generic.List[string]
     $sources = @()
@@ -55,16 +57,33 @@ try {
         if (Test-Path -LiteralPath $mf) {
             try { $j = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json; if (-not $j.restoredUtc) { $installed.Add("$($d.Name): build $($j.sourceCommit)") } } catch { }
         }
-        $sources += @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -ge $since -and ($_.Name -match '^(status|startup)(-\d+)?\.log$' -or $_.Name -in 'manifest.json', 'NeuralAliasHost.ini') })
+        $files = @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue)
+        $sources += @($files | Where-Object { $_.LastWriteTime -ge $since -and ($_.Name -match '^(status|startup)(-\d+)?\.log$' -or $_.Name -in 'manifest.json', 'NeuralAliasHost.ini') })
+        # Crash records of the last week (sessions that did not end normally, and graphics device removals), with that
+        # session's own logs even when they are older than the window above. They go first.
+        $crashes = @($files | Where-Object { $_.LastWriteTime -ge $crashSince -and $_.Name -match '^NeuralAlias-(crash-\d+(-seen)?|dred-\d+)\.txt$' })
+        foreach ($c in $crashes) {
+            $crashFiles.Add($c)
+            $crashPid = [regex]::Match($c.Name, '\d+').Value
+            foreach ($l in @($files | Where-Object { $_.Name -in "status-$crashPid.log", "startup-$crashPid.log" })) { $crashFiles.Add($l) }
+        }
     }
     $il = Join-Path $state 'install-log.txt'
     if (Test-Path -LiteralPath $il) { $sources += Get-Item -LiteralPath $il }
     $skipped = 0
-    foreach ($f in @($sources | Sort-Object LastWriteTime -Descending)) {
+    $crashCount = @($crashFiles | Where-Object { $_.Name -like 'NeuralAlias-*' }).Count
+    $ordered = @($crashFiles | Sort-Object LastWriteTime -Descending) + @($sources | Sort-Object LastWriteTime -Descending)
+    $taken = @{}
+    foreach ($f in $ordered) {
+        if ($taken.ContainsKey($f.FullName)) { continue }
+        $taken[$f.FullName] = $true
         if ($f.Length -gt 8MB -or $budget - $f.Length -lt 0) { $skipped++; continue }
         $budget -= $f.Length
-        $text = [IO.File]::ReadAllText($f.FullName)
+        # A running game may still be writing the file: read it alongside the writer, and leave out what cannot be read.
+        try {
+            $fs = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            try { $text = (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        } catch { $skipped++; continue }
         if ($user) { $text = [regex]::Replace($text, [regex]::Escape($user), '<user>', 'IgnoreCase') }
         $dst = Join-Path $logs ((Split-Path -Leaf (Split-Path -Parent $f.FullName)) + '__' + $f.Name)
         [IO.File]::WriteAllText($dst, $text, (New-Object Text.UTF8Encoding($false)))
@@ -79,6 +98,7 @@ try {
         "Windows: $([Environment]::OSVersion.VersionString)",
         "Installed in games: $(if ($installed.Count) { $installed -join '; ' } else { 'none recorded' })",
         "Log files attached: $(@(Get-ChildItem -LiteralPath $logs -File).Count)$(if ($skipped) { " ($skipped left out for size)" })",
+        "Crash records (last 7 days): $crashCount",
         '', 'What happened:', $words) -join "`r`n"
     [IO.File]::WriteAllText((Join-Path $logs 'report.txt'), $body, (New-Object Text.UTF8Encoding($false)))
     $zip = Join-Path $work "$id-logs.zip"

@@ -313,7 +313,8 @@ add_library(host_dx12 STATIC
   src/host_dx12/adapters/tlou1/timing.cpp
   src/host_dx12/host_boot/host_boot.cpp
   src/host_dx12/on12/d3d11_on12.cpp
-  src/host_dx12/host_boot/session.cpp)
+  src/host_dx12/host_boot/session.cpp
+  src/host_dx12/diag/crash_note.cpp)
 target_include_directories(host_dx12 PRIVATE "${CMAKE_BINARY_DIR}/generated/j2_flow")
 target_include_directories(host_dx12 PRIVATE "${NA_SHARPEN_DIR}")
 add_dependencies(host_dx12 flow_programs_built sharpen_programs_built)

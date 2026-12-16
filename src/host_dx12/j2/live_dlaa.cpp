@@ -3,6 +3,7 @@
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/camera_trust.hpp"
 #include "host_dx12/diag/flow_pairs.hpp"
@@ -2857,6 +2858,10 @@ struct SeeThroughState {
     std::mutex m;
     std::unordered_map<uint64_t, bool> shading; // pixel shader -> part of the solid scene's own shading
     std::atomic<uint64_t> copies{0}, shading_draws{0}, unknown_reads{0}, other_state{0}, not_kept{0}, masks{0}, not_used{0};
+    // The targets each evaluation slot's recorded mask pass reads and writes. A slot is reused only after its
+    // frame has left the graphics card (kRing), so targets dropped from `targets` (switched off, resized, memory
+    // short) are freed once no recorded pass can still use them.
+    std::shared_ptr<na::j2::see_through::Targets> held[2 * kRing];
 };
 SeeThroughState& g_see = *new SeeThroughState; // recordings may still call in during process teardown
 // The listener (observe::SetSeeThroughListener): right before a draw that blends over the scene colour.
@@ -2929,7 +2934,11 @@ void see_through_listen(bool on)
     if (g_see.listening == on) return;
     g_see.listening = on;
     na::observe::SetSeeThroughListener(on ? &see_through_draw : nullptr);
-    if (!on) { std::atomic_store(&g_see.targets, std::shared_ptr<na::j2::see_through::Targets>()); g_see.last_frame = 0; }
+    if (!on) {
+        if (std::atomic_load(&g_see.targets)) na::vram::Set("see_through_dx12", 0, "the see-through mask is not used: its copy of the scene and its mask are released");
+        std::atomic_store(&g_see.targets, std::shared_ptr<na::j2::see_through::Targets>());
+        g_see.last_frame = 0;
+    }
     na::eventlog::Emit("see_through", "api=dx12 %s", on ? "on: the scene is copied before its first see-through draw and DLSS is told where it changed" : "off");
 }
 // ---- Fold the shading ---------------------
@@ -6330,13 +6339,16 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     }
     {   // VARIANT: dlss/see-through-mask: where the game painted something see-through over the scene this frame.
         namespace st = na::j2::see_through;
+        na::memory_watch::Tick(g.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
         const char* see_why = nullptr;
         if (!na::settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
         else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (smear >= 0) see_why = "a smear test is running";
         else if (color_msaa || csub != 0) see_why = "the scene picture is multisampled or not a plain picture";
         else if (rw != w || rh != h || (phys && phys->world_level)) see_why = "the picture is not at full size on this path";
         see_through_listen(!see_why); // nothing is copied while the mask is not used
+        if (see_why && g.slot < 2 * kRing) g_see.held[g.slot].reset(); // this slot's last pass has left the card
         if (!see_why) {
             auto see_t = g_see.targets;
             if (!see_t || !see_t->below || !see_t->Fits(color.Get())) {
@@ -6345,7 +6357,10 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
                 std::atomic_store(&g_see.targets, see_t);
                 g_see.last_frame = 0;
                 na::eventlog::Emit("see_through", "api=dx12 working pictures %s for %ux%u", see_t ? "made" : "COULD NOT be made", w, h);
+                na::vram::Set("see_through_dx12", see_t ? na::vram::SizeOf(see_t->below.Get()) + na::vram::SizeOf(see_t->mask.Get()) : 0,
+                              "the see-through mask: a copy of the scene before its first see-through draw, and the mask");
             }
+            if (g.slot < 2 * kRing) g_see.held[g.slot] = see_t; // kept until this slot's frame has left the card
             if (see_t) {
                 const bool see_follows = g_see.last_frame && g.frame == g_see.last_frame + 1;
                 if (inl) na::gputime::Begin(l, 3);
