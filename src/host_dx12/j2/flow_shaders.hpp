@@ -19,6 +19,7 @@ Texture2D<uint>   t_cost  : register(t4);
 Texture2D<float4> t_cur   : register(t5);
 Texture2D<float4> t_prev  : register(t6);
 Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidate, z agreeing pairs so far
+ByteAddressBuffer t_camera : register(t8); // accept only: decision from camera_fit_gpu.hpp
 RWTexture2D<float4> u_enc : register(u0);
 RWTexture2D<float>  u_mask : register(u1);
 RWByteAddressBuffer u_cnt : register(u2);
@@ -71,7 +72,18 @@ void encode(uint3 id : SV_DispatchThreadID) {
     if (any(isnan(raw_color)) || any(isinf(raw_color))) raw_color = 0;
     if (mode == 1) { raw_color = max(raw_color, 0.0); raw_color = srgb_encode(raw_color / (1.0 + raw_color)); }
     else raw_color = saturate(raw_color);
-    u_hist[id.xy] = float4(raw_color, 1.0); // encode pass's private raw-colour UAV
+    // Only this private raw raster has spare alpha. RGB is still used by the
+    // jitter and stillness probes. Keep eight levels per octave of distance
+    // from clear depth (exponent + top three mantissa bits). Zero abstains.
+    float surface = 0;
+    if ((has_cost & 0x20000u) != 0) {
+        float z = t_valid[id.xy]; // encode only: the current raster depth
+        if (z > 0.0 && z < 1.0) {
+            float d = (has_cost & 0x40000u) ? z : 1.0 - z;
+            surface = clamp(int(asuint(d) >> 20) - 96*8, 1, 255) / 255.0;
+        }
+    }
+    u_hist[id.xy] = float4(raw_color, surface);
 }
 float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 // Mean luma difference over 3x3 encoded texels between the current image at p
@@ -101,6 +113,25 @@ float texture_at(float2 p) {
     }
     return hi - lo;
 }
+// A moving surface may momentarily travel at exactly the sample step that
+// depth rejected for the camera. Look for measurements on this surface that
+// already followed the same motion on the preceding pair. Never borrow
+// another pixel's vector. Only the current pixel's raw match can pass.
+bool surface_track(int2 p, int2 from, float2 r) {
+    float d = t_color[p].a; // accept binds the raw raster with packed depth
+    if (d == 0) return false;
+    const int2 offsets[8] = {int2(-4,0),int2(4,0),int2(0,-4),int2(0,4),
+                             int2(-4,-4),int2(4,-4),int2(-4,4),int2(4,4)};
+    uint support = 0;
+    [loop] for (uint k=0; k<8; ++k) {
+        int2 o = offsets[k];
+        float2 prior = t_hist[from+o].xy;
+        if (length(prior-r) > 0.25 || t_valid[p+o] <= 0 || length(t_res[p+o]-r) > 0.25) continue;
+        if (abs(t_color[p+o].a-d) > 1.5/255.0 || abs(t_color[p+o/2].a-d) > 1.5/255.0) continue;
+        if (++support == 2) return true;
+    }
+    return false;
+}
 groupshared uint gs[10];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -125,6 +156,22 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             costed = true;
             if (cost > cost_max) why = 3;
         }
+        bool disputed = t_camera.Load(61 * 4) != 0u;
+        bool tracked = false;
+        int2 origin = int2(floor(float2(id.xy) + 0.5 + raw + float2(history_dx,history_dy)));
+        [branch] if (why == 0 && disputed) {
+            float2 rejected = asfloat(t_camera.Load2(62 * 4));
+            float2 diff = r - rejected;
+            if (dot(diff,diff) <= max(0.09, 0.1225*dot(rejected,rejected))) {
+                // A rejected sample step must not leak through local flow or
+                // start its own history. Preserve independently tracked motion.
+                if (have_hist == 0) why = 1;
+                else if (length(t_hist[origin].xy-r) > 0.25) {
+                    tracked = surface_track(id.xy,origin,r);
+                    if (!tracked) why = 1;
+                }
+            }
+        }
         if (why == 0) {
             float2 p = float2(id.xy) + 0.5 - float2(jitter_x,jitter_y);
             float2 q = p + raw;
@@ -146,8 +193,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // own contrast. It can still refute the camera: when the camera's vector lands on a picture that
                 // differs by more than twice that contrast and the measured one matches four times better, the
                 // camera does not describe this pixel (a dark weapon or hand held in front of the camera, drawn
-                // with its own depth range). Anything less stays refused as before.
-                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) why = 5;
+                // with its own depth range). Weaker contrast needs independent surface support below.
+                else if (flat && !(e_cam > 2.0 * texture_min && e_flow <= 0.25 * e_cam)) {
+                    // Losing a whole-screen correction also removes the fallback
+                    // for dimmer parts of an independently moving object.
+                    if (!(disputed && have_hist != 0 && e_cam > 0.002 && e_flow <= 0.25 * e_cam)) why = 5;
+                    else if (!tracked && !surface_track(id.xy,origin,r)) why = 5;
+                }
                 // An individual match without temporal agreement can support another
                 // measurement on this surface. It cannot directly supply motion.
                 else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
