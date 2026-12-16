@@ -225,6 +225,7 @@ struct Settings {
     static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
     std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
+    std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // J2 DLSS render preset ([j2] preset_v2; 255 = Automatic: L for DLAA/Quality, M for Balanced/Performance; 12 = L, 0 = NVIDIA default)
