@@ -1885,6 +1885,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         id.cut_reason = measured ? 0u : static_cast<uint32_t>(cam.cut_reason);
         id.flow_ran = in.tier3_valid_flag || in.tier1_valid_flag || in.estimated_valid_flag;
         id.flow_loosen = settings::kObjectFlowLoosen;
+        id.motion_origin = flow.origin;
         id.flow_jitter_x = flow.frame.jitter[0];
         id.flow_jitter_y = flow.frame.jitter[1];
         id.flow_jitter_convention = flow.colour_convention;

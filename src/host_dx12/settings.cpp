@@ -348,6 +348,14 @@ const wchar_t* FrameGenerationGameKey() { return g_fg_game; }
 void Load()
 {
     load_from(g_ini_defaults, false);
+    // Test controls belong to this game only. Never persist them into the
+    // user's shared menu preferences or inherit them from a different game.
+    wchar_t checks[16]{};
+    if (g_ini_defaults[0]) GetPrivateProfileStringW(L"diagnostics", L"motion_checks", L"", checks, 16, g_ini_defaults);
+    g_settings.motion_checks.store(checks[0]>=L'0' && checks[0]<=L'7' && !checks[1] ?
+        uint32_t(checks[0]-L'0') : Settings::kMotionChecks);
+    g_settings.motion_repeat.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_repeat", 1, g_ini_defaults) != 0);
+    g_settings.motion_trace.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"motion_trace", 0, g_ini_defaults) == 1);
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
     load_from(g_ini_user, true); // user choices win when present

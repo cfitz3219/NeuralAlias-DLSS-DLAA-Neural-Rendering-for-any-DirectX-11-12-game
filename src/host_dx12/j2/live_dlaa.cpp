@@ -488,6 +488,7 @@ struct State {
         uint32_t camera_source = 0, cut_reason = 0;
         uint64_t camera_age = 0, selection_version = 0;
         bool tracker_restart = false, flow_ran = false;
+        na::diag::MotionOrigin motion_origin{};
         ID3D12Resource* scene_color = nullptr; // exact pre-flow/pre-post copy of this deferred input
         float flow_jitter_x=0,flow_jitter_y=0;uint32_t flow_jitter_convention=0;uint64_t flow_jitter_epoch=0;
         ID3D12Resource *flow_residual = nullptr, *flow_valid = nullptr, *flow_mask = nullptr; // this frame's tier 3 (NPSR)
@@ -6102,6 +6103,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.def.selection_version = pending.selection_version;
         g.def.tracker_restart = tracker_restart; g.def.cut_reason = cam.cut_reason;
         g.def.flow_ran = flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr;
+        g.def.motion_origin = pending.compute_flow.origin;
         g.def.scene_color = g.color_in.Get();
         g.def.flow_jitter_x=pending.compute_flow.frame.jitter[0];g.def.flow_jitter_y=pending.compute_flow.frame.jitter[1];
         g.def.flow_jitter_convention=pending.compute_flow.colour_convention;g.def.flow_jitter_epoch=pending.compute_flow.colour_epoch;
@@ -6581,6 +6583,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         ci.tracker_restart = tracker_restart ? 1u : 0u; ci.cut_reason = static_cast<uint32_t>(cam.cut_reason);
         ci.depth_reversed = reversed ? 1u : 0u;
         ci.flow_ran = (flow_tier.total != nullptr || flow_tier.residual != nullptr || flow_tier.fix != nullptr) ? 1u : 0u;
+        ci.motion_origin = pending.compute_flow.origin;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;
         ci.raster_jitter_x = static_cast<float>(cam.jitter_px_x); ci.raster_jitter_y = static_cast<float>(cam.jitter_px_y);
         ci.flow_jitter_x=pending.compute_flow.frame.jitter[0];ci.flow_jitter_y=pending.compute_flow.frame.jitter[1];
@@ -9679,6 +9682,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         ci.camera_cut = d.reset ? 1u : 0u;
         ci.depth_reversed = d.reversed ? 1u : 0u;
         ci.flow_ran = d.flow_ran ? 1u : 0u;
+        ci.motion_origin = d.motion_origin;
         ci.flow_jitter_x=d.flow_jitter_x;ci.flow_jitter_y=d.flow_jitter_y;
         ci.flow_jitter_convention=d.flow_jitter_convention;ci.flow_jitter_epoch=d.flow_jitter_epoch;
         ci.flow_loosen = na::settings::kObjectFlowLoosen;

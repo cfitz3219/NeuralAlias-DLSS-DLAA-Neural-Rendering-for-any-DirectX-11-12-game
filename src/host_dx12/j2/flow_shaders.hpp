@@ -20,6 +20,8 @@ Texture2D<float4> t_cur   : register(t5);
 Texture2D<float4> t_prev  : register(t6);
 Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidate, z agreeing pairs so far
 ByteAddressBuffer t_camera : register(t8); // accept only: decision from camera_fit_gpu.hpp
+Texture2D<float4> t_prior_raster : register(t9); // raw RGB and quantised depth from the preceding frame
+Texture2D<float> t_expansion : register(t10); // 0.5 marks a valid separated far layer
 RWTexture2D<float4> u_enc : register(u0);
 RWTexture2D<float>  u_mask : register(u1);
 RWByteAddressBuffer u_cnt : register(u2);
@@ -132,10 +134,58 @@ bool surface_track(int2 p, int2 from, float2 r) {
     }
     return false;
 }
-groupshared uint gs[10];
+// At an outline a rectangular colour patch can score the surface behind
+// the pixel. Compare the same surface on both raw rasters. Only reconsider
+// an existing measured vector. Missing evidence leaves the old result alone.
+// 0 abstain, 1 reject the local match, 2 support it.
+uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
+    float d = t_color[p].a;
+    if (d == 0.0 || any(p < 3) || any(p >= int2(w,h)-3)) return 0;
+    float4 cross_z = float4(t_color[p+int2(-2,0)].a,t_color[p+int2(2,0)].a,
+                           t_color[p+int2(0,-2)].a,t_color[p+int2(0,2)].a);
+    const float gap = 3.0/255.0, close = 1.5/255.0;
+    if (!any(abs(cross_z-d) >= gap)) return 0;
+    float2 base = float2(p)+0.5+float2(history_dx,history_dy);
+    float2 a = base+flow, b = base+camera;
+    if (any(min(a,b)<3) || any(max(a,b)>=float2(w,h)-3)) return 0;
+    bool front = any(d-cross_z >= gap);
+    uint n=0, nf=0, nc=0, agreeing=0;
+    float ef=0, ec=0, lo=1, hi=0;
+    [loop] for (int y=-2;y<=2;y+=2) {
+        [unroll] for (int x=-2;x<=2;x+=2) {
+            int2 o=int2(x,y);
+            float4 now=t_color[p+o];
+            if (abs(now.a-d)>close) continue;
+            if (!passed && (x || y) && t_valid[p+o]>0 &&
+                length(t_raw[p+o]-flow)<=0.5) ++agreeing;
+            float zf=t_prior_raster[int2(a)+o].a, zc=t_prior_raster[int2(b)+o].a;
+            float c=luma(now.rgb);
+            lo=min(lo,c);hi=max(hi,c);++n;
+            if (abs(zf-d)<=close) {
+                ++nf;ef+=abs(c-luma(t_prior_raster.SampleLevel(s_lin,(a+o)/float2(w,h),0).rgb));
+            }
+            if (abs(zc-d)<=close) {
+                ++nc;ec+=abs(c-luma(t_prior_raster.SampleLevel(s_lin,(b+o)/float2(w,h),0).rgb));
+            }
+        }
+    }
+    if (n<3) return 0;
+    if (passed) {
+        // A previously hidden background cannot be validated by borrowing
+        // a nearer moving silhouette. Leave it with the camera.
+        // Sub-pixel coverage changes can cost two taps on a curved foreground.
+        // Do not discard a measured foreground match on that ambiguity alone.
+        if (front ? (nf<=1 && nc>=4) : (nf+2<=nc || nf*2<n)) return 1;
+        if (!front && nf<=nc && ec*nf <= ef*nc && nc>=3) return 1;
+    } else if (front && agreeing>=2 && nf>=3 && nf>=nc && nf*4>=3*n && hi-lo>=texture_min && ef < 0.045*nf) {
+        if (nf>=nc+2 || (nc>=3 && ef*nc<0.5*ec*nf)) return 2;
+    }
+    return 0;
+}
+groupshared uint gs[12];
 [numthreads(8, 8, 1)]
 void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 10) gs[gi] = 0;
+    if (gi < 12) gs[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     if (id.x < w && id.y < h) {
         uint why = 0; // 0 accepted, 1 invalid, 2 small, 3 cost, 4 offscreen, 5 image (or flat), 6 flicker (no agreement yet)
@@ -143,6 +193,7 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cost = 0;
         bool costed = false;
         bool strong_match = false;
+        bool clear_motion = false;
         float v = t_valid[id.xy];
         float2 r = t_res[id.xy];
         float2 raw = t_raw[id.xy];
@@ -182,6 +233,10 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 // Camera alone, under both jitter conventions: when the colour carries no jitter,
                 // the stabilised pair is shifted by dj and that shift is not object motion.
                 float e_cam = min(image_error(p, raw - r), image_error(p, raw - r + float2(dj_x, dj_y)));
+                // A decal, reflection or transparent surface can move across
+                // unrelated depth. Keep an already accepted, close image
+                // match that clearly beats the camera across the whole patch.
+                clear_motion = e_flow <= 0.02 && 2.0 * e_flow < e_cam;
                 // Camera wins an ambiguous match. The old absolute .02 allowance
                 // admitted nonzero motion even when camera-only was exact (WWII
                 // still timber). Requiring actual improvement preserves real slow
@@ -205,6 +260,14 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 else strong_match = !flat && e_cam > texture_min && e_flow <= 0.25 * e_cam;
             }
         }
+        // frame_now contains the active diagnostic mask for this pass only.
+        if ((frame_now & 2u) && t_expansion[id.xy] == 0.5) InterlockedAdd(gs[7],1u);
+        bool restored=false;
+        [branch] if ((frame_now & 4u) && ((why==0 && !clear_motion) || why==5)) {
+            uint verdict=edge_verdict(id.xy,raw,raw-r,why==0);
+            if (verdict==1u) { why=5;strong_match=false;InterlockedAdd(gs[10],1u); }
+            if (verdict==2u) { why=0;restored=true; }
+        }
         if (why == 0) {
             // Temporal agreement: the previous pair's candidate where this point came from.
             if (have_hist != 0) {
@@ -219,12 +282,13 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             if (streak < float(agree_min)) why = 6;
         }
         u_hist[id.xy] = why == 0 || why == 6 ? float4(r, streak, strong_match ? 1.0 : 0.0) : float4(0, 0, 0, 0);
+        if (restored && why==0) InterlockedAdd(gs[11],1u);
         u_mask[id.xy] = why == 0 ? 1.0 : 0.0;
         InterlockedAdd(gs[why], 1u);
         if (costed) { InterlockedAdd(gs[8], cost); InterlockedAdd(gs[9], 1u); }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 10 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
+    if (gi < 12 && gs[gi] != 0) u_cnt.InterlockedAdd(cnt_off + gi * 4, gs[gi]);
 }
 
 )" R"(

@@ -221,6 +221,13 @@ struct Settings {
     std::atomic<uint32_t> camera_trust_in_time{1};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
+    // Per-game diagnostic controls. A fresh run can isolate one motion change
+    // without changing the model, sampling, camera provider or other settings.
+    static constexpr uint32_t kCameraDepth=1, kFarLayers=2, kDepthEdges=4;
+    static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
+    std::atomic<uint32_t> motion_checks{kMotionChecks};
+    std::atomic<bool> motion_trace{false};
+    std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.
