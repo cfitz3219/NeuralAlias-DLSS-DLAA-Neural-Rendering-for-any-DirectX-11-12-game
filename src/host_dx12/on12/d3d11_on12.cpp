@@ -332,7 +332,7 @@ void install_native(ID3D11Device* device)
             // the same step as the DX12 route. This route's samplers follow the bias live (native11/samplers.cpp),
             // so the step is not gated on the DX12 route's live mip engine (it was, and never applied: HoI4,
             // 2026-11-27, applied_bias unchanged at Performance).
-            // The total follows the actual rendering method or the number picked in the menu.
+            // The total follows the level on screen or the number picked in the menu.
             return na::j2::Enabled() && !na::j2::Paused() ? na::settings::LodBias(na::settings::Get()) : 0.f;
         }, [] { return na::settings::ComparisonBaseline() ? 0u : na::observe::SamplerAfActionWanted(); }))
         note("native DX11 route: the sampler hooks (texture detail / AF) could not be installed");

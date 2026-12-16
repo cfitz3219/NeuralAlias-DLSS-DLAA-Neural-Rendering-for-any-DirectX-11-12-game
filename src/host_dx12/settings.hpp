@@ -129,8 +129,6 @@ struct Settings {
     // The level that is on screen now (same values as j2_fold_mode: 0 DLAA, 1 Quality, 2 Performance,
     // 3 Balanced), written by the route that delivers it. Not saved. The LOD bias follows it.
     std::atomic<uint32_t> j2_level_shown{0};
-    // The same Performance level can use either a smaller render target or 2x2 shading.
-    std::atomic<bool> j2_folded_dlss_performance{false};
     // Anisotropic filtering on the game's world textures, no menu control:
     // hidden [j2] anisotropic_filter = -1 automatic (default), 0 off (the game's own), 16 forced.
     // Re-read live when either ini changes (PollHiddenSettings). Rule: core/anisotropic_auto.hpp.
@@ -269,29 +267,16 @@ struct Settings {
 };
 
 Settings& Get();
-// The nonzero target replaces the material sampler's own bias. Zero restores the original.
+// Both smaller render targets and block shading use the same per-level totals.
+// NVIDIA DLSS SR guide 3.5 gives log2(render width / output width) - 1 at zero
+// native bias and epsilon. Standard Quality gives -1.58 and Performance -2.00.
+// NeuralAlias deliberately uses -2.25 for Performance and -2.00 for Balanced.
+// A nonzero target replaces the game's sampler bias. Zero keeps the original.
 constexpr int32_t LevelLodBiasX100(uint32_t level) { return level == 1 ? -158 : level == 3 ? -200 : level == 2 ? -225 : -100; }
-// Publish the drawing method even if the menu level stays at Performance. Both affect the bias.
-inline bool SetTextureLevel(Settings& s, uint32_t level, bool folded_dlss)
-{
-    const bool folded_perf = level == 2 && folded_dlss;
-    if (s.j2_level_shown.load(std::memory_order_relaxed) == level &&
-        s.j2_folded_dlss_performance.load(std::memory_order_relaxed) == folded_perf) return false;
-    s.j2_folded_dlss_performance.store(folded_perf, std::memory_order_relaxed);
-    s.j2_level_shown.store(level, std::memory_order_relaxed);
-    return true;
-}
-inline int32_t AutomaticLodBiasX100(const Settings& s, uint32_t level)
-{
-    // With 2x2 shading, moving one mip finer recovers detail without amplifying
-    // aliasing as strongly as the smaller render target's -2.25 setting.
-    if (level == 2 && s.j2_folded_dlss_performance.load(std::memory_order_relaxed)) return -100;
-    return LevelLodBiasX100(level);
-}
 inline int32_t LodBiasX100(const Settings& s, uint32_t level)
 {
     const int32_t c = s.j2_texture_detail_x100.load(std::memory_order_relaxed);
-    return c > 0 ? AutomaticLodBiasX100(s, level) : (c < -300 ? -300 : c);
+    return c > 0 ? LevelLodBiasX100(level) : (c < -300 ? -300 : c); // a hand-picked total: 0 to -3.00
 }
 // For the level on screen now.
 inline int32_t LodBiasX100(const Settings& s) { return LodBiasX100(s, s.j2_level_shown.load(std::memory_order_relaxed)); }

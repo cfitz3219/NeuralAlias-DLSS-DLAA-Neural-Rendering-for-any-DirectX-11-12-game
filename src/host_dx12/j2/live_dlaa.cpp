@@ -2862,6 +2862,7 @@ struct FoldPass {
     na::fold::Spacing spacing = na::fold::JitterSpacing(na::fold::Mode::Off, na::fold::Mode::Off); // this frame's sample spacing
     uint32_t rate_set = 0;
     uint64_t rate_frame = 0;
+    int mip_extra = 0;
     // Counters and the plain-word state for the menu and the log.
     uint64_t shown_frames[na::fold::kModes]{}, warm_frames = 0, warm_failed = 0, coarse_frames = 0, fine_frames = 0, unable_frames = 0;
     // One DLSS feature at a time (fold block): the feature the mode being prepared needs is started right
@@ -2917,12 +2918,14 @@ void fold_advance(bool running)
             na::eventlog::Emit("fold", "jitter setting: on=%d pattern=%s level=%s", on, pattern ? "R2" : "Halton", na::fold::Name(m));
         }
     }
-    // A smaller render target and coarse shading use different sampler derivatives.
+    // The LOD bias follows the level that is on screen (settings::LodBias: Quality -1.58, Performance -2.25
+    // as totals, DLAA -1.00).
     const auto world_level = na::scale::AutomaticWorldLevelShown();
-    const bool physical = running && !back_to_dlaa && world_level;
-    const uint32_t shown = physical ? world_level
-        : m == na::fold::Mode::Quality ? 1u : m == na::fold::Mode::Performance ? 2u : 0u;
-    if (na::settings::SetTextureLevel(na::settings::Get(), shown, !physical && rate && !na::dlss::UsingFsr316())) {
+    const int extra = running && !back_to_dlaa && world_level ? int(world_level)
+        : m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
+    if (extra != g_fold.mip_extra) {
+        g_fold.mip_extra = extra;
+        na::settings::Get().j2_level_shown.store(static_cast<uint32_t>(extra), std::memory_order_relaxed);
         if (!Paused() && na::observe::GetMipLiveStats().enabled)
             na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
     }
