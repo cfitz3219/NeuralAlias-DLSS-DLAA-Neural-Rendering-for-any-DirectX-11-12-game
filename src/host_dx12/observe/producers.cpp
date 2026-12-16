@@ -262,6 +262,7 @@ struct ListState {
     bool index_known=false;
     float blend_factor[4]{};UINT stencil_ref=0;
     ID3D12Resource* predicate=nullptr;UINT64 predicate_offset=0;D3D12_PREDICATION_OP predicate_op=D3D12_PREDICATION_OP_EQUAL_ZERO;
+    uint64_t see_through_done=~0ull; // dlss/see-through-mask: the recording (generation) that needs no further calls
     uint32_t active_queries=0;
     std::vector<std::shared_ptr<const DescriptorDetails>> native_colors;
     uint64_t target_serial=0,viewport_serial=0,scissor_serial=0;
@@ -5826,6 +5827,19 @@ void coarse_apply(GL* l, uint32_t rate)
     l5->Release();
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
+// VARIANT: dlss/see-through-mask: the listener, and the draw the body below found for it (same thread).
+std::atomic<SeeThroughDraw> g_see_through{nullptr};
+thread_local GL* t_see_through = nullptr;
+thread_local uint64_t t_see_through_shader = 0;
+void see_through_done(GL* l)
+{
+    std::shared_lock<RegistryLock> lock(g_m);
+    na_object_id id = 0;
+    auto* ls = list_state_locked(l, &id);
+    if (!ls) return;
+    std::lock_guard<std::mutex> bl(ls->bind_m);
+    ls->see_through_done = ls->generation.load();
+}
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
@@ -5843,7 +5857,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
     const bool moving = vpj && (cur || g_vpj_recordings.load(std::memory_order_acquire));
     const bool coarse_ever = g_coarse_ever.load(std::memory_order_relaxed);
     const uint32_t coarse_rate = coarse_ever ? g_coarse.load(std::memory_order_relaxed) : 0;
-    if (!moving && !evidence && !coarse_ever) return;
+    const bool see_through = g_see_through.load(std::memory_order_relaxed) != nullptr;
+    if (!moving && !evidence && !coarse_ever && !see_through) return;
     D3D12_VIEWPORT v[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
     UINT n = 0;
     {
@@ -5858,6 +5873,15 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // sample. The first eligible draw owns it until this list is Reset.
         const na_ev_pipeline_created* pc = sel_depth && ls->cur_ds == sel_depth ? pso_created_locked(*ls) : nullptr;
         if (evidence && pc && pc->depth_enable == 1 && pc->depth_write == 1) ls->de.write(sel_depth, pc->depth_func);
+        // VARIANT: dlss/see-through-mask: a draw that blends over the scene colour while it tests the scene depth
+        // without writing it. Found here, where the draw's facts are already in hand; told after the locks are gone.
+        if (see_through && pc && pc->depth_enable == 1 && pc->depth_write != 1 && sel_color && ls->cur_rt == sel_color &&
+            ls->cur_nrt == 1 && ls->cur_rt_sub == 0 && !ls->predicate && !ls->in_render_pass && ls->active_queries == 0 &&
+            ls->coverage_complete.load() && ls->evidence_complete && ls->restorable &&
+            ls->see_through_done != ls->generation.load()) {
+            const Obj* pipeline = pso_obj_locked(*ls);
+            if (pipeline && pipeline->blend_class == 2) { t_see_through = l; t_see_through_shader = pc->stage_hash[NA_STAGE_PS]; }
+        }
         if (!moving) { // counted only: no viewport of the game's is touched
             // Coarse shading without viewport jitter (the sample rides in the camera): the same draws,
             // the selected scene depth bound and tested.
@@ -6806,6 +6830,12 @@ struct ListHook<Slot, R(A...)> {
                     if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced)
                         vertices = std::get<0>(std::forward_as_tuple(a...));
                     vpj_before_draw(l, vertices);
+                    if (t_see_through == l) {
+                        t_see_through = nullptr;
+                        bool done = false;
+                        if (const auto listen = g_see_through.load(std::memory_order_acquire)) { HostWorkScope own; done = listen(l, t_see_through_shader); }
+                        if (done) see_through_done(l);
+                    } else t_see_through = nullptr;
                     // VARIANT: referee/depth-reading-screen-pass: this draw reads the game's own depth, not the twin.
                     if (t_side_real_depth == l) {
                         t_side_real_depth = nullptr;
@@ -8801,6 +8831,7 @@ bool ListDrawState(ID3D12CommandList* list, DrawInfo& out)
     out = r;
     return true;
 }
+void SetSeeThroughListener(SeeThroughDraw listener) { g_see_through.store(listener, std::memory_order_release); }
 void SetSceneBlendCapture(BeginSceneBlend begin, EndSceneBlend end)
 {
     if (begin && end) g_scene_blend_end.store(end, std::memory_order_relaxed);
