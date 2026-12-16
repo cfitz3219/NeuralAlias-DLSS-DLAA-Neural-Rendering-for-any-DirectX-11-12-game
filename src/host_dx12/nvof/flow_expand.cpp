@@ -22,6 +22,14 @@ float luma(float3 c) { return dot(c, float3(.299,.587,.114)); }
 float before(float2 p, float2 v) {
     return luma(t_old.SampleLevel(s_linear, (p+v)/float2(out_w,out_h), 0).rgb);
 }
+// In motion units only. Slow movement can be fractional even when the
+// winning distant match is many cells away. Preserve this precision instead
+// of quantizing a nearby motion vector to the nearest whole pixel.
+float2 translation(uint k) {
+    if (k<289u) return float2(int2(k%17u,k/17u)-8);
+    k-=289u;
+    return 0.5*float2(int2(k%15u,k/15u)-7);
+}
 groupshared uint best_key;
 groupshared uint jumps;
 groupshared uint old_score;
@@ -42,11 +50,11 @@ void propose(uint lane : SV_GroupIndex) {
     if (lane<32u) {
         uint2 cell=uint2(lane & 7u,lane >> 3);
         int2 v=t_grid[(2*cell+1)*uint2(gw,gh)/uint2(16,8)];
-        if (any(abs(float2(v)*vector_scale/32.0)>=40.0)) InterlockedAdd(jumps,1u);
+        if (any(abs(float2(v)*vector_scale/32.0)>=32.0)) InterlockedAdd(jumps,1u);
     }
     GroupMemoryBarrierWithGroupSync();
-    // Search only when multiple 8px cells jump by at least five cells.
-    // Integer offsets span one cell either way. Reject ties with the engine.
+    // Search only when multiple 8px cells jump by at least four cells.
+    // Search one cell either way, with finer steps for small displacements.
     if (jumps>=2) {
         uint ew, eh; t_now.GetDimensions(ew,eh);
         float2 size=float2(ew,eh), scale=float2(out_w,out_h)/size;
@@ -59,8 +67,8 @@ void propose(uint lane : SV_GroupIndex) {
             float e=abs(luma(t_now.Load(int3(q,0)).rgb)-before(p,v));
             InterlockedAdd(old_score,uint(1000000.0*min(0.045,e)));
         }
-        [loop] for(uint k=lane;k<289u;k+=256u) {
-            int2 v=int2(k%17u,k/17u)-8;
+        [loop] for(uint k=lane;k<514u;k+=256u) {
+            float2 v=translation(k);
             float error=0;
             [loop] for(uint i=0;i<32u;++i) {
                 int2 q=probe_position(i,uint2(ew,eh));
@@ -91,9 +99,9 @@ void recheck(uint3 id : SV_DispatchThreadID) {
     uint key=(uint)u_valid[uint2(0,0)];
     // A one-cell margin below the trigger allows for differing estimates
     // on the same pattern. Never shorten a small, credible displacement.
-    [branch] if (key && any(abs(own)>=32.0)) {
+    [branch] if (key && any(abs(own)>=24.0)) {
         uint k=key-1;
-        int2 v=int2(k%17u,k/17u)-8;
+        float2 v=translation(k);
         float2 p=(float2(id.xy)+0.5)*grid, size=float2(out_w,out_h);
         if (all(p+v>=4.0) && all(p+v<=size-4.0) && all(p<=size-4.0)) {
             float old_error=0, new_error=0, lo=1, hi=0;
