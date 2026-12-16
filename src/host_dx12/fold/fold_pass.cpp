@@ -21,6 +21,16 @@ using Microsoft::WRL::ComPtr;
 namespace na::fold {
 namespace {
 
+// Quality (2x1) and Performance (2x2) are both half width. Use the
+// delivered mode for both feature preparation and live evaluation.
+constexpr uint32_t fold_preset(uint32_t setting, Mode mode)
+{
+    return na::j2::PresetForLevel(setting, mode == Mode::Performance);
+}
+static_assert(fold_preset(na::j2::kPresetAuto, Mode::Quality) == 12u);
+static_assert(fold_preset(na::j2::kPresetAuto, Mode::Performance) == 13u);
+static_assert(fold_preset(13u, Mode::Quality) == 13u);
+
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
 {
     D3D12_RESOURCE_BARRIER b{};
@@ -178,7 +188,7 @@ void Pass::Describe(const dlss::EvalDesc& base, Mode m, uint64_t view_base, uint
     out->render_h = out->max_render_h = fh;
     out->mv_display_res = false;
     out->quality = m == Mode::Performance ? dlss::Quality::MaxPerformance : dlss::Quality::MaxQuality;
-    out->preset = na::j2::PresetFor(preset, fw, base.out_w);
+    out->preset = fold_preset(preset, m);
     out->view_id = view_base + static_cast<uint64_t>(m);
     out->bias_current_color = nullptr;
 }
@@ -241,7 +251,7 @@ void Pass::Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode
     out->jitter_x = DeclaredJitter(blk.x, pick.x, base.jitter_x);
     out->jitter_y = DeclaredJitter(blk.y, pick.y, base.jitter_y);
     out->quality = m == Mode::Performance ? dlss::Quality::MaxPerformance : dlss::Quality::MaxQuality;
-    out->preset = na::j2::PresetFor(preset, p.w, base.out_w);
+    out->preset = fold_preset(preset, m);
     out->view_id = view_base + static_cast<uint64_t>(m);
     out->bias_current_color = nullptr;
 }

@@ -115,11 +115,17 @@ inline float SmallMipBias(float dlaa_total, float scale)
 // Performance. Any other setting value is an explicit NGX preset (J 10, K 11, L 12, M 13, 0 =
 // NVIDIA's default) used in every mode.
 constexpr uint32_t kPresetAuto = 255;
-inline uint32_t PresetFor(uint32_t setting, uint32_t render_w, uint32_t out_w)
+constexpr uint32_t PresetForLevel(uint32_t setting, bool below_quality)
 {
     if (setting != kPresetAuto) return setting;
-    const bool below_quality = render_w && out_w && double(render_w) / double(out_w) < 0.62;
     return below_quality ? 13u : 12u;
+}
+// For proportionally resized inputs. A folded picture has a known level and
+// may scale only one axis, so its width alone cannot identify that level.
+inline uint32_t PresetFor(uint32_t setting, uint32_t render_w, uint32_t out_w)
+{
+    const bool below_quality = render_w && out_w && double(render_w) / double(out_w) < 0.62;
+    return PresetForLevel(setting, below_quality);
 }
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
