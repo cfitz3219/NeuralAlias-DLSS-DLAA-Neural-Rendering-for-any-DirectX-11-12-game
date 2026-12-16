@@ -85,7 +85,7 @@ bool draw(const std::shared_ptr<Entry>& e, ID3D12GraphicsCommandList* list, cons
 {
     float jx = 0, jy = 0;
     na::observe::DecodeSceneViewportJitter(raster.sample, nullptr, &jx, &jy);
-    e->pass->RecordRefresh(list, jx, jy, raster.expanded, static_cast<D3D12_RESOURCE_STATES>(state), all_planes);
+    e->pass->RecordRefresh(list, jx, jy, raster.border, static_cast<D3D12_RESOURCE_STATES>(state), all_planes);
     const bool restored = na::observe::RestoreListState(list);
     // The game's own viewports are bound now: its next scene draw takes the sample again.
     na::observe::ViewportJitterDropped(list);

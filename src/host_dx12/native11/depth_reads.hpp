@@ -7,7 +7,7 @@ namespace na::native11 {
 class DepthReadTwin {
 public:
     bool Refresh(ID3D11DeviceContext* context, ID3D11Resource* depth, float jitter_x, float jitter_y,
-                 bool expanded, UINT active_width, UINT active_height);
+                 float border, UINT active_width, UINT active_height);
     ID3D11ShaderResourceView* ViewFor(ID3D11ShaderResourceView* original) const;
     ID3D11Resource* SourceForCopy(ID3D11Resource* destination) const;
     const char* Reason() const { return reason_; }

@@ -74,7 +74,8 @@ DepthReadStats GetDepthReadStats();
 // What the scene's depth was drawn with, as far as `list`'s recording can know: its own pinned
 // scene draws, else another recording's pin for the same depth and the sample of the frame being
 // recorded now. False: not nudged, not known, or not one shape.
-struct SceneRaster { uint64_t sample = 0; bool expanded = false; bool own = false; };
+// border: how far the scene's one full-size viewport was widened on each side, in pixels (0: not widened).
+struct SceneRaster { uint64_t sample = 0; float border = 0.f; bool own = false; };
 bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out);
 // A host draw can be recorded here and everything handed back: a DIRECT recording outside passes,
 // with targets, viewports, scissors, topology, pipeline, root and heaps all known, no game query
