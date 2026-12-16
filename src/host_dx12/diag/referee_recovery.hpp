@@ -7,6 +7,7 @@
 #include "core/jitter_domain.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/motion_origin.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/settings.hpp"
@@ -158,6 +159,12 @@ inline void Enable(bool (*submit)(std::function<void()>))
     store.game = FileIdentity(game);
     store.runtime = FileIdentity(runtime);
     store.build = BuildIdentity(runtime);
+    // Bind the installed binary to the build label already in the session
+    // log. Reuse the startup fingerprint, never read the DLL on a game frame.
+    eventlog::Emit("motion_runtime","v=1 session=%llu pid=%lu binary=%s checks=%u trace=%u",
+        na::diag::MotionSession(),GetCurrentProcessId(),
+        store.build.empty()?"unknown":store.build.c_str(),
+        settings::Get().motion_checks.load(),unsigned(settings::Get().motion_trace.load()));
     const wchar_t* user = settings::UserIniPath();
     if (store.game.empty() || store.runtime.empty() || !user || !user[0]) return;
     // The file is named by a hash of the game's full path: no path is stored inside it.
