@@ -613,8 +613,10 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         }
         engine_cand=c->engine_fixed!=nullptr;
     }
-    // Only compare fractions in consecutive pictures on the same confirmed raster.
-    const bool fine_pair = engine_cand && !t.cut_reset && f.frame == prev.frame + 1 &&
+    // Only a camera fit consumes these offsets. Leave the measured-only and
+    // object-only paths on their original grid, including when fitting is unavailable.
+    const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
+    const bool fine_pair = engine_cand && can_fit && !t.cut_reset && f.frame == prev.frame + 1 &&
         f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial &&
         f.block_x == prev.block_x && f.block_y == prev.block_y &&
         f.picture_scale_x == prev.picture_scale_x && f.picture_scale_y == prev.picture_scale_y;
@@ -683,7 +685,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const float dj[2]={encode.x-prev.jitter[0],encode.y-prev.jitter[1]};
     cb.dj_x=f.raster_confirmed?0.f:dj[0];cb.dj_y=f.raster_confirmed?0.f:dj[1];
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
-    if(ok && !f.total && camera.fit_basis && c->fit.Ready()){
+    if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
         images.fine_grid=(fractions & 2u)!=0;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
