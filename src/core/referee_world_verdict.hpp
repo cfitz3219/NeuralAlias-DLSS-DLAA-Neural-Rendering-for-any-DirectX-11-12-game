@@ -42,7 +42,13 @@ struct WorldFrameMix {
     uint32_t late_seeds = 0;   // times full-size content was shrunk into the small pictures after the first small draw
     bool delivery_seed = false; // at hand-over the full-size picture was newer: it was shrunk whole into DLSS's input
     const char* hold_name = nullptr; // the mixing reason seen most, for the log
-    bool Mixed() const { return mixing_holds || breaks || late_seeds || delivery_seed; }
+    uint32_t world_draws = 0;  // all world draws of the frame
+    // Mixed when more than a few world draws, and more than 1 in 20, had to stay full size. The sway seen in a game
+    // came from most of the world drawn full size and shrunk (WWII: 4,600 of 5,000). A handful of full-size draws,
+    // late writes after the world (a mid-frame restore and a shrink at hand-over give back exactly the small
+    // pixels; only what was drawn full size in between changes) or breaks between runs are logged, not mixing.
+    static constexpr uint32_t kFewDraws = 8, kShareDivisor = 20;
+    bool Mixed() const { return mixing_holds > kFewDraws && mixing_holds > world_draws / kShareDivisor; }
     // One line, plain words: why this frame was not all small.
     void Describe(char* out, size_t size) const
     {
@@ -96,6 +102,16 @@ public:
     double FoldMedian() const { return fold_median_; }
     uint32_t SmallSamples() const { return small_n_; }
     uint32_t FoldSamples() const { return fold_n_; }
+    // The two methods took the same time (within kTie): the game's frame rate is held by something else, a frame
+    // cap or V-Sync, so the timing cannot say which costs less. Drawn small is then kept for this run (it is not
+    // slower) and nothing is remembered: the next launch times it again.
+    static constexpr float kTie = 0.02f;
+    bool Tied() const
+    {
+        if (!done_ || small_median_ <= 0.0 || fold_median_ <= 0.0) return false;
+        const double d = small_median_ - fold_median_;
+        return (d < 0 ? -d : d) <= fold_median_ * double(kTie);
+    }
     // The verdict once Done(): keep the world drawn small only when it is clearly faster.
     bool KeepSmall() const
     {

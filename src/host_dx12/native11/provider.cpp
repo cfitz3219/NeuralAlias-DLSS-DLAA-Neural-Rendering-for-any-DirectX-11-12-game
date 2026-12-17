@@ -583,6 +583,7 @@ struct WorldRouteState { // under g_mu
     uint64_t frame_tag = 0, steady_frame = 0, logged_frame = 0, asked_frame = 0, last_small_frame = 0;
     bool frame_small = false, frame_reference = false, frame_inputs = false, live = false;
     bool unqualified_small = false;
+    uint64_t last_relook = 0;  // frame of the last look started because a new reader was met while live
     bool planned_live = false; // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
@@ -4698,6 +4699,7 @@ void WorldRouteFrame(uint64_t ended)
         mix.restores = tally.restores > tally.closing_restores ? tally.restores - tally.closing_restores : 0;
         mix.late_seeds = tally.late_seeds;
         mix.delivery_seed = tally.delivery_seed;
+        mix.world_draws = tally.world_draws;
         mix.hold_name = most_mixing != WorldHold::None ? WorldHoldName(most_mixing) : nullptr;
         mixed = (tally.went_small + tally.would) && !tally.outside_holds && mix.Mixed();
         if (job->refused.load(std::memory_order_acquire)) why = job->missed_evaluations >= 3 ? WorldHold::Evaluator : WorldHold::PictureKind;
@@ -4736,10 +4738,15 @@ void WorldRouteFrame(uint64_t ended)
     if (job && r.planned_live && job->level == asked) {
         const char* code = nullptr;
         char text[240];
-        if (owner->world_inputs_new) {
+        // A new reader is looked at when the last such look is long enough ago (two comparison frames on screen at
+        // most once a minute, where before it was every time); met sooner, the level ends for this run only.
+        const bool relook = owner->world_inputs_new && (!r.last_relook || ended - r.last_relook >= referee::kWorldRelookGapFrames);
+        bool remember = true;
+        if (owner->world_inputs_new && !relook) {
             code = "new-input";
-            std::snprintf(text, sizeof text, "a draw that reads a full-size picture of the frame was met for the first time after the Referee had settled: "
-                          "judging it would put full-size comparison frames on screen");
+            remember = false;
+            std::snprintf(text, sizeof text, "a draw that reads a full-size picture of the frame was met for the first time less than a minute after the last such look: "
+                          "another look so soon would put full-size comparison frames on screen again (this run only, not kept for the game)");
         } else if (mixed) {
             code = "mixed";
             char detail[200];
@@ -4747,7 +4754,7 @@ void WorldRouteFrame(uint64_t ended)
             std::snprintf(text, sizeof text, "a frame mixed small and full-size drawing: %s", detail);
         }
         if (code) {
-            referee::FoldWorldLevel(verdicts, false, asked, code, text);
+            referee::FoldWorldLevel(verdicts, false, asked, code, text, remember);
             HoldDecidedWorld(r, asked, ended);
             return;
         }
@@ -4790,6 +4797,18 @@ void WorldRouteFrame(uint64_t ended)
         // for the first time ends the live route above; a picture let through by the coarse comparison (the view
         // was moving) stays as judged, where before it was looked at again every 600 frames.
         if (!r.check.Steady() && !r.check.Looking()) r.live = referee_ledger::BeginWorld(r.check, false);
+        else if (r.check.Steady() && owner->world_inputs_new) {
+            // A newly seen reader changes the recipe's scope: looked at once (the gap is checked above).
+            r.last_relook = ended;
+            na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again why=\"a draw that reads a full-size picture was met for the first time while the world was drawn small\"",
+                               (unsigned long long)ended);
+            r.check.Requalify();
+            referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+            referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
+            r.ledger_usable = r.ledger_looking = false;
+            owner->world_inputs_new = false;
+            r.live = referee_ledger::BeginWorld(r.check, false);
+        }
     } else {
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
     }

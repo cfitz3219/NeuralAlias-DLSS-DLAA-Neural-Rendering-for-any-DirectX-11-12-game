@@ -198,6 +198,7 @@ public:
     referee::WorldVerdicts verdicts;
     std::atomic<uint32_t> folded_levels{0}; // a bit per level decided Fold: read by mode() on the recording threads
     bool planned_live=false;  // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
+    uint64_t presents=0,last_relook=0; // frames counted here; the frame of the last look started for a new reader while live
     bool new_reader=false;    // an operation that reads a full-size picture of the scene was met for the first time
     uint32_t decided_told=0;  // the level whose Fold verdict the log and menu were last told
     uint32_t ledger_told=~0u; // what the Referee's ledger was last told (small, looking)
@@ -882,6 +883,7 @@ static void HoldDecidedWorld(Automatic& a,uint32_t requested){
 static void WorldPresent(Automatic& a) {
     using Check=referee::WorldCheck;
     auto& s=a.stats;
+    ++a.presents;
     const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
@@ -916,17 +918,28 @@ static void WorldPresent(Automatic& a) {
         const bool mixed=a.planned_live&&went&&run->aborted;
         const char* code=nullptr;
         char text[240];
-        if(new_reader){
+        bool remember=true;
+        // A new reader is looked at when the last such look is long enough ago (two comparison frames on screen at
+        // most once a minute, where before it was every time); met sooner, the level ends for this run only.
+        const bool relook=new_reader&&(!a.last_relook||a.presents-a.last_relook>=referee::kWorldRelookGapFrames);
+        if(relook){
+            a.last_relook=a.presents;
+            na::eventlog::Emit("dx12_world_check","verdict=look-again why=\"an operation that reads a full-size picture was met for the first time while the world was drawn small\"");
+            a.check.Requalify();
+            na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false,false);
+            na::referee_ledger::NewUserSetting(na::referee::Control::WorldRoute,1);
+        }else if(new_reader){
             code="new-input";
-            std::snprintf(text,sizeof text,"an operation that reads a full-size picture of the scene was met for the first time after the Referee had settled: "
-                          "judging it would put full-size comparison frames on screen");
+            remember=false;
+            std::snprintf(text,sizeof text,"an operation that reads a full-size picture of the scene was met for the first time less than a minute after the last such look: "
+                          "another look so soon would put full-size comparison frames on screen again (this run only, not kept for the game)");
         }else if(mixed){
             code="mixed";
             std::snprintf(text,sizeof text,"a frame mixed small and full-size drawing: the scene work went back to full size after %llu operations had gone small (%s)",
                           (unsigned long long)went,run->abort_why?run->abort_why:"no reason given");
         }
         if(code){
-            referee::FoldWorldLevel(a.verdicts,true,requested,code,text);
+            referee::FoldWorldLevel(a.verdicts,true,requested,code,text,remember);
             HoldDecidedWorld(a,requested);
             return;
         }

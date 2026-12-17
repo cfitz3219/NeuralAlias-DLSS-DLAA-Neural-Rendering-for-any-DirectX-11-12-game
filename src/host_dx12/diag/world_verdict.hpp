@@ -10,6 +10,10 @@
 
 namespace na::referee {
 
+// A new reader of a full-size picture met while the route is live is looked at (two full-size comparison frames
+// on screen) at most once in this many frames; one met sooner ends the level for the run, not for the game.
+constexpr uint64_t kWorldRelookGapFrames = 3600;
+
 inline const char* WorldVerdictEvent(bool dx12) { return dx12 ? "dx12_world_verdict" : "native11_world_verdict"; }
 inline const char* WorldTrialEvent(bool dx12) { return dx12 ? "dx12_world_trial" : "native11_world_trial"; }
 
@@ -35,14 +39,15 @@ inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
     eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=fold remembered=1 code=%s why=\"%s\"", level, remembered.code.c_str(), why);
 }
 
-// The level stays on the shaders method for the rest of the run, and the reason is remembered for this game.
-// False when the level was already decided Fold.
-inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const char* code, const char* why)
+// The level stays on the shaders method for the rest of the run. `remember`: the reason is also kept for this
+// game (a frame that mixed, a slower timing). A reason that says nothing lasting about the game (a new reader met
+// too soon after the last look) is not kept: the next launch tries again. False when already decided Fold.
+inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const char* code, const char* why, bool remember = true)
 {
     if (!v.Decide(level, WorldVerdict::Fold, code, why)) return false;
     if (v.trial_level == level) { v.trial.Stop(); v.trial_level = 0; }
-    eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=fold remembered=0 code=%s why=\"%s\"", level, code, why);
-    memory::NoteWorldVerdict(dx12, level, false, code);
+    eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=fold remembered=0 kept_for_game=%d code=%s why=\"%s\"", level, remember ? 1 : 0, code, why);
+    if (remember) memory::NoteWorldVerdict(dx12, level, false, code);
     return true;
 }
 
@@ -73,8 +78,16 @@ inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level,
     std::snprintf(why, sizeof why, "timing trial: median frame interval %.2f ms drawn small, %.2f ms with the shaders method; drawn small is kept only when at least %.0f %% faster",
                   v.trial.SmallMedian(), v.trial.FoldMedian(), double(WorldSpeedTrial::kGain) * 100.0);
     eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=done small_ms=%.2f fold_ms=%.2f small_samples=%u fold_samples=%u verdict=%s",
-                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), keep ? "small" : "fold");
+                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), keep ? "small" : v.trial.Tied() ? "tied" : "fold");
     v.trial_level = 0;
+    if (!keep && v.trial.Tied()) {
+        char tied[280];
+        std::snprintf(tied, sizeof tied, "%s; the two took the same time (within %.0f %%), so the frame rate is held by a cap or V-Sync: drawn small is kept for this run "
+                      "(it is not slower) and nothing is remembered, the next launch times it again", why, double(WorldSpeedTrial::kTie) * 100.0);
+        v.Decide(level, WorldVerdict::Small, "", tied);
+        eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=small remembered=0 kept_for_game=0 why=\"%s\"", level, tied);
+        return WorldVerdict::Small;
+    }
     if (!keep) {
         FoldWorldLevel(v, dx12, level, "slower", why);
         return WorldVerdict::Fold;
