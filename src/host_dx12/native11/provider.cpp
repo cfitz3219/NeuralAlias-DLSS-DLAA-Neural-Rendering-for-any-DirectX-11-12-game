@@ -363,6 +363,7 @@ struct Ctx {
     // This frame's count of the world's draws: the rehearsal and the WHY log read it at the frame's end.
     struct WorldTally {
         const char* input_refusal = nullptr;
+        const char* private_void = nullptr; // what stopped the Referee's picture drawn beside the game's own
         uint32_t world_draws = 0, last_query_draw = 0;
         uint32_t went_small = 0, would = 0, breaks = 0, inputs = 0, corners = 0; // ("small" alone is a macro in the Windows headers)
         uint32_t restores = 0; // times the full-size pictures were (or, in a rehearsal, would be) brought up to date mid-frame
@@ -568,6 +569,7 @@ std::atomic<uint32_t> g_world_level{0};
 std::atomic<bool> g_world_live{false};      // this frame the world's draws really go to the small pictures
 std::atomic<bool> g_world_reference{false}; // this frame is drawn at full size and made small afterwards (the Referee's comparison picture)
 std::atomic<bool> g_world_private{false};   // draw the comparison candidate beside the game's own picture
+std::atomic<bool> g_world_on_screen{false}; // this frame, drawn small on screen, is the comparison candidate (with g_world_live)
 std::atomic<uint8_t> g_world_inputs{0};     // referee::WorldInputs for this frame
 // VARIANT: world/visibility-checks-go-small
 // Off: every raster-counting query holds the world at full size (world/after-visibility-queries).
@@ -953,7 +955,10 @@ void TouchWorld(ID3D11DeviceContext* c, Ctx* x, Id id, bool write, bool picture 
         if (job.private_post_source == id) job.private_post_frame = ~uint64_t{0};
         bool changes_candidate = id == job.color || id == job.depth;
         for (const auto& attachment : job.attachments) changes_candidate |= attachment->resource == id;
-        if (changes_candidate) x->world_private_invalid = g_frame;
+        if (changes_candidate) {
+            x->world_private_invalid = g_frame;
+            if (x->tally_frame == g_frame && !x->tally.private_void) x->tally.private_void = "the game wrote one of the world's pictures part-way";
+        }
     }
     if (id != x->world->color && id != x->world->depth) {
         if (write && x->world->has_attachment_clears)
@@ -4226,7 +4231,10 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     ++x->tally.world_draws;
     const bool private_now = g_world_private.load(std::memory_order_relaxed);
     const auto held = [&](WorldHold why) {
-        if (private_now && x->world_private_frame == g_frame) x->world_private_invalid = g_frame;
+        if (private_now && x->world_private_frame == g_frame) {
+            x->world_private_invalid = g_frame;
+            if (!x->tally.private_void) x->tally.private_void = WorldHoldName(why);
+        }
         ++x->tally.held[size_t(why)];
         // world/all-or-nothing: a draw held at full size once the frame's world run has started. Held because
         // the whole world is (the pictures not ready for this level, the reader changed) is no mix of the
@@ -4260,8 +4268,10 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     c->GetPredication(&pred, &value);
     if (pred) return held(WorldHold::Predicated);
     if (private_now) {
-        if (!repeatable || x->raster_queries || x->world_private_invalid == g_frame)
+        if (!repeatable || x->raster_queries || x->world_private_invalid == g_frame) {
+            if (!x->tally.private_void) x->tally.private_void = !repeatable ? "a draw that cannot be repeated" : "a visibility check open around the world's draws";
             return held(WorldHold::Interleaved);
+        }
         ID3D11Buffer* streams[D3D11_SO_BUFFER_SLOT_COUNT]{};
         c->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, streams);
         bool writes_stream = false;
@@ -4375,7 +4385,8 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         input_signature = (input_signature ^ use.w[i]) * 1099511628211ull;
         input_signature = (input_signature ^ use.h[i]) * 1099511628211ull;
     }
-    const bool new_inputs = live_now && !private_now && referee::ChosenWorldMethod() != referee::WorldMethod::Small &&
+    const bool on_screen = g_world_on_screen.load(std::memory_order_relaxed);
+    const bool new_inputs = live_now && !private_now && !on_screen && referee::ChosenWorldMethod() != referee::WorldMethod::Small &&
         (x->world_inputs_new || ((use.n || use.by_position) && !x->world_inputs_seen.count(input_signature)));
     if (new_inputs) x->world_inputs_new = true;
     const bool live = (live_now || private_now) && !new_inputs;
@@ -4391,6 +4402,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         if (corner) for (UINT i = 0; i < use.n; ++i) if (sources[i]) sources[i]->Release();
     };
     if (corner) {
+        job.corners.BeginDraw();
         for (UINT i = 0; i < use.n; ++i) c->PSGetShaderResources(use.slot[i], 1, &sources[i]);
         for (UINT i = 0; i < use.n; ++i) {
             const char* why = nullptr;
@@ -4420,7 +4432,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         x->would_depth_write = depth_written;
         return WorldDraw::Would;
     }
-    if (private_now) {
+    if (private_now || on_screen) {
         if (x->world_inputs_seen.size() > 8192) {
             release_sources();
             return held(WorldHold::Reader);
@@ -4610,6 +4622,7 @@ void HoldDecidedWorld(WorldRouteState& r, uint32_t asked, uint64_t ended)
     g_world_live.store(false, std::memory_order_relaxed);
     g_world_reference.store(false, std::memory_order_relaxed);
     g_world_private.store(false, std::memory_order_relaxed);
+    g_world_on_screen.store(false, std::memory_order_relaxed);
     referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
 }
 
@@ -4644,6 +4657,7 @@ void WorldRouteFrame(uint64_t ended)
         g_world_live.store(false, std::memory_order_relaxed);
         g_world_reference.store(false, std::memory_order_relaxed);
         g_world_private.store(false, std::memory_order_relaxed);
+        g_world_on_screen.store(false, std::memory_order_relaxed);
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
         return;
     }
@@ -4797,11 +4811,16 @@ void WorldRouteFrame(uint64_t ended)
     else ++st.held_frames;
     r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
     r.frame_tag = 0;
-    if (verdicts.forced && r.check.Failed()) { // TEMPORARY
-        na::eventlog::Emit("native11_world_check", "frame=%llu verdict=shown-by-hand inconclusive=%d differs=%.3f moved=%.3f black=%.3f",
-            (unsigned long long)ended, r.check.Inconclusive() ? 1 : 0, r.check.LastFraction(), r.check.LastMotion(), r.check.LastBlack());
+    if (verdicts.forced && job && !r.check.Steady()) { // TEMPORARY: shown without any comparison
+        na::eventlog::Emit("native11_world_check", "frame=%llu verdict=shown-by-hand looks=%u", (unsigned long long)ended, r.check.Looks());
         r.check.Accept();
     }
+    // world/look-on-screen: this frame was to give the picture under test, its world ran, and the picture is not there.
+    if (job && tally.world_draws && !tally.outside_holds &&
+        (g_world_private.load(std::memory_order_relaxed) || g_world_on_screen.load(std::memory_order_relaxed)) && r.check.Missed())
+        na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s stopped_by=\"%s\" world_draws=%u repeated_or_small=%u",
+            (unsigned long long)ended, r.check.OnScreenCandidate() ? "look-on-screen" : "cannot-look",
+            tally.private_void ? tally.private_void : "the finished picture was not seen", tally.world_draws, tally.would + tally.went_small);
     // world/small-first: a picture found wrong ends the level for this run. Only a view that could not be compared
     // (nothing was found wrong) rests and is looked at again.
     if (job && job->level == asked && referee::FoldWrongPicture(verdicts, false, asked, r.check)) {
@@ -4849,7 +4868,10 @@ void WorldRouteFrame(uint64_t ended)
     const bool steady = r.live && r.check.Steady();
     if (steady) verdicts.At(asked).went_live = true;
     r.planned_live = steady;
-    g_world_live.store(steady, std::memory_order_relaxed);
+    const bool on_screen = r.live && r.check.OnScreenCandidate() && referee_ledger::MayLook(r.check.HasQualified());
+    if (on_screen) owner->world_inputs_new = false; // its new readers are what is being judged
+    g_world_on_screen.store(on_screen, std::memory_order_relaxed);
+    g_world_live.store(steady || on_screen, std::memory_order_relaxed);
     g_world_reference.store(r.live && r.check.Next() == referee::WorldCheck::Frame::Reference, std::memory_order_relaxed);
     // The comparison consumes GPU work as soon as the first scratch draw is
     // recorded. Reserve it here, even if an observed dependency later invalidates it.
@@ -6933,6 +6955,7 @@ void Uninstall()
     g_world_live.store(false);
     g_world_reference.store(false);
     g_world_private.store(false);
+    g_world_on_screen.store(false);
     g_world_frame_hold.store(0);
     g_screen_enabled.store(false, std::memory_order_relaxed);
     g_discover_scale.store(false, std::memory_order_relaxed);

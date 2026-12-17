@@ -468,8 +468,7 @@ DXGI_FORMAT CornerFormat(DXGI_FORMAT view) {
 }
 } // namespace
 
-bool CornerCopies::Make(ID3D11ShaderResourceView *source, UINT w, UINT h,
-                        Entry &e, const char **why) {
+bool CornerCopies::Describe(ID3D11ShaderResourceView *source, Entry &e, const char **why) {
   const auto fail = [&](const char *text) {
     if (why) *why = text;
     return false;
@@ -509,16 +508,36 @@ bool CornerCopies::Make(ID3D11ShaderResourceView *source, UINT w, UINT h,
     }
   }
   if (!vs_) return fail("the copy pass could not be prepared on this graphics card");
+  e.texture_w = d.Width;
+  e.texture_h = d.Height;
+  e.format = format;
+  return true;
+}
+
+bool CornerCopies::MakeSlot(ID3D11Device *device, const Entry &e, Slot &slot) {
   D3D11_TEXTURE2D_DESC t{};
-  t.Width = d.Width;
-  t.Height = d.Height;
+  t.Width = e.texture_w;
+  t.Height = e.texture_h;
   t.MipLevels = t.ArraySize = 1;
-  t.Format = format;
+  t.Format = e.format;
   t.SampleDesc.Count = 1;
   t.Usage = D3D11_USAGE_DEFAULT;
   t.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-  ComPtr<ID3D11RenderTargetView> target;
-  const float size[4]{float(w), float(h), 0, 0};
+  ComPtr<ID3D11Texture2D> texture;
+  if (FAILED(device->CreateTexture2D(&t, nullptr, &texture)) ||
+      FAILED(device->CreateRenderTargetView(texture.Get(), nullptr, &slot.target)) ||
+      FAILED(device->CreateShaderResourceView(texture.Get(), nullptr, &slot.view)))
+    return false;
+  slot.id = ++ids_;
+  slot.w = e.texture_w;
+  slot.h = e.texture_h;
+  slot.format = e.format;
+  return true;
+}
+
+// The pass that makes `e`'s picture small in the corner of this slot's texture.
+bool CornerCopies::Record(ID3D11Device *device, Entry &e, const Slot &slot) {
+  const float size[4]{float(e.w), float(e.h), 0, 0};
   D3D11_BUFFER_DESC bd{};
   bd.ByteWidth = sizeof size;
   bd.Usage = D3D11_USAGE_IMMUTABLE;
@@ -527,55 +546,110 @@ bool CornerCopies::Make(ID3D11ShaderResourceView *source, UINT w, UINT h,
   init.pSysMem = size;
   ComPtr<ID3D11Buffer> constants;
   ComPtr<ID3D11DeviceContext> dc;
-  if (FAILED(device->CreateTexture2D(&t, nullptr, &e.texture)) ||
-      FAILED(device->CreateRenderTargetView(e.texture.Get(), nullptr, &target)) ||
-      FAILED(device->CreateShaderResourceView(e.texture.Get(), nullptr, &e.view)) ||
-      FAILED(device->CreateBuffer(&bd, &init, &constants)) ||
+  if (FAILED(device->CreateBuffer(&bd, &init, &constants)) ||
       FAILED(device->CreateDeferredContext(0, &dc)))
-    return fail("the video memory for a small copy of a full-size picture could not be had");
-  auto *rtv = target.Get();
-  dc->OMSetRenderTargets(1, &rtv, nullptr);
+    return false;
+  dc->OMSetRenderTargets(1, slot.target.GetAddressOf(), nullptr);
   dc->RSSetState(rs_.Get());
-  const D3D11_VIEWPORT vp{0, 0, float((std::min)(w + 4, d.Width)),
-                          float((std::min)(h + 4, d.Height)), 0, 1};
+  const D3D11_VIEWPORT vp{0, 0, float((std::min)(e.w + 4, e.texture_w)),
+                          float((std::min)(e.h + 4, e.texture_h)), 0, 1};
   dc->RSSetViewports(1, &vp);
   dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   dc->VSSetShader(vs_.Get(), nullptr, 0);
   dc->PSSetShader(ps_.Get(), nullptr, 0);
-  dc->PSSetShaderResources(0, 1, &source);
+  dc->PSSetShaderResources(0, 1, e.source.GetAddressOf());
   dc->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
   dc->Draw(3, 0);
-  if (FAILED(dc->FinishCommandList(FALSE, &e.fill)))
-    return fail("the copy pass could not be recorded");
-  e.source = source;
-  e.w = w;
-  e.h = h;
-  e.run = ~uint64_t{0};
+  e.fill.Reset();
+  if (FAILED(dc->FinishCommandList(FALSE, &e.fill))) return false;
+  e.slot = slot.id;
   return true;
 }
 
+// VARIANT: world/shared-input-copies
+// A copy's content only matters until the draw that reads it has been issued: the graphics card runs fills and
+// draws in order. So the textures are shared. A game that draws with another set of pictures every second frame
+// (two or more frames in flight) puts both sets in the same textures, and one that reads more pictures in a
+// frame than there are textures fills some of them again. Before, each picture kept a texture of its own for
+// two frames, at most eight in all, and the world was held at full size whenever they ran out.
+// Only the pictures one draw reads together must not share.
+CornerCopies::Slot *CornerCopies::Place(Entry &e, uint64_t frame, const char **why) {
+  const auto find = [&](uint64_t id) -> Slot * {
+    for (auto &slot : slots_)
+      if (slot.id == id) return &slot;
+    return nullptr;
+  };
+  const auto take = [&](Slot &slot) {
+    if (slot.holder != e.id) {
+      slot.holder = e.id;
+      slot.run = ~uint64_t{0};
+    }
+    slot.used = e.used = frame;
+    slot.draw = draw_;
+    return &slot;
+  };
+  Slot *own = e.fill ? find(e.slot) : nullptr;
+  if (own && (own->holder == e.id || own->used < frame)) return take(*own);
+  ComPtr<ID3D11Device> device;
+  e.source->GetDevice(&device);
+  // The least recently used texture of this picture's kind that was last used before `before`.
+  const auto fitting = [&](uint64_t before) {
+    Slot *best = nullptr;
+    for (auto &slot : slots_)
+      if (slot.w == e.texture_w && slot.h == e.texture_h && slot.format == e.format && slot.draw != draw_ &&
+          slot.used < before && (!best || slot.used < best->used)) best = &slot;
+    return best;
+  };
+  const auto record = [&](Slot *slot) -> Slot * {
+    if (Record(device.Get(), e, *slot)) return take(*slot);
+    if (why) *why = "the copy pass could not be recorded";
+    return nullptr;
+  };
+  const auto make = [&]() -> Slot * {
+    Slot slot;
+    if (!MakeSlot(device.Get(), e, slot)) return nullptr;
+    slots_.push_back(std::move(slot));
+    return &slots_.back();
+  };
+  // Idle textures first, then a few new ones, then the frame before's, then more, then this frame's again.
+  if (Slot *idle = fitting(frame ? frame - 1 : 0)) return record(idle);
+  if (slots_.size() < kUsual)
+    if (Slot *fresh = make()) return record(fresh);
+  if (Slot *before = fitting(frame)) return record(before);
+  if (slots_.size() < kMost)
+    if (Slot *fresh = make()) return record(fresh);
+  if (own && own->draw != draw_) return take(*own); // its pass is already recorded
+  if (Slot *again = fitting(~uint64_t{0})) return record(again);
+  // Every texture is of another size or kind: the oldest one this draw does not read gives way.
+  Slot *oldest = nullptr;
+  for (auto &slot : slots_)
+    if (slot.draw != draw_ && (!oldest || slot.used < oldest->used)) oldest = &slot;
+  Slot replacement;
+  if (oldest && MakeSlot(device.Get(), e, replacement)) {
+    *oldest = std::move(replacement);
+    return record(oldest);
+  }
+  if (why) *why = oldest || slots_.empty() ? "the video memory for a small copy of a full-size picture could not be had"
+                                         : "one draw reads more full-size pictures than there are small copies";
+  return nullptr;
+}
+
 CornerCopies::Entry *CornerCopies::Find(ID3D11ShaderResourceView *source,
-                                        UINT w, UINT h, uint64_t frame, const char **why) {
+                                        UINT w, UINT h, const char **why) {
   if (!source || !w || !h) return nullptr;
   for (auto &e : entries_)
     if (e.source.Get() == source && e.w == w && e.h == h) return &e;
-  constexpr size_t kMost = 8;
-  Entry *retired = nullptr;
-  if (entries_.size() >= kMost) {
+  Entry e;
+  if (!Describe(source, e, why)) return nullptr;
+  e.source = source;
+  e.w = w;
+  e.h = h;
+  e.id = ++ids_;
+  if (entries_.size() >= kPictures) { // a recorded pass and a reference to the game's picture, no texture
     auto oldest = std::min_element(entries_.begin(), entries_.end(),
                                    [](const Entry &a, const Entry &b) { return a.used < b.used; });
-    // Protect this frame's borrowed views and the preceding frame's working set.
-    if (oldest->used >= frame || frame - oldest->used < 2) {
-      if (why) *why = "all small input copies are in use this frame or the previous frame";
-      return nullptr;
-    }
-    retired = &*oldest;
-  }
-  Entry e;
-  if (!Make(source, w, h, e, why)) return nullptr;
-  if (retired) {
-    *retired = std::move(e);
-    return retired;
+    *oldest = std::move(e);
+    return &*oldest;
   }
   entries_.push_back(std::move(e));
   return &entries_.back();
@@ -583,9 +657,8 @@ CornerCopies::Entry *CornerCopies::Find(ID3D11ShaderResourceView *source,
 
 bool CornerCopies::Can(ID3D11ShaderResourceView *source, UINT small_w,
                        UINT small_h, uint64_t frame, const char **why) {
-  Entry *found = Find(source, small_w, small_h, frame, why);
-  if (found) found->used = frame;
-  return found != nullptr;
+  Entry *found = Find(source, small_w, small_h, why);
+  return found && Place(*found, frame, why);
 }
 
 ID3D11ShaderResourceView *CornerCopies::Get(ID3D11DeviceContext *ctx,
@@ -593,26 +666,23 @@ ID3D11ShaderResourceView *CornerCopies::Get(ID3D11DeviceContext *ctx,
                                             UINT small_w, UINT small_h,
                                             uint64_t run, uint64_t frame,
                                             const char **why) {
-  Entry *found = ctx ? Find(source, small_w, small_h, frame, why) : nullptr;
-  if (!found) return nullptr;
-  if (found->run != run) {
+  Entry *found = ctx ? Find(source, small_w, small_h, why) : nullptr;
+  Slot *slot = found ? Place(*found, frame, why) : nullptr;
+  if (!slot) return nullptr;
+  if (slot->run != run) {
     // The game's own state comes back with the list's end.
     ctx->ExecuteCommandList(found->fill.Get(), TRUE);
-    found->run = run;
+    slot->run = run;
     ++fills;
   }
-  found->used = frame;
-  return found->view.Get();
+  return slot->view.Get();
 }
 
 void CornerCopies::Trim(uint64_t frame) {
-  for (size_t i = 0; i < entries_.size();)
-    if (frame > entries_[i].used + 120)
-      entries_.erase(entries_.begin() + i);
-    else
-      ++i;
+  const auto idle = [&](const auto &kept) { return frame > kept.used + 120; };
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(), idle), entries_.end());
+  slots_.erase(std::remove_if(slots_.begin(), slots_.end(), idle), slots_.end());
 }
-
 bool WorldProbe::Prepare(ID3D11Device *device, ID3D11Texture2D *picture,
                          DXGI_FORMAT view_format) {
   list_.Reset();

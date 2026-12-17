@@ -69,10 +69,12 @@ private:
 // Full-size pictures a world draw reads by pixel position (the frame copied for
 // water, depth for soft edges). While the world is drawn small such a draw is at
 // small pixel positions, so it is given a full-size copy whose top-left corner
-// holds the picture made small: position p then reads what p shows. One copy per
-// source view; refilled when the source may have changed (the caller's `run`).
+// holds the picture made small: position p then reads what p shows. Refilled when
+// the source may have changed (the caller's `run`) or another picture used its texture.
 class CornerCopies {
 public:
+  // Before the pictures of one draw are asked for: those are kept apart from each other.
+  void BeginDraw() { ++draw_; }
   ID3D11ShaderResourceView *Get(ID3D11DeviceContext *ctx,
                                 ID3D11ShaderResourceView *source, UINT small_w,
                                 UINT small_h, uint64_t run, uint64_t frame,
@@ -81,23 +83,38 @@ public:
   bool Can(ID3D11ShaderResourceView *source, UINT small_w, UINT small_h,
            uint64_t frame, const char **why);
   void Trim(uint64_t frame);
-  void Clear() { entries_.clear(); }
+  void Clear() { entries_.clear(); slots_.clear(); }
+  size_t Textures() const { return slots_.size(); }
   uint64_t fills = 0;
 
 private:
   template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+  static constexpr size_t kUsual = 8, kMost = 16; // textures; more than the usual only when one frame needs them
+  static constexpr size_t kPictures = 64;         // game pictures remembered
+  // One of the game's pictures, with the pass that makes it small in the texture `slot`.
   struct Entry {
-    Ptr<ID3D11ShaderResourceView> source, view;
-    Ptr<ID3D11Texture2D> texture;
+    Ptr<ID3D11ShaderResourceView> source;
     Ptr<ID3D11CommandList> fill;
-    UINT w = 0, h = 0;
-    uint64_t run = ~uint64_t{0}, used = 0;
+    UINT w = 0, h = 0, texture_w = 0, texture_h = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t id = 0, slot = 0, used = 0;
   };
-  bool Make(ID3D11ShaderResourceView *source, UINT w, UINT h, Entry &e,
-            const char **why);
-  Entry *Find(ID3D11ShaderResourceView *source, UINT w, UINT h, uint64_t frame,
-              const char **why);
+  // A full-size texture, holding one picture at a time.
+  struct Slot {
+    Ptr<ID3D11RenderTargetView> target;
+    Ptr<ID3D11ShaderResourceView> view;
+    UINT w = 0, h = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t id = 0, holder = 0, run = ~uint64_t{0}, used = 0, draw = 0;
+  };
+  bool Describe(ID3D11ShaderResourceView *source, Entry &e, const char **why);
+  bool MakeSlot(ID3D11Device *device, const Entry &e, Slot &slot);
+  bool Record(ID3D11Device *device, Entry &e, const Slot &slot);
+  Slot *Place(Entry &e, uint64_t frame, const char **why);
+  Entry *Find(ID3D11ShaderResourceView *source, UINT w, UINT h, const char **why);
   std::vector<Entry> entries_;
+  std::vector<Slot> slots_;
+  uint64_t ids_ = 0, draw_ = 0;
   Ptr<ID3D11VertexShader> vs_;
   Ptr<ID3D11PixelShader> ps_;
   Ptr<ID3D11RasterizerState> rs_;

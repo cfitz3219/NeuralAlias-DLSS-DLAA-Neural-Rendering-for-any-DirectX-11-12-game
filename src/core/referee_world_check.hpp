@@ -103,6 +103,7 @@ public:
     // blocks for it to say anything, and the small frame in kCoarseAllowed plus twice what they differ in.
     static constexpr float kCoarseTooMuch = 0.25f, kCoarseAllowed = 0.10f;
     static constexpr uint32_t kAwaitFrames = 40; // frames a look may wait for its pictures to come back
+    static constexpr uint32_t kTries = 8;        // frames the picture under test may come out unfinished (Missed)
     // Frames a failed world rests at full size before it is looked at again; four times longer after each failure.
     static constexpr uint32_t kFirstRest = 1800, kLongestRest = 108000;
 
@@ -177,8 +178,26 @@ public:
     bool Looking() const { return phase_ != Phase::Unseen && phase_ != Phase::Steady && phase_ != Phase::Failed; }
     bool Steady() const { return phase_ == Phase::Steady; }
     // The host may render this recipe into owned storage. Only Steady
-    // authorizes changing the game's pictures.
-    bool PrivateCandidate() const { return phase_ == Phase::Test; }
+    // and OnScreenCandidate authorize changing the game's pictures.
+    bool PrivateCandidate() const { return phase_ == Phase::Test && !on_screen_; }
+    // The picture under test is the next frame itself, drawn small on screen: it could not be drawn beside the
+    // game's own (Missed).
+    bool OnScreenCandidate() const { return phase_ == Phase::Test && on_screen_; }
+    bool Unable() const { return Failed() && unable_; } // no picture could be finished, so nothing was judged
+    // world/look-on-screen. A frame ran the world and the picture under test was not finished. Drawing it beside the
+    // game's own repeats each draw, which some games rule out in every frame (a visibility check open around the
+    // world would count the repeated draws, a later pass writes the world's pictures). Before, the try was made
+    // again every frame without end: the cost of a second world and never a verdict. After a few such frames one
+    // frame drawn small on screen is judged instead, and if that cannot be finished either the world fails.
+    // True when the way of looking changed.
+    bool Missed()
+    {
+        if (phase_ != Phase::Test || ++missed_ < kTries) return false;
+        missed_ = 0;
+        if (on_screen_) { unable_ = true; phase_ = Phase::Failed; }
+        on_screen_ = true;
+        return true;
+    }
     bool HasQualified() const { return ever_qualified_; }
     bool Failed() const { return phase_ == Phase::Failed; }
     bool Inconclusive() const { return Failed() && inconclusive_; }
@@ -198,8 +217,8 @@ public:
     // Whether the coming frame's small picture is to be sampled (and its tag handed to Drawn).
     bool WantsSample() const { return phase_ == Phase::Ref0 || phase_ == Phase::Ref1 || phase_ == Phase::Test; }
 
-    // Bind a tag only to the kind of picture that produced it. A presented
-    // reduced frame never qualifies a candidate. policy_matters says whether
+    // Bind a tag only to the kind of picture that produced it. A presented reduced frame
+    // qualifies a candidate only while looking on screen. policy_matters says whether
     // supplying the shader's inputs a different way could change the result.
     void Drawn(Frame as, uint64_t tag, bool policy_matters)
     {
@@ -207,7 +226,7 @@ public:
         if (!tag) return;
         if (phase_ == Phase::Ref0 && as == Frame::Reference) { tags_[0] = tag; phase_ = Phase::Ref1; }
         else if (phase_ == Phase::Ref1 && as == Frame::Reference) { tags_[1] = tag; phase_ = Phase::Test; }
-        else if (phase_ == Phase::Test && as == Frame::Private) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
+        else if (phase_ == Phase::Test && as == (on_screen_ ? Frame::Small : Frame::Private)) { tags_[2] = tag; policy_matters_ = policy_matters; phase_ = Phase::Await; waited_ = 0; }
     }
 
     // A sampled picture came back.
@@ -307,7 +326,7 @@ private:
         phase_ = Phase::Ref0;
         tags_ = {};
         have_ = {};
-        waited_ = 0;
+        waited_ = missed_ = 0;
     }
     enum class Phase : uint8_t { Unseen, Ref0, Ref1, Test, Await, Steady, Failed };
     Phase phase_ = Phase::Unseen;
@@ -320,7 +339,8 @@ private:
     WorldMismatch base_{}, last_{};
     float black_ = 0;
     uint32_t strikes_ = 0, coarse_strikes_ = 0, coarse_passes_ = 0, fast_looks_ = 0;
-    uint32_t waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
+    uint32_t waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest, missed_ = 0;
+    bool on_screen_ = false, unable_ = false;
     bool policy_matters_ = false, unjudged_ = false, coarse_ = false, inconclusive_ = false;
 };
 

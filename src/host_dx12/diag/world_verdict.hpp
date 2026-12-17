@@ -61,6 +61,9 @@ inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const ch
 inline bool FoldWrongPicture(WorldVerdicts& v, bool dx12, uint32_t level, const WorldCheck& check)
 {
     if (!check.Failed() || check.Inconclusive()) return false; // nothing to compare yet is a wait, not a break
+    if (check.Unable())
+        return FoldWorldLevel(v, dx12, level, "uncompared",
+            "the picture drawn small could not be finished for the Referee to judge, neither beside the game's own nor on screen", false);
     char why[200];
     std::snprintf(why, sizeof why, "the Referee found the picture drawn small wrong with every way of drawing it (differs=%.3f moved=%.3f black=%.3f)",
                   check.LastFraction(), check.LastMotion(), check.LastBlack());
