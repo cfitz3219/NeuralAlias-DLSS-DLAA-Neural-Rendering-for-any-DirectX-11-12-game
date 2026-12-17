@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"
 
@@ -1057,6 +1058,9 @@ bool IsCandidate(Id id)
 Ctx* Get(ID3D11DeviceContext* c)
 {
     if (t_inside || !c) return nullptr;
+    // The armed identity is the presenting game's immediate context. Consume it
+    // once, before taking any provider locks or issuing work of our own.
+    na::latency::GameGraphics(c);
     const uint32_t gen = g_device_gen.load(std::memory_order_acquire);
     if (t_last_ctx == c && t_last_gen == gen) {
         if (t_last && t_last->game) return t_last;

@@ -4,16 +4,15 @@
 // A game that ships Reflex calls the driver's Sleep at the start of each frame and marks its frame
 // phases itself. Most games do neither, so NeuralAlias times Reflex at the one point every game has:
 // its Present. Right after the game's Present returns, the next frame begins; the driver's Sleep is
-// called there, so the game starts its next frame as late as the graphics card allows instead of
-// queueing finished frames in front of the card. Markers go around the game's Present.
+// called there. The first observed game input read and first use of the bound graphics context
+// or queue refine this estimate. Neither callback sleeps.
 //
-// Honest limit: NeuralAlias does not know the moment the game reads input inside its frame, so this
-// removes the waiting line in front of the graphics card (the largest share of the delay when the
-// card is the limit), not the game's own internal delay. A game's own Reflex, when present, always
-// wins: NeuralAlias then only sets its mode.
+// An API read cannot establish when the engine consumed an input or finished simulation.
+// A game's own Reflex, when present, always wins.
 //
 // Plain logic only (no Windows or Direct3D), so the CPU tests can run it.
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
@@ -110,6 +109,64 @@ struct CompletedModes {
     }
 };
 
+// Learn whether this presenting thread also submits game graphics. Only split simulation
+// from submission after seeing that boundary. Lose the split on a miss and learn again.
+struct FrameSignals {
+    uint64_t id = 0;
+    bool learned = false, waiting = false, sampled = false;
+    bool Begin(uint64_t frame, bool bound)
+    {
+        id = frame;
+        waiting = bound && learned;
+        sampled = false;
+        learned = false;
+        return waiting;
+    }
+    bool Input(uint64_t frame)
+    {
+        if (!frame || frame != id || !waiting || sampled) return false;
+        sampled = true;
+        return true;
+    }
+    bool Render(uint64_t frame)
+    {
+        if (!frame || frame != id) return false;
+        learned = true;
+        const bool mark = waiting;
+        waiting = false;
+        return mark;
+    }
+    bool Close()
+    {
+        const bool missed = waiting;
+        id = 0;
+        waiting = false;
+        return missed;
+    }
+};
+
+// A bridged DX11 device can accept the mode but never report completed frames.
+// Keep its presenting device as a one-way fallback, without alternating every frame.
+struct RenderDeviceCheck {
+    unsigned empty = 0;
+    bool failed = false;
+    void Poll(bool accepted, bool foreground, bool matched)
+    {
+        if (!accepted) failed = true;
+        else if (!foreground || matched) empty = 0;
+        else if (++empty >= 4) failed = true;
+    }
+};
+
+// One real frame may remain in the worker (including all its generated pictures).
+// Only throttle when a second real frame has actually accumulated. Bound the wait
+// to one measured frame, at most 16 ms, even when the window stops presenting.
+inline unsigned QueueWaitMs(bool active, unsigned generated, unsigned pending, float frame_ms)
+{
+    if (!active || !generated || pending <= 1 || !(frame_ms > 0.f)) return 0;
+    return frame_ms >= 16.f ? 16u : static_cast<unsigned>(std::ceil(frame_ms));
+}
+
 // A poll can contain frames from before a switch, even on a return to the same
 // mode. Compare only the latest batch against a recent, confirmed Off reading.
 struct RecentDelay {
@@ -129,6 +186,8 @@ struct RecentDelay {
     float sum_ms = 0;
     float off_ms = 0;
     uint64_t off_at = 0;
+    uint32_t inputs = 0;
+    float input_sum_ms = 0;
 
     void Restart(Settings current, uint64_t last_started)
     {
@@ -137,20 +196,24 @@ struct RecentDelay {
         after = last_started;
         primed = false;
         frames = 0; sum_ms = 0;
+        inputs = 0; input_sum_ms = 0;
     }
     bool BeginPoll(bool succeeded)
     {
         frames = 0; sum_ms = 0;
+        inputs = 0; input_sum_ms = 0;
         if (!succeeded) off_ms = 0;
         const bool ready = succeeded && primed;
         if (succeeded) primed = true;
         return ready;
     }
-    void Add(uint64_t id, int frame_mode, float ms)
+    void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0)
     {
         if (id <= after || frame_mode < 0 || frame_mode != settings.mode || !(ms > 0.f && ms <= 1000.f)) return;
         ++frames; sum_ms += ms;
+        if (input_ms > 0 && input_ms <= ms) { ++inputs; input_sum_ms += input_ms; }
     }
+    float InputMean() const { return inputs ? input_sum_ms / static_cast<float>(inputs) : 0.f; }
     float Mean() const { return frames ? sum_ms / static_cast<float>(frames) : 0.f; }
     void FinishPoll(uint64_t now, bool mode_confirmed)
     {

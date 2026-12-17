@@ -2954,6 +2954,21 @@ HRESULT Present(const PresentArgs& a)
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;
+        // Pace the producer before it can sample the next real frame. The worker
+        // can consume this job while we wait. Keep all slots for GPU resource
+        // lifetime and allow one full real/generated group to overlap the game.
+        const unsigned budget = na::latency::QueueWaitMs(
+            SUCCEEDED(reuse) && na::latency::PaceGeneratedFrames(a.sc), job.count, c->backlog, job.frame_ms);
+        if (budget) {
+            c->jcv.notify_all();
+            QueryPerformanceCounter(&b0);
+            const bool drained = c->jcv.wait_for(jl, std::chrono::milliseconds(budget),
+                                                 [&] { return c->backlog <= 1 || c->stop; });
+            QueryPerformanceCounter(&b1);
+            const float waited = 1000.f * static_cast<float>(b1.QuadPart - b0.QuadPart) / static_cast<float>(c->qpc.QuadPart);
+            c->last_blocked_ms += waited;
+            na::latency::RecordQueueWait(waited, !drained);
+        }
     }
     c->jcv.notify_all();
     return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff

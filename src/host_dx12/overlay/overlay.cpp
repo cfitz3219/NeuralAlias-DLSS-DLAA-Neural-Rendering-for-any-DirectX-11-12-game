@@ -513,6 +513,12 @@ inline bool lock_input_for_this_thread()
     return g_open.load(std::memory_order_acquire) && g_initialized.load(std::memory_order_acquire) &&
            !t_overlay_input;
 }
+// Timestamp a successful game read only. Overlay polling and suppressed input
+// are excluded. The Reflex path never receives the contents of a read.
+inline void note_game_input()
+{
+    if (!t_overlay_input && !g_open.load(std::memory_order_relaxed)) na::latency::GameInputRead();
+}
 void neutralise_raw(RAWINPUT* ri)
 {
     if (!ri) return;
@@ -537,7 +543,7 @@ UINT WINAPI DetourGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size
     UINT r = g_orig_get_raw_input_data(h, cmd, data, size, header);
     if (r != static_cast<UINT>(-1) && data && cmd == RID_INPUT && r >= sizeof(RAWINPUTHEADER)) {
         if (lock_input_for_this_thread()) neutralise_raw(static_cast<RAWINPUT*>(data));
-        else small_map_raw(static_cast<RAWINPUT*>(data), caller);
+        else { note_game_input(); small_map_raw(static_cast<RAWINPUT*>(data), caller); }
     }
     return r;
 }
@@ -546,6 +552,7 @@ UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header)
     const void* caller = _ReturnAddress();
     UINT r = g_orig_get_raw_input_buffer(data, size, header);
     const bool locked = lock_input_for_this_thread();
+    if (r != static_cast<UINT>(-1) && r && data && !locked) note_game_input();
     if (r != static_cast<UINT>(-1) && r != 0 && data && (locked || na::j2::RenderSmall())) {
         RAWINPUT* p = data;
         for (UINT i = 0; i < r; ++i) {
@@ -616,6 +623,7 @@ SHORT WINAPI DetourGetAsyncKeyState(int vk)
 BOOL WINAPI DetourGetKeyboardState(PBYTE state)
 {
     BOOL r = g_orig_get_keyboard_state(state);
+    if (r && state) note_game_input();
     if (r && state && lock_input_for_this_thread()) {
         BYTE keep[256];
         memcpy(keep, state, 256);
@@ -646,6 +654,7 @@ template <int I>
 HRESULT STDMETHODCALLTYPE DetourDIGetDeviceState(void* self, DWORD cb, LPVOID data)
 {
     const HRESULT r = g_orig_di_state[I](self, cb, data);
+    if (SUCCEEDED(r) && data && cb) note_game_input();
     if (SUCCEEDED(r) && data && cb && lock_input_for_this_thread()) memset(data, 0, cb);
     return r;
 }
@@ -653,6 +662,7 @@ template <int I>
 HRESULT STDMETHODCALLTYPE DetourDIGetDeviceData(void* self, DWORD cb, void* events, LPDWORD inout, DWORD flags)
 {
     const HRESULT r = g_orig_di_data[I](self, cb, events, inout, flags);
+    if (SUCCEEDED(r) && events && inout && *inout && !flags) note_game_input();
     if (SUCCEEDED(r) && inout && lock_input_for_this_thread()) *inout = 0; // drained, not delivered
     return r;
 }
@@ -921,7 +931,7 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
     const int sw = na::settings::Get().reflex_mode.load();
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
-    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
+    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fg_waits=%llu fg_wait_ms=%.2f fg_timeouts=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
                   na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
                   static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
                   static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
@@ -930,6 +940,9 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
                   latency.recent.OffReference(GetTickCount64()),
                   latency.set_result, latency.status_valid ? static_cast<int>(latency.low_latency) : -1,
                   latency.cpu_to_present_ms[slot], latency.cpu_to_present_frames[slot],
+                  latency.recent.InputMean(), latency.recent.inputs,
+                  latency.input_samples, latency.render_boundaries, latency.render_misses, latency.device_fallbacks,
+                  latency.queue_waits, latency.queue_wait_ms, latency.queue_timeouts,
                   latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
                   latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),
                   na::settings::Get().fg_enabled.load() != 0 ? 1u : 0u, latency.timing_why);
@@ -1039,7 +1052,7 @@ void write_status_line()
         const int bytes = snprintf(line, sizeof line, "%02u:%02u:%02u fps=%.1f frame_ms=%.2f | %s\r\n",
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
-        char reflex[900];
+        char reflex[1280];
         const int count = format_reflex_line(reflex, sizeof reflex, na::latency::GetStats());
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
@@ -1681,7 +1694,7 @@ void write_status_line()
         if (mn > 0) WriteFile(f, ml_line, static_cast<DWORD>((std::min)(mn, static_cast<int>(sizeof(ml_line)-1))), &written, nullptr);
     }
     const auto latency = na::latency::GetStats();
-    char lm[900];
+    char lm[1280];
     int ln = snprintf(lm, sizeof(lm), "latency request=%d available=%u confirmed=%u game_sleep=%u native_n=%llu native_ms=%.2f set=%d query=%d foreground=%u vrr=%u cpl_vsync=%u iflip=%u sync=%u flags=0x%X ready_ms=%.2f ready_p95=%.2f real_age_ms=%.2f real_age_p95=%.2f interval_ms=%.2f interval_p95=%.2f present_ms=%.2f backlog=%u\r\n", na::settings::Get().reflex_mode.load(), latency.available, latency.low_latency, latency.game_sleep, static_cast<unsigned long long>(latency.native_samples), latency.native_render_ms, latency.set_result, latency.query_result, latency.foreground, latency.fullscreen_vrr, latency.vsync_override, latency.independent_flip, pr.requested_sync, pr.requested_flags, pr.ready_age.mean, pr.ready_age.p95, pr.real_age.mean, pr.real_age.p95, pr.submit_interval.mean, pr.submit_interval.p95, pr.present_call.mean, pr.backlog);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = format_reflex_line(lm, sizeof lm, latency);
@@ -2752,6 +2765,7 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
 {
     DWORD r = g_orig_xinput[slot](idx, st);
+    if (r == ERROR_SUCCESS && st) note_game_input();
     if (r == ERROR_SUCCESS && st && idx == 0) {
         if (g_open.load(std::memory_order_acquire)) {
             XINPUT_GAMEPAD neutral{};
@@ -4063,6 +4077,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     if (native_generation && native_generation < g_state.native_generation) return false;
     const bool new_owner = native_generation && native_generation != g_state.native_generation;
     g_last_present_queue.store(reinterpret_cast<uintptr_t>(queue), std::memory_order_relaxed);
+    na::latency::NoteGameQueue(sc, queue);
     if (g_state.swapchain && (g_state.swapchain != sc || new_owner)) {
         // A31 robustness: a game that recreates its swap chain (HDR toggle,
         // display-mode change) presents from a NEW object. If the one we
@@ -4537,6 +4552,7 @@ HRESULT presenter_present(IDXGISwapChain* sc, UINT sync, UINT flags, const DXGI_
     if (na::scale::SliderRouteActive()) na::scale::TickLive(na::j2::GetStats().width); // P4-4: confirm a live render-scale change
     g_present_caller.store(GetCurrentThreadId());
     g_present_queue_identity.store(reinterpret_cast<uintptr_t>(queue));
+    if (!dx11) na::latency::NoteGameQueue(sc, queue);
     a.sc = sc;
     a.sync = sync;
     a.flags = flags;
@@ -5130,6 +5146,7 @@ void STDMETHODCALLTYPE DetourExecute(ID3D12CommandQueue* q, UINT n,
             if (i < 8) { g_known_other[i] = q; g_known_other_n.store(i + 1); }
         }
     }
+    if (direct && n && lists) na::latency::GameGraphics(q);
     if (direct) g_direct_queue.store(q, std::memory_order_release);
     announce_pending(); // A49: device / first-seen direct queues, retried until delivered
     // A48 seam: variant coverage per list (lock-free), then the paired scope
