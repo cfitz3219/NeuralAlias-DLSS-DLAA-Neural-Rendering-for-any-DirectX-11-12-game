@@ -781,7 +781,7 @@ void DrawFrameGenerationRow()
     if (!on || !possible) return;
     static const char* kFgModes[] = {"Fixed", "Dynamic"};
     int mode = st.fg_mode.load() ? 1 : 0;
-    BeginRow("Mode", "Fixed always shows the chosen number of pictures per rendered frame. Dynamic picks the multiplier for you: at least 2x, more when needed to reach your display's refresh rate, up to the maximum. Frame Generation never switches itself off while it is on. Leave the game's own V-Sync off: NeuralAlias then paces the pictures to your display's refresh itself, up to its maximum, without tearing and without the game's frame-rate lock. If the game's V-Sync is on, NeuralAlias stands aside and the game's V-Sync decides.", DropdownWidth());
+    BeginRow("Mode", "Fixed uses your chosen multiplier. Dynamic selects a multiplier from 2x up to your limit. NeuralAlias waits for refresh only when the active display mode can fit the extra pictures. Otherwise it keeps the game's timing and tearing is possible. The game's own V-Sync always takes priority.", DropdownWidth());
     if (Combo("fgmode", &mode, kFgModes, 2, DropdownWidth())) {
         st.fg_mode.store(mode ? 1u : 0u);
         na::settings::Save();
@@ -1373,11 +1373,14 @@ void DrawDlssDebug()
     {
         // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
         bool ours = na::present::ScreenSync();
-        BeginRow("V-Sync (ours)", "On at every start, with or without Frame Generation. While the game's own V-Sync is off, every picture waits for the display's refresh. Stands aside when the game's own V-Sync is on. Switching Frame Generation on switches it back on.", S(220));
+        BeginRow("V-Sync (ours)", "Enabled on startup and when you turn Frame Generation on. The game's own V-Sync takes priority. During Frame Generation we skip the extra wait if no picture was generated or the display cannot keep up.", S(220));
         if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
         EndRow();
         const int st = na::present::ScreenSyncState();
-        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "Standing aside: the game's own V-Sync is on." : st == na::present::kScreenSyncActive ? "Pacing pictures to the display's refresh." : "Waiting for the game's first picture.");
+        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
+             st == na::present::kScreenSyncRealOnly ? "No generated picture. Using the game's timing." :
+             st == na::present::kScreenSyncNoRoom ? "Using the game's timing to avoid a refresh limit." :
+             st == na::present::kScreenSyncActive ? "Pacing pictures to the display's refresh." : "Waiting for the game's first picture.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));
@@ -1504,8 +1507,13 @@ static void DrawLiveFrameGeneration()
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"
         else StatusLine(fs.latched_off ? 2 : (fs.active ? 1 : 0), fs.reason);
         if (fs.active || fs.generated) {
-            snprintf(line, sizeof line, "%.0f pictures per second shown from %.0f rendered. Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
+            snprintf(line, sizeof line, "%.0f pictures per second submitted from %.0f rendered. Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
                      pr.shown_fps, pr.base_fps, lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
+            Hint(line);
+        }
+        if (lv.display_reported_hz > 1.f && lv.display_max_hz > lv.display_reported_hz + 1.f) {
+            snprintf(line, sizeof line, "Active display mode %.0f Hz. This display also offers %.0f Hz at this resolution.",
+                     lv.display_reported_hz, lv.display_max_hz);
             Hint(line);
         }
         snprintf(line, sizeof line, "HUD: %s", hud.learned ? hud.method : hud.verdict);

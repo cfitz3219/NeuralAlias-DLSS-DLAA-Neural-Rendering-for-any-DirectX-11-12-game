@@ -318,7 +318,8 @@ void FillDebug(Snapshot& s, bool native11)
         // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
         const bool ours = na::present::ScreenSync();
         const int state = na::present::ScreenSyncState();
-        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" : "On";
+        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" :
+            state == na::present::kScreenSyncNoRoom || state == na::present::kScreenSyncRealOnly ? "Auto" : "On";
         s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
     }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
