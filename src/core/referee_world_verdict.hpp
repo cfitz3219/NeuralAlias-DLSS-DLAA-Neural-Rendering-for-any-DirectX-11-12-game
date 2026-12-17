@@ -73,6 +73,9 @@ public:
     static constexpr uint32_t kSamples = (kBlocks / 2) * (kBlockFrames - kSettleFrames);
 
     void Start() { *this = {}; running_ = true; }
+    // The route stopped being live for a while (a look at a new reader, a wait on the Fold): the block in progress
+    // starts again from its first frame, with its settle frames, and the samples already taken are kept.
+    void Pause() { in_block_ = 0; }
     void Stop() { running_ = false; }
     bool Running() const { return running_; }
     bool Done() const { return done_; }

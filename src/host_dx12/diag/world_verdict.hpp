@@ -59,11 +59,23 @@ inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const ch
 inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level, bool trial_frame, double interval_ms)
 {
     if (!v.trial.Running()) return WorldVerdict::Open;
-    if (v.trial_level != level || !trial_frame) {
-        // The route stopped being live (another level, a frame held as a whole, a new world): the timing
-        // would compare different things. It starts again from the first block when the level is live again.
+    if (v.trial_level == level && !trial_frame) {
+        // The route stopped being live at this level for a while (a look at a new reader, a wait on the Fold, a
+        // frame held as a whole): the trial waits. The block in progress starts again when the level is live
+        // again, and the samples already taken are kept, so a game that keeps meeting new shaders still gets
+        // its verdict.
+        if (v.trial.InBlock()) {
+            eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=paused block=%u frame_in_block=%u why=\"the route stopped being live at this level for a while; the block starts again when it is live\"",
+                           level, v.trial.Block(), v.trial.InBlock());
+            v.trial.Pause();
+        }
+        return WorldVerdict::Open;
+    }
+    if (v.trial_level != level) {
+        // Another level was asked for: the timing would compare different things. It starts again from the
+        // first block when this level is live again.
         eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=abandoned block=%u frame_in_block=%u why=\"%s\"", v.trial_level, v.trial.Block(),
-                       v.trial.InBlock(), v.trial_level != level ? "another level was asked for" : "the route stopped being live at this level before the trial ended");
+                       v.trial.InBlock(), "another level was asked for");
         v.trial.Stop();
         v.trial_level = 0;
         return WorldVerdict::Open;
