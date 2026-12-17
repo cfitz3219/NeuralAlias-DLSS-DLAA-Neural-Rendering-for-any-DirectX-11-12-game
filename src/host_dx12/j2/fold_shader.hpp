@@ -34,12 +34,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 c = t_color[source];
     float d = t_depth[source];
     [branch] if (coarse == 2) {
-        // 2x2 with proven block-centre colour. Repeated material passes
-        // through exactly. Centre fine coverage inside this same block,
-        // without sampling the next surface outside it. Keep alpha, depth
-        // and motion at the original retained pixel.
-        c.rgb = (c.rgb + t_color[source-uint2(1,0)].rgb +
-                 t_color[source-uint2(0,1)].rgb + t_color[source-uint2(1,1)].rgb) * .25;
+        // Global shading evidence does not establish that these four
+        // samples belong to the same surface. Keep the retained sample
+        // at silhouettes, alpha boundaries or conflicting motion. A level
+        // with only one motion sample has no neighbours to validate.
+        uint2 a = source-uint2(1,0), b = source-uint2(0,1), e = source-uint2(1,1);
+        [branch] if (motion_ready == 0u) {
+            float4 ca = t_color[a], cb = t_color[b], ce = t_color[e];
+            bool varied = any(c.rgb != ca.rgb) || any(c.rgb != cb.rgb) || any(c.rgb != ce.rgb);
+            [branch] if (varied && all(float3(ca.a, cb.a, ce.a) == c.a)) {
+                float3 z = float3(t_depth[a], t_depth[b], t_depth[e]);
+                float2 v = t_motion[source];
+                float2 spread = max(abs(v-t_motion[a]), max(abs(v-t_motion[b]), abs(v-t_motion[e])));
+                if (all(abs(z-d) <= max(1e-6, min(d, 1-d)*0.01)) && all(spread <= 0.5))
+                    c.rgb = (c.rgb + ca.rgb + cb.rgb + ce.rgb) * .25;
+            }
+        }
     } else if (coarse != 0) {
         float3 change = 0;
         if (bx == 2 && px == 1 && id.x > 0 && id.x + 1 < w) change += correction(source, uint2(1,0), c, d);

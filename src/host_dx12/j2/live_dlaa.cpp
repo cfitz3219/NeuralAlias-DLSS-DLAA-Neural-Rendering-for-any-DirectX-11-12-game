@@ -2947,6 +2947,7 @@ struct FoldPass {
     na::fold::Mode frame_mode = na::fold::Mode::Off;
     na::fold::Spacing spacing = na::fold::JitterSpacing(na::fold::Mode::Off, na::fold::Mode::Off); // this frame's sample spacing
     bool centred = false;
+    uint64_t centred_source = 0, centred_frame = 0;
     uint32_t rate_set = 0;
     uint64_t rate_frame = 0;
     int mip_extra = 0;
@@ -2998,6 +2999,8 @@ void fold_advance(bool running)
     if (centred != g_fold.centred)
         na::eventlog::Emit("fold", "api=dx12 performance_centre=%u frame=%llu", unsigned(centred), static_cast<unsigned long long>(g.frame));
     g_fold.centred = centred;
+    g_fold.centred_source = centred ? g.eval_selection_version : 0;
+    g_fold.centred_frame = g.frame;
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
     if (rate != g_fold.rate_set) {
         na::observe::SetSceneCoarseShading(rate);
@@ -6308,7 +6311,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (step.show != Mode::Off) {
             na::dlss::EvalDesc fe{};
             g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok, align_material,
-                               g_fold.centred);
+                               na::fold::CentreMatches(g_fold.centred_source, g_fold.centred_frame,
+                                                       pending.selection_version, g.frame, e.reset));
             e = fe;
             fold_shown = step.show;
             ++(coarse ? g_fold.coarse_frames : g_fold.fine_frames);

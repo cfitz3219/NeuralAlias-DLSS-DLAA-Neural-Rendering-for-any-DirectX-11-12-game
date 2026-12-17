@@ -26,7 +26,9 @@ public:
             matches += v & 65535u;
             regions += (v & 65535u) >= 4;
         }
-        if (sites < 64) return; // no new information, old evidence still expires
+        // Flat or insufficient evidence can be a return to full-rate
+        // shading. Do not keep applying the previous scene's convention.
+        if (sites < 64) { Clear(record); return; }
         if (regions < 4 || matches * 4 < sites * (prior_ ? 2u : 3u)) {
             Clear(record);
             return;

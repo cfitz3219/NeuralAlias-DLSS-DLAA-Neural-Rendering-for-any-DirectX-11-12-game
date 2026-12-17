@@ -106,7 +106,7 @@ struct Session {
     uint32_t since_restart = 0;           // frames since DLSS's history last restarted (jitter/ramp-after-restart)
     uint64_t requested_jitter_frame = 0;
     float requested_jitter_x = 0.f, requested_jitter_y = 0.f;
-    bool requested_centred = false;
+    uint64_t centred_source = 0;
     uint8_t requested_jitter_amount = 0;
     // What was ACQUIRED, kept apart from what was delivered (the correction 4, 2026-11-16): a
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
@@ -1601,7 +1601,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (step.show != Mode::Off) {
             dlss::EvalDesc fe{};
             s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok, align_material,
-                          s.requested_centred && s.requested_jitter_frame == frame.frame);
+                          na::fold::CentreMatches(s.centred_source, s.requested_jitter_frame,
+                                                  frame.scene_stream, frame.frame, eval.reset));
             eval = fe;
             fold_shown = step.show;
             ++(coarse ? s.fold_coarse_frames : s.fold_fine_frames);
@@ -2034,9 +2035,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool centred = level == na::fold::Mode::Performance && requested == level && !fsr &&
             !physical && !s.companion && j2::compute_flow::BlockCentred(j2::compute_flow::CameraLane::Dx11,
                 frame.scene_stream, frame.frame + 1, s.fold_rate_frame, ci.width, ci.height);
-        if (centred != s.requested_centred)
+        if (centred != (s.centred_source != 0))
             na::eventlog::Emit("fold11", "api=dx11 performance_centre=%u frame=%llu", unsigned(centred), static_cast<unsigned long long>(frame.frame + 1));
-        s.requested_centred = centred;
+        s.centred_source = centred ? frame.scene_stream : 0;
         const bool spaced = fold_block.x * fold_block.y > 1;
         // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
         // same for both sequences and for both upscaling methods: the world drawn small has the count of its
