@@ -67,7 +67,7 @@ struct Constants {unsigned w,h,ew,eh,mode,block,cost,cost_max,offset,gw,gh;float
     unsigned have_hist=0,agree_min=1;float dj_x=0,dj_y=0;float agree_px=3.f,agree_cos=.5f,jitter_x=0,jitter_y=0;
     float history_dx=0,history_dy=0;unsigned frame_now=0,frame_reset=0;}; // frame_*: the scene-cut state pass (flow_shaders.hpp cut_state)
 static_assert(sizeof(Constants)==28*4,"root constants");
-constexpr unsigned kTable=13,kUav=9; // descriptors per table: SRVs t0..t8, then UAVs u0..u3
+constexpr unsigned kTable=12,kUav=8; // descriptors per table: SRVs t0..t7, then UAVs u0..u3
 constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kTables=20;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
@@ -168,15 +168,7 @@ struct Context {
     }
     void srv(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,DXGI_FORMAT f){D3D12_SHADER_RESOURCE_VIEW_DESC d{};d.Format=f;d.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;d.Texture2D.MipLevels=1;device->CreateShaderResourceView(r,&d,cpu(slot,table,i));}
     void uav(unsigned slot,unsigned table,unsigned i,ID3D12Resource* r,DXGI_FORMAT f){D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Format=f;d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;device->CreateUnorderedAccessView(r,nullptr,&d,cpu(slot,table,i));}
-    void camera_decision(unsigned slot,unsigned table,ID3D12Resource* fix){
-        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format=DXGI_FORMAT_R32_TYPELESS;d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
-        d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Buffer.NumElements=64;d.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
-        device->CreateShaderResourceView(fix,&d,cpu(slot,table,8));
-    }
     void defaults(unsigned slot,unsigned table){
-        camera_decision(slot,table,nullptr);
         srv(slot,table,0,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,1,nullptr,DXGI_FORMAT_R32G32_FLOAT);
         srv(slot,table,2,nullptr,DXGI_FORMAT_R32G32_FLOAT);srv(slot,table,3,nullptr,DXGI_FORMAT_R32_FLOAT);
         srv(slot,table,4,nullptr,DXGI_FORMAT_R8_UINT);srv(slot,table,5,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);srv(slot,table,6,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -428,17 +420,6 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                     }
                 }
             }
-        }
-        if (r.texture_fit) {
-            ++stats.fit_texture_trials;
-            if (r.accepted) ++stats.fit_texture_accepted;
-            if (stats.fit_texture_trials <= 4 || stats.fit_texture_trials % 120 == 0)
-                na::eventlog::Emit("referee_camera_fit",
-                    "path=%s frame=%llu texture_fit=%u cells=%u better=%u worse=%u good_regions=%u accepted=%llu/%llu",
-                    s.camera_lane == CameraLane::Dx12 ? "dx12" : "native11", static_cast<unsigned long long>(s.frame),
-                    r.accepted ? 1u : 0u, r.photo_tested, r.photo_better, r.photo_worse, r.photo_regions_good,
-                    static_cast<unsigned long long>(stats.fit_texture_accepted),
-                    static_cast<unsigned long long>(stats.fit_texture_trials));
         }
         if(r.flow_accepted){++stats.fit_flow_passed;if(!r.accepted)++stats.fit_rejected_image;}
         else if(r.samples>=256 && r.samples0>=256 && r.energy0>.05f && r.energy<.7f*r.energy0)++stats.fit_rejected_jitter; // plain test passed, quantised/jitter test refused
@@ -696,7 +677,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
     const bool fine_pair = engine_cand && can_fit && same_picture_space &&
         f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial;
-    const unsigned fractions = fine_pair ? (settings::Get().motion_fraction.load(std::memory_order_relaxed) & 14u) : 0u;
+    const unsigned fractions = fine_pair ? (settings::Get().motion_fraction.load(std::memory_order_relaxed) & 6u) : 0u;
     slot.fractions=fractions;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
@@ -769,10 +750,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
     if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
-        images.fine_fit=fractions & 14u;
-        // Use soft-detail alignment only for horizontal pairs with full vertical
-        // sampling. Full-rate and 2x2 input retain the original fit and votes.
-        if (f.block_x != 2 || f.block_y != 1) images.fine_fit |= 8u;
+        images.fine_fit=fractions & 6u;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         fix=c->fit.Record(l,work,depth,c->raw.Get(),c->expanded.Get(),*camera.fit_basis,camera.jitter_current_px,camera.depth_clear,w,h,&images);
         if (fix) {
@@ -921,7 +899,6 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // Temporal agreement (j2_flow 5c5fb0d/319e2ae): the previous pair's candidates, only when that
     // pair's current image is this pair's previous one (same generation); written here, published at Committed.
     const unsigned hist_out=c->hist_read^1u;
-    c->camera_decision(work,1,fix);
     cb.have_hist=(c->hist_frame!=0 && prev.frame==c->hist_frame && prev.generation==c->hist_generation)?1u:0u;
     c->srv(work,1,7,c->hist[c->hist_read].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);c->uav(work,1,kUav+3,c->hist[hist_out].Get(),DXGI_FORMAT_R16G16B16A16_FLOAT);
     move(l,c->hist[hist_out].Get(),S,U);

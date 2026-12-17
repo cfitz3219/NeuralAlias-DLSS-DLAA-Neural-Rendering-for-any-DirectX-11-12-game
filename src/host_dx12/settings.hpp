@@ -203,7 +203,6 @@ struct Settings {
     // optical flow at full screen and live with the cost."
     std::atomic<uint32_t> flow_nvidia_on_levels{1};
     // Per-game diagnostics: bit 1 retired, 2 tightens a supported fit, 4 aligns to the image.
-    // Internal bit 8 disables only the dispersed-flow fit (motion_texture_fit=0).
     std::atomic<uint32_t> motion_fraction{6};
     // VARIANT: flow/small-picture-at-levels
     // 0 (default): see above. 1: the earlier way, kept: a level's motion is measured on its own small
