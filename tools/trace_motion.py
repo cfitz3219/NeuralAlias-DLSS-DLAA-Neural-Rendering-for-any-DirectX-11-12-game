@@ -8,17 +8,14 @@ logs without repeat settings can still verify their original fields.
 accepted=-1 means there is no residual acceptance count on that path.
 The JSON report goes to stdout. Missing or conflicting evidence returns 1.
 
-For controlled comparisons, the game-specific [diagnostics] motion_checks
-mask selects camera depth (1), separate far layers (2) and outline checks (4).
-Default 7 enables all. Use 1 for camera only, 3 for camera plus far layers,
-5 for camera plus outlines, 6 for both local checks and 0 for none of those three.
-motion_repeat=0 separately disables the repeat check on eligible NVIDIA
-grids. repeat_run means the GPU check was recorded. With motion_trace=1,
-repeat_changed counts replaced cells before depth and final acceptance.
-A count of -1 means unavailable. Direct DX12 fusion writes motion_repeat
-events separately and cannot be joined by the shared recording ID.
-Use separate runs of the same build with the same settings and scene. Set
-motion_trace=1 for all retired pairs during a short comparison. Captured
+The per-game [diagnostics] motion_checks mask selects camera depth (1),
+foreground separation on distant layers (2) and edge checks (4).
+The default is 7. The active mask reports which checks ran for this pair.
+motion_repeat=0 disables the repeated-pattern check on eligible NVIDIA
+grids. repeat_run indicates that the check was recorded. With motion_trace=1,
+repeat_changed counts replacements before final acceptance. A count of -1
+means unavailable. Direct DX12 repeat events have no shared recording ID.
+Use motion_trace=1 in the game's [diagnostics] section for a short comparison. Captured
 recordings request their own trace automatically. A late or dropped event
 remains unverified. Counts record decisions before final reconstruction.
 """
@@ -85,6 +82,12 @@ def trace(meta, events, runtimes, expected_binary=None):
         return dict(row, result="runtime mismatch or unavailable")
     if checks != str(c["checks"]) or (repeat is not None and repeat not in ("0", "1")):
         return dict(row, result="runtime settings mismatch")
+    # A check can only run when it was requested. No build wrote repeat
+    # results without also declaring the repeat setting at startup.
+    if int(c["active"]) & ~int(c["checks"]):
+        return dict(row, result="active checks exceed the requested checks")
+    if repeat is None and ("repeat_run" in event or "repeat_changed" in event):
+        return dict(row, result="runtime settings mismatch")
     expected = {k: str(c[k]) for k in ("source", "checks", "active")}
     expected.update(api="dx%s" % c["api"], pair="%s/%s" % (c["previous"], c["frame"]),
                     block="%sx%s" % tuple(c["block"]))
@@ -119,7 +122,7 @@ def main():
     for meta in sorted(args.capture.glob("*-meta.json")):
         try:
             rows.append(trace(meta, events, runtimes, binary))
-        except (OSError, TypeError, KeyError, ValueError):
+        except (OSError, TypeError, KeyError, ValueError, AttributeError):
             rows.append({"capture": meta.name, "result": "incomplete metadata"})
     print(json.dumps({"supplied_runtime_sha256": sha, "frames": rows}, indent=2))
     return 0 if rows and all(r["result"] == "matched" for r in rows) else 1

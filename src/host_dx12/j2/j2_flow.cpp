@@ -108,11 +108,12 @@ float3 srgb_encode(float3 v) { v = saturate(v); return v <= 0.0031308 ? 12.92 * 
 [numthreads(8, 8, 1)]
 void encode(uint3 id : SV_DispatchThreadID) {
     if (id.x >= ew || id.y >= eh) return;
-    // Only complete blocks enter the folded colour and depth planes. Raster jitter already
-    // includes the kept pixel's displacement from the block centre. Adding it again would
-    // move the motion image half a display pixel along each blocked axis.
+    // Respect the folded extent on odd sizes. For the optional small input
+    // use the same retained pixel as the colour and depth planes.
     const uint fx = max(pad2 & 255u, 1u), fy = max((pad2 >> 8) & 255u, 1u);
-    float2 q = (float2(id.xy) + 0.5) * float2((w / fx) * fx, (h / fy) * fy) / float2(ew, eh);
+    float2 q = (float2(id.xy) + 0.5) * float2(w / fx, h / fy) / float2(ew, eh);
+    if (fx > 1 || fy > 1)
+        q = (q - 0.5) * float2(fx, fy) + float2((pad2 >> 16) & 255u, (pad2 >> 24) & 255u) + 0.5;
     float2 uv = (q + float2(jitter_x, jitter_y)) / float2(w, h);
     float3 c = t_color.SampleLevel(s_lin, uv, 0).rgb;
     // pad1 carries the block the picture was shaded in (x | y << 8). A block-shaded picture is
@@ -1156,7 +1157,8 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
     c.jitter_y = src.jitter_px[1];
     c.pad1 = src.fold.On() ? (1u | (1u << 8)) // the small picture: one kept pixel a block, nothing to average
                            : (src.block_x > 1 ? 2u : 1u) | ((src.block_y > 1 ? 2u : 1u) << 8); // encode only: the block the picture was shaded in
-    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8);
+    c.pad2 = uint32_t(src.fold.x) | (uint32_t(src.fold.y) << 8) |
+             (uint32_t(src.fold.pick_x) << 16) | (uint32_t(src.fold.pick_y) << 24);
     ID3D12DescriptorHeap* heaps[] = {g.heap.Get()};
     l->SetDescriptorHeaps(1, heaps);
     l->SetComputeRootSignature(g.root.Get());

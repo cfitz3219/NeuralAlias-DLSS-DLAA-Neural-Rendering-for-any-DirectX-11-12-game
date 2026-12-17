@@ -142,16 +142,18 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
     [unroll] for (uint i2 = 0; i2 < NV; ++i2) sh[gi * STRIDE + i2] = v[i2];
     GroupMemoryBarrierWithGroupSync();
-    // Two rows of 32 different coefficients at once. Keep the exact original
-    // pairings, including the zeros in invalid and held-out cells.
-    [unroll] for (uint st = 32; st > 0; st >>= 1) {
-        [unroll] for (uint row = 0; row < st; row += 2) {
-            uint j = (row + gi / NV) * STRIDE + gi % NV;
-            if (st > 1 || gi < NV) sh[j] += sh[j + st * STRIDE];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (gi < NV) u_part.Store((gid.x * NV + gi) * 4, asuint(sh[gi]));
+    // One lane per coefficient and parity. For each half, keep the old
+    // reduction order (32,16,8,4,2) in registers, then combine the halves.
+    uint col = gi % NV;
+    float partial[32];
+    [unroll] for (uint k = 0; k < 32; ++k)
+        partial[k] = sh[(2 * k + gi / NV) * STRIDE + col];
+    [unroll] for (uint st = 16; st > 0; st >>= 1)
+        [unroll] for (uint j = 0; j < st; ++j) partial[j] += partial[j + st];
+    GroupMemoryBarrierWithGroupSync();
+    sh[gi] = partial[0];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < NV) u_part.Store((gid.x * NV + gi) * 4, asuint(sh[gi] + sh[gi + NV]));
 }
 
 // The same 256 strided sums per coefficient as before. Each thread owns

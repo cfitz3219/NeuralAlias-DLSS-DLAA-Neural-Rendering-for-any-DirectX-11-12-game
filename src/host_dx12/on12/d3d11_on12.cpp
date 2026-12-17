@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -64,7 +65,37 @@ constexpr GUID kSwapchainGraphicsApi{0x92d1c406, 0xa6f8, 0x497d, {0x96, 0x31, 0x
 std::mutex g_native_owner_m;
 ComPtr<ID3D11Device> g_native_owner;
 HWND g_native_window = nullptr;
-IDXGISwapChain* g_native_chain = nullptr; // comparison only, never retained or dereferenced
+std::atomic<IDXGISwapChain*> g_native_chain{nullptr}; // identity only
+uint64_t g_native_generation = 0; // protected by g_native_owner_m
+
+// DXGI releases private interfaces with the swap chain. Forget a destroyed
+// owner immediately, even if its HWND and device survive a fullscreen change.
+// A former owner retiring late cannot clear a different active chain.
+constexpr GUID kNativeLifetime{0xa125f4ab, 0x9dd0, 0x4408, {0x9f, 0x5c, 0x64, 0xce, 0x58, 0x90, 0xdd, 0xc4}};
+class NativeLifetime final : public IUnknown {
+    std::atomic<ULONG> refs_{1};
+    IDXGISwapChain* const chain_;
+public:
+    explicit NativeLifetime(IDXGISwapChain* chain) : chain_(chain) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --refs_;
+        if (!n) {
+            auto* expected = chain_;
+            g_native_chain.compare_exchange_strong(expected, nullptr);
+            delete this;
+        }
+        return n;
+    }
+};
 uint64_t g_native_last_present = 0;
 std::atomic<uint32_t> g_native_installs{0}, g_native_install_failures{0};
 // [dx11on12] menu_buffer: 1 (default) the menu draws into a canvas texture of ours, which the
@@ -602,8 +633,9 @@ static na::native11::PresentationWindow presentation_window(HWND window)
     return {uint64_t(r.right) * uint64_t(r.bottom), visible, visible && GetForegroundWindow() == window};
 }
 
-bool AttachNativePresentation(IDXGISwapChain* chain)
+bool AttachNativePresentation(IDXGISwapChain* chain, uint64_t* generation)
 {
+    if (generation) *generation = 0;
     if (!Automatic() && !g_route_native.load(std::memory_order_acquire)) return true;
     if (g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return false;
     auto device = swapchain_device(chain);
@@ -611,7 +643,9 @@ bool AttachNativePresentation(IDXGISwapChain* chain)
     std::unique_lock<std::mutex> lock(g_native_owner_m, std::try_to_lock);
     if (!lock || g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return false;
     const uint64_t now = GetTickCount64();
-    if (chain == g_native_chain && device.Get() == g_native_owner.Get()) {
+    auto* current = g_native_chain.load(std::memory_order_acquire);
+    if (chain == current && device.Get() == g_native_owner.Get()) {
+        if (generation) *generation = g_native_generation;
         g_native_last_present = now;
         return true;
     }
@@ -621,7 +655,7 @@ bool AttachNativePresentation(IDXGISwapChain* chain)
     if (FAILED(chain->GetDesc(&desc))) desc.OutputWindow = nullptr;
     const auto next = presentation_window(desc.OutputWindow);
     if (desc.OutputWindow && !next.visible) return false;
-    if (g_native_last_present && !na::native11::PreferPresentation(
+    if (current && !na::native11::PreferPresentation(
             presentation_window(g_native_window), next, now - g_native_last_present)) return false;
     if (device.Get() != g_native_owner.Get()) {
         na::host::InternalFactoryScope internal;
@@ -629,9 +663,17 @@ bool AttachNativePresentation(IDXGISwapChain* chain)
         install_native(device.Get());
         g_native_owner = device; // the provider borrows this identity
     }
+    // If the chain cannot store the marker, keep the timed fallback.
+    if (auto* life = new (std::nothrow) NativeLifetime(chain)) {
+        chain->SetPrivateDataInterface(kNativeLifetime, life);
+        life->Release();
+    }
     g_native_window = desc.OutputWindow;
-    g_native_chain = chain;
-    g_native_last_present = now;
+    g_native_chain.store(chain, std::memory_order_release);
+    ++g_native_generation;
+    if (generation) *generation = g_native_generation;
+    // Provider setup can itself take longer than the quiet interval.
+    g_native_last_present = GetTickCount64();
     return true;
 }
 

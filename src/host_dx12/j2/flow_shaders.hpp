@@ -150,7 +150,10 @@ uint edge_verdict(int2 p, float2 flow, float2 camera, bool passed) {
     if (!any(abs(cross_z-d) >= gap)) return 0;
     // A rejected match can only be reinstated on the foreground.
     bool front = any(d-cross_z >= gap);
-    [branch] if (!passed && !front) return 0;
+    // At the sampling scale, require an independently separated foreground
+    // before reinstating a rejected match. Jitter alone can mimic this motion.
+    [branch] if (!passed && (!front || (t_expansion[p] != 0.5 &&
+        length(flow - camera) <= max(1.0, length(float2(history_dx, history_dy)))))) return 0;
     float2 base = float2(p)+0.5+float2(history_dx,history_dy);
     float2 a = base+flow, b = base+camera;
     if (any(min(a,b)<3) || any(max(a,b)>=float2(w,h)-3)) return 0;
@@ -535,12 +538,9 @@ void fit_terms(float2 p, float nearness, out float bu[FIT_TERMS], out float bv[F
     bu[0] = 1; bu[1] = X; bu[2] = Y; bu[3] = 0; bu[4] = 0; bu[5] = 0; bu[6] = X * X; bu[7] = X * Y; bu[8] = nearness; bu[9] = 0;   bu[10] = nearness * X;
     bv[0] = 0; bv[1] = 0; bv[2] = 0; bv[3] = 1; bv[4] = X; bv[5] = Y; bv[6] = X * Y; bv[7] = Y * Y; bv[8] = 0;   bv[9] = nearness; bv[10] = nearness * Y;
 }
-// An even search stride on a two-pixel shading grid repeatedly measures just one
-// phase. Balance neighbouring cells on axes where the raster moved by an odd
-// shaded-pixel step. Only the fit uses frame_now as an axis mask. Use the exact
-// same point to measure the vector and to evaluate its projective basis.
+// Evaluate the vector and its projective basis at the same block centre.
 uint2 fit_location(uint2 cell) {
-    return cell * block + block / 2 + (cell & uint2(frame_now & 1u, (frame_now >> 1u) & 1u));
+    return cell * block + block / 2;
 }
 // One sample per 8x8 block, near its centre: the best vector itself, with no preference for
 // stillness (total_motion.hpp SamplePixel). t_color is bound as the depth; u_enc as the fit's grid
