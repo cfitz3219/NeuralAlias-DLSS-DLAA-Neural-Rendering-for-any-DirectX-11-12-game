@@ -22,8 +22,6 @@ Texture2D<float>  t_fvalid : register(t2);
 ByteAddressBuffer t_basis  : register(t3);   // C (16 floats), then G_0..G_5 (16 each)
 Texture2D<float4> t_cur    : register(t4);   // the pair's encoded images (validation; photo != 0)
 Texture2D<float4> t_prev   : register(t5);
-Texture2D<float4> t_raster : register(t6);
-Texture2D<float4> t_old_raster : register(t7);
 RWByteAddressBuffer u_part : register(u0);   // groups x 32 partial sums
 RWByteAddressBuffer u_fix  : register(u1);   // see camera_fit_gpu.hpp
 SamplerState s_lin : register(s0);
@@ -32,8 +30,8 @@ cbuffer K : register(b0) {
     uint width, height, step, nbx;
     float jx, jy, depth_clear, robust;
     uint iteration, iterations, groups, samples;
-    float djx, djy; uint photo, depth_pair;
-    float2 raster_to_image; float2 raster_delta;
+    float djx, djy; uint photo, pad;
+    float2 raster_to_image; float2 reserved;
 };
 
 #define NV 32
@@ -260,10 +258,6 @@ void solve(uint gi : SV_GroupIndex) {
     const float e0 = asfloat(u_fix.Load(23 * 4)), n0 = asfloat(u_fix.Load(24 * 4));
     const float qref = asfloat(u_fix.Load(29 * 4)), qfit = n > 0 ? tot[30] / n : 0.0;
     u_fix.Store(57 * 4, asuint(qfit));
-    for (uint word = 58; word < 64; ++word) u_fix.Store(word * 4, 0u);
-    // The last solve has consumed every partial sum. Reuse its storage for
-    // two votes per region and a count of matches to the raw raster shift.
-    if (depth_pair != 0u) for (uint counter = 0; counter < 19; ++counter) u_part.Store(counter * 4, 0u);
     bool accept = n >= 256.0 && n0 >= 256.0 && e0 > 0.05 && e < 0.7 * e0 && qref > 0.05 && qfit < 0.7 * qref;
     [unroll] for (uint k5 = 0; k5 < 6; ++k5) accept = accept && finite1(th[k5]);
     u_fix.Store(25 * 4, asuint(e));
@@ -306,50 +300,10 @@ float texture_at(float2 q) {
     return hi - lo;
 }
 
-// Four adjacent 2x2 averages give a small, antialiased depth outline. Compare
-// shape, ignoring a common change in distance between the two frames.
-float4 outline(Texture2D<float4> raster, float2 p) {
-    const float2 inv = 1.0 / float2(width, height);
-    return 255.0 * float4(raster.SampleLevel(s_lin, (p + float2(-1,-1)) * inv, 0).a,
-                          raster.SampleLevel(s_lin, (p + float2( 1,-1)) * inv, 0).a,
-                          raster.SampleLevel(s_lin, (p + float2(-1, 1)) * inv, 0).a,
-                          raster.SampleLevel(s_lin, (p + float2( 1, 1)) * inv, 0).a);
-}
-float outline_error(float4 a, float4 b) {
-    float4 diff = a - b;
-    return dot(abs(diff - dot(diff, float4(0.25,0.25,0.25,0.25))), float4(0.25,0.25,0.25,0.25));
-}
-void check_depth(uint2 xy, uint region, float2 cam, float2 fit) {
-    // Only challenge a correction resembling an extra application of the
-    // sample step. Test the CHANGE to the projection, never the pan itself.
-    float2 change = fit - cam;
-    float step2 = dot(raster_delta, raster_delta), motion2 = dot(change, change);
-    float along = -dot(raster_delta, change);
-    if (!(step2 >= 0.25 && motion2 >= 0.25*step2 && motion2 <= 2.25*step2 &&
-          along > 0 && along*along >= 0.5*step2*motion2)) return;
-    // Pixel centres use the unjittered motion convention. To compare *raw*
-    // rasters, add the previous sample position and subtract the current one.
-    float2 p = float2(xy) + 1.0;
-    float2 a = p + cam - raster_delta, b = p + fit - raster_delta;
-    if (any(min(p,min(a,b)) < 2.0) || any(max(p,max(a,b)) > float2(width,height)-2.0)) return;
-    float4 now = outline(t_raster, p);
-    float lo = min(min(now.x,now.y), min(now.z,now.w));
-    float span = max(max(now.x,now.y), max(now.z,now.w)) - lo;
-    if (lo < 0.5 || span < 3.0) return;
-    float4 base = outline(t_old_raster,a), moved = outline(t_old_raster,b);
-    if (any(min(base,moved) < 0.5)) return;
-    float ec = outline_error(now, base), ef = outline_error(now, moved);
-    // Abstain on disocclusion, weak differences and quantisation noise.
-    float best = min(ec,ef);
-    if (best > 0.2*span || best > 0.7*max(ec,ef) || abs(ec-ef) < max(0.5, 0.07*span)) return;
-    u_part.InterlockedAdd(((ec < ef ? 0u : 9u) + region) * 4, 1u);
-}
-
 [numthreads(64, 1, 1)]
 void validate(uint3 dt : SV_DispatchThreadID) {
     const bool candidate = u_fix.Load(28 * 4) != 0u;
-    if (!candidate && (depth_pair == 0u || dot(raster_delta,raster_delta) < 0.25 ||
-                       asfloat(u_fix.Load(23 * 4)) <= 0.05 || asfloat(u_fix.Load(24 * 4)) < 256)) return;
+    if (!candidate) return;
     // Only the held-out checkerboard is visited. With odd row widths
     // linear parity already flips between rows. Even rows need the flip.
     const uint first = 2 * dt.x;
@@ -366,25 +320,11 @@ void validate(uint3 dt : SV_DispatchThreadID) {
     const float2 p = float2(px, py);
     const float2 dcam = float2((c0.x / c0.w + 1.0) * 0.5 * width, (1.0 - c0.y / c0.w) * 0.5 * height) - p;
     const uint region = min(2u, x * 3u / width) + 3u * min(2u, y * 3u / height);
-    // An object crossing the picture can break the rigid fit while the same
-    // sample shift remains in local flow. Count only independently measured
-    // matches on the held-out half. This path cannot enable a correction.
-    if (!candidate) {
-        float valid = t_fvalid[uint2(x,y)];
-        float2 observed = t_flow[uint2(x,y)];
-        float2 error = observed - dcam + raster_delta;
-        if (valid > 0 && valid <= 1 && dot(error,error) <= max(0.09, 0.1225*dot(raster_delta,raster_delta))) {
-            u_part.InterlockedAdd(18 * 4, 1u);
-            check_depth(uint2(x,y), region, dcam, observed);
-        }
-        return;
-    }
     float4 cf = c0;
     [unroll] for (uint k = 0; k < 6; ++k) cf += asfloat(u_fix.Load((17 + k) * 4)) * mulrow(ndc, loadm(64 + k * 64));
     if (!(finite1(cf.w) && cf.w > 1e-12)) return;
     const float2 dfit = float2((cf.x / cf.w + 1.0) * 0.5 * width, (1.0 - cf.y / cf.w) * 0.5 * height) - p;
     if (!(finite1(dfit.x) && finite1(dfit.y) && abs(dfit.x) < 96.0 && abs(dfit.y) < 96.0)) return;
-    if (depth_pair != 0u) check_depth(uint2(x,y), region, dcam, dfit);
     const float2 q = float2(x, y) + 0.5 + raster_to_image;
     if (texture_at(q) < 0.04) return;
     float ef, ec;
@@ -402,40 +342,20 @@ void validate(uint3 dt : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void decide() {
     const bool candidate = u_fix.Load(28 * 4) != 0u;
-    if (!candidate && depth_pair == 0u) return;
+    if (!candidate) return;
     const uint tested = u_fix.Load(30 * 4), better = u_fix.Load(31 * 4), worse = u_fix.Load(32 * 4);
     const float sf = (float)u_fix.Load(33 * 4), sc = (float)u_fix.Load(34 * 4);
     uint regions = 0, good = 0;
-    uint original = 0, fitted = 0, depthRegions = 0;
     for (uint r = 0; r < 9; ++r) {
         const uint b = u_fix.Load((35 + r) * 4), w = u_fix.Load((44 + r) * 4);
         if (b + w >= 4u) { ++regions; if (b > w) ++good; }
-        if (depth_pair != 0u) {
-            uint nc = u_part.Load(r * 4), nf = u_part.Load((9 + r) * 4);
-            original += nc;
-            fitted += nf;
-            if (nc >= 4 && nc >= 2*nf) ++depthRegions;
-        }
     }
     const bool image_ok = tested >= 64u && better >= 2u * worse && better * 8u >= tested && sf < 0.85 * sc && regions >= 3u && 3u * good >= 2u * regions;
-    // Depth can veto a whole-scene correction, never promote a failed fit.
-    // Require 2:1 both overall and in a majority of the nine regions.
-    // A single high-contrast foreground must not decide for the whole view.
-    const bool depth_against = depth_pair != 0u && original >= 64 && original >= 2*fitted && depthRegions >= 5;
-    const bool veto = candidate && image_ok && depth_against;
-    // At least half of all held-out cells must also report this same displacement.
-    const bool local_only = !candidate && depth_against && u_part.Load(18 * 4) * 4 >= samples;
-    const bool ok = candidate && image_ok && !veto;
-    u_fix.Store(58 * 4, original);
-    u_fix.Store(59 * 4, fitted);
-    u_fix.Store(60 * 4, depthRegions);
-    u_fix.Store(61 * 4, veto ? 1u : local_only ? 2u : 0u);
-    if (veto || local_only) u_fix.Store2(62 * 4, asuint(-raster_delta));
     u_fix.Store(53 * 4, regions);
     u_fix.Store(54 * 4, good);
-    u_fix.Store(27 * 4, ok ? 1u : 0u);
-    u_fix.Store(16 * 4, ok ? 1u : 0u);
-    if (!ok) for (uint i = 0; i < 16; ++i) u_fix.Store(i * 4, 0u);
+    u_fix.Store(27 * 4, image_ok ? 1u : 0u);
+    u_fix.Store(16 * 4, image_ok ? 1u : 0u);
+    if (!image_ok) for (uint i = 0; i < 16; ++i) u_fix.Store(i * 4, 0u);
 }
 )";
 
@@ -444,8 +364,8 @@ struct Constants {
     float jx, jy, depth_clear, robust;
     uint32_t iteration, iterations, groups, samples;
     float djx, djy;
-    uint32_t photo, depth_pair;
-    float raster_to_image[2]{},raster_delta[2]{};
+    uint32_t photo, pad;
+    float raster_to_image[2]{}, reserved[2]{};
 };
 static_assert(sizeof(Constants) == 20 * 4, "root constants");
 
@@ -472,10 +392,10 @@ bool CameraFit::Init(ID3D12Device* device)
     device_ = device;
     D3D12_DESCRIPTOR_RANGE ranges[2]{};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 8;
+    ranges[0].NumDescriptors = 6;
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
     ranges[1].NumDescriptors = 2;
-    ranges[1].OffsetInDescriptorsFromTableStart = 8;
+    ranges[1].OffsetInDescriptorsFromTableStart = 6;
     D3D12_ROOT_PARAMETER params[2]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable.NumDescriptorRanges = 2;
@@ -531,7 +451,7 @@ bool CameraFit::prepare(Slot& s, uint32_t groups)
         return SUCCEEDED(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state, nullptr, IID_PPV_ARGS(&r)));
     };
     if (!s.heap) {
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 10, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
         if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.heap)))) return false;
         if (!buffer(sizeof(FitBasis), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false, s.upload) ||
             !buffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true, s.fix) ||
@@ -588,9 +508,6 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     // reinterpreting a packed10 or RGBA16 image through an RGBA8 view is not a valid D3D12 view.
     tex(4, photo ? images->current : nullptr, photo ? images->current->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM);
     tex(5, photo ? images->previous : nullptr, photo ? images->previous->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM);
-    const bool depth_pair = photo && images->raster_current && images->raster_previous;
-    tex(6, depth_pair ? images->raster_current : nullptr, DXGI_FORMAT_R8G8B8A8_UNORM);
-    tex(7, depth_pair ? images->raster_previous : nullptr, DXGI_FORMAT_R8G8B8A8_UNORM);
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
         d.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -604,9 +521,9 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
         u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         u.Buffer.NumElements = groups * kValues;
-        device_->CreateUnorderedAccessView(s.part.Get(), nullptr, &u, cpu(8));
+        device_->CreateUnorderedAccessView(s.part.Get(), nullptr, &u, cpu(6));
         u.Buffer.NumElements = 64;
-        device_->CreateUnorderedAccessView(s.fix.Get(), nullptr, &u, cpu(9));
+        device_->CreateUnorderedAccessView(s.fix.Get(), nullptr, &u, cpu(7));
     }
     constexpr auto S = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, U = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     {
@@ -624,10 +541,6 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     if (images) { c.djx = images->jitter_delta_px[0]; c.djy = images->jitter_delta_px[1]; }
     if(images){c.raster_to_image[0]=images->raster_to_image_px[0];c.raster_to_image[1]=images->raster_to_image_px[1];}
     c.photo = photo ? 1u : 0u;
-    if (depth_pair) {
-        c.depth_pair = 1;
-        std::memcpy(c.raster_delta, images->raster_delta_px, sizeof c.raster_delta);
-    }
     for (uint32_t it = 0; it <= kIterations; ++it) {
         c.iteration = it;
         // Enter fine mode for the support count and the last two solves.
@@ -693,11 +606,6 @@ bool CameraFit::Collect(uint32_t slot, FitResult* out)
     out->photo_e_cam = w[30] ? float(w[34]) / 4096.f / float(w[30]) : 0.f;
     out->photo_regions = w[53];
     out->photo_regions_good = w[54];
-    out->depth_camera = w[58];
-    out->depth_fit = w[59];
-    out->depth_regions = w[60];
-    out->depth_veto = w[61] == 1;
-    out->depth_local_only = w[61] == 2;
     return true;
 }
 
