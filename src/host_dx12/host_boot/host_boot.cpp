@@ -22,6 +22,7 @@
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/hud_free.hpp"
+#include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/j2/projection_window.hpp"
@@ -514,6 +515,7 @@ DWORD WINAPI InitThread(LPVOID)
         }
     }
     na::capture::j2::SetFlatMapLightingTest(GetPrivateProfileIntW(L"diagnostics", L"flat_map_lighting_test", 0, g_ini) == 1);
+    na::native11::SetQuickDrawRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_quick_draw_records", 1, g_ini) != 0);
     na::j2::EnableCameraInputDiagnostic(GetPrivateProfileIntW(L"diagnostics", L"camera_inputs", 0, g_ini) == 1);
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);

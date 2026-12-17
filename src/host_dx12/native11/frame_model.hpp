@@ -432,15 +432,26 @@ public:
             }
             break;
         case Kind::ColorWrite: target_[e.resource].last_other_write = events_; break;
-        case Kind::CbUpdate: return track_camera_ ? ++cb_version_[e.resource] : 0;
+        case Kind::CbUpdate: return track_camera_ ? ++cb_version_[e.resource] : 0; // nodes stay put: Memo may point at them
         }
         return 0;
+    }
+    // Remember, per binding slot and target, WHERE this frame's records are, so that a draw whose bindings match the
+    // last draw's updates the same records without looking them up again. The records themselves are identical either way.
+    void SetRememberRecords(bool enabled) { remember_ = enabled; memo_ = {}; }
+    // Slot lookups of scene draws answered from memory / looked up, since the last call.
+    std::pair<uint64_t, uint64_t> TakeRecordCounts()
+    {
+        const std::pair<uint64_t, uint64_t> r{records_reused_, records_found_};
+        records_reused_ = records_found_ = 0;
+        return r;
     }
     // The scene and placement model stays warm without hashing or ranking camera bindings.
     void SetCameraTracking(bool enabled)
     {
         if (track_camera_ == enabled) return;
         track_camera_ = enabled;
+        memo_ = {};
         if (!enabled) {
             cb_version_.clear();
             cb_scene_.clear();
@@ -454,6 +465,12 @@ public:
     {
         const auto it = cb_version_.find(cb);
         return it == cb_version_.end() ? 0 : it->second;
+    }
+    // The same, for the buffer a draw just fed to this model has at `slot`.
+    uint32_t CbVersionAt(int slot, Id cb) const
+    {
+        const auto& s = memo_.slot[slot];
+        return remember_ && s.version && s.cb == cb ? *s.version : CbVersion(cb);
     }
     // The camera buffer version used by most scene draws so far this frame (0 = none yet).
     uint32_t CameraVersionThisFrame() const
@@ -585,6 +602,7 @@ public:
         stats_.camera_share = scene_draws_ ? double(stats_.camera_scene_draws) / scene_draws_ : 0;
 
         // Reset per-frame counters.
+        memo_ = {}; // it points into the records cleared here
         last_flow_.swap(flow_);
         flow_.clear();
         last_flow_dropped_ = flow_dropped_;
@@ -659,7 +677,11 @@ private:
         ++draws_;
         NoteFlow(false, e.rt0, e.depth, e.rt_count > 1, e.depth_test, e.vertices);
         if (e.depth) {
-            Cand& d = depth_[e.depth];
+            if (!remember_ || !memo_.depth || memo_.depth_id != e.depth) {
+                memo_.depth = &depth_[e.depth];
+                memo_.depth_id = e.depth;
+            }
+            Cand& d = *memo_.depth;
             ++d.draws;
             d.vertices += e.vertices;
             d.indirect = d.indirect || e.indirect;
@@ -678,7 +700,11 @@ private:
             }
             if (e.rt0) {
                 d.drew_color = true;
-                PairCount& c = color_[{e.depth, e.rt0}];
+                if (!remember_ || !memo_.pair || memo_.pair_id != std::pair<Id, Id>{e.depth, e.rt0}) {
+                    memo_.pair = &color_[{e.depth, e.rt0}];
+                    memo_.pair_id = {e.depth, e.rt0};
+                }
+                PairCount& c = *memo_.pair;
                 ++c.draws;
                 if (e.rt_count > 1) ++c.multi_target_draws;
                 if (!c.first_draw) c.first_draw = events_;
@@ -686,7 +712,11 @@ private:
             }
         }
         if (e.rt0) {
-            TargetUse& u = target_[e.rt0];
+            if (!remember_ || !memo_.target || memo_.target_id != e.rt0) {
+                memo_.target = &target_[e.rt0];
+                memo_.target_id = e.rt0;
+            }
+            TargetUse& u = *memo_.target;
             u.last_draw = events_;
             u.read_after = 0; // a read before this draw was not the finished target
         }
@@ -723,13 +753,29 @@ private:
     {
         for (int i = 0; i < kCbBindSlots; ++i) {
             if (!e.cb[i]) continue;
-            CbUse& u = cb_scene_[{e.cb[i], i}];
+            SlotMemo& m = memo_.slot[i];
+            if (!remember_ || !m.use || m.cb != e.cb[i]) {
+                m = {};
+                m.cb = e.cb[i];
+                m.use = &cb_scene_[{e.cb[i], i}];
+            }
+            if (!m.version) { // never updated as far as we know: asked again, the first update may have come
+                const auto known = cb_version_.find(e.cb[i]);
+                if (known != cb_version_.end()) m.version = &known->second;
+            }
+            if (!m.range || m.first != e.cb_first[i] || m.count != e.cb_count[i]) {
+                m.range = &cb_ranges_[{e.cb[i], i, e.cb_first[i], e.cb_count[i]}];
+                m.first = e.cb_first[i];
+                m.count = e.cb_count[i];
+                ++records_found_;
+            } else ++records_reused_;
+            CbUse& u = *m.use;
             ++u.draws;
             u.first = e.cb_first[i];
             u.count = e.cb_count[i];
-            const uint32_t v = CbVersion(e.cb[i]);
+            const uint32_t v = m.version ? *m.version : 0;
             if (!u.versions || v != u.last_version) { ++u.versions; u.last_version = v; }
-            CbUse& range = cb_ranges_[{e.cb[i], i, e.cb_first[i], e.cb_count[i]}];
+            CbUse& range = *m.range;
             ++range.draws;
             range.last_version = v;
         }
@@ -1098,6 +1144,33 @@ private:
     std::unordered_map<std::pair<Id, int>, CbUse, CbHash> cb_scene_;
     std::map<std::tuple<Id, int, uint32_t, uint32_t>, CbUse> cb_ranges_;
     std::unordered_map<Id, uint32_t> cb_version_;
+    // Where the current frame's records are (SetRememberRecords). Elements of these maps do not move when others are
+    // added; every place that clears one of the maps empties this too. A copied model starts with an empty one.
+    struct SlotMemo {
+        Id cb = 0;
+        uint16_t first = 0, count = 0;
+        CbUse* use = nullptr;
+        CbUse* range = nullptr;
+        const uint32_t* version = nullptr;
+    };
+    struct Memo {
+        Memo() = default;
+        Memo(const Memo&) {}
+        Memo& operator=(const Memo&)
+        {
+            for (auto& s : slot) s = {};
+            depth = nullptr; pair = nullptr; target = nullptr;
+            return *this;
+        }
+        SlotMemo slot[kCbBindSlots];
+        Id depth_id = 0, target_id = 0;
+        std::pair<Id, Id> pair_id{0, 0};
+        Cand* depth = nullptr;
+        PairCount* pair = nullptr;
+        TargetUse* target = nullptr;
+    } memo_;
+    bool remember_ = false;
+    uint64_t records_reused_ = 0, records_found_ = 0;
     bool track_camera_ = true;
     std::map<uint32_t, uint32_t> camera_versions_;
     std::vector<std::pair<Id, int>> last_cb_order_;
