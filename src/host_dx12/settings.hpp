@@ -202,8 +202,8 @@ struct Settings {
     // 7.8 %) and 4.6 % and 3.2 % measured on the whole picture. The tester 2026-12-11 12:01 AM PT: "I'd prefer
     // optical flow at full screen and live with the cost."
     std::atomic<uint32_t> flow_nvidia_on_levels{1};
-    // Per-game diagnostics: bit 1 retired, 2 tightens a supported fit, 4 aligns to the image.
-    std::atomic<uint32_t> motion_fraction{6};
+    // Per-game diagnostics: 1 keeps offsets, 2 tightens a supported fit, 4 aligns a slow fit to the image.
+    std::atomic<uint32_t> motion_fraction{7};
     // VARIANT: flow/small-picture-at-levels
     // 0 (default): see above. 1: the earlier way, kept: a level's motion is measured on its own small
     // (folded) picture, by NVIDIA's engine on the small picture (flow/nvidia-on-the-small-picture) or the AMD
@@ -226,6 +226,7 @@ struct Settings {
     // The v1 capture format has a checks field. The retired checks are always absent.
     std::atomic<uint32_t> motion_checks{0};
     std::atomic<bool> motion_trace{false};
+    std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.

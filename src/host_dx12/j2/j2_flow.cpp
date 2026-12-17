@@ -8,6 +8,7 @@
 #include "host_dx12/nvof/nvof_flow.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/motion_origin.hpp"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -35,7 +36,7 @@ constexpr uint32_t kGrids = 6;   // engine outputs: one written, the others read
 constexpr uint32_t kSlots = 8;   // >= J2's ring (6): descriptor blocks and read-back slots
 constexpr uint32_t kPre = 8;     // pre-list allocators
 constexpr uint32_t kSets = 3;    // working sets: DLAA's whole picture, Quality's and Performance's small pictures
-constexpr uint32_t kCounters = 10; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, (unused), cost_sum, cost_n
+constexpr uint32_t kCounters = 10; // per slot: accepted, invalid, small, cost, offscreen, image, flicker, repeat changes, cost_sum, cost_n
 constexpr uint32_t kCostMax = 160;     // engine cost above this rejects the block (tuning target, reported as mean_cost)
 // Residuals below 1 px are not trusted. Anno run (d927268, 3440x1440, engine at half
 // size): ~70% of the picture carried an accepted residual, i.e. sub-pixel disagreement
@@ -322,7 +323,7 @@ struct Set {
     bool cost = false;
     ComPtr<ID3D12Resource> color_copy;                          // COPY_DEST at rest
     // Fusion only (a whole-picture set; a level's set hands its grid to the search and has none of these).
-    ComPtr<ID3D12Resource> raw, expand_valid, residual, valid, mask; // NON_PIXEL_SHADER_RESOURCE at rest
+    ComPtr<ID3D12Resource> raw, expand_valid, residual, valid, mask, rechecked; // NON_PIXEL_SHADER_RESOURCE at rest
     ComPtr<ID3D12Resource> hist[2];  // RGBA16F temporal history (ping-pong per consumed pair), NPSR at rest
     uint32_t hist_read = 0;          // index read by the next fusion; the other one is written
     uint64_t hist_frame = 0;         // frame of the last consumed pair's current image (0: no history)
@@ -376,6 +377,8 @@ struct State {
     double ts_freq = 0;
     uint64_t slot_j2[kSlots] = {};   // J2 fence value whose completion makes the slot's read-back valid
     bool slot_has_ts[kSlots] = {};
+    struct RepeatTrace { uint64_t previous=0, frame=0; uint32_t generation=0; bool recorded=false; };
+    RepeatTrace repeat[kSlots]{};
     bool slot_counts[kSlots] = {};   // the slot's read-back holds fusion counters (not on a TakeGrid-only pair)
     // Size-dependent working sets: one for DLAA's whole
     // picture and one for each level's small picture, each with its own engine session, so a change of mode
@@ -678,7 +681,7 @@ void release_set(Set& s)
     }
     for (Image& im : s.img) im = Image{};
     for (Grid& gr : s.grids) gr = Grid{};
-    s.color_copy.Reset(); s.raw.Reset(); s.expand_valid.Reset(); s.residual.Reset(); s.valid.Reset(); s.mask.Reset();
+    s.color_copy.Reset(); s.raw.Reset(); s.rechecked.Reset(); s.expand_valid.Reset(); s.residual.Reset(); s.valid.Reset(); s.mask.Reset();
     s.hist[0].Reset(); s.hist[1].Reset(); s.hist_frame = 0; s.hist_read = 0;
     if (s.built && s.engine && s.engine->Outstanding() == 0) s.engine->Shutdown();
     s.built = false;
@@ -786,6 +789,10 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
         return false;
     }
     if (!cost) for (Grid& gr : s.grids) if (gr.cost_handle) { e->Unregister(gr.cost_handle); gr.cost_handle = nullptr; }
+    // Optional scratch comes after required allocations. Without it use
+    // the engine grid unchanged, including on devices lacking typed stores.
+    if (!fold.On() && grid*ds == 8)
+        texture(e->OutWidth(),e->OutHeight(),DXGI_FORMAT_R16G16_SINT,true,NPSR,s.rechecked);
     s.w = w; s.h = h; s.cw = cw; s.ch = ch; s.fold = fold; s.ew = ew; s.eh = eh; s.grid_n = grid; s.perf = perf; s.ds = ds; s.format = f;
     s.cost = cost;
     s.last_committed = -1;
@@ -869,6 +876,13 @@ void read_back()
         if (g.slot_counts[s]) {
             uint32_t c[kCounters];
             std::memcpy(c, g.readback_ptr + s * (kCounters * 4 + 16), sizeof c);
+            const auto& r=g.repeat[s];
+            if (r.frame) {
+                na::eventlog::Emit("motion_repeat",
+                    "v=1 session=%llu pid=%lu api=dx12 path=direct generation=%u pair=%llu/%llu repeat_run=%u repeat_changed=%d",
+                    na::diag::MotionSession(), GetCurrentProcessId(), r.generation,
+                    r.previous, r.frame, unsigned(r.recorded), r.recorded ? int(c[7]) : -1);
+            }
             g.stats.px_accepted = c[0]; g.stats.px_invalid = c[1]; g.stats.px_small = c[2];
             g.stats.px_cost = c[3]; g.stats.px_offscreen = c[4]; g.stats.px_image = c[5]; g.stats.px_flicker = c[6];
             g.stats.mean_cost = c[9] ? static_cast<float>(c[8]) / static_cast<float>(c[9]) : 0.f;
@@ -1231,11 +1245,33 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         b[n++] = transition(S.expand_valid.Get(), NPSR, UAVS);
         l->ResourceBarrier(n, b);
     }
+    // Clear once before both passes. Word 7 is reserved for the optional
+    // grid check. The regular acceptance counters still use the other words.
+    const uint32_t off = slot * kCounters * 4;
+    {
+        D3D12_RESOURCE_BARRIER b = transition(g.counters.Get(), UAVS, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->ResourceBarrier(1, &b);
+        l->CopyBufferRegion(g.counters.Get(), off, g.zero.Get(), 0, kCounters * 4);
+        b = transition(g.counters.Get(), D3D12_RESOURCE_STATE_COPY_DEST, UAVS);
+        l->ResourceBarrier(1, &b);
+    }
     // 2. Grid -> full-size raw flow (pixels, p_previous - p_current), depth-aware with
     //    validity. Engine pixels are scaled by the downscale both in position (block) and value.
     g.expand.SetVectorScale(static_cast<float>(S.ds));
     na::nvof::ExpandParams ep;
     ep.depth = depth32;
+    auto& trace=g.repeat[slot];
+    trace={};
+    const bool tracing=na::settings::Get().motion_trace.load(std::memory_order_relaxed);
+    if (tracing) trace={prev.frame,t.frame,t.generation,false};
+    if (t.frame==prev.frame+1 && prev.generation==t.generation &&
+        na::settings::Get().motion_repeat.load(std::memory_order_relaxed)) {
+        ep.current=cur.tex.Get(); ep.previous=prev.tex.Get(); ep.rechecked=S.rechecked.Get();
+        if (tracing) {
+            ep.repeat_recorded=&trace.recorded;
+            ep.trace_counters=g.counters.Get(); ep.trace_offset=off+7*4;
+        }
+    }
     ep.validity_out = S.expand_valid.Get();
     ep.depth_clear = camera.depth_clear;
     ep.image_to_raster_px[0] = t.jitter_cur[0];
@@ -1260,14 +1296,6 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         l->ResourceBarrier(5, b);
     }
     // 4. Acceptance: engine cost + image check against camera-only; counters per slot.
-    const uint32_t off = slot * kCounters * 4;
-    {
-        D3D12_RESOURCE_BARRIER b = transition(g.counters.Get(), UAVS, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->ResourceBarrier(1, &b);
-        l->CopyBufferRegion(g.counters.Get(), off, g.zero.Get(), 0, kCounters * 4);
-        b = transition(g.counters.Get(), D3D12_RESOURCE_STATE_COPY_DEST, UAVS);
-        l->ResourceBarrier(1, &b);
-    }
     table_defaults(slot, 1);
     srv(slot, 1, 1, S.raw.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(slot, 1, 2, S.residual.Get(), DXGI_FORMAT_R32G32_FLOAT);

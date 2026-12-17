@@ -182,10 +182,15 @@ inline JitterSample temporal_jitter_r2(uint32_t phase, uint32_t period) {
     const auto frac=[](double v){ return v-double(static_cast<int64_t>(v)); };
     return {frac(0.5+n*r2_step_x)-0.5,frac(0.5+n*r2_step_y)-0.5};
 }
-// Keep the same origin in every mode. The projection, viewport, motion
-// and reconstruction must all consume this same sample.
-inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool /*fsr*/) {
-    return r2 ? temporal_jitter_r2(phase, period) : temporal_jitter(phase, period);
+// The first 16 R2 samples average (-0.08354, -0.03136) pixels. For DLAA,
+// shift the origin so phases i and 15-i cancel. Wrap Y half a turn from X
+// for better vertical coverage. The R2 steps and the cycle length stay fixed.
+inline JitterSample scene_jitter(uint32_t phase, uint32_t period, bool r2, bool fsr) {
+    if (!r2) return temporal_jitter(phase, period);
+    if (fsr || period != 16) return temporal_jitter_r2(phase, period);
+    const double n = double(phase % period) - 7.5;
+    const auto wrap = [](double v) { return v - std::floor(v + 0.5); };
+    return {wrap(n * r2_step_x), wrap(n * r2_step_y + 0.5)};
 }
 // Explicit convention: row-major storage, column-vector multiplication, D3D viewport.
 // Pixel X points right and pixel Y down. Translate clip X/Y by W so displacement

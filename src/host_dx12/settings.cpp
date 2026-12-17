@@ -350,6 +350,7 @@ void Load()
     load_from(g_ini_defaults, false);
     // Test controls belong to this game only. Never persist them into the
     // user's shared menu preferences or inherit them from a different game.
+    g_settings.motion_repeat.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_repeat", 1, g_ini_defaults) != 0);
     g_settings.motion_trace.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"motion_trace", 0, g_ini_defaults) == 1);
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
@@ -358,9 +359,9 @@ void Load()
     PollHiddenSettings(); // records the ini times, so only a later edit counts as a change
     wchar_t fraction[8]{};
     if (g_ini_defaults[0]) GetPrivateProfileStringW(L"diagnostics", L"motion_fraction", L"", fraction, 8, g_ini_defaults);
-    const unsigned bits = fraction[0] >= L'0' && fraction[0] <= L'7' && !fraction[1] ? (unsigned(fraction[0] - L'0') & 6u) : 6u;
+    const unsigned bits = fraction[0] >= L'0' && fraction[0] <= L'7' && !fraction[1] ? unsigned(fraction[0] - L'0') : 7u;
     g_settings.motion_fraction.store(bits);
-    na::eventlog::Emit("motion_fraction", "offset=0 fit=%u image=%u texture=0", (bits >> 1) & 1u, bits >> 2);
+    na::eventlog::Emit("motion_fraction", "offset=%u fit=%u image=%u", bits & 1u, (bits >> 1) & 1u, bits >> 2);
     // Insertion mode is an explicit per-game deployment choice, never inherited
     // from another game's global menu preferences.
     g_settings.j2_inline.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"j2", L"inline", 0, g_ini_defaults) != 0);

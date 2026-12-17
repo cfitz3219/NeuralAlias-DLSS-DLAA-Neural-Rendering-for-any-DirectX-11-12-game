@@ -8,15 +8,12 @@ logs without repeat settings can still verify their original fields.
 accepted=-1 means there is no residual acceptance count on that path.
 The JSON report goes to stdout. Missing or conflicting evidence returns 1.
 
-Current builds report checks=0, active=0, repeat_run=0 and repeat_changed=-1.
-The experimental camera depth, separate far layer, outline and repeated-pattern
-checks have been removed. The former motion_checks and motion_repeat settings
-no longer enable them. The fields remain for comparison with archived runs.
-For older logs, repeat_run marks a recorded GPU check and repeat_changed
-counts cell replacements before final acceptance. A count of -1 means
-unavailable. Separate direct DX12 repeat events have no shared recording ID.
-Use separate runs of the same build with the same settings and scene. Set
-motion_trace=1 in the game's [diagnostics] section for a short comparison. Captured
+Current builds report checks=0 and active=0 for the retired depth checks.
+motion_repeat=0 disables the repeated-pattern check on eligible NVIDIA
+grids. repeat_run indicates that the check was recorded. With motion_trace=1,
+repeat_changed counts replacements before final acceptance. A count of -1
+means unavailable. Direct DX12 repeat events have no shared recording ID.
+Use motion_trace=1 in the game's [diagnostics] section for a short comparison. Captured
 recordings request their own trace automatically. A late or dropped event
 remains unverified. Counts record decisions before final reconstruction.
 """

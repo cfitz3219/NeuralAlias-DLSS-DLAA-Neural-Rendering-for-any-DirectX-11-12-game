@@ -72,7 +72,7 @@ constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kTables=20;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
-constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..103, screen fit 112..271
+constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..107, screen fit 112..271
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {
@@ -87,6 +87,7 @@ struct Slot {
     CameraLane camera_lane = CameraLane::None;
     uint64_t camera_source = 0, grid_previous = 0;
     uint64_t previous=0,record_id=0;
+    bool repeat_recorded=false, repeat_trace=false;
     unsigned engine_block=0, fractions=0;
     uint8_t block_x=1,block_y=1;
     float raster_dx=0,raster_dy=0;
@@ -425,11 +426,12 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         else if(r.samples>=256 && r.samples0>=256 && r.energy0>.05f && r.energy<.7f*r.energy0)++stats.fit_rejected_jitter; // plain test passed, quantised/jitter test refused
         stats.fit_e_alt=r.energy_alt;stats.fit_photo_tested=r.photo_tested;stats.fit_photo_better=r.photo_better;stats.fit_photo_worse=r.photo_worse;
         stats.fit_photo_regions=r.photo_regions;stats.fit_photo_good=r.photo_regions_good;stats.fit_photo_e_fit=r.photo_e_fit;stats.fit_photo_e_cam=r.photo_e_cam;}
+    int repeat_changed=-1;
     const auto trace=[&](const unsigned* v){
         if(!settings::Get().motion_trace.load(std::memory_order_relaxed) && !na::diag::MotionTraceRequested(s.record_id))return;
         na::eventlog::Emit("motion_origin",
             "v=1 session=%llu pid=%lu id=%llu api=%s source=%llu pair=%llu/%llu size=%ux%u block=%ux%u path=%s checks=0 active=0 depth=0 delta=%.5f,%.5f "
-            "fit=%s camera_votes=0 fit_votes=0 regions=0 far=0 edge_reject=0 edge_restore=0 accepted=%d repeat_run=0 repeat_changed=-1 engine_block=%u fractions=%u",
+            "fit=%s camera_votes=0 fit_votes=0 regions=0 far=0 edge_reject=0 edge_restore=0 accepted=%d repeat_run=%u repeat_changed=%d engine_block=%u fractions=%u",
             na::diag::MotionSession(),GetCurrentProcessId(),(unsigned long long)s.record_id,
             s.camera_lane==CameraLane::Dx11?"dx11":s.camera_lane==CameraLane::Dx12?"dx12":"offline",
             (unsigned long long)s.camera_source,(unsigned long long)s.previous,(unsigned long long)s.frame,
@@ -437,7 +439,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
             s.raster_dx,s.raster_dy,
             !fit_read?"none":r.accepted?"accepted":"rejected",
             v?int(v[0]):-1,
-            s.engine_block,s.fractions);
+            unsigned(s.repeat_recorded),repeat_changed,s.engine_block,s.fractions);
     };
     na::camera_trust::PairFacts facts;facts.camera=s.camera;facts.width=c.w;facts.height=c.h;
     if(s.screen){void* p=nullptr;D3D12_RANGE range{112,272}; // the screen fit of this pair (flow_shaders.hpp FIT_HEAD: the fit buffer's first words), far group then near group
@@ -460,8 +462,9 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                 stats.screen_near_not_one=(nv[18]>>8)&1u;stats.screen_near_tiles_out=(nv[18]>>9)&2047u;stats.screen_near_tiles_speak=nv[18]>>20;}
             if((v[18]>>8)&1u || (split && ((nv[18]>>8)&1u)))++stats.screen_pairs_not_one;
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
-    if(s.candidates){void* p=nullptr;D3D12_RANGE range{64,104}; // the frame candidates of this pair (flow_shaders.hpp kCandidateShader, u2)
+    if(s.candidates){void* p=nullptr;D3D12_RANGE range{64,108}; // the frame candidates of this pair (flow_shaders.hpp kCandidateShader, u2)
         if(SUCCEEDED(s.readback->Map(0,&range,&p))){unsigned v[11];memcpy(v,static_cast<const unsigned char*>(p)+64,sizeof v);
+            if(s.repeat_recorded && s.repeat_trace) repeat_changed=int(v[10]);
             ++stats.cand_pairs;if(v[8])++stats.cand_pairs_changed;stats.cand_changed+=v[8];stats.cand_offered+=v[9];
             if(s.frame>=stats.cand_frame){stats.cand_frame=s.frame;memcpy(stats.cand_top,v,sizeof stats.cand_top);stats.cand_last_changed=v[8];stats.cand_last_offered=v[9];}
             D3D12_RANGE none{};s.readback->Unmap(0,&none);}}
@@ -557,6 +560,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.coverage_fit = {};
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     // Preserve the v1 trace layout for archived captures. Retired checks report zero.
+    slot.repeat_recorded=slot.repeat_trace=false;
     slot.engine_block=f.engine_grid ? f.engine_block : 0;
     slot.fractions=0;
     slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
@@ -677,12 +681,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
     const bool fine_pair = engine_cand && can_fit && same_picture_space &&
         f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial;
-    const unsigned fractions = fine_pair ? (settings::Get().motion_fraction.load(std::memory_order_relaxed) & 6u) : 0u;
+    const unsigned fractions = fine_pair ? settings::Get().motion_fraction.load(std::memory_order_relaxed) : 0u;
     slot.fractions=fractions;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f;
-        cc.mode=0; // whole-pixel candidate grid, independent of HDR
+        cc.mode=fractions & 1u; // candidate shader: half_steps, independent of HDR
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
         move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);
@@ -721,7 +725,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         c->dispatch_bound(l,c->pso_cand_pick.Get(),cc,false,32,32);order(l); // visit each of the 256x256 vote bins once
         c->dispatch_bound(l,c->pso_cand_apply.Get(),cc,false,cb.gw,cb.gh);order(l); // one thread group per block, one thread per pixel
         move(l,c->grid.Get(),U,S);
-        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,40);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+        move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,44);move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
         grid=c->grid.Get();slot.candidates=true;
     }
     move(l,c->raw.Get(),S,U);move(l,c->expanded.Get(),S,U);
@@ -732,11 +736,20 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     else if(other_engine){grid=f.engine_grid;move(l,grid,kCommon,S);}
     c->expand.SetVectorScale(other_engine?f.engine_scale:32.f);na::nvof::ExpandParams ep;ep.depth=depth;ep.validity_out=c->expanded.Get();ep.depth_clear=camera.depth_clear;ep.consistency_px=gates.consistency_px;ep.sky=gates.sky || f.total; // measured total: the sky moves too, and nothing else would give it a vector
     ep.image_to_raster_px[0]=encode.x;ep.image_to_raster_px[1]=encode.y;
+    // The first candidate pass has finished with engine_whole. Reuse it for
+    // this pair only, and only if the stabilized pictures share a raster.
+    if (engine_cand && same_picture_space && f.raster_confirmed && prev.raster_confirmed &&
+        !f.coverage_trial && !prev.coverage_trial && settings::Get().motion_repeat.load(std::memory_order_relaxed)) {
+        ep.repeat_recorded=&slot.repeat_recorded;
+        slot.repeat_trace=settings::Get().motion_trace.load(std::memory_order_relaxed);
+        if (slot.repeat_trace) { ep.trace_counters=c->top.Get(); ep.trace_offset=40; }
+        ep.current=im.tex.Get(); ep.previous=prev.tex.Get(); ep.rechecked=c->engine_whole.Get();
+    }
     bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
     if (engine_cand) {
-        // Read the ten candidate words only after the slot fence retires.
+        // Include the repeat counter when tracing this pair.
         move(l,c->top.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
-        l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,40);
+        l->CopyBufferRegion(slot.readback.Get(),64,c->top.Get(),0,44);
         move(l,c->top.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
     }
     order(l);if(other_engine && !engine_cand)move(l,f.engine_grid,S,kCommon);move(l,c->raw.Get(),U,S);move(l,c->expanded.Get(),U,S);
