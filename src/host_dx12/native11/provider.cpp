@@ -4363,9 +4363,10 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     if (private_now && ((use.own_depth || use.own_colour) && x->world_private_frame == g_frame))
         return held(WorldHold::FullSizeInput);
     // A newly seen input binding doesn't inherit the old verdict. Count it
-    // in rehearsal and execute the game's draw at full size. Only a draw that reads a full-size picture of
-    // the frame can come out wrong when drawn small: one that reads none is drawn small like the others
-    // (the Referee's question is only ever about those reads). A new reader while the route is live ends the
+    // in rehearsal and execute the game's draw at full size. A draw can come out wrong when drawn small if it
+    // reads a full-size picture of the frame, or if its shader uses its own pixel position (a shader that
+    // decides by where on screen it is, x > 500, decides differently at the small size). One that does
+    // neither is drawn small like the others. A new reader while the route is live ends the
     // route at this level (WorldRouteFrame): judging it would put full-size comparison frames on screen.
     uint64_t input_signature = use.shader;
     for (unsigned i = 0; i < use.n; ++i) {
@@ -4374,7 +4375,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         input_signature = (input_signature ^ use.h[i]) * 1099511628211ull;
     }
     const bool new_inputs = live_now && !private_now &&
-        (x->world_inputs_new || (use.n && !x->world_inputs_seen.count(input_signature)));
+        (x->world_inputs_new || ((use.n || use.by_position) && !x->world_inputs_seen.count(input_signature)));
     if (new_inputs) x->world_inputs_new = true;
     const bool live = (live_now || private_now) && !new_inputs;
     // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
