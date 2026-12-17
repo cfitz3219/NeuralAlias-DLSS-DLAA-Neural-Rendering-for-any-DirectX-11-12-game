@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/handover_split.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -589,6 +590,7 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
 namespace {
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 {
+    namespace split = na::diag::handover; // log only: each Lap names the step that ends there
     // The native provider has witnessed a real rendered scene. Wake the
     // existing session worker so it can qualify settings and enable effects.
     if (context) host::RendererObserved();
@@ -847,6 +849,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
     }
+    split::Lap(split::Checks);
     UINT index = 0;
     for (; index < kSlots; ++index) {
         const auto& slot = s.slots[index];
@@ -869,6 +872,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         slot_waits.fetch_add(1, std::memory_order_relaxed);
         index = oldest;
     }
+    split::Lap(split::SlotWait);
     auto& owned = s.slots[index];
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
         owned->output.Description().width != out_w || owned->output.Description().height != out_h ||
@@ -931,6 +935,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (s.gpu_queries && list) list->EndQuery(s.gpu_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * kGpuMarks + at);
     };
     gpu_mark(kGpuStart);
+    split::Lap(split::SlotReset);
     Barrier(list, slot.color.Effects(), kCommon, kRead);
     Barrier(list, shared_depth, kCommon, kRead);
     Barrier(list, slot.output.Effects(), kCommon, kWrite);
@@ -1094,6 +1099,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         ~NvidiaFlow() { if (ticket.valid) j2::flow::Abandon(queue, ticket); }
     } nvidia_flow;
     nvidia_flow.queue = s.queue.Get();
+    split::Lap(split::Decide);
     if (measured || j2::flow::Enabled()) {
         j2::compute_flow::Frame ff;
         ff.frame = frame.frame;
@@ -1182,7 +1188,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                     fs.frame = ff.frame; fs.previous_frame = ff.previous; fs.generation = ff.generation; fs.reset = ff.reset;
                     fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
                     fs.fold = nf;
+                    split::Lap(split::Motion);
                     nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
+                    split::Lap(split::NvidiaFlow);
                     j2::flow::GridView nv;
                     if (folded_flow && nvidia_flow.ticket.pair && j2::flow::TakeGrid(nvidia_flow.ticket, &nv, list)) {
                         fold_frame.engine_grid = nv.grid; fold_frame.engine_block = nv.block; fold_frame.engine_scale = nv.scale;
@@ -1219,7 +1227,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 fs.jitter_px[0] = ff.jitter[0]; fs.jitter_px[1] = ff.jitter[1]; fs.slot = index;
                 fs.block_x = ff.block_x; fs.block_y = ff.block_y; // a folded level: the engine's picture is averaged over one block
                 const ULONGLONG began = GetTickCount64();
+                split::Lap(split::Motion);
                 nvidia_flow.ticket = j2::flow::Prepare(s.device.Get(), s.queue.Get(), fs);
+                split::Lap(split::NvidiaFlow);
                 if (const ULONGLONG took = GetTickCount64() - began; took >= 5)
                     na::eventlog::Emit("first_setup", "NVIDIA optical flow set-up took %llu ms on the game's thread at frame %llu",
                                        static_cast<unsigned long long>(took), static_cast<unsigned long long>(frame.frame));
@@ -1454,6 +1464,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     Barrier(list, slot.motion.Get(), kWrite, kRead);
     gpu_mark(kGpuMotion);
+    split::Lap(split::Motion);
     dlss::EvalDesc eval{};
     eval.color = slot.color.Effects();
     eval.depth = shared_depth;
@@ -1634,6 +1645,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_fold_status.h.store(eval.render_h, std::memory_order_relaxed);
     }
     // VARIANT: dlss/see-through-mask (j2/see_through.hpp): where the game painted something see-through over the scene.
+    split::Level(physical ? 8u + frame.world_level : static_cast<uint32_t>(fold_shown),
+                 physical ? (frame.world_level == 1 ? "Quality(small world)" : frame.world_level == 2 ? "Performance(small world)" : "Balanced(small world)")
+                 : fold_shown == na::fold::Mode::Off ? "DLAA" : na::fold::Name(fold_shown));
+    split::Lap(split::Fold);
     ID3D11Texture2D* below11 = nullptr;
     {
         namespace st = na::j2::see_through;
@@ -1690,6 +1705,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
     }
     gpu_mark(kGpuFold);
+    split::Lap(split::SeeThrough);
     // Companion route: this recording ends here with every shared image handed back in the common
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
     // a second list as if DLSS had run. Whether it really did is known at submission (below).
@@ -1742,7 +1758,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             }
         }
         bool actual_reset = false;
+        split::Lap(split::RecordRest);
         evaluated = dlss::Evaluate(list, eval, &actual_reset);
+        split::Lap(split::Ngx);
         if (evaluated) eval.reset = actual_reset;
         fold_cpu_show = now_ms() - t_show;
     }
@@ -1955,24 +1973,29 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         list->ResolveQueryData(s.gpu_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * kGpuMarks, kGpuMarks, s.gpu_readback.Get(), UINT64(index) * kGpuMarks * 8);
         s.gpu_recorded[index] = true;
     }
+    split::Lap(split::RecordRest);
     if (FAILED(list->Close())) {
         capture::j2::Discard(capture_token, false);
         return FailSession(s, "Native effects command list could not close.");
     }
 
+    split::Lap(split::CloseList);
     // The D3D11 runtime retains submitted native copy resources itself.
     // Do not keep a game backbuffer reference across ResizeBuffers.
     D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
     ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
     if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
     CopyDepth(s, slot, ctx, depth.Get(), dsub);
+    split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
     if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
         capture::j2::Discard(capture_token, false);
         return FailSession(s, "Native scene submission failed.");
     }
     // The game's picture is in the shared colour from here on this queue: the encode for NVIDIA's flow, then
     // the wait for its vectors when this frame reads them, before any of this frame's own lists.
+    split::Lap(split::QueueFences);
     j2::flow::SubmitPre(s.queue.Get(), nvidia_flow.ticket);
+    split::Lap(split::NvidiaSubmit);
     if (before_dlss) {
         ID3D12CommandList* head[] = {before_dlss};
         {
@@ -2023,6 +2046,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // The hooked ExecuteCommandLists (overlay) publishes Frame Generation's inputs once this list is submitted.
         s.queue->ExecuteCommandLists(1, lists);
     }
+    split::Lap(split::Execute);
     j2::compute_flow::Committed(flow);
     j2::compute_flow::Committed(flow_prime);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
@@ -2114,7 +2138,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (capture::j2::NeedsPresentCapture(capture_token))
             evaluation_capture_pending.store(true, std::memory_order_release);
     }
+    split::Lap(split::Rest);
     if (FAILED(s.fences.SignalEffects(&slot.effects_done))) return FailSession(s, "DX12 effects submission failed.");
+    split::Lap(split::QueueFences);
     j2::flow::Committed(nvidia_flow.ticket, s.fences.EffectsFence(), slot.effects_done);
     // The replay buffers this frame wrote or read are free again once this frame's DX12 work is done.
     for (const int used : {replay_cur, replay_prev_used})
@@ -2143,11 +2169,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (dlaa_remote::GetStats().failed) return FailSession(s, why);
         return Skip(why);
     }
+    split::Lap(split::Rest);
     if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
     ctx->CopySubresourceRegion(destination, physical ? 0 : csub, physical ? 0 : c.active_x, physical ? 0 : c.active_y, 0, result, 0, nullptr);
     // This signal retires the slot. The game's subsequent submission can
     // flush it naturally because no effects queue waits on the value.
     if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");
+    split::Lap(split::CopyBack);
     if (s.last_world_level != frame.world_level || (frame.world_level && frame.frame % 300 == 0))
         na::eventlog::Emit("native11_world_delivery", "frame=%llu level=%u render=%ux%u output=%ux%u redirected_draws=%u scene_draws=%u proof=%llu",
             (unsigned long long)frame.frame, frame.world_level, ci.width, ci.height, out_w, out_h,

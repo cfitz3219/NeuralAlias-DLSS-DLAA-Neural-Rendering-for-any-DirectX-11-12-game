@@ -30,6 +30,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/handover_split.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/overlay/screen_sync.hpp"
@@ -1767,6 +1768,7 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
+    diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (!g_cb) return SetReason("No consumer is attached.");
@@ -2204,13 +2206,17 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     }
     const SceneCallback cb = g_cb;
     void* user = g_cb_user;
+    split.draws = f.scene_draws;
     lk.unlock();
+    diag::handover::Lap(diag::handover::Provider);
     bool ok = false;
     {
         Inside in; // the consumer's D3D11 calls on the game's context are not observed
         ok = cb(user, immediate, f);
     }
+    diag::handover::Lap(diag::handover::Rest);
     lk.lock();
+    split.delivered = ok;
     if (!ok && f.world_level && world) {
         // Restore already placed the spatial result. A rejecting evaluator cannot repeatedly
         // reduce the next frame; the ordinary renderer and the other resolution routes resume.
@@ -3039,6 +3045,7 @@ void PainterFinish(ID3D11DeviceContext* c)
     namespace pt = na::referee::painter;
     auto& p = g_painter;
     if (!p.active) return;
+    diag::handover::PainterScope timed;
     p.active = false;
     Inside in;
     const bool immediate = c && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
