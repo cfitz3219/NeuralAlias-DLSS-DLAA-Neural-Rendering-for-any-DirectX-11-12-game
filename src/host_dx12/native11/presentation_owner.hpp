@@ -14,6 +14,9 @@ inline bool PreferPresentation(PresentationWindow active, PresentationWindow nex
 {
     if (quiet_ms >= 2000) return true;
     if (next.visible != active.visible) return next.visible;
+    // A focused miniature dialog should not displace a live game window.
+    if (next.area / 4 > active.area) return true;
+    if (active.area / 4 > next.area) return false;
     if (next.foreground != active.foreground) return next.foreground;
     return next.area > active.area + active.area / 4;
 }

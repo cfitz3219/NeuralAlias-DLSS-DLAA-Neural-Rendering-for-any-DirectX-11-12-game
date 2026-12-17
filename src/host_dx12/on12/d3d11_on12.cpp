@@ -64,6 +64,7 @@ constexpr GUID kSwapchainGraphicsApi{0x92d1c406, 0xa6f8, 0x497d, {0x96, 0x31, 0x
 std::mutex g_native_owner_m;
 ComPtr<ID3D11Device> g_native_owner;
 HWND g_native_window = nullptr;
+IDXGISwapChain* g_native_chain = nullptr; // comparison only, never retained or dereferenced
 uint64_t g_native_last_present = 0;
 std::atomic<uint32_t> g_native_installs{0}, g_native_install_failures{0};
 // [dx11on12] menu_buffer: 1 (default) the menu draws into a canvas texture of ours, which the
@@ -601,26 +602,27 @@ static na::native11::PresentationWindow presentation_window(HWND window)
     return {uint64_t(r.right) * uint64_t(r.bottom), visible, visible && GetForegroundWindow() == window};
 }
 
-void AttachNativePresentation(IDXGISwapChain* chain)
+bool AttachNativePresentation(IDXGISwapChain* chain)
 {
-    if (!Automatic() && !g_route_native.load(std::memory_order_acquire)) return;
-    if (g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
+    if (!Automatic() && !g_route_native.load(std::memory_order_acquire)) return true;
+    if (g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return false;
     auto device = swapchain_device(chain);
-    if (!device) return;
+    if (!device) return false;
     std::unique_lock<std::mutex> lock(g_native_owner_m, std::try_to_lock);
-    if (!lock || g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
+    if (!lock || g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return false;
     const uint64_t now = GetTickCount64();
-    if (g_native_last_present && device.Get() == g_native_owner.Get()) {
+    if (chain == g_native_chain && device.Get() == g_native_owner.Get()) {
         g_native_last_present = now;
-        return;
+        return true;
     }
     // A helper can present before the game. Compare windows only on a
     // challenge, without asking the other thread for text or holding a chain.
     DXGI_SWAP_CHAIN_DESC desc{};
     if (FAILED(chain->GetDesc(&desc))) desc.OutputWindow = nullptr;
+    const auto next = presentation_window(desc.OutputWindow);
+    if (desc.OutputWindow && !next.visible) return false;
     if (g_native_last_present && !na::native11::PreferPresentation(
-            presentation_window(g_native_window), presentation_window(desc.OutputWindow),
-            now - g_native_last_present)) return;
+            presentation_window(g_native_window), next, now - g_native_last_present)) return false;
     if (device.Get() != g_native_owner.Get()) {
         na::host::InternalFactoryScope internal;
         note("native DX11 route: attaching the presenting device");
@@ -628,7 +630,9 @@ void AttachNativePresentation(IDXGISwapChain* chain)
         g_native_owner = device; // the provider borrows this identity
     }
     g_native_window = desc.OutputWindow;
+    g_native_chain = chain;
     g_native_last_present = now;
+    return true;
 }
 
 bool AcceptPresentation(GraphicsApi api)

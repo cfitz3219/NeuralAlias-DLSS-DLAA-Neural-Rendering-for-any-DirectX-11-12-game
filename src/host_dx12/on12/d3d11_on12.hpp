@@ -95,7 +95,8 @@ bool Automatic();
 GraphicsApi SwapchainApi(IDXGISwapChain* chain);
 // Fixed DX11 install: the game made this chain on its own D3D12 queue (a game with a DX11/DX12 choice).
 bool GameChainOnD3D12(IDXGISwapChain* chain);
-void AttachNativePresentation(IDXGISwapChain* chain);
+// False excludes a secondary chain from the game's temporal frame sequence.
+bool AttachNativePresentation(IDXGISwapChain* chain);
 bool AcceptPresentation(GraphicsApi api);
 
 // Factory CreateSwapChain / CreateSwapChainForHwnd: when `device` is one of

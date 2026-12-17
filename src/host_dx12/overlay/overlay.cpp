@@ -4620,7 +4620,7 @@ struct Native11Present {
         if (!outer) return;
         t_native11_present = true;
         if (flags & DXGI_PRESENT_TEST) return;
-        na::on12::AttachNativePresentation(sc);
+        if (!na::on12::AttachNativePresentation(sc)) return;
         na::on12::NotePresentedChain(sc); // a chain made before we could take it over: the menu says why x2 cannot run
         na::native_d3d11::SyncCameraUse(); // [j2] camera, live: before this present closes the frame
         na::native11::SetScreenCheck(na::j2::Enabled() && !na::j2::Paused() &&
