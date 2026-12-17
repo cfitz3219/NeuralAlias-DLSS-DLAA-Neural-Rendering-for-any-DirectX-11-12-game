@@ -2246,8 +2246,8 @@ void write_menu_progress(HANDLE log)
         if(n>0)WriteFile(log,line,DWORD((std::min)(n,int(sizeof(line)-1))),&cfw,nullptr);}
     {char line[360];DWORD wrote=0;
         const auto& cfg=na::settings::Get();
-        const int n=snprintf(line,sizeof line,"j2motion v=1 checks=%u trace=%u repeat=%u r2=%u far_pairs=%llu far_separated=%llu edge_pairs=%llu edge_rejected=%llu edge_restored=%llu\r\n",
-            cfg.motion_checks.load(),unsigned(cfg.motion_trace.load()),unsigned(cfg.motion_repeat.load()),cfg.j2_jitter_r2.load(),
+        const int n=snprintf(line,sizeof line,"j2motion v=1 checks=%u trace=%u repeat=0 r2=%u far_pairs=%llu far_separated=%llu edge_pairs=%llu edge_rejected=%llu edge_restored=%llu\r\n",
+            cfg.motion_checks.load(),unsigned(cfg.motion_trace.load()),cfg.j2_jitter_r2.load(),
             (unsigned long long)cf.far_pairs,(unsigned long long)cf.far_separated,(unsigned long long)cf.edge_pairs,
             (unsigned long long)cf.edge_rejected,(unsigned long long)cf.edge_restored);
         if(n>0&&n<int(sizeof line))WriteFile(log,line,DWORD(n),&wrote,nullptr);}

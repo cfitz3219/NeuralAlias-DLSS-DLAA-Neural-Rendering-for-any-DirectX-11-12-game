@@ -49,14 +49,6 @@ struct ExpandParams {
     // Separate distant surfaces that share the absolute depth tolerance only
     // when a closer donor exists. 0.5 marks those valid pixels for diagnostics.
     bool separate_far_layers = false;
-    // Optional stabilized images and a private grid for one hardware pair.
-    // Both inputs and the grid enter and leave in NON_PIXEL_SHADER_RESOURCE.
-    ID3D12Resource *current = nullptr, *previous = nullptr, *rechecked = nullptr;
-    bool* repeat_recorded = nullptr; // CPU flag: dispatch recorded, not evidence of a changed vector
-    // Optional RAW UAV and reserved byte offset for opt-in diagnostics. Cleared and
-    // collected by the caller alongside the existing counters after its fence.
-    ID3D12Resource* trace_counters = nullptr;
-    uint32_t trace_offset = 0;
 };
 
 class FlowExpand {
@@ -86,7 +78,7 @@ private:
     float vector_scale_ = 1.0f;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_plain_, pso_depth_, proposal_, recheck_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_plain_, pso_depth_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_srv_, dummy_uav_;
     UINT stride_ = 0;
