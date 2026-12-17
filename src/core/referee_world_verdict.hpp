@@ -69,7 +69,10 @@ struct WorldFrameMix {
 class WorldSpeedTrial {
 public:
     static constexpr uint32_t kBlocks = 4, kBlockFrames = 120, kSettleFrames = 10;
-    static constexpr float kGain = 0.05f; // small must be at least this much faster (median interval)
+    // Drawn small is kept unless it is clearly SLOWER than the Fold (more than kTie): it runs whatever limits the
+    // game (processor or graphics card); only a level where it costs more frame time than the Fold is left to the Fold
+    // (Cort's rule: Quality never costs more than DLAA). kGain is only how much faster counts as a gain in the log.
+    static constexpr float kGain = 0.05f;
     static constexpr uint32_t kSamples = (kBlocks / 2) * (kBlockFrames - kSettleFrames);
 
     void Start() { *this = {}; running_ = true; }
@@ -105,9 +108,8 @@ public:
     double FoldMedian() const { return fold_median_; }
     uint32_t SmallSamples() const { return small_n_; }
     uint32_t FoldSamples() const { return fold_n_; }
-    // The two methods took the same time (within kTie): the game's frame rate is held by something else, a frame
-    // cap or V-Sync, so the timing cannot say which costs less. Drawn small is then kept for this run (it is not
-    // slower) and nothing is remembered: the next launch times it again.
+    // The two methods took the same time (within kTie): the game's pace is set by something else (the processor,
+    // a frame cap, V-Sync). Drawn small is kept and remembered like any other keep.
     static constexpr float kTie = 0.02f;
     bool Tied() const
     {
@@ -118,7 +120,7 @@ public:
     // The verdict once Done(): keep the world drawn small only when it is clearly faster.
     bool KeepSmall() const
     {
-        return done_ && small_median_ > 0.0 && fold_median_ > 0.0 && small_median_ <= fold_median_ * (1.0 - double(kGain));
+        return done_ && small_median_ > 0.0 && fold_median_ > 0.0 && small_median_ <= fold_median_ * (1.0 + double(kTie));
     }
 
 private:

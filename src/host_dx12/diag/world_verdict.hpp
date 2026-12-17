@@ -89,19 +89,12 @@ inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level,
     }
     const bool keep = v.trial.KeepSmall();
     char why[200];
-    std::snprintf(why, sizeof why, "timing trial: median frame interval %.2f ms drawn small, %.2f ms with the shaders method; drawn small is kept only when at least %.0f %% faster",
-                  v.trial.SmallMedian(), v.trial.FoldMedian(), double(WorldSpeedTrial::kGain) * 100.0);
+    std::snprintf(why, sizeof why, "timing trial: median frame interval %.2f ms drawn small, %.2f ms with the shaders method; drawn small is kept unless it is more than %.0f %% slower "
+                  "(it runs whatever limits the game; a tie is normal when the processor or a frame cap sets the pace)",
+                  v.trial.SmallMedian(), v.trial.FoldMedian(), double(WorldSpeedTrial::kTie) * 100.0);
     eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=done small_ms=%.2f fold_ms=%.2f small_samples=%u fold_samples=%u verdict=%s",
-                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), keep ? "small" : v.trial.Tied() ? "tied" : "fold");
+                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), keep ? (v.trial.Tied() ? "small-tied" : "small") : "fold");
     v.trial_level = 0;
-    if (!keep && v.trial.Tied()) {
-        char tied[280];
-        std::snprintf(tied, sizeof tied, "%s; the two took the same time (within %.0f %%), so the frame rate is held by a cap or V-Sync: drawn small is kept for this run "
-                      "(it is not slower) and nothing is remembered, the next launch times it again", why, double(WorldSpeedTrial::kTie) * 100.0);
-        v.Decide(level, WorldVerdict::Small, "", tied);
-        eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=small remembered=0 kept_for_game=0 why=\"%s\"", level, tied);
-        return WorldVerdict::Small;
-    }
     if (!keep) {
         FoldWorldLevel(v, dx12, level, "slower", why);
         return WorldVerdict::Fold;
