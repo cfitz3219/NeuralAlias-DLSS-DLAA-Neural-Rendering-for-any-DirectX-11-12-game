@@ -4796,7 +4796,11 @@ void WorldRouteFrame(uint64_t ended)
             return;
         }
     }
-    r.rehearsal.Frame(clean);
+    // The Referee's picture beside the game's own holds draws back for reasons of its own (a draw that cannot be
+    // repeated): such a frame is no slip of the world's. Before, each one asked for an eight times longer clean run
+    // and the look was put off for minutes (world/look-on-screen counts these frames instead).
+    if (clean || !(g_world_private.load(std::memory_order_relaxed) && tally.world_draws && !tally.outside_holds))
+        r.rehearsal.Frame(clean);
     // The frame that ended, for the Referee.
     const bool delivered = r.frame_small || r.frame_reference;
     r.check.Drawn(r.frame_small ? referee::WorldCheck::Frame::Small : referee::WorldCheck::Frame::Reference, delivered ? r.frame_tag : 0, r.frame_inputs);
