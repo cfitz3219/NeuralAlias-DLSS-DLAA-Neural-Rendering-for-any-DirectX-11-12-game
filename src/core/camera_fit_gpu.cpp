@@ -13,7 +13,7 @@ namespace {
 
 constexpr uint32_t kStep = 8;        // sample spacing (the AMD engine's 8x8 block grid)
 constexpr uint32_t kIterations = 6;  // Gauss-Newton steps from theta = 0 (3 stopped short on real AMD flow, PC 2026-11-04)
-constexpr uint32_t kValues = 32;     // per-sample accumulators: H (21), g (6), energy, count, inliers, quantised energy, quantised jitter-delta energy
+constexpr uint32_t kValues = 32;     // per-sample accumulators: H (21), g (6), energy, count, inliers, quantised energy, jitter-delta energy or support
 
 const char kSource[] = R"(
 Texture2D<float>  t_depth  : register(t0);
@@ -101,7 +101,8 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     finish = u_fix.Load(28 * 4);
                 float w = 1.0 / (1.0 + rr / (finish == 1 ? 0.0625 * 0.0625 : c2));
                 float2 residual = r;
-                [branch] if (finish == 2) {
+                float useful = 0;
+                [branch] if (finish >= 2) {
                     // Even a tight cluster can follow the wrong phase of a texture.
                     // Align the training cells directly in the stabilised pictures.
                     // Never sample the held-out cells as additional fit points.
@@ -110,9 +111,16 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     float2 grad = 0.5 * float2(previous_luma(p + float2(1,0)) - previous_luma(p - float2(1,0)),
                                                previous_luma(p + float2(0,1)) - previous_luma(p - float2(0,1)));
                     float de = luma(t_cur.SampleLevel(s_lin, q / float2(width, height), 0).rgb) - previous_luma(p);
-                    // Damp large brightness changes, weak gradients and remote matches.
-                    w = all(p >= 1.5) && all(p <= float2(width, height) - 1.5) && rr < 4.0 ?
-                        1.0 / (dot(grad, grad) + 0.0001 + 2.0 * de * de) : 0.0;
+                    float g2 = dot(grad, grad);
+                    bool nearMatch = all(p >= 1.5) && all(p <= float2(width, height) - 1.5) && rr < 4.0;
+                    // When flow disagrees, bright edges may track a repeated phase rather
+                    // than the surface. Use the gentler gradients and reject large changes.
+                    float denom = g2 + 0.0001 + 2.0 * de * de;
+                    if (finish == 3) {
+                        denom = (g2 + 0.000015 + 0.5 * de * de) * (1.0 + 10000.0 * (g2 + de * de));
+                        useful = nearMatch && g2 > 0.000004 && g2 < 0.000225 && abs(de) < 0.02 ? 1.0 : 0.0;
+                    }
+                    w = nearMatch ? 1.0 / denom : 0.0;
                     [unroll] for (uint t = 0; t < 6; ++t) {
                         J0[t] = dot(grad, float2(J0[t], J1[t]));
                         J1[t] = 0;
@@ -133,23 +141,29 @@ void accum(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
                     // hypothesis (meaningful at theta = 0): the colour carries no jitter, so the
                     // stabilised pair is shifted by the jitter delta dj, and that is not motion.
                     v[30] = qenergy(r, c2);
-                    v[31] = qenergy(r - float2(djx, djy), c2);
+                    // After the initial comparison, reuse this sum for dispersed
+                    // matches, usable gradients, then support for the final fit.
+                    v[31] = iteration == 0 ? qenergy(r - float2(djx, djy), c2) :
+                            iteration == iterations ? (rr < 6.25 ? 1.0 : 0.0) :
+                            iteration + 3 == iterations ? (rr >= 0.0625 && rr < 4.0 ? 1.0 : 0.0) : useful;
                 }
             }
         }
     }
     [unroll] for (uint i2 = 0; i2 < NV; ++i2) sh[gi * STRIDE + i2] = v[i2];
     GroupMemoryBarrierWithGroupSync();
-    // Two rows of 32 different coefficients at once. Keep the exact original
-    // pairings, including the zeros in invalid and held-out cells.
-    [unroll] for (uint st = 32; st > 0; st >>= 1) {
-        [unroll] for (uint row = 0; row < st; row += 2) {
-            uint j = (row + gi / NV) * STRIDE + gi % NV;
-            if (st > 1 || gi < NV) sh[j] += sh[j + st * STRIDE];
-        }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (gi < NV) u_part.Store((gid.x * NV + gi) * 4, asuint(sh[gi]));
+    // One lane per coefficient and parity. For each half, keep the old
+    // reduction order (32,16,8,4,2) in registers, then combine the halves.
+    uint col = gi % NV;
+    float partial[32];
+    [unroll] for (uint k = 0; k < 32; ++k)
+        partial[k] = sh[(2 * k + gi / NV) * STRIDE + col];
+    [unroll] for (uint st = 16; st > 0; st >>= 1)
+        [unroll] for (uint j = 0; j < st; ++j) partial[j] += partial[j + st];
+    GroupMemoryBarrierWithGroupSync();
+    sh[gi] = partial[0];
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < NV) u_part.Store((gid.x * NV + gi) * 4, asuint(sh[gi] + sh[gi + NV]));
 }
 
 // The same 256 strided sums per coefficient as before. Each thread owns
@@ -193,14 +207,32 @@ void solve(uint gi : SV_GroupIndex) {
         u_fix.Store(28 * 4, 0u);
         for (uint z = 30; z < 55; ++z) u_fix.Store(z * 4, 0u);
     }
-    // Word 28 is cleared on entry and overwritten by the final acceptance test.
+    // Word 28 selects the finish until final evaluation (0 broad, 1 tight,
+    // 2 slow alignment, 3 texture fit). It then reports the flow test.
     if ((photo & 6u) && iteration + 3 == iterations && n >= 256) {
         // The image step is local. Require a slow correction (about two
         // pixels or less), low remaining error and fractional support.
         float initial = asfloat(u_fix.Load(23 * 4));
         bool align = (photo & 4u) && initial > 0.05 && initial < 1.2 && e < 0.05 && 8 * tot[29] >= n;
         bool tight = (photo & 2u) && 2 * tot[29] > n;
-        u_fix.Store(28 * 4, align ? 2u : tight ? 1u : 0u);
+        // A dispersed group of local matches can track different phases of
+        // an edge. Require confirmed sampling and a useful coarse seed under
+        // both flow measures. Leave tight clusters and large pans alone.
+        float ref = asfloat(u_fix.Load(29 * 4));
+        // The gradient refinement is local. Bound the starting residual by the
+        // robust energy of a three-pixel displacement, before taking either step.
+        const float c2 = robust * robust;
+        const float localEnergy = 0.5 * c2 * log(1.0 + 9.0 / c2);
+        bool textureFit = (photo & 4u) && !(photo & 8u) && djx == 0 && djy == 0 &&
+                          initial > 0.15 && initial < localEnergy &&
+                          4 * tot[31] >= n && e < 0.95 * initial && ref > 0.025 && tot[30] < ref * n;
+        u_fix.Store(28 * 4, align ? 2u : tight ? 1u : textureFit ? 3u : 0u);
+    }
+    // Discard the first image update if fewer than a third of the cells
+    // have a usable gradient. Finish on flow with normal validation.
+    if (iteration + 2 == iterations && u_fix.Load(28 * 4) == 3u && 3 * tot[31] < n) {
+        u_fix.Store(28 * 4, 0u);
+        return;
     }
     if (iteration < iterations) {
         float A[6][6], b[6], sc[6];
@@ -251,18 +283,24 @@ void solve(uint gi : SV_GroupIndex) {
         return;
     }
     // Final evaluation (energy at the fitted theta): keep it only if it clearly explains the
-    // image better than today's camera motion, on enough samples, and there was motion to fix.
-    // Plain test as before, AND the same test quantisation-aware against the better of the two
+    // flow better than today's camera motion, on enough samples, and there was motion to fix.
+    // Ordinary fits must also pass a quantisation-aware test against the better of the two
     // camera hypotheses (with / without the jitter delta): a fit that only explains dj, or only
     // sub-pixel rounding of integral flow, fixes nothing.
     const float e0 = asfloat(u_fix.Load(23 * 4)), n0 = asfloat(u_fix.Load(24 * 4));
     const float qref = asfloat(u_fix.Load(29 * 4)), qfit = n > 0 ? tot[30] / n : 0.0;
     u_fix.Store(57 * 4, asuint(qfit));
     bool accept = n >= 256.0 && n0 >= 256.0 && e0 > 0.05 && e < 0.7 * e0 && qref > 0.05 && qfit < 0.7 * qref;
+    // A texture fit already required a seed improving both flow scores.
+    // Its refinement can move away from biased edges, but still needs 2/3
+    // of vectors within 2.5 px, bounded mean error and a stronger
+    // independent image vote in decide().
+    bool textureFit = u_fix.Load(28 * 4) == 3u;
+    if (textureFit) accept = n >= 256 && n0 >= 256 && e < 1.4 && 3 * tot[31] >= 2 * n;
     [unroll] for (uint k5 = 0; k5 < 6; ++k5) accept = accept && finite1(th[k5]);
     u_fix.Store(25 * 4, asuint(e));
     u_fix.Store(26 * 4, asuint(n));
-    u_fix.Store(28 * 4, accept ? 1u : 0u);       // flow test passed
+    u_fix.Store(28 * 4, accept ? (textureFit ? 2u : 1u) : 0u); // type of flow support
     u_fix.Store(27 * 4, accept && photo == 0 ? 1u : 0u); // final; with photo, decide() sets it
     [unroll] for (uint r2 = 0; r2 < 4; ++r2) {
         [unroll] for (uint c4 = 0; c4 < 4; ++c4) {
@@ -275,19 +313,20 @@ void solve(uint gi : SV_GroupIndex) {
 }
 
 // The two (or three) hypotheses share the same held-out 5x5 patch.
-void image_errors(float2 q, float2 fit, float2 camera, bool shifted, out float ef, out float ec) {
+void image_errors(float2 q, float2 fit, float2 camera, bool shifted, int spacing, out float ef, out float ec) {
     const float2 inv = 1.0 / float2(width, height);
     float a = 0, b = 0, c = 0;
-    [unroll] for (int j = -2; j <= 2; ++j)
-        [unroll] for (int i = -2; i <= 2; ++i) {
+    [unroll] for (int j = -2; j <= 2; j += spacing)
+        [unroll] for (int i = -2; i <= 2; i += spacing) {
             const float2 at = q + float2(i, j);
             float cur = luma(t_cur.SampleLevel(s_lin, at * inv, 0).rgb);
             a += abs(cur - luma(t_prev.SampleLevel(s_lin, (at + fit) * inv, 0).rgb));
             b += abs(cur - luma(t_prev.SampleLevel(s_lin, (at + camera) * inv, 0).rgb));
             if (shifted) c += abs(cur - luma(t_prev.SampleLevel(s_lin, (at + (camera + float2(djx,djy))) * inv, 0).rgb));
         }
-    ef = a / 25.0;
-    ec = (shifted ? min(b,c) : b) / 25.0;
+    const float count = spacing == 1 ? 25.0 : 9.0;
+    ef = a / count;
+    ec = (shifted ? min(b,c) : b) / count;
 }
 float texture_at(float2 q) {
     const float2 inv = 1.0 / float2(width, height);
@@ -326,10 +365,18 @@ void validate(uint3 dt : SV_DispatchThreadID) {
     const float2 dfit = float2((cf.x / cf.w + 1.0) * 0.5 * width, (1.0 - cf.y / cf.w) * 0.5 * height) - p;
     if (!(finite1(dfit.x) && finite1(dfit.y) && abs(dfit.x) < 96.0 && abs(dfit.y) < 96.0)) return;
     const float2 q = float2(x, y) + 0.5 + raster_to_image;
-    if (texture_at(q) < 0.04) return;
+    const bool textureFit = u_fix.Load(28 * 4) == 2u;
+    float range = texture_at(q);
+    if (textureFit ? (range < 0.012 || range > 0.060) : range < 0.04) return;
     float ef, ec;
-    [branch] if (djx != 0 || djy != 0) image_errors(q, dfit, dcam, true, ef, ec);
-    else image_errors(q, dfit, dcam, false, ef, ec);
+    [branch] if (textureFit) {
+        // Compare the nine points used to measure contrast. Express errors
+        // relative to that contrast before applying the vote margin.
+        image_errors(q, dfit, dcam, false, 2, ef, ec);
+        float factor = 0.125 / range;
+        ef *= factor; ec *= factor;
+    } else if (djx != 0 || djy != 0) image_errors(q, dfit, dcam, true, 1, ef, ec);
+    else image_errors(q, dfit, dcam, false, 1, ef, ec);
     u_fix.InterlockedAdd(30 * 4, 1u);
     if (ef < 0.8 * ec - 0.004) { u_fix.InterlockedAdd(31 * 4, 1u); u_fix.InterlockedAdd((35 + region) * 4, 1u); }
     else if (ef > ec + 0.004) { u_fix.InterlockedAdd(32 * 4, 1u); u_fix.InterlockedAdd((44 + region) * 4, 1u); }
@@ -350,7 +397,12 @@ void decide() {
         const uint b = u_fix.Load((35 + r) * 4), w = u_fix.Load((44 + r) * 4);
         if (b + w >= 4u) { ++regions; if (b > w) ++good; }
     }
-    const bool image_ok = tested >= 64u && better >= 2u * worse && better * 8u >= tested && sf < 0.85 * sc && regions >= 3u && 3u * good >= 2u * regions;
+    // A texture fit needs broad support and at least six winning regions.
+    const bool supported = u_fix.Load(28 * 4) != 2u ||
+        (tested * 12 >= samples && better * 2 >= tested && better >= 4 * worse &&
+         good >= 6 && 4 * good >= 3 * regions && sf < 0.65 * sc);
+    const bool image_ok = supported && tested >= 64u && better >= 2u * worse && better * 8u >= tested &&
+                          sf < 0.85 * sc && regions >= 3u && 3u * good >= 2u * regions;
     u_fix.Store(53 * 4, regions);
     u_fix.Store(54 * 4, good);
     u_fix.Store(27 * 4, image_ok ? 1u : 0u);
@@ -544,7 +596,7 @@ ID3D12Resource* CameraFit::Record(ID3D12GraphicsCommandList* l, uint32_t slot, I
     for (uint32_t it = 0; it <= kIterations; ++it) {
         c.iteration = it;
         // Enter fine mode for the support count and the last two solves.
-        if (it + 3 == kIterations && photo) c.photo |= images->fine_fit & 6u;
+        if (it + 3 == kIterations && photo) c.photo |= images->fine_fit & 14u;
         l->SetComputeRoot32BitConstants(1, sizeof(Constants) / 4, &c, 0);
         l->SetPipelineState(pso_accum_.Get());
         l->Dispatch(groups, 1, 1);
@@ -596,6 +648,7 @@ bool CameraFit::Collect(uint32_t slot, FitResult* out)
     out->energy = f(25);
     out->samples = static_cast<uint32_t>(f(26));
     out->flow_accepted = w[28] != 0;
+    out->texture_fit = w[28] == 2u;
     out->energy_alt = f(56);
     out->energy_q0 = f(55);
     out->energy_qfit = f(57);

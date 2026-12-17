@@ -202,7 +202,8 @@ struct Settings {
     // 7.8 %) and 4.6 % and 3.2 % measured on the whole picture. The tester 2026-12-11 12:01 AM PT: "I'd prefer
     // optical flow at full screen and live with the cost."
     std::atomic<uint32_t> flow_nvidia_on_levels{1};
-    // Per-game diagnostics: 1 keeps offsets, 2 tightens a supported fit, 4 aligns a slow fit to the image.
+    // Per-game diagnostics: 1 keeps offsets, 2 tightens a supported fit, 4 aligns to the image.
+    // Internal bit 8 disables only the dispersed-flow fit (motion_texture_fit=0).
     std::atomic<uint32_t> motion_fraction{7};
     // VARIANT: flow/small-picture-at-levels
     // 0 (default): see above. 1: the earlier way, kept: a level's motion is measured on its own small

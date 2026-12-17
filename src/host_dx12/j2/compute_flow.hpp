@@ -210,6 +210,7 @@ struct Stats {
     // Rejections of fits that passed the flow test: by the jitter-delta hypothesis (counted in
     // fit_flow_rejected_jitter when the plain test alone would have accepted) and by the image check.
     bool camera_reconstruct=false;uint64_t reconstruct_frames=0;
+    uint64_t fit_texture_trials=0,fit_texture_accepted=0;
     uint64_t fit_flow_passed=0,fit_rejected_jitter=0,fit_rejected_image=0,fit_only=0;
     uint64_t fit_depth_pairs=0,fit_rejected_depth=0,fit_depth_local_only=0;
     uint64_t far_pairs=0,edge_pairs=0,far_separated=0,edge_rejected=0,edge_restored=0;
