@@ -197,23 +197,6 @@ std::atomic<uint32_t> applied_preset{0}, applied_sharpness{0}, jitter_positions{
 std::atomic<uint64_t> companion_shaded{0};
 std::atomic<int> raster_slot{-1};
 std::atomic<bool> evaluation_capture_pending{false};
-std::atomic<bool> g_keep_motion_bindings{true};
-
-// WHY log: whether the motion passes found their descriptor heaps or had to create them on the game's thread.
-void SayMotionBindings(bool kept, uint32_t made)
-{
-    constexpr uint32_t kWindow = 600;
-    static uint32_t frames = 0, total = 0, windows = 0; // the hand-over's thread, under the consumer's lock
-    total += made;
-    if (++frames < kWindow) return;
-    if (windows < 2 || windows % 30 == 0)
-        na::eventlog::Emit("native11_motion_bindings", "kept=%d frames=%u made=%u why=\"%s\"", kept ? 1 : 0, frames, total,
-                           !kept ? "switched off ([diagnostics] dx11_keep_motion_bindings=0): the motion passes' binding tables are made anew every frame"
-                           : total ? "the motion passes' binding tables are kept and used again; these were the first ones of their frame slots"
-                                   : "the motion passes' binding tables are kept and used again; none had to be made");
-    ++windows;
-    frames = total = 0;
-}
 // Draw replay: when replay motion last reached DLSS (menu status).
 std::atomic<uint64_t> replay_fed_at{0}, replay_delivered{0};
 // DLSS Quality / Performance on this route: the level's plain-word state, the shading rate asked of the
@@ -581,7 +564,6 @@ namespace {
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame);
 std::atomic<uint64_t> g_longest_call_ms{0};
 }
-void SetKeepMotionBindings(bool on) { g_keep_motion_bindings.store(on, std::memory_order_relaxed); }
 uint64_t LongestCallMs() { return g_longest_call_ms.load(std::memory_order_relaxed); }
 
 // The game's thread waits for this call. Its time is measured, and a long one is logged with the reason
@@ -1134,7 +1116,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // Measured: the sample is exactly known on every frame (zero when none was applied), so an
         // unjittered first picture pairs with the jittered one after it.
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
-        ff.keep_bindings = g_keep_motion_bindings.load(std::memory_order_relaxed);
         ff.coverage_trial = na::referee::CoverageMotion(0).Current();
         ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held &&
                          settings::Get().referee_enabled.load(std::memory_order_relaxed);
@@ -2068,7 +2049,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     split::Lap(split::Execute);
     j2::compute_flow::Committed(flow);
     j2::compute_flow::Committed(flow_prime);
-    if (flow.context) SayMotionBindings(flow.frame.keep_bindings, flow.bindings_made + flow_prime.bindings_made);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
     if (flow.context) s.flow_frame = frame.frame;
     // Replay history: this frame's positions are the next frame's previous ones (submitted, so the

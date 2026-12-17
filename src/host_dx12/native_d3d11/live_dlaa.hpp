@@ -19,8 +19,6 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
 // present, so the menu's choice takes effect on the next frame.
 void SyncCameraUse();
 void NoteGamePresent();
-// [diagnostics] dx11_keep_motion_bindings=0 makes the motion passes' descriptor heaps anew on every frame, as before.
-void SetKeepMotionBindings(bool on);
 int FormatStatus(char* out, size_t capacity);
 void ReportEffectsDeviceRemoval(); // status worker
 bool FormatMenuStatus(char* out, size_t capacity);

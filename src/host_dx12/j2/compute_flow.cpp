@@ -606,10 +606,29 @@ struct MayRun {
     MayRun(const MayRun&)=delete;MayRun& operator=(const MayRun&)=delete;
 };
 }
+static std::atomic<bool> g_keep_bindings{true};
+void SetKeepBindings(bool on){g_keep_bindings.store(on,std::memory_order_relaxed);}
+// WHY log, under `mutex`: whether the motion passes found their descriptor heaps or had to create them on the game's thread.
+static void SayBindings(const Ticket& t){
+    if(t.frame.camera_lane==CameraLane::None)return;
+    struct Count{uint32_t recordings=0,made=0,windows=0;};
+    static Count counts[2];
+    auto& n=counts[t.frame.camera_lane==CameraLane::Dx12?1:0];
+    n.made+=t.bindings_made;
+    if(++n.recordings<600)return;
+    const bool kept=g_keep_bindings.load(std::memory_order_relaxed);
+    if(n.windows<2 || n.windows%30==0)
+        na::eventlog::Emit("motion_bindings","api=%s kept=%d recordings=%u made=%u why=\"%s\"",t.frame.camera_lane==CameraLane::Dx12?"dx12":"dx11",
+            kept?1:0,n.recordings,n.made,
+            !kept?"switched off ([diagnostics] keep_motion_bindings=0): the motion passes' binding tables are made anew every time"
+            :n.made?"the motion passes' binding tables are kept and used again; these were the first ones of their slots"
+                   :"the motion passes' binding tables are kept and used again; none had to be made");
+    ++n.windows;n.recordings=n.made=0;
+}
 // A pass's own descriptor heap, kept in the slot. `&heap` would not do: WRL empties a ComPtr whose operator& is
 // taken as a ComPtr*, so the pass would find none and create one on every frame (about 0.35 ms each, most of it waiting).
-ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& heap,const Frame& f,Ticket& t){
-    if(!f.keep_bindings)heap.Reset();
+static ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& heap,Ticket& t){
+    if(!g_keep_bindings.load(std::memory_order_relaxed))heap.Reset();
     if(!heap)++t.bindings_made;
     return std::addressof(heap);
 }
@@ -766,7 +785,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         {raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]},{});
     const bool other_engine=f.engine_grid && f.engine_block;
     if(other_engine)++stats.engine_pairs;
-    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,pass_heap(slot.engine_heap,f,t),!other_engine,
+    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,pass_heap(slot.engine_heap,t),!other_engine,
                           prev.has_scene?prev.scene.Get():nullptr,im.scene.Get())){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     // Only Committed publishes this image. Its existing lease also owns
     // the histogram through every recording which reads the exact pair.
@@ -897,7 +916,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         ep.current=im.tex.Get(); ep.previous=prev.tex.Get(); ep.rechecked=c->engine_whole.Get();
     }
     ep.separate_far_layers = (slot.active & Policy::kFarLayers) != 0;
-    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,pass_heap(slot.expand_heap,f,t));
+    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,pass_heap(slot.expand_heap,t));
     if (engine_cand) {
         // Same asynchronous copy as the first candidate pass, with a spare
         // word for replacements before depth expansion when tracing.
@@ -1065,7 +1084,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     na::motion::gpu::Inputs fitted=camera;fitted.fix=fix;
     move(l,c->residual.Get(),S,U);move(l,c->valid.Get(),S,U);
     // Stabilised images: the raw flow carries no jitter shift, so (jitter_prev - jitter_cur) must be 0.
-    ok=ok && c->derive.DispatchDeriveResidual(l,c->raw.Get(),depth,fitted,camera.jitter_current_px,c->residual.Get(),c->valid.Get(),w,h,0,c->expanded.Get(),pass_heap(slot.derive_heap,f,t));
+    ok=ok && c->derive.DispatchDeriveResidual(l,c->raw.Get(),depth,fitted,camera.jitter_current_px,c->residual.Get(),c->valid.Get(),w,h,0,c->expanded.Get(),pass_heap(slot.derive_heap,t));
     order(l);move(l,c->residual.Get(),U,S);move(l,c->valid.Get(),U,S);move(l,c->mask.Get(),S,U);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->counters.Get(),0,c->zero.Get(),0,48);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
     cb.cost=2;c->srv(work,1,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);
@@ -1128,7 +1147,7 @@ void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_r
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
-void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
+void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);SayBindings(t);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
     im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     im.verify_stillness=t.frame.verify_stillness;im.block_x=t.frame.block_x;im.block_y=t.frame.block_y;
     im.motion_checks=t.origin.checks;
