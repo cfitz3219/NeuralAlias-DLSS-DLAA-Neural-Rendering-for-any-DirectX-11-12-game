@@ -224,11 +224,29 @@ struct OpenCaptureFiles {
     }
 };
 
+bool empty_folder(const std::wstring& dir)
+{
+    WIN32_FIND_DATAW f{};
+    const HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &f);
+    if (find == INVALID_HANDLE_VALUE) return false;
+    bool empty = true;
+    do {
+        if (wcscmp(f.cFileName, L".") && wcscmp(f.cFileName, L"..")) { empty = false; break; }
+    } while (FindNextFileW(find, &f));
+    const bool finished = empty && GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(find);
+    return finished;
+}
+
 // Ordinary recorder sessions are flat. Files shared with other evidence through hard links,
-// nested content, and links to other folders are deliberately left alone.
+// nested content, and links to other folders are deliberately left alone. The one folder
+// the recorder itself left behind is accepted only while it is empty, and is removed
+// through its own handle, which fails safely if anything appears in it.
 bool inspect_folder(const std::wstring& dir, uint64_t& bytes, OpenCaptureFiles* opened = nullptr)
 {
     bytes = 0;
+    const std::wstring_view folder = std::wstring_view(dir).substr(dir.find_last_of(L"\\/") + 1);
+    const auto kind = folder.substr(0, folder.find(L'-'));
     WIN32_FIND_DATAW f{};
     const HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &f);
     if (find == INVALID_HANDLE_VALUE) return false;
@@ -236,31 +254,31 @@ bool inspect_folder(const std::wstring& dir, uint64_t& bytes, OpenCaptureFiles* 
     do {
         if (!wcscmp(f.cFileName, L".") || !wcscmp(f.cFileName, L"..")) continue;
         const std::wstring name = f.cFileName;
-        if (f.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY) ||
+        if (f.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY) ||
             _wcsicmp(name.c_str(), L"keep.txt") == 0 || name == L".keep") { ok = false; break; }
-        const auto extension = name.find_last_of(L'.');
-        const wchar_t* ext = extension == std::wstring::npos ? L"" : name.c_str() + extension;
-        if (_wcsicmp(ext, L".raw") && _wcsicmp(ext, L".bmp") && _wcsicmp(ext, L".bin") &&
-            _wcsicmp(ext, L".json") && _wcsicmp(ext, L".csv") && _wcsicmp(name.c_str(), L"trigger.txt")) {
+        const bool nested = (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const std::wstring path = dir + L"\\" + name;
+        if (nested ? !retention::RecorderEmptyFolder(kind, name) || !empty_folder(path)
+                   : !retention::RecorderFile(kind, name)) {
             ok = false;
             break;
         }
-        const std::wstring path = dir + L"\\" + name;
         const DWORD sharing = opened ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | (opened ? DELETE : 0), sharing,
-                                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                                          nullptr, OPEN_EXISTING,
+                                          FILE_FLAG_OPEN_REPARSE_POINT | (nested ? FILE_FLAG_BACKUP_SEMANTICS : 0), nullptr);
         if (handle == INVALID_HANDLE_VALUE) { ok = false; break; }
         FILE_STANDARD_INFO info{};
         FILE_BASIC_INFO basic{};
         if (!GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof info) ||
             !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof basic) ||
             (basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)) ||
-            info.NumberOfLinks != 1 || info.DeletePending || info.Directory) {
+            (!nested && info.NumberOfLinks != 1) || info.DeletePending || (info.Directory != 0) != nested) {
             CloseHandle(handle);
             ok = false;
             break;
         }
-        bytes += static_cast<uint64_t>(info.AllocationSize.QuadPart);
+        if (!nested) bytes += static_cast<uint64_t>(info.AllocationSize.QuadPart);
         if (!opened) CloseHandle(handle);
         else if (_wcsicmp(name.c_str(), L"session.json") == 0) opened->receipt = handle;
         else opened->data.push_back(handle);

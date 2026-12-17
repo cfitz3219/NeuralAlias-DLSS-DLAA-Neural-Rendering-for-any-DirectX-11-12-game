@@ -600,6 +600,7 @@ std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
 IDXGISwapChain* g_swap = nullptr; // identity only
+uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
 uint64_t g_region_started = 0;    // largest allowed search window for a provisional colour/depth pair
 std::atomic<Id> g_sel_color{0};    // readable from any thread
@@ -6068,19 +6069,21 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
     ReadWorldProbe(c, job->visible_probe);
 }
 
-bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
+bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t generation = 0)
 {
     if (t_inside) return false;
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return false;
     std::lock_guard<std::mutex> l(g_mu);
-    if (swap != g_swap) {
+    if (generation && generation < g_swap_generation) return false;
+    if (swap != g_swap || (generation && generation != g_swap_generation)) {
         // A swap chain of the game's device (fullscreen toggles can recreate it) is adopted; one of
         // another device (a launcher window, a video, our own) is ignored.
         Inside in;
         ComPtr<ID3D11Device> d;
         if (FAILED(swap->GetDevice(IID_PPV_ARGS(&d))) || d.Get() != game) return false;
         g_swap = swap;
+        g_swap_generation = generation;
         g_screen.ResetPlacement();
         g_post_screen.ResetPlacement();
         g_placement.ClearPresentation();
@@ -6867,9 +6870,9 @@ void RejectScreenProof(uint64_t proof)
         na::eventlog::Emit("native11_screen", "candidate=replaced_after_delivery proof=%llu",
                            static_cast<unsigned long long>(proof));
 }
-bool ObservePresent(void* swapchain, PresentReceipt* receipt)
+bool ObservePresent(void* swapchain, PresentReceipt* receipt, uint64_t generation)
 {
-    return OnPresent(static_cast<IDXGISwapChain*>(swapchain), receipt);
+    return OnPresent(static_cast<IDXGISwapChain*>(swapchain), receipt, generation);
 }
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted)
 {
