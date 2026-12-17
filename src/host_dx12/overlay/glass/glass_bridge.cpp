@@ -188,7 +188,7 @@ void SetDlssModel(int model)
     const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
     na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart
     na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA, Quality and Performance, M for Balanced)");
+    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and Quality, M for Balanced and Performance)");
 }
 // NVIDIA Reflex, live: the next Present applies the new mode on the timed device (or the game's own Reflex).
 void SetReflex(int mode)

@@ -119,7 +119,7 @@ constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality)
 {
     if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default.
     return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
-           quality == dlss::Quality::UltraQuality || quality == dlss::Quality::MaxPerformance ? 11u : 13u; // K or M
+           quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
 }
 // The game's reduced-resolution world has an explicit level on both APIs.
 constexpr dlss::Quality WorldQuality(uint32_t level)
@@ -129,9 +129,7 @@ constexpr dlss::Quality WorldQuality(uint32_t level)
 }
 static_assert(PresetFor(kPresetAuto, WorldQuality(0)) == 11u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 11u);
-static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 11u);
-static_assert(PresetFor(13u, dlss::Quality::MaxPerformance) == 13u);
-static_assert(PresetFor(11u, dlss::Quality::MaxPerformance) == 11u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(3)) == 13u);
 static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
 static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);

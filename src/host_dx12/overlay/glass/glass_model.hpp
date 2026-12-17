@@ -67,7 +67,7 @@ struct Snapshot {
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
-    int dlss_model = 255;       // 255 Automatic (K for DLAA, Quality and Performance, M for Balanced), 12 L, 13 M, 11 K, 10 J
+    int dlss_model = 255;       // 255 Automatic (K for DLAA and Quality, M below), 12 L, 13 M, 11 K, 10 J
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
     bool nr_offered = false;    // the control exists here (NVIDIA's Neural Rendering can be made on this route)
