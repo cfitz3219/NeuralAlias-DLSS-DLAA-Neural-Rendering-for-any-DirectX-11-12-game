@@ -1131,7 +1131,7 @@ void DrawLiveDlaa()
         const uint32_t cur = ss.j2_preset.load();
         int idx = 0;
         for (int i = 0; i < 6; ++i) if (kLiveValues[i] == cur) idx = i;
-        BeginRow("DLSS preset", "Automatic uses K for DLAA and Quality, and M for Balanced and Performance. Pick a letter to use that model in every mode. Changing models restarts DLSS history for one frame.", S(220));
+        BeginRow("DLSS preset", "Automatic uses K for DLAA, Quality and Performance. Balanced uses M. Pick a letter to use that model in every mode. Changing models restarts DLSS history for one frame.", S(220));
         ImGui::SetNextItemWidth(S(220));
         if (ImGui::Combo("##j2preset", &idx, kLivePresets, 6)) {
             ss.j2_preset.store(kLiveValues[idx]);
