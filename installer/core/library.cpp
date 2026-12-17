@@ -439,19 +439,30 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     f.exe = u8(pick->path.filename());
     f.bits = pick->read().bits;
     note_apis(pick->read(), f);
-    // Engines often keep the renderer in a library beside the program: read those too when the program names no DirectX.
+    // A linked engine can supply a second API even if the EXE imports one.
+    // Unlinked neighbours are a last resort for plug-in based games only.
     std::vector<fs::path> renderers;
-    if (!f.dx11 && !f.dx12) {
-        int looked = 0;
+    std::vector<fs::path> neighbours;
+    if (!f.dx12 && f.bits) {
         for (const auto& e : fs::directory_iterator(f.dir, fs::directory_options::skip_permission_denied, ec)) {
             if (!e.is_regular_file(ec)) continue;
             const std::string name = lower(u8(e.path().filename()));
             if (name.size() < 5 || name.compare(name.size() - 4, 4, ".dll") != 0 || name == "dxgi.dll" || name == "d3d11.dll") continue;
-            if (e.file_size(ec) < 512 * 1024) continue;
-            if (++looked > 60) break;
+            if (!pick->info.imports_any(name)) {
+                if (!f.dx11 && neighbours.size() < 60 && e.file_size(ec) >= 512 * 1024)
+                    neighbours.push_back(e.path());
+                continue;
+            }
             const auto lib = pe::read(e.path());
-            const bool other = note_apis(lib, f);
-            if ((other || name == "unityplayer.dll") && f.bits && lib.bits == f.bits && pick->info.imports_any(name))
+            if (!lib.ok) continue;
+            if (lib.bits != f.bits) {
+                // Preserve the unsupported-renderer exclusion without
+                // crediting any Direct3D imports from an incompatible DLL.
+                Facts incompatible;
+                if (note_apis(lib, incompatible)) f.other_api = true;
+                continue;
+            }
+            if (note_apis(lib, f) || name == "unityplayer.dll" || lib.imports_any("d3d11.dll"))
                 renderers.push_back(e.path());
         }
     }
@@ -461,17 +472,6 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
         f.dx11 = pick->text11;
         f.dx12 = pick->text12;
     }
-    // Only DirectX 11 named: a game with a DirectX 11 / 12 choice in its own settings links one and loads the
-    // other while running (the player's choice decides which one draws). The second name is then written inside
-    // the program, or the game carries Microsoft's DirectX 12 runtime in a D3D12 folder beside it. Such a game
-    // gets the program that serves both and picks the API the game actually presents with; the DirectX 11
-    // program alone left a game drawing with DirectX 12 on a black screen.
-    // (A program that names DirectX 12 already gets that program, which serves DirectX 11 too.)
-    if (f.dx11 && !f.dx12) {
-        if (fs::is_regular_file(f.dir / "D3D12" / "D3D12Core.dll", ec)) f.dx12 = true;
-        else if (pick->info.ok) { pick->search(); f.dx12 = pick->text12; }
-    }
-
     read_install(f);
     if (!f.installed) {
         for (const char* n : { "dxgi.dll", "d3d11.dll" }) {
@@ -491,12 +491,23 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // Skip expensive reads when an existing add-on or native DLSS already blocks installation.
     if (f.foreign.empty() && (f.installed || !f.own_dlss)) {
         for (const auto& renderer : renderers) {
-            if (f.dx11 || f.dx12) break;
+            if (f.dx12) break; // the DX12 build can also present DX11
             // Both names must come from the same library and the same Direct3D version.
             const auto hit = pe::find_texts(renderer, { "d3d11.dll", "d3d11createdevice", "d3d12.dll", "d3d12createdevice" });
-            f.dx11 = hit[0] && hit[1];
-            f.dx12 = hit[2] && hit[3];
+            f.dx11 |= hit[0] && hit[1];
+            f.dx12 |= hit[2] && hit[3];
         }
+    }
+    if (!f.dx11 && !f.dx12 && !f.dx9 && !f.other_api && renderers.empty()) {
+        for (const auto& path : neighbours) {
+            const auto lib = pe::read(path);
+            if (lib.ok && lib.bits == f.bits) note_apis(lib, f);
+        }
+    }
+    // Decide on the dual host only after collecting all sources of DX11 evidence.
+    if (f.dx11 && !f.dx12) {
+        if (fs::is_regular_file(f.dir / "D3D12" / "D3D12Core.dll", ec)) f.dx12 = true;
+        else if (pick->info.ok) { pick->search(); f.dx12 = pick->text12; }
     }
     return f;
 }
