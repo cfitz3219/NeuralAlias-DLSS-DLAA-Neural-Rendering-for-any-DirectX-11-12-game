@@ -1807,7 +1807,10 @@ void cand_apply(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
                 // A clamped edge sample must not pull the block outside the picture.
                 chosen = units * best;
                 int2 delta = int2(winner % 3u, winner / 3u) - 1;
-                if (half_steps && all(2 * lo + chosen + delta >= 0) && all(2 * hi + chosen + delta <= 2 * int2(w, h)))
+                // Resolve only slow motion locally. A jump of four 8-pixel
+                // cells or more is a different match, not subpixel evidence.
+                if (half_steps && all(abs(best) <= 2) && all(abs(best - own) < 32) &&
+                    all(2 * lo + chosen + delta >= 0) && all(2 * hi + chosen + delta <= 2 * int2(w, h)))
                     chosen += delta;
                 u_top.InterlockedAdd(32, 1u);
             }
