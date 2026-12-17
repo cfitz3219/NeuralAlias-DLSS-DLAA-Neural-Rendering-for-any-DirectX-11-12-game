@@ -1,4 +1,3 @@
-#include "host_dx12/native11/cpu_timing.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/jitter_domain.hpp"
@@ -356,9 +355,6 @@ void Load()
     g_settings.motion_checks.store(checks[0]>=L'0' && checks[0]<=L'7' && !checks[1] ?
         uint32_t(checks[0]-L'0') : Settings::kMotionChecks);
     g_settings.motion_repeat.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_repeat", 1, g_ini_defaults) != 0);
-    // 0 disables native DX11 CPU profiling, 1 spreads samples, 2 restores whole frames.
-    const UINT timing = g_ini_defaults[0] ? GetPrivateProfileIntW(L"diagnostics", L"cpu_timing", 1, g_ini_defaults) : 1;
-    na::native11::cpu_timing::configured.store(timing <= 2 ? timing : 1, std::memory_order_relaxed);
     g_settings.motion_trace.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"motion_trace", 0, g_ini_defaults) == 1);
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
