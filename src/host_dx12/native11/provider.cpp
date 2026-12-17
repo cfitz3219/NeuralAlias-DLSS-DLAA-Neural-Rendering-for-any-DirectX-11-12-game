@@ -586,6 +586,7 @@ struct WorldRouteState { // under g_mu
     uint64_t last_relook = 0;  // frame of the last look started because a new reader was met while live
     uint64_t relook_due = 0;   // a new reader met too soon after that look: the Fold shows and the look waits until this frame
     bool planned_live = false; // the coming frame belongs to the live route (drawn small)
+    uint32_t ended_level = 0;  // the level the books were closed for because it ended for this run (HoldDecidedWorld)
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
     bool ledger_usable = false, ledger_looking = false; // what the Referee's ledger was last told
@@ -4586,7 +4587,8 @@ void HoldDecidedWorld(WorldRouteState& r, uint32_t asked, uint64_t ended)
 {
     using State = WorldRouteStatus::State;
     auto& st = r.status;
-    if (st.level != asked || st.state != State::Held || st.why != WorldHold::Decided) {
+    if (r.ended_level != asked || st.level != asked || st.state != State::Held) {
+        r.ended_level = asked;
         na::eventlog::Emit("native11_world_route", "state=fold level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} looks=%u",
             asked, g_world_verdicts.At(asked).why, (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames,
             (unsigned long long)st.held_frames, r.check.Looks());
@@ -4600,7 +4602,7 @@ void HoldDecidedWorld(WorldRouteState& r, uint32_t asked, uint64_t ended)
         r.ledger_usable = r.ledger_looking = false;
         st.level = asked;
         st.state = State::Held;
-        st.why = WorldHold::Decided;
+        st.why = std::strcmp(g_world_verdicts.At(asked).code, "picture") ? WorldHold::Decided : WorldHold::PictureCheck;
         r.logged_state = st.state; r.logged_why = st.why; r.logged_frame = ended;
     }
     r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
@@ -4651,6 +4653,7 @@ void WorldRouteFrame(uint64_t ended)
         HoldDecidedWorld(r, asked, ended);
         return;
     }
+    r.ended_level = 0;
     Ctx* owner = nullptr;
     for (auto& entry : g_ctx)
         if (entry.second->world && !entry.second->deferred) owner = entry.second.get();
