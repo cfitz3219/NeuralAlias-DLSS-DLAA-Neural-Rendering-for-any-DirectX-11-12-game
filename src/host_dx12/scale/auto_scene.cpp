@@ -198,7 +198,7 @@ public:
     referee::WorldVerdicts verdicts;
     std::atomic<uint32_t> folded_levels{0}; // a bit per level decided Fold: read by mode() on the recording threads
     bool planned_live=false;  // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
-    uint64_t presents=0,last_relook=0; // frames counted here; the frame of the last look started for a new reader while live
+    uint64_t presents=0,last_relook=0,relook_due=0; // frames counted here; the frame of the last look started for a new reader while live
     bool new_reader=false;    // an operation that reads a full-size picture of the scene was met for the first time
     uint32_t decided_told=0;  // the level whose Fold verdict the log and menu were last told
     uint32_t ledger_told=~0u; // what the Referee's ledger was last told (small, looking)
@@ -929,10 +929,14 @@ static void WorldPresent(Automatic& a) {
             na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false,false);
             na::referee_ledger::NewUserSetting(na::referee::Control::WorldRoute,1);
         }else if(new_reader){
-            code="new-input";
-            remember=false;
-            std::snprintf(text,sizeof text,"an operation that reads a full-size picture of the scene was met for the first time less than a minute after the last such look: "
-                          "another look so soon would put full-size comparison frames on screen again (this run only, not kept for the game)");
+            // Met sooner than a minute after the last such look: not drawn small unjudged. The level shows the Fold
+            // until the minute is up, then one look takes in everything new since. The level is not ended for it.
+            a.relook_due=a.last_relook+referee::kWorldRelookGapFrames;
+            na::eventlog::Emit("dx12_world_check","verdict=look-again-later wait_frames=%llu why=\"another operation that reads a full-size picture was met less than a minute after the last such look: "
+                               "the shaders method shows until then, and one look takes in everything new\"",(unsigned long long)(a.relook_due-a.presents));
+            a.check.Requalify();
+            na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false,false);
+            na::referee_ledger::NewUserSetting(na::referee::Control::WorldRoute,1);
         }else if(mixed){
             code="mixed";
             std::snprintf(text,sizeof text,"a frame mixed small and full-size drawing: the scene work went back to full size after %llu operations had gone small (%s)",
@@ -966,6 +970,7 @@ static void WorldPresent(Automatic& a) {
         a.checked_scope=scope;
         a.unsampled=0;
         a.planned_live=false;
+        a.relook_due=0;
         if(a.levels.Enter(requested,scope,a.check,a.rehearsal,a.epoch,&a.unavailable_until))
             na::eventlog::Emit("dx12_world_levels","level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
                 requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
@@ -1031,7 +1036,13 @@ static void WorldPresent(Automatic& a) {
     }
     bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
     if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
-    else if(!a.check.Looking()&&!a.check.Steady())can_check=na::referee_ledger::BeginWorld(a.check,true);
+    else if(!a.check.Looking()&&!a.check.Steady()){
+        if(a.relook_due&&a.presents<a.relook_due){can_check=false;na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);} // the Fold shows until the delayed look is due
+        else{
+            if(a.relook_due){a.last_relook=a.presents;a.relook_due=0;}
+            can_check=na::referee_ledger::BeginWorld(a.check,true);
+        }
+    }
     if(a.check.Looking()) a.check.Drawn(Check::Frame::Reference,0,false);
     a.sample_candidate.reset();
     if (can_check && !changed && a.check.PrivateCandidate() && a.current && a.current->private_comparison &&

@@ -584,6 +584,7 @@ struct WorldRouteState { // under g_mu
     bool frame_small = false, frame_reference = false, frame_inputs = false, live = false;
     bool unqualified_small = false;
     uint64_t last_relook = 0;  // frame of the last look started because a new reader was met while live
+    uint64_t relook_due = 0;   // a new reader met too soon after that look: the Fold shows and the look waits until this frame
     bool planned_live = false; // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
@@ -4147,12 +4148,17 @@ void ScanWorldInputs(ID3D11DeviceContext* c, Ctx* x, const Ctx::WorldJob& job)
     }
 }
 
+// Null when the picture has no small twin to draw into. `preparing` (when given) is set when that is only for now:
+// the twin is still being made on the background thread (asked for by this call or an earlier one).
 Ctx::WorldJob::Attachment* FindWorldAttachment(Ctx::WorldJob& job, ID3D11RenderTargetView* view,
-                                                Id resource, UINT slot, bool main_color)
+                                                Id resource, UINT slot, bool main_color, bool* preparing = nullptr)
 {
     for (const auto& candidate : job.attachments)
-        if (candidate->native.Get() == view)
-            return candidate->prepared.load(std::memory_order_acquire) && candidate->ready ? candidate.get() : nullptr;
+        if (candidate->native.Get() == view) {
+            const bool prepared = candidate->prepared.load(std::memory_order_acquire);
+            if (!prepared && preparing) *preparing = true;
+            return prepared && candidate->ready ? candidate.get() : nullptr;
+        }
     // The game may stream material targets. Bound the private textures kept per scene/level.
     constexpr size_t kMaxAttachments = 2 * D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
     if (job.attachments.size() >= kMaxAttachments) {
@@ -4184,6 +4190,7 @@ Ctx::WorldJob::Attachment* FindWorldAttachment(Ctx::WorldJob& job, ID3D11RenderT
         candidate->prepared.store(true, std::memory_order_release);
     })) return nullptr;
     job.attachments.push_back(std::move(candidate));
+    if (preparing) *preparing = true;
     return nullptr;
 }
 
@@ -4301,7 +4308,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         c->OMGetRenderTargets(slots, high, &depth_view);
         for (UINT i = 0; i < slots; ++i) refs[i].Attach(high[i]);
 
-        bool attachments_ready = true;
+        bool attachments_ready = true, attachments_preparing = false;
         // VARIANT: world/raster-multiple-targets
         for (UINT i = 0; i < slots; ++i) {
             if (!high[i]) continue;
@@ -4316,7 +4323,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
                 color_written = true;
             } else {
                 if (!resource || resource == g_backbuffer) return held(WorldHold::SeveralTargets);
-                auto* target = FindWorldAttachment(job, high[i], resource, i, first_color);
+                auto* target = FindWorldAttachment(job, high[i], resource, i, first_color, &attachments_preparing);
                 if (!target) {
                     attachments_ready = false;
                     continue;
@@ -4325,7 +4332,9 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
                 auxiliary[auxiliary_count++] = target;
             }
         }
-        if (!attachments_ready) return held(WorldHold::SeveralTargets);
+        // A twin still being made is a wait, not a picture that cannot go small: Preparing holds the frame as a
+        // whole and is not counted as mixing (world/all-or-nothing), so a new set of pictures does not end the level.
+        if (!attachments_ready) return held(attachments_preparing ? WorldHold::Preparing : WorldHold::SeveralTargets);
         if (auxiliary_count && !job.visible_active) {
             const bool failed = job.visible_prepared.load(std::memory_order_acquire) && !job.visible_ready;
             return held(failed ? WorldHold::SeveralTargets : WorldHold::Preparing);
@@ -4656,7 +4665,7 @@ void WorldRouteFrame(uint64_t ended)
     // Another level, another world or another proven reader: counted and looked at afresh. What the level
     // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
     // levels and back does not try a world that just failed again at once.
-    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = r.planned_live = false; st.level = asked; }
+    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = r.planned_live = false; r.relook_due = 0; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
         // The prepared resources can arrive a frame or more after the requested level changed.
         // They start their own qualification; a retired layout's cooldown cannot delay it.
@@ -4738,15 +4747,21 @@ void WorldRouteFrame(uint64_t ended)
     if (job && r.planned_live && job->level == asked) {
         const char* code = nullptr;
         char text[240];
-        // A new reader is looked at when the last such look is long enough ago (two comparison frames on screen at
-        // most once a minute, where before it was every time); met sooner, the level ends for this run only.
+        // A new reader is looked at (two comparison frames on screen) at most once a minute, where before it was every
+        // time. One met sooner is not drawn small unjudged: the level shows the Fold until the minute is up, then one
+        // look takes in everything new since. The level is not ended for it.
         const bool relook = owner->world_inputs_new && (!r.last_relook || ended - r.last_relook >= referee::kWorldRelookGapFrames);
         bool remember = true;
         if (owner->world_inputs_new && !relook) {
-            code = "new-input";
-            remember = false;
-            std::snprintf(text, sizeof text, "a draw that reads a full-size picture of the frame was met for the first time less than a minute after the last such look: "
-                          "another look so soon would put full-size comparison frames on screen again (this run only, not kept for the game)");
+            r.relook_due = r.last_relook + referee::kWorldRelookGapFrames;
+            na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-later wait_frames=%llu why=\"another draw that reads a full-size picture was met less than a minute after the last such look: "
+                               "the shaders method shows until then, and one look takes in everything new\"",
+                               (unsigned long long)ended, (unsigned long long)(r.relook_due - ended));
+            r.check.Requalify();
+            referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+            referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
+            r.ledger_usable = r.ledger_looking = false;
+            owner->world_inputs_new = false;
         } else if (mixed) {
             code = "mixed";
             char detail[200];
@@ -4796,7 +4811,13 @@ void WorldRouteFrame(uint64_t ended)
         // frames are full-size frames on screen between small ones. A shader that reads a full-size picture met
         // for the first time ends the live route above; a picture let through by the coarse comparison (the view
         // was moving) stays as judged, where before it was looked at again every 600 frames.
-        if (!r.check.Steady() && !r.check.Looking()) r.live = referee_ledger::BeginWorld(r.check, false);
+        if (!r.check.Steady() && !r.check.Looking()) {
+            if (r.relook_due && ended < r.relook_due) r.live = false; // the Fold shows until the delayed look is due
+            else {
+                if (r.relook_due) { r.last_relook = ended; r.relook_due = 0; }
+                r.live = referee_ledger::BeginWorld(r.check, false);
+            }
+        }
         else if (r.check.Steady() && owner->world_inputs_new) {
             // A newly seen reader changes the recipe's scope: looked at once (the gap is checked above).
             r.last_relook = ended;
