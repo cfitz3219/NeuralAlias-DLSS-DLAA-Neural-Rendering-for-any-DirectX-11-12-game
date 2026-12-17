@@ -5771,12 +5771,19 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         if (!reconstruct && no_view_streak >= 30) reconstruct = true;
         if (reconstruct && view_streak >= 30) reconstruct = false;
         const bool object_flow = na::j2::flow::Enabled();
-        if(measured || ((object_flow || reconstruct) && !windowed && !(saved && saved->at_present) && (inl || !flow_ticket || !flow_ticket->valid))){
+        // A confirmed camera and a whole-picture NVIDIA grid belong in the
+        // same fit. Prime the shared history on the first ticket as well.
+        // Keep direct fusion for unconfirmed samples and incompatible grids.
+        const bool camera_grid = !measured && object_flow && flow_ticket && flow_ticket->valid &&
+            viewport_sample_known && in.fit_basis && !nvidia_fold.On() &&
+            (levels_nvidia || !material_rate);
+        if (measured || ((object_flow || reconstruct) && !windowed && !(saved && saved->at_present) &&
+                         (inl || !flow_ticket || !flow_ticket->valid || camera_grid))) {
             // Both suppliers pair this picture with the last DELIVERED frame's: that is the frame
             // DLSS's history holds, so the motion and the history always span the same step.
             na::j2::compute_flow::Frame frame;frame.frame=g.frame;frame.previous=g.submitted_frame;
             frame.generation=g.router.Current().history_generation;frame.slot=g.slot;
-            frame.reset=hist_reset;frame.hdr=is_float_color(cf);
+            frame.reset=hist_reset || (camera_grid && !flow_ticket->pair);frame.hdr=is_float_color(cf);
             frame.jitter[0]=in.jitter_current_px[0];frame.jitter[1]=in.jitter_current_px[1];
             frame.raster_jitter[0]=frame.jitter[0];frame.raster_jitter[1]=frame.jitter[1];frame.raster_sample=true;
             {   // A folded frame (core/fold_shading.hpp): the picture is in blocks, and the offline trials

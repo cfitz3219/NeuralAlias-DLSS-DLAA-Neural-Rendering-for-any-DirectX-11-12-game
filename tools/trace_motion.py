@@ -3,6 +3,9 @@
 Run with Python 3 and pass the status log and capture directory. Optional
 --runtime checks the runtime file against the fingerprint recorded at startup.
 Only *-meta.json and the log are read unless a runtime path is provided.
+The startup fingerprint and settings must agree with the recording. Older
+logs without repeat settings can still verify their original fields.
+accepted=-1 means there is no residual acceptance count on that path.
 The JSON report goes to stdout. Missing or conflicting evidence returns 1.
 
 For controlled comparisons, the game-specific [diagnostics] motion_checks
@@ -56,7 +59,7 @@ def index_log(path):
                 continue
             key = (fields.get("session"), fields.get("pid"))
             if match[1] == "motion_runtime":
-                runtimes[key].add(fields.get("binary", "unknown"))
+                runtimes[key].add((fields.get("binary"), fields.get("checks"), fields.get("repeat")))
             else:
                 events[key + (fields.get("id"),)].append((build, fields))
     return events, runtimes
@@ -76,10 +79,12 @@ def trace(meta, events, runtimes, expected_binary=None):
         return dict(row, result="ambiguous log" if records else "missing log event")
     build, event = records[0]
     ids = runtimes.get(run, set())
-    binary = next(iter(ids)) if len(ids) == 1 else None
+    binary, checks, repeat = next(iter(ids)) if len(ids) == 1 else (None, None, None)
     row.update(build_label=build, runtime=binary)
-    if len(ids) > 1 or (expected_binary and expected_binary != binary):
+    if not re.fullmatch(r"binary-[0-9a-fA-F]{16}", binary or "") or (expected_binary and expected_binary != binary):
         return dict(row, result="runtime mismatch or unavailable")
+    if checks != str(c["checks"]) or (repeat is not None and repeat not in ("0", "1")):
+        return dict(row, result="runtime settings mismatch")
     expected = {k: str(c[k]) for k in ("source", "checks", "active")}
     expected.update(api="dx%s" % c["api"], pair="%s/%s" % (c["previous"], c["frame"]),
                     block="%sx%s" % tuple(c["block"]))
@@ -90,7 +95,13 @@ def trace(meta, events, runtimes, expected_binary=None):
     if any(k not in event for k in keys):
         return dict(row, result="incomplete decision")
     row["decision"] = {k: event[k] for k in keys}
-    for k in ("repeat_run", "repeat_changed"):
+    if repeat is not None:
+        ran, changed = event.get("repeat_run"), event.get("repeat_changed")
+        if ran not in ("0", "1") or not re.fullmatch(r"-1|[0-9]+", changed or ""):
+            return dict(row, result="incomplete repeat decision")
+        if (repeat == "0" and ran != "0") or (ran == "0" and changed != "-1"):
+            return dict(row, result="inconsistent repeat decision")
+    for k in ("repeat_run", "repeat_changed", "engine_block", "fractions"):
         if k in event:
             row["decision"][k] = event[k]
     return dict(row, result="matched")

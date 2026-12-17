@@ -91,6 +91,7 @@ struct Slot {
     uint64_t previous=0,record_id=0;
     uint32_t requested=0,active=0;
     bool repeat_recorded=false, repeat_trace=false;
+    unsigned engine_block=0, fractions=0;
     uint8_t depth_encoding=0,block_x=1,block_y=1;
     float raster_dx=0,raster_dy=0;
     na::referee::ShadowCamera camera; // Frame::camera of this recording
@@ -453,15 +454,15 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         if(!settings::Get().motion_trace.load(std::memory_order_relaxed) && !na::diag::MotionTraceRequested(s.record_id))return;
         na::eventlog::Emit("motion_origin",
             "v=1 session=%llu pid=%lu id=%llu api=%s source=%llu pair=%llu/%llu size=%ux%u block=%ux%u path=%s checks=%u active=%u depth=%u delta=%.5f,%.5f "
-            "fit=%s camera_votes=%u fit_votes=%u regions=%u far=%u edge_reject=%u edge_restore=%u accepted=%u repeat_run=%u repeat_changed=%d",
+            "fit=%s camera_votes=%u fit_votes=%u regions=%u far=%u edge_reject=%u edge_restore=%u accepted=%d repeat_run=%u repeat_changed=%d engine_block=%u fractions=%u",
             na::diag::MotionSession(),GetCurrentProcessId(),(unsigned long long)s.record_id,
             s.camera_lane==CameraLane::Dx11?"dx11":s.camera_lane==CameraLane::Dx12?"dx12":"offline",
             (unsigned long long)s.camera_source,(unsigned long long)s.previous,(unsigned long long)s.frame,
             c.w,c.h,unsigned(s.block_x),unsigned(s.block_y),s.total?"total":s.fit_only?"camera":"residual",
             s.requested,s.active,unsigned(s.depth_encoding),s.raster_dx,s.raster_dy,
             !fit_read?"none":r.depth_veto?"depth_veto":r.depth_local_only?"depth_local":r.accepted?"accepted":"rejected",
-            r.depth_camera,r.depth_fit,r.depth_regions,v?v[7]:0,v?v[10]:0,v?v[11]:0,v?v[0]:0,
-            unsigned(s.repeat_recorded),repeat_changed);
+            r.depth_camera,r.depth_fit,r.depth_regions,v?v[7]:0,v?v[10]:0,v?v[11]:0,v?int(v[0]):-1,
+            unsigned(s.repeat_recorded),repeat_changed,s.engine_block,s.fractions);
     };
     na::camera_trust::PairFacts facts;facts.camera=s.camera;facts.width=c.w;facts.height=c.h;
     if(s.screen){void* p=nullptr;D3D12_RANGE range{112,272}; // the screen fit of this pair (flow_shaders.hpp FIT_HEAD: the fit buffer's first words), far group then near group
@@ -586,6 +587,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.requested=settings::Get().motion_checks.load(std::memory_order_relaxed);
     slot.repeat_recorded=slot.repeat_trace=false;
+    slot.engine_block=f.engine_grid ? f.engine_block : 0;
+    slot.fractions=0;
     slot.active=0;slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
     slot.depth_encoding=0;slot.raster_dx=slot.raster_dy=0;
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
@@ -717,11 +720,10 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     // Only a camera fit consumes these offsets. Leave the measured-only and
     // object-only paths on their original grid, including when fitting is unavailable.
     const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
-    const bool fine_pair = engine_cand && can_fit && !t.cut_reset && f.frame == prev.frame + 1 &&
-        f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial &&
-        f.block_x == prev.block_x && f.block_y == prev.block_y &&
-        f.picture_scale_x == prev.picture_scale_x && f.picture_scale_y == prev.picture_scale_y;
+    const bool fine_pair = engine_cand && can_fit && same_picture_space &&
+        f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial;
     const unsigned fractions = fine_pair ? settings::Get().motion_fraction.load(std::memory_order_relaxed) : 0u;
+    slot.fractions=fractions;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f;
