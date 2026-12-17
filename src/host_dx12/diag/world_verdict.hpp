@@ -23,7 +23,7 @@ inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
     const auto remembered = memory::RememberedWorldVerdict(dx12, level);
     if (!remembered.known) return;
     char why[200];
-    if (remembered.small) {
+    if (remembered.kept_small) {
         std::snprintf(why, sizeof why, "an earlier launch of this game kept the world drawn small at this level: the Referee still looks before the first small frame, no timing trial");
         v.Decide(level, WorldVerdict::Small, "", why, true);
         eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=small remembered=1 why=\"%s\"", level, why);

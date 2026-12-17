@@ -78,11 +78,11 @@ inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
 // cells and the small picture is wrong, however little the mean brightness moved.
 constexpr int kWorldBlackCell = 8, kWorldLitCell = 40;
 constexpr float kWorldBlackAllowed = 0.005f;
-inline float BlackPatches(const WorldGrid& ref0, const WorldGrid& ref1, const WorldGrid& small)
+inline float BlackPatches(const WorldGrid& ref0, const WorldGrid& ref1, const WorldGrid& candidate)
 {
     uint32_t black = 0;
     for (uint32_t i = 0; i < kWorldCells; ++i)
-        if (int(small[i]) <= kWorldBlackCell && int(ref0[i]) >= kWorldLitCell && int(ref1[i]) >= kWorldLitCell) ++black;
+        if (int(candidate[i]) <= kWorldBlackCell && int(ref0[i]) >= kWorldLitCell && int(ref1[i]) >= kWorldLitCell) ++black;
     return float(black) / float(kWorldCells);
 }
 

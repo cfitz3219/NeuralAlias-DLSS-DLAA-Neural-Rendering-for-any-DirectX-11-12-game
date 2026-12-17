@@ -344,7 +344,7 @@ inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
 // (mixed, slower, new-input). Read at the next launch: a remembered fold sends the level straight to the
 // shaders method (no rehearsal, no comparison frames); a remembered small skips the timing trial. The newest
 // verdict replaces the one before it. Delete the game's referee-memory file to have the level tried again.
-struct RememberedWorld { bool known = false, small = false; std::string code; };
+struct RememberedWorld { bool known = false, kept_small = false; std::string code; }; // ("small" is a macro in the Windows headers)
 inline std::string WorldVerdictPrefix(uint32_t level)
 {
     char prefix[32];
@@ -358,19 +358,19 @@ inline RememberedWorld RememberedWorldVerdict(bool dx12, uint32_t level)
     RememberedWorld r;
     if (!store.enabled) return r;
     const auto value = store.startup.ChoiceValue(dx12, WorldVerdictPrefix(level));
-    if (value == "small") { r.known = r.small = true; }
+    if (value == "small") { r.known = r.kept_small = true; }
     else if (value.compare(0, 4, "fold") == 0) {
         r.known = true;
         r.code = value.size() > 5 ? value.substr(5) : "unknown";
     }
     return r;
 }
-inline void NoteWorldVerdict(bool dx12, uint32_t level, bool small, const char* code)
+inline void NoteWorldVerdict(bool dx12, uint32_t level, bool kept_small, const char* code)
 {
     auto& store = State();
     std::lock_guard<std::mutex> lock(store.m);
     if (!store.enabled) return;
-    const std::string value = small ? std::string("small") : std::string("fold.") + (code && code[0] ? code : "unknown");
+    const std::string value = kept_small ? std::string("small") : std::string("fold.") + (code && code[0] ? code : "unknown");
     if (!store.record.SetChoiceValue(dx12, WorldVerdictPrefix(level), value)) return;
     store.dirty = true;
     store.save_failed = false;
