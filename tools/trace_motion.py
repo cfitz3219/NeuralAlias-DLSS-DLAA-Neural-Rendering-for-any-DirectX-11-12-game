@@ -82,6 +82,12 @@ def trace(meta, events, runtimes, expected_binary=None):
         return dict(row, result="runtime mismatch or unavailable")
     if checks != str(c["checks"]) or (repeat is not None and repeat not in ("0", "1")):
         return dict(row, result="runtime settings mismatch")
+    # A check can only run when it was requested. No build wrote repeat
+    # results without also declaring the repeat setting at startup.
+    if int(c["active"]) & ~int(c["checks"]):
+        return dict(row, result="active checks exceed the requested checks")
+    if repeat is None and ("repeat_run" in event or "repeat_changed" in event):
+        return dict(row, result="runtime settings mismatch")
     expected = {k: str(c[k]) for k in ("source", "checks", "active")}
     expected.update(api="dx%s" % c["api"], pair="%s/%s" % (c["previous"], c["frame"]),
                     block="%sx%s" % tuple(c["block"]))
@@ -116,7 +122,7 @@ def main():
     for meta in sorted(args.capture.glob("*-meta.json")):
         try:
             rows.append(trace(meta, events, runtimes, binary))
-        except (OSError, TypeError, KeyError, ValueError):
+        except (OSError, TypeError, KeyError, ValueError, AttributeError):
             rows.append({"capture": meta.name, "result": "incomplete metadata"})
     print(json.dumps({"supplied_runtime_sha256": sha, "frames": rows}, indent=2))
     return 0 if rows and all(r["result"] == "matched" for r in rows) else 1
