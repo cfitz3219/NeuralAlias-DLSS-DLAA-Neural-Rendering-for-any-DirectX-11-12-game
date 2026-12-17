@@ -18,6 +18,9 @@ public:
     bool Ready(ID3D12CommandQueue* consumer) const;
     bool Retired() const;
     bool Completed() const; // GPU finished its latest submission; Reset is not required
+    // How many times this recording has been handed to a queue so far (0: never, or it has retired).
+    // More than one: the game runs the same recorded list again without recording it anew.
+    uint32_t Submissions() const;
     bool SameRecording(const RecordingLease& other) const;
     // Comparable only on this queue. Zero means not submitted/forwarding/failed
     // or a different queue. Survives retirement of the resource-owning record.

@@ -240,7 +240,7 @@ struct PresentReceipt {
     bool EligibleForDlaa() const { return submitted || (scene && !evaluation_paused); }
 };
 void SetComparisonRecording(bool enabled);
-bool ObservePresent(void* swapchain, PresentReceipt* receipt = nullptr);
+bool ObservePresent(void* swapchain, PresentReceipt* receipt = nullptr, uint64_t generation = 0);
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted);
 void BeforeResize(void* swapchain);
 void AfterResize(void* swapchain, long result);

@@ -15,7 +15,50 @@ namespace na::dxbc {
 struct PixelInputs {
     uint64_t slots[2] = {}; // bit n: texture slot n is read
     bool position = false;  // x or y of the pixel position is read
+    // How each texture slot is read: fetched at a whole pixel (Load), or through a sampler. A program that only
+    // fetches gets, under block shading, exactly the block's last pixel; a sampled read lands between pixels.
+    uint64_t fetched[2] = {}, sampled[2] = {};
+    bool discards = false;  // it can throw its pixel away
 };
+
+namespace detail {
+// One operand of an instruction starting at word `w` (before `end`): how many words it takes (0: not understood),
+// its kind, and its first index when that is a plain number.
+template <class Word>
+inline size_t Operand(const Word& word, size_t w, size_t end, uint32_t& kind, uint32_t& index, bool& has_index, int depth = 0)
+{
+    if (w >= end || depth > 3) return 0;
+    const uint32_t t = word(w);
+    size_t n = 1;
+    for (uint32_t more = t; (more & 0x80000000u) && w + n < end; ++n) more = word(w + n);
+    kind = (t >> 12) & 0xffu;
+    has_index = false;
+    const uint32_t comps = t & 3u, values = comps == 1 ? 1u : comps == 2 ? 4u : 0u;
+    if (kind == 4) return n + values;      // numbers written into the program
+    if (kind == 5) return n + values * 2;  // the same, double width
+    const uint32_t dims = (t >> 20) & 3u;
+    for (uint32_t d = 0; d < dims; ++d) {
+        const uint32_t how = (t >> (22 + 3 * d)) & 7u;
+        if (how == 0) {
+            if (w + n >= end) return 0;
+            if (d == 0) { index = word(w + n); has_index = true; }
+            n += 1;
+        } else if (how == 1) {
+            n += 2;
+        } else if (how == 2 || how == 3) {
+            if (how == 3) n += 1;
+            uint32_t k = 0, i = 0;
+            bool h = false;
+            const size_t inner = Operand(word, w + n, end, k, i, h, depth + 1);
+            if (!inner) return 0;
+            n += inner;
+        } else {
+            return 0;
+        }
+    }
+    return n <= end - w ? n : 0;
+}
+} // namespace detail
 
 // False: not a compiled shader this reader understands (nothing is known about it).
 inline bool ReadPixelInputs(const void* code, size_t size, PixelInputs& out)
@@ -56,6 +99,25 @@ inline bool ReadPixelInputs(const void* code, size_t size, PixelInputs& out)
                     len = word(w + 1);
                 }
                 if (!len || len > words - w) break;
+                if (op == 13) out.discards = true;
+                // A read of a texture: fetched at a whole pixel (45, 46) or through a sampler (69-74, 109).
+                if (op == 45 || op == 46 || (op >= 69 && op <= 74) || op == 109) {
+                    const size_t end = w + len;
+                    size_t o = w + 1;
+                    for (uint32_t more = t; (more & 0x80000000u) && o < end; ++o) more = word(o);
+                    while (o < end) {
+                        uint32_t kind = 0, index = 0;
+                        bool has_index = false;
+                        const size_t took = detail::Operand(word, o, end, kind, index, has_index);
+                        if (!took) break;
+                        if (kind == 7) { // the texture
+                            if (has_index && index < 128)
+                                (op <= 46 ? out.fetched : out.sampled)[index >> 6] |= uint64_t{1} << (index & 63);
+                            break;
+                        }
+                        o += took;
+                    }
+                }
                 if (op == 88) { // a texture is declared: the operand names its slot
                     const size_t end = w + len;
                     size_t o = w + 1;

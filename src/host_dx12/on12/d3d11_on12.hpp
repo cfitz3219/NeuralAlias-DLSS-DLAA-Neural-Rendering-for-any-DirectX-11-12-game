@@ -14,6 +14,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include <dxgi1_2.h>
 
@@ -95,7 +96,9 @@ bool Automatic();
 GraphicsApi SwapchainApi(IDXGISwapChain* chain);
 // Fixed DX11 install: the game made this chain on its own D3D12 queue (a game with a DX11/DX12 choice).
 bool GameChainOnD3D12(IDXGISwapChain* chain);
-void AttachNativePresentation(IDXGISwapChain* chain);
+// False excludes a secondary chain from the game's temporal frame sequence.
+// A nonzero generation identifies the selected DX11 chain, including address reuse.
+bool AttachNativePresentation(IDXGISwapChain* chain, uint64_t* generation = nullptr);
 bool AcceptPresentation(GraphicsApi api);
 
 // Factory CreateSwapChain / CreateSwapChainForHwnd: when `device` is one of

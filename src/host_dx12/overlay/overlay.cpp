@@ -2162,6 +2162,7 @@ struct State {
     bool buffers_ready = false;
     bool was_open = false;
     LARGE_INTEGER last_present{};
+    uint64_t native_generation = 0;
     LARGE_INTEGER qpc_freq{};
     void* dummy_swapchain_identity = nullptr;
 };
@@ -2187,13 +2188,13 @@ UINT64 menu_completed_prefix() {
 // Diagnostic polling must never wait on the render thread or on the GPU.
 void write_menu_progress(HANDLE log)
 {
-    const auto cf=na::j2::compute_flow::GetStats();char cfline[950];DWORD cfw=0;
-    const int cfn=snprintf(cfline,sizeof cfline,"j2compute engine=amd recorded=%llu submitted=%llu pairs=%llu busy=%llu accepted=%llu total=%llu ms=%.3f reason=\"%s\" attempts=%llu paired_submissions=%llu unavailable=%llu history_only=%llu last_frame=%llu submit_age_ms=%llu sample_frame=%llu sample_age_ms=%llu samples=%llu excluded{invalid=%llu small=%llu cost=%llu offscreen=%llu image=%llu flicker=%llu} pool{recordings=%u images=%u busy_peak=%u} flow_loosen=%u sum{pairs=%llu accepted=%llu invalid=%llu small=%llu cost=%llu offscreen=%llu image=%llu flicker=%llu}\r\n",
+    const auto cf=na::j2::compute_flow::GetStats();char cfline[1040];DWORD cfw=0;
+    const int cfn=snprintf(cfline,sizeof cfline,"j2compute engine=amd recorded=%llu submitted=%llu pairs=%llu busy=%llu accepted=%llu total=%llu ms=%.3f reason=\"%s\" attempts=%llu paired_submissions=%llu unavailable=%llu history_only=%llu last_frame=%llu submit_age_ms=%llu sample_frame=%llu sample_age_ms=%llu samples=%llu excluded{invalid=%llu small=%llu cost=%llu offscreen=%llu image=%llu flicker=%llu} pool{recordings=%u images=%u busy_peak=%u given_back=%u lists_run_again=%u late_commits=%u} flow_loosen=%u sum{pairs=%llu accepted=%llu invalid=%llu small=%llu cost=%llu offscreen=%llu image=%llu flicker=%llu}\r\n",
         static_cast<unsigned long long>(cf.recorded),static_cast<unsigned long long>(cf.submitted),static_cast<unsigned long long>(cf.pairs),
         static_cast<unsigned long long>(cf.busy),static_cast<unsigned long long>(cf.accepted),static_cast<unsigned long long>(cf.total),cf.ms,cf.reason,
         (unsigned long long)cf.attempts,(unsigned long long)cf.submitted_pairs,(unsigned long long)cf.unavailable,(unsigned long long)cf.waiting_history,
         (unsigned long long)cf.last_submitted_frame,(unsigned long long)cf.submit_age_ms,(unsigned long long)cf.sample_frame,(unsigned long long)cf.sample_age_ms,(unsigned long long)cf.samples,
-        (unsigned long long)cf.rejected_invalid,(unsigned long long)cf.rejected_small,(unsigned long long)cf.rejected_cost,(unsigned long long)cf.rejected_offscreen,(unsigned long long)cf.rejected_image,(unsigned long long)cf.rejected_flicker,cf.recording_slots,cf.image_slots,cf.images_busy_peak,cf.loosen,
+        (unsigned long long)cf.rejected_invalid,(unsigned long long)cf.rejected_small,(unsigned long long)cf.rejected_cost,(unsigned long long)cf.rejected_offscreen,(unsigned long long)cf.rejected_image,(unsigned long long)cf.rejected_flicker,cf.recording_slots,cf.image_slots,cf.images_busy_peak,cf.images_given_back,cf.lists_run_again,cf.late_commits,cf.loosen,
         (unsigned long long)cf.sum_pairs,(unsigned long long)cf.sum[0],(unsigned long long)cf.sum[1],(unsigned long long)cf.sum[2],(unsigned long long)cf.sum[3],
         (unsigned long long)cf.sum[4],(unsigned long long)cf.sum[5],(unsigned long long)cf.sum[6]);
     if(cfn>0)WriteFile(log,cfline,(std::min)(DWORD(cfn),DWORD(sizeof(cfline)-1)),&cfw,nullptr);
@@ -4014,7 +4015,7 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
 // passes in).
 bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D12CommandQueue>& retained_queue,
                      ID3D12CommandQueue* queue_hint = nullptr, bool* on12_owned = nullptr,
-                     na::on12::GraphicsApi api = na::on12::GraphicsApi::Dx12)
+                     na::on12::GraphicsApi api = na::on12::GraphicsApi::Dx12, uint64_t native_generation = 0)
 {
     if (g_stopping.load(std::memory_order_acquire)) return false;
     if (sc == g_state.dummy_swapchain_identity) return false;
@@ -4056,16 +4057,20 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
     queue=retained_queue.Get();
     if (!queue) return false; // next submitted frame supplies evidence; never guess
     if (!na::on12::AcceptPresentation(api)) return false;
+    if (native_generation && native_generation < g_state.native_generation) return false;
+    const bool new_owner = native_generation && native_generation != g_state.native_generation;
     g_last_present_queue.store(reinterpret_cast<uintptr_t>(queue), std::memory_order_relaxed);
-    if (g_state.swapchain && g_state.swapchain != sc) {
+    if (g_state.swapchain && (g_state.swapchain != sc || new_owner)) {
         // A31 robustness: a game that recreates its swap chain (HDR toggle,
         // display-mode change) presents from a NEW object. If the one we
         // attached to has been silent for 2 s, re-target: release our
         // per-chain objects and initialise lazily on the new chain.
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
-        if (!g_state.last_present.QuadPart || !g_state.qpc_freq.QuadPart ||
-            (now.QuadPart - g_state.last_present.QuadPart) < 2 * g_state.qpc_freq.QuadPart)
+        // A native owner already passed window selection. Do not make it
+        // wait a second time. Outstanding menu work still has to finish.
+        if (!new_owner && (!g_state.last_present.QuadPart || !g_state.qpc_freq.QuadPart ||
+            (now.QuadPart - g_state.last_present.QuadPart) < 2 * g_state.qpc_freq.QuadPart))
             return false;
         if (!menu_draws_complete())
             return false; // our last draw on the old chain is still in flight; try next present
@@ -4077,6 +4082,7 @@ bool present_prelude(IDXGISwapChain* sc, ID3D12CommandQueue*& queue,ComPtr<ID3D1
         g_state.last_present.QuadPart = 0;
         g_retargets.fetch_add(1, std::memory_order_relaxed);
     }
+    if (native_generation) g_state.native_generation = native_generation;
     if(!g_state.device){
         if(SUCCEEDED(swapchain_d3d12_device(sc,g_state.device))){
             na::gputime::SetDevice(g_state.device.Get());
@@ -4620,18 +4626,19 @@ struct Native11Present {
         if (!outer) return;
         t_native11_present = true;
         if (flags & DXGI_PRESENT_TEST) return;
-        na::on12::AttachNativePresentation(sc);
+        uint64_t generation = 0;
+        if (!na::on12::AttachNativePresentation(sc, &generation)) return;
         na::on12::NotePresentedChain(sc); // a chain made before we could take it over: the menu says why x2 cannot run
         na::native_d3d11::SyncCameraUse(); // [j2] camera, live: before this present closes the frame
         na::native11::SetScreenCheck(na::j2::Enabled() && !na::j2::Paused() &&
             na::settings::Get().referee_enabled.load(std::memory_order_relaxed),
             na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
-        observed = na::native11::ObservePresent(sc, &receipt);
+        observed = na::native11::ObservePresent(sc, &receipt, generation);
         if (!observed) return;
         std::lock_guard<std::mutex> lock(g_state.mutex);
         ComPtr<ID3D12CommandQueue> retained;
         ID3D12CommandQueue* queue = nullptr;
-        const bool ready = present_prelude(sc, queue, retained, nullptr, nullptr, na::on12::GraphicsApi::Dx11);
+        const bool ready = present_prelude(sc, queue, retained, nullptr, nullptr, na::on12::GraphicsApi::Dx11, generation);
         using na::native_d3d11::PresentPicture;
         // The Referee and evaluator need the game picture. The diagnostic
         // burst separately saves the composed frame, including our own menu.

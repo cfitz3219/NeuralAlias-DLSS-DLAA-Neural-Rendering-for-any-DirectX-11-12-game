@@ -183,28 +183,30 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
     float2 vmin = 1e9, vmax = -1e9;
     // Nearness is independent of whether the depth buffer uses forward or reversed Z.
     float tol = depth_tol * (abs(d - depth_clear) + 0.01);
-    // The absolute tolerance can exceed the entire distance to clear for
-    // distant geometry. Narrow it only when a donor on this layer exists
-    // and the next layer is separated by substantially more than the slope.
+    // Read each donor once. The nearest matching depth sets the local tolerance.
+    // Only split off a more distant layer from a foreground pixel. A newly
+    // exposed background pixel must not inherit the foreground's motion.
+    float4 depths;
+    bool4 valid;
+    [unroll] for (int j = 0; j < 4; ++j) {
+        depths[j] = cell_depth(cs[j], dim);
+        valid[j] = same_surface(d, depths[j], tol);
+    }
     bool separated = false;
     float relative = max(2e-6, 0.15 * abs(d - depth_clear));
+    float4 diff = abs(depths - d);
     [branch] if (separate_far && d_ok && relative < tol) {
-        float closest = tol, farthest = 0;
-        [unroll] for (int a = 0; a < 4; ++a) {
-            float cd = cell_depth(cs[a], dim);
-            if (bw[a] > 0 && same_surface(d, cd, tol)) {
-                closest = min(closest, abs(cd-d));
-                farthest = max(farthest, abs(cd-d));
-            }
-        }
+        bool4 usable = valid && (float4(bw[0], bw[1], bw[2], bw[3]) > 0);
+        float4 gaps = usable ? diff : tol;
+        float closest = min(min(gaps.x,gaps.y),min(gaps.z,gaps.w));
         float limit = max(relative, 4.0 * closest);
-        separated = closest <= relative && farthest > limit;
-        if (separated) tol = limit;
+        separated = closest <= relative &&
+            any(usable && (abs(d - depth_clear) - abs(depths - depth_clear) > limit));
+        if (separated) valid = valid && (diff <= limit);
     }
     [unroll] for (int i = 0; i < 4; ++i) {
-        float cd = cell_depth(cs[i], dim);
         float2 v = cell(cs[i], dim);
-        bool same = same_surface(d, cd, tol);
+        bool same = valid[i];
         float w = same ? bw[i] : 0.0;
         acc += v * w; wsum += w;
         if (w > 0.0) { vmin = min(vmin, v); vmax = max(vmax, v); }

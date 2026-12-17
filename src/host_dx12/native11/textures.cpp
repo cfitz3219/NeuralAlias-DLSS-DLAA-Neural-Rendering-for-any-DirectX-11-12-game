@@ -397,6 +397,10 @@ const char* WriteDumped(const DumpJob& job, const std::wstring& dir, bool& dupli
     const std::wstring path = dir + L"\\" + std::wstring(name.begin(), name.end()) + L".dds";
     duplicate = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
     if (!duplicate) {
+        // An empty dump request must not leave an empty subdirectory that
+        // protects the entire recording from routine storage reclamation.
+        if (!CreateDirectoryW(dir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+            return "the texture directory could not be created";
         uint32_t head[37] = {};
         head[0] = 0x20534444; // "DDS "
         head[1] = 124;
@@ -440,7 +444,6 @@ const char* WriteDumped(const DumpJob& job, const std::wstring& dir, bool& dupli
 void DumpWorker(std::wstring dir, uint64_t noted, uint64_t over_budget)
 {
     Dump& d = D();
-    CreateDirectoryW(dir.c_str(), nullptr);
     uint64_t written = 0, duplicates = 0, failed = 0, file_bytes = 0;
     for (;;) {
         DumpJob job;

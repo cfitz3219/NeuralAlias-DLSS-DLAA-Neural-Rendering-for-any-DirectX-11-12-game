@@ -456,6 +456,12 @@ bool RecordingLease::Completed() const {
 bool RecordingLease::SameRecording(const RecordingLease& other) const {
     return retired_ && retired_==other.retired_;
 }
+uint32_t RecordingLease::Submissions() const {
+    auto record=record_.lock();
+    if(!record)return 0;
+    const auto value=static_cast<const Recording*>(record.get())->value.load(std::memory_order_acquire);
+    return value>0xffffffffull?0xffffffffu:static_cast<uint32_t>(value);
+}
 uint64_t RecordingLease::SubmissionOrder(ID3D12CommandQueue* consumer) const {
     if(!position_ || !Ready(consumer))return 0;
     const auto order=position_->order.load(std::memory_order_acquire);
@@ -709,6 +715,7 @@ bool RecordingLease::Ready(ID3D12CommandQueue*)const{return false;}
 bool RecordingLease::Retired()const{return false;}
 bool RecordingLease::Completed()const{return false;}
 bool RecordingLease::SameRecording(const RecordingLease&)const{return false;}
+uint32_t RecordingLease::Submissions()const{return 0;}
 uint64_t RecordingLease::SubmissionOrder(ID3D12CommandQueue*)const{return 0;}
 uint64_t RecordingLease::SingleSubmissionFrame()const{return 0;}
 void TraceGpuProgress(){}

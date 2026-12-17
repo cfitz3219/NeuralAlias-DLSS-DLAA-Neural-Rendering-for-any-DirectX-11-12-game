@@ -1072,9 +1072,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const bool folded_flow = folded_ready && s.folded_last_mode == sampled_mode && s.folded_last_frame != 0 &&
                              s.folded_last_frame == s.flow_frame && s.flow_frame + 1 == frame.frame;
     const bool folded_prime = folded_ready && !folded_flow;
-    // Both the flow input and final fold use the rate of the scene already drawn.
-    const uint32_t material_rate = !fsr && frame.frame > s.fold_rate_frame
-        ? g_fold_rate.load(std::memory_order_relaxed) : 0u;
     j2::compute_flow::Ticket flow_prime;
     {
         static int was_folded_flow = -1;
@@ -1152,7 +1149,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             const auto fold_pick = na::fold::Pick(sampled_mode);
             auto& fp = s.fold.PlanesFor(sampled_mode);
             s.fold.Dispatch(list, slot.color.Effects(), shared_depth, slot.motion.Get(), fp, fold_blk, fold_pick,
-                            (index % s.fold.Ring()) * 2 + 1, true, material_rate == na::fold::ShadingRateFor(sampled_mode));
+                            (index % s.fold.Ring()) * 2 + 1, true);
             D3D12_RESOURCE_BARRIER fb[4]{};
             fb[0].Type = fb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             fb[0].UAV.pResource = fp.color.Get(); fb[1].UAV.pResource = fp.depth.Get();
@@ -1598,10 +1595,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             na::eventlog::Emit("fold11", "sampled motion for %s not usable at frame %llu (screen shows %s): DLSS history restarted on this frame",
                                na::fold::Name(sampled_mode), static_cast<unsigned long long>(frame.frame), na::fold::Name(step.show));
         }
-        const bool align_material = step.show != Mode::Off && material_rate == na::fold::ShadingRateFor(step.show);
         if (step.show != Mode::Off) {
             dlss::EvalDesc fe{};
-            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok, align_material);
+            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok);
             eval = fe;
             fold_shown = step.show;
             ++(coarse ? s.fold_coarse_frames : s.fold_fine_frames);
@@ -1618,7 +1614,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                static_cast<unsigned long long>(s.fold.hand.switches), static_cast<unsigned long long>(s.fold.hand.refusals));
         if ((asked != Mode::Off || step.show != Mode::Off) && frame.frame % 600 == 0)
             na::eventlog::Emit("fold11", "asked=%s shown=%s warming=%s good=%u | frames dlaa=%llu quality=%llu performance=%llu warm=%llu warm_failed=%llu drawn_in_blocks=%llu drawn_per_pixel=%llu unable=%llu | "
-                               "coarse rate=%u draws=%llu sets=%llu restores=%llu before_lists=%llu failures=%llu frames=%llu | declared=%.4f,%.4f input=%ux%u material_alignment_eligible=%d",
+                               "coarse rate=%u draws=%llu sets=%llu restores=%llu before_lists=%llu failures=%llu frames=%llu | declared=%.4f,%.4f input=%ux%u",
                                na::fold::Name(asked), na::fold::Name(step.show), na::fold::Name(s.fold.hand.preparing), s.fold.hand.waited,
                                static_cast<unsigned long long>(s.fold_shown_frames[0]), static_cast<unsigned long long>(s.fold_shown_frames[1]),
                                static_cast<unsigned long long>(s.fold_shown_frames[2]), static_cast<unsigned long long>(s.fold_warm_frames),
@@ -1627,7 +1623,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                cs.rate, static_cast<unsigned long long>(cs.draws), static_cast<unsigned long long>(cs.sets),
                                static_cast<unsigned long long>(cs.restores), static_cast<unsigned long long>(cs.before_lists),
                                static_cast<unsigned long long>(cs.failures), static_cast<unsigned long long>(cs.frames),
-                               eval.jitter_x, eval.jitter_y, eval.render_w, eval.render_h, align_material);
+                               eval.jitter_x, eval.jitter_y, eval.render_w, eval.render_h);
         g_fold_status.asked.store(static_cast<uint32_t>(asked), std::memory_order_relaxed);
         g_fold_status.shown.store(static_cast<uint32_t>(step.show), std::memory_order_relaxed);
         g_fold_status.warming.store(static_cast<uint32_t>(s.fold.hand.preparing), std::memory_order_relaxed);

@@ -240,7 +240,7 @@ try {
 
     # Let the displayed level choose the model on a fresh install, on either API.
     # Keep the player's existing picture settings when updating.
-    $keep = @{ sharpness = '100'; preset = 'auto'; mip_bias = '-1.0'; flow_loosen = '50' }
+    $keep = @{ sharpness = '100'; preset = 'auto'; preset_v2 = ''; mip_bias = '-1.0'; flow_loosen = '50' }
     if (Test-Path -LiteralPath $Manifest) {
         $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         if (-not $old.restoredUtc) { Log 'An earlier install of this game is recorded: removing it first.'; Invoke-Rollback $Manifest $Evid; Step 0 }
@@ -345,6 +345,7 @@ mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
 preset=$($keep['preset'])
+preset_v2=$($keep['preset_v2'])
 route=auto
 capture_frames=12
 capture_auto=0
@@ -385,6 +386,7 @@ mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
 preset=$($keep['preset'])
+preset_v2=$($keep['preset_v2'])
 route=auto
 capture_frames=12
 capture_auto=0

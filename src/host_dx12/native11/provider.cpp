@@ -46,6 +46,7 @@
 #include "core/referee_world_check.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/dxbc_inputs.hpp"
+#include "host_dx12/settings.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
@@ -457,6 +458,7 @@ struct Ctx {
     UINT vp_n = 0;
     bool vpj_applied = false;          // our offset copies are bound on this context now
     bool vpj_want = false;             // the draw being decided takes the scene's sample (VpjBeforeDraw)
+    uint64_t draw_vertices = 0;        // of the draw being decided (DrawEvent), for the screen-pass census
     uint32_t coarse_rate = 0;          // the shading rate we set on this context (0: one per pixel); never cleared by the
                                        // game's state calls (NVAPI keeps it), reset by FinishCommandList
     float vpj_border = 0.f;           // the border the moved viewports were widened by (0: none)
@@ -599,6 +601,7 @@ std::map<ID3D11CommandList*, ListRecord> g_lists;
 uint64_t g_list_order = 0;
 std::atomic<ID3D11Device*> g_device_raw{nullptr};
 IDXGISwapChain* g_swap = nullptr; // identity only
+uint64_t g_swap_generation = 0; // the same address may be reused after destruction
 Id g_backbuffer = 0;              // identity only, never pins a swap-chain buffer
 uint64_t g_region_started = 0;    // largest allowed search window for a provisional colour/depth pair
 std::atomic<Id> g_sel_color{0};    // readable from any thread
@@ -3118,10 +3121,203 @@ void PainterFinish(ID3D11DeviceContext* c)
     p.lines.Reset();
 }
 
+struct PsFacts { uint64_t slots[2] = {}, fetched[2] = {}, sampled[2] = {}; uint8_t known = 0, position = 0, discards = 0; };
+const GUID kPsFactsGuid = {0x6b0a61d4, 0x3f0e, 0x4c7f, {0x9a, 0x51, 0x2e, 0x7c, 0x10, 0x6d, 0x88, 0x31}};
+
+// ---- Census of the game's full-screen passes (log only; changes nothing the game draws) -----------------
+// VARIANT: diag/screen-pass-census
+// Question it answers, for any game: before the scene is handed over, how many milliseconds of the graphics card
+// go to full-screen passes (lighting, fog, shadowing: two triangles or fewer), and how does each read the scene's
+// pictures? A pass that only FETCHES them at its own pixel gets, shaded in blocks, exactly the kept pixel
+// (card test 2026-12-16: bit-identical on DX11 and DX12); one that reads them through a sampler lands a pixel
+// off. The log line sizes what shading those passes in blocks could save before any of it is built.
+// One frame about every 30 s is timed, with a pair of timestamps around each such draw on the game's own
+// context; results are read a few frames later without waiting.
+struct PassCensus {
+    enum : uint8_t { Idle, Active, Waiting };
+    static constexpr unsigned kMax = 96;
+    enum : uint8_t { ReadsUnknown, ReadsFetched, ReadsSampled, ReadsNone };
+    struct Rec { uint8_t reads, depth_tested, scene_colour, in_blocks, discards, vertices; float area; };
+    std::atomic<bool> want_start{false}, want_close{false};
+    std::atomic<uint8_t> state{Idle};
+    std::atomic<uint32_t> seq{0};
+    unsigned n = 0, polls = 0, runs = 0;
+    uint32_t polled_seq = 0, level = 0;
+    uint64_t next_tick = 0, skipped = 0, frame = 0;
+    ComPtr<ID3D11Query> disjoint, stamp[kMax * 2];
+    Rec rec[kMax];
+} g_census;
+constexpr unsigned kCensusRuns = 60;          // frames timed in one run of the game
+constexpr uint64_t kCensusFirstMs = 15000;    // the first one this long after the scene is first known
+constexpr uint64_t kCensusApartMs = 30000;
+
+void CensusFrame(bool sample_live)
+{
+    auto& s = g_census;
+    s.seq.fetch_add(1, std::memory_order_relaxed);
+    const uint8_t st = s.state.load(std::memory_order_relaxed);
+    if (st == PassCensus::Active) { s.want_close.store(true, std::memory_order_relaxed); return; }
+    if (st != PassCensus::Idle || !sample_live || s.runs >= kCensusRuns) return;
+    const uint64_t now = GetTickCount64();
+    if (!s.next_tick) { s.next_tick = now + kCensusFirstMs; return; }
+    if (now < s.next_tick) return;
+    s.next_tick = now + kCensusApartMs;
+    s.want_start.store(true, std::memory_order_relaxed);
+}
+uint8_t CensusReads(ID3D11DeviceContext* c, uint8_t& discards)
+{
+    discards = 0;
+    Inside in;
+    ComPtr<ID3D11PixelShader> shader;
+    c->PSGetShader(&shader, nullptr, nullptr);
+    if (!shader) return PassCensus::ReadsNone;
+    PsFacts facts;
+    UINT size = sizeof facts;
+    if (FAILED(shader->GetPrivateData(kPsFactsGuid, &size, &facts)) || size != sizeof facts || !facts.known) return PassCensus::ReadsUnknown;
+    discards = facts.discards;
+    const UINT scene_w = g_sel_depth_w.load(std::memory_order_relaxed), scene_h = g_sel_depth_h.load(std::memory_order_relaxed);
+    constexpr UINT kSlots = 64;
+    ID3D11ShaderResourceView* views[kSlots] = {};
+    c->PSGetShaderResources(0, kSlots, views);
+    bool fetched = false, sampled = false;
+    for (UINT i = 0; i < kSlots; ++i) {
+        if (!views[i]) continue;
+        ComPtr<ID3D11Resource> r;
+        views[i]->GetResource(&r);
+        views[i]->Release();
+        ComPtr<ID3D11Texture2D> t;
+        if (!r || FAILED(r.As(&t))) continue;
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        if (d.Width != scene_w || d.Height != scene_h) continue; // only the scene's own pictures decide
+        const uint64_t bit = uint64_t{1} << i;
+        if (facts.sampled[0] & bit) sampled = true;
+        if (facts.fetched[0] & bit) fetched = true;
+    }
+    return sampled ? PassCensus::ReadsSampled : fetched ? PassCensus::ReadsFetched : PassCensus::ReadsNone;
+}
+// Once per draw on the game's own context: starts, closes and reads a timed frame.
+void CensusTick(ID3D11DeviceContext* c, Ctx* x)
+{
+    auto& s = g_census;
+    if (x->deferred) return;
+    const uint8_t st = s.state.load(std::memory_order_relaxed);
+    if (st == PassCensus::Idle) {
+        if (!s.want_start.exchange(false, std::memory_order_relaxed)) return;
+        ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire);
+        if (!dev) return;
+        Inside in;
+        if (!s.disjoint) {
+            D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            if (FAILED(dev->CreateQuery(&d, &s.disjoint))) { s.runs = kCensusRuns; return; }
+            d.Query = D3D11_QUERY_TIMESTAMP;
+            for (auto& q : s.stamp) if (FAILED(dev->CreateQuery(&d, &q))) { s.disjoint.Reset(); s.runs = kCensusRuns; return; }
+        }
+        c->Begin(s.disjoint.Get());
+        s.n = 0; s.skipped = 0;
+        s.level = g_coarse.load(std::memory_order_relaxed);
+        s.frame = g_frame;
+        s.state.store(PassCensus::Active, std::memory_order_relaxed);
+        return;
+    }
+    if (st == PassCensus::Active) {
+        if (!s.want_close.exchange(false, std::memory_order_relaxed)) return;
+        Inside in;
+        c->End(s.disjoint.Get());
+        s.polls = 0;
+        s.state.store(PassCensus::Waiting, std::memory_order_relaxed);
+        return;
+    }
+    const uint32_t seq = s.seq.load(std::memory_order_relaxed);
+    if (seq == s.polled_seq) return; // once a frame
+    s.polled_seq = seq;
+    Inside in;
+    const auto give_up = [&](const char* why) {
+        na::eventlog::Emit("native11_screen_passes", "frame=%llu not measured: %s", static_cast<unsigned long long>(s.frame), why);
+        s.state.store(PassCensus::Idle, std::memory_order_relaxed);
+    };
+    if (++s.polls > 600) { give_up("the graphics card did not return the timestamps"); return; }
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+    if (c->GetData(s.disjoint.Get(), &dj, sizeof dj, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+    uint64_t t[PassCensus::kMax * 2] = {};
+    for (unsigned i = 0; i < s.n * 2; ++i)
+        if (c->GetData(s.stamp[i].Get(), &t[i], sizeof(uint64_t), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return;
+    ++s.runs;
+    if (dj.Disjoint || !dj.Frequency) { give_up("the card's clock was interrupted during the frame"); return; }
+    // Sums by how the pass reads the scene's pictures (targets of the scene's size), and the rest.
+    double all = 0, by_reads[4] = {}, smaller = 0, tested = 0, in_blocks = 0, discarding = 0;
+    unsigned count_reads[4] = {}, count_smaller = 0;
+    struct Top { double ms = 0; unsigned i = 0; } top[3];
+    for (unsigned i = 0; i < s.n; ++i) {
+        const auto& r = s.rec[i];
+        const double ms = t[2 * i + 1] > t[2 * i] ? double(t[2 * i + 1] - t[2 * i]) * 1000.0 / double(dj.Frequency) : 0.0;
+        all += ms;
+        if (r.area < 0.99f) { smaller += ms; ++count_smaller; }
+        else {
+            by_reads[r.reads & 3] += ms; ++count_reads[r.reads & 3];
+            if (r.depth_tested) tested += ms;
+            if (r.discards) discarding += ms;
+        }
+        if (r.in_blocks) in_blocks += ms;
+        Top cand{ms, i};
+        for (auto& k : top) if (cand.ms > k.ms) std::swap(cand, k);
+    }
+    char tops[420] = "";
+    int at = 0;
+    static const char* const kReads[4] = {"unknown_program", "fetched", "sampled", "no_scene_picture"};
+    for (const auto& k : top) {
+        if (k.ms <= 0 || at > int(sizeof tops) - 130) continue;
+        const auto& r = s.rec[k.i];
+        at += std::snprintf(tops + at, sizeof tops - size_t(at), "%s{ms=%.3f reads=%s target=%s size=%.0f%% depth_tested=%u discards=%u in_blocks=%u order=%u}",
+                            at ? " " : "", k.ms, kReads[r.reads & 3], r.scene_colour ? "scene_colour" : "side_picture", r.area * 100.f,
+                            unsigned(r.depth_tested), unsigned(r.discards), unsigned(r.in_blocks), k.i);
+    }
+    na::eventlog::Emit("native11_screen_passes",
+        "frame=%llu block_rate=%u passes=%u not_counted=%llu ms_all=%.3f scene_size{fetched=%.3f/%u sampled=%.3f/%u no_scene_picture=%.3f/%u unknown_program=%.3f/%u "
+        "of_which_depth_tested=%.3f of_which_discarding=%.3f} smaller_targets=%.3f/%u already_in_blocks=%.3f biggest %s "
+        "(why: fetched passes are exact when shaded in blocks, sampled ones land a pixel off; ms is what each kind costs per pixel now)",
+        static_cast<unsigned long long>(s.frame), s.level, s.n, static_cast<unsigned long long>(s.skipped), all,
+        by_reads[PassCensus::ReadsFetched], count_reads[PassCensus::ReadsFetched], by_reads[PassCensus::ReadsSampled], count_reads[PassCensus::ReadsSampled],
+        by_reads[PassCensus::ReadsNone], count_reads[PassCensus::ReadsNone], by_reads[PassCensus::ReadsUnknown], count_reads[PassCensus::ReadsUnknown],
+        tested, discarding, smaller, count_smaller, in_blocks, tops);
+    s.state.store(PassCensus::Idle, std::memory_order_relaxed);
+}
+// Around one game draw: -1, or the place of its pair of timestamps.
+int CensusBefore(ID3D11DeviceContext* c, Ctx* x)
+{
+    auto& s = g_census;
+    if (s.state.load(std::memory_order_relaxed) != PassCensus::Active || !x || x->deferred) return -1;
+    if (!g_vpj_sample.load(std::memory_order_relaxed)) return -1; // the scene has been handed over
+    if (!x->draw_vertices || x->draw_vertices > kFullScreenPassVertices || !x->rt0) return -1;
+    if (s.n >= PassCensus::kMax) { ++s.skipped; return -1; }
+    const uint32_t scene_w = g_sel_depth_w.load(std::memory_order_relaxed), scene_h = g_sel_depth_h.load(std::memory_order_relaxed);
+    if (!scene_w || !scene_h) return -1;
+    auto& r = s.rec[s.n];
+    r = {};
+    r.reads = CensusReads(c, r.discards);
+    const Id scene_depth = g_sel_depth.load(std::memory_order_relaxed), colour = g_sel_color.load(std::memory_order_relaxed);
+    r.depth_tested = scene_depth && x->depth == scene_depth && x->depth_test;
+    r.scene_colour = colour && x->rt0 == colour;
+    r.in_blocks = x->coarse_rate != 0;
+    r.vertices = static_cast<uint8_t>(x->draw_vertices);
+    r.area = float(double(x->target_width) * double(x->target_height) / (double(scene_w) * double(scene_h)));
+    Inside in;
+    c->End(s.stamp[s.n * 2].Get());
+    return static_cast<int>(s.n++);
+}
+void CensusAfter(ID3D11DeviceContext* c, int at)
+{
+    if (at < 0) return;
+    Inside in;
+    c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
+}
+
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
     Ctx* x = Get(c);
     if (!x) return nullptr;
+    x->draw_vertices = vertices;
+    CensusTick(c, x);
     TscScope timed_event(g_tsc_part_event);
     { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
     { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
@@ -4037,8 +4233,6 @@ const char* WorldHoldName(WorldHold why)
 
 // What a pixel shader reads, from its own reflection data when the game creates it: which texture slots it
 // really uses (a view left bound by an earlier pass is not a read), and whether it uses its pixel position.
-struct PsFacts { uint64_t slots[2] = {}; uint8_t known = 0, position = 0; };
-const GUID kPsFactsGuid = {0x6b0a61d4, 0x3f0e, 0x4c7f, {0x9a, 0x51, 0x2e, 0x7c, 0x10, 0x6d, 0x88, 0x31}};
 using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 CreatePixelShaderFn g_create_ps = nullptr;
 std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
@@ -4061,6 +4255,10 @@ HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* cod
     }
     if (!made) hr = g_create_ps(dev, code, size, linkage, out); // the game's own program, untouched
     if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
+    // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
+    // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
+    // made while it was off counts every bound view when it is switched on later (ScanWorldInputs).
+    if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) return hr;
     PsFacts facts;
     // The program itself is read first (it works on shaders whose description data was stripped); what the
     // description data says is added to it.
@@ -4069,6 +4267,9 @@ HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* cod
         facts.known = 1;
         facts.slots[0] = read.slots[0]; facts.slots[1] = read.slots[1];
         facts.position = read.position ? 1 : 0;
+        facts.fetched[0] = read.fetched[0]; facts.fetched[1] = read.fetched[1];
+        facts.sampled[0] = read.sampled[0]; facts.sampled[1] = read.sampled[1];
+        facts.discards = read.discards ? 1 : 0;
     }
     ComPtr<ID3D11ShaderReflection> reflection;
     D3D11_SHADER_DESC d{};
@@ -4868,7 +5069,9 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
         VpjBeforeDraw(c, state);
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
+    const int census = CensusBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
+    CensusAfter(c, census);
 
     if (state && !state->deferred && !state->open_checks.empty()) NoteCheckedDraw(state, drawn == WorldDraw::Small);
     if (drawn != WorldDraw::Small) {
@@ -5882,19 +6085,21 @@ void ObserveVisibleWorld(IDXGISwapChain* swap, ID3D11DeviceContext* c, const std
     ReadWorldProbe(c, job->visible_probe);
 }
 
-bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
+bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t generation = 0)
 {
     if (t_inside) return false;
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return false;
     std::lock_guard<std::mutex> l(g_mu);
-    if (swap != g_swap) {
+    if (generation && generation < g_swap_generation) return false;
+    if (swap != g_swap || (generation && generation != g_swap_generation)) {
         // A swap chain of the game's device (fullscreen toggles can recreate it) is adopted; one of
         // another device (a launcher window, a video, our own) is ignored.
         Inside in;
         ComPtr<ID3D11Device> d;
         if (FAILED(swap->GetDevice(IID_PPV_ARGS(&d))) || d.Get() != game) return false;
         g_swap = swap;
+        g_swap_generation = generation;
         g_screen.ResetPlacement();
         g_post_screen.ResetPlacement();
         g_placement.ClearPresentation();
@@ -6329,6 +6534,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
     }
     g_vpj_sample.store(sample, std::memory_order_release);
     PainterFrame(sample != 0);
+    CensusFrame(sample != 0);
     g_jitter_requested = false;
     const bool coarse = g_coarse.load(std::memory_order_relaxed) != 0;
     g_coarse_open.store(coarse, std::memory_order_relaxed); // the next frame's scene may be shaded in blocks
@@ -6680,9 +6886,9 @@ void RejectScreenProof(uint64_t proof)
         na::eventlog::Emit("native11_screen", "candidate=replaced_after_delivery proof=%llu",
                            static_cast<unsigned long long>(proof));
 }
-bool ObservePresent(void* swapchain, PresentReceipt* receipt)
+bool ObservePresent(void* swapchain, PresentReceipt* receipt, uint64_t generation)
 {
-    return OnPresent(static_cast<IDXGISwapChain*>(swapchain), receipt);
+    return OnPresent(static_cast<IDXGISwapChain*>(swapchain), receipt, generation);
 }
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted)
 {
