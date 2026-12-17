@@ -104,7 +104,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    target.nr_intensity.store(pct(L"intensity", 100));
+    target.nr_intensity.store(pct(L"intensity", 50));
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
     else if (!only_if_present) target.nr_style.store(0);

@@ -22,13 +22,21 @@ struct Look {
         return intensity | (uint64_t(style) << 8) | (uint64_t(paper_white) << 16);
     }
 
+    // One slider, two halves (measured on NVIDIA's 310.9 model, offline, on saved game pictures):
+    //   0..50   NVIDIA's own overall blend rises 0 -> 1 with every part at NVIDIA's default (50 = NVIDIA's default look).
+    //   50..100 the blend stays at 1 (the model ignores anything above 1: the picture at 2 is identical) and the fine
+    //           detail part (contact shadows, reflections, light through skin) rises 1 -> 2. The broad light-and-colour
+    //           part stays at 1: raising it only shifts the shade of the whole picture further.
+    // The parts are never scaled together with the blend: that weakened the detail twice (50 gave a quarter).
+    float Blend() const { return intensity >= 50 ? 1.f : intensity / 50.f; }
+    float Structure() const { return intensity <= 50 ? 1.f : intensity / 50.f; }
+
     template<class Params>
     void Apply(Params* params) const {
-        const float strength = intensity / 100.f;
-        params->Set("DLSSNR.Intensity", strength);
-        params->Set("DLSSNR.LocalStructureStrength", strength);
-        params->Set("DLSSNR.LocalToneStrength", strength);
-        params->Set("DLSSNR.SkinStructureStrength", strength);
+        params->Set("DLSSNR.Intensity", Blend());
+        params->Set("DLSSNR.LocalStructureStrength", Structure());
+        params->Set("DLSSNR.LocalToneStrength", 1.f);
+        params->Set("DLSSNR.SkinStructureStrength", -1.f); // NVIDIA's default: skin follows the detail part
         params->Set("DLSSNR.Style", style);
     }
 };
