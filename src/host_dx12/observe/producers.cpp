@@ -3620,7 +3620,8 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 // Block shading on thin surfaces (core/dxbc_centroid.hpp), one rule with the DX11 route (native11/provider.cpp):
 // the game's pipeline is made with its pixel shader's interpolated inputs declared centroid, so a block whose
 // centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
-// it behaves exactly as the game wrote it. A new-style (DXIL) shader is not rewritten and is counted.
+// it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
+// cannot be rewritten in place is counted (new_style_left) and left as it is.
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0};
 bool on_surface_shader(const D3D12_SHADER_BYTECODE& ps, std::vector<uint8_t>& out)
 {

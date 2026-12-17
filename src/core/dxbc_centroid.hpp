@@ -11,13 +11,15 @@
 // rewrites the declarations of a compiled pixel shader (linear -> linear centroid, with and without
 // perspective) and renews the container's checksum, which the runtime checks.
 //
-// Old-style programs only (SHDR / SHEX). A new-style (DXIL) program is left as it is and reported as such.
+// Old-style programs (SHDR / SHEX) here; new-style (DXIL) programs in core/dxil_centroid.hpp, the same rule.
 // Pure logic, no graphics calls.
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#include "core/dxil_centroid.hpp"
 
 namespace na::dxbc {
 
@@ -28,7 +30,7 @@ inline std::atomic<bool> g_shade_on_surface{true};
 enum class Centroid : uint8_t {
     Changed,    // *out holds the rewritten program
     Unchanged,  // nothing to change (no interpolated inputs, or already centroid / per sample)
-    NewStyle,   // a DXIL program: not rewritten
+    NewStyle,   // a DXIL program that could not be rewritten in place (core/dxil_centroid.hpp says why it can't)
     Unknown,    // not a compiled shader this reader understands
 };
 
@@ -109,18 +111,23 @@ inline Centroid CentroidInputs(const void* code, size_t size, std::vector<uint8_
     const size_t chunks = u32(p, 28);
     if (u32(p, 24) != size || chunks > 256 || size < 32 + chunks * 4) return Centroid::Unknown;
     // The checksum the game's file carries must be the one this arithmetic gives: a container it cannot
-    // reproduce is one it must not rewrite.
+    // reproduce is one it must not rewrite. A new-style program may instead carry Direct3D's "not checked"
+    // value (sixteen bytes of 1), which it then keeps.
     uint8_t sum[16];
     Checksum(p, size, sum);
-    if (std::memcmp(sum, p + 4, 16) != 0) return Centroid::Unknown;
+    static constexpr uint8_t kBypass[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const bool summed = std::memcmp(sum, p + 4, 16) == 0, bypass = std::memcmp(kBypass, p + 4, 16) == 0;
+    if (!summed && !bypass) return Centroid::Unknown;
     bool program = false, new_style = false;
+    size_t dxil_at = 0, psv_at = 0;
     std::vector<size_t> words_to_change;
     for (size_t i = 0; i < chunks; ++i) {
         const size_t at = u32(p, 32 + i * 4);
         if (at > size - 8) return Centroid::Unknown;
         const size_t body = at + 8, length = u32(p, at + 4);
         if (length > size - body) return Centroid::Unknown;
-        if (!std::memcmp(p + at, "DXIL", 4)) new_style = true;
+        if (!std::memcmp(p + at, "DXIL", 4)) { new_style = true; dxil_at = at; }
+        if (!std::memcmp(p + at, "PSV0", 4)) psv_at = at;
         if (std::memcmp(p + at, "SHEX", 4) != 0 && std::memcmp(p + at, "SHDR", 4) != 0) continue;
         if (length < 8) return Centroid::Unknown;
         const uint32_t version = u32(p, body);
@@ -144,7 +151,19 @@ inline Centroid CentroidInputs(const void* code, size_t size, std::vector<uint8_
             w += len;
         }
     }
-    if (!program) return new_style ? Centroid::NewStyle : Centroid::Unknown;
+    if (!program) {
+        if (!new_style) return Centroid::Unknown;
+        std::vector<uint8_t> copy(p, p + size);
+        switch (na::dxil::CentroidDxil(copy.data(), size, dxil_at, psv_at)) {
+        case na::dxil::Rewrite::Unchanged: return Centroid::Unchanged;
+        case na::dxil::Rewrite::CannotRewrite: return Centroid::NewStyle;
+        case na::dxil::Rewrite::Changed: break;
+        }
+        if (summed) Checksum(copy.data(), copy.size(), copy.data() + 4);
+        if (out) *out = std::move(copy);
+        return Centroid::Changed;
+    }
+    if (bypass) return Centroid::Unknown; // an old-style program is always summed
     if (words_to_change.empty()) return Centroid::Unchanged;
     if (!out) return Centroid::Changed;
     out->assign(p, p + size);
