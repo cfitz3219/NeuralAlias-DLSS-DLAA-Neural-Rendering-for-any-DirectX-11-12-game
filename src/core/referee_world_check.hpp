@@ -10,8 +10,8 @@
 // drawn the same way differ only by what moved; the frame drawn small may differ by no more than that.
 // A picture that fails twice in a row moves to the next way of giving draws their full-size inputs,
 // and when every way has failed the world keeps its full size (the caller falls back and says why).
-// A failed world is looked at again after a rest that grows each time: the scene that could not be drawn
-// small (a menu background, one stretch of water) may be followed by one that can.
+// The caller ends the level for a world that failed (world/small-first, host_dx12/diag/world_verdict.hpp). A
+// world that could not be compared (the view moved too fast) is looked at again after a rest that grows each time.
 //
 // Pure logic, no graphics calls.
 #include "core/referee_inquiry.hpp"

@@ -226,10 +226,9 @@ struct WorldRouteStatus {
     uint32_t looks = 0;                   // Referee looks finished
     const char* inputs = "";              // how draws that read a full-size picture are served
     uint64_t corner_fills = 0;
-    bool trial = false;                   // world/speed-trial: small and Fold blocks are being timed (the menu says Preparing)
 };
 WorldRouteStatus WorldRoute();
-// True when this level's verdict for this run is the shaders method (world/all-or-nothing, world/speed-trial).
+// True when this level's verdict for this run is the shaders method (world/all-or-nothing, world/small-first).
 bool WorldFolded(uint32_t level);
 // The caller's own reason for not asking (PrepareWorldRaster was not called this frame).
 void NoteWorldHold(WorldHold why);

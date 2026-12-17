@@ -47,7 +47,7 @@ constexpr int IndexOfStored(uint32_t v) { return v == 1 || v == na::fold::kLevel
 
 // What the route that draws the 3D picture small says now; the same reading as the earlier menu's
 // DLSS level row (route_a_panel.cpp).
-struct WorldNow { bool balanced_offered = false, small_on_screen = false, trial = false; };
+struct WorldNow { bool balanced_offered = false, small_on_screen = false; };
 WorldNow ReadWorld(bool native11, uint32_t stored)
 {
     WorldNow w;
@@ -56,12 +56,10 @@ WorldNow ReadWorld(bool native11, uint32_t stored)
         const na::native11::WorldRouteStatus world = na::native11::WorldRoute();
         w.balanced_offered = world.state != State::Held;
         w.small_on_screen = stored && world.level == stored && (world.state == State::Small || world.state == State::Checking);
-        w.trial = stored && world.level == stored && world.trial;
     } else {
         const auto world = na::scale::GetAutomaticSceneStats();
         w.balanced_offered = world.manages_levels && !world.held;
         w.small_on_screen = world.delivered_level != 0 && world.delivered_level == stored;
-        w.trial = stored && world.requested_level == stored && world.trial;
     }
     return w;
 }
@@ -478,8 +476,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
     } else {
         ran_before = true;
-        if (world.trial) s.status = PictureStatus::Preparing; // world/speed-trial: the two methods are being timed
-        else if (world.small_on_screen) s.status = PictureStatus::Upscaled;
+        if (world.small_on_screen) s.status = PictureStatus::Upscaled;
         else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
             s.status = PictureStatus::UpscaledShaders;
         else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))

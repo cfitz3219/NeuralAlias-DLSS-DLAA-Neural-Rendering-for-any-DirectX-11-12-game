@@ -102,7 +102,7 @@ public:
         return Hint::Unknown;
     }
     // A verdict kept under a name prefix: the row `prefix + value` replaces any earlier row with that prefix,
-    // so the newest verdict is the one read back (the small world's verdict per level, world/speed-trial).
+    // so the newest verdict is the one read back (the small world's verdict per level, world/small-first).
     // Returns true when the record changed.
     bool SetChoiceValue(bool dx12, const std::string& prefix, const std::string& value)
     {

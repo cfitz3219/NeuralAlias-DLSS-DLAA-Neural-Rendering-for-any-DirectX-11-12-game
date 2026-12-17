@@ -194,15 +194,14 @@ public:
     bool unqualified_picture=false;
     referee::WorldRehearsal rehearsal;
     referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
-    // What this run decided per level, and the one timing trial (world/all-or-nothing, world/speed-trial).
+    // What this run decided per level (world/all-or-nothing, world/small-first).
     referee::WorldVerdicts verdicts;
     std::atomic<uint32_t> folded_levels{0}; // a bit per level decided Fold: read by mode() on the recording threads
-    bool planned_live=false;  // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
+    bool planned_live=false;  // the coming frame belongs to the live route (drawn small)
     uint64_t presents=0,last_relook=0,relook_due=0; // frames counted here; the frame of the last look started for a new reader while live
     bool new_reader=false;    // an operation that reads a full-size picture of the scene was met for the first time
     uint32_t decided_told=0;  // the level whose Fold verdict the log and menu were last told
     uint32_t ledger_told=~0u; // what the Referee's ledger was last told (small, looking)
-    Clock::time_point last_present{};
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
         auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
@@ -874,7 +873,6 @@ static void HoldDecidedWorld(Automatic& a,uint32_t requested){
     a.sample_frame=0;
     a.sample_candidate.reset();
     a.planned_live=false;
-    s.trial=false;
     s.held=true;
     a.note("Drawing the 3D world small was tried at this level and ended for this game; the shaders method shows the level (dx12_world_verdict in the log says why).");
     na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
@@ -887,17 +885,11 @@ static void WorldPresent(Automatic& a) {
     const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
-    // world/speed-trial: the frame interval, present to present on the presenting thread.
-    const auto present=Clock::now();
-    const double interval_ms=a.last_present==Clock::time_point{}?0.0:std::chrono::duration<double,std::milli>(present-a.last_present).count();
-    a.last_present=present;
     const bool new_reader=a.new_reader;
     a.new_reader=false;
-    if(!requested)referee::WorldTrialFrame(a.verdicts,true,0,false,0.0); // a trial in progress is abandoned
     // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
     if(requested)referee::RecallWorldVerdict(a.verdicts,true,requested);
     if(requested&&a.verdicts.Folded(requested)){
-        referee::WorldTrialFrame(a.verdicts,true,requested,false,0.0);
         HoldDecidedWorld(a,requested);
         return;
     }
@@ -1013,6 +1005,12 @@ static void WorldPresent(Automatic& a) {
             a.rehearsal.Frame(false);
             why="The redirected frame did not reach a verified DLSS reader.";
         }else a.rehearsal.Frame(ready);
+        // world/small-first: a picture found wrong ends the level for this run. Only a view that could not be
+        // compared (nothing was found wrong) rests and is looked at again.
+        if(referee::FoldWrongPicture(a.verdicts,true,requested,a.check)){
+            HoldDecidedWorld(a,requested);
+            return;
+        }
         if(a.check.Failed()){
             why=a.check.Inconclusive() ? "Waiting for comparable pictures before drawing the 3D world small." :
                                          "The reduced world failed the Referee picture check.";
@@ -1028,9 +1026,6 @@ static void WorldPresent(Automatic& a) {
         na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false);
         na::eventlog::Emit("referee_inquiry","path=dx12 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
-    // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
-    // stopped being live); a trial that finished keeps the level small, whatever it measured.
-    referee::WorldTrialFrame(a.verdicts,true,requested,a.planned_live&&!changed,interval_ms);
     bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
     if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
     else if(!a.check.Looking()&&!a.check.Steady()){
@@ -1050,18 +1045,13 @@ static void WorldPresent(Automatic& a) {
     // Once the route is live there are no more looks (world/all-or-nothing): before, a look was started again every
     // 600 frames, and its comparison frames were full-size frames on screen between small ones.
     const bool steady=can_check&&a.check.Steady();
-    // world/speed-trial: the first time this level is live with nothing decided or remembered, the world drawn small
-    // and the Fold are timed against each other. In a Fold block nothing is redirected and the Fold shows.
-    const bool trialling=steady&&referee::WorldTrialBegin(a.verdicts,true,requested);
     if(steady)a.verdicts.At(requested).went_live=true;
     a.planned_live=steady;
-    s.trial=trialling;
-    const bool fold_block=trialling&&!a.verdicts.trial.SmallNow();
-    a.next_level.store(can_check&&!fold_block?requested:0,std::memory_order_relaxed);
+    a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
     // A scratch frame spends the budget before any of its commands enter the game's list.
     const bool compare = can_check && a.check.PrivateCandidate() && na::referee_ledger::MayLook(a.check.HasQualified());
     a.private_next.store(compare, std::memory_order_relaxed);
-    a.redirect_next.store(can_check && ((a.check.Steady() && !fold_block) || compare), std::memory_order_relaxed);
+    a.redirect_next.store(can_check && (a.check.Steady() || compare), std::memory_order_relaxed);
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
         const bool drawn_small=can_check&&a.check.Steady(),looking=can_check&&a.check.Looking();
@@ -1074,13 +1064,13 @@ static void WorldPresent(Automatic& a) {
     if((requested&&now>=a.next_log)||changed){
         a.next_log=now+1000;
         na::eventlog::Emit("dx12_world_route",
-            "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{redirected_ops=%llu delivered_level=%u} held_by{unknown=%llu binding=%llu boundary=%llu transfer=%llu} fold_frames=%llu trial=%d",
+            "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{redirected_ops=%llu delivered_level=%u} held_by{unknown=%llu binding=%llu boundary=%llu transfer=%llu} fold_frames=%llu",
             !requested?"off":s.delivered_level?"small":s.held?"held":"preparing",requested,s.reason,
             (unsigned long long)s.small_frames,(unsigned long long)s.comparison_frames,(unsigned long long)s.held_frames,
             (unsigned long long)(a.current&&a.current->submitted?a.current->redirected.load():0),
             s.delivered_level,(unsigned long long)s.unknown_operations,(unsigned long long)s.binding_failures,
             (unsigned long long)s.native_boundaries,(unsigned long long)s.transfer_failures,
-            (unsigned long long)na::j2::FoldDeliveredFrames(),trialling?1:0);
+            (unsigned long long)na::j2::FoldDeliveredFrames());
     }
 }
 

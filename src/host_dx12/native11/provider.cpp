@@ -585,7 +585,7 @@ struct WorldRouteState { // under g_mu
     bool unqualified_small = false;
     uint64_t last_relook = 0;  // frame of the last look started because a new reader was met while live
     uint64_t relook_due = 0;   // a new reader met too soon after that look: the Fold shows and the look waits until this frame
-    bool planned_live = false; // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
+    bool planned_live = false; // the coming frame belongs to the live route (drawn small)
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
     bool ledger_usable = false, ledger_looking = false; // what the Referee's ledger was last told
@@ -596,7 +596,7 @@ uint64_t g_world_probe_seq = 0; // tags do not repeat after retiring a scene
 uint64_t g_world_unqualified_ordinal = UINT64_MAX;
 // What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
 referee::WorldLevels g_route_levels;
-// What this run decided per level, and the one timing trial (world/all-or-nothing, world/speed-trial): under g_mu.
+// What this run decided per level (world/all-or-nothing, world/small-first): under g_mu.
 referee::WorldVerdicts g_world_verdicts;
 uint64_t WorldScope(uint64_t color, uint64_t depth) { return color * 0x9E3779B97F4A7C15ull ^ depth; }
 // The level the books are open for is being left (another level, levels off, another world).
@@ -4601,7 +4601,6 @@ void HoldDecidedWorld(WorldRouteState& r, uint32_t asked, uint64_t ended)
         st.level = asked;
         st.state = State::Held;
         st.why = WorldHold::Decided;
-        st.trial = false;
         r.logged_state = st.state; r.logged_why = st.why; r.logged_frame = ended;
     }
     r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
@@ -4623,11 +4622,6 @@ void WorldRouteFrame(uint64_t ended)
     auto& verdicts = g_world_verdicts;
     const uint32_t asked = g_world_level.load();
     const auto outside = WorldHold(g_world_frame_hold.exchange(0, std::memory_order_relaxed));
-    // world/speed-trial: the frame interval, present to present on this (the presenting) thread.
-    static auto last_present = std::chrono::steady_clock::now();
-    const auto this_present = std::chrono::steady_clock::now();
-    const double interval_ms = std::chrono::duration<double, std::milli>(this_present - last_present).count();
-    last_present = this_present;
     if (!asked) {
         if (st.state != State::Off) {
             na::eventlog::Emit("native11_world_route", "state=off small_frames=%llu comparison_frames=%llu held_frames=%llu looks=%u",
@@ -4640,13 +4634,11 @@ void WorldRouteFrame(uint64_t ended)
         g_world_reference.store(false, std::memory_order_relaxed);
         g_world_private.store(false, std::memory_order_relaxed);
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
-        referee::WorldTrialFrame(verdicts, false, 0, false, 0.0); // a trial in progress is abandoned
         return;
     }
     // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
     referee::RecallWorldVerdict(verdicts, false, asked);
     if (verdicts.Folded(asked)) {
-        referee::WorldTrialFrame(verdicts, false, asked, false, 0.0);
         HoldDecidedWorld(r, asked, ended);
         return;
     }
@@ -4790,6 +4782,12 @@ void WorldRouteFrame(uint64_t ended)
     else ++st.held_frames;
     r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
     r.frame_tag = 0;
+    // world/small-first: a picture found wrong ends the level for this run. Only a view that could not be compared
+    // (nothing was found wrong) rests and is looked at again.
+    if (job && job->level == asked && referee::FoldWrongPicture(verdicts, false, asked, r.check)) {
+        HoldDecidedWorld(r, asked, ended);
+        return;
+    }
     if (r.check.Rest())
         na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-after-rest next_rest_frames=%u",
             (unsigned long long)ended, r.check.RestFrames());
@@ -4799,9 +4797,6 @@ void WorldRouteFrame(uint64_t ended)
         referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false);
         na::eventlog::Emit("referee_inquiry", "path=native11 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
-    // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
-    // stopped being live); a trial that finished keeps the level small, whatever it measured.
-    referee::WorldTrialFrame(verdicts, false, asked, r.planned_live, interval_ms);
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
         // Nothing drawn small goes unjudged: the first small frame of a level (or of a new world) is looked at
@@ -4832,12 +4827,9 @@ void WorldRouteFrame(uint64_t ended)
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
     }
     const bool steady = r.live && r.check.Steady();
-    // world/speed-trial: the first time this level is live with nothing decided or remembered, the world drawn
-    // small and the Fold are timed against each other; during the Fold blocks the draws are only counted.
-    const bool trialling = steady && referee::WorldTrialBegin(verdicts, false, asked);
     if (steady) verdicts.At(asked).went_live = true;
     r.planned_live = steady;
-    g_world_live.store(steady && (!trialling || verdicts.trial.SmallNow()), std::memory_order_relaxed);
+    g_world_live.store(steady, std::memory_order_relaxed);
     g_world_reference.store(r.live && r.check.Next() == referee::WorldCheck::Frame::Reference, std::memory_order_relaxed);
     // The comparison consumes GPU work as soon as the first scratch draw is
     // recorded. Reserve it here, even if an observed dependency later invalidates it.
@@ -4849,7 +4841,6 @@ void WorldRouteFrame(uint64_t ended)
     st.state = small_now ? (r.check.Looking() ? State::Checking : State::Small)
              : (why == WorldHold::Preparing || why == WorldHold::None || ended - r.asked_frame < 240) && !r.check.Failed() ? State::Preparing : State::Held;
     st.why = small_now ? WorldHold::None : why;
-    st.trial = trialling;
     st.small_draws = tally.went_small; st.held_draws = 0; st.breaks = tally.breaks;
     for (size_t i = 1; i < size_t(WorldHold::kCount); ++i) st.held_draws += tally.held[i];
     st.looks = r.check.Looks();
@@ -6800,7 +6791,7 @@ const char* WorldHoldText(WorldHold why)
     case WorldHold::Uncompared: return "waiting for comparable pictures before drawing the 3D world small";
     case WorldHold::Evaluator: return "DLSS refused the smaller picture three times";
     case WorldHold::Shelved: return "drawing the 3D world small is switched off; the levels are shown by the shaders method";
-    case WorldHold::Decided: return "it was tried at this level and ended for this game (a frame mixed small and full-size drawing, a new kind of draw appeared, or it was not faster: the log line native11_world_verdict says which); the shaders method shows the level";
+    case WorldHold::Decided: return "it was tried at this level and ended for this game (a frame mixed small and full-size drawing, or the Referee saw a wrong picture: the log line native11_world_verdict says which); the shaders method shows the level";
     default: return "?";
     }
 }
