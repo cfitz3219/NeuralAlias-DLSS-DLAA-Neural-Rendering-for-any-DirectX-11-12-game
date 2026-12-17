@@ -19,6 +19,7 @@ Texture2D<uint>   t_cost  : register(t4);
 Texture2D<float4> t_cur   : register(t5);
 Texture2D<float4> t_prev  : register(t6);
 Texture2D<float4> t_hist  : register(t7); // previous pair: xy residual candidate, z agreeing pairs so far
+ByteAddressBuffer t_fit : register(t8); // accept only, null if no fit
 RWTexture2D<float4> u_enc : register(u0);
 RWTexture2D<float>  u_mask : register(u1);
 RWByteAddressBuffer u_cnt : register(u2);
@@ -158,6 +159,11 @@ void accept(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 float lr = length(r), lh = length(hr);
                 bool agree = all(isfinite(hr)) && lh >= snap_px && dot(r, hr) > agree_cos * lr * lh &&
                              length(r - hr) <= max(agree_px, lr);
+                // A texture fit can move a local match onto a neighbouring edge.
+                // Require strong image evidence in both frames and agreement
+                // within 1/8 pixel before the match can override this fit.
+                [branch] if (agree && t_fit.Load(16 * 4) != 0u && t_fit.Load(28 * 4) == 2u)
+                    agree = strong_match && hp.w > 0.5 && length(r - hr) <= 0.125;
                 streak = agree ? hp.z + 1.0 : 0.0;
             }
             if (streak < float(agree_min)) why = 6;
