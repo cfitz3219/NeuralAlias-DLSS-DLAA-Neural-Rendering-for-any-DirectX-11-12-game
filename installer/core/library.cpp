@@ -443,6 +443,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // Unlinked neighbours are a last resort for plug-in based games only.
     std::vector<fs::path> renderers;
     std::vector<fs::path> neighbours;
+    bool engine_player = false;
     if (!f.dx12 && f.bits) {
         for (const auto& e : fs::directory_iterator(f.dir, fs::directory_options::skip_permission_denied, ec)) {
             if (!e.is_regular_file(ec)) continue;
@@ -462,6 +463,9 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
                 if (note_apis(lib, incompatible)) f.other_api = true;
                 continue;
             }
+            // An engine's own player library is the renderer. A linked helper that merely imports
+            // another API (video, browser or interface code) is not proof of how the game draws.
+            if (name == "unityplayer.dll") engine_player = true;
             if (note_apis(lib, f) || name == "unityplayer.dll" || lib.imports_any("d3d11.dll"))
                 renderers.push_back(e.path());
         }
@@ -490,6 +494,8 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // UnityPlayer, for example, imports OpenGL but resolves Direct3D at runtime.
     // Skip expensive reads when an existing add-on or native DLSS already blocks installation.
     if (f.foreign.empty() && (f.installed || !f.own_dlss)) {
+        // The bundled DirectX 12 runtime answers the question for free: look before reading whole libraries.
+        if (f.dx11 && !f.dx12 && fs::is_regular_file(f.dir / "D3D12" / "D3D12Core.dll", ec)) f.dx12 = true;
         for (const auto& renderer : renderers) {
             if (f.dx12) break; // the DX12 build can also present DX11
             // Both names must come from the same library and the same Direct3D version.
@@ -498,10 +504,19 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
             f.dx12 |= hit[2] && hit[3];
         }
     }
-    if (!f.dx11 && !f.dx12 && !f.dx9 && !f.other_api && renderers.empty()) {
+    // No engine player was identified, so the renderer may be a plug-in the game loads while running.
+    // When the program or a linked library already names an older or other API, only a dedicated DirectX
+    // library counts: browser and overlay libraries import several APIs at once and say nothing about the
+    // game, while a renderer plug-in beside a program that keeps an old API import is still a DirectX game.
+    if (!f.dx11 && !f.dx12 && !engine_player) {
+        const bool competing = f.dx9 || f.other_api;
         for (const auto& path : neighbours) {
             const auto lib = pe::read(path);
-            if (lib.ok && lib.bits == f.bits) note_apis(lib, f);
+            if (!lib.ok || lib.bits != f.bits) continue;
+            Facts own;
+            const bool mixed = note_apis(lib, own);
+            if (!competing) note_apis(lib, f);
+            else if (!mixed) { f.dx11 = f.dx11 || own.dx11; f.dx12 = f.dx12 || own.dx12; }
         }
     }
     // Decide on the dual host only after collecting all sources of DX11 evidence.
