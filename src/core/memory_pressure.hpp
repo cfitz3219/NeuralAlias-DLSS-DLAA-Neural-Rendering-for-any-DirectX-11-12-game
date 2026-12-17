@@ -4,7 +4,7 @@
 // Past the budget Windows starts moving the process's pictures out of the card's own memory, which shows
 // as stutter. Nothing here names a game: any game near its card's limit is treated the same way.
 // Rules:
-//   - memory is short once the use stays at or over `short_at` of the budget for `short_seconds` in a row;
+//   - memory is short once the use stays at or over `short_at` of the budget for `short_seconds` (7) in a row;
 //   - it is enough again once the use stays at or under `ok_below` of the budget for the hold time;
 //   - the hold starts at `first_hold` seconds; when memory runs short again within `return_window`
 //     seconds of being called enough, the next hold doubles (up to `longest_hold`), so optional work is not
@@ -18,7 +18,7 @@ namespace na::memory_pressure {
 struct Params {
     double short_at = 0.95;        // of the budget
     double ok_below = 0.85;        // of the budget
-    uint32_t short_seconds = 2;
+    uint32_t short_seconds = 7;   // shorter windows catch the normal swings in use (level loads, scene changes)
     uint32_t first_hold = 10;      // seconds at or under ok_below before optional parts come back
     uint32_t longest_hold = 300;
     uint32_t return_window = 60;   // seconds
