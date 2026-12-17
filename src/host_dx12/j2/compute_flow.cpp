@@ -807,14 +807,6 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         if(ok && stats.screen_on){
             const na::motion::screen::Params fp;
             Constants fc=cb;
-            // VARIANT: motion/fold-fit-phase
-            fc.frame_now=0;
-            if(f.raster_confirmed && prev.raster_confirmed && !t.cut_reset &&
-               f.block_x==prev.block_x && f.block_y==prev.block_y &&
-               f.picture_scale_x==1 && f.picture_scale_y==1 && prev.picture_scale_x==1 && prev.picture_scale_y==1){
-                fc.frame_now=na::motion::screen::FitPhaseMask(f.block_x,f.block_y,
-                    raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]);
-            }
             move(l,c->fit_grid.Get(),S,U);
             c->srv(work,5,0,depth,DXGI_FORMAT_R32_FLOAT);c->srv(work,5,1,c->raw.Get(),DXGI_FORMAT_R32G32_FLOAT);c->srv(work,5,3,c->expanded.Get(),DXGI_FORMAT_R32_FLOAT);
             c->srv(work,5,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);c->srv(work,5,5,im.tex.Get(),c->image_format);c->srv(work,5,6,prev.tex.Get(),c->image_format);
