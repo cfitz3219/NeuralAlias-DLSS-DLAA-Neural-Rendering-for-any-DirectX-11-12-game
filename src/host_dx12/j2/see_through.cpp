@@ -1,6 +1,7 @@
 #include "host_dx12/j2/see_through.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <cstring>
 
 namespace na::j2::see_through {
@@ -85,7 +86,7 @@ bool Init(Pass& pass, ID3D12Device* device, uint32_t slots)
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root)))) return false;
-    if (FAILED(D3DCompile(kHlsl, sizeof(kHlsl) - 1, "see_through_mask.hlsl", nullptr, nullptr, "main", "cs_5_0",
+    if (FAILED(::na::shader_cache::Compile(kHlsl, sizeof(kHlsl) - 1, "see_through_mask.hlsl", nullptr, nullptr, "main", "cs_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err))) return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = pass.root.Get();

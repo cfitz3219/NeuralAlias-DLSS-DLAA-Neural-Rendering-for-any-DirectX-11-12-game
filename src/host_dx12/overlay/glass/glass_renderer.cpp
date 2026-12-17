@@ -16,6 +16,7 @@
 #endif
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <windows.h>
 
 #include <algorithm>
@@ -277,7 +278,7 @@ bool CompileHlsl(const char* entry, const char* target, ComPtr<ID3DBlob>& out, s
 {
     ComPtr<ID3DBlob> messages;
     const std::string source = std::string(na::color::kHdr10Shader) + kOutputSource + (post ? kPostSource : kShaderSource);
-    const HRESULT hr = D3DCompile(source.data(), source.size(), "NeuralAlias glass menu", nullptr, nullptr, entry, target,
+    const HRESULT hr = ::na::shader_cache::Compile(source.data(), source.size(), "NeuralAlias glass menu", nullptr, nullptr, entry, target,
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &out, &messages);
     if (SUCCEEDED(hr)) return true;
     error = std::string("menu shader ") + entry + " did not compile";

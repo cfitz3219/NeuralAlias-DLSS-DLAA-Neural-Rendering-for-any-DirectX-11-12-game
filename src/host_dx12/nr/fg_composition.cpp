@@ -1,5 +1,6 @@
 #include "host_dx12/nr/fg_composition.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <mutex>
 
 namespace na::nr {
@@ -84,7 +85,7 @@ bool Pipeline(ID3D12Device* device, ComPtr<ID3D12RootSignature>& root, ComPtr<ID
     ComPtr<ID3DBlob> sig,code,error;
     if (FAILED(D3D12SerializeRootSignature(&desc,D3D_ROOT_SIGNATURE_VERSION_1,&sig,&error)) ||
         FAILED(device->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&root))) ||
-        FAILED(D3DCompile(shader,sizeof(shader)-1,"nr_fg_composition",nullptr,nullptr,"compose","cs_5_0",
+        FAILED(::na::shader_cache::Compile(shader,sizeof(shader)-1,"nr_fg_composition",nullptr,nullptr,"compose","cs_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error))) return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=root.Get();
     pd.CS={code->GetBufferPointer(),code->GetBufferSize()};

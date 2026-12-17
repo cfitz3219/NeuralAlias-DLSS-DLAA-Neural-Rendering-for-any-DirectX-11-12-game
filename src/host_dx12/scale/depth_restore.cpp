@@ -1,6 +1,7 @@
 #include "depth_restore.hpp"
 #include "host_dx12/raster_color_format.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -53,7 +54,7 @@ bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DB
              const char* integer_type = nullptr) {
     Microsoft::WRL::ComPtr<ID3DBlob> errors;
     const D3D_SHADER_MACRO macros[]{{"INTEGER_TYPE", integer_type}, {nullptr, nullptr}};
-    return SUCCEEDED(D3DCompile(kSource, std::strlen(kSource), "Layer2 depth restoration", integer_type ? macros : nullptr, nullptr,
+    return SUCCEEDED(::na::shader_cache::Compile(kSource, std::strlen(kSource), "Layer2 depth restoration", integer_type ? macros : nullptr, nullptr,
         entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors));
 }
 }

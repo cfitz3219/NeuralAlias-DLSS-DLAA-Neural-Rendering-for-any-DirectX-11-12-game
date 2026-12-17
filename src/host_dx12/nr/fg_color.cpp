@@ -1,6 +1,7 @@
 #include "host_dx12/nr/fg_color.hpp"
 #include "host_dx12/nr/nr_shaders.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <mutex>
 #include <cmath>
 namespace na::nr {
@@ -32,7 +33,7 @@ bool PrepareFgColor(ID3D12Device* dev) {
     const char* entries[]={"hdr_region_to_sdr","hdr_region_output"};
     for (int i=0;i<2;++i) {
         ComPtr<ID3DBlob> code;
-        if (FAILED(D3DCompile(shaders::kSource,sizeof(shaders::kSource)-1,"nr_color",nullptr,nullptr,
+        if (FAILED(::na::shader_cache::Compile(shaders::kSource,sizeof(shaders::kSource)-1,"nr_color",nullptr,nullptr,
             entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error))) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{}; pd.pRootSignature=r.Get();
         pd.CS={code->GetBufferPointer(),code->GetBufferSize()};

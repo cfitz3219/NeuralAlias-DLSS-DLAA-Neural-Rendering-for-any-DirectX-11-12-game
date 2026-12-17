@@ -21,6 +21,7 @@
 #include "core/jitter_probe_gpu.hpp"
 #include "core/screen_motion.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -281,7 +282,7 @@ bool compile_flow_shader(const char* source,size_t bytes,const char* name,const 
      }}
     // A program the build step does not know: compiled now, and said, because it costs the first set-up seconds.
     const ULONGLONG began=GetTickCount64();
-    if(FAILED(D3DCompile(source,bytes,name,nullptr,nullptr,entry,"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&result,nullptr)))return false;
+    if(FAILED(::na::shader_cache::Compile(source,bytes,name,nullptr,nullptr,entry,"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&result,nullptr)))return false;
     na::eventlog::Emit("first_setup","motion program %s was not built with the program: compiled now in %llu ms (add it to flow_shader_entries.hpp)",entry,
                        static_cast<unsigned long long>(GetTickCount64()-began));
     cache.push_back({source,entry,result});

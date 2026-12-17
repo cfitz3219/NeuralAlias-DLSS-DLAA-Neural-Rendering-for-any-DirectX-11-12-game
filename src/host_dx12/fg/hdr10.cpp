@@ -2,6 +2,7 @@
 #include "host_dx12/color/hdr10_shader.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <string>
 
 namespace na::fg {
@@ -59,7 +60,7 @@ bool Hdr10::Init(ID3D12Device* device, uint32_t width, uint32_t height)
     for (bool encode : {false, true}) {
         D3D_SHADER_MACRO flags[] = {{"ENCODE_HDR", encode ? "1" : "0"}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> code;
-        if (FAILED(D3DCompile(shader.data(), shader.size(), "fg_hdr10", flags, nullptr, "main", "cs_5_0",
+        if (FAILED(::na::shader_cache::Compile(shader.data(), shader.size(), "fg_hdr10", flags, nullptr, "main", "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr))) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = root_.Get();

@@ -12,6 +12,7 @@
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -168,7 +169,7 @@ RWTexture2D<unorm float4> packed : register(u0);
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<ID3D11ComputeShader> pack;
     const bool ok = SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &so)) && SUCCEEDED(dev->CreateShaderResourceView(so.Get(), &sv, &view)) &&
-        SUCCEEDED(D3DCompile(kPackShader, sizeof kPackShader - 1, "Replay positions", nullptr, nullptr, "main", "cs_5_0",
+        SUCCEEDED(::na::shader_cache::Compile(kPackShader, sizeof kPackShader - 1, "Replay positions", nullptr, nullptr, "main", "cs_5_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr)) &&
         SUCCEEDED(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &pack));
     na::eventlog::Emit("draw_replay11_buffers", "ok=%d bytes=%u", ok ? 1 : 0, bd.ByteWidth);

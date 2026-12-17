@@ -4,6 +4,7 @@
 #include "host_dx12/raster_color_format.hpp"
 #include <d3d11_3.h>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <algorithm>
 
 namespace na::native11 {
@@ -137,14 +138,14 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   }
   const D3D_SHADER_MACRO macros[]{{"COPY_STENCIL", "1"}, {nullptr, nullptr}};
   ComPtr<ID3DBlob> vsb, psb;
-  if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr,
+  if (FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, nullptr, nullptr,
                         "vs", "vs_5_0", 0, 0, &vsb, nullptr)))
     return false;
   if (stencil_export &&
-      FAILED(D3DCompile(program, sizeof program, nullptr, macros, nullptr, "ps",
+      FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, macros, nullptr, "ps",
                         "ps_5_0", 0, 0, &psb, nullptr)))
     stencil_export = false;
-  if (!psb && FAILED(D3DCompile(program, sizeof program, nullptr, nullptr,
+  if (!psb && FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, nullptr,
                                 nullptr, "ps", "ps_5_0", 0, 0, &psb, nullptr)))
     return false;
   ComPtr<ID3D11VertexShader> vs;
@@ -158,7 +159,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
       return false;
     stencil_export = false;
     psb.Reset();
-    if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr,
+    if (FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, nullptr, nullptr,
                           "ps", "ps_5_0", 0, 0, &psb, nullptr)) ||
         FAILED(device->CreatePixelShader(psb->GetBufferPointer(),
                                          psb->GetBufferSize(), nullptr, &ps)))
@@ -187,7 +188,7 @@ bool WorldRaster::Prepare(ID3D11RenderTargetView *color,
   ComPtr<ID3D11PixelShader> bit_shader;
   if (stencil && !stencil_export) {
     ComPtr<ID3DBlob> b;
-    if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr,
+    if (FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, nullptr, nullptr,
                           "stencil_bit", "ps_5_0", 0, 0, &b, nullptr)) ||
         FAILED(device->CreatePixelShader(
             b->GetBufferPointer(), b->GetBufferSize(), nullptr, &bit_shader)))
@@ -395,8 +396,8 @@ const char *WorldRasterColor::Prepare(ID3D11RenderTargetView *view, UINT native_
   raster.FillMode = D3D11_FILL_SOLID;
   raster.CullMode = D3D11_CULL_NONE;
   raster.DepthClipEnable = TRUE;
-  if (FAILED(D3DCompile(program, sizeof program, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
-      FAILED(D3DCompile(program, sizeof program, nullptr, macros, nullptr, "ps_color", "ps_5_0", 0, 0, &pb, nullptr)) ||
+  if (FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vb, nullptr)) ||
+      FAILED(::na::shader_cache::Compile(program, sizeof program, nullptr, macros, nullptr, "ps_color", "ps_5_0", 0, 0, &pb, nullptr)) ||
       FAILED(device->CreateVertexShader(vb->GetBufferPointer(), vb->GetBufferSize(), nullptr, &vs)) ||
       FAILED(device->CreatePixelShader(pb->GetBufferPointer(), pb->GetBufferSize(), nullptr, &ps)) ||
       FAILED(device->CreateRasterizerState(&raster, &rs)))
@@ -447,7 +448,7 @@ float4 probe(float4 p : SV_Position) : SV_Target {
 }
 )";
 bool Compile(const char *entry, const char *target, ComPtr<ID3DBlob> &out) {
-  return SUCCEEDED(D3DCompile(corner_program, sizeof corner_program, nullptr,
+  return SUCCEEDED(::na::shader_cache::Compile(corner_program, sizeof corner_program, nullptr,
                               nullptr, nullptr, entry, target, 0, 0, &out,
                               nullptr));
 }

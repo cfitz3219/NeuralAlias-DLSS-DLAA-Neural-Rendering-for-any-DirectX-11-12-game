@@ -2,6 +2,7 @@
 #include "host_dx12/depth_format.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <windows.h>
 #include <wrl/client.h>
 
@@ -255,7 +256,7 @@ bool ensure_device_locked(ID3D12Device* dev)
     if (FAILED(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g.root)))) return false;
     auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
         ComPtr<ID3DBlob> code, e2;
-        if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "live_flow.hlsl", nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &e2))) return false;
+        if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "live_flow.hlsl", nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &e2))) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = g.root.Get();
         pd.CS.pShaderBytecode = code->GetBufferPointer();

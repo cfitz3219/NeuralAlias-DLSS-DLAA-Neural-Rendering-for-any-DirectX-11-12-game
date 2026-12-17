@@ -2,6 +2,7 @@
 #include "host_dx12/j2/replay_motion_shader.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -117,8 +118,8 @@ bool Pass::Init(ID3D12Device* device)
     if (FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_)))) return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
     ComPtr<ID3DBlob> vs, ps;
-    if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "replay_motion.hlsl", nullptr, nullptr, "vs", "vs_5_0", cf, 0, &vs, &err))) return false;
-    if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "replay_motion.hlsl", nullptr, nullptr, "ps", "ps_5_0", cf, 0, &ps, &err))) return false;
+    if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "replay_motion.hlsl", nullptr, nullptr, "vs", "vs_5_0", cf, 0, &vs, &err))) return false;
+    if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "replay_motion.hlsl", nullptr, nullptr, "ps", "ps_5_0", cf, 0, &ps, &err))) return false;
     for (int rev = 0; rev < 2; ++rev) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = root_.Get();

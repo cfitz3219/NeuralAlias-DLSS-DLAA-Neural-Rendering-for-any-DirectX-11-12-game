@@ -1,5 +1,6 @@
 #include "core/jitter_probe_gpu.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <cstring>
 #include <cmath>
 
@@ -64,7 +65,7 @@ bool Probe::Init(ID3D12Device* dev){
  D3D12_ROOT_SIGNATURE_DESC rd{2,p,1,&s,D3D12_ROOT_SIGNATURE_FLAG_NONE};ComPtr<ID3DBlob> sig,err,cs;
  if(FAILED(D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&sig,&err)) ||
     FAILED(dev->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&root_))) ||
-    FAILED(D3DCompile(shader,sizeof(shader)-1,"jitter_probe",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&cs,&err)))return false;
+    FAILED(::na::shader_cache::Compile(shader,sizeof(shader)-1,"jitter_probe",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&cs,&err)))return false;
  D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=root_.Get();pd.CS={cs->GetBufferPointer(),cs->GetBufferSize()};
  if(FAILED(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso_))) ||
     !buffer(dev,16,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,false,zero_))return false;

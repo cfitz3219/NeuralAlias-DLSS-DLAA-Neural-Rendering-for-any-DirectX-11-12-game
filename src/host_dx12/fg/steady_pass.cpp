@@ -3,6 +3,7 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -229,7 +230,7 @@ bool SteadyPass::Init(ID3D12Device* device, DXGI_FORMAT format, char* reason, si
         const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {nullptr, nullptr}};
         code.Reset();
         err.Reset();
-        if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "fg_static_midpoint", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+        if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "fg_static_midpoint", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
             return why("Still-area steadying could not compile its shader.");
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
         pd.pRootSignature = root_.Get();

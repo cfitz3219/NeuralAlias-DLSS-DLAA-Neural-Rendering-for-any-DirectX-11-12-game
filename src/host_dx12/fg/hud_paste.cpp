@@ -3,6 +3,7 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -105,7 +106,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
             const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {nullptr, nullptr}};
             code.Reset();
             err.Reset();
-            if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+            if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
                 return;
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
             pd.pRootSignature = root_.Get();
