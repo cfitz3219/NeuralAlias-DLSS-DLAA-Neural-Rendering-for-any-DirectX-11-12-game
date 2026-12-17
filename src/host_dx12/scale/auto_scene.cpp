@@ -1029,11 +1029,8 @@ static void WorldPresent(Automatic& a) {
         na::eventlog::Emit("referee_inquiry","path=dx12 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
     // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
-    // stopped being live); a trial that finished gives the level its verdict.
-    if(referee::WorldTrialFrame(a.verdicts,true,requested,a.planned_live&&!changed,interval_ms)==referee::WorldVerdict::Fold){
-        HoldDecidedWorld(a,requested);
-        return;
-    }
+    // stopped being live); a trial that finished keeps the level small, whatever it measured.
+    referee::WorldTrialFrame(a.verdicts,true,requested,a.planned_live&&!changed,interval_ms);
     bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
     if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
     else if(!a.check.Looking()&&!a.check.Steady()){

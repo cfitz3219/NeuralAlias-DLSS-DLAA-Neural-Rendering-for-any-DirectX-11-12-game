@@ -341,7 +341,7 @@ inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
 }
 // VARIANT: world/speed-trial (core/referee_world_verdict.hpp): what this game install showed at each level
 // with the world drawn small, per API: "small" (kept after the timing trial) or "fold" with a short reason
-// (mixed, slower, new-input). Read at the next launch: a remembered fold sends the level straight to the
+// (mixed, new-input; "slower" from earlier builds is ignored). Read at the next launch: a remembered fold sends the level straight to the
 // shaders method (no rehearsal, no comparison frames); a remembered small skips the timing trial. The newest
 // verdict replaces the one before it. Delete the game's referee-memory file to have the level tried again.
 struct RememberedWorld { bool known = false, kept_small = false; std::string code; }; // ("small" is a macro in the Windows headers)

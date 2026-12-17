@@ -28,6 +28,12 @@ inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
     l.asked_memory = true;
     const auto remembered = memory::RememberedWorldVerdict(dx12, level);
     if (!remembered.known) return;
+    // Earlier builds ended a level because the timing did not favour it. Timing no longer ends a level
+    // (world/speed-trial), so such a record says nothing about this game: the level is tried afresh.
+    if (!remembered.kept_small && remembered.code == "slower") {
+        eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=open remembered=1 code=slower why=\"an earlier build ended this level on timing alone; timing no longer decides, the level is tried again\"", level);
+        return;
+    }
     char why[200];
     if (remembered.kept_small) {
         std::snprintf(why, sizeof why, "an earlier launch of this game kept the world drawn small at this level: the Referee still looks before the first small frame, no timing trial");
@@ -42,7 +48,7 @@ inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
 }
 
 // The level stays on the shaders method for the rest of the run. `remember`: the reason is also kept for this
-// game (a frame that mixed, a slower timing). A reason that says nothing lasting about the game (a new reader met
+// game (a frame that mixed). A reason that says nothing lasting about the game (a new reader met
 // too soon after the last look) is not kept: the next launch tries again. False when already decided Fold.
 inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const char* code, const char* why, bool remember = true)
 {
@@ -55,10 +61,10 @@ inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const ch
 
 // world/speed-trial. Called once per presented frame of `level` before the coming frame is planned.
 // `trial_frame`: the frame that ended was planned as part of the live route at this level (small, or a Fold
-// block of the trial). Returns the verdict this call gave, Open for none.
-inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level, bool trial_frame, double interval_ms)
+// block of the trial). A trial that ends keeps the level small, whatever it measured.
+inline void WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level, bool trial_frame, double interval_ms)
 {
-    if (!v.trial.Running()) return WorldVerdict::Open;
+    if (!v.trial.Running()) return;
     if (v.trial_level == level && !trial_frame) {
         // The route stopped being live at this level for a while (a look at a new reader, a wait on the Fold, a
         // frame held as a whole): the trial waits. The block in progress starts again when the level is live
@@ -69,7 +75,7 @@ inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level,
                            level, v.trial.Block(), v.trial.InBlock());
             v.trial.Pause();
         }
-        return WorldVerdict::Open;
+        return;
     }
     if (v.trial_level != level) {
         // Another level was asked for: the timing would compare different things. It starts again from the
@@ -78,38 +84,24 @@ inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level,
                        v.trial.InBlock(), "another level was asked for");
         v.trial.Stop();
         v.trial_level = 0;
-        return WorldVerdict::Open;
+        return;
     }
     const uint32_t block = v.trial.Block();
     v.trial.Frame(interval_ms);
     if (v.trial.Running()) {
         if (v.trial.Block() != block)
             eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=block block=%u shows=%s", level, v.trial.Block(), v.trial.SmallNow() ? "small" : "fold");
-        return WorldVerdict::Open;
+        return;
     }
-    const bool keep = v.trial.KeepSmall();
-    char why[200];
-    std::snprintf(why, sizeof why, "timing trial: median frame interval %.2f ms drawn small, %.2f ms with the shaders method; drawn small is kept only when at least %.0f %% faster",
-                  v.trial.SmallMedian(), v.trial.FoldMedian(), double(WorldSpeedTrial::kGain) * 100.0);
-    eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=done small_ms=%.2f fold_ms=%.2f small_samples=%u fold_samples=%u verdict=%s",
-                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), keep ? "small" : v.trial.Tied() ? "tied" : "fold");
+    char why[280];
+    std::snprintf(why, sizeof why, "timing: median frame interval %.2f ms drawn small, %.2f ms with the shaders method (%s); the timing is only measured, a level that draws right stays small whatever holds the frame rate",
+                  v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.Outcome());
+    eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=done small_ms=%.2f fold_ms=%.2f small_samples=%u fold_samples=%u outcome=%s",
+                   level, v.trial.SmallMedian(), v.trial.FoldMedian(), v.trial.SmallSamples(), v.trial.FoldSamples(), v.trial.Outcome());
     v.trial_level = 0;
-    if (!keep && v.trial.Tied()) {
-        char tied[280];
-        std::snprintf(tied, sizeof tied, "%s; the two took the same time (within %.0f %%), so the frame rate is held by a cap or V-Sync: drawn small is kept for this run "
-                      "(it is not slower) and nothing is remembered, the next launch times it again", why, double(WorldSpeedTrial::kTie) * 100.0);
-        v.Decide(level, WorldVerdict::Small, "", tied);
-        eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=small remembered=0 kept_for_game=0 why=\"%s\"", level, tied);
-        return WorldVerdict::Small;
-    }
-    if (!keep) {
-        FoldWorldLevel(v, dx12, level, "slower", why);
-        return WorldVerdict::Fold;
-    }
     v.Decide(level, WorldVerdict::Small, "", why);
     eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=small remembered=0 why=\"%s\"", level, why);
     memory::NoteWorldVerdict(dx12, level, true, nullptr);
-    return WorldVerdict::Small;
 }
 
 // The level is live (Referee Steady) and nothing is decided or remembered: the timing trial starts. True while

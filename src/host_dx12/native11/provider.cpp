@@ -4800,11 +4800,8 @@ void WorldRouteFrame(uint64_t ended)
         na::eventlog::Emit("referee_inquiry", "path=native11 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
     // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
-    // stopped being live); a trial that finished gives the level its verdict.
-    if (referee::WorldTrialFrame(verdicts, false, asked, r.planned_live, interval_ms) == referee::WorldVerdict::Fold) {
-        HoldDecidedWorld(r, asked, ended);
-        return;
-    }
+    // stopped being live); a trial that finished keeps the level small, whatever it measured.
+    referee::WorldTrialFrame(verdicts, false, asked, r.planned_live, interval_ms);
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
         // Nothing drawn small goes unjudged: the first small frame of a level (or of a new world) is looked at

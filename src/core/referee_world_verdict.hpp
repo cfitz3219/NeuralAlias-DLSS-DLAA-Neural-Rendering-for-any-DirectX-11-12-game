@@ -16,9 +16,11 @@
 // VARIANT: world/speed-trial
 // The first time a level qualifies (clean rehearsal, Referee Steady) with nothing remembered about it, the two
 // ways are timed against each other once: blocks of 120 frames, small, Fold, small, Fold, the first 10 frames
-// of each block left out (the change of method settles in them). The world drawn small is kept only when the
-// median frame interval of its blocks is at least 5 % lower than the Fold's; otherwise the level stays on the
-// Fold. Either verdict is remembered for this game (diag/referee_recovery.hpp, memory::NoteWorldVerdict).
+// of each block left out (the change of method settles in them). The timing is a measurement for the log, never
+// a reason to stop: a frame interval says as much about what holds the game back (its processor, a frame cap,
+// V-Sync) as about the two ways, so the same game would be judged differently from one scene or PC to the next.
+// A level that draws a whole and right picture small is kept small whatever the timing says. That is remembered
+// for this game (diag/referee_recovery.hpp, memory::NoteWorldVerdict), so the timing is made once.
 //
 // Pure logic, no graphics calls.
 #include <algorithm>
@@ -69,7 +71,7 @@ struct WorldFrameMix {
 class WorldSpeedTrial {
 public:
     static constexpr uint32_t kBlocks = 4, kBlockFrames = 120, kSettleFrames = 10;
-    static constexpr float kGain = 0.05f; // small must be at least this much faster (median interval)
+    static constexpr float kTie = 0.02f; // medians closer than this count as the same
     static constexpr uint32_t kSamples = (kBlocks / 2) * (kBlockFrames - kSettleFrames);
 
     void Start() { *this = {}; running_ = true; }
@@ -105,20 +107,13 @@ public:
     double FoldMedian() const { return fold_median_; }
     uint32_t SmallSamples() const { return small_n_; }
     uint32_t FoldSamples() const { return fold_n_; }
-    // The two methods took the same time (within kTie): the game's frame rate is held by something else, a frame
-    // cap or V-Sync, so the timing cannot say which costs less. Drawn small is then kept for this run (it is not
-    // slower) and nothing is remembered: the next launch times it again.
-    static constexpr float kTie = 0.02f;
-    bool Tied() const
+    // How drawn small compared with the Fold, in one word for the log. It decides nothing.
+    const char* Outcome() const
     {
-        if (!done_ || small_median_ <= 0.0 || fold_median_ <= 0.0) return false;
+        if (!done_ || small_median_ <= 0.0 || fold_median_ <= 0.0) return "unmeasured";
         const double d = small_median_ - fold_median_;
-        return (d < 0 ? -d : d) <= fold_median_ * double(kTie);
-    }
-    // The verdict once Done(): keep the world drawn small only when it is clearly faster.
-    bool KeepSmall() const
-    {
-        return done_ && small_median_ > 0.0 && fold_median_ > 0.0 && small_median_ <= fold_median_ * (1.0 - double(kGain));
+        if ((d < 0 ? -d : d) <= fold_median_ * double(kTie)) return "same";
+        return d < 0 ? "faster" : "slower";
     }
 
 private:
@@ -139,7 +134,7 @@ private:
 };
 
 // What this run has decided about drawing the world small, per level. Open: not decided yet (rehearsal,
-// Referee looks, the speed trial). Small: kept (the trial, or a remembered verdict). Fold: the level stays on
+// Referee looks, the speed trial). Small: kept (the trial is over, or a remembered verdict). Fold: the level stays on
 // the shaders method for the rest of the run.
 enum class WorldVerdict : uint8_t { Open, Small, Fold };
 constexpr const char* Name(WorldVerdict v) { return v == WorldVerdict::Small ? "small" : v == WorldVerdict::Fold ? "fold" : "open"; }
@@ -152,7 +147,7 @@ public:
         bool asked_memory = false; // the remembered verdict was looked up (once per run)
         bool remembered = false;   // the verdict came from an earlier launch
         bool went_live = false;    // the world was drawn small at this level in this run (after the Referee settled)
-        char code[16] = "";        // short reason kept in the memory: mixed, slower, new-input
+        char code[16] = "";        // short reason kept in the memory: mixed, new-input
         char why[256] = "";
     };
     Level& At(uint32_t level) { return levels_[level < kLevels ? level : 0]; }
