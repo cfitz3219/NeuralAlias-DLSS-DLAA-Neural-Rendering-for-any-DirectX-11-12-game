@@ -22,6 +22,7 @@
 //     released before ResizeBuffers (a held back buffer would make ResizeBuffers fail);
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
+#include "host_dx12/native11/cpu_timing.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"
@@ -783,10 +784,24 @@ uint64_t CoverageSignature(const void* pixel_shader, uint64_t vertices, uint8_t 
 }
 // WHY log (owed 2026-11-27): once a minute, every scene-colour draw of one frame left off the jitter, named.
 std::atomic<bool> g_left_name_frame{false};
-// WHY log (owed 2026-11-27): our CPU time on the game's thread, timed on one frame in eight (the timer itself costs):
+// WHY log (owed 2026-11-27): estimate CPU work around the game's draws separately from the driver:
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
 // draw call itself excluded, which is draw_driver). Reported per timed frame in milliseconds.
-std::atomic<bool> g_time_frame{false};
+// One atomic read per scope. 0 and 1 are literal weights, the high bit
+// marks a frame number for the one-in-64 sampler.
+constexpr unsigned kSampleFrame = 1u << 31;
+std::atomic<unsigned> g_timing_state{0};
+thread_local cpu_timing::Sampler t_draw_sampler{}, t_camera_sampler{};
+
+unsigned SampleWeight(cpu_timing::Sampler& sampler)
+{
+    const unsigned state = g_timing_state.load(std::memory_order_relaxed);
+    if (!(state & kSampleFrame)) return state;
+    // De-correlate same-sized draw streams on different recording threads.
+    if (!sampler.seed)
+        sampler.seed = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sampler) >> 3) ^ GetCurrentThreadId()) | 1u;
+    return sampler.Next(state & ~kSampleFrame);
+}
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
 // draw_ours split by part (2026-12-08: one number could not say WHICH work around a draw costs the time).
 // event = everything DrawEvent does (jitter and coarse shading are inside it and also shown alone);
@@ -798,17 +813,22 @@ std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 struct TscScope {
     uint64_t t0;
     std::atomic<uint64_t>& acc;
-    explicit TscScope(std::atomic<uint64_t>& a) : t0(g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0), acc(a) {}
-    ~TscScope() { if (t0) acc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
+    unsigned weight;
+    // All nested parts share one draw sample. Constant-buffer work outside
+    // draws uses an independent stream so it cannot skip later draw samples.
+    explicit TscScope(std::atomic<uint64_t>& a, unsigned w)
+        : t0(w ? __rdtsc() : 0), acc(a), weight(w) {}
+    ~TscScope() { if (t0) acc.fetch_add((__rdtsc() - t0) * weight, std::memory_order_relaxed); }
 };
 struct DrawTimer {
-    uint64_t t0 = g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0, driver = 0;
+    const unsigned weight = SampleWeight(t_draw_sampler);
+    uint64_t t0 = weight ? __rdtsc() : 0, driver = 0;
     ~DrawTimer()
     {
         if (!t0) return;
         const uint64_t all = __rdtsc() - t0;
-        g_tsc_draw_ours.fetch_add(all > driver ? all - driver : 0, std::memory_order_relaxed);
-        g_tsc_draw_driver.fetch_add(driver, std::memory_order_relaxed);
+        g_tsc_draw_ours.fetch_add((all > driver ? all - driver : 0) * weight, std::memory_order_relaxed);
+        g_tsc_draw_driver.fetch_add(driver * weight, std::memory_order_relaxed);
     }
 };
 struct DriverScope {
@@ -2275,7 +2295,7 @@ void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world
 void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact = nullptr)
 {
     if (e.kind != Kind::Draw || !CameraTracking() || !g_model.IsSceneDraw(e)) return;
-    TscScope timed(g_tsc_camera);
+    TscScope timed(g_tsc_camera, SampleWeight(t_camera_sampler));
     // Ranges read at this very draw stand for the draw's own upload version.
     std::array<CameraUpload, kCbBindSlots> exact_upload;
     if (exact) {
@@ -3117,13 +3137,13 @@ void PainterFinish(ID3D11DeviceContext* c)
     p.lines.Reset();
 }
 
-Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
+Ctx* DrawEvent(ID3D11DeviceContext* c, unsigned timing_weight, uint64_t vertices, bool indirect)
 {
     Ctx* x = Get(c);
     if (!x) return nullptr;
-    TscScope timed_event(g_tsc_part_event);
-    { TscScope timed(g_tsc_part_jitter); VpjBeforeDraw(c, x, vertices); }
-    { TscScope timed(g_tsc_part_coarse); CoarseBeforeDraw(c, x); }
+    TscScope timed_event(g_tsc_part_event, timing_weight);
+    { TscScope timed(g_tsc_part_jitter, timing_weight); VpjBeforeDraw(c, x, vertices); }
+    { TscScope timed(g_tsc_part_coarse, timing_weight); CoarseBeforeDraw(c, x); }
     PainterBeforeDraw(c, x, vertices);
     const auto refresh_samplers = [&] {
         const uint64_t policy = SamplerPolicyKey();
@@ -3160,7 +3180,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     e.still_class = x->vpj_still_class;
     const bool camera_tracking = CameraTracking();
     if (camera_tracking) {
-        TscScope timed(g_tsc_camera);
+        TscScope timed(g_tsc_camera, timing_weight);
         std::memcpy(e.cb, x->cb, sizeof(e.cb));
         for (int i = 0; i < kCbBindSlots; ++i) {
             e.cb_first[i] = static_cast<uint16_t>(x->cb_first[i]);
@@ -3196,7 +3216,7 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         }
     }
     ExactSet exact;
-    if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
+    if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera, timing_weight); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
     Emit(x, c, e, {}, exact);
     if (!x->deferred) refresh_samplers(); // this draw may be the first after the scene (the HUD rules hand over inside Emit)
     return x;
@@ -4840,12 +4860,12 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, b
 }
 
 template<class Forward>
-void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool repeatable = true)
+void ForwardGameDraw(ID3D11DeviceContext* c, unsigned timing_weight, Ctx* state, Forward forward, bool repeatable = true)
 {
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
-    TscScope timed_forward(g_tsc_part_forward);
-    const auto mark = [&] { TscScope timed(g_tsc_part_reader); return CheckScreenReader(c, state); }();
+    TscScope timed_forward(g_tsc_part_forward, timing_weight);
+    const auto mark = [&] { TscScope timed(g_tsc_part_reader, timing_weight); return CheckScreenReader(c, state); }();
     // The draw event or this reader can complete the scene before the
     // same draw is forwarded. Restore it on that draw, not one draw later.
     if (state && !state->deferred && state->vpj_applied && !g_vpj_sample.load(std::memory_order_acquire))
@@ -5050,9 +5070,9 @@ void SeeThroughBeforeDraw(ID3D11DeviceContext* c, Ctx* x)
     g_see11.copies.fetch_add(1, std::memory_order_relaxed);
 }
 
-void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
+void HudFreeBeforeDraw(ID3D11DeviceContext* c, unsigned timing_weight, Ctx* x, const draw_replay::DrawArgs& a)
 {
-    TscScope timed(g_tsc_part_hud);
+    TscScope timed(g_tsc_part_hud, timing_weight);
     SeeThroughBeforeDraw(c, x);
     if (x && x->deferred && !t_inside) NoteListDrawWrites(c, x);
     if (!hud_free::Wanted() || !x || x->deferred || t_inside) return;
@@ -5069,10 +5089,10 @@ void HudFreeBeforeDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawAr
 
 // Draw replay (draw_replay.hpp): after the game's draw has run, a qualifying scene draw on the
 // immediate context is drawn again with stream output into this frame's position buffer.
-void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs& a)
+void ReplayAfterDraw(ID3D11DeviceContext* c, unsigned timing_weight, Ctx* x, const draw_replay::DrawArgs& a)
 {
     if (!x || !draw_replay::Active()) return;
-    TscScope timed(g_tsc_part_replay);
+    TscScope timed(g_tsc_part_replay, timing_weight);
     draw_replay::DrawFacts f;
     f.frame = g_frame;
     f.deferred = x->deferred;
@@ -5089,58 +5109,58 @@ void ReplayAfterDraw(ID3D11DeviceContext* c, Ctx* x, const draw_replay::DrawArgs
 void STDMETHODCALLTYPE DrawIndexed_d(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, count, false);
-    HudFreeBeforeDraw(c, x, {true, false, count, 1, start, 0, base});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed(c, count, start, base); });
-    ReplayAfterDraw(c, x, {true, false, count, 1, start, 0, base});
+    Ctx* x = DrawEvent(c, timer.weight, count, false);
+    HudFreeBeforeDraw(c, timer.weight, x, {true, false, count, 1, start, 0, base});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed(c, count, start, base); });
+    ReplayAfterDraw(c, timer.weight, x, {true, false, count, 1, start, 0, base});
 }
 void STDMETHODCALLTYPE Draw_d(ID3D11DeviceContext* c, UINT count, UINT start)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, count, false);
-    HudFreeBeforeDraw(c, x, {false, false, count, 1, start, 0, 0});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw(c, count, start); });
-    ReplayAfterDraw(c, x, {false, false, count, 1, start, 0, 0});
+    Ctx* x = DrawEvent(c, timer.weight, count, false);
+    HudFreeBeforeDraw(c, timer.weight, x, {false, false, count, 1, start, 0, 0});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw(c, count, start); });
+    ReplayAfterDraw(c, timer.weight, x, {false, false, count, 1, start, 0, 0});
 }
 void STDMETHODCALLTYPE DrawIndexedInstanced_d(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, INT base, UINT start_inst)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
-    HudFreeBeforeDraw(c, x, {true, false, count, inst, start, start_inst, base});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed_instanced(c, count, inst, start, base, start_inst); });
-    if (inst) ReplayAfterDraw(c, x, {true, false, count, inst, start, start_inst, base});
+    Ctx* x = DrawEvent(c, timer.weight, uint64_t(count) * (inst ? inst : 1), false);
+    HudFreeBeforeDraw(c, timer.weight, x, {true, false, count, inst, start, start_inst, base});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed_instanced(c, count, inst, start, base, start_inst); });
+    if (inst) ReplayAfterDraw(c, timer.weight, x, {true, false, count, inst, start, start_inst, base});
 }
 void STDMETHODCALLTYPE DrawInstanced_d(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, UINT start_inst)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, uint64_t(count) * (inst ? inst : 1), false);
-    HudFreeBeforeDraw(c, x, {false, false, count, inst, start, start_inst, 0});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_instanced(c, count, inst, start, start_inst); });
-    if (inst) ReplayAfterDraw(c, x, {false, false, count, inst, start, start_inst, 0});
+    Ctx* x = DrawEvent(c, timer.weight, uint64_t(count) * (inst ? inst : 1), false);
+    HudFreeBeforeDraw(c, timer.weight, x, {false, false, count, inst, start, start_inst, 0});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_instanced(c, count, inst, start, start_inst); });
+    if (inst) ReplayAfterDraw(c, timer.weight, x, {false, false, count, inst, start, start_inst, 0});
 }
 void STDMETHODCALLTYPE DrawIndexedInstancedIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT off)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, 0, true);
-    HudFreeBeforeDraw(c, x, {true, true});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed_indirect(c, b, off); }, false);
-    ReplayAfterDraw(c, x, {true, true});
+    Ctx* x = DrawEvent(c, timer.weight, 0, true);
+    HudFreeBeforeDraw(c, timer.weight, x, {true, true});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_indexed_indirect(c, b, off); }, false);
+    ReplayAfterDraw(c, timer.weight, x, {true, true});
 }
 void STDMETHODCALLTYPE DrawInstancedIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* b, UINT off)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, 0, true);
-    HudFreeBeforeDraw(c, x, {false, true});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_indirect(c, b, off); }, false);
-    ReplayAfterDraw(c, x, {false, true});
+    Ctx* x = DrawEvent(c, timer.weight, 0, true);
+    HudFreeBeforeDraw(c, timer.weight, x, {false, true});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_indirect(c, b, off); }, false);
+    ReplayAfterDraw(c, timer.weight, x, {false, true});
 }
 void STDMETHODCALLTYPE DrawAuto_d(ID3D11DeviceContext* c)
 {
     DrawTimer timer;
-    Ctx* x = DrawEvent(c, 0, true);
-    HudFreeBeforeDraw(c, x, {false, true});
-    ForwardGameDraw(c, x, [&] { DriverScope drv(timer); O(c, x).draw_auto(c); }, false);
-    ReplayAfterDraw(c, x, {false, true});
+    Ctx* x = DrawEvent(c, timer.weight, 0, true);
+    HudFreeBeforeDraw(c, timer.weight, x, {false, true});
+    ForwardGameDraw(c, timer.weight, x, [&] { DriverScope drv(timer); O(c, x).draw_auto(c); }, false);
+    ReplayAfterDraw(c, timer.weight, x, {false, true});
 }
 // A native compute pass sees the last small draws and can replace their colour through a UAV.
 void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
@@ -5171,7 +5191,7 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
     const HRESULT hr = O(c, x).map(c, r, sub, type, flags, m);
     if (x && CameraTracking() && SUCCEEDED(hr) && m && (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE || type == D3D11_MAP_WRITE ||
                                     type == D3D11_MAP_READ_WRITE)) {
-        TscScope timed(g_tsc_camera);
+        TscScope timed(g_tsc_camera, SampleWeight(t_camera_sampler));
         const Id id = IdOf(r);
         UINT size = 0;
         if (IsCandidate(id) && IsConstantBuffer(r, &size)) {
@@ -5199,7 +5219,7 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
             O(c, x).unmap(c, r, sub);
             return;
         }
-        TscScope timed(g_tsc_camera);
+        TscScope timed(g_tsc_camera, SampleWeight(t_camera_sampler));
         UINT size = 0;
         bool cb = false;
         {
@@ -5230,7 +5250,7 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
 void UpdateCommon(ID3D11DeviceContext* c, Ctx* x, ID3D11Resource* r, const D3D11_BOX* box, const void*& src, std::vector<uint8_t>& tmp)
 {
     if (!x || !r || !src || !CameraTracking()) return;
-    TscScope timed(g_tsc_camera);
+    TscScope timed(g_tsc_camera, SampleWeight(t_camera_sampler));
     UINT size = 0;
     bool cb = false;
     {
@@ -6258,8 +6278,12 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
             g_cal_qpc0.store(uint64_t(q.QuadPart));
             g_cal_tsc0.store(__rdtsc());
         }
-        const bool timed = (++frames & 7) == 0;
-        g_time_frame.store(timed, std::memory_order_relaxed);
+        const unsigned mode = cpu_timing::configured.load(std::memory_order_relaxed);
+        const unsigned frame = static_cast<unsigned>(frames++);
+        const bool timed = mode == cpu_timing::Sampled ? cpu_timing::SampleFrame(frame) :
+                           mode == cpu_timing::Whole && (frame & 7) == 7;
+        g_timing_state.store(!timed ? 0u : mode == cpu_timing::Whole ? 1u : kSampleFrame | (frame / cpu_timing::kFrameStride),
+                             std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
     g_vpj_seen_draw = g_vpj_mixed = false;
@@ -7012,7 +7036,7 @@ int FormatStatus(char* out, unsigned long n)
                          "viewport_jitter{route=%d on=%d frames=%llu scene_draws=%llu last_frame_draws=%u sets=%llu restores=%llu unknown_viewports=%llu mixed=%llu} "
                          "exact_ranges{reads=%llu failed=%llu draws=%llu} "
                          "camera_path{steps=%llu reversals=%llu jumps=%llu} "
-                         "jitter_told{px=%.4f,%.4f unshifted_colour_draws=%llu} cpu_ms_per_frame{camera=%.3f draw_ours=%.3f draw_driver=%.3f timed_frames=%llu} "
+                         "jitter_told{px=%.4f,%.4f unshifted_colour_draws=%llu} cpu_ms_per_frame{camera=%.3f draw_ours=%.3f draw_driver=%.3f timed_frames=%llu} cpu_timing=%u "
                          "scene{picture=%s layered_frames=%llu colour_fmt=%u colour_float=%d} "
                          "scene_boundary{selected=%llu draws=%u scene_draws=%u reads=%u after_scene_read=%u after_scene_draw=%u "
                          "learned_read=%u learned_hud=%u backbuffer=%d color_samples=%u depth_samples=%u "
@@ -7051,7 +7075,7 @@ int FormatStatus(char* out, unsigned long n)
                          static_cast<unsigned long long>(s.camera_jumps), told[0], told[1],
                          static_cast<unsigned long long>(g_vpj_unshifted.load()),
                          cpu_ms(g_tsc_camera), cpu_ms(g_tsc_draw_ours), cpu_ms(g_tsc_draw_driver),
-                         static_cast<unsigned long long>(g_timed_frames.load()),
+                         static_cast<unsigned long long>(g_timed_frames.load()), cpu_timing::configured.load(std::memory_order_relaxed),
                          scene_layered ? "after-layers" : "most-drawn", static_cast<unsigned long long>(scene_layered_frames),
                          scene_format, scene_float ? 1 : 0,
                          static_cast<unsigned long long>(placement.selected_frames),
