@@ -2926,7 +2926,7 @@ HRESULT Present(const PresentArgs& a)
     job.render_ms = c->render_ms;
     job.frame_generation = live || c->worker_owner;
     if (job.count) {
-        std::lock_guard lock(c->referee_mutex);
+        std::lock_guard referee_lock(c->referee_mutex);
         job.referee_generation = c->referee_generation;
     }
     job.queue = a.queue;
