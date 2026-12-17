@@ -7,7 +7,6 @@
 #include "host_dx12/settings.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "core/first_setup.hpp"
-#include "core/block_evidence.hpp"
 #include "host_dx12/ffx_flow/ffx_flow.hpp"
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/nvof/flow_expand.hpp"
@@ -72,9 +71,7 @@ constexpr unsigned kStillTileTable=18,kStillRegionsTable=19,kTables=20;
 constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut_show
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
-static_assert(kGridBytes==40*24); // still_regions: eight packed block counts follow the 40 sites
-constexpr unsigned kVoteBytes=8*sizeof(uint32_t), kSceneBytes=kGridBytes+kVoteBytes;
-constexpr unsigned kReadback=272+kSceneBytes; // counters 0..47, timestamps 48..63, candidates 64..107, screen fit 112..271
+constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..107, screen fit 112..271
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {
@@ -90,7 +87,6 @@ struct Slot {
     na::referee::CoverageFit coverage_fit{};
     CameraLane camera_lane = CameraLane::None;
     uint64_t camera_source = 0, grid_previous = 0;
-    bool block_votes = false;
     uint64_t previous=0,record_id=0;
     uint32_t requested=0,active=0;
     bool repeat_recorded=false, repeat_trace=false;
@@ -122,8 +118,6 @@ struct Context {
     ComPtr<ID3D12PipelineState> pso_measure,pso_cut_state,pso_cut_show;
     ComPtr<ID3D12PipelineState> pso_still_tile,pso_still_regions;
     ComPtr<ID3D12Resource> still_tiles,still_regions,scene_grid;
-    // Per working size/device, independent DX11 and DX12 histories.
-    na::fold::BlockEvidence blocks[2];
     ComPtr<ID3D12Resource> raw,expanded,residual,valid,mask,counters,zero,hist[2];
     ComPtr<ID3D12Resource> total,cut_state; // measured total motion (RG32F); the scene cut's 16-byte state, always UAV
     // VARIANT: flow/frame-candidates (flow_shaders.hpp kCandidateShader). All four programs or none.
@@ -303,7 +297,7 @@ bool build(Context& c,ID3D12Device* device,ID3D12CommandQueue* queue,unsigned w,
     if(!programs(c) || !c.expand.Init(device,1) || !c.derive.Init(device,1,na::motion::gpu::Arbiter::Passes::DeriveResidual))return false;
     c.fit.Init(device); // optional: without it the camera motion is used unchanged (Ready() false)
     c.jitter_probe.Init(device);
-    if(c.pso_still_regions)c.buffer(kSceneBytes,D3D12_HEAP_TYPE_DEFAULT,U,c.scene_grid);
+    if(c.pso_still_regions)c.buffer(kGridBytes,D3D12_HEAP_TYPE_DEFAULT,U,c.scene_grid);
     if(c.pso_still_regions &&
        !(c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_tiles,64,16,S) &&
          c.tex(DXGI_FORMAT_R32G32B32A32_FLOAT,c.still_regions,4,2,S)))c.pso_still_regions.Reset();
@@ -406,23 +400,13 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
         }s.probe=false;
     }
     if(!s.pair)continue;
-    if(s.grid_previous || s.block_votes){
-        D3D12_RANGE range{s.grid_previous ? 272u : 272u+kGridBytes, s.block_votes ? kReadback : 272u+kGridBytes};
-        void* data=nullptr;
+    if(s.grid_previous){
+        D3D12_RANGE range{272,kReadback};void* data=nullptr;
         if(SUCCEEDED(s.readback->Map(0,&range,&data))){
-            const auto* bytes=static_cast<const unsigned char*>(data)+272;
-            if(s.grid_previous){
-                na::camera::scene::Evidence evidence{s.camera_source,s.frame,s.grid_previous,c.w,c.h,{}};
-                memcpy(evidence.sites.data(),bytes,kGridBytes);
-                na::camera::scene::Retired(s.camera_lane==CameraLane::Dx11).Publish(evidence);
-            }
-            if(s.block_votes){
-                uint32_t votes[8];
-                memcpy(votes,bytes+kGridBytes,kVoteBytes);
-                auto& blocks=c.blocks[s.camera_lane==CameraLane::Dx11 ? 0 : 1];
-                blocks.Observe(s.record_id,s.camera_source,s.frame,votes);
-            }
+            na::camera::scene::Evidence evidence{s.camera_source,s.frame,s.grid_previous,c.w,c.h,{}};
+            memcpy(evidence.sites.data(),static_cast<const unsigned char*>(data)+272,kGridBytes);
             D3D12_RANGE none{};s.readback->Unmap(0,&none);
+            na::camera::scene::Retired(s.camera_lane==CameraLane::Dx11).Publish(evidence);
         }
     }
     na::motion::gpu::FitResult r{};
@@ -609,7 +593,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(image<0){auto next=std::make_unique<Image>();if(!c->allocate_image(*next)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
         image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
     slot.coverage_fit = {};
-    slot.block_votes=false; slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
+    slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.requested=settings::Get().motion_checks.load(std::memory_order_relaxed);
     slot.repeat_recorded=slot.repeat_trace=false;
     slot.active=0;slot.previous=f.previous;slot.block_x=f.block_x;slot.block_y=f.block_y;
@@ -706,28 +690,16 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
             still.frame_reset=1;
             still.jitter_x=raster.x;still.jitter_y=raster.y;
             c->srv(work,kStillRegionsTable,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);
-            slot.grid_previous=prev.frame;
+            c->raw_uav(work,kStillRegionsTable,kUav+2,c->scene_grid.Get(),kGridBytes/4);
         }
-        // Piggyback on the existing stillness groups and retired pair. No
-        // extra dispatch, synchronous readback or votes from a folded input.
-        if(f.block_x==2 && f.block_y==2 && same_picture_space && f.source_generation &&
-           f.picture_scale_x==1 && f.picture_scale_y==1 && w>=256 && h>=128 && prev.raster_confirmed &&
-           c->scene_grid && f.camera_lane!=CameraLane::None &&
-           settings::Get().performance_centre.load(std::memory_order_relaxed)){
-            still.frame_reset|=2u;
-            c->srv(work,kStillRegionsTable,6,color,d.Format);
-            slot.block_votes=true;
-        }
-        if(still.frame_reset)c->raw_uav(work,kStillRegionsTable,kUav+2,c->scene_grid.Get(),kSceneBytes/4);
         c->uav(work,kStillRegionsTable,kUav,c->still_regions.Get(),DXGI_FORMAT_R32G32B32A32_FLOAT);
-        c->dispatch(l,work,kStillRegionsTable,c->pso_still_regions.Get(),still,false,slot.grid_previous ? 24 : 4,2);
+        c->dispatch(l,work,kStillRegionsTable,c->pso_still_regions.Get(),still,false,still.frame_reset ? 24 : 4,2);
         move(l,c->still_regions.Get(),U,S);
         if(still.frame_reset){
             move(l,c->scene_grid.Get(),U,D3D12_RESOURCE_STATE_COPY_SOURCE);
-            const unsigned start=slot.grid_previous ? 0 : kGridBytes;
-            const unsigned end=slot.block_votes ? kSceneBytes : kGridBytes;
-            l->CopyBufferRegion(slot.readback.Get(),272+start,c->scene_grid.Get(),start,end-start);
+            l->CopyBufferRegion(slot.readback.Get(),272,c->scene_grid.Get(),0,kGridBytes);
             move(l,c->scene_grid.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,U);
+            slot.grid_previous=prev.frame;
         }
         out.still_regions=c->still_regions.Get();
         if(f.frame % 600 == 0)na::eventlog::Emit("flow_stillness",
@@ -1063,10 +1035,6 @@ void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed)
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
 void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
-    // A submitted reset, level change or missing pair ends this run of
-    // samples. Later retirement of older lists cannot bring it back.
-    if(!slot.block_votes && t.frame.camera_lane!=CameraLane::None)
-        c->blocks[t.frame.camera_lane==CameraLane::Dx11 ? 0 : 1].Clear(slot.record_id);
     im.verify_stillness=t.frame.verify_stillness;im.block_x=t.frame.block_x;im.block_y=t.frame.block_y;
     im.motion_checks=t.origin.checks;
     im.depth_encoding=t.depth_encoding;im.lane=t.frame.camera_lane;im.source_generation=t.frame.source_generation;
@@ -1138,15 +1106,6 @@ int FormatCutNumbers(char* out,size_t n){
         s.screen_theta[0],s.screen_theta[1],static_cast<unsigned long long>(s.total_cuts),static_cast<unsigned long long>(s.total_pairs));
 }
 void Reset(){std::lock_guard<std::mutex> lock(mutex);current.reset();cached.clear();last_submit_tick=sample_tick=0;stats={};}
-bool BlockCentred(CameraLane lane, uint64_t source, uint64_t frame, uint64_t rate_since,
-                  unsigned width, unsigned height)
-{
-    if(lane==CameraLane::None || !source || !settings::Get().performance_centre.load(std::memory_order_relaxed) ||
-       settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed))return false;
-    std::unique_lock<std::mutex> lock(mutex,std::try_to_lock);
-    return lock && current && current->w==width && current->h==height &&
-        current->blocks[lane==CameraLane::Dx11 ? 0 : 1].Use(source,frame,rate_since);
-}
 Stats GetStats(){na::nr::native::Maintain();std::lock_guard<std::mutex> lock(mutex);if(current){collect(*current);stats.colour_jitter_convention=static_cast<uint32_t>(current->raster_confirmed?na::jitter::Convention::Raster:current->colour_jitter.Get());stats.colour_jitter_epoch=current->colour_jitter.Epoch();}const auto now=GetTickCount64();stats.submit_age_ms=last_submit_tick?now-last_submit_tick:0;stats.sample_age_ms=sample_tick?now-sample_tick:0;return stats;}
 void DescribeStats(const Stats& s,char* text,size_t capacity){
     if(!text || !capacity)return;
