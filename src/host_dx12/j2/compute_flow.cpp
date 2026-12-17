@@ -688,12 +688,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     const bool can_fit = !f.total && camera.fit_basis && c->fit.Ready();
     const bool fine_pair = engine_cand && can_fit && same_picture_space &&
         f.raster_confirmed && prev.raster_confirmed && !f.coverage_trial && !prev.coverage_trial;
-    const unsigned fractions = fine_pair ? settings::Get().motion_fraction.load(std::memory_order_relaxed) : 0u;
+    const unsigned fractions = fine_pair ? (settings::Get().motion_fraction.load(std::memory_order_relaxed) & 14u) : 0u;
     slot.fractions=fractions;
     if(engine_cand){
         stats.cand_on=true;++stats.engine_candidates;
         Constants cc=cb;cc.cost_max=(std::max)(8u,cb.gw*cb.gh/100u);cc.snap=f.engine_scale/32.f;
-        cc.mode=fractions & 1u; // candidate shader: half_steps, independent of HDR
+        cc.mode=0; // whole-pixel candidate grid, independent of HDR
         const unsigned groups_x=(cb.gw+7)/8,groups_y=(cb.gh+7)/8;
         const auto kCommon0=D3D12_RESOURCE_STATE_COMMON;
         move(l,f.engine_grid,kCommon0,S);move(l,c->engine_whole.Get(),S,U);

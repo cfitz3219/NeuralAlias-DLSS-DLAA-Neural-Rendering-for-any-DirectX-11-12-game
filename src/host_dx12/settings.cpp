@@ -362,10 +362,10 @@ void Load()
     PollHiddenSettings(); // records the ini times, so only a later edit counts as a change
     wchar_t fraction[8]{};
     if (g_ini_defaults[0]) GetPrivateProfileStringW(L"diagnostics", L"motion_fraction", L"", fraction, 8, g_ini_defaults);
-    const unsigned bits = fraction[0] >= L'0' && fraction[0] <= L'7' && !fraction[1] ? unsigned(fraction[0] - L'0') : 7u;
+    const unsigned bits = fraction[0] >= L'0' && fraction[0] <= L'7' && !fraction[1] ? (unsigned(fraction[0] - L'0') & 6u) : 6u;
     const bool texture = !g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_texture_fit", 1, g_ini_defaults) != 0;
     g_settings.motion_fraction.store(bits | (texture ? 0u : 8u));
-    na::eventlog::Emit("motion_fraction", "offset=%u fit=%u image=%u texture=%u", bits & 1u,
+    na::eventlog::Emit("motion_fraction", "offset=0 fit=%u image=%u texture=%u",
                        (bits >> 1) & 1u, bits >> 2, texture ? (bits >> 2) : 0u);
     // Insertion mode is an explicit per-game deployment choice, never inherited
     // from another game's global menu preferences.
