@@ -82,6 +82,11 @@ private:
     bool lod_open_ = false;
     void SetLodText();
     void SetLodOpen(bool open);
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    bool world_method_offered_ = false, world_method_open_ = false;
+    int world_method_ = 0;
+    Rml::String world_method_text_;
+    void SetWorldMethodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);
     bool preparing_ = false, failed_ = false, engaged_ = false;
     bool color_contrast_offered_ = false;

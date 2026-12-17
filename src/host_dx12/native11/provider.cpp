@@ -4621,6 +4621,7 @@ void WorldRouteFrame(uint64_t ended)
     auto& r = g_route;
     auto& st = r.status;
     auto& verdicts = g_world_verdicts;
+    referee::NoteWorldMethod(); // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     const uint32_t asked = g_world_level.load();
     const auto outside = WorldHold(g_world_frame_hold.exchange(0, std::memory_order_relaxed));
     // world/speed-trial: the frame interval, present to present on this (the presenting) thread.
@@ -4645,7 +4646,7 @@ void WorldRouteFrame(uint64_t ended)
     }
     // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
     referee::RecallWorldVerdict(verdicts, false, asked);
-    if (verdicts.Folded(asked)) {
+    if (referee::WorldFoldedNow(verdicts, asked)) { // TEMPORARY (was verdicts.Folded): comparison control, remove before merge (Cort 2026-12-16)
         referee::WorldTrialFrame(verdicts, false, asked, false, 0.0);
         HoldDecidedWorld(r, asked, ended);
         return;
@@ -4769,8 +4770,9 @@ void WorldRouteFrame(uint64_t ended)
             mix.Describe(detail, sizeof detail);
             std::snprintf(text, sizeof text, "a frame mixed small and full-size drawing: %s", detail);
         }
-        if (code) {
-            referee::FoldWorldLevel(verdicts, false, asked, code, text, remember);
+        // TEMPORARY (was `if (code) { FoldWorldLevel(...);`): comparison control, remove before merge (Cort 2026-12-16).
+        // With a method picked by hand in the menu nothing is ended and the frame carries on.
+        if (code && referee::FoldWorldLevel(verdicts, false, asked, code, text, remember)) {
             HoldDecidedWorld(r, asked, ended);
             return;
         }
@@ -6467,7 +6469,10 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (!x.world) continue;
         x.world->proof_current.store(g_screen.KnowsProof(x.world->proof), std::memory_order_relaxed);
         // A level decided Fold for this run lets its small pictures go (world/all-or-nothing).
-        if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth || g_world_verdicts.Folded(x.world->level)) x.world.reset();
+        // TEMPORARY (was g_world_verdicts.Folded, and no method check): comparison control, remove before merge (Cort 2026-12-16).
+        // The Fold picked by hand in the menu lets them go too.
+        if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth || referee::WorldFoldedNow(g_world_verdicts, x.world->level) ||
+            !na::settings::WorldSmallOffered()) x.world.reset();
     }
     g_sel_depth.store(s.depth, std::memory_order_relaxed);
     const Id permitted_depth = g_depth_permitted.load(std::memory_order_relaxed);
@@ -6698,7 +6703,8 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_ctx.find(static_cast<ID3D11DeviceContext*>(context));
     if (it == g_ctx.end() || !g_swap || level != g_world_level.load()) return hold(WorldHold::Preparing);
-    if (g_world_verdicts.Folded(level)) return hold(WorldHold::Decided); // no small pictures for a level decided Fold
+    // TEMPORARY (was g_world_verdicts.Folded): comparison control, remove before merge (Cort 2026-12-16)
+    if (referee::WorldFoldedNow(g_world_verdicts, level)) return hold(WorldHold::Decided); // no small pictures for a level decided Fold
     if (f.screen_proof != g_screen.Proof()) return hold(WorldHold::Reader);
     if (f.color.resource == g_backbuffer) return hold(WorldHold::OnScreen);
     if (!g_model.IsDisplayExtent(g_model.Current().color_info)) return hold(WorldHold::OtherSize);
@@ -6816,7 +6822,7 @@ WorldRouteStatus WorldRoute()
 bool WorldFolded(uint32_t level)
 {
     std::lock_guard<std::mutex> lock(g_mu);
-    return g_world_verdicts.Folded(level);
+    return referee::WorldFoldedNow(g_world_verdicts, level); // TEMPORARY (was g_world_verdicts.Folded): comparison control, remove before merge (Cort 2026-12-16)
 }
 
 void SetVisibilityChecksSmall(bool on)

@@ -1019,6 +1019,22 @@ void DrawLiveDlaa()
                 if (line[0]) Hint(line);
             }
         }
+        {   // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+            // How Quality and Performance are made, to compare by eye. Live, not saved (settings world_method).
+            const char* kMethods[] = {"Automatic", "World Drawn Small", "Fold"};
+            const uint32_t method_now = na::settings::WorldMethod();
+            BeginRow("Upscaling method (test)", "Automatic: the world drawn small where it holds up, the Fold otherwise. World Drawn Small: kept, no timing trial, nothing remembered. Fold: the shaders method only. For comparison; not saved.", S(300));
+            ImGui::SetNextItemWidth(S(150));
+            if (ImGui::BeginCombo("##worldmethod", kMethods[method_now])) {
+                for (uint32_t i = 0; i < 3; ++i)
+                    if (ImGui::Selectable(kMethods[i], i == method_now) && i != method_now) {
+                        fs.world_method.store(i, std::memory_order_relaxed);
+                        na::eventlog::Emit("glass_menu", "action=world_method value=%s panel=1", kMethods[i]);
+                    }
+                ImGui::EndCombo();
+            }
+            EndRow();
+        }
     }
     char native_status[200]{};
     const bool recording_ready = na::on12::NativeRoute() ? na::native_d3d11::FormatMenuStatus(native_status, sizeof native_status) : st.active;

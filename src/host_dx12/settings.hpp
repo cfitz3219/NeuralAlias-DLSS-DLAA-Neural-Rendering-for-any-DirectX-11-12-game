@@ -194,6 +194,11 @@ struct Settings {
     // (core/referee_world_verdict.hpp). The Fold stays the fallback everywhere. 0 = shelved: the levels are
     // shown by the shaders method (the Fold) only.
     std::atomic<uint32_t> world_small_offered{1};
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    // How Quality and Performance are made, picked in the menu to compare by eye. 0 Automatic (the rules
+    // above), 1 the world drawn small, kept (no timing trial, nothing remembered or ended for the game), 2 the
+    // Fold only (as world_small_offered = 0). Live, never saved: every launch starts on Automatic.
+    std::atomic<uint32_t> world_method{0};
     // VARIANT: flow/nvidia-on-block-shaded-levels
     // 1 (default since 2026-12-11): with no camera in use, Quality and Performance in the shaders method are
     // measured on the WHOLE picture, by NVIDIA's engine (its blocks averaged in the engine's encode, only the
@@ -300,6 +305,13 @@ inline float LodBias(const Settings& s) { return static_cast<float>(LodBiasX100(
 // At full resolution (DLAA).
 inline int32_t DlaaMipBiasX100(const Settings& s) { return LodBiasX100(s, 0); }
 inline float DlaaMipBias(const Settings& s) { return static_cast<float>(DlaaMipBiasX100(s)) / 100.0f; }
+
+// TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+// The menu's "Upscaling method (test)": see world_method above.
+inline constexpr uint32_t kWorldMethodAutomatic = 0, kWorldMethodDrawnSmall = 1, kWorldMethodFold = 2;
+inline uint32_t WorldMethod() { const uint32_t m = Get().world_method.load(std::memory_order_relaxed); return m <= kWorldMethodFold ? m : kWorldMethodAutomatic; }
+// The world drawn small is tried at all: offered, and the Fold is not picked by hand.
+inline bool WorldSmallOffered() { return Get().world_small_offered.load(std::memory_order_relaxed) && WorldMethod() != kWorldMethodFold; }
 
 // Consolidation build policy. Keep saved modes and experimental code available
 // for future builds, but gate production activation before installing hooks.

@@ -7,6 +7,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/settings.hpp"
 
+#include <atomic>
 #include <cstdio>
 
 namespace na::referee {
@@ -16,6 +17,28 @@ namespace na::referee {
 // the Fold for the next look.
 inline uint64_t WorldRelookGapFrames() { return na::settings::Get().world_relook_gap.load(std::memory_order_relaxed); }
 
+// TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+// The method picked in the menu (settings world_method). Only Automatic decides, remembers or ends anything: a
+// verdict is never given, read or kept while a method is picked by hand, so going back to Automatic carries on
+// where it was.
+inline bool WorldMethodAutomatic() { return na::settings::WorldMethod() == na::settings::kWorldMethodAutomatic; }
+inline bool WorldMethodDrawnSmall() { return na::settings::WorldMethod() == na::settings::kWorldMethodDrawnSmall; }
+// A level decided Fold for this run, unless the world drawn small is picked by hand (it is drawn small anyway).
+inline bool WorldFoldedNow(const WorldVerdicts& v, uint32_t level) { return v.Folded(level) && !WorldMethodDrawnSmall(); }
+// Called once per presented frame by either route: the log is told once when the method changes.
+inline void NoteWorldMethod()
+{
+    static std::atomic<uint32_t> told{na::settings::kWorldMethodAutomatic};
+    const uint32_t now = na::settings::WorldMethod();
+    if (told.exchange(now, std::memory_order_relaxed) == now) return;
+    if (now == na::settings::kWorldMethodDrawnSmall)
+        eventlog::Emit("world_method", "mode=small why=\"forced from the menu for comparison\"");
+    else if (now == na::settings::kWorldMethodFold)
+        eventlog::Emit("world_method", "mode=fold why=\"forced from the menu for comparison\"");
+    else
+        eventlog::Emit("world_method", "mode=automatic why=\"chosen from the menu: the usual rules again\"");
+}
+
 inline const char* WorldVerdictEvent(bool dx12) { return dx12 ? "dx12_world_verdict" : "native11_world_verdict"; }
 inline const char* WorldTrialEvent(bool dx12) { return dx12 ? "dx12_world_trial" : "native11_world_trial"; }
 
@@ -23,6 +46,7 @@ inline const char* WorldTrialEvent(bool dx12) { return dx12 ? "dx12_world_trial"
 inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
 {
     if (!level || level >= WorldVerdicts::kLevels) return;
+    if (!WorldMethodAutomatic()) return; // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     auto& l = v.At(level);
     if (l.asked_memory) return;
     l.asked_memory = true;
@@ -43,9 +67,14 @@ inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
 
 // The level stays on the shaders method for the rest of the run. `remember`: the reason is also kept for this
 // game (a frame that mixed, a slower timing). A reason that says nothing lasting about the game (a new reader met
-// too soon after the last look) is not kept: the next launch tries again. False when already decided Fold.
+// too soon after the last look) is not kept: the next launch tries again. False when already decided Fold, or
+// when a method is picked by hand in the menu (nothing is ended then).
 inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const char* code, const char* why, bool remember = true)
 {
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    // A method picked by hand ends no level: the world drawn small stays (the Referee's picture check still holds
+    // a picture that is wrong every way), or the Fold shows anyway.
+    if (!WorldMethodAutomatic()) return false;
     if (!v.Decide(level, WorldVerdict::Fold, code, why)) return false;
     if (v.trial_level == level) { v.trial.Stop(); v.trial_level = 0; }
     eventlog::Emit(WorldVerdictEvent(dx12), "level=%u verdict=fold remembered=0 kept_for_game=%d code=%s why=\"%s\"", level, remember ? 1 : 0, code, why);
@@ -59,6 +88,15 @@ inline bool FoldWorldLevel(WorldVerdicts& v, bool dx12, uint32_t level, const ch
 inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level, bool trial_frame, double interval_ms)
 {
     if (!v.trial.Running()) return WorldVerdict::Open;
+    if (!WorldMethodAutomatic()) {
+        // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+        // A method picked by hand: the trial ends unfinished, nothing is decided. Back on Automatic it starts again.
+        eventlog::Emit(WorldTrialEvent(dx12), "level=%u state=abandoned block=%u frame_in_block=%u why=\"%s\"", v.trial_level, v.trial.Block(),
+                       v.trial.InBlock(), "a method was picked by hand in the menu");
+        v.trial.Stop();
+        v.trial_level = 0;
+        return WorldVerdict::Open;
+    }
     if (v.trial_level == level && !trial_frame) {
         // The route stopped being live at this level for a while (a look at a new reader, a wait on the Fold, a
         // frame held as a whole): the trial waits. The block in progress starts again when the level is live
@@ -109,6 +147,7 @@ inline WorldVerdict WorldTrialFrame(WorldVerdicts& v, bool dx12, uint32_t level,
 // it runs for this level.
 inline bool WorldTrialBegin(WorldVerdicts& v, bool dx12, uint32_t level)
 {
+    if (!WorldMethodAutomatic()) return false; // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     if (v.Trialling(level)) return true;
     if (v.Of(level) != WorldVerdict::Open || v.trial.Running()) return false;
     v.trial.Start();

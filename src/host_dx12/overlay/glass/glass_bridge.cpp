@@ -200,6 +200,14 @@ void SetReflex(int mode)
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=reflex value=%s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
 }
+// TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+// "Upscaling method (test)": live, not saved (settings world_method). Both routes read it every frame.
+void SetWorldMethod(int method)
+{
+    if (method < 0 || method > 2) return;
+    na::settings::Get().world_method.store(static_cast<uint32_t>(method), std::memory_order_relaxed);
+    na::eventlog::Emit("glass_menu", "action=world_method value=%s", method == 1 ? "World Drawn Small" : method == 2 ? "Fold" : "Automatic");
+}
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
@@ -501,6 +509,9 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.lod_word = !s.enabled ? "" : applied ? "Applied" : "Preparing";
     }
     FillDebug(s, native11);
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    s.world_method_offered = true; // the added-DLSS route: Quality and Performance are here
+    s.world_method = static_cast<int>(na::settings::WorldMethod());
 
     {   // DLSS | FSR 3.1 (More). The family shown is the one in use; while a switch is on its way the old one stays.
         const na::dlss::UpscalerMenu choice = na::dlss::GetUpscalerMenu();
@@ -550,6 +561,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_lod = &SetLod;
     a.set_reflex = &SetReflex;
     a.debug = &DebugAction;
+    a.set_world_method = &SetWorldMethod; // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     g_close_menu = close;
     a.open_full_menu = open_full_menu;
     a.close = close;

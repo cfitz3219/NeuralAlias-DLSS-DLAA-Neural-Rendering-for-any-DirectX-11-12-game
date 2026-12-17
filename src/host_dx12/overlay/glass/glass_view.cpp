@@ -77,12 +77,32 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
             return;
         }
     });
-    // A press anywhere outside the LOD number and its list puts the list away.
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    // "Upscaling method (test)": the same button and upward list as LOD Bias.
+    c.Bind("world_method_offered", &world_method_offered_);
+    c.Bind("world_method", &world_method_);
+    c.Bind("world_method_text", &world_method_text_);
+    c.Bind("world_method_open", &world_method_open_);
+    c.BindEventCallback("toggle_world_method", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        SetWorldMethodOpen(!world_method_open_ && world_method_offered_);
+    });
+    c.BindEventCallback("pick_world_method", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !world_method_open_) return;
+        const int m = args[0].Get<int>(-1);
+        SetWorldMethodOpen(false);
+        if (m < 0 || m > 2 || m == world_method_) return;
+        if (actions_.set_world_method) actions_.set_world_method(m);
+    });
+    // A press anywhere outside the LOD number (or the method button) and its list puts the list away.
     c.BindEventCallback("body_down", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
-        if (!lod_open_) return;
-        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode())
-            if (e->GetId() == "lodbox") return;
-        SetLodOpen(false);
+        if (!lod_open_ && !world_method_open_) return;
+        bool in_lod = false, in_method = false;
+        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode()) {
+            if (e->GetId() == "lodbox") in_lod = true;
+            if (e->GetId() == "wmbox") in_method = true; // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+        }
+        if (!in_lod) SetLodOpen(false);
+        if (!in_method) SetWorldMethodOpen(false); // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     });
     c.Bind("loupe_available", &loupe_available_);
     c.Bind("loupe_open", &loupe_open_);
@@ -332,11 +352,18 @@ void View::SetMoreOpen(bool open)
     // More always opens on its own two cards; the Debug menu is one press further.
     if (!open && Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
     if (!open) SetLodOpen(false);
+    if (!open) SetWorldMethodOpen(false); // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
 }
 
 void View::SetLodOpen(bool open)
 {
     if (Assign(lod_open_, open) && model_) model_.DirtyVariable("lod_open");
+}
+
+// TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+void View::SetWorldMethodOpen(bool open)
+{
+    if (Assign(world_method_open_, open) && model_) model_.DirtyVariable("world_method_open");
 }
 
 void View::SetLodText()
@@ -440,6 +467,16 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(debug_note_, Rml::String(s.debug_note))) dirty("debug_note");
     if (Assign(lod_, s.lod_x100 < 0 ? 0 : s.lod_x100 > 300 ? 300 : s.lod_x100) || lod_text_.empty()) { dirty("lod"); SetLodText(); }
     if (!lod_can_) SetLodOpen(false);
+    {   // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+        if (Assign(world_method_offered_, s.world_method_offered && actions_.set_world_method)) dirty("world_method_offered");
+        const int m = s.world_method >= 0 && s.world_method <= 2 ? s.world_method : 0;
+        if (Assign(world_method_, m) || world_method_text_.empty()) {
+            dirty("world_method");
+            world_method_text_ = m == 1 ? "World Drawn Small" : m == 2 ? "Fold" : "Automatic";
+            dirty("world_method_text");
+        }
+        if (!world_method_offered_) SetWorldMethodOpen(false);
+    }
     bool levels_changed = levels_.size() != s.levels.size();
     for (size_t i = 0; !levels_changed && i < levels_.size(); ++i)
         levels_changed = levels_[i].name != s.levels[i].name || levels_[i].offered != s.levels[i].offered;

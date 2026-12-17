@@ -205,9 +205,11 @@ public:
     Clock::time_point last_present{};
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
-        auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
-        // A level decided Fold for this run prepares no reduced scene (world/all-or-nothing).
-        if (requested && requested < 32 && (folded_levels.load(std::memory_order_relaxed) >> requested & 1u)) requested = 0;
+        // TEMPORARY (was world_small_offered, and no method check): comparison control, remove before merge (Cort 2026-12-16)
+        auto requested = settings::WorldSmallOffered() ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
+        // A level decided Fold for this run prepares no reduced scene (world/all-or-nothing), unless the world drawn
+        // small is picked by hand in the menu (TEMPORARY, as above).
+        if (requested && requested < 32 && (folded_levels.load(std::memory_order_relaxed) >> requested & 1u) && !referee::WorldMethodDrawnSmall()) requested = 0;
         return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
     }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
@@ -884,7 +886,9 @@ static void WorldPresent(Automatic& a) {
     using Check=referee::WorldCheck;
     auto& s=a.stats;
     ++a.presents;
-    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
+    referee::NoteWorldMethod(); // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    // TEMPORARY (was world_small_offered): comparison control, remove before merge (Cort 2026-12-16)
+    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::WorldSmallOffered()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
     // world/speed-trial: the frame interval, present to present on the presenting thread.
@@ -896,7 +900,7 @@ static void WorldPresent(Automatic& a) {
     if(!requested)referee::WorldTrialFrame(a.verdicts,true,0,false,0.0); // a trial in progress is abandoned
     // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
     if(requested)referee::RecallWorldVerdict(a.verdicts,true,requested);
-    if(requested&&a.verdicts.Folded(requested)){
+    if(requested&&referee::WorldFoldedNow(a.verdicts,requested)){ // TEMPORARY (was a.verdicts.Folded): comparison control, remove before merge (Cort 2026-12-16)
         referee::WorldTrialFrame(a.verdicts,true,requested,false,0.0);
         HoldDecidedWorld(a,requested);
         return;
@@ -942,8 +946,9 @@ static void WorldPresent(Automatic& a) {
             std::snprintf(text,sizeof text,"a frame mixed small and full-size drawing: the scene work went back to full size after %llu operations had gone small (%s)",
                           (unsigned long long)went,run->abort_why?run->abort_why:"no reason given");
         }
-        if(code){
-            referee::FoldWorldLevel(a.verdicts,true,requested,code,text,remember);
+        // TEMPORARY (was `if(code){ FoldWorldLevel(...);`): comparison control, remove before merge (Cort 2026-12-16).
+        // With a method picked by hand in the menu nothing is ended and the frame carries on.
+        if(code&&referee::FoldWorldLevel(a.verdicts,true,requested,code,text,remember)){
             HoldDecidedWorld(a,requested);
             return;
         }

@@ -251,6 +251,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 #sheet.open #main .lod.na, #sheet.open #main .val.na { opacity: 0.4; }
 #sheet.open.debug #main .lod.na, #sheet.open.debug #main .val.na { opacity: 0; }
 #sheet.open.debug #dbg .val.na { opacity: 0.4; }
+/* TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+   "Upscaling method (test)" beside the levels: the LOD Bias chooser's button and list, opening upward. */
+.wm .cap { letter-spacing: 0.1em; margin-bottom: 0.45em; }
+.wm .num { font-size: 0.8em; min-width: 9em; text-align: center; }
+.wm .pop { left: 0; right: auto; bottom: 2.3em; width: 9.6em; }
+.wm .pi { text-align: left; font-size: 0.8em; }
+#wmbox.open .pi { tab-index: auto; nav: auto; }
 .val.lit { decorator: linear-gradient(180deg, #D3E6B6 0%, #9FBD80 100%); color: #0F1514; }
 .note { color: #B8C2BB; font-size: 0.85em; line-height: 1.3em; min-height: 1.3em; margin-top: 0.3em; }
 /* the state word rises into place when it changes; while preparing it breathes */
@@ -475,6 +482,18 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 				<div class="seg" id="seg" data-class-tracked="level &gt; 0 || preparing" data-class-preparing="preparing" data-class-engaged="engaged" data-class-disabled="!enabled">
 					<div class="hlglow" id="hlglow"/><div class="hl" id="hl"/>
 					<div class="opt" data-for="lv, i : levels" data-class-on="i == level" data-class-na="!lv.offered" data-event-click="set_level(i)">{{lv.name}}</div>
+				</div>
+			</div>
+			<!-- TEMPORARY: comparison control, remove before merge (Cort 2026-12-16) -->
+			<div class="c wm stg d1" data-if="world_method_offered">
+				<div class="cap"><span>Upscaling method (test)</span></div>
+				<div class="lod" id="wmbox" data-class-open="world_method_open">
+					<div class="val num" data-event-click="toggle_world_method">{{world_method_text}}</div>
+					<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
+						<div class="pi" data-class-on="world_method == 0" data-event-click="pick_world_method(0)">Automatic</div>
+						<div class="pi" data-class-on="world_method == 1" data-event-click="pick_world_method(1)">World Drawn Small</div>
+						<div class="pi" data-class-on="world_method == 2" data-event-click="pick_world_method(2)">Fold</div>
+					</div></div>
 				</div>
 			</div>
 			<div class="c grow stg d2" data-if="sharpness_offered">

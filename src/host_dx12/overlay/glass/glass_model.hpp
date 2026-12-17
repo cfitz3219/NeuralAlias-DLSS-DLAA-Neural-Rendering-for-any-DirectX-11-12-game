@@ -96,6 +96,9 @@ struct Snapshot {
     std::vector<DebugItem> debug_capture;  // the Debug menu's two cards
     std::vector<DebugItem> debug_diagnose;
     std::string debug_note;     // one line: what the last capture or test is doing
+    // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
+    bool world_method_offered = false; // "Upscaling method (test)" shows: the added-DLSS route, where the levels are
+    int world_method = 0;              // 0 Automatic, 1 World Drawn Small, 2 Fold (settings world_method)
 };
 
 // What the person asked for. Every member may be null (the harness leaves most of them out).
@@ -119,6 +122,7 @@ struct Actions {
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*set_reflex)(int mode) = nullptr;       // 0 Off, 1 On, 2 On + Boost
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
+    void (*set_world_method)(int method) = nullptr; // TEMPORARY: comparison control, remove before merge (Cort 2026-12-16)
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;
 };
