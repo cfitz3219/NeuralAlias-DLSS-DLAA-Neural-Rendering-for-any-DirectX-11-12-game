@@ -106,7 +106,6 @@ struct Session {
     uint32_t since_restart = 0;           // frames since DLSS's history last restarted (jitter/ramp-after-restart)
     uint64_t requested_jitter_frame = 0;
     float requested_jitter_x = 0.f, requested_jitter_y = 0.f;
-    uint64_t centred_source = 0;
     uint8_t requested_jitter_amount = 0;
     // What was ACQUIRED, kept apart from what was delivered (the correction 4, 2026-11-16): a
     // frame whose DLSS step failed after its recording was submitted has still given its picture to
@@ -1600,9 +1599,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const bool align_material = step.show != Mode::Off && material_rate == na::fold::ShadingRateFor(step.show);
         if (step.show != Mode::Off) {
             dlss::EvalDesc fe{};
-            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok, align_material,
-                          na::fold::CentreMatches(s.centred_source, s.requested_jitter_frame,
-                                                  frame.scene_stream, frame.frame, eval.reset));
+            s.fold.Record(list, eval, step.show, index, false, &fe, kFoldView, preset, sampled_ok, align_material);
             eval = fe;
             fold_shown = step.show;
             ++(coarse ? s.fold_coarse_frames : s.fold_fine_frames);
@@ -2032,12 +2029,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         const auto spacing = na::fold::JitterSpacing(requested == na::fold::Mode::Off ? requested : level, requested);
         const auto fold_block = spacing.block;
         const auto fold_pick = spacing.pick;
-        const bool centred = level == na::fold::Mode::Performance && requested == level && !fsr &&
-            !physical && !s.companion && j2::compute_flow::BlockCentred(j2::compute_flow::CameraLane::Dx11,
-                frame.scene_stream, frame.frame + 1, s.fold_rate_frame, ci.width, ci.height);
-        if (centred != (s.centred_source != 0))
-            na::eventlog::Emit("fold11", "api=dx11 performance_centre=%u frame=%llu", unsigned(centred), static_cast<unsigned long long>(frame.frame + 1));
-        s.centred_source = centred ? frame.scene_stream : 0;
         const bool spaced = fold_block.x * fold_block.y > 1;
         // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
         // same for both sequences and for both upscaling methods: the world drawn small has the count of its
@@ -2086,9 +2077,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
         // A folded level: the sample moves around the kept pixel's block, at the block's scale.
         s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) +
-                               na::fold::RasterOrigin(fold_block.x, fold_pick.x, centred); // 0 for a one-pixel block
+                               na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
         s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
-                               na::fold::RasterOrigin(fold_block.y, fold_pick.y, centred);
+                               na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
         // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
         native11::SetNextJitter(s.requested_jitter_x * (float(out_w) / ci.width),
                                 s.requested_jitter_y * (float(out_h) / ci.height), na::fold::RasterBorder(spacing));

@@ -76,24 +76,6 @@ constexpr float KeptPixelCentring(uint32_t block, uint32_t pick)
 {
     return static_cast<float>(pick) + 0.5f - static_cast<float>(block ? block : 1) * 0.5f;
 }
-// A 2x2 material shaded once is sampled at the block centre. Its raster
-// offset has no extra half pixel. The colour, but not the depth or motion,
-// uses that same convention in Pass::Record.
-// The origin is requested before the scene is known. Validate the request
-// again against the actual picture before describing its colour to DLSS.
-constexpr bool CentreMatches(uint64_t requested_source, uint64_t requested_frame,
-                             uint64_t source, uint64_t frame, bool reset)
-{
-    return !reset && source && requested_source == source && requested_frame == frame;
-}
-constexpr float RasterOrigin(uint32_t block, uint32_t pick, bool centred)
-{
-    return centred ? 0.f : KeptPixelCentring(block, pick);
-}
-constexpr float ColourJitter(uint32_t block, uint32_t pick, float full, bool centred)
-{
-    return centred ? full * .5f : DeclaredJitter(block, pick, full);
-}
 // Jitter positions per cycle under the Fold: the level's own count (JitterCycle), never under `dlaa_phases`.
 constexpr uint32_t JitterPhases(Mode m, uint32_t dlaa_phases)
 {
