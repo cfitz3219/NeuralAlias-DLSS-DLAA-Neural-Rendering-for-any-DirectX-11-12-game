@@ -1,3 +1,4 @@
+#include "core/dxbc_centroid.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/jitter_domain.hpp"
@@ -140,6 +141,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
         target.j2_see_through.store(GetPrivateProfileIntW(L"j2", L"see_through", 1, ini) != 0 ? 1u : 0u);
+        na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);
         wchar_t mb[32] = {};

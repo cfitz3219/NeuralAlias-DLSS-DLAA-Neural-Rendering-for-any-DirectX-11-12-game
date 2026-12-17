@@ -309,7 +309,12 @@ uint32_t OverlayMeshesMoved(); // this frame's overlay meshes that took the samp
 void SetSceneCoarseShading(uint32_t rate);
 // Whether the game's device can shade in blocks; `why` in plain words when it cannot.
 bool CoarseShadingAvailable(const char** why = nullptr);
-struct CoarseShadingStats { uint32_t rate = 0; uint64_t draws = 0, sets = 0, restores = 0, failures = 0, before_lists = 0, frames = 0; };
+struct CoarseShadingStats {
+    uint32_t rate = 0; uint64_t draws = 0, sets = 0, restores = 0, failures = 0, before_lists = 0, frames = 0;
+    // Pixel shaders made to shade a block on the surface (core/dxbc_centroid.hpp): rewritten, nothing to
+    // rewrite, and rewritten but refused by the driver (the game's own program was used).
+    uint64_t on_surface = 0, on_surface_same = 0, on_surface_refused = 0;
+};
 CoarseShadingStats GetCoarseShadingStats();
 // How SetNextJitter's sample reaches the picture.
 //  Matrix (default):  written into the scene camera's ViewProjection at the game's upload. Needs a

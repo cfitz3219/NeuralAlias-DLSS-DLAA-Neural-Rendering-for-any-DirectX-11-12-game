@@ -441,6 +441,10 @@ struct CoarseShadingStats {
     uint64_t sets = 0;        // times a recording was switched to the coarse rate
     uint64_t restores = 0;    // times a recording was handed back to one per pixel
     uint64_t unavailable = 0; // a recording had no interface for it
+    // Pipelines whose pixel shader was made to shade a block on the surface (core/dxbc_centroid.hpp):
+    // rewritten, nothing to rewrite, rewritten but refused by the driver (the game's own was used), and
+    // new-style (DXIL) shaders, which are not rewritten.
+    uint64_t on_surface = 0, on_surface_same = 0, on_surface_refused = 0, on_surface_new_style = 0;
 };
 CoarseShadingStats GetCoarseShadingStats();
 // VARIANT: referee/sample-locked-dropout
