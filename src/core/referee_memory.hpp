@@ -101,6 +101,33 @@ public:
             if (c.name == name) return c.kept && c.kept >= c.harm ? Hint::Preferred : c.harm && !c.kept ? Hint::Avoided : Hint::Unknown;
         return Hint::Unknown;
     }
+    // A verdict kept under a name prefix: the row `prefix + value` replaces any earlier row with that prefix,
+    // so the newest verdict is the one read back (the small world's verdict per level, world/speed-trial).
+    // Returns true when the record changed.
+    bool SetChoiceValue(bool dx12, const std::string& prefix, const std::string& value)
+    {
+        const std::string name = prefix + value;
+        if (prefix.empty() || !Identity(name) || name.size() > choice_name) return false;
+        auto& list = choices_[dx12 ? 1 : 0];
+        bool same = false;
+        for (auto it = list.begin(); it != list.end();) {
+            if (it->name.compare(0, prefix.size(), prefix) != 0) { ++it; continue; }
+            if (it->name == name && it->kept && !it->harm) { same = true; ++it; continue; }
+            it = list.erase(it);
+        }
+        if (same) return false;
+        if (list.size() >= choices) return false;
+        list.push_back({name, 1, 0});
+        return true;
+    }
+    // The value kept under `prefix` (empty: none).
+    std::string ChoiceValue(bool dx12, const std::string& prefix) const
+    {
+        if (prefix.empty()) return {};
+        for (const auto& c : choices_[dx12 ? 1 : 0])
+            if (c.name.size() > prefix.size() && c.name.compare(0, prefix.size(), prefix) == 0 && c.kept) return c.name.substr(prefix.size());
+        return {};
+    }
     // VARIANT: referee/coverage-trial: a class of draws left off the jitter was kept on the sample, or put back.
     bool NoteCoverage(bool dx12, unsigned cls, bool kept)
     {

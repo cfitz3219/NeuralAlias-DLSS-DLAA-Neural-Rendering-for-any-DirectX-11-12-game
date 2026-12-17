@@ -6,6 +6,7 @@
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/diag/world_verdict.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -108,6 +109,7 @@ struct Run {
     std::shared_ptr<Built> built;std::shared_ptr<SceneFrame> frame;
     uint64_t epoch=0,color=0,depth=0;std::atomic<bool> aborted{false},seeded{false},sealed{false},submitted{false};
     std::atomic<uint64_t> redirected{0};
+    const char* abort_why = nullptr; // why the scene work went back to full size (world/all-or-nothing names it)
     bool private_comparison = false;
     uint64_t private_presentation_target = 0; // last submitted whole copy, under Automatic's lock
     std::atomic<na::j2::PhysicalOutcome> outcome{na::j2::PhysicalOutcome::Unavailable};
@@ -192,9 +194,19 @@ public:
     bool unqualified_picture=false;
     referee::WorldRehearsal rehearsal;
     referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
+    // What this run decided per level, and the one timing trial (world/all-or-nothing, world/speed-trial).
+    referee::WorldVerdicts verdicts;
+    std::atomic<uint32_t> folded_levels{0}; // a bit per level decided Fold: read by mode() on the recording threads
+    bool planned_live=false;  // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
+    bool new_reader=false;    // an operation that reads a full-size picture of the scene was met for the first time
+    uint32_t decided_told=0;  // the level whose Fold verdict the log and menu were last told
+    uint32_t ledger_told=~0u; // what the Referee's ledger was last told (small, looking)
+    Clock::time_point last_present{};
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
-        const auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
+        auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
+        // A level decided Fold for this run prepares no reduced scene (world/all-or-nothing).
+        if (requested && requested < 32 && (folded_levels.load(std::memory_order_relaxed) >> requested & 1u)) requested = 0;
         return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
     }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
@@ -286,7 +298,9 @@ public:
     void requested_native(ID3D12GraphicsCommandList* list,bool force=false){
         if(!force&&!current_recording.load())return;ControlLock lock(mutex,cost);
         const auto found=bound.find({na::observe::IdOf(list),na::observe::ListRecording(list)});
-        if(found!=bound.end()){checkpoint(list,found->second.run);found->second.run->aborted=true;}
+        if(found!=bound.end()){checkpoint(list,found->second.run);
+            if(!found->second.run->aborted)found->second.run->abort_why="an operation outside the prepared scene needed the full-size pictures";
+            found->second.run->aborted=true;}
     }
     bool selected(uint64_t c,uint64_t d){return c&&d&&color==c&&depth==d;}
     bool select(uint64_t c,uint64_t d){
@@ -405,7 +419,7 @@ public:
         ++stats.checkpoints;return true;
     }
     void abort(ID3D12GraphicsCommandList* list,const std::shared_ptr<Run>& run,const char* why){
-        if(run&&!run->aborted){checkpoint(list,run);run->aborted=true;}stats.active=false;++stats.misses;note(why);
+        if(run&&!run->aborted){checkpoint(list,run);run->aborted=true;run->abort_why=why;}stats.active=false;++stats.misses;note(why);
     }
     std::shared_ptr<const PreparedBindings> Acquire(ID3D12GraphicsCommandList* list,const na::observe::ShaderCall& call)noexcept override{
         acquisition={};
@@ -498,7 +512,11 @@ public:
         const uint64_t key=signature(op,key_members);
         const auto seen=last_seen.find(key);if(seen!=last_seen.end())seen->second->store(epoch,std::memory_order_relaxed);
         else last_seen.emplace(key,std::make_shared<std::atomic<uint64_t>>(epoch));
-        if(!observed.count(key)&&observed.size()<16384){observed.emplace(key,std::make_shared<const NativeOperation>(std::move(op)));expiry_queue.push_back(key);++model;
+        if(!observed.count(key)&&observed.size()<16384){
+            // world/all-or-nothing: a new operation that reads a full-size picture of the scene could come out
+            // wrong drawn small; while the route is live judging it would put comparison frames on screen.
+            for(const auto& v:op.descriptors)new_reader|=v.used&&v.view.kind==NA_DESC_SRV&&members.count(v.view.resource)!=0;
+            observed.emplace(key,std::make_shared<const NativeOperation>(std::move(op)));expiry_queue.push_back(key);++model;
             pending.push_back(key);queued.insert(key);work_pending.store(true);last_novel_epoch=epoch;}
         if(!run||run->aborted)return {};
         const auto learned=observed.find(key);if(learned==observed.end()){abort(list,run,"The bounded scene plan cache is full.");return {};}
@@ -824,15 +842,98 @@ void AutomaticWorldPresentResult(const void* chain,uint64_t ordinal,bool accepte
     if(accepted)na::referee_ledger::Exposed(na::referee::Control::WorldRoute,1);
 }
 
+// A level whose verdict for this run is the shaders method (core/referee_world_verdict.hpp): nothing is
+// redirected, rehearsed or looked at, no reduced scene is prepared (mode() is 0 for it), and the Fold shows the
+// level. Under Automatic's lock, on the presenting thread.
+static void HoldDecidedWorld(Automatic& a,uint32_t requested){
+    auto& s=a.stats;
+    if(requested<32)a.folded_levels.fetch_or(1u<<requested,std::memory_order_relaxed);
+    if(a.decided_told!=requested){
+        a.decided_told=requested;
+        na::eventlog::Emit("dx12_world_route","state=fold level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} looks=%u",
+            requested,a.verdicts.At(requested).why,(unsigned long long)s.small_frames,(unsigned long long)s.comparison_frames,
+            (unsigned long long)s.held_frames,a.check.Looks());
+        a.levels.Leave(a.level,a.checked_scope,a.check,a.rehearsal,a.epoch,a.unavailable_until);
+        a.check.Reset();
+        a.rehearsal.Reset();
+        a.level=requested;
+        a.checked_model=a.model;
+        a.checked_scope=a.color*0x9E3779B97F4A7C15ull^a.depth;
+        a.unsampled=0;
+        na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false,false);
+        a.ledger_told=0;
+    }
+    s.delivered_level=0;
+    a.delivered_level.store(0,std::memory_order_relaxed);
+    a.unqualified_picture=false;
+    a.unqualified_chain=nullptr;
+    a.next_level.store(0,std::memory_order_relaxed);
+    a.redirect_next.store(false,std::memory_order_relaxed);
+    a.private_next.store(false,std::memory_order_relaxed);
+    a.sample_frame=0;
+    a.sample_candidate.reset();
+    a.planned_live=false;
+    s.trial=false;
+    s.held=true;
+    a.note("Drawing the 3D world small was tried at this level and ended for this game; the shaders method shows the level (dx12_world_verdict in the log says why).");
+    na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
+}
+
 static void WorldPresent(Automatic& a) {
     using Check=referee::WorldCheck;
     auto& s=a.stats;
     const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
+    // world/speed-trial: the frame interval, present to present on the presenting thread.
+    const auto present=Clock::now();
+    const double interval_ms=a.last_present==Clock::time_point{}?0.0:std::chrono::duration<double,std::milli>(present-a.last_present).count();
+    a.last_present=present;
+    const bool new_reader=a.new_reader;
+    a.new_reader=false;
+    if(!requested)referee::WorldTrialFrame(a.verdicts,true,0,false,0.0); // a trial in progress is abandoned
+    // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
+    if(requested)referee::RecallWorldVerdict(a.verdicts,true,requested);
+    if(requested&&a.verdicts.Folded(requested)){
+        referee::WorldTrialFrame(a.verdicts,true,requested,false,0.0);
+        HoldDecidedWorld(a,requested);
+        return;
+    }
+    a.decided_told=0;
     const bool previous_trial=a.next_level.load(std::memory_order_relaxed)!=0;
     const bool previous_small=a.redirect_next.load(std::memory_order_relaxed);
     const uint64_t scope=a.color*0x9E3779B97F4A7C15ull^a.depth;
+    // The route has been live at this level on this world (the Referee settled and small frames were shown).
+    const bool live_level=requested&&a.level==requested&&a.checked_scope==scope&&a.check.Steady()&&a.verdicts.At(requested).went_live;
+    // world/all-or-nothing: while the route is live at this level, the first frame that was not all small ends
+    // it for the rest of the run (no going back to counting and looking, which flipped the level between the two
+    // methods). A frame held as a whole (the scene work never went small) is not such a frame. A new operation
+    // that reads a full-size picture of the scene would need a look, and a look puts full-size comparison frames
+    // on screen: it ends the route too.
+    if(live_level){
+        const auto& run=a.current;
+        const uint64_t went=run&&run->epoch==a.epoch&&run->submitted&&!run->private_comparison?run->redirected.load():0;
+        const bool mixed=a.planned_live&&went&&run->aborted;
+        const char* code=nullptr;
+        char text[240];
+        if(new_reader){
+            code="new-input";
+            std::snprintf(text,sizeof text,"an operation that reads a full-size picture of the scene was met for the first time after the Referee had settled: "
+                          "judging it would put full-size comparison frames on screen");
+        }else if(mixed){
+            code="mixed";
+            std::snprintf(text,sizeof text,"a frame mixed small and full-size drawing: the scene work went back to full size after %llu operations had gone small (%s)",
+                          (unsigned long long)went,run->abort_why?run->abort_why:"no reason given");
+        }
+        if(code){
+            referee::FoldWorldLevel(a.verdicts,true,requested,code,text);
+            HoldDecidedWorld(a,requested);
+            return;
+        }
+    }
+    // A new operation that reads no picture of the scene changes nothing a look could see: once the route is live
+    // it is prepared and drawn small without another look (before, every new operation started the looks over).
+    if(live_level&&a.checked_model!=a.model)a.checked_model=a.model;
     const bool changed=a.level!=requested||a.checked_model!=a.model||a.checked_scope!=scope;
     s.delivered_level=s.reconstructed&&a.current&&!changed&&a.current->built->mode==a.mode()?requested:0;
     a.delivered_level.store(s.delivered_level,std::memory_order_relaxed);
@@ -851,6 +952,7 @@ static void WorldPresent(Automatic& a) {
         a.checked_model=a.model;
         a.checked_scope=scope;
         a.unsampled=0;
+        a.planned_live=false;
         if(a.levels.Enter(requested,scope,a.check,a.rehearsal,a.epoch,&a.unavailable_until))
             na::eventlog::Emit("dx12_world_levels","level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
                 requested,a.check.Failed()?1:0,a.check.RestFrames(),a.check.Rested(),a.rehearsal.Needed());
@@ -883,13 +985,14 @@ static void WorldPresent(Automatic& a) {
                 const char* name=verdict==Check::Verdict::Passed?(a.check.Coarse()?"right(coarse comparison, view moving)":"right"):
                     verdict==Check::Verdict::Inconclusive?"waiting-for-comparable-pictures":
                     verdict==Check::Verdict::Failed?(a.check.Coarse()?"wrong:every-way(coarse comparison, view moving)":"wrong:every-way"):"look-again";
-                na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f",
-                    name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion());
+                na::eventlog::Emit("dx12_world_check","verdict=%s looks=%u differs=%.3f motion=%.3f black=%.3f",
+                    name,a.check.Looks(),a.check.LastFraction(),a.check.LastMotion(),a.check.LastBlack());
             }
         }
         if(!changed&&previous_small&&!s.delivered_level&&!a.private_next.load(std::memory_order_relaxed)){
+            // Held as a whole (a frame that mixed ended the route above). The Referee's verdict stands: looking
+            // again would put full-size comparison frames on screen between small ones.
             a.rehearsal.Frame(false);
-            if(!a.check.Failed())a.check.Reset();
             why="The redirected frame did not reach a verified DLSS reader.";
         }else a.rehearsal.Frame(ready);
         if(a.check.Failed()){
@@ -907,6 +1010,12 @@ static void WorldPresent(Automatic& a) {
         na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,0,false,false);
         na::eventlog::Emit("referee_inquiry","path=dx12 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
+    // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
+    // stopped being live); a trial that finished gives the level its verdict.
+    if(referee::WorldTrialFrame(a.verdicts,true,requested,a.planned_live&&!changed,interval_ms)==referee::WorldVerdict::Fold){
+        HoldDecidedWorld(a,requested);
+        return;
+    }
     bool can_check=requested&&ready&&!a.check.Failed()&&a.unavailable_until<=a.epoch&&a.rehearsal.Live();
     if(!can_check)na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
     else if(!a.check.Looking()&&!a.check.Steady())can_check=na::referee_ledger::BeginWorld(a.check,true);
@@ -917,18 +1026,26 @@ static void WorldPresent(Automatic& a) {
         a.sample_candidate = a.current;
     const bool reference = can_check && !previous_small && previous_trial && a.check.Next() == Check::Frame::Reference;
     a.sample_frame = a.check.WantsSample() && (reference || a.sample_candidate) ? a.epoch : 0;
-    if(can_check&&a.check.Steady()&&a.epoch%600==0)na::referee_ledger::BeginWorld(a.check,true);
-    a.next_level.store(can_check?requested:0,std::memory_order_relaxed);
+    // Once the route is live there are no more looks (world/all-or-nothing): before, a look was started again every
+    // 600 frames, and its comparison frames were full-size frames on screen between small ones.
+    const bool steady=can_check&&a.check.Steady();
+    // world/speed-trial: the first time this level is live with nothing decided or remembered, the world drawn small
+    // and the Fold are timed against each other. In a Fold block nothing is redirected and the Fold shows.
+    const bool trialling=steady&&referee::WorldTrialBegin(a.verdicts,true,requested);
+    if(steady)a.verdicts.At(requested).went_live=true;
+    a.planned_live=steady;
+    s.trial=trialling;
+    const bool fold_block=trialling&&!a.verdicts.trial.SmallNow();
+    a.next_level.store(can_check&&!fold_block?requested:0,std::memory_order_relaxed);
     // A scratch frame spends the budget before any of its commands enter the game's list.
     const bool compare = can_check && a.check.PrivateCandidate() && na::referee_ledger::MayLook(a.check.HasQualified());
     a.private_next.store(compare, std::memory_order_relaxed);
-    a.redirect_next.store(can_check && (a.check.Steady() || compare), std::memory_order_relaxed);
+    a.redirect_next.store(can_check && ((a.check.Steady() && !fold_block) || compare), std::memory_order_relaxed);
     {
         // The Referee's ledger: is the world drawn small now, and is a look in progress.
-        static uint32_t told=~0u;
         const bool drawn_small=can_check&&a.check.Steady(),looking=can_check&&a.check.Looking();
         const uint32_t now_state=(drawn_small?1u:0u)|(looking?2u:0u);
-        if(now_state!=told){told=now_state;na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,drawn_small?1u+unsigned(a.check.Inputs()):0u,looking,false,!a.check.Coarse());}
+        if(now_state!=a.ledger_told){a.ledger_told=now_state;na::referee_ledger::Judge(na::referee::Control::WorldRoute,true,drawn_small?1u+unsigned(a.check.Inputs()):0u,looking,false,!a.check.Coarse());}
     }
     s.held=requested&&(why||a.unsupported||s.failed_plans);
     if(why)a.note(why);
@@ -936,13 +1053,13 @@ static void WorldPresent(Automatic& a) {
     if((requested&&now>=a.next_log)||changed){
         a.next_log=now+1000;
         na::eventlog::Emit("dx12_world_route",
-            "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{redirected_ops=%llu delivered_level=%u} held_by{unknown=%llu binding=%llu boundary=%llu transfer=%llu} fold_frames=%llu",
+            "state=%s level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} last_frame{redirected_ops=%llu delivered_level=%u} held_by{unknown=%llu binding=%llu boundary=%llu transfer=%llu} fold_frames=%llu trial=%d",
             !requested?"off":s.delivered_level?"small":s.held?"held":"preparing",requested,s.reason,
             (unsigned long long)s.small_frames,(unsigned long long)s.comparison_frames,(unsigned long long)s.held_frames,
             (unsigned long long)(a.current&&a.current->submitted?a.current->redirected.load():0),
             s.delivered_level,(unsigned long long)s.unknown_operations,(unsigned long long)s.binding_failures,
             (unsigned long long)s.native_boundaries,(unsigned long long)s.transfer_failures,
-            (unsigned long long)na::j2::FoldDeliveredFrames());
+            (unsigned long long)na::j2::FoldDeliveredFrames(),trialling?1:0);
     }
 }
 
@@ -958,7 +1075,8 @@ void AutomaticScenePresent(){auto a=automatic();if(!a)return;uint64_t depth=0,co
     if(a->current&&!a->current->submitted){a->current->epoch=a->epoch;a->current_recording=true;}
     else{a->current_recording=false;if(a->current)a->retired_runs.push_back(std::move(a->current));}
     if(color&&depth)a->select(color,depth);
-    if(a->mode()==0){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->stats.active=false;a->stats.reconstructed=false;a->note("Rendering at native resolution.");}
+    if(a->mode()==0){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->stats.active=false;a->stats.reconstructed=false;
+        if(!a->decided_told)a->note("Rendering at native resolution.");} // a level decided Fold keeps its own reason
     else if(a->prepared&&a->prepared->ready&&a->built!=a->prepared){if(a->built)a->retired_profiles.push_back(std::move(a->built));a->built=a->prepared;}}
 AutomaticSceneStats GetAutomaticSceneStats(){auto a=automatic();if(!a)return {};std::shared_lock<std::shared_mutex> lock(a->mutex);auto result=a->stats;
     result.operations=a->operations.load();result.redirected=a->redirected.load();result.fast_hits=a->fast_hits.load();result.snapshots=a->snapshots.load();
@@ -986,7 +1104,9 @@ AutomaticSceneSubmission::AutomaticSceneSubmission(ID3D12CommandQueue* queue,UIN
         if(found==a->bound.end())continue;found->second.run->submitted=true;value->parts.push_back({lists[i],found->second.run});
         if(value->run&&value->run!=found->second.run)mixed=true;else if(!value->run)value->run=found->second.run;}
     if(mixed)value->run.reset();
-    if(value->run){if(a->execution_queue&&a->execution_queue.Get()!=queue)value->run->aborted=true;else a->execution_queue=queue;}
+    if(value->run){if(a->execution_queue&&a->execution_queue.Get()!=queue){
+            if(!value->run->aborted)value->run->abort_why="the scene was submitted on another queue";value->run->aborted=true;}
+        else a->execution_queue=queue;}
     submission=std::move(value);
 }
 AutomaticSceneSubmission::~AutomaticSceneSubmission(){submission=std::static_pointer_cast<Submission>(prior_);}

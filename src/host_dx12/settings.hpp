@@ -188,10 +188,12 @@ struct Settings {
     // by themselves are replayed first and the rest are tried in turn (core/replay_movers.hpp).
     // 0 = the budget's hashed sample alone.
     std::atomic<uint32_t> j2_replay_movers{1};
-    // The world drawn small is shelved: Quality and Performance are
-    // shown by the shaders method (the Fold) on DX11 and DX12 alike. The world-drawn-small code is kept and
-    // its tests switch it on; nothing else does. 0 = shelved, 1 = the world drawn small is tried first.
-    std::atomic<uint32_t> world_small_offered{0};
+    // The world drawn small is tried first at Quality and Performance (1, default again since 2026-12-17), on
+    // DX11 and DX12 alike, now that a level keeps it only when every frame is all small (world/all-or-nothing)
+    // and it was timed faster than the shaders method (world/speed-trial); the verdict is remembered per game
+    // (core/referee_world_verdict.hpp). The Fold stays the fallback everywhere. 0 = shelved: the levels are
+    // shown by the shaders method (the Fold) only.
+    std::atomic<uint32_t> world_small_offered{1};
     // VARIANT: flow/nvidia-on-block-shaded-levels
     // 1 (default since 2026-12-11): with no camera in use, Quality and Performance in the shaders method are
     // measured on the WHOLE picture, by NVIDIA's engine (its blocks averaged in the engine's encode, only the

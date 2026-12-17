@@ -339,6 +339,45 @@ inline std::optional<WorldInputs> PreferredWorldInputs(bool dx12)
         if (ChoiceHint(dx12, WorldInputsChoice(WorldInputs(w))) == Memory::Hint::Preferred) return WorldInputs(w);
     return std::nullopt;
 }
+// VARIANT: world/speed-trial (core/referee_world_verdict.hpp): what this game install showed at each level
+// with the world drawn small, per API: "small" (kept after the timing trial) or "fold" with a short reason
+// (mixed, slower, new-input). Read at the next launch: a remembered fold sends the level straight to the
+// shaders method (no rehearsal, no comparison frames); a remembered small skips the timing trial. The newest
+// verdict replaces the one before it. Delete the game's referee-memory file to have the level tried again.
+struct RememberedWorld { bool known = false, small = false; std::string code; };
+inline std::string WorldVerdictPrefix(uint32_t level)
+{
+    char prefix[32];
+    std::snprintf(prefix, sizeof prefix, "world.verdict.%u.", level);
+    return prefix;
+}
+inline RememberedWorld RememberedWorldVerdict(bool dx12, uint32_t level)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    RememberedWorld r;
+    if (!store.enabled) return r;
+    const auto value = store.startup.ChoiceValue(dx12, WorldVerdictPrefix(level));
+    if (value == "small") { r.known = r.small = true; }
+    else if (value.compare(0, 4, "fold") == 0) {
+        r.known = true;
+        r.code = value.size() > 5 ? value.substr(5) : "unknown";
+    }
+    return r;
+}
+inline void NoteWorldVerdict(bool dx12, uint32_t level, bool small, const char* code)
+{
+    auto& store = State();
+    std::lock_guard<std::mutex> lock(store.m);
+    if (!store.enabled) return;
+    const std::string value = small ? std::string("small") : std::string("fold.") + (code && code[0] ? code : "unknown");
+    if (!store.record.SetChoiceValue(dx12, WorldVerdictPrefix(level), value)) return;
+    store.dirty = true;
+    store.save_failed = false;
+    ScheduleLocked(store);
+    eventlog::Emit("referee_memory", "action=note api=%s choice=%s%s why=\"the world drawn small at this level was decided for this game\"",
+                   dx12 ? "dx12" : "dx11", WorldVerdictPrefix(level).c_str(), value.c_str());
+}
 
 // The kind of frames this game shows (core/referee_kind.hpp): about the game, so one record for both APIs.
 inline uint32_t RememberedKind()

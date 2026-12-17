@@ -44,6 +44,7 @@
 #include "host_dx12/native11/screen_check.hpp"
 #include "host_dx12/native11/world_raster.hpp"
 #include "core/referee_world_check.hpp"
+#include "host_dx12/diag/world_verdict.hpp"
 #include "core/dxbc_inputs.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
@@ -64,6 +65,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -369,6 +371,13 @@ struct Ctx {
         // counted small draws, small and full-size draws together, one of our transfers, or held the world full size.
         uint32_t checks = 0, checks_small = 0, checks_mixed = 0, checks_spoiled = 0, checks_native = 0;
         uint32_t held[size_t(WorldHold::kCount)] = {};
+        // world/all-or-nothing (core/referee_world_verdict.hpp): what made this frame other than all small.
+        uint32_t mixing_holds = 0;     // draws held at full size, for a reason of their own, after the world run had started
+        uint32_t mixing_breaks = 0;    // of the breaks, those such a draw made
+        uint32_t outside_holds = 0;    // draws held after the run had started because the whole world was (a level or reader change)
+        uint32_t late_seeds = 0;       // full-size content shrunk into the small pictures after the first small draw
+        uint32_t closing_restores = 0; // of the restores, the one at hand-over (the pictures going back to the game)
+        bool delivery_seed = false;    // at hand-over the full-size picture was the newer one and was shrunk whole
         bool last_passed = false;
     } tally;
     uint64_t tally_frame = ~uint64_t{0};
@@ -574,6 +583,7 @@ struct WorldRouteState { // under g_mu
     uint64_t frame_tag = 0, steady_frame = 0, logged_frame = 0, asked_frame = 0, last_small_frame = 0;
     bool frame_small = false, frame_reference = false, frame_inputs = false, live = false;
     bool unqualified_small = false;
+    bool planned_live = false; // the coming frame belongs to the live route (drawn small, or a Fold block of the timing trial)
     WorldHold logged_why = WorldHold::None;
     WorldRouteStatus::State logged_state = WorldRouteStatus::State::Off;
     bool ledger_usable = false, ledger_looking = false; // what the Referee's ledger was last told
@@ -584,6 +594,8 @@ uint64_t g_world_probe_seq = 0; // tags do not repeat after retiring a scene
 uint64_t g_world_unqualified_ordinal = UINT64_MAX;
 // What each level learned about waiting, kept while another level (or none) is asked for: under g_mu.
 referee::WorldLevels g_route_levels;
+// What this run decided per level, and the one timing trial (world/all-or-nothing, world/speed-trial): under g_mu.
+referee::WorldVerdicts g_world_verdicts;
 uint64_t WorldScope(uint64_t color, uint64_t depth) { return color * 0x9E3779B97F4A7C15ull ^ depth; }
 // The level the books are open for is being left (another level, levels off, another world).
 void LeaveWorldLevel(WorldRouteState& r, uint64_t frame)
@@ -1752,12 +1764,12 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
         referee_ledger::WorldInquiry(g_route.check, false, "check chosen", "try the next remaining input recipe with the same comparison");
     }
 
-    na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f looks=%u",
+    na::eventlog::Emit("native11_world_check", "frame=%llu verdict=%s inputs=%s differs=%.3f moved=%.3f black=%.3f looks=%u",
         (unsigned long long)g_frame,
         verdict == V::Passed ? (g_route.check.Coarse() ? "right(coarse comparison, view moving)" : "right") :
         verdict == V::Inconclusive ? "waiting-for-comparable-pictures" :
         verdict == V::Retry ? "look-again" : verdict == V::NextInputs ? "wrong:next-inputs" : "wrong:every-way",
-        referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
+        referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.LastBlack(), g_route.check.Looks());
 }
 
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
@@ -2139,7 +2151,10 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     auto world_ctx = g_ctx.find(immediate);
     if (!lit_color && world_ctx != g_ctx.end()) {
         auto* x = world_ctx->second.get();
+        const uint32_t restores_before = x->tally_frame == g_frame ? x->tally.restores : 0;
         FinishWorld(immediate, x);
+        // The pictures going back to the game at hand-over is no return in the middle of the frame.
+        if (x->tally_frame == g_frame) x->tally.closing_restores = x->tally.restores - restores_before;
         x->world_closed_frame = g_frame;
         world = x->world;
         // The worker publishes both the raster and the probe together.
@@ -2164,7 +2179,12 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
             Inside own;
             // The full-size pictures are the newer ones (the comparison picture, or full-size draws after the
             // last small one): the small pictures are made from them, so DLSS is given the whole frame.
-            if (x->world_frame != g_frame) world->raster.Seed(immediate);
+            if (x->world_frame != g_frame) {
+                world->raster.Seed(immediate);
+                // A frame drawn small whose full-size picture is the newer one: DLSS is given the full-size
+                // drawing shrunk (world/all-or-nothing counts it as a mixed frame).
+                if (drawn_small && x->tally_frame == g_frame) x->tally.delivery_seed = true;
+            }
             g_route.frame_small = drawn_small;
             g_route.unqualified_small = drawn_small && !g_route.check.Steady();
             g_route.frame_reference = comparison;
@@ -4015,21 +4035,20 @@ ScreenCheck::Mark CheckScreenReader(ID3D11DeviceContext* c, Ctx* x)
 //   * a few draws that cannot go small (several targets, a visibility query, a predicated draw) between
 //     the others: the full-size pictures are brought up to date, the draw runs as the game issued it, and
 //     the small pictures are refilled from the result. More than kWorldBreaks of those in a frame and the
-//     world keeps its full size, with the reason counted.
+//     rest of the frame keeps its full size, with the reason counted. Such a frame is half one picture and
+//     half the other: it is not clean (world/all-or-nothing, core/referee_world_verdict.hpp), and while the
+//     route is live it ends the route at that level. Before, up to six breaks and eight returns to the
+//     full-size pictures a frame were tolerated, and the hybrid frames showed as sway.
 // Every world draw is counted (small, would-be small, held and why) so the log, RESULTS and the menu can
 // say WHY the smaller picture is not being delivered.
 constexpr uint32_t kWorldBreaks = 6;
-// Each time another picture's draw sits between the world's draws, the full-size pictures are brought up
-// to date first (a whole-screen copy). More of those in a frame than this and drawing small would cost
-// what it saves: the world keeps its full size.
-constexpr uint32_t kWorldRestores = 8;
 enum : uint32_t { kCreatePixelShader = 15 }; // ID3D11Device
 
 const char* WorldHoldName(WorldHold why)
 {
     static const char* const names[] = {"none", "preparing", "helper-program", "no-render-size", "reader", "on-screen", "other-size", "picture-kind",
         "no-world-draws", "recorded-lists", "several-targets", "viewports", "uavs", "predicated", "full-size-input", "interleaved", "picture-check",
-        "uncompared", "evaluator", "shelved"};
+        "uncompared", "evaluator", "shelved", "decided"};
     static_assert(sizeof names / sizeof names[0] == size_t(WorldHold::kCount), "one name per reason");
     return size_t(why) < size_t(WorldHold::kCount) ? names[size_t(why)] : "?";
 }
@@ -4200,8 +4219,14 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     const auto held = [&](WorldHold why) {
         if (private_now && x->world_private_frame == g_frame) x->world_private_invalid = g_frame;
         ++x->tally.held[size_t(why)];
+        // world/all-or-nothing: a draw held at full size once the frame's world run has started. Held because
+        // the whole world is (the pictures not ready for this level, the reader changed) is no mix of the
+        // game's drawing: the frame is held as a whole, not judged as mixed.
+        const bool outside = why == WorldHold::Preparing || why == WorldHold::Reader || why == WorldHold::Evaluator;
+        if (x->tally.went_small + x->tally.would) ++(outside ? x->tally.outside_holds : x->tally.mixing_holds);
         if (x->tally.last_passed) {
             x->tally.last_passed = false;
+            if (!outside) ++x->tally.mixing_breaks;
             if (++x->tally.breaks > kWorldBreaks) x->world_given_up_frame = g_frame;
         }
         return WorldDraw::Held;
@@ -4328,7 +4353,10 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
     if (private_now && ((use.own_depth || use.own_colour) && x->world_private_frame == g_frame))
         return held(WorldHold::FullSizeInput);
     // A newly seen input binding doesn't inherit the old verdict. Count it
-    // in rehearsal and execute the game's draw at full size.
+    // in rehearsal and execute the game's draw at full size. Only a draw that reads a full-size picture of
+    // the frame can come out wrong when drawn small: one that reads none is drawn small like the others
+    // (the Referee's question is only ever about those reads). A new reader while the route is live ends the
+    // route at this level (WorldRouteFrame): judging it would put full-size comparison frames on screen.
     uint64_t input_signature = use.shader;
     for (unsigned i = 0; i < use.n; ++i) {
         input_signature = (input_signature ^ use.slot[i]) * 1099511628211ull;
@@ -4336,7 +4364,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         input_signature = (input_signature ^ use.h[i]) * 1099511628211ull;
     }
     const bool new_inputs = live_now && !private_now &&
-        (x->world_inputs_new || !x->world_inputs_seen.count(input_signature));
+        (x->world_inputs_new || (use.n && !x->world_inputs_seen.count(input_signature)));
     if (new_inputs) x->world_inputs_new = true;
     const bool live = (live_now || private_now) && !new_inputs;
     // The world's own depth or colour read as a picture (soft edges read the depth): the full-size one must
@@ -4404,7 +4432,11 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         if (x->pristine_color && x->pristine_depth && (!has_stencil || (x->clear_flags & D3D11_CLEAR_STENCIL))) {
             c->ClearRenderTargetView(job.raster.Target(), x->clear_rgba);
             c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
-        } else { job.raster.Seed(c); SpoilOpenChecks(x); } // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
+        } else { // what the full-size pictures hold (an earlier pass, a full-size draw) comes along
+            job.raster.Seed(c);
+            SpoilOpenChecks(x);
+            if (x->tally.went_small) ++x->tally.late_seeds; // full-size drawing between small draws (world/all-or-nothing)
+        }
     }
     const auto seed_attachment = [&](Ctx::WorldJob::Attachment* attachment) {
         if (attachment->pristine) {
@@ -4413,6 +4445,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         } else {
             attachment->raster.Seed(c);
             SpoilOpenChecks(x);
+            if (x->tally.went_small) ++x->tally.late_seeds;
         }
     };
     if (private_now) {
@@ -4528,9 +4561,44 @@ void SeedWorldBeforeChecks(ID3D11DeviceContext* c, Ctx* x)
     if (x->pristine_color && x->pristine_depth && (!has_stencil || (x->clear_flags & D3D11_CLEAR_STENCIL))) {
         c->ClearRenderTargetView(job.raster.Target(), x->clear_rgba);
         c->ClearDepthStencilView(job.raster.DepthView(), x->clear_flags, x->clear_z, x->clear_s);
-    } else job.raster.Seed(c);
+    } else {
+        job.raster.Seed(c);
+        if (x->tally_frame == g_frame && x->tally.went_small) ++x->tally.late_seeds; // world/all-or-nothing
+    }
     x->pristine_color = x->pristine_depth = false;
     x->world_frame = g_frame; // current, and nothing small drawn yet: the first small draw finds them filled
+}
+
+// A level whose verdict for this run is the shaders method (core/referee_world_verdict.hpp): nothing is
+// counted, looked at or drawn small, and the Fold shows the level. Under g_mu.
+void HoldDecidedWorld(WorldRouteState& r, uint32_t asked, uint64_t ended)
+{
+    using State = WorldRouteStatus::State;
+    auto& st = r.status;
+    if (st.level != asked || st.state != State::Held || st.why != WorldHold::Decided) {
+        na::eventlog::Emit("native11_world_route", "state=fold level=%u why=\"%s\" frames{small=%llu comparison=%llu held=%llu} looks=%u",
+            asked, g_world_verdicts.At(asked).why, (unsigned long long)st.small_frames, (unsigned long long)st.reference_frames,
+            (unsigned long long)st.held_frames, r.check.Looks());
+        LeaveWorldLevel(r, ended);
+        r.check.Reset();
+        r.rehearsal.Reset();
+        r.live = r.planned_live = false;
+        r.asked_frame = ended;
+        r.last_small_frame = 0;
+        referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
+        r.ledger_usable = r.ledger_looking = false;
+        st.level = asked;
+        st.state = State::Held;
+        st.why = WorldHold::Decided;
+        st.trial = false;
+        r.logged_state = st.state; r.logged_why = st.why; r.logged_frame = ended;
+    }
+    r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
+    r.frame_tag = 0;
+    g_world_live.store(false, std::memory_order_relaxed);
+    g_world_reference.store(false, std::memory_order_relaxed);
+    g_world_private.store(false, std::memory_order_relaxed);
+    referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
 }
 
 // The frame that just ended is entered in the books (was the world delivered small, and if not, WHY),
@@ -4541,8 +4609,14 @@ void WorldRouteFrame(uint64_t ended)
     using State = WorldRouteStatus::State;
     auto& r = g_route;
     auto& st = r.status;
+    auto& verdicts = g_world_verdicts;
     const uint32_t asked = g_world_level.load();
     const auto outside = WorldHold(g_world_frame_hold.exchange(0, std::memory_order_relaxed));
+    // world/speed-trial: the frame interval, present to present on this (the presenting) thread.
+    static auto last_present = std::chrono::steady_clock::now();
+    const auto this_present = std::chrono::steady_clock::now();
+    const double interval_ms = std::chrono::duration<double, std::milli>(this_present - last_present).count();
+    last_present = this_present;
     if (!asked) {
         if (st.state != State::Off) {
             na::eventlog::Emit("native11_world_route", "state=off small_frames=%llu comparison_frames=%llu held_frames=%llu looks=%u",
@@ -4555,6 +4629,14 @@ void WorldRouteFrame(uint64_t ended)
         g_world_reference.store(false, std::memory_order_relaxed);
         g_world_private.store(false, std::memory_order_relaxed);
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
+        referee::WorldTrialFrame(verdicts, false, 0, false, 0.0); // a trial in progress is abandoned
+        return;
+    }
+    // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
+    referee::RecallWorldVerdict(verdicts, false, asked);
+    if (verdicts.Folded(asked)) {
+        referee::WorldTrialFrame(verdicts, false, asked, false, 0.0);
+        HoldDecidedWorld(r, asked, ended);
         return;
     }
     Ctx* owner = nullptr;
@@ -4573,7 +4655,7 @@ void WorldRouteFrame(uint64_t ended)
     // Another level, another world or another proven reader: counted and looked at afresh. What the level
     // being left learned about waiting is kept for the way back (referee::WorldLevels), so going through the
     // levels and back does not try a world that just failed again at once.
-    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = false; st.level = asked; }
+    if (st.level != asked || !r.asked_frame) { LeaveWorldLevel(r, ended); r.check.Reset(); r.rehearsal.Reset(); r.asked_frame = ended; r.last_small_frame = 0; r.live = r.planned_live = false; st.level = asked; }
     if (job && (job->color != r.job_color || job->depth != r.job_depth || job->proof != r.job_proof || job->level != r.job_level)) {
         // The prepared resources can arrive a frame or more after the requested level changed.
         // They start their own qualification; a retired layout's cooldown cannot delay it.
@@ -4583,14 +4665,15 @@ void WorldRouteFrame(uint64_t ended)
         // An active route that lost its reader must requalify even if the old targets reappear.
         if (r.live) r.rehearsal.Frame(false);
         LeaveWorldLevel(r, ended);
-        r.live = false;
+        r.live = r.planned_live = false;
         r.job_color = job->color; r.job_depth = job->depth; r.job_proof = job->proof; r.job_level = job->level;
         if (g_route_levels.Enter(job->level, WorldScope(job->color, job->depth), r.check, r.rehearsal, ended))
             na::eventlog::Emit("native11_world_levels", "level=%u resumed=1 failed=%d rest_frames=%u rested=%u clean_run_needed=%u why=\"this level was used before on the same world: its waiting times are kept, the picture is looked at afresh\"",
                 job->level, r.check.Failed() ? 1 : 0, r.check.RestFrames(), r.check.Rested(), r.rehearsal.Needed());
     }
     WorldHold why = WorldHold::None;
-    bool clean = false;
+    bool clean = false, mixed = false;
+    referee::WorldFrameMix mix;
     Ctx::WorldTally tally{};
     // No world to draw small yet. With no reason given from outside, the picture has not been handed over at
     // all: after ten seconds that is said, not "preparing" for ever.
@@ -4600,11 +4683,28 @@ void WorldRouteFrame(uint64_t ended)
         WorldHold most = WorldHold::None;
         for (size_t i = 1; i < size_t(WorldHold::kCount); ++i)
             if (tally.held[i] && (most == WorldHold::None || tally.held[i] > tally.held[size_t(most)])) most = WorldHold(i);
+        // world/all-or-nothing: the frame is clean only when, once its world run had started, nothing of the world
+        // was drawn at full size, nothing full size was shrunk into the small pictures, the full-size pictures
+        // were never brought up to date in the middle of the frame, and the small picture was the newer one at
+        // hand-over. Before, six breaks and eight returns a frame were tolerated.
+        WorldHold most_mixing = WorldHold::None;
+        for (size_t i = 1; i < size_t(WorldHold::kCount); ++i) {
+            const auto reason = WorldHold(i);
+            if (reason == WorldHold::Preparing || reason == WorldHold::Reader || reason == WorldHold::Evaluator) continue;
+            if (tally.held[i] && (most_mixing == WorldHold::None || tally.held[i] > tally.held[size_t(most_mixing)])) most_mixing = reason;
+        }
+        mix.mixing_holds = tally.mixing_holds;
+        mix.breaks = tally.mixing_breaks;
+        mix.restores = tally.restores > tally.closing_restores ? tally.restores - tally.closing_restores : 0;
+        mix.late_seeds = tally.late_seeds;
+        mix.delivery_seed = tally.delivery_seed;
+        mix.hold_name = most_mixing != WorldHold::None ? WorldHoldName(most_mixing) : nullptr;
+        mixed = (tally.went_small + tally.would) && !tally.outside_holds && mix.Mixed();
         if (job->refused.load(std::memory_order_acquire)) why = job->missed_evaluations >= 3 ? WorldHold::Evaluator : WorldHold::PictureKind;
         else if (!job->ready.load(std::memory_order_acquire)) why = WorldHold::Preparing;
         else if (!(tally.went_small + tally.would))
             why = most != WorldHold::None ? most : owner->world_list_frame == ended ? WorldHold::RecordedLists : outside != WorldHold::None ? outside : WorldHold::NoWorldDraws;
-        else if (tally.breaks > kWorldBreaks || tally.restores > kWorldRestores) why = most != WorldHold::None ? most : WorldHold::Interleaved;
+        else if (mixed || tally.outside_holds) why = most != WorldHold::None ? most : WorldHold::Interleaved;
         else if (job->last_receipt != ended) why = WorldHold::Reader;
         else clean = true;
         if (tally.last_query_draw) {
@@ -4613,7 +4713,9 @@ void WorldRouteFrame(uint64_t ended)
             // No draws pass in that case, so the break counter alone can never move the cutoff back.
             const bool prefix_hid_tail = job->after_query_draw >= tally.world_draws &&
                                          tally.held[size_t(WorldHold::Interleaved)] && !tally.would && !tally.went_small;
-            if ((tally.breaks > kWorldBreaks || tally.restores > kWorldRestores || prefix_hid_tail) &&
+            // Not while the route is live: the new span would need a look, and a look puts full-size comparison
+            // frames on screen (a frame that mixes ends the live route below instead).
+            if ((mixed || prefix_hid_tail) && !r.check.Steady() &&
                 tally.world_draws - tally.last_query_draw >= 8 && job->after_query_draw != tally.last_query_draw &&
                 !r.check.Failed() && referee_ledger::BeginWorld(r.check, false)) {
                 // VARIANT: world/after-visibility-queries
@@ -4622,11 +4724,33 @@ void WorldRouteFrame(uint64_t ended)
                 na::eventlog::Emit("native11_world_span", "frame=%llu native_prefix=%u trailing_draws=%u",
                     (unsigned long long)ended, job->after_query_draw, tally.world_draws - tally.last_query_draw);
             }
-        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8 &&
+        } else if (job->after_query_draw && tally.world_draws && ++job->query_free_frames >= 8 && !r.check.Steady() &&
                    !r.check.Failed() && referee_ledger::BeginWorld(r.check, false)) {
             job->after_query_draw = job->query_free_frames = 0;
         }
         owner->world->corners.Trim(ended);
+    }
+    // world/all-or-nothing: while the route is live at this level, the first frame that was not all small ends
+    // it for the rest of the run (no going back to counting and looking, which flipped the level between the
+    // two methods). A frame held as a whole is not such a frame: it showed the Fold and nothing was shrunk.
+    if (job && r.planned_live && job->level == asked) {
+        const char* code = nullptr;
+        char text[240];
+        if (owner->world_inputs_new) {
+            code = "new-input";
+            std::snprintf(text, sizeof text, "a draw that reads a full-size picture of the frame was met for the first time after the Referee had settled: "
+                          "judging it would put full-size comparison frames on screen");
+        } else if (mixed) {
+            code = "mixed";
+            char detail[200];
+            mix.Describe(detail, sizeof detail);
+            std::snprintf(text, sizeof text, "a frame mixed small and full-size drawing: %s", detail);
+        }
+        if (code) {
+            referee::FoldWorldLevel(verdicts, false, asked, code, text);
+            HoldDecidedWorld(r, asked, ended);
+            return;
+        }
     }
     r.rehearsal.Frame(clean);
     // The frame that ended, for the Referee.
@@ -4652,27 +4776,30 @@ void WorldRouteFrame(uint64_t ended)
         referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false);
         na::eventlog::Emit("referee_inquiry", "path=native11 event=\"choice withdrawn\" why=\"the comparison expired; draw at native size\"");
     }
+    // world/speed-trial: the frame that ended counts toward the timing trial (or abandons it when the route
+    // stopped being live); a trial that finished gives the level its verdict.
+    if (referee::WorldTrialFrame(verdicts, false, asked, r.planned_live, interval_ms) == referee::WorldVerdict::Fold) {
+        HoldDecidedWorld(r, asked, ended);
+        return;
+    }
     r.live = job && r.rehearsal.Live() && !r.check.Failed();
     if (r.live) {
-        // Nothing drawn small goes unjudged: the first small frame, a shader that reads a full-size picture met
-        // for the first time, and a picture once let through because the view was moving.
+        // Nothing drawn small goes unjudged: the first small frame of a level (or of a new world) is looked at
+        // first. Once the route is live there are no more looks (world/all-or-nothing): a look's comparison
+        // frames are full-size frames on screen between small ones. A shader that reads a full-size picture met
+        // for the first time ends the live route above; a picture let through by the coarse comparison (the view
+        // was moving) stays as judged, where before it was looked at again every 600 frames.
         if (!r.check.Steady() && !r.check.Looking()) r.live = referee_ledger::BeginWorld(r.check, false);
-        else if (r.check.Steady() && (owner->world_inputs_new || (r.check.Unjudged() && ended - r.steady_frame > 600))) {
-            if (owner->world_inputs_new) {
-                // A newly seen reader changes the recipe's scope, so both
-                // its new evidence and the native-size fallback start here.
-                r.check.Requalify();
-                referee_ledger::Judge(referee::Control::WorldRoute, false, 0, false, false, false);
-                referee_ledger::NewUserSetting(referee::Control::WorldRoute, 0);
-                r.ledger_usable = r.ledger_looking = false;
-                owner->world_inputs_new = false;
-                r.live = referee_ledger::BeginWorld(r.check, false);
-            } else referee_ledger::BeginWorld(r.check, false);
-        }
     } else {
         referee_ledger::Withdraw(referee::Control::WorldRoute, 0);
     }
-    g_world_live.store(r.live && r.check.Steady(), std::memory_order_relaxed);
+    const bool steady = r.live && r.check.Steady();
+    // world/speed-trial: the first time this level is live with nothing decided or remembered, the world drawn
+    // small and the Fold are timed against each other; during the Fold blocks the draws are only counted.
+    const bool trialling = steady && referee::WorldTrialBegin(verdicts, false, asked);
+    if (steady) verdicts.At(asked).went_live = true;
+    r.planned_live = steady;
+    g_world_live.store(steady && (!trialling || verdicts.trial.SmallNow()), std::memory_order_relaxed);
     g_world_reference.store(r.live && r.check.Next() == referee::WorldCheck::Frame::Reference, std::memory_order_relaxed);
     // The comparison consumes GPU work as soon as the first scratch draw is
     // recorded. Reserve it here, even if an observed dependency later invalidates it.
@@ -4684,6 +4811,7 @@ void WorldRouteFrame(uint64_t ended)
     st.state = small_now ? (r.check.Looking() ? State::Checking : State::Small)
              : (why == WorldHold::Preparing || why == WorldHold::None || ended - r.asked_frame < 240) && !r.check.Failed() ? State::Preparing : State::Held;
     st.why = small_now ? WorldHold::None : why;
+    st.trial = trialling;
     st.small_draws = tally.went_small; st.held_draws = 0; st.breaks = tally.breaks;
     for (size_t i = 1; i < size_t(WorldHold::kCount); ++i) st.held_draws += tally.held[i];
     st.looks = r.check.Looks();
@@ -6297,7 +6425,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         auto& x = *entry.second;
         if (!x.world) continue;
         x.world->proof_current.store(g_screen.KnowsProof(x.world->proof), std::memory_order_relaxed);
-        if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth) x.world.reset();
+        // A level decided Fold for this run lets its small pictures go (world/all-or-nothing).
+        if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth || g_world_verdicts.Folded(x.world->level)) x.world.reset();
     }
     g_sel_depth.store(s.depth, std::memory_order_relaxed);
     const Id permitted_depth = g_depth_permitted.load(std::memory_order_relaxed);
@@ -6528,6 +6657,7 @@ bool PrepareWorldRaster(void* context, const SceneFrame& f, uint32_t level, uint
     std::lock_guard<std::mutex> lock(g_mu);
     auto it = g_ctx.find(static_cast<ID3D11DeviceContext*>(context));
     if (it == g_ctx.end() || !g_swap || level != g_world_level.load()) return hold(WorldHold::Preparing);
+    if (g_world_verdicts.Folded(level)) return hold(WorldHold::Decided); // no small pictures for a level decided Fold
     if (f.screen_proof != g_screen.Proof()) return hold(WorldHold::Reader);
     if (f.color.resource == g_backbuffer) return hold(WorldHold::OnScreen);
     if (!g_model.IsDisplayExtent(g_model.Current().color_info)) return hold(WorldHold::OtherSize);
@@ -6627,11 +6757,12 @@ const char* WorldHoldText(WorldHold why)
     case WorldHold::Uavs: return "the game's 3D draws write through unordered-access views";
     case WorldHold::Predicated: return "the game's 3D draws are predicated on earlier visibility results";
     case WorldHold::FullSizeInput: return "a 3D draw reads a full-size picture that cannot be made small";
-    case WorldHold::Interleaved: return "too many draws that must stay full size (visibility queries, other pictures) sit between the game's 3D draws";
+    case WorldHold::Interleaved: return "draws that must stay full size (visibility queries, other pictures) sit between the game's 3D draws";
     case WorldHold::PictureCheck: return "the Referee saw a wrong picture with every way of drawing this game's 3D picture small";
     case WorldHold::Uncompared: return "waiting for comparable pictures before drawing the 3D world small";
     case WorldHold::Evaluator: return "DLSS refused the smaller picture three times";
     case WorldHold::Shelved: return "drawing the 3D world small is switched off; the levels are shown by the shaders method";
+    case WorldHold::Decided: return "it was tried at this level and ended for this game (a frame mixed small and full-size drawing, a new kind of draw appeared, or it was not faster: the log line native11_world_verdict says which); the shaders method shows the level";
     default: return "?";
     }
 }
@@ -6639,6 +6770,12 @@ WorldRouteStatus WorldRoute()
 {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_route.status;
+}
+
+bool WorldFolded(uint32_t level)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_world_verdicts.Folded(level);
 }
 
 void SetVisibilityChecksSmall(bool on)

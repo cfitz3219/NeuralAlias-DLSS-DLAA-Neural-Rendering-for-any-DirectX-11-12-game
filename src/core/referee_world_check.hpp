@@ -72,6 +72,20 @@ inline float CompareWorldCoarse(const WorldGrid& a, const WorldGrid& b)
     return float(differ) / float(kWorldBlocksW * kWorldBlocksH);
 }
 
+// A wrong picture is not always brighter or darker by a little: a draw that read the wrong place of a full-size
+// picture (or nothing) can leave black patches where the scene is lit. Cells that are near black in the small
+// picture while both comparison pictures are clearly lit there count; more than kWorldBlackAllowed of all
+// cells and the small picture is wrong, however little the mean brightness moved.
+constexpr int kWorldBlackCell = 8, kWorldLitCell = 40;
+constexpr float kWorldBlackAllowed = 0.005f;
+inline float BlackPatches(const WorldGrid& ref0, const WorldGrid& ref1, const WorldGrid& small)
+{
+    uint32_t black = 0;
+    for (uint32_t i = 0; i < kWorldCells; ++i)
+        if (int(small[i]) <= kWorldBlackCell && int(ref0[i]) >= kWorldLitCell && int(ref1[i]) >= kWorldLitCell) ++black;
+    return float(black) / float(kWorldCells);
+}
+
 class WorldCheck {
 public:
     enum class Frame : uint8_t { Small, Reference, Private };
@@ -173,6 +187,7 @@ public:
     uint32_t Looks() const { return looks_; }
     float LastFraction() const { return last_.fraction; }
     float LastMotion() const { return base_.fraction; }
+    float LastBlack() const { return black_; } // share of cells black in the small picture and lit in both comparison pictures
 
     // How the coming frame's world is to be drawn. Only a frame drawn small can be wrong, so every frame of a
     // look other than the one being judged is drawn at full size and made small afterwards.
@@ -204,6 +219,9 @@ public:
         base_ = CompareWorld(grids_[0], grids_[1]);
         last_ = CompareWorld(grids_[1], grids_[2]);
         coarse_ = false;
+        // Black patches where both comparison pictures are lit: wrong, whatever the brightness comparison says.
+        black_ = BlackPatches(grids_[0], grids_[1], grids_[2]);
+        const bool black = black_ > kWorldBlackAllowed;
         const bool remembered_candidate = first_is_remembered_ && inputs_ == first_ && !ever_qualified_;
         if (base_.fraction > kTooMuchMotion) {
             // The view moves too fast for the cells. Before: six such looks and the small picture went through
@@ -213,7 +231,7 @@ public:
             const float coarse_small = CompareWorldCoarse(grids_[1], grids_[2]);
             const bool can_tell = coarse_base <= kCoarseTooMuch;
             ++fast_looks_;
-            if (!can_tell || coarse_small <= kCoarseAllowed + 2.f * coarse_base) {
+            if (!black && (!can_tell || coarse_small <= kCoarseAllowed + 2.f * coarse_base)) {
                 coarse_strikes_ = 0;
                 coarse_passes_ = can_tell ? coarse_passes_ + 1 : 0;
                 if (coarse_passes_ >= kCoarsePasses) {
@@ -241,7 +259,7 @@ public:
             coarse_ = true;
         } else {
             fast_looks_ = coarse_passes_ = coarse_strikes_ = 0;
-            if (last_.fraction <= kAllowed + 2.f * base_.fraction) {
+            if (!black && last_.fraction <= kAllowed + 2.f * base_.fraction) {
                 strikes_ = 0;
                 unjudged_ = false;
                 phase_ = Phase::Steady;
@@ -297,6 +315,7 @@ private:
     std::array<bool, 3> have_{};
     std::array<WorldGrid, 3> grids_{};
     WorldMismatch base_{}, last_{};
+    float black_ = 0;
     uint32_t strikes_ = 0, coarse_strikes_ = 0, coarse_passes_ = 0, fast_looks_ = 0;
     uint32_t waited_ = 0, looks_ = 0, rested_ = 0, rest_ = kFirstRest;
     bool policy_matters_ = false, unjudged_ = false, coarse_ = false, inconclusive_ = false;

@@ -18,6 +18,7 @@ uint32_t AutomaticWorldLevelShown();
 struct AutomaticSceneStats {
     bool enabled=false,active=false,reconstructed=false;
     bool manages_levels=false,held=false;
+    bool trial=false; // world/speed-trial: small and Fold blocks are being timed (the menu says Preparing)
     uint32_t requested_level=0,delivered_level=0;
     uint64_t small_frames=0,comparison_frames=0,private_frames=0,held_frames=0;
     uint32_t render_w=0,render_h=0,out_w=0,out_h=0,members=0,plans=0;

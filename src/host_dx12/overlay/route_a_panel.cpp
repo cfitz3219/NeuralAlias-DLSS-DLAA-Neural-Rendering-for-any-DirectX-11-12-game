@@ -971,6 +971,8 @@ void DrawLiveDlaa()
         // shading is done in blocks); "Preparing" until one of them is.
         const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
             : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
+        // world/speed-trial: while the two methods are timed against each other the word stays "Preparing".
+        const bool world_trial = native ? world.trial : dx12_world.trial;
         // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
         //.
@@ -983,7 +985,7 @@ void DrawLiveDlaa()
                 std::snprintf(dlaa_status, sizeof dlaa_status, "DLAA is NOT running: you are seeing the game's own picture. %s", st.reason[0] ? st.reason : "Starting.");
             }
         }
-        const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_small ? "Upscaled"
+        const char* method = dlaa_stopped ? "Stopped" : level == 0 ? "" : world_trial ? "Preparing" : world_small ? "Upscaled"
             : fs.j2_level_shown.load() != 0 ? "Upscaled" : "Preparing" /* one word for both methods */;
         BeginRow(fsr ? "FSR 3.1.6" : "DLSS level", fsr ? "Native AA works at output resolution. The other levels reconstruct a smaller scene or supported shading input." : "DLAA rebuilds the picture at full size. Quality and Performance draw the game's 3D picture smaller and let DLSS rebuild it. Where a game cannot do that, its shading is upscaled instead.", S(300));
         ImGui::SetNextItemWidth(S(150));
@@ -1003,7 +1005,7 @@ void DrawLiveDlaa()
         if (method[0]) { ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextColored(kText, "%s", method); }
         EndRow();
         if (dlaa_stopped) StatusLine(2, dlaa_status);
-        else if (level != 0 && !world_small) {
+        else if (level != 0 && !world_small && !world_trial) {
             // WHY, in one line, only while the smaller picture is not what is on screen.
             char line[420]{};
             if (native && world.state == WorldState::Held) {

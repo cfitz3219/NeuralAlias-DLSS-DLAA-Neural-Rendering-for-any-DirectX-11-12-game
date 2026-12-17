@@ -987,6 +987,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
         // cannot be had. Each reason for not asking is told, so the log and the menu can say WHY.
         if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) native11::NoteWorldHold(native11::WorldHold::Shelved);
+        else if (native11::WorldFolded(level)) native11::NoteWorldHold(native11::WorldHold::Decided); // world/all-or-nothing
         else if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
         else if (!frame.scaled_reader.target || !frame.screen_proof) native11::NoteWorldHold(native11::WorldHold::Reader);
         else if (level != s.optimal_level || !s.optimal.valid || cw != s.optimal_w || ch != s.optimal_h)
