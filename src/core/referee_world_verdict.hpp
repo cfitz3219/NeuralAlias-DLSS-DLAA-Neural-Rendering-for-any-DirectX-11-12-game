@@ -34,11 +34,15 @@ namespace na::referee {
 struct WorldFrameMix {
     uint32_t mixing_holds = 0; // world draws held at full size for a mixing reason after the world run had started
     uint32_t breaks = 0;       // times a held draw followed a draw that went (or would go) small
-    uint32_t restores = 0;     // times the full-size pictures were brought up to date in the middle of the frame
+    // Times the full-size pictures were brought up to date in the middle of the frame (a draw reading depth for soft
+    // particles, deferred lighting reading its own depth, a copy for refraction). Logged only: a restore by itself
+    // leaves the small pictures whole, and the draws after it still go small. It only spoils the picture when
+    // full-size drawing follows it, and that is counted as a held draw or a late seed.
+    uint32_t restores = 0;
     uint32_t late_seeds = 0;   // times full-size content was shrunk into the small pictures after the first small draw
     bool delivery_seed = false; // at hand-over the full-size picture was newer: it was shrunk whole into DLSS's input
     const char* hold_name = nullptr; // the mixing reason seen most, for the log
-    bool Mixed() const { return mixing_holds || breaks || restores || late_seeds || delivery_seed; }
+    bool Mixed() const { return mixing_holds || breaks || late_seeds || delivery_seed; }
     // One line, plain words: why this frame was not all small.
     void Describe(char* out, size_t size) const
     {
@@ -51,8 +55,6 @@ struct WorldFrameMix {
             std::snprintf(out, size, "the full-size picture was newer than the small one at hand-over and was shrunk whole into DLSS's input");
         else if (breaks)
             std::snprintf(out, size, "the world's draws broke off %u time(s) for full-size draws", unsigned(breaks));
-        else if (restores)
-            std::snprintf(out, size, "the full-size pictures had to be brought up to date %u time(s) in the middle of the frame", unsigned(restores));
         else std::snprintf(out, size, "nothing mixed");
     }
 };
