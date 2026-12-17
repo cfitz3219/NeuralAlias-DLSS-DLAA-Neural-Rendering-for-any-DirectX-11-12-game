@@ -13,23 +13,22 @@
 //     from theta = 0; flow samples at 8x8 block centres (the AMD engine's grid);
 //   * HUD, sky (clear depth), moving objects and bad matches are down-weighted by the robust
 //     weight or excluded by validity; the expansion's depth-aware validity is required;
-//   * still guard: the correction is used only if the mean robust error at theta = 0 is
-//     above 0.05 (a still scene has nothing to fix) AND the fit lowers it by >= 30 % over at
-//     least 256 samples; otherwise the buffer says invalid and tier 2 stays unchanged;
-//   * jitter-convention guard: the flow pair is stabilised with
-//     the declared jitter; when the colour carries none, the flow shows the jitter delta dj as a
-//     whole-screen ~1 px shift that is not motion. Besides the plain test, the fit must pass the
-//     same test with a half-pixel dead zone (AMD flow is integral) against the better of the two
-//     camera hypotheses (camera, camera + dj), so a fit that only explains dj is rejected;
+//   * ordinary flow guard: at least 256 valid samples and 30% less error than the
+//     uncorrected projection, with a 0.05 floor. Also apply that test with a half-pixel
+//     dead zone against the better of the original and jitter-shifted hypotheses;
+//   * on confirmed pairs, dispersed matches may seed a texture fit if both measures
+//     improve. Its refinement needs a majority of nearby vectors and a stronger
+//     independent vote on moderate gradients. The final raw error can increase;
 //   * image check (FitImages given): the fit uses the even cells of the 8x8 grid; on the odd
 //     cells the pair's images must prefer the fitted vector over the best camera hypothesis
-//     (5x5 luma error), in most samples and in at least 2/3 of the 3x3 screen regions with
+//     (5x5 luma error, sampled at stride 2 for texture fits), in most samples and in at least 2/3 of the 3x3 screen regions with
 //     evidence, so a large moving foreground cannot become the camera (the correction);
 //   * everything stays on the GPU in the recording list: no CPU read of this frame's result,
 //     no last-frame transform. The result is read back only for diagnostics (Collect).
 // Output buffer (256 bytes, raw): words 0..15 G, 16 valid, 17..22 theta, 23 E0, 24 n0, 25 E,
-// 26 n, 27 accepted (final), 28 flow test passed, 29 quantised reference min(55, 56),
+// 26 n, 27 accepted (final), 28 flow support (1 ordinary, 2 texture), 29 quantised reference min(55, 56),
 // 30 image cells tested, 31 better, 32 worse, 33/34 summed image error fit/camera (x4096),
+// Texture fits scale both image errors by 0.125 / local contrast before voting.
 // 35..43 better per region, 44..52 worse per region, 53 regions with evidence, 54 good regions,
 // 55 quantised E0 (camera), 56 quantised E0 (camera + dj), 57 quantised E at the fit.
 // 58..61 votes for original, for alternative, regions backing original, action
@@ -54,6 +53,7 @@ struct FitResult {
     float energy0 = 0, energy = 0; // mean robust error at theta = 0 / at the fit
     uint32_t samples0 = 0, samples = 0;
     bool flow_accepted = false;  // passed the flow test (before the image check)
+    bool texture_fit = false;   // dispersed flow passed support, before the independent vote
     float energy_alt = 0;        // quantised mean robust error at theta = 0 with the jitter-delta hypothesis
     float energy_q0 = 0, energy_qfit = 0; // quantised (half-pixel dead zone) at theta = 0 / at the fit
     uint32_t photo_tested = 0, photo_better = 0, photo_worse = 0, photo_regions = 0, photo_regions_good = 0;
@@ -68,7 +68,7 @@ struct FitImages {
     ID3D12Resource* current = nullptr;
     ID3D12Resource* previous = nullptr;
     float jitter_delta_px[2] = {};
-    uint32_t fine_fit = 0; // bit 1: fractional consensus, bit 2: slow image alignment
+    uint32_t fine_fit = 0; // bit 1: fractional consensus, bit 2: image alignment, bit 3: disable texture fit
     // Fit samples and depth use the raster grid. These validation images can
     // use a stabilised grid; image pixel = raster pixel + this offset.
     float raster_to_image_px[2] = {};

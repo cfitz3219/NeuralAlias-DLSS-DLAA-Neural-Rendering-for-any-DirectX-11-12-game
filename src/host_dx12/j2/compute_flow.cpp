@@ -443,6 +443,17 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
                     r.depth_veto ? "keep_projection" : "reject_sample_motion", r.depth_camera, r.depth_fit, r.depth_regions,
                     static_cast<unsigned long long>(count));
         }
+        if (r.texture_fit) {
+            ++stats.fit_texture_trials;
+            if (r.accepted) ++stats.fit_texture_accepted;
+            if (stats.fit_texture_trials <= 4 || stats.fit_texture_trials % 120 == 0)
+                na::eventlog::Emit("referee_camera_fit",
+                    "path=%s frame=%llu texture_fit=%u cells=%u better=%u worse=%u good_regions=%u depth_veto=%u accepted=%llu/%llu",
+                    s.camera_lane == CameraLane::Dx12 ? "dx12" : "native11", static_cast<unsigned long long>(s.frame),
+                    r.accepted ? 1u : 0u, r.photo_tested, r.photo_better, r.photo_worse, r.photo_regions_good,
+                    r.depth_veto ? 1u : 0u, static_cast<unsigned long long>(stats.fit_texture_accepted),
+                    static_cast<unsigned long long>(stats.fit_texture_trials));
+        }
         if(r.flow_accepted){++stats.fit_flow_passed;if(!r.accepted && !r.depth_veto)++stats.fit_rejected_image;}
         else if(r.samples>=256 && r.samples0>=256 && r.energy0>.05f && r.energy<.7f*r.energy0)++stats.fit_rejected_jitter; // plain test passed, quantised/jitter test refused
         stats.fit_e_alt=r.energy_alt;stats.fit_photo_tested=r.photo_tested;stats.fit_photo_better=r.photo_better;stats.fit_photo_worse=r.photo_worse;
@@ -803,7 +814,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     cb.history_dx=-dj[0];cb.history_dy=-dj[1];
     if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
-        images.fine_fit=fractions & 6u;
+        images.fine_fit=fractions & 14u;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         if (depth_pair && (slot.requested & Policy::kCameraDepth)) {
             images.raster_current = im.raw_color.Get();
