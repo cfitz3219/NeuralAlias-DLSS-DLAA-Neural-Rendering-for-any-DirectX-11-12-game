@@ -66,6 +66,13 @@ ModeLatency by_mode;
 Samples render_samples, gpu_frame_samples;
 int last_polled_mode = -2;
 
+RecentDelay::Settings ReadingSettings(int mode)
+{
+    const auto& st = settings::Get();
+    return {mode, st.fg_enabled.load() ? st.fg_multiplier.load() : 0u,
+            st.nr_enabled.load(), st.j2_level_shown.load(), st.j2_upscaler.load()};
+}
+
 uint64_t NowUs()
 {
     static const int64_t frequency = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return f.QuadPart ? f.QuadPart : 1; }();
@@ -204,7 +211,16 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
     if (new_device) {
         std::lock_guard<std::mutex> out(stats_lock);
         by_mode = {}; render_samples = {}; gpu_frame_samples = {};
-        s.latency_polls = 0; s.latency_result = -1; last_polled_mode = -2;
+        s.latency_polls = s.latency_polls_ok = 0; s.latency_result = -1; last_polled_mode = -2;
+    }
+    const auto current = ReadingSettings(requested);
+    if (new_device || !(s.recent.settings == current)) {
+        uint64_t last_started = 0;
+        if (present_owner.load(std::memory_order_acquire) == device) {
+            std::lock_guard<std::mutex> read(present_lock);
+            last_started = present_frames.frame;
+        }
+        s.recent.Restart(current, last_started);
     }
     s.available = 1;
     if (requested != applied) {
@@ -234,7 +250,9 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             NV_LATENCY_RESULT_PARAMS result{}; result.version = NV_LATENCY_RESULT_PARAMS_VER;
             ++s.latency_polls;
             s.latency_result = get_latency(device, &result);
+            const bool collect = s.recent.BeginPoll(s.latency_result == NVAPI_OK);
             if (s.latency_result == NVAPI_OK) {
+                ++s.latency_polls_ok;
                 uint64_t newest = last_native_frame;
                 // Frames reported in the first poll after the switch moved may still belong to the old
                 // position: they are counted for nothing, so each position's figure is its own.
@@ -251,8 +269,9 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
                         ++s.native_samples; s.native_render_ms += ms; newest = (std::max)(newest, r.frameID);
                         render_samples.Add(ms);
                         if (r.gpuFrameTimeUs && r.gpuFrameTimeUs < 1000000) gpu_frame_samples.Add(static_cast<float>(r.gpuFrameTimeUs) / 1000.f);
-                        if (own_frames) by_mode.Add(completed.Find(r.frameID), ms);
-                        else if (attribute) by_mode.Add(mode, ms);
+                        const int frame_mode = own_frames ? completed.Find(r.frameID) : (attribute ? mode : -1);
+                        by_mode.Add(frame_mode, ms);
+                        if (collect) s.recent.Add(r.frameID, frame_mode, ms);
                     }
                 }
                 last_native_frame = newest;
@@ -274,6 +293,9 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
 Stats GetStats() {
     Stats s;
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
+    // The menu can redraw before the first Present with the new settings.
+    const auto current = ReadingSettings(settings::Get().reflex_mode.load());
+    if (!(s.recent.settings == current)) s.recent.Restart(current, 0);
     { std::lock_guard<std::mutex> lock(audit_lock); s.audit = audit; }
     s.sleep_observer = sleep_observed.load(); s.marker_observer = marker_observed.load();
     s.audit_dropped = audit_dropped.load(std::memory_order_relaxed);

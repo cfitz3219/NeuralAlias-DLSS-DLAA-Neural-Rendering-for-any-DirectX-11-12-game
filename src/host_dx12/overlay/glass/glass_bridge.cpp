@@ -353,8 +353,8 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
-// The note says what times Reflex in this game, then what the driver measured: the delay from a frame's
-// start to the graphics card finishing it, for the switch position in use and, once known, for Off.
+// Report the current batch. Old Off samples can come from a menu, a different
+// scene or another rendering setup, so do not offer them as a comparison.
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
@@ -365,14 +365,19 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
     const size_t now = static_cast<size_t>(s.reflex);
     char text[160];
-    if (l.mode_frames[now]) {
-        if (s.reflex != 0 && l.mode_frames[0])
-            std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
-        else std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms.", l.mode_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
-        std::snprintf(text, sizeof text, "CPU frame to Present %.1f ms. No GPU delay reading.", l.cpu_to_present_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && !l.present_frames) {
+    if (l.timing == na::latency::Timing::Present && !l.present_frames) {
         s.reflex_note = "Waiting for the first game frame."; return;
+    } else if (l.recent.settings.mode != mode || !l.available) {
+        s.reflex_note = "Waiting for the current Reflex setting."; return;
+    } else if (mode >= 0 && l.set_result != 0) {
+        s.reflex_note = "The driver did not apply this Reflex setting."; return;
+    } else if (l.recent.frames) {
+        std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (%u recent frames).",
+                      l.recent.Mean(), l.recent.frames);
+    } else if (l.latency_result == 0) {
+        s.reflex_note = "Waiting for fresh GPU timing."; return;
+    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
+        std::snprintf(text, sizeof text, "No GPU timing. CPU to Present %.1f ms (session average).", l.cpu_to_present_ms[now]);
     } else {
         s.reflex_note = "No GPU delay reading from the driver."; return;
     }

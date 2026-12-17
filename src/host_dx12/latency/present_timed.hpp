@@ -109,10 +109,46 @@ struct CompletedModes {
     }
 };
 
-// Measured delay by switch position across the whole session, so one run compares Off with On
-// and On + Boost without restarting. "Delay" here is the driver's own report for each frame: from
-// the frame's start (after the wait) to the graphics card finishing it. It excludes the mouse and
-// the screen, which do not change with the switch.
+// Keep only the latest driver batch in the menu. A poll can contain frames from
+// before a switch, even when the player just returned to the same Reflex mode.
+struct RecentDelay {
+    struct Settings {
+        int mode = -2;
+        uint32_t multiplier = 0, neural = 0, level = 0, upscaler = 0;
+        bool operator==(const Settings& b) const {
+            return mode == b.mode && multiplier == b.multiplier && neural == b.neural &&
+                   level == b.level && upscaler == b.upscaler;
+        }
+    } settings;
+    uint64_t after = 0;
+    bool primed = false;
+    uint32_t frames = 0;
+    float sum_ms = 0;
+
+    void Restart(Settings current, uint64_t last_started)
+    {
+        settings = current;
+        after = last_started;
+        primed = false;
+        frames = 0; sum_ms = 0;
+    }
+    bool BeginPoll(bool succeeded)
+    {
+        frames = 0; sum_ms = 0;
+        const bool ready = succeeded && primed;
+        if (succeeded) primed = true;
+        return ready;
+    }
+    void Add(uint64_t id, int frame_mode, float ms)
+    {
+        if (id <= after || frame_mode < 0 || frame_mode != settings.mode || !(ms > 0.f && ms <= 1000.f)) return;
+        ++frames; sum_ms += ms;
+    }
+    float Mean() const { return frames ? sum_ms / static_cast<float>(frames) : 0.f; }
+};
+
+// Session totals for the diagnostic log. Different positions may cover entirely
+// different scenes and workloads. They cannot establish which mode was faster.
 struct ModeLatency {
     struct Slot { uint64_t frames = 0; double sum_ms = 0; Samples recent; };
     std::array<Slot, 3> slots{};

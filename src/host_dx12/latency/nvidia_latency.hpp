@@ -14,8 +14,9 @@ struct Stats {
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
     int32_t latency_result = -1;
-    uint64_t latency_polls = 0;
-    uint64_t game_mode_calls = 0, native_samples = 0;
+    uint64_t latency_polls = 0, latency_polls_ok = 0;
+    uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
+    RecentDelay recent;
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
