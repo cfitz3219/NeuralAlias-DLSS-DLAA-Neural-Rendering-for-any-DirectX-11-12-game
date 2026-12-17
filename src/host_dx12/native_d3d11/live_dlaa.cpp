@@ -1694,24 +1694,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
     }
     gpu_mark(kGpuFold);
-    // VARIANT: dx11/early-input-copy. Replay packing and the optional
-    // see-through source are finalized. Submit these native writes while the
-    // CPU records the remaining effects. The queue wait stays after Close.
-    const auto submit_inputs = [&]() {
-        // The D3D11 runtime retains submitted native copy resources itself.
-        // Do not keep a game backbuffer reference across ResizeBuffers.
-        D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
-        ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-        if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
-        CopyDepth(s, slot, ctx, depth.Get(), dsub);
-        return s.fences.SignalNative(&slot.native_done);
-    };
-    const bool early_copy = !s.companion && settings::Get().dx11_early_copy.load(std::memory_order_relaxed);
-    if (early_copy && FAILED(submit_inputs())) {
-        // No evaluation or capture has been recorded yet. Close without executing.
-        list->Close();
-        return FailSession(s, "Native scene submission failed.");
-    }
     // Companion route: this recording ends here with every shared image handed back in the common
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
     // a second list as if DLSS had run. Whether it really did is known at submission (below).
@@ -1982,9 +1964,13 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         return FailSession(s, "Native effects command list could not close.");
     }
 
-    // One native signal per input set. A failed Close above cannot publish
-    // a result. Its already submitted input copies still own the slot fence.
-    if ((!early_copy && FAILED(submit_inputs())) || FAILED(s.fences.WaitEffects(slot.native_done))) {
+    // The D3D11 runtime retains submitted native copy resources itself.
+    // Do not keep a game backbuffer reference across ResizeBuffers.
+    D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
+    ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
+    if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
+    CopyDepth(s, slot, ctx, depth.Get(), dsub);
+    if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
         capture::j2::Discard(capture_token, false);
         return FailSession(s, "Native scene submission failed.");
     }
@@ -2322,7 +2308,7 @@ int FormatStatus(char* out, size_t capacity)
     // kept in sequence after a frame that was not delivered.
     int n = std::snprintf(out, capacity, "native11_dlaa delivered=%llu last_ms=%lld busy=%llu slot_waits=%llu slot_wait_ms=%llu rejected=%llu preset=%u sharpness=%u raster_slot=%d history_resets{camera_cut=%llu inputs_changed=%llu frame_gap=%llu jitter_switch=%llu} "
                          "camera_cuts{reported=%llu measured_instead=%llu relative_rebindings=%llu} camera_setting=%d motion_supplier{camera=%llu measured=%llu} replay_delivered=%llu measured{reset_first_picture=%llu last_no_pair=%u reset_scene_cut=%llu unavailable=%llu jitter_kept_after_miss=%llu} "
-                         "restart_ramp{frames=%u ramped=%llu} early_copy_setting=%u \"%s\"",
+                         "restart_ramp{frames=%u ramped=%llu} \"%s\"",
                          static_cast<unsigned long long>(delivered.load()), last_ms,
                          static_cast<unsigned long long>(busy.load()),
                          static_cast<unsigned long long>(slot_waits.load()), static_cast<unsigned long long>(slot_wait_ms.load()),
@@ -2341,7 +2327,6 @@ int FormatStatus(char* out, size_t capacity)
                          static_cast<unsigned long long>(jitter_kept_after_miss.load()),
                          settings::Get().j2_restart_ramp.load(std::memory_order_relaxed),
                          static_cast<unsigned long long>(restart_ramped.load()),
-                         unsigned(settings::Get().dx11_early_copy.load(std::memory_order_relaxed)),
                          reason.load());
     // Per-stage GPU ms on this route (last/average), and the level on screen.
     if (n > 0 && static_cast<size_t>(n) + 200 < capacity) {

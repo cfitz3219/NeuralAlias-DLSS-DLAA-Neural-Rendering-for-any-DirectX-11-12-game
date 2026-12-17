@@ -167,9 +167,6 @@ struct Settings {
     // VARIANT: jitter/ramp-after-restart: frames over which the jitter comes back after a DLSS history restart
     // (core/temporal_jitter.hpp RestartJitterScale); 0 = jitter/full-after-restart. Hidden: [j2] restart_ramp.
     std::atomic<uint32_t> j2_restart_ramp{8};
-
-    // Per-game diagnostic. Restart with dx11_early_copy=0 to restore late submission.
-    std::atomic<bool> dx11_early_copy{true};
     // VARIANT: camera/optional
     // [j2] camera: what the scene camera is to DLAA on the native DX11 route (2026-11-16, the tester:
     // "eliminate the dependency"). 1 = used when found (default): a frame without one still gets DLAA,
