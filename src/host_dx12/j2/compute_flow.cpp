@@ -815,6 +815,9 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     if(ok && can_fit){
         na::motion::gpu::FitImages images;images.current=im.tex.Get();images.previous=prev.tex.Get();images.jitter_delta_px[0]=cb.dj_x;images.jitter_delta_px[1]=cb.dj_y;
         images.fine_fit=fractions & 14u;
+        // Use soft-detail alignment only for horizontal pairs with full vertical
+        // sampling. Full-rate and 2x2 input retain the original fit and votes.
+        if (f.block_x != 2 || f.block_y != 1) images.fine_fit |= 8u;
         images.raster_to_image_px[0]=-encode.x;images.raster_to_image_px[1]=-encode.y;
         if (depth_pair && (slot.requested & Policy::kCameraDepth)) {
             images.raster_current = im.raw_color.Get();

@@ -220,8 +220,12 @@ void solve(uint gi : SV_GroupIndex) {
         // an edge. Require confirmed sampling and a useful coarse seed under
         // both flow measures. Leave tight clusters and large pans alone.
         float ref = asfloat(u_fix.Load(29 * 4));
+        // The gradient refinement is local. Bound the starting residual by the
+        // robust energy of a three-pixel displacement, before taking either step.
+        const float c2 = robust * robust;
+        const float localEnergy = 0.5 * c2 * log(1.0 + 9.0 / c2);
         bool textureFit = (photo & 4u) && !(photo & 8u) && djx == 0 && djy == 0 &&
-                          initial > 0.15 && initial < 4.5 &&
+                          initial > 0.15 && initial < localEnergy &&
                           4 * tot[31] >= n && e < 0.95 * initial && ref > 0.025 && tot[30] < ref * n;
         u_fix.Store(28 * 4, align ? 2u : tight ? 1u : textureFit ? 3u : 0u);
     }
