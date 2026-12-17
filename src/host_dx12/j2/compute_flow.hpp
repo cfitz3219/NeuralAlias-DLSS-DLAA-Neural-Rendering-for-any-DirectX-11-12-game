@@ -68,6 +68,7 @@ struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;
     // recording has not been submitted.
     uint8_t no_pair=0;
     uint8_t depth_encoding=0; // private raster alpha: 0 unavailable, 1 ordinary, 2 reversed
+    uint8_t bindings_made=0; // descriptor heaps this recording had to create (SetKeepBindings)
     na::diag::MotionOrigin origin{};
 };
 // fix: the M3 camera correction buffer of this recording (camera_fit_gpu.hpp), or nullptr. The
@@ -98,6 +99,9 @@ struct Tier3 {ID3D12Resource *residual=nullptr,*valid=nullptr,*mask=nullptr,*fix
 Ticket Record(ID3D12GraphicsCommandList*,ID3D12CommandQueue*,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs&,const Frame&,Tier3&);
 void Committed(const Ticket&); // only after J2's actual submission, never on record
+// [diagnostics] keep_motion_bindings (on). Each recording slot keeps its passes' descriptor heaps for the next recording
+// that takes the slot. A slot is taken only once its last recording can no longer read them. Off: made anew every time.
+void SetKeepBindings(bool on);
 // Frame::total, after DLSS, when the ticket has a pair. While a measured scene cut waits for its
 // DLSS reset to be submitted, the temporal output still holds the old scene: on those frames
 // `output` (UNORDERED_ACCESS) is overwritten with `colour` (NON_PIXEL_SHADER_RESOURCE, the picture
