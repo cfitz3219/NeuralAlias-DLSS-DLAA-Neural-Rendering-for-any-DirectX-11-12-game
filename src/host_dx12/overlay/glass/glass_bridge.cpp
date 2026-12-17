@@ -318,7 +318,8 @@ void FillDebug(Snapshot& s, bool native11)
         // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
         const bool ours = na::present::ScreenSync();
         const int state = na::present::ScreenSyncState();
-        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" : "On";
+        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" :
+            state == na::present::kScreenSyncNoRoom || state == na::present::kScreenSyncRealOnly ? "Auto" : "On";
         s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
     }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
@@ -352,8 +353,7 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
-// The note says what times Reflex in this game, then what the driver measured: the delay from a frame's
-// start to the graphics card finishing it, for the switch position in use and, once known, for Off.
+// Show frame-start to GPU-finish timing. Never substitute the session mean for Off.
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
@@ -364,14 +364,27 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
     const size_t now = static_cast<size_t>(s.reflex);
     char text[160];
-    if (l.mode_frames[now]) {
-        if (s.reflex != 0 && l.mode_frames[0])
-            std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
-        else std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms.", l.mode_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
-        std::snprintf(text, sizeof text, "CPU frame to Present %.1f ms. No GPU delay reading.", l.cpu_to_present_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && !l.present_frames) {
+    if (l.timing == na::latency::Timing::Present && !l.present_frames) {
         s.reflex_note = "Waiting for the first game frame."; return;
+    } else if (l.recent.settings.mode != mode || !l.available) {
+        s.reflex_note = "Waiting for the current Reflex setting."; return;
+    } else if (mode >= 0 && l.set_result != 0) {
+        s.reflex_note = "The driver did not apply this Reflex setting."; return;
+    } else if (mode >= 0 && l.status_valid && (l.low_latency != 0) != (mode > 0)) {
+        s.reflex_note = "Waiting for the driver to confirm Reflex."; return;
+    } else if (l.recent.frames) {
+        if (!l.recent.FormatComparison(text, GetTickCount64())) {
+            if (mode > 0)
+                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish. Select Off to compare.",
+                              mode == 2 ? "Boost" : "On", l.recent.Mean());
+            else
+                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish (%u frames).",
+                              mode == 0 ? "Off" : "Game", l.recent.Mean(), l.recent.frames);
+        }
+    } else if (l.latency_result == 0) {
+        s.reflex_note = "Waiting for fresh GPU timing."; return;
+    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
+        std::snprintf(text, sizeof text, "No GPU timing. CPU to Present %.1f ms (session average).", l.cpu_to_present_ms[now]);
     } else {
         s.reflex_note = "No GPU delay reading from the driver."; return;
     }

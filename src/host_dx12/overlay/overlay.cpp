@@ -921,11 +921,14 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
     const int sw = na::settings::Get().reflex_mode.load();
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
-    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu valid=%llu cpu_to_present_ms=%.2f cpu_frames=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
+    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
                   na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
                   static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
                   static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
-                  latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms, latency.latency_result, latency.latency_polls, latency.native_samples,
+                  latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms, latency.latency_result, latency.latency_polls,
+                  latency.latency_polls_ok, latency.native_samples, latency.recent.Mean(), latency.recent.frames,
+                  latency.recent.OffReference(GetTickCount64()),
+                  latency.set_result, latency.status_valid ? static_cast<int>(latency.low_latency) : -1,
                   latency.cpu_to_present_ms[slot], latency.cpu_to_present_frames[slot],
                   latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
                   latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),

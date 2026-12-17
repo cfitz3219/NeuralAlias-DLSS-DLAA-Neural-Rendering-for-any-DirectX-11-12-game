@@ -429,7 +429,7 @@ struct PresentPause {
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
 // hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
 // The copy may instead be taken after the first `skip` draws of the run, and the picture says which skip is
-// right. Bisect as if coverage falls monotonically, then probe a bounded number of missed points
+// right. Check the first few layers, bisect as if coverage falls monotonically, then probe missed points
 // if that finds no split. During search, show the game's real picture only.
 struct SplitSearch {
     enum class State : uint8_t { Trying, Settled, Failed };
@@ -441,8 +441,8 @@ struct SplitSearch {
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
     float last_share = 0.f;
-    // A uint32_t range takes at most 33 bisections. Leave one entry for the previously rejected point.
-    std::array<uint32_t, 35> tested{};
+    // Allow for two near-start probes in addition to bisection, rejection and a remembered point.
+    std::array<uint32_t, 37> tested{};
     uint32_t tested_count = 0, scan = 0, extra = 0;
     bool scanning = false;
     static constexpr uint32_t no_copy = UINT32_MAX;
@@ -497,7 +497,7 @@ struct SplitSearch {
         else skip = lo + (hi - lo) / 2;
     }
     bool HasOtherCopy() const { return run > 1; }
-    // The list holds every point one search can try (33 halvings, the rejected point, the earlier one).
+    // Remember every probe before the fallback scan so it spends its budget on untested copies.
     // The count is kept inside the list whatever a later change to the search does.
     void NoteTested(uint32_t point)
     {
@@ -559,7 +559,14 @@ struct SplitSearch {
             state = State::Settled;
             return Step::Show;
         }
-        skip = lo + (hi - lo) / 2;
+        // A single full-screen pass often precedes the HUD. Try its far side immediately.
+        // On a miss, preserve the original midpoint path so isolated splits well into a
+        // long run are still visited. Only probe near the start again if that midpoint passed.
+        const bool from_start = tested[0] == 0 && last_verified == no_copy;
+        if (from_start && trials == 1) skip = 1;
+        else if (from_start && trials == 2) skip = 1 + (hi - 1) / 2;
+        else if (from_start && trials == 3 && lo == 2 && hi > 3) skip = 3;
+        else skip = lo + (hi - lo) / 2;
         return Step::Hold;
     }
 };

@@ -14,6 +14,7 @@
 //
 // Plain logic only (no Windows or Direct3D), so the CPU tests can run it.
 #include <array>
+#include <cstdio>
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
 
@@ -109,10 +110,79 @@ struct CompletedModes {
     }
 };
 
-// Measured delay by switch position across the whole session, so one run compares Off with On
-// and On + Boost without restarting. "Delay" here is the driver's own report for each frame: from
-// the frame's start (after the wait) to the graphics card finishing it. It excludes the mouse and
-// the screen, which do not change with the switch.
+// A poll can contain frames from before a switch, even on a return to the same
+// mode. Compare only the latest batch against a recent, confirmed Off reading.
+struct RecentDelay {
+    struct Settings {
+        int mode = -2;
+        uint32_t multiplier = 0, neural = 0, level = 0, upscaler = 0;
+        uint64_t timing_generation = 0;
+        bool SameSetup(const Settings& b) const {
+            return multiplier == b.multiplier && neural == b.neural && level == b.level &&
+                   upscaler == b.upscaler && timing_generation == b.timing_generation;
+        }
+        bool operator==(const Settings& b) const { return mode == b.mode && SameSetup(b); }
+    } settings;
+    uint64_t after = 0;
+    bool primed = false;
+    uint32_t frames = 0;
+    float sum_ms = 0;
+    float off_ms = 0;
+    uint64_t off_at = 0;
+
+    void Restart(Settings current, uint64_t last_started)
+    {
+        if (current.mode <= 0 || !settings.SameSetup(current)) off_ms = 0;
+        settings = current;
+        after = last_started;
+        primed = false;
+        frames = 0; sum_ms = 0;
+    }
+    bool BeginPoll(bool succeeded)
+    {
+        frames = 0; sum_ms = 0;
+        if (!succeeded) off_ms = 0;
+        const bool ready = succeeded && primed;
+        if (succeeded) primed = true;
+        return ready;
+    }
+    void Add(uint64_t id, int frame_mode, float ms)
+    {
+        if (id <= after || frame_mode < 0 || frame_mode != settings.mode || !(ms > 0.f && ms <= 1000.f)) return;
+        ++frames; sum_ms += ms;
+    }
+    float Mean() const { return frames ? sum_ms / static_cast<float>(frames) : 0.f; }
+    void FinishPoll(uint64_t now, bool mode_confirmed)
+    {
+        if (!mode_confirmed) off_ms = 0;
+        else if (settings.mode == 0 && frames) {
+            off_ms = Mean();
+            off_at = now;
+        }
+    }
+    float OffReference(uint64_t now) const
+    {
+        // Long sessions can cover unrelated scenes. Require a fresh Off sample after 30 s.
+        return settings.mode > 0 && frames && now >= off_at && now - off_at <= 30000 ? off_ms : 0.f;
+    }
+    template<size_t N>
+    bool FormatComparison(char (&text)[N], uint64_t now) const
+    {
+        const float baseline = OffReference(now);
+        if (!baseline) return false;
+        // Subtract the displayed tenths so the numbers always agree.
+        const int off = static_cast<int>(baseline * 10.f + 0.5f);
+        const int active = static_cast<int>(Mean() * 10.f + 0.5f);
+        const int diff = active - off;
+        const char* mode = settings.mode == 2 ? "Boost" : "On";
+        std::snprintf(text, N, "Last Off %.1f ms | %s %.1f ms (%+.1f ms)",
+                      off / 10.0, mode, active / 10.0, diff / 10.0);
+        return true;
+    }
+};
+
+// Session totals for the diagnostic log. Different positions may cover entirely
+// different scenes and workloads. They cannot establish which mode was faster.
 struct ModeLatency {
     struct Slot { uint64_t frames = 0; double sum_ms = 0; Samples recent; };
     std::array<Slot, 3> slots{};
