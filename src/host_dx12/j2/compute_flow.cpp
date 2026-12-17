@@ -110,7 +110,7 @@ struct Context {
     uint64_t last_motion_warning[2]{};
     // Video memory (diag/vram_ledger.hpp): this context's item, and when it last measured a frame (an
     // unused context of another size is given back after kDropAfterMs).
-    std::string vram_name;ULONGLONG used_ms=0;
+    std::string vram_name;ULONGLONG used_ms=0,spare_since=0; // spare_since: since when a kept picture has gone unneeded (0: none is spare)
     ~Context(){if(!vram_name.empty())na::vram::Set(vram_name.c_str(),0,"measured motion at this size is no longer used: released");}
     void note_vram(const char* why);
     ComPtr<ID3D12Device> device;ComPtr<ID3D12CommandQueue> queue;unsigned w=0,h=0,stride=0;int last=-1;
@@ -387,7 +387,20 @@ void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,cons
     if(mc.have_hist)c.dispatch(l,work,15,c.pso_nb_apply.Get(),ac,false,((mc.agree_min&0xffffu)+7)/8,((mc.agree_min>>16)+7)/8);
     else c.dispatch(l,work,15,c.pso_nb_apply.Get(),ac);
 }
-bool free(Image& i){i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[](const Lease& l){return l.Retired();}),i.uses.end());return i.uses.empty();}
+// VARIANT: motion/kept-pictures-return-when-the-gpu-is-done
+// A kept picture is needed by a recording until that recording can no longer run. The strict proof is the game
+// recording its list anew (Retired). A game that keeps many lists and comes back to each only after a long
+// round held a picture per list all that time (the tester's DX12 run: 14 pictures of 40 MB where the pair being
+// measured needs two). So a recording the graphics card has finished, handed over exactly once, gives its
+// pictures back at once. A game that hands the same recording over AGAIN is seen at its second hand-over
+// (RecordingLease::Submissions); from then on, for the rest of the run, pictures wait for the strict proof as
+// before, and the pair in progress is started again, so a picture written twice is never measured.
+std::atomic<bool> g_lists_run_again{false};
+bool free(Image& i){
+    const bool early=!g_lists_run_again.load(std::memory_order_relaxed);
+    i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[early](const Lease& l){return l.Retired() || (early && l.Submissions()==1 && l.Completed());}),i.uses.end());
+    return i.uses.empty();}
+constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this long is given back
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
     if(!s.submitted){s.pair=s.probe=false;c.jitter_probe.Discard(static_cast<uint32_t>(index));na::motion::gpu::FitResult drop;c.fit.Collect(static_cast<uint32_t>(index),&drop);continue;} // discarded commands never wrote telemetry
     if(s.probe){na::jitter::Source key;na::jitter::Evidence e;
@@ -573,15 +586,40 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     auto lease=na::nr::native::RetainRecording(l,c);if(!lease){++stats.unavailable;reason("AMD flow recording lifetime unavailable; camera motion used");return {};}
     for(const auto& s:c->leases)if(!s->lease.Retired() && s->lease.SameRecording(lease)){
         ++stats.busy;reason("AMD flow already belongs to this executable recording; camera motion used");return {};}
+    if(!g_lists_run_again.load(std::memory_order_relaxed))for(const auto& s:c->leases)if(s->lease && !s->lease.Retired() && s->lease.Submissions()>1){
+        // The game ran a recording a second time: a picture given back early may have been written twice.
+        g_lists_run_again.store(true,std::memory_order_relaxed);c->last=-1;++stats.lists_run_again;
+        na::eventlog::Emit("motion_pictures","the game handed the same recorded list to the graphics card %u times: kept pictures now wait until each list is recorded anew (as before), and the pair in progress starts again",s->lease.Submissions());
+        break;}
     const auto in_use=[](const Slot& s){return (s.lease && !s.lease.Retired()) || (s.after && !s.after.Retired());};
     unsigned work=0;while(work<c->leases.size() && in_use(*c->leases[work]))++work;
     if(work==c->leases.size())c->leases.push_back(std::make_unique<Slot>());
     auto& slot=*c->leases[work];if(!prepare_slot(*c,work)){++stats.unavailable;reason("AMD recording descriptor allocation failed; camera motion used");return {};}
     {uint32_t busy=1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)==c->last || !free(*c->images[j]))++busy; // +1: the one this recording takes
      if(busy>stats.images_busy_peak)stats.images_busy_peak=busy;}
-    int image=-1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)!=c->last && free(*c->images[j])){image=static_cast<int>(j);break;}
-    if(image<0){auto next=std::make_unique<Image>();if(!c->allocate_image(*next)){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
-        image=static_cast<int>(c->images.size());c->images.push_back(std::move(next));c->note_vram("measured motion needed one more kept picture");}
+    // A free picture that still has its textures first; then a place whose textures were given back; then a new place.
+    int image=-1,empty=-1;unsigned spare=0,held=0;int spare_at=-1;
+    for(unsigned j=0;j<c->images.size();++j){auto& i=*c->images[j];if(i.tex)++held;
+        if(static_cast<int>(j)==c->last || !free(i))continue;
+        if(!i.tex){if(empty<0)empty=static_cast<int>(j);}
+        else if(image<0)image=static_cast<int>(j);
+        else{++spare;spare_at=static_cast<int>(j);}}
+    if(image<0){
+        if(empty<0){c->images.push_back(std::make_unique<Image>());empty=static_cast<int>(c->images.size())-1;}
+        if(!c->allocate_image(*c->images[empty])){++stats.unavailable;reason("AMD history image allocation failed; camera motion used");return {};}
+        image=empty;++held;c->note_vram("measured motion needed one more kept picture");}
+    // Giving back: a picture beyond the one just taken that has been free at every recording for kTrimAfterMs is
+    // not needed at this pace. Its textures are released on a thread of their own (never on the frame); the
+    // place stays, so the numbers tickets carry keep their meaning. One at a time, never under the first few.
+    {const ULONGLONG now=GetTickCount64();
+     if(!spare || held<=warm_images)c->spare_since=0;
+     else if(!c->spare_since)c->spare_since=now;
+     else if(now-c->spare_since>kTrimAfterMs){
+        auto& i=*c->images[spare_at];
+        std::thread([a=std::move(i.tex),b=std::move(i.raw_color),s=std::move(i.scene)]() mutable {a.Reset();b.Reset();s.Reset();}).detach();
+        i.tex.Reset();i.raw_color.Reset();i.scene.Reset();i.uses.clear();i.producer={};i.frame=0;i.has_scene=false;
+        --held;++stats.images_given_back;c->spare_since=now;
+        c->note_vram("a kept picture measured motion had not needed for 5 s was given back");}}
     slot.coverage_fit = {};
     slot.grid_previous=0; slot.camera_lane = f.camera_lane; slot.camera_source = f.source_generation; slot.camera = f.camera;
     slot.requested=settings::Get().motion_checks.load(std::memory_order_relaxed);
@@ -591,7 +629,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     slot.lease=lease;slot.after={};slot.pair=slot.probe=false;slot.submitted=false;slot.fit_only=!f.residual && !f.total;slot.total=f.total;slot.cut_seed=false;slot.candidates=false;slot.screen=false;slot.hist_written=-1;slot.frame=f.frame;auto& im=*c->images[image];im.uses.push_back(lease);im.producer=lease;
     im.has_scene=false;
     slot.color_input=color;slot.depth_input=depth;
-    stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=static_cast<uint32_t>(c->images.size());
+    stats.recording_slots=static_cast<uint32_t>(c->leases.size());stats.image_slots=held;
     stats.stabilized_format=static_cast<uint32_t>(c->image_format);
     const int previous=c->last;
     // Why there is no pair, in the order the conditions are tested (Ticket::no_pair).
@@ -1024,7 +1062,8 @@ void SetNeighbourMotion(bool on){g_neighbour_motion.store(on,std::memory_order_r
 void SetNeighbourTwoGrid(bool on){g_two_grid.store(on,std::memory_order_relaxed);}
 void SetWithheldEngineRecovery(bool on){g_withheld_recovery.store(on,std::memory_order_relaxed);}
 void SetFlowInputPrefilter(bool on){g_input_prefilter.store(on,std::memory_order_relaxed);}
-void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
+void Committed(const Ticket& t){if(!t.context)return;std::lock_guard<std::mutex> lock(mutex);auto c=std::static_pointer_cast<Context>(t.context);if(c!=current && std::find(cached.begin(),cached.end(),c)==cached.end())return;auto& im=*c->images[t.image];if(t.slot>=c->leases.size() || !im.tex || !im.producer.SameRecording(c->leases[t.slot]->lease)){++stats.late_commits;return;} // the picture has gone to a newer recording since: nothing of this one is in it
+    im.coverage_trial=t.frame.coverage_trial;im.frame=t.frame.frame;im.generation=t.frame.generation;memcpy(im.jitter,t.frame.jitter,sizeof im.jitter);memcpy(im.raster_jitter,t.frame.raster_jitter,sizeof im.raster_jitter);im.colour_epoch=t.colour_epoch;im.raster_confirmed=t.frame.raster_confirmed;c->last=static_cast<int>(t.image);auto& slot=*c->leases[t.slot];slot.submitted=true;++stats.submitted;if(slot.pair)++stats.submitted_pairs;
     im.verify_stillness=t.frame.verify_stillness;im.block_x=t.frame.block_x;im.block_y=t.frame.block_y;
     im.motion_checks=t.origin.checks;
     im.depth_encoding=t.depth_encoding;im.lane=t.frame.camera_lane;im.source_generation=t.frame.source_generation;
