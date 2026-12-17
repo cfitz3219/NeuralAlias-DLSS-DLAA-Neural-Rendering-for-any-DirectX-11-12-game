@@ -4,6 +4,7 @@
 #include "host_dx12/capture/referee_gpu.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/native11/presentation_owner.hpp"
 #include "host_dx12/native11/proxy_views.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/native11/samplers.hpp"
@@ -60,11 +61,11 @@ std::atomic<bool> g_route_native{false};
 std::atomic<bool> g_automatic{false};
 std::atomic<GraphicsApi> g_present_api{GraphicsApi::Unknown};
 constexpr GUID kSwapchainGraphicsApi{0x92d1c406, 0xa6f8, 0x497d, {0x96, 0x31, 0xda, 0x44, 0x20, 0x85, 0x2b, 0x9c}};
-std::mutex g_auto_native_m;
-ComPtr<ID3D11Device> g_auto_native_device;
-std::atomic<bool> g_auto_native_attempted{false};
+std::mutex g_native_owner_m;
+ComPtr<ID3D11Device> g_native_owner;
+HWND g_native_window = nullptr;
+uint64_t g_native_last_present = 0;
 std::atomic<uint32_t> g_native_installs{0}, g_native_install_failures{0};
-std::atomic<bool> g_confirm_native_device{false};
 // [dx11on12] menu_buffer: 1 (default) the menu draws into a canvas texture of ours, which the
 // game's own D3D11 context then blends onto the back buffer; 2 the menu draws straight into the
 // borrowed back buffer (D3D12 writes to an 11on12 swap chain's presented buffer make the D3D11
@@ -358,6 +359,16 @@ void install_native(ID3D11Device* device)
     }
 }
 
+// Capture shader creation before the first presentation. Once the game is
+// presenting, a newly created probe alone must never displace its device.
+void observe_created_device(ID3D11Device* device)
+{
+    std::unique_lock<std::mutex> lock(g_native_owner_m, std::try_to_lock);
+    if (!lock || g_native_last_present) return;
+    install_native(device);
+    g_native_owner = device;
+}
+
 HRESULT WINAPI DetourCreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE sw, UINT flags,
                                   const D3D_FEATURE_LEVEL* levels, UINT level_count, UINT sdk,
                                   ID3D11Device** out_device, D3D_FEATURE_LEVEL* out_level, ID3D11DeviceContext** out_context)
@@ -366,10 +377,7 @@ HRESULT WINAPI DetourCreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, H
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create(adapter, type, sw, flags, levels, level_count, sdk, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) {
-            install_native(*out_device);
-            g_confirm_native_device.store(true, std::memory_order_release);
-        }
+        if (SUCCEEDED(hr) && *out_device) observe_created_device(*out_device);
         --t_inside;
         return hr;
     }
@@ -397,10 +405,7 @@ HRESULT WINAPI DetourCreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_
         g_requests.fetch_add(1);
         ++t_inside;
         const HRESULT hr = g_orig_create_sc(adapter, type, sw, flags, levels, level_count, sdk, desc, out_sc, out_device, out_level, out_context);
-        if (SUCCEEDED(hr) && *out_device) {
-            install_native(*out_device);
-            g_confirm_native_device.store(true, std::memory_order_release);
-        }
+        if (SUCCEEDED(hr) && *out_device) observe_created_device(*out_device);
         --t_inside;
         return hr;
     }
@@ -588,33 +593,42 @@ bool GameChainOnD3D12(IDXGISwapChain* chain)
     return on_d3d12;
 }
 
+static na::native11::PresentationWindow presentation_window(HWND window)
+{
+    RECT r{};
+    if (!window || !GetClientRect(window, &r) || r.right <= 0 || r.bottom <= 0) return {};
+    const bool visible = IsWindowVisible(window) && !IsIconic(window);
+    return {uint64_t(r.right) * uint64_t(r.bottom), visible, visible && GetForegroundWindow() == window};
+}
+
 void AttachNativePresentation(IDXGISwapChain* chain)
 {
-    // The explicit DX11 route observes device creation early for shader
-    // capture. A probe device can be created last. Confirm the owner at
-    // presentation before treating that device's contexts as the game.
-    if (!Automatic() && g_route_native.load(std::memory_order_acquire)) {
-        if (!g_confirm_native_device.load(std::memory_order_acquire)) return;
-        auto device = swapchain_device(chain);
-        if (!device || !g_confirm_native_device.exchange(false, std::memory_order_acq_rel)) return;
-        if (!is_native_device(device.Get())) {
-            na::host::InternalFactoryScope internal;
-            note("native DX11 route: switching to the device that presents the picture");
-            install_native(device.Get());
-        }
-        return;
-    }
-    if (!Automatic() || g_auto_native_attempted.load(std::memory_order_acquire) ||
-        g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
-    std::lock_guard<std::mutex> lock(g_auto_native_m);
-    if (g_auto_native_attempted.load(std::memory_order_relaxed) ||
-        g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
+    if (!Automatic() && !g_route_native.load(std::memory_order_acquire)) return;
+    if (g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
     auto device = swapchain_device(chain);
     if (!device) return;
-    na::host::InternalFactoryScope internal;
-    g_auto_native_device = device; // the provider's device identity is borrowed
-    install_native(device.Get());
-    g_auto_native_attempted.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(g_native_owner_m, std::try_to_lock);
+    if (!lock || g_present_api.load(std::memory_order_acquire) == GraphicsApi::Dx12) return;
+    const uint64_t now = GetTickCount64();
+    if (g_native_last_present && device.Get() == g_native_owner.Get()) {
+        g_native_last_present = now;
+        return;
+    }
+    // A helper can present before the game. Compare windows only on a
+    // challenge, without asking the other thread for text or holding a chain.
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(chain->GetDesc(&desc))) desc.OutputWindow = nullptr;
+    if (g_native_last_present && !na::native11::PreferPresentation(
+            presentation_window(g_native_window), presentation_window(desc.OutputWindow),
+            now - g_native_last_present)) return;
+    if (device.Get() != g_native_owner.Get()) {
+        na::host::InternalFactoryScope internal;
+        note("native DX11 route: attaching the presenting device");
+        install_native(device.Get());
+        g_native_owner = device; // the provider borrows this identity
+    }
+    g_native_window = desc.OutputWindow;
+    g_native_last_present = now;
 }
 
 bool AcceptPresentation(GraphicsApi api)
