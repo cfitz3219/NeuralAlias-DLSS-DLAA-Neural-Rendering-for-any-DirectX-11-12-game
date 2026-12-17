@@ -325,6 +325,9 @@ CoarseShadingStats GetCoarseShadingStats();
 enum class JitterRoute { Matrix, Viewport };
 void SetJitterRoute(JitterRoute route);
 void SetDepthReads(bool enabled);
+// native11/quick-draw-records ([diagnostics] dx11_quick_draw_records, on): a scene draw whose slots hold what the draw
+// before it had updates the same records without searching for them. The records are identical either way.
+void SetQuickDrawRecords(bool enabled);
 // Whether a frame needs a camera to be handed over.
 //  Required (default here): as before 2026-11-16, a frame with no camera is a miss. Kept as the
 //             provider's default so its own tests and any consumer that cannot work without a

@@ -539,7 +539,7 @@ TrialReader g_trial_reader = nullptr;
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
 
 std::mutex g_mu; // model, lists, camera bytes, references, stats
-FrameModel g_model;
+FrameModel g_model = [] { FrameModel m; m.SetRememberRecords(true); return m; }();
 ScreenCheck g_screen;
 ScreenCheck g_post_screen;
 LitScene g_lit;
@@ -645,6 +645,22 @@ uint32_t g_rotation_misses = 0;   // found while keeping everything, then no byt
 bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 bool g_prev_found_collecting = false;
 std::unordered_map<Id, CameraUploads> g_cb_latest;
+// native11/quick-draw-records: where the last scene draw's upload records are, per binding slot. Both maps keep their
+// elements in place while others are added, so a pointer holds until something is taken out: every such place calls
+// ForgetUploadPlaces. `absent`: the buffer had no kept upload when `added` uploads had ever been first kept.
+struct UploadPlace {
+    Id cb = 0;
+    uint32_t first = 0, count = 0;
+    const CameraUploads* latest = nullptr;
+    CameraUpload* kept = nullptr;
+    bool absent = false;
+    uint64_t added = 0;
+};
+UploadPlace g_upload_place[kCbBindSlots];
+uint64_t g_uploads_added = 0;
+std::atomic<bool> g_quick_records{true};
+uint64_t g_places_reused = 0, g_places_found = 0;
+void ForgetUploadPlaces() { for (auto& p : g_upload_place) p = {}; }
 std::unordered_map<Id, uint64_t> g_cb_incarnation; // candidate camera buffers: lifetime id, tagged at upload (live object)
 
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
@@ -1303,12 +1319,16 @@ CaptureWindows CameraWindows(Id id)
     return {};
 }
 
+const CameraUpload* UploadFrom(const CameraUploads& uploads, uint32_t version, uint32_t first, uint32_t count);
 const CameraUpload* UploadForDraw(Id id, uint32_t first, uint32_t count)
 {
     const auto found = g_cb_latest.find(id);
     if (found == g_cb_latest.end()) return nullptr;
-    const auto& uploads = found->second;
-    const uint32_t version = g_model.CbVersion(id);
+    return UploadFrom(found->second, g_model.CbVersion(id), first, count);
+}
+
+const CameraUpload* UploadFrom(const CameraUploads& uploads, uint32_t version, uint32_t first, uint32_t count)
+{
     if (uploads.primary.version != version) return nullptr;
     if (!uploads.primary.windowed) return &uploads.primary;
     size_t start = 0, length = 0;
@@ -2253,7 +2273,25 @@ void SaveCameraUpload(Id resource, uint32_t version, CameraUploads uploads)
 {
     uploads.primary.version = version;
     for (auto& upload : uploads.additional) upload.version = version;
-    g_cb_latest[resource] = std::move(uploads);
+    const auto [it, first_kept] = g_cb_latest.insert_or_assign(resource, std::move(uploads));
+    g_uploads_added += first_kept;
+}
+// WHY log, once per frame under g_mu: how often a scene draw's records were where the draw before it had left them.
+void SayDrawRecords()
+{
+    static uint32_t frames = 0, windows = 0;
+    if (++frames < 600) return;
+    frames = 0;
+    const auto [reused, found] = g_model.TakeRecordCounts();
+    const bool on = g_quick_records.load(std::memory_order_relaxed);
+    if (windows < 2 || windows % 30 == 0)
+        na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} why=\"%s\"",
+                           on ? 1 : 0, static_cast<unsigned long long>(reused), static_cast<unsigned long long>(found),
+                           static_cast<unsigned long long>(g_places_reused), static_cast<unsigned long long>(g_places_found),
+                           on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
+                              : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
+    ++windows;
+    g_places_reused = g_places_found = 0;
 }
 // `ws` and `ps`: the slots the relative layout names for the world range and the projection range.
 void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world, const CameraUpload& projection)
@@ -2286,6 +2324,7 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
 {
     if (e.kind != Kind::Draw || !CameraTracking() || !g_model.IsSceneDraw(e)) return;
     TscScope timed(g_tsc_camera);
+    const bool quick = g_quick_records.load(std::memory_order_relaxed);
     // Ranges read at this very draw stand for the draw's own upload version.
     std::array<CameraUpload, kCbBindSlots> exact_upload;
     if (exact) {
@@ -2299,7 +2338,16 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
     }
     const auto upload_for = [&](int slot) -> const CameraUpload* {
         if (exact_upload[slot].bytes) return &exact_upload[slot];
-        return UploadForDraw(e.cb[slot], e.cb_first[slot], e.cb_count[slot]);
+        if (!quick) return UploadForDraw(e.cb[slot], e.cb_first[slot], e.cb_count[slot]);
+        UploadPlace& p = g_upload_place[slot];
+        if (p.cb != e.cb[slot]) { p = {}; p.cb = e.cb[slot]; }
+        if (!p.latest && !(p.absent && p.added == g_uploads_added)) {
+            const auto it = g_cb_latest.find(p.cb);
+            p.absent = it == g_cb_latest.end();
+            p.added = g_uploads_added;
+            if (!p.absent) p.latest = &it->second;
+        }
+        return p.latest ? UploadFrom(*p.latest, g_model.CbVersionAt(slot, p.cb), e.cb_first[slot], e.cb_count[slot]) : nullptr;
     };
     const CameraUpload* split[2]{};
     const int ws = static_cast<int>(g_rel_layout.world_binding), ps = static_cast<int>(g_rel_layout.projection_binding);
@@ -2311,7 +2359,23 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
         if (!e.cb[slot]) continue;
         const auto* upload = upload_for(slot);
         if (!upload || !upload->bytes) continue;
-        g_scene_uploads[{e.cb[slot], slot, e.cb_first[slot], e.cb_count[slot]}] = *upload;
+        UploadPlace& p = g_upload_place[slot];
+        if (quick && p.kept && p.cb == e.cb[slot] && p.first == e.cb_first[slot] && p.count == e.cb_count[slot]) {
+            CameraUpload& kept = *p.kept;
+            if (kept.version != upload->version || kept.bytes != upload->bytes || kept.first_constant != upload->first_constant ||
+                kept.windowed != upload->windowed) kept = *upload;
+            ++g_places_reused;
+        } else {
+            CameraUpload& kept = g_scene_uploads[{e.cb[slot], slot, e.cb_first[slot], e.cb_count[slot]}];
+            kept = *upload;
+            if (quick) {
+                if (p.cb != e.cb[slot]) { p = {}; p.cb = e.cb[slot]; }
+                p.first = e.cb_first[slot];
+                p.count = e.cb_count[slot];
+                p.kept = &kept;
+            }
+            ++g_places_found;
+        }
         if (slot == ws) split[0] = upload;
         else if (slot == ps) split[1] = upload;
         if (slot == lp) {
@@ -6310,6 +6374,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         if (k < kMaxCandidates + 1 && c.first != s.camera_cb) g_cand[k++].store(c.first);
     while (k < kMaxCandidates + 1) g_cand[k++].store(0);
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
+    SayDrawRecords();
     g_split_draw = {};
     g_split_votes.clear();
     g_split_candidate.store(g_split_world, std::memory_order_relaxed);
@@ -6331,6 +6397,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_camera_suspended.store(true, std::memory_order_relaxed);
             g_held.valid = false;
             g_cb_latest.clear();
+            ForgetUploadPlaces();
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
             na::eventlog::Emit("native11_camera_budget", "frame=%llu retry_scene_frames=%u",
@@ -6369,6 +6436,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             for (const auto& candidate : g_cand) keep |= candidate.load() == it->first;
             if (!keep) it = g_cb_latest.erase(it); else ++it;
         }
+        ForgetUploadPlaces();
     }
     g_sel_color.store(s.color, std::memory_order_relaxed);
     g_sel_layer.store(g_model.Layer(), std::memory_order_relaxed);
@@ -6990,6 +7058,7 @@ void Uninstall()
     g_frame_delivered_lit = false;
     g_cb_latest.clear();
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
     g_large_cb_windows.clear();
     g_model.SetCameraTracking(CameraTracking());
     g_collect_camera.store(CameraTracking(), std::memory_order_relaxed);
@@ -7021,6 +7090,14 @@ void SetJitterRoute(JitterRoute route)
     }
 }
 
+void SetQuickDrawRecords(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_quick_records.store(enabled, std::memory_order_relaxed);
+    g_model.SetRememberRecords(enabled);
+    ForgetUploadPlaces();
+}
+
 void SetDepthReads(bool enabled)
 {
     if (g_depth_reads_enabled.exchange(enabled) == enabled) return;
@@ -7038,6 +7115,7 @@ static void ResetCameraAcquisition()
     g_held.valid = false;
     g_cb_latest.clear();
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
     g_large_cb_windows.clear();
     const bool tracking = CameraTracking();
     g_collect_camera.store(tracking, std::memory_order_relaxed);
