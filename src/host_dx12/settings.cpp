@@ -350,6 +350,8 @@ void Load()
     load_from(g_ini_defaults, false);
     // Test controls belong to this game only. Never persist them into the
     // user's shared menu preferences or inherit them from a different game.
+    g_settings.dx11_early_copy.store(!g_ini_defaults[0] || GetPrivateProfileIntW(
+        L"diagnostics", L"dx11_early_copy", 1, g_ini_defaults) != 0, std::memory_order_relaxed);
     wchar_t checks[16]{};
     if (g_ini_defaults[0]) GetPrivateProfileStringW(L"diagnostics", L"motion_checks", L"", checks, 16, g_ini_defaults);
     g_settings.motion_checks.store(checks[0]>=L'0' && checks[0]<=L'7' && !checks[1] ?
