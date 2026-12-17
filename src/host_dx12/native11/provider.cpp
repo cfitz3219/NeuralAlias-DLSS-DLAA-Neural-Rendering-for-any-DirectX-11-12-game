@@ -4750,10 +4750,10 @@ void WorldRouteFrame(uint64_t ended)
         // A new reader is looked at (two comparison frames on screen) at most once a minute, where before it was every
         // time. One met sooner is not drawn small unjudged: the level shows the Fold until the minute is up, then one
         // look takes in everything new since. The level is not ended for it.
-        const bool relook = owner->world_inputs_new && (!r.last_relook || ended - r.last_relook >= referee::kWorldRelookGapFrames);
+        const bool relook = owner->world_inputs_new && (!r.last_relook || ended - r.last_relook >= referee::WorldRelookGapFrames());
         bool remember = true;
         if (owner->world_inputs_new && !relook) {
-            r.relook_due = r.last_relook + referee::kWorldRelookGapFrames;
+            r.relook_due = r.last_relook + referee::WorldRelookGapFrames();
             na::eventlog::Emit("native11_world_check", "frame=%llu verdict=look-again-later wait_frames=%llu why=\"another draw that reads a full-size picture was met less than a minute after the last such look: "
                                "the shaders method shows until then, and one look takes in everything new\"",
                                (unsigned long long)ended, (unsigned long long)(r.relook_due - ended));

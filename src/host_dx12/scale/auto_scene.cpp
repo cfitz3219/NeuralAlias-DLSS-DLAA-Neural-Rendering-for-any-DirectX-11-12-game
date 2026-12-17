@@ -921,7 +921,7 @@ static void WorldPresent(Automatic& a) {
         bool remember=true;
         // A new reader is looked at when the last such look is long enough ago (two comparison frames on screen at
         // most once a minute, where before it was every time); met sooner, the level ends for this run only.
-        const bool relook=new_reader&&(!a.last_relook||a.presents-a.last_relook>=referee::kWorldRelookGapFrames);
+        const bool relook=new_reader&&(!a.last_relook||a.presents-a.last_relook>=referee::WorldRelookGapFrames());
         if(relook){
             a.last_relook=a.presents;
             na::eventlog::Emit("dx12_world_check","verdict=look-again why=\"an operation that reads a full-size picture was met for the first time while the world was drawn small\"");
@@ -931,7 +931,7 @@ static void WorldPresent(Automatic& a) {
         }else if(new_reader){
             // Met sooner than a minute after the last such look: not drawn small unjudged. The level shows the Fold
             // until the minute is up, then one look takes in everything new since. The level is not ended for it.
-            a.relook_due=a.last_relook+referee::kWorldRelookGapFrames;
+            a.relook_due=a.last_relook+referee::WorldRelookGapFrames();
             na::eventlog::Emit("dx12_world_check","verdict=look-again-later wait_frames=%llu why=\"another operation that reads a full-size picture was met less than a minute after the last such look: "
                                "the shaders method shows until then, and one look takes in everything new\"",(unsigned long long)(a.relook_due-a.presents));
             a.check.Requalify();

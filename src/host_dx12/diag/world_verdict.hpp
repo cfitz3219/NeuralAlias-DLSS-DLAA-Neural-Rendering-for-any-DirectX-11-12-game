@@ -5,14 +5,16 @@
 #include "core/referee_world_verdict.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
+#include "host_dx12/settings.hpp"
 
 #include <cstdio>
 
 namespace na::referee {
 
 // A new reader of a full-size picture met while the route is live is looked at (two full-size comparison frames
-// on screen) at most once in this many frames; one met sooner ends the level for the run, not for the game.
-constexpr uint64_t kWorldRelookGapFrames = 3600;
+// on screen) at most once in this many frames (settings world_relook_gap, 3600 by default); one met sooner waits on
+// the Fold for the next look.
+inline uint64_t WorldRelookGapFrames() { return na::settings::Get().world_relook_gap.load(std::memory_order_relaxed); }
 
 inline const char* WorldVerdictEvent(bool dx12) { return dx12 ? "dx12_world_verdict" : "native11_world_verdict"; }
 inline const char* WorldTrialEvent(bool dx12) { return dx12 ? "dx12_world_trial" : "native11_world_trial"; }
