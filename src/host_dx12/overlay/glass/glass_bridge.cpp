@@ -353,8 +353,7 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
-// Report the current batch. Old Off samples can come from a menu, a different
-// scene or another rendering setup, so do not offer them as a comparison.
+// Show frame-start to GPU-finish timing. Never substitute the session mean for Off.
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
@@ -371,9 +370,17 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         s.reflex_note = "Waiting for the current Reflex setting."; return;
     } else if (mode >= 0 && l.set_result != 0) {
         s.reflex_note = "The driver did not apply this Reflex setting."; return;
+    } else if (mode >= 0 && l.status_valid && (l.low_latency != 0) != (mode > 0)) {
+        s.reflex_note = "Waiting for the driver to confirm Reflex."; return;
     } else if (l.recent.frames) {
-        std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (%u recent frames).",
-                      l.recent.Mean(), l.recent.frames);
+        if (!l.recent.FormatComparison(text, GetTickCount64())) {
+            if (mode > 0)
+                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish. Select Off to compare.",
+                              mode == 2 ? "Boost" : "On", l.recent.Mean());
+            else
+                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish (%u frames).",
+                              mode == 0 ? "Off" : "Game", l.recent.Mean(), l.recent.frames);
+        }
     } else if (l.latency_result == 0) {
         s.reflex_note = "Waiting for fresh GPU timing."; return;
     } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
