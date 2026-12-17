@@ -229,6 +229,8 @@ struct OpenCaptureFiles {
 bool inspect_folder(const std::wstring& dir, uint64_t& bytes, OpenCaptureFiles* opened = nullptr)
 {
     bytes = 0;
+    const std::wstring_view folder = std::wstring_view(dir).substr(dir.find_last_of(L"\\/") + 1);
+    const auto kind = folder.substr(0, folder.find(L'-'));
     WIN32_FIND_DATAW f{};
     const HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &f);
     if (find == INVALID_HANDLE_VALUE) return false;
@@ -238,10 +240,7 @@ bool inspect_folder(const std::wstring& dir, uint64_t& bytes, OpenCaptureFiles* 
         const std::wstring name = f.cFileName;
         if (f.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY) ||
             _wcsicmp(name.c_str(), L"keep.txt") == 0 || name == L".keep") { ok = false; break; }
-        const auto extension = name.find_last_of(L'.');
-        const wchar_t* ext = extension == std::wstring::npos ? L"" : name.c_str() + extension;
-        if (_wcsicmp(ext, L".raw") && _wcsicmp(ext, L".bmp") && _wcsicmp(ext, L".bin") &&
-            _wcsicmp(ext, L".json") && _wcsicmp(ext, L".csv") && _wcsicmp(name.c_str(), L"trigger.txt")) {
+        if (!retention::RecorderFile(kind, name)) {
             ok = false;
             break;
         }
