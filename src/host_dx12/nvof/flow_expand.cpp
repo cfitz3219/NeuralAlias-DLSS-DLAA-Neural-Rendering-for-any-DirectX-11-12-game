@@ -12,7 +12,7 @@ Texture2D<int2>  t_grid  : register(t0);
 Texture2D<float> t_depth : register(t1);
 RWTexture2D<float2> u_out   : register(u0);
 RWTexture2D<float>  u_valid : register(u1);
-cbuffer C : register(b0) { uint grid; uint out_w; uint out_h; uint sky; float depth_clear; float depth_tol; float consistency_px; float vector_scale; float2 image_to_raster; uint pad; uint trace_offset; };
+cbuffer C : register(b0) { uint grid; uint out_w; uint out_h; uint sky; float depth_clear; float depth_tol; float consistency_px; float vector_scale; float2 image_to_raster; uint separate_far; uint trace_offset; };
 
 Texture2D<float4> t_now : register(t2);
 Texture2D<float4> t_old : register(t3);
@@ -183,10 +183,30 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
     float2 vmin = 1e9, vmax = -1e9;
     // Nearness is independent of whether the depth buffer uses forward or reversed Z.
     float tol = depth_tol * (abs(d - depth_clear) + 0.01);
+    // Read each donor once. The nearest matching depth sets the local tolerance.
+    // Only split off a more distant layer from a foreground pixel. A newly
+    // exposed background pixel must not inherit the foreground's motion.
+    float4 depths;
+    bool4 valid;
+    [unroll] for (int j = 0; j < 4; ++j) {
+        depths[j] = cell_depth(cs[j], dim);
+        valid[j] = same_surface(d, depths[j], tol);
+    }
+    bool separated = false;
+    float relative = max(2e-6, 0.15 * abs(d - depth_clear));
+    float4 diff = abs(depths - d);
+    [branch] if (separate_far && d_ok && relative < tol) {
+        bool4 usable = valid && (float4(bw[0], bw[1], bw[2], bw[3]) > 0);
+        float4 gaps = usable ? diff : tol;
+        float closest = min(min(gaps.x,gaps.y),min(gaps.z,gaps.w));
+        float limit = max(relative, 4.0 * closest);
+        separated = closest <= relative &&
+            any(usable && (abs(d - depth_clear) - abs(depths - depth_clear) > limit));
+        if (separated) valid = valid && (diff <= limit);
+    }
     [unroll] for (int i = 0; i < 4; ++i) {
-        float cd = cell_depth(cs[i], dim);
         float2 v = cell(cs[i], dim);
-        bool same = same_surface(d, cd, tol);
+        bool same = valid[i];
         float w = same ? bw[i] : 0.0;
         acc += v * w; wsum += w;
         if (w > 0.0) { vmin = min(vmin, v); vmax = max(vmax, v); }
@@ -195,7 +215,7 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
         float2 spread = vmax - vmin;
         bool consistent = max(spread.x, spread.y) <= consistency_px;
         u_out[id.xy] = acc / wsum;
-        u_valid[id.xy] = consistent ? 1.0 : 0.0;
+        u_valid[id.xy] = consistent ? (separated ? 0.5 : 1.0) : 0.0;
     } else if (sky != 0 && depth_fin(d)) {
         // A thin object whose neighbouring block centres all hit another surface: take the
         // blocks as they are, valid only when they agree with each other.
@@ -220,7 +240,7 @@ void expand_depth(uint3 id : SV_DispatchThreadID) {
 // Keep the expansion's table immutable while its optional grid producer
 // reads the original grid through a second table in the same recording.
 constexpr uint32_t kTable = 8, kPerSlot = 2*kTable;
-struct Constants { uint32_t grid, out_w, out_h, sky; float depth_clear, depth_tol, consistency_px, vector_scale; float image_to_raster[2]{}; uint32_t pad=0, trace_offset=0; };
+struct Constants { uint32_t grid, out_w, out_h, sky; float depth_clear, depth_tol, consistency_px, vector_scale; float image_to_raster[2]{}; uint32_t separate_far=0, trace_offset=0; };
 
 bool compile(ID3D12Device* dev, ID3D12RootSignature* root, const char* entry, ComPtr<ID3D12PipelineState>& pso)
 {
@@ -372,6 +392,7 @@ bool FlowExpand::dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* grid_
     if (reconsider) table(kTable, grid_tex, true);
     Constants c{grid, out_w, out_h, p && p->sky ? 1u : 0u, p ? p->depth_clear : 1.0f, p ? p->depth_tolerance : 0.0f, p ? p->consistency_px : 0.0f, vector_scale_};
     if(p){c.image_to_raster[0]=p->image_to_raster_px[0];c.image_to_raster[1]=p->image_to_raster_px[1];}
+    c.separate_far = p && p->separate_far_layers;
     if (trace) c.trace_offset=p->trace_offset;
     ID3D12DescriptorHeap* heaps[] = {selected_heap};
     list->SetDescriptorHeaps(1, heaps);

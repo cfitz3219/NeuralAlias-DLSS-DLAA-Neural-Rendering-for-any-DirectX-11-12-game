@@ -46,6 +46,9 @@ struct ExpandParams {
     // Encoded image pixel q is the raw raster pixel q + this offset. Expand
     // onto the RAW depth grid; neighbours' depth must use the inverse mapping.
     float image_to_raster_px[2] = {};
+    // Separate distant surfaces that share the absolute depth tolerance only
+    // when a closer donor exists. 0.5 marks those valid pixels for diagnostics.
+    bool separate_far_layers = false;
     // Optional stabilized images and a private grid for one hardware pair.
     // Both inputs and the grid enter and leave in NON_PIXEL_SHADER_RESOURCE.
     ID3D12Resource *current = nullptr, *previous = nullptr, *rechecked = nullptr;

@@ -67,6 +67,7 @@ struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;
     // jitter convention was relearned, 6 the raster facts changed kind, 7 the last picture's
     // recording has not been submitted.
     uint8_t no_pair=0;
+    uint8_t depth_encoding=0; // private raster alpha: 0 unavailable, 1 ordinary, 2 reversed
     na::diag::MotionOrigin origin{};
 };
 // fix: the M3 camera correction buffer of this recording (camera_fit_gpu.hpp), or nullptr. The

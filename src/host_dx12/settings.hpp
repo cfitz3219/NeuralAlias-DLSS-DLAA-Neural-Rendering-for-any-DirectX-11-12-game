@@ -223,8 +223,11 @@ struct Settings {
     std::atomic<uint32_t> camera_trust_in_time{1};
     // Effective runtime state, set when the host selects its rendering route.
     std::atomic<uint32_t> referee_enabled{0};
-    // The v1 capture format has a checks field. The retired checks are always absent.
-    std::atomic<uint32_t> motion_checks{0};
+    // Per-game diagnostic controls. A fresh run can isolate one motion change
+    // without changing the model, sampling, camera provider or other settings.
+    static constexpr uint32_t kCameraDepth=1, kFarLayers=2, kDepthEdges=4;
+    static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
+    std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
     std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often

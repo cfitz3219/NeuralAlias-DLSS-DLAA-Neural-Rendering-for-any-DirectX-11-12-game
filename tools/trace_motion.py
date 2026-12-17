@@ -8,7 +8,9 @@ logs without repeat settings can still verify their original fields.
 accepted=-1 means there is no residual acceptance count on that path.
 The JSON report goes to stdout. Missing or conflicting evidence returns 1.
 
-Current builds report checks=0 and active=0 for the retired depth checks.
+The per-game [diagnostics] motion_checks mask selects camera depth (1),
+foreground separation on distant layers (2) and edge checks (4).
+The default is 7. The active mask reports which checks ran for this pair.
 motion_repeat=0 disables the repeated-pattern check on eligible NVIDIA
 grids. repeat_run indicates that the check was recorded. With motion_trace=1,
 repeat_changed counts replacements before final acceptance. A count of -1
