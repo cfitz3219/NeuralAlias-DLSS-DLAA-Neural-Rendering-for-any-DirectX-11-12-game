@@ -877,7 +877,9 @@ static void HoldDecidedWorld(Automatic& a,uint32_t requested){
     a.sample_candidate.reset();
     a.planned_live=false;
     s.held=true;
-    a.note("Drawing the 3D world small was tried at this level and ended for this game; the shaders method shows the level (dx12_world_verdict in the log says why).");
+    a.note(std::strcmp(a.verdicts.At(requested).code,"picture")
+        ? "Drawing the 3D world small was tried at this level and ended for this game; the shaders method shows the level (dx12_world_verdict in the log says why)."
+        : "The reduced world failed the Referee picture check; the shaders method shows the level until the game closes.");
     na::referee_ledger::Withdraw(na::referee::Control::WorldRoute,1);
 }
 
