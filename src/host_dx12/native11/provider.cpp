@@ -6280,8 +6280,10 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         }
         const unsigned mode = cpu_timing::configured.load(std::memory_order_relaxed);
         const unsigned frame = static_cast<unsigned>(frames++);
-        const bool timed = mode == cpu_timing::Sampled || (mode == cpu_timing::Whole && (frame & 7) == 7);
-        g_timing_state.store(!timed ? 0u : mode == cpu_timing::Whole ? 1u : kSampleFrame | frame, std::memory_order_relaxed);
+        const bool timed = mode == cpu_timing::Sampled ? cpu_timing::SampleFrame(frame) :
+                           mode == cpu_timing::Whole && (frame & 7) == 7;
+        g_timing_state.store(!timed ? 0u : mode == cpu_timing::Whole ? 1u : kSampleFrame | (frame / cpu_timing::kFrameStride),
+                             std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
     g_vpj_seen_draw = g_vpj_mixed = false;
