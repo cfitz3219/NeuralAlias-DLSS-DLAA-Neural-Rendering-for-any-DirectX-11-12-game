@@ -53,6 +53,15 @@ inline bool RecorderFile(std::wstring_view kind, std::wstring_view name)
     return false;
 }
 
+// Builds before the texture writer made its folder on demand left an empty
+// "textures" folder in every j2 recording. An empty one holds nothing a player
+// added, so it must not keep the recording out of storage reclamation. The
+// caller confirms that it is empty. Any other folder still protects the session.
+inline bool RecorderEmptyFolder(std::wstring_view kind, std::wstring_view name)
+{
+    return kind == L"j2" && name == L"textures";
+}
+
 struct Candidate {
     uint64_t created;
     uint64_t bytes;
