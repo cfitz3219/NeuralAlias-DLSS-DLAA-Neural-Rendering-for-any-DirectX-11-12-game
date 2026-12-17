@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <cstdint>
+#include <vector>
 
 int main()
 {
@@ -11,11 +12,13 @@ int main()
         Sampler s;
         s.seed = 314159;
         uint64_t total = 0, by_draw[8]{}, by_frame[8]{};
-        unsigned hits = 0;
+        std::vector<unsigned> visits(draws);
         for (unsigned frame = 0; frame < 1920; ++frame) {
+            unsigned hits = 0;
             for (unsigned j = 0; j < draws; ++j) {
-                const unsigned w = s.Next();
+                const unsigned w = s.Next(frame);
                 if (w != 0 && w != kGroup) return 1;
+                visits[j] += w != 0;
                 hits += w != 0;
                 if (!s.slot) {
                     if (hits != 1) return 2;
@@ -24,6 +27,13 @@ int main()
                 total += w;
                 by_draw[j % 8] += w;
                 by_frame[frame % 8] += w;
+            }
+            if (hits > 1) return 5;
+            if ((frame + 1) % kGroup == 0) {
+                for (auto& count : visits) {
+                    if (count != 1) return 6;
+                    count = 0;
+                }
             }
         }
         if (total != 1920ull * draws) return 3;

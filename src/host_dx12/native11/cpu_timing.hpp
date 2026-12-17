@@ -13,12 +13,24 @@ inline std::atomic<uint32_t> configured{Sampled};
 constexpr unsigned kGroup = 64;
 struct Sampler {
     uint32_t seed = 0;
-    unsigned slot = 0, pick = 0;
-    unsigned Next() noexcept {
-        // Use the high bits. Low bits would lock to repeated draw sequences.
+    unsigned frame = ~0u, slot = 0, pick = 0, group = 0;
+    unsigned Next(unsigned current) noexcept {
+        if (current != frame) {
+            frame = current;
+            slot = group = 0;
+        }
+        // Choose a different permutation for every thread, group and
+        // 64-frame interval. Every position in a stable stream, including
+        // the final partial group, is observed once per complete interval.
         if (!slot) {
-            seed = 1664525u * seed + 1013904223u;
-            pick = seed >> 26;
+            uint32_t key = seed + 0x9e3779b9u * group++ + 0x85ebca6bu * (frame >> 6);
+            key ^= key >> 16;
+            key *= 0x7feb352du;
+            key ^= key >> 15;
+            // Odd multiplication modulo 64 and xor-shifts are bijections.
+            unsigned p = ((frame + (key >> 16)) * (key | 1u)) & (kGroup - 1);
+            p ^= p >> 3;
+            pick = ((p * 45u) ^ (key >> 24)) & (kGroup - 1);
         }
         const bool take = slot == pick;
         slot = (slot + 1) & (kGroup - 1);

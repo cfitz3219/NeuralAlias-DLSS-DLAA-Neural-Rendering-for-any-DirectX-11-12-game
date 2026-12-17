@@ -787,17 +787,20 @@ std::atomic<bool> g_left_name_frame{false};
 // WHY log (owed 2026-11-27): estimate CPU work around the game's draws separately from the driver:
 // camera finding and constant-upload keeping (camera), our own work around each draw call (draw_ours, the game's
 // draw call itself excluded, which is draw_driver). Reported per timed frame in milliseconds.
-std::atomic<unsigned> g_timing_weight{0}; // 0 off, 1 whole frame, 64 sampled
+// One atomic read per scope. 0 and 1 are literal weights, the high bit
+// marks a frame number for the one-in-64 sampler.
+constexpr unsigned kSampleFrame = 1u << 31;
+std::atomic<unsigned> g_timing_state{0};
 thread_local cpu_timing::Sampler t_draw_sampler{}, t_camera_sampler{};
 
 unsigned SampleWeight(cpu_timing::Sampler& sampler)
 {
-    const unsigned mode = g_timing_weight.load(std::memory_order_relaxed);
-    if (mode != cpu_timing::kGroup) return mode;
+    const unsigned state = g_timing_state.load(std::memory_order_relaxed);
+    if (!(state & kSampleFrame)) return state;
     // De-correlate same-sized draw streams on different recording threads.
-    if (!sampler.seed && !sampler.slot)
-        sampler.seed = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sampler) >> 8) ^ GetCurrentThreadId();
-    return sampler.Next();
+    if (!sampler.seed)
+        sampler.seed = (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&sampler) >> 3) ^ GetCurrentThreadId()) | 1u;
+    return sampler.Next(state & ~kSampleFrame);
 }
 std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0}, g_timed_frames{0};
 // draw_ours split by part (2026-12-08: one number could not say WHICH work around a draw costs the time).
@@ -6276,8 +6279,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
             g_cal_tsc0.store(__rdtsc());
         }
         const unsigned mode = cpu_timing::configured.load(std::memory_order_relaxed);
-        const bool timed = mode == cpu_timing::Sampled || (mode == cpu_timing::Whole && (++frames & 7) == 0);
-        g_timing_weight.store(!timed ? 0u : mode == cpu_timing::Whole ? 1u : cpu_timing::kGroup, std::memory_order_relaxed);
+        const unsigned frame = static_cast<unsigned>(frames++);
+        const bool timed = mode == cpu_timing::Sampled || (mode == cpu_timing::Whole && (frame & 7) == 7);
+        g_timing_state.store(!timed ? 0u : mode == cpu_timing::Whole ? 1u : kSampleFrame | frame, std::memory_order_relaxed);
         if (timed) g_timed_frames.fetch_add(1, std::memory_order_relaxed);
     }
     g_vpj_seen_draw = g_vpj_mixed = false;
