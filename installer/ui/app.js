@@ -302,6 +302,7 @@
   var bugBusy=false;
   function openBug(){$("bugform").reset();bugBusy=false;$("bug-send").textContent="Send report";$("bug-err").hidden=true;bugState();$("bugform").hidden=false;$("bug-done").hidden=true;$("bpop").classList.add("show");lock(true);setTimeout(function(){$("bug-msg").focus({preventScroll:true})},80)}
   function closeBug(){if(bugBusy)return;$("bpop").classList.remove("show");lock(false)}
+  $("updlink").onclick=function(){send({cmd:"openupdate"})};
   $("buglink").onclick=openBug;$("bug-x").onclick=closeBug;$("bug-cancel").onclick=closeBug;$("bug-again").onclick=closeBug;
   $("bug-msg").addEventListener("input",bugState);
   $("bugform").addEventListener("submit",function(e){e.preventDefault();if(bugBusy)return;if(!$("bug-msg").value.trim()){$("bug-msg").focus();return}
@@ -428,6 +429,7 @@
     else if(m.ev==="done")onDone(m);
     else if(m.ev==="bugdone")onBug(m);
     else if(m.ev==="report"){$("inst-note").textContent=m.path?"Report saved to "+m.path:"The report could not be saved."}
+    else if(m.ev==="update"&&m.tag){var u=$("updlink");u.textContent="Update available: "+m.tag;u.title="Opens the release page in your browser";u.hidden=false}
   }
   if(host)host.addEventListener("message",function(e){onMsg(e.data)});
   window.naInstaller={receive:onMsg};

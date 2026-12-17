@@ -28,6 +28,7 @@
 #include "core/first_setup.hpp"
 #include "core/retry_ladder.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/sharpen_pipeline.hpp"
 #include "host_dx12/j2/see_through.hpp"
@@ -1640,12 +1641,28 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     {
         namespace st = na::j2::see_through;
         static uint64_t see_masks = 0, see_no_copy = 0, see_last_frame = 0;
+        if (!s.companion) na::memory_watch::Tick(s.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
         const char* see_why = nullptr;
         if (!settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
         else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (physical || s.companion) see_why = "the picture is not made on this path";
         else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
         native11::SetSeeThroughWanted(!see_why);
+        // What every slot holds for the mask, in the memory ledger (diag/vram_ledger.hpp).
+        const auto see_note_vram = [&s](const char* why) {
+            uint64_t bytes = 0;
+            for (const auto& held : s.slots)
+                if (held) bytes += na::vram::SizeOf(held->below.Effects()) + na::vram::SizeOf(held->see.mask.Get());
+            na::vram::Set("see_through_dx11", bytes, why);
+        };
+        if (see_why && (slot.below.Effects() || slot.see.mask)) {
+            // This slot's last frame has left the card (it was just taken as free): its copies go now, the
+            // other slots' as they come round.
+            slot.below.Reset();
+            slot.see = st::Targets{};
+            see_note_vram("the see-through mask is not used: each frame slot's copy of the scene and mask are released");
+        }
         if (!see_why) {
             const auto& see_cdsc = slot.color.Description();
             const auto& see_bdsc = slot.below.Description();
@@ -1653,8 +1670,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 slot.below.Reset();
                 if (FAILED(slot.below.Create(s.native.Get(), s.device.Get(), see_cdsc))) slot.below.Reset();
             }
-            if (slot.below.Effects() && !slot.see.Fits(slot.color.Effects()) && !st::Make(s.device.Get(), slot.color.Effects(), false, slot.see))
-                slot.see = st::Targets{};
+            if (slot.below.Effects() && !slot.see.Fits(slot.color.Effects())) {
+                if (!st::Make(s.device.Get(), slot.color.Effects(), false, slot.see)) slot.see = st::Targets{};
+                see_note_vram("the see-through mask: per frame slot, a copy of the scene before its first see-through draw and the mask");
+            }
             if (slot.below.Effects() && slot.see.mask) {
                 // Only a copy see_made in this very frame counts; with none, the mask is all zero and DLSS runs as before.
                 below11 = native11::SeeThroughBelow(frame.frame);

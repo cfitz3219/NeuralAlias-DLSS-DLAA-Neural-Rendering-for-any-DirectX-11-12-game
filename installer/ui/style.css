@@ -164,6 +164,10 @@ textarea,input{user-select:text;-webkit-user-select:text}
 .foot .fl{display:flex;align-items:center}
 .foot .fl i{width:1px;height:25px;background:var(--muted);margin:0 26px}
 .foot .buildtag{font-variant-numeric:tabular-nums}
+/* a newer release exists (app/main.cpp update check): a link to its page, nothing downloads by itself */
+.foot .updlink{background:none;border:0;padding:2px 0;margin-left:22px;cursor:pointer;font-size:17px;color:var(--accent-hi);text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px}
+.foot .updlink[hidden]{display:none}
+.foot .updlink:hover{color:var(--ink)}
 .foot .buglink{background:none;border:0;padding:2px 0;cursor:pointer;font-size:17px;text-decoration:underline;text-underline-offset:4px;text-decoration-thickness:1px;transition:color .2s}
 .foot .buglink:hover{color:var(--accent-hi)}
 

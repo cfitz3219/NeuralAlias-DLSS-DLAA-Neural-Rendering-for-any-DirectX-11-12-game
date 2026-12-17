@@ -1,6 +1,7 @@
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
+#include "host_dx12/diag/crash_note.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include <windows.h>
 #include <atomic>
@@ -29,6 +30,7 @@ std::mutex qualification;
 void qualify_renderer(){
     std::lock_guard<std::mutex> lock(qualification);
     if(ready.load(std::memory_order_acquire) || ending.load(std::memory_order_acquire))return;
+    diag::crash_note::MarkRendering(); // from here an exit that is not normal counts as a crash (diag/crash_note.hpp)
     settings::BeginRendererSession(clean_exit_hook.load());
     if (settings::SafeStart()) diag::crumbs::SetEnabled(true);
     settings::PublishRendererReady(); // recovery/settings precede the first NGX query
@@ -43,7 +45,7 @@ void end(uint32_t code){
     exit_code.store(code);ending.store(true);if(wake)SetEvent(wake);
     if(finished)WaitForSingleObject(finished,2000); // teardown only; never a live frame wait
 }
-void WINAPI Exit(UINT code){end(code);original(code);}
+void WINAPI Exit(UINT code){end(code);diag::crash_note::CleanExit();original(code);}
 }
 void StartSession(){
     if(started.exchange(true))return;

@@ -9,6 +9,7 @@
 #include "core/referee_belief.hpp"
 #include "core/referee_kind.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/memory_watch.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/settings.hpp"
@@ -108,7 +109,7 @@ inline void Frame(bool native11, int64_t (*movers)())
     constexpr auto flat_panel = referee::Bit(referee::Trait::LowTexture) | referee::Bit(referee::Trait::Interface);
     const bool sparse_interface = (referee::belief::Traits() & flat_panel) == flat_panel;
     auto proposed = governor;
-    const bool proposed_change = proposed.Step(fps, pct, known, sparse_interface);
+    const bool proposed_change = proposed.Step(fps, pct, known, sparse_interface, na::memory_watch::Short());
     using referee::Control;
     const unsigned lane = native11 ? 0u : 1u;
     if (proposed_change && proposed.On() &&

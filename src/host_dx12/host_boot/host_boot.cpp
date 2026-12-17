@@ -3,6 +3,7 @@
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/diag/dred.hpp"
+#include "host_dx12/diag/crash_note.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/diag/gpu_breadcrumbs.hpp"
@@ -153,10 +154,18 @@ DWORD WINAPI InitThread(LPVOID)
         if (GetPrivateProfileStringW(L"host", L"status_log", L"", custom, MAX_PATH, g_ini) > 0) lstrcpynW(dir, custom, MAX_PATH);
         for (int i = lstrlenW(dir) - 1; i >= 0; --i)
             if (dir[i] == L'\\' || dir[i] == L'/') { dir[i] = 0; break; }
-        const bool page_faults = GetPrivateProfileIntW(L"diagnostics", L"dred", 1, g_ini) != 0;
-        const bool breadcrumbs = GetPrivateProfileIntW(L"diagnostics", L"dred_breadcrumbs", 0, g_ini) == 1;
+        // Crash notes (diag/crash_note.hpp): a session before this one that did not end normally switches the
+        // crash breadcrumbs on for this session, so a second crash is recorded in full for Report a Bug.
+        const na::diag::crash_note::Previous previous = na::diag::crash_note::Start(dir, build);
+        if (previous.unclean) {
+            boot_log(previous.summary);
+            na::eventlog::Emit("crash_guard", "%s", previous.summary);
+            na::diag::crash_note::EmitPreviousToLog();
+        }
+        const bool page_faults = previous.unclean || GetPrivateProfileIntW(L"diagnostics", L"dred", 1, g_ini) != 0;
+        const bool breadcrumbs = previous.unclean || GetPrivateProfileIntW(L"diagnostics", L"dred_breadcrumbs", 0, g_ini) == 1;
         boot_log(na::diag::EnableDred(page_faults, breadcrumbs, dir).c_str());
-        na::diag::crumbs::SetEnabled(GetPrivateProfileIntW(L"diagnostics", L"gpu_breadcrumbs", 0, g_ini) == 1);
+        na::diag::crumbs::SetEnabled(previous.unclean || GetPrivateProfileIntW(L"diagnostics", L"gpu_breadcrumbs", 0, g_ini) == 1);
     }
     const bool trace_startup = GetPrivateProfileIntW(L"diagnostics", L"startup_trace", 0, g_ini) == 1;
     const auto startup_checkpoint = [trace_startup](const char* step) {
@@ -643,7 +652,7 @@ bool StartWorker()
 
 } // namespace
 
-void NotifyProcessExit() { na::background::RequestStop();na::observe::SetProcessExiting(); }
+void NotifyProcessExit() { na::diag::crash_note::CleanExit(); na::background::RequestStop();na::observe::SetProcessExiting(); }
 
 bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag, bool has_factory_callback)
 {

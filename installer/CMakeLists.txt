@@ -4,7 +4,7 @@
 #   installer/app     the Windows program around the window
 #   installer/ui      the window itself (the approved page, wired to the program)
 #   installer/engine  the install / uninstall step and Report a Bug, as PowerShell (same transaction as the test packages)
-add_library(na_installer_core STATIC core/json.cpp core/pe.cpp core/library.cpp core/finders.cpp)
+add_library(na_installer_core STATIC core/json.cpp core/pe.cpp core/library.cpp core/finders.cpp core/update.cpp)
 target_include_directories(na_installer_core PUBLIC core)
 if(MSVC)
   target_compile_options(na_installer_core PRIVATE /W4 /permissive- /utf-8)
@@ -42,7 +42,7 @@ add_executable(NeuralAliasInstaller WIN32 app/main.cpp app/installer.manifest ap
 target_compile_options(NeuralAliasInstaller PRIVATE /W4 /permissive- /utf-8)
 target_include_directories(NeuralAliasInstaller SYSTEM PRIVATE "${NA_WEBVIEW2_DIR}/build/native/include")
 target_link_libraries(NeuralAliasInstaller PRIVATE na_installer_core
-  "${NA_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib" dwmapi dxgi dxguid uuid shell32 propsys ole32 advapi32 version user32 gdi32)
+  "${NA_WEBVIEW2_DIR}/build/native/x64/WebView2LoaderStatic.lib" dwmapi dxgi dxguid uuid winhttp shell32 propsys ole32 advapi32 version user32 gdi32)
 target_link_options(NeuralAliasInstaller PRIVATE /ENTRY:wWinMainCRTStartup)
 # The window's files travel beside the program.
 add_custom_target(na_installer_assets

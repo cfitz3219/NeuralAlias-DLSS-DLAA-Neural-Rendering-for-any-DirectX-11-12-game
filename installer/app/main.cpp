@@ -20,6 +20,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <winhttp.h>
 #include <propkey.h>
 #include <propvarutil.h>
 
@@ -29,12 +30,14 @@
 #include "finders.hpp"
 #include "library.hpp"
 #include "pe.hpp"
+#include "update.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <cwctype>
 #include <cwchar>
 #include <filesystem>
@@ -1107,6 +1110,85 @@ void forget_game(const std::string& id)
     if (rescan) scan();
 }
 
+// ---- update check (core/update.hpp says what is offered) ------------------------------------------------------------
+// Once a day at most, on its own thread: two questions to GitHub's public interface, five seconds each, nothing
+// sent but this installer's build hash. Any failure (no network, a firewall, GitHub busy, an answer it cannot
+// read) offers nothing and asks again at the next start. The offer is a link the player opens; nothing is
+// downloaded or replaced here, so an update check can never break an installation.
+std::mutex g_update_lock;
+std::wstring g_update_page;
+
+std::string https_get(const std::wstring& path)
+{
+    std::string body;
+    HINTERNET session = WinHttpOpen(L"NeuralAlias-Installer", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) return body;
+    WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+    HINTERNET connect = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET request = connect ? WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    DWORD status = 0, size = sizeof status;
+    if (request && WinHttpSendRequest(request, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(request, nullptr) &&
+        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) &&
+        status == 200) {
+        for (;;) {
+            DWORD available = 0;
+            if (!WinHttpQueryDataAvailable(request, &available) || !available || body.size() + available > (4u << 20)) break;
+            std::string chunk(available, '\0');
+            DWORD got = 0;
+            if (!WinHttpReadData(request, chunk.data(), available, &got) || !got) break;
+            body.append(chunk.data(), got);
+        }
+    } else {
+        body.clear();
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    return status == 200 ? body : std::string();
+}
+
+void offer_update(const update::Release& r)
+{
+    {
+        std::lock_guard<std::mutex> hold(g_update_lock);
+        g_update_page = widen(r.page);
+    }
+    post("{\"ev\":\"update\",\"tag\":" + json::quote(r.tag) + "}");
+}
+
+void check_for_update()
+{
+    if (!update::PlausibleHash(g_build.hash)) return;
+    const fs::path stamp = g_state / "update-check.json";
+    const long long now = (long long)std::time(nullptr);
+    json::Value last;
+    if (json::parse(read_file(stamp, 64 * 1024), last) && last.type == json::Value::Obj && last.str("build") == g_build.hash) {
+        const json::Value* at = last.get("at");
+        if (at && at->type == json::Value::Num && now - (long long)at->n >= 0 && now - (long long)at->n < 24 * 3600) {
+            update::Release kept;
+            kept.tag = last.str("tag");
+            kept.page = last.str("page");
+            if (!kept.tag.empty() && !kept.page.empty()) offer_update(kept); // asked today: the same answer again
+            return;
+        }
+    }
+    const std::wstring repo = widen(std::string(update::kRepository));
+    update::Release newest;
+    if (!update::NewestRelease(https_get(L"/repos/" + repo + L"/releases?per_page=5"), g_build.hash, newest)) { note("update check: no release answer (offline or busy); asked again next start"); return; }
+    bool behind = false;
+    if (!newest.names_build) {
+        const std::string compared = https_get(L"/repos/" + repo + L"/compare/" + widen(newest.tag) + L"..." + widen(g_build.hash));
+        if (compared.empty()) { note("update check: no comparison answer; asked again next start"); return; }
+        behind = update::BuildIsBehind(compared);
+    }
+    std::string record = "{\"build\":" + json::quote(g_build.hash) + ",\"at\":" + std::to_string(now);
+    if (behind) record += ",\"tag\":" + json::quote(newest.tag) + ",\"page\":" + json::quote(newest.page);
+    write_file(stamp, record + "}");
+    note("update check: newest release " + newest.tag + (newest.names_build ? " is this build" : behind ? " is newer: offered" : " is not newer than this build"));
+    if (behind) offer_update(newest);
+}
+
 // ---- messages from the window ---------------------------------------------------------------------------------
 void toggle_max() { ShowWindow(g_hwnd, IsZoomed(g_hwnd) ? SW_RESTORE : SW_MAXIMIZE); }
 
@@ -1125,6 +1207,8 @@ void on_message(const std::string& text)
         json::Value check;
         if (!cached.empty() && json::parse(cached, check) && check.type == json::Value::Arr && !check.a.empty()) post("{\"ev\":\"library\",\"games\":" + cached + "}");
         std::thread(scan).detach();
+        static std::atomic<bool> asked{false};
+        if (!asked.exchange(true)) std::thread(check_for_update).detach();
     } else if (cmd == "addgame") {
         add_game();
     } else if (cmd == "forget") {
@@ -1151,6 +1235,14 @@ void on_message(const std::string& text)
             for (const Entry& g : g_games) if (g.game.id == m.str("id")) { dir = g.facts.dir.wstring(); break; }
         }
         if (!dir.empty()) ShellExecuteW(g_hwnd, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "openupdate") {
+        // Only the release page the update check found (https://github.com/<this project>/releases/...).
+        std::wstring page;
+        {
+            std::lock_guard<std::mutex> hold(g_update_lock);
+            page = g_update_page;
+        }
+        if (!page.empty()) ShellExecuteW(g_hwnd, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     } else if (cmd == "notesnever") {
         write_file(g_state / "notes-never", "1");
     } else if (cmd == "win") {
