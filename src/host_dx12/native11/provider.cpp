@@ -45,6 +45,7 @@
 #include "host_dx12/native11/world_raster.hpp"
 #include "core/referee_world_check.hpp"
 #include "core/dxbc_inputs.hpp"
+#include "host_dx12/settings.hpp"
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
@@ -4045,6 +4046,10 @@ HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* cod
 {
     const HRESULT hr = g_create_ps(dev, code, size, linkage, out);
     if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
+    // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
+    // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
+    // made while it was off counts every bound view when it is switched on later (ScanWorldInputs).
+    if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) return hr;
     PsFacts facts;
     // The program itself is read first (it works on shaders whose description data was stripped); what the
     // description data says is added to it.
