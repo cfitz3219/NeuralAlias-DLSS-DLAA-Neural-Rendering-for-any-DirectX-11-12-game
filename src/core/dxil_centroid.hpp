@@ -190,7 +190,10 @@ inline void OnRecord(Module& m, uint32_t block, Record& r)
         ++m.values;
     } else if (block == 15) { // module metadata
         switch (r.code) {
-        case 4: m.last_name.assign(r.ops.begin(), r.ops.end()); return; // a name, for the next named node
+        case 4: // a name, for the next named node
+            m.last_name.clear();
+            for (const uint64_t ch : r.ops) m.last_name.push_back(static_cast<char>(ch & 0xffu));
+            return;
         case 6: case 11: return;                                          // kinds and attachments make no id
         case 10:
             if (m.last_name == "dx.entryPoints" && !r.ops.empty()) m.entry_points = static_cast<int64_t>(r.ops[0]);
