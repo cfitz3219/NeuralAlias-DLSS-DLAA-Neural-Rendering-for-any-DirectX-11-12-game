@@ -44,6 +44,7 @@
 #include "host_dx12/native11/screen_check.hpp"
 #include "host_dx12/native11/world_raster.hpp"
 #include "core/referee_world_check.hpp"
+#include "core/dxbc_centroid.hpp"
 #include "core/dxbc_inputs.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/background/work.hpp"
@@ -4235,9 +4236,24 @@ const char* WorldHoldName(WorldHold why)
 using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 CreatePixelShaderFn g_create_ps = nullptr;
 std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
+// Block shading on thin surfaces (core/dxbc_centroid.hpp): the game's pixel shader is created with its
+// interpolated inputs declared centroid, so a block whose centre is off the surface is shaded on the surface.
+// One shader, the game's own: with one shading per pixel it behaves exactly as the game wrote it.
+std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0};
 HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out)
 {
-    const HRESULT hr = g_create_ps(dev, code, size, linkage, out);
+    HRESULT hr = E_FAIL;
+    bool made = false;
+    if (out && code && size && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
+        std::vector<uint8_t> on_surface;
+        const na::dxbc::Centroid how = na::dxbc::CentroidInputs(code, size, &on_surface);
+        if (how == na::dxbc::Centroid::Changed || how == na::dxbc::Centroid::ChangedPartly) {
+            hr = g_create_ps(dev, on_surface.data(), on_surface.size(), linkage, out);
+            made = SUCCEEDED(hr);
+            (made ? g_ps_on_surface : g_ps_on_surface_refused).fetch_add(1, std::memory_order_relaxed);
+        } else if (how == na::dxbc::Centroid::Unchanged) g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (!made) hr = g_create_ps(dev, code, size, linkage, out); // the game's own program, untouched
     if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
     // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
     // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
@@ -7138,6 +7154,9 @@ CoarseShadingStats GetCoarseShadingStats()
     s.failures = g_coarse_failures.load(std::memory_order_relaxed);
     s.before_lists = g_coarse_before_lists.load(std::memory_order_relaxed);
     s.frames = g_coarse_frames.load(std::memory_order_relaxed);
+    s.on_surface = g_ps_on_surface.load(std::memory_order_relaxed);
+    s.on_surface_same = g_ps_on_surface_same.load(std::memory_order_relaxed);
+    s.on_surface_refused = g_ps_on_surface_refused.load(std::memory_order_relaxed);
     return s;
 }
 

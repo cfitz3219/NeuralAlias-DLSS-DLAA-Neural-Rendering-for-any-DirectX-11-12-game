@@ -1,4 +1,5 @@
 // C8a: H1 observation producers. See producers.hpp.
+#include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_movers.hpp"
@@ -3616,13 +3617,57 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
     // replaced sets (if any) are released outside g_m
 }
 
+// Block shading on thin surfaces (core/dxbc_centroid.hpp), one rule with the DX11 route (native11/provider.cpp):
+// the game's pipeline is made with its pixel shader's interpolated inputs declared centroid, so a block whose
+// centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
+// it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
+// cannot be rewritten in place is counted (new_style_left) and left as it is.
+std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0},
+    g_ps_on_surface_partly{0}; // rewritten with some new-style inputs left as they were
+bool on_surface_shader(const D3D12_SHADER_BYTECODE& ps, std::vector<uint8_t>& out)
+{
+    if (!ps.pShaderBytecode || !ps.BytecodeLength || t_host_work ||
+        !na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) return false;
+    switch (na::dxbc::CentroidInputs(ps.pShaderBytecode, ps.BytecodeLength, &out)) {
+    case na::dxbc::Centroid::Changed: return true;
+    case na::dxbc::Centroid::ChangedPartly: g_ps_on_surface_partly.fetch_add(1, std::memory_order_relaxed); return true;
+    case na::dxbc::Centroid::Unchanged: g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed); break;
+    case na::dxbc::Centroid::NewStyle: g_ps_on_surface_new_style.fetch_add(1, std::memory_order_relaxed); break;
+    default: break;
+    }
+    return false;
+}
+
 void replay_note_pipeline(ID3D12Device* dev, IUnknown* pso, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, const na_ev_pipeline_created& e); // Draw replay (below)
 HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID riid, void** out)
 {
     const CostScope cost(kCostPso, !t_host_work);
     Depth depth("CreateGraphicsPipelineState");
     HRESULT hr = S_OK;
-    { const CostScope driver(kCostPsoDriver, !t_host_work); hr = o_CreateGraphicsPipelineState(dev, d, riid, out); }
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const game = d;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC on_surface{};
+    std::vector<uint8_t> on_surface_ps;
+    if (d && depth.outermost() && on_surface_shader(d->PS, on_surface_ps)) {
+        on_surface = *d;
+        on_surface.PS = {on_surface_ps.data(), on_surface_ps.size()};
+        d = &on_surface;
+    }
+    {
+        const CostScope driver(kCostPsoDriver, !t_host_work);
+        hr = o_CreateGraphicsPipelineState(dev, d, riid, out);
+        if (d != game) {
+            // A pipeline the game saved before the shader was rewritten no longer fits it: made anew, once.
+            if (FAILED(hr) && on_surface.CachedPSO.pCachedBlob) {
+                on_surface.CachedPSO = {};
+                hr = o_CreateGraphicsPipelineState(dev, d, riid, out);
+            }
+            if (FAILED(hr)) {
+                g_ps_on_surface_refused.fetch_add(1, std::memory_order_relaxed);
+                d = game; // the game's own program, untouched
+                hr = o_CreateGraphicsPipelineState(dev, d, riid, out);
+            } else g_ps_on_surface.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d) return hr;
@@ -3631,7 +3676,7 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     init_header(e, NA_EV_PIPELINE_CREATED, NA_EVF_FOUNDATIONAL);
     e.pipeline_kind = NA_PIPELINE_GRAPHICS;
     bytecode(e, NA_STAGE_VS, d->VS);
-    bytecode(e, NA_STAGE_PS, d->PS);
+    bytecode(e, NA_STAGE_PS, game->PS); // named by the game's own program, so what is remembered about it still fits
     bytecode(e, NA_STAGE_DS, d->DS);
     bytecode(e, NA_STAGE_HS, d->HS);
     bytecode(e, NA_STAGE_GS, d->GS);
@@ -3691,7 +3736,45 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     const CostScope cost(kCostPso, !t_host_work);
     Depth depth("CreatePipelineState");
     HRESULT hr = S_OK;
-    { const CostScope driver(kCostPsoDriver, !t_host_work); hr = o_CreatePipelineState(dev, d, riid, out); }
+    // Block shading on thin surfaces (on_surface_shader): the stream is copied with its pixel shader rewritten.
+    const D3D12_PIPELINE_STATE_STREAM_DESC* const game = d;
+    D3D12_PIPELINE_STATE_STREAM_DESC on_surface{};
+    std::vector<uint8_t> on_surface_ps, on_surface_stream;
+    size_t on_surface_cached = SIZE_MAX;
+    if (d && d->pPipelineStateSubobjectStream && depth.outermost()) {
+        const auto* bytes = static_cast<const uint8_t*>(d->pPipelineStateSubobjectStream);
+        size_t ps_at = SIZE_MAX;
+        for (size_t at = 0; at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= d->SizeInBytes;) {
+            const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(bytes + at);
+            const size_t n = sub_size(type);
+            if (!n || at + n > d->SizeInBytes) { ps_at = SIZE_MAX; break; } // a stream this reader cannot follow is left alone
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) ps_at = at;
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) on_surface_cached = at;
+            at += n;
+        }
+        if (ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
+            on_surface_stream.assign(bytes, bytes + d->SizeInBytes);
+            const D3D12_SHADER_BYTECODE ps{on_surface_ps.data(), on_surface_ps.size()};
+            std::memcpy(on_surface_stream.data() + ps_at + offsetof(Sub<D3D12_SHADER_BYTECODE>, inner), &ps, sizeof ps);
+            on_surface = {d->SizeInBytes, on_surface_stream.data()};
+            d = &on_surface;
+        }
+    }
+    {
+        const CostScope driver(kCostPsoDriver, !t_host_work);
+        hr = o_CreatePipelineState(dev, d, riid, out);
+        if (d != game) {
+            if (FAILED(hr) && on_surface_cached != SIZE_MAX) { // a pipeline saved before the rewrite: made anew, once
+                std::memset(on_surface_stream.data() + on_surface_cached + offsetof(Sub<D3D12_CACHED_PIPELINE_STATE>, inner), 0, sizeof(D3D12_CACHED_PIPELINE_STATE));
+                hr = o_CreatePipelineState(dev, d, riid, out);
+            }
+            if (FAILED(hr)) {
+                g_ps_on_surface_refused.fetch_add(1, std::memory_order_relaxed);
+                d = game; // the game's own program, untouched
+                hr = o_CreatePipelineState(dev, d, riid, out);
+            } else g_ps_on_surface.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     const CostScope reflect(kCostPsoReflect, !t_host_work); // everything of ours after the driver returned
     IUnknown* obj = depth.outermost() ? out_object(hr, out) : nullptr;
     if (!obj || !d || !d->pPipelineStateSubobjectStream) return hr;
@@ -3733,7 +3816,8 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING: replay_unusable = true; break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO: cached_offset = at; break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: bytecode(e, NA_STAGE_VS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.VS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
-        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: bytecode(e, NA_STAGE_PS, inner_of<D3D12_SHADER_BYTECODE>(s)); break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: // named by the game's own program, so what is remembered about it still fits
+            bytecode(e, NA_STAGE_PS, inner_of<D3D12_SHADER_BYTECODE>(static_cast<const uint8_t*>(game->pPipelineStateSubobjectStream) + at)); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: bytecode(e, NA_STAGE_DS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.DS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS: bytecode(e, NA_STAGE_HS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.HS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: bytecode(e, NA_STAGE_GS, inner_of<D3D12_SHADER_BYTECODE>(s)); replay_desc.GS = inner_of<D3D12_SHADER_BYTECODE>(s); break;
@@ -10430,6 +10514,11 @@ CoarseShadingStats GetCoarseShadingStats()
     s.sets = g_coarse_sets.load(std::memory_order_relaxed);
     s.restores = g_coarse_restores.load(std::memory_order_relaxed);
     s.unavailable = g_coarse_unavailable.load(std::memory_order_relaxed);
+    s.on_surface = g_ps_on_surface.load(std::memory_order_relaxed);
+    s.on_surface_same = g_ps_on_surface_same.load(std::memory_order_relaxed);
+    s.on_surface_refused = g_ps_on_surface_refused.load(std::memory_order_relaxed);
+    s.on_surface_new_style = g_ps_on_surface_new_style.load(std::memory_order_relaxed);
+    s.on_surface_partly = g_ps_on_surface_partly.load(std::memory_order_relaxed);
     return s;
 }
 void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)

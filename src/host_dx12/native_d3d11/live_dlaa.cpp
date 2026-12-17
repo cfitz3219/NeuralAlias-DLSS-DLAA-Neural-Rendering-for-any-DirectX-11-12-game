@@ -2325,17 +2325,19 @@ int FormatStatus(char* out, size_t capacity)
                          static_cast<unsigned long long>(restart_ramped.load()),
                          reason.load());
     // Per-stage GPU ms on this route (last/average), and the level on screen.
-    if (n > 0 && static_cast<size_t>(n) + 200 < capacity) {
+    if (n > 0 && static_cast<size_t>(n) + 280 < capacity) {
         const auto cs = native11::GetCoarseShadingStats();
         const int more = std::snprintf(out + n, capacity - static_cast<size_t>(n),
-            " gpu_ms{motion=%.2f/%.2f fold=%.2f/%.2f dlss=%.2f/%.2f list=%.2f/%.2f samples=%llu} fold11{shown=%s asked=%s coarse_rate=%u coarse_draws=%llu coarse_frames=%llu before_lists=%llu failures=%llu sampled_motion=%llu folded_flow=%llu folded_nvidia=%llu}",
+            " gpu_ms{motion=%.2f/%.2f fold=%.2f/%.2f dlss=%.2f/%.2f list=%.2f/%.2f samples=%llu} fold11{shown=%s asked=%s coarse_rate=%u coarse_draws=%llu coarse_frames=%llu before_lists=%llu failures=%llu sampled_motion=%llu folded_flow=%llu folded_nvidia=%llu shaders_on_surface{rewritten=%llu nothing_to_do=%llu refused=%llu}}",
             gpu_last[0].load(), gpu_avg[0].load(), gpu_last[1].load(), gpu_avg[1].load(), gpu_last[2].load(), gpu_avg[2].load(),
             gpu_last[3].load(), gpu_avg[3].load(), static_cast<unsigned long long>(gpu_samples.load()),
             na::fold::Name(na::fold::ModeFrom(g_fold_status.shown.load())), na::fold::Name(na::fold::ModeFrom(g_fold_status.asked.load())),
             cs.rate, static_cast<unsigned long long>(cs.draws), static_cast<unsigned long long>(cs.frames),
             static_cast<unsigned long long>(cs.before_lists), static_cast<unsigned long long>(cs.failures),
             static_cast<unsigned long long>(sampled_frames.load()), static_cast<unsigned long long>(folded_flow_frames.load()),
-            static_cast<unsigned long long>(folded_nvidia_frames.load()));
+            static_cast<unsigned long long>(folded_nvidia_frames.load()),
+            static_cast<unsigned long long>(cs.on_surface), static_cast<unsigned long long>(cs.on_surface_same),
+            static_cast<unsigned long long>(cs.on_surface_refused));
         if (more > 0) n += more;
     }
     // The handoff cost to the 64-bit companion, as numbers, on the same line the results read.
