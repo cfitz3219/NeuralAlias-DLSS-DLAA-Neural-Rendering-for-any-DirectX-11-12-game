@@ -155,6 +155,9 @@ public:
         rest_ = next;
         return true;
     }
+    // TEMPORARY (world_method 1): drawn small by hand although no check passed. Marked coarse, so nothing is
+    // learned from it as a finding of the Referee's.
+    void Accept() { phase_ = Phase::Steady; coarse_ = true; inconclusive_ = false; strikes_ = 0; inputs_ = first_; }
     uint32_t RestFrames() const { return rest_; }
     uint32_t Rested() const { return rested_; }
     // Coming back to a level that was left (WorldLevels below): a fresh look, but what the earlier stay

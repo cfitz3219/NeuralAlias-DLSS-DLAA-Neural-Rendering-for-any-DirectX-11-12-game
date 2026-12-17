@@ -77,12 +77,34 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
             return;
         }
     });
+    // TEMPORARY: Automatic, World Drawn Small or Fold, in the same kind of list.
+    method_options_ = {{0, "Automatic"}, {1, "World Drawn Small"}, {2, "Fold"}};
+    c.Bind("method_options", &method_options_);
+    c.Bind("method_offered", &method_offered_);
+    c.Bind("method", &method_);
+    c.Bind("method_open", &method_open_);
+    c.Bind("method_text", &method_text_);
+    c.Bind("method_word", &method_word_);
+    c.Bind("method_note", &method_note_);
+    c.BindEventCallback("toggle_method", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        SetMethodOpen(!method_open_);
+    });
+    c.BindEventCallback("pick_method", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
+        if (args.empty() || !method_open_) return;
+        const int v = args[0].Get<int>(-1);
+        SetMethodOpen(false);
+        if (v >= 0 && v <= 2 && actions_.set_world_method) actions_.set_world_method(v);
+    });
     // A press anywhere outside the LOD number and its list puts the list away.
     c.BindEventCallback("body_down", [this](Rml::DataModelHandle, Rml::Event& event, const Rml::VariantList&) {
-        if (!lod_open_) return;
-        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode())
-            if (e->GetId() == "lodbox") return;
-        SetLodOpen(false);
+        if (!lod_open_ && !method_open_) return;
+        bool in_lod = false, in_method = false;
+        for (Rml::Element* e = event.GetTargetElement(); e; e = e->GetParentNode()) {
+            in_lod |= e->GetId() == "lodbox";
+            in_method |= e->GetId() == "methodbox";
+        }
+        if (!in_lod) SetLodOpen(false);
+        if (!in_method) SetMethodOpen(false);
     });
     c.Bind("loupe_available", &loupe_available_);
     c.Bind("loupe_open", &loupe_open_);
@@ -331,12 +353,17 @@ void View::SetMoreOpen(bool open)
     if (Assign(more_open_, open) && model_) model_.DirtyVariable("more_open");
     // More always opens on its own two cards; the Debug menu is one press further.
     if (!open && Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
-    if (!open) SetLodOpen(false);
+    if (!open) { SetLodOpen(false); SetMethodOpen(false); }
 }
 
 void View::SetLodOpen(bool open)
 {
     if (Assign(lod_open_, open) && model_) model_.DirtyVariable("lod_open");
+}
+
+void View::SetMethodOpen(bool open)
+{
+    if (Assign(method_open_, open) && model_) model_.DirtyVariable("method_open");
 }
 
 void View::SetLodText()
@@ -433,6 +460,14 @@ void View::Update(const Snapshot& s, const Actions& actions)
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";
         dirty("jitter_name");
     }
+    if (Assign(method_offered_, s.world_method_offered && actions_.set_world_method)) dirty("method_offered");
+    if (Assign(method_, s.world_method)) {
+        dirty("method");
+        method_text_ = method_ == 1 ? "World Drawn Small" : method_ == 2 ? "Fold" : "Automatic";
+        dirty("method_text");
+    }
+    if (Assign(method_word_, Rml::String(s.world_word))) dirty("method_word");
+    if (Assign(method_note_, Rml::String(s.world_note))) dirty("method_note");
     if (Assign(lod_can_, s.lod_can)) dirty("lod_can");
     if (Assign(lod_word_, Rml::String(s.lod_word))) dirty("lod_word");
     if (SyncDebug(debug_capture_, s.debug_capture)) dirty("debug_capture");

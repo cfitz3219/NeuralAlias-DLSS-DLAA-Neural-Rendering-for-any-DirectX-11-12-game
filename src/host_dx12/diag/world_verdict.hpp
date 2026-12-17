@@ -17,12 +17,20 @@ namespace na::referee {
 // the Fold for the next look.
 inline uint64_t WorldRelookGapFrames() { return na::settings::Get().world_relook_gap.load(std::memory_order_relaxed); }
 
+// TEMPORARY: the method chosen by hand in the menu (settings world_method).
+enum class WorldMethod : uint32_t { Automatic, Small, Fold };
+inline WorldMethod ChosenWorldMethod()
+{
+    const uint32_t v = na::settings::Get().world_method.load(std::memory_order_relaxed);
+    return v == 1 ? WorldMethod::Small : v == 2 ? WorldMethod::Fold : WorldMethod::Automatic;
+}
+
 inline const char* WorldVerdictEvent(bool dx12) { return dx12 ? "dx12_world_verdict" : "native11_world_verdict"; }
 
 // Once per level and run: what an earlier launch of this game decided about the level (memory::NoteWorldVerdict).
 inline void RecallWorldVerdict(WorldVerdicts& v, bool dx12, uint32_t level)
 {
-    if (!level || level >= WorldVerdicts::kLevels) return;
+    if (v.forced || !level || level >= WorldVerdicts::kLevels) return;
     auto& l = v.At(level);
     if (l.asked_memory) return;
     l.asked_memory = true;

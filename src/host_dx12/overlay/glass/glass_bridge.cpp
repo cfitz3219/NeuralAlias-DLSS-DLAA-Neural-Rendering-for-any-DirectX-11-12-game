@@ -232,6 +232,33 @@ void SetLod(int x100)
     if (logged != total) { logged = total; na::eventlog::Emit("glass_menu", "action=lod_bias total=%.2f", total / 100.0); }
 }
 
+// TEMPORARY: the two ways a level is drawn, chosen by hand. Not saved: every launch starts on Automatic.
+void SetWorldMethod(int method)
+{
+    if (method < 0 || method > 2) return;
+    if (na::settings::Get().world_method.exchange(static_cast<uint32_t>(method)) == static_cast<uint32_t>(method)) return;
+    static const char* const kNames[] = {"automatic", "small", "fold"};
+    na::eventlog::Emit("glass_menu", "action=world_method value=%s", kNames[method]);
+}
+
+void FillWorldMethod(Snapshot& s, bool native11, uint32_t stored, bool small_on_screen)
+{
+    s.world_method_offered = na::settings::Get().world_small_offered.load() != 0;
+    s.world_method = static_cast<int>(na::settings::Get().world_method.load());
+    if (!s.enabled) return;
+    if (!stored) { s.world_note = "Pick Quality or Performance to compare the methods."; return; }
+    s.world_word = small_on_screen ? "Small" : s.status == PictureStatus::UpscaledShaders ? "Fold" : "Preparing";
+    if (small_on_screen || s.world_method == 2) return;
+    if (native11) {
+        const auto world = na::native11::WorldRoute();
+        if (world.state == na::native11::WorldRouteStatus::State::Held)
+            s.world_note = std::string("Not small: ") + na::native11::WorldHoldText(world.why) + ".";
+    } else {
+        const auto world = na::scale::GetAutomaticSceneStats();
+        if (world.held && world.reason[0]) s.world_note = std::string("Not small: ") + world.reason;
+    }
+}
+
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
 enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync, kDbgSeeThrough };
 void SetJitterR2(bool r2);
@@ -484,6 +511,8 @@ void FillSnapshot(Snapshot& s, const char* game)
         else s.status = stored ? PictureStatus::Preparing : PictureStatus::Quiet;
     }
 
+    FillWorldMethod(s, native11, stored, world.small_on_screen);
+
     // LOD Bias: the total in use (it sets itself per level) and whether it is on screen yet.
     {
         const auto ml = na::observe::GetMipLiveStats();
@@ -546,6 +575,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.set_jitter_r2 = &SetJitterR2;
     a.set_lod = &SetLod;
     a.set_reflex = &SetReflex;
+    a.set_world_method = &SetWorldMethod;
     a.debug = &DebugAction;
     g_close_menu = close;
     a.open_full_menu = open_full_menu;

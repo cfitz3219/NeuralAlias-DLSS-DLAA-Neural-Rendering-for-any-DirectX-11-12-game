@@ -83,12 +83,13 @@ public:
     Level& At(uint32_t level) { return levels_[level < kLevels ? level : 0]; }
     const Level& At(uint32_t level) const { return levels_[level < kLevels ? level : 0]; }
     WorldVerdict Of(uint32_t level) const { return At(level).verdict; }
-    bool Folded(uint32_t level) const { return Of(level) == WorldVerdict::Fold; }
+    bool forced = false; // TEMPORARY (world_method 1): drawn small by hand, verdicts are neither used nor given
+    bool Folded(uint32_t level) const { return !forced && Of(level) == WorldVerdict::Fold; }
     // The level broke. False when it had already ended (a level ends once per run).
     bool End(uint32_t level, const char* code, const char* why, bool remembered = false)
     {
         auto& l = At(level);
-        if (!level || level >= kLevels || l.verdict == WorldVerdict::Fold) return false;
+        if (forced || !level || level >= kLevels || l.verdict == WorldVerdict::Fold) return false;
         l.verdict = WorldVerdict::Fold;
         l.remembered = remembered;
         std::snprintf(l.code, sizeof l.code, "%s", code ? code : "");

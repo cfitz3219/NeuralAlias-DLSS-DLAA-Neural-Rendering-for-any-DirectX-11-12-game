@@ -193,6 +193,9 @@ struct Settings {
     // method (the Fold) only when it breaks, and then stays there (world/all-or-nothing, world/small-first,
     // core/referee_world_verdict.hpp). 0 = shelved: the levels are shown by the Fold only.
     std::atomic<uint32_t> world_small_offered{1};
+    // TEMPORARY (comparing the two methods by hand; never saved): 0 Automatic, 1 the world drawn small whatever was
+    // judged or remembered, 2 the shaders method (the Fold) only.
+    std::atomic<uint32_t> world_method{0};
     // VARIANT: flow/nvidia-on-block-shaded-levels
     // 1 (default since 2026-12-11): with no camera in use, Quality and Performance in the shaders method are
     // measured on the WHOLE picture, by NVIDIA's engine (its blocks averaged in the engine's encode, only the

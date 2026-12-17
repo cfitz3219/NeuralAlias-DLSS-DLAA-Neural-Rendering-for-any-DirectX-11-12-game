@@ -80,6 +80,12 @@ private:
     struct LodOption { int x100 = 0; Rml::String text; };
     Rml::Vector<LodOption> lod_options_;
     bool lod_open_ = false;
+    // TEMPORARY: the manual choice between the two ways a level is drawn.
+    Rml::Vector<LodOption> method_options_;
+    bool method_offered_ = false, method_open_ = false;
+    int method_ = 0;
+    Rml::String method_text_ = "Automatic", method_word_, method_note_;
+    void SetMethodOpen(bool open);
     void SetLodText();
     void SetLodOpen(bool open);
     bool SyncDebug(Rml::Vector<DebugRow>& rows, const std::vector<DebugItem>& items);

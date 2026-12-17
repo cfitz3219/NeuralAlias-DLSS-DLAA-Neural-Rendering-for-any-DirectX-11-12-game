@@ -236,6 +236,8 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 	opacity: 0; transform: translateY(0.5em); pointer-events: none;
 	transition: opacity transform 0.16s cubic-out;
 }
+#methodbox .pop { width: 11em; } /* TEMPORARY */
+#methodbox .num { min-width: 10em; }
 .lod.open .pop { opacity: 1; transform: translateY(0em); pointer-events: auto; }
 .pop .glass { border-radius: 0.8em; decorator: linear-gradient(180deg, #33423EF6 0%, #141B19FA 100%); }
 .pop .frost { border-radius: 0.8em; }
@@ -371,6 +373,15 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 								</div></div>
 							</div>
 					</div>
+					<div class="rowl" data-if="method_offered"><span>Method<span class="rw2">{{method_word}}</span></span>
+						<div class="lod" id="methodbox" data-class-open="method_open">
+							<div class="val num" data-event-click="toggle_method">{{method_text}}</div>
+							<div class="pop"><div class="shadow"/><div class="frost"/><div class="glass"/><div class="list">
+								<div class="pi" data-for="m : method_options" data-class-on="m.x100 == method" data-event-click="pick_method(m.x100)">{{m.text}}</div>
+							</div></div>
+						</div>
+					</div>
+					<div class="note" data-if="method_offered &amp;&amp; method_note != ''">{{method_note}}</div>
 					<div class="rowl" data-if="!fsr &amp;&amp; dlss_model_offered"><span>DLSS Model</span>
 						<div class="seg small" id="dmseg">
 							<div class="hlglow" id="dmhlglow"/><div class="hl" id="dmhl"/>

@@ -4374,7 +4374,7 @@ WorldDraw DrawWorld(ID3D11DeviceContext* c, Ctx* x, Forward& forward, bool repea
         input_signature = (input_signature ^ use.w[i]) * 1099511628211ull;
         input_signature = (input_signature ^ use.h[i]) * 1099511628211ull;
     }
-    const bool new_inputs = live_now && !private_now &&
+    const bool new_inputs = live_now && !private_now && referee::ChosenWorldMethod() != referee::WorldMethod::Small &&
         (x->world_inputs_new || ((use.n || use.by_position) && !x->world_inputs_seen.count(input_signature)));
     if (new_inputs) x->world_inputs_new = true;
     const bool live = (live_now || private_now) && !new_inputs;
@@ -4620,7 +4620,16 @@ void WorldRouteFrame(uint64_t ended)
     auto& r = g_route;
     auto& st = r.status;
     auto& verdicts = g_world_verdicts;
-    const uint32_t asked = g_world_level.load();
+    // TEMPORARY: the method chosen by hand. A change starts the books afresh, as a change of level does.
+    static auto method = referee::WorldMethod::Automatic;
+    if (const auto chosen = referee::ChosenWorldMethod(); chosen != method) {
+        method = chosen;
+        verdicts.forced = method == referee::WorldMethod::Small;
+        g_route_levels.Forget();
+        r.job_level = 0; r.job_color = r.job_depth = r.job_proof = 0;
+        r.asked_frame = 0;
+    }
+    const uint32_t asked = method == referee::WorldMethod::Fold ? 0 : g_world_level.load();
     const auto outside = WorldHold(g_world_frame_hold.exchange(0, std::memory_order_relaxed));
     if (!asked) {
         if (st.state != State::Off) {
@@ -4734,6 +4743,10 @@ void WorldRouteFrame(uint64_t ended)
         }
         owner->world->corners.Trim(ended);
     }
+    if (verdicts.forced && job) { // TEMPORARY: whatever went small is shown, new readers are not looked at
+        if ((tally.went_small + tally.would) && !tally.outside_holds) clean = true;
+        owner->world_inputs_new = false;
+    }
     // world/all-or-nothing: while the route is live at this level, the first frame that was not all small ends
     // it for the rest of the run (no going back to counting and looking, which flipped the level between the
     // two methods). A frame held as a whole is not such a frame: it showed the Fold and nothing was shrunk.
@@ -4761,8 +4774,7 @@ void WorldRouteFrame(uint64_t ended)
             mix.Describe(detail, sizeof detail);
             std::snprintf(text, sizeof text, "a frame mixed small and full-size drawing: %s", detail);
         }
-        if (code) {
-            referee::FoldWorldLevel(verdicts, false, asked, code, text, remember);
+        if (code && referee::FoldWorldLevel(verdicts, false, asked, code, text, remember)) {
             HoldDecidedWorld(r, asked, ended);
             return;
         }
@@ -4782,6 +4794,11 @@ void WorldRouteFrame(uint64_t ended)
     else ++st.held_frames;
     r.frame_small = r.frame_reference = r.frame_inputs = r.unqualified_small = false;
     r.frame_tag = 0;
+    if (verdicts.forced && r.check.Failed()) { // TEMPORARY
+        na::eventlog::Emit("native11_world_check", "frame=%llu verdict=shown-by-hand inconclusive=%d differs=%.3f moved=%.3f black=%.3f",
+            (unsigned long long)ended, r.check.Inconclusive() ? 1 : 0, r.check.LastFraction(), r.check.LastMotion(), r.check.LastBlack());
+        r.check.Accept();
+    }
     // world/small-first: a picture found wrong ends the level for this run. Only a view that could not be compared
     // (nothing was found wrong) rests and is looked at again.
     if (job && job->level == asked && referee::FoldWrongPicture(verdicts, false, asked, r.check)) {
@@ -6455,7 +6472,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr)
         if (!x.world) continue;
         x.world->proof_current.store(g_screen.KnowsProof(x.world->proof), std::memory_order_relaxed);
         // A level decided Fold for this run lets its small pictures go (world/all-or-nothing).
-        if (!g_world_level.load() || x.world->color != s.color || x.world->depth != s.depth || g_world_verdicts.Folded(x.world->level)) x.world.reset();
+        if (!g_world_level.load() || referee::ChosenWorldMethod() == referee::WorldMethod::Fold || x.world->color != s.color || x.world->depth != s.depth || g_world_verdicts.Folded(x.world->level)) x.world.reset();
     }
     g_sel_depth.store(s.depth, std::memory_order_relaxed);
     const Id permitted_depth = g_depth_permitted.load(std::memory_order_relaxed);

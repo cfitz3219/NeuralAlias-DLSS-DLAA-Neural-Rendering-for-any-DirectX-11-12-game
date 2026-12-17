@@ -93,6 +93,11 @@ struct Snapshot {
     bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
     int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
     std::string reflex_note;     // what times it in this game, or the measured delay
+    // TEMPORARY: compare the two ways a level is drawn. 0 Automatic, 1 World Drawn Small, 2 Fold.
+    bool world_method_offered = false;
+    int world_method = 0;
+    std::string world_word;      // which of the two is on screen now: "Small", "Fold", "Preparing" or empty
+    std::string world_note;      // why the world is not drawn small, while it is not
     std::vector<DebugItem> debug_capture;  // the Debug menu's two cards
     std::vector<DebugItem> debug_diagnose;
     std::string debug_note;     // one line: what the last capture or test is doing
@@ -118,6 +123,7 @@ struct Actions {
     void (*set_nr_paper_white)(int nits) = nullptr;       // called while dragging; commit() when the drag ends
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
     void (*set_reflex)(int mode) = nullptr;       // 0 Off, 1 On, 2 On + Boost
+    void (*set_world_method)(int method) = nullptr; // TEMPORARY: 0 Automatic, 1 World Drawn Small, 2 Fold
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;

@@ -196,6 +196,7 @@ public:
     referee::WorldLevels levels; // what each level learned about waiting, kept while another is asked for
     // What this run decided per level (world/all-or-nothing, world/small-first).
     referee::WorldVerdicts verdicts;
+    referee::WorldMethod method=referee::WorldMethod::Automatic; // TEMPORARY: the method chosen by hand, as last seen
     std::atomic<uint32_t> folded_levels{0}; // a bit per level decided Fold: read by mode() on the recording threads
     bool planned_live=false;  // the coming frame belongs to the live route (drawn small)
     uint64_t presents=0,last_relook=0,relook_due=0; // frames counted here; the frame of the last look started for a new reader while live
@@ -204,9 +205,11 @@ public:
     uint32_t ledger_told=~0u; // what the Referee's ledger was last told (small, looking)
     int mode() const {
         if (!manage_levels) return static_cast<int>(settings::Get().j2_scale_mode.load());
-        auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
+        const auto chosen = referee::ChosenWorldMethod(); // TEMPORARY
+        auto requested = settings::Get().world_small_offered.load(std::memory_order_relaxed) && chosen != referee::WorldMethod::Fold
+            ? settings::Get().j2_fold_mode.load(std::memory_order_relaxed) : 0u;
         // A level decided Fold for this run prepares no reduced scene (world/all-or-nothing).
-        if (requested && requested < 32 && (folded_levels.load(std::memory_order_relaxed) >> requested & 1u)) requested = 0;
+        if (chosen != referee::WorldMethod::Small && requested && requested < 32 && (folded_levels.load(std::memory_order_relaxed) >> requested & 1u)) requested = 0;
         return requested == 2 ? 3 : requested == 3 ? 2 : requested == 1 ? 1 : 0;
     }
     void note(const char* text){std::snprintf(stats.reason,sizeof stats.reason,"%s",text);}
@@ -882,10 +885,18 @@ static void WorldPresent(Automatic& a) {
     using Check=referee::WorldCheck;
     auto& s=a.stats;
     ++a.presents;
-    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()
+    // TEMPORARY: the method chosen by hand. A change starts the books afresh, as a change of level does.
+    if(const auto chosen=referee::ChosenWorldMethod();chosen!=a.method){
+        a.method=chosen;
+        a.verdicts.forced=chosen==referee::WorldMethod::Small;
+        a.levels.Forget();
+        a.level=0;
+        a.unavailable_until=0;
+    }
+    const uint32_t requested=na::j2::Enabled()&&!na::j2::Paused()&&settings::Get().referee_enabled.load()&&settings::Get().world_small_offered.load()&&a.method!=referee::WorldMethod::Fold
         ? settings::Get().j2_fold_mode.load():0;
     s.requested_level=requested;
-    const bool new_reader=a.new_reader;
+    const bool new_reader=a.new_reader&&!a.verdicts.forced;
     a.new_reader=false;
     // What an earlier launch of this game decided about this level; a level decided Fold is not tried again.
     if(requested)referee::RecallWorldVerdict(a.verdicts,true,requested);
@@ -934,8 +945,7 @@ static void WorldPresent(Automatic& a) {
             std::snprintf(text,sizeof text,"a frame mixed small and full-size drawing: the scene work went back to full size after %llu operations had gone small (%s)",
                           (unsigned long long)went,run->abort_why?run->abort_why:"no reason given");
         }
-        if(code){
-            referee::FoldWorldLevel(a.verdicts,true,requested,code,text,remember);
+        if(code&&referee::FoldWorldLevel(a.verdicts,true,requested,code,text,remember)){
             HoldDecidedWorld(a,requested);
             return;
         }
@@ -1002,9 +1012,14 @@ static void WorldPresent(Automatic& a) {
         if(!changed&&previous_small&&!s.delivered_level&&!a.private_next.load(std::memory_order_relaxed)){
             // Held as a whole (a frame that mixed ended the route above). The Referee's verdict stands: looking
             // again would put full-size comparison frames on screen between small ones.
-            a.rehearsal.Frame(false);
+            a.rehearsal.Frame(a.verdicts.forced&&ready);
             why="The redirected frame did not reach a verified DLSS reader.";
         }else a.rehearsal.Frame(ready);
+        if(a.verdicts.forced&&a.check.Failed()){ // TEMPORARY
+            na::eventlog::Emit("dx12_world_check","verdict=shown-by-hand inconclusive=%d differs=%.3f motion=%.3f black=%.3f",
+                a.check.Inconclusive()?1:0,a.check.LastFraction(),a.check.LastMotion(),a.check.LastBlack());
+            a.check.Accept();
+        }
         // world/small-first: a picture found wrong ends the level for this run. Only a view that could not be
         // compared (nothing was found wrong) rests and is looked at again.
         if(referee::FoldWrongPicture(a.verdicts,true,requested,a.check)){
