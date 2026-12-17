@@ -3622,13 +3622,15 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 // centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
 // it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
 // cannot be rewritten in place is counted (new_style_left) and left as it is.
-std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0};
+std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0},
+    g_ps_on_surface_partly{0}; // rewritten with some new-style inputs left as they were
 bool on_surface_shader(const D3D12_SHADER_BYTECODE& ps, std::vector<uint8_t>& out)
 {
     if (!ps.pShaderBytecode || !ps.BytecodeLength || t_host_work ||
         !na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) return false;
     switch (na::dxbc::CentroidInputs(ps.pShaderBytecode, ps.BytecodeLength, &out)) {
     case na::dxbc::Centroid::Changed: return true;
+    case na::dxbc::Centroid::ChangedPartly: g_ps_on_surface_partly.fetch_add(1, std::memory_order_relaxed); return true;
     case na::dxbc::Centroid::Unchanged: g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed); break;
     case na::dxbc::Centroid::NewStyle: g_ps_on_surface_new_style.fetch_add(1, std::memory_order_relaxed); break;
     default: break;
@@ -10516,6 +10518,7 @@ CoarseShadingStats GetCoarseShadingStats()
     s.on_surface_same = g_ps_on_surface_same.load(std::memory_order_relaxed);
     s.on_surface_refused = g_ps_on_surface_refused.load(std::memory_order_relaxed);
     s.on_surface_new_style = g_ps_on_surface_new_style.load(std::memory_order_relaxed);
+    s.on_surface_partly = g_ps_on_surface_partly.load(std::memory_order_relaxed);
     return s;
 }
 void SetSceneViewportJitter(uint64_t frame, float x, float y, float border)

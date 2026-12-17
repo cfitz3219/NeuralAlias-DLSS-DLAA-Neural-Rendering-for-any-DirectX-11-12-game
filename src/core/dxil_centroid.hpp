@@ -307,7 +307,8 @@ inline bool WriteInPlace(uint8_t* p, size_t nbits, const Loc& l, uint64_t old_va
 
 } // namespace detail
 
-enum class Rewrite : uint8_t { Changed, Unchanged, CannotRewrite };
+// ChangedPartly: some inputs were changed, others could not be (their centroid constant is not in the program).
+enum class Rewrite : uint8_t { Changed, ChangedPartly, Unchanged, CannotRewrite };
 
 // Rewrites, inside a whole DXIL container `c` (already copied, `size` bytes), the pixel shader's interpolated
 // inputs to centroid. The container's checksum is left to the caller. `dxil_at`: the DXIL part's header offset,
@@ -339,7 +340,7 @@ inline Rewrite CentroidDxil(uint8_t* c, size_t size, size_t dxil_at, size_t psv_
         const Module::Md& d = m.md[static_cast<size_t>(ref_plus_one - 1)];
         return d.kind == 2 ? &d : nullptr;
     };
-    const auto small = [&](uint64_t ref_plus_one, int64_t& out) { // an 8- or 32-bit integer operand
+    const auto int_of = [&](uint64_t ref_plus_one, int64_t& out) { // an 8- or 32-bit integer operand
         if (!ref_plus_one || ref_plus_one > m.md.size()) return false;
         const Module::Md& d = m.md[static_cast<size_t>(ref_plus_one - 1)];
         if (d.kind != 1 || !IsI8Type(m, d.ty)) return false;
@@ -396,21 +397,22 @@ inline Rewrite CentroidDxil(uint8_t* c, size_t size, size_t dxil_at, size_t psv_
 
     struct Change { Loc loc; uint64_t from, to; size_t index; uint8_t mode; };
     std::vector<Change> changes;
+    size_t left = 0;
     for (size_t i = 0; i < inputs->node.ops.size(); ++i) {
         const Module::Md* e = tuple(inputs->node.ops[i]);
         if (!e || e->node.ops.size() < 6 || e->node.locs.size() < 6) return Rewrite::CannotRewrite;
         int64_t kind = -1, mode = -1;
-        if (!small(e->node.ops[3], kind) || !small(e->node.ops[5], mode)) return Rewrite::CannotRewrite;
+        if (!int_of(e->node.ops[3], kind) || !int_of(e->node.ops[5], mode)) return Rewrite::CannotRewrite;
         if (psv_elems) { // the summary must agree with the program before either is changed
             const uint8_t* pe = c + psv_elems + i * psv_each;
             if ((pe[11] == 0) != (kind == 0) || pe[13] != static_cast<uint8_t>(mode)) return Rewrite::CannotRewrite;
         }
         if (kind != 0 || (mode != 2 && mode != 4)) continue; // a system value, or not plainly interpolated
         const uint64_t to = i8_ref(mode + 1);
-        if (!to) return Rewrite::CannotRewrite; // the program has no such constant: left as it is
+        if (!to) { ++left; continue; } // the program has no such constant: this input is left as it is
         changes.push_back({e->node.locs[5], e->node.ops[5], to, i, static_cast<uint8_t>(mode + 1)});
     }
-    if (changes.empty()) return Rewrite::Unchanged;
+    if (changes.empty()) return left ? Rewrite::CannotRewrite : Rewrite::Unchanged;
     // Every change must fit before any is made: a shader is rewritten whole or not at all.
     std::vector<uint8_t> trial(bc, bc + code_size);
     for (const Change& ch : changes)
@@ -418,7 +420,7 @@ inline Rewrite CentroidDxil(uint8_t* c, size_t size, size_t dxil_at, size_t psv_
     std::memcpy(bc, trial.data(), code_size);
     if (psv_elems)
         for (const Change& ch : changes) c[psv_elems + ch.index * psv_each + 13] = ch.mode;
-    return Rewrite::Changed;
+    return left ? Rewrite::ChangedPartly : Rewrite::Changed;
 }
 
 } // namespace na::dxil

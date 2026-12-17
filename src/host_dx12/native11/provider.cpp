@@ -4053,7 +4053,7 @@ HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* cod
     if (out && code && size && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
         std::vector<uint8_t> on_surface;
         const na::dxbc::Centroid how = na::dxbc::CentroidInputs(code, size, &on_surface);
-        if (how == na::dxbc::Centroid::Changed) {
+        if (how == na::dxbc::Centroid::Changed || how == na::dxbc::Centroid::ChangedPartly) {
             hr = g_create_ps(dev, on_surface.data(), on_surface.size(), linkage, out);
             made = SUCCEEDED(hr);
             (made ? g_ps_on_surface : g_ps_on_surface_refused).fetch_add(1, std::memory_order_relaxed);

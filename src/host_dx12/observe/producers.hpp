@@ -444,7 +444,7 @@ struct CoarseShadingStats {
     // Pipelines whose pixel shader was made to shade a block on the surface (core/dxbc_centroid.hpp):
     // rewritten, nothing to rewrite, rewritten but refused by the driver (the game's own was used), and
     // new-style (DXIL) shaders that could not be rewritten in place (core/dxil_centroid.hpp).
-    uint64_t on_surface = 0, on_surface_same = 0, on_surface_refused = 0, on_surface_new_style = 0;
+    uint64_t on_surface = 0, on_surface_same = 0, on_surface_refused = 0, on_surface_new_style = 0, on_surface_partly = 0;
 };
 CoarseShadingStats GetCoarseShadingStats();
 // VARIANT: referee/sample-locked-dropout

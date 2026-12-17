@@ -29,6 +29,7 @@ inline std::atomic<bool> g_shade_on_surface{true};
 
 enum class Centroid : uint8_t {
     Changed,    // *out holds the rewritten program
+    ChangedPartly, // *out holds it, but some new-style inputs could not be changed (core/dxil_centroid.hpp)
     Unchanged,  // nothing to change (no interpolated inputs, or already centroid / per sample)
     NewStyle,   // a DXIL program that could not be rewritten in place (core/dxil_centroid.hpp says why it can't)
     Unknown,    // not a compiled shader this reader understands
@@ -154,14 +155,16 @@ inline Centroid CentroidInputs(const void* code, size_t size, std::vector<uint8_
     if (!program) {
         if (!new_style) return Centroid::Unknown;
         std::vector<uint8_t> copy(p, p + size);
-        switch (na::dxil::CentroidDxil(copy.data(), size, dxil_at, psv_at)) {
+        const na::dxil::Rewrite rewrite = na::dxil::CentroidDxil(copy.data(), size, dxil_at, psv_at);
+        switch (rewrite) {
         case na::dxil::Rewrite::Unchanged: return Centroid::Unchanged;
         case na::dxil::Rewrite::CannotRewrite: return Centroid::NewStyle;
-        case na::dxil::Rewrite::Changed: break;
+        case na::dxil::Rewrite::Changed: case na::dxil::Rewrite::ChangedPartly: break;
         }
+        const bool partly = rewrite == na::dxil::Rewrite::ChangedPartly;
         if (summed) Checksum(copy.data(), copy.size(), copy.data() + 4);
         if (out) *out = std::move(copy);
-        return Centroid::Changed;
+        return partly ? Centroid::ChangedPartly : Centroid::Changed;
     }
     if (bypass) return Centroid::Unknown; // an old-style program is always summed
     if (words_to_change.empty()) return Centroid::Unchanged;
