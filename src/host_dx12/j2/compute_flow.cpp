@@ -27,6 +27,7 @@
 #include <thread>
 #include <utility>
 #include <atomic>
+#include <memory>
 #include <vector>
 #include <algorithm>
 #include <cstdio>
@@ -605,6 +606,13 @@ struct MayRun {
     MayRun(const MayRun&)=delete;MayRun& operator=(const MayRun&)=delete;
 };
 }
+// A pass's own descriptor heap, kept in the slot. `&heap` would not do: WRL empties a ComPtr whose operator& is
+// taken as a ComPtr*, so the pass would find none and create one on every frame (about 0.35 ms each, most of it waiting).
+ComPtr<ID3D12DescriptorHeap>* pass_heap(ComPtr<ID3D12DescriptorHeap>& heap,const Frame& f,Ticket& t){
+    if(!f.keep_bindings)heap.Reset();
+    if(!heap)++t.bindings_made;
+    return std::addressof(heap);
+}
 Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs& camera,const Frame& f,Tier3& out){
     na::nr::native::Maintain(); // nonblocking retirement collection, before our lock
@@ -758,7 +766,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         {raster.x-prev.raster_jitter[0],raster.y-prev.raster_jitter[1]},{});
     const bool other_engine=f.engine_grid && f.engine_block;
     if(other_engine)++stats.engine_pairs;
-    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,&slot.engine_heap,!other_engine,
+    if(!c->engine.Record(l,im.tex.Get(),prev.tex.Get(),0,pass_heap(slot.engine_heap,f,t),!other_engine,
                           prev.has_scene?prev.scene.Get():nullptr,im.scene.Get())){++stats.unavailable;reason("AMD flow refused image pair; camera motion used");return t;}
     // Only Committed publishes this image. Its existing lease also owns
     // the histogram through every recording which reads the exact pair.
@@ -889,7 +897,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         ep.current=im.tex.Get(); ep.previous=prev.tex.Get(); ep.rechecked=c->engine_whole.Get();
     }
     ep.separate_far_layers = (slot.active & Policy::kFarLayers) != 0;
-    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,&slot.expand_heap);
+    bool ok=c->expand.DispatchDepthAware(l,grid,other_engine?f.engine_block:8,ep,c->raw.Get(),w,h,0,pass_heap(slot.expand_heap,f,t));
     if (engine_cand) {
         // Same asynchronous copy as the first candidate pass, with a spare
         // word for replacements before depth expansion when tracing.
@@ -1057,7 +1065,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     na::motion::gpu::Inputs fitted=camera;fitted.fix=fix;
     move(l,c->residual.Get(),S,U);move(l,c->valid.Get(),S,U);
     // Stabilised images: the raw flow carries no jitter shift, so (jitter_prev - jitter_cur) must be 0.
-    ok=ok && c->derive.DispatchDeriveResidual(l,c->raw.Get(),depth,fitted,camera.jitter_current_px,c->residual.Get(),c->valid.Get(),w,h,0,c->expanded.Get(),&slot.derive_heap);
+    ok=ok && c->derive.DispatchDeriveResidual(l,c->raw.Get(),depth,fitted,camera.jitter_current_px,c->residual.Get(),c->valid.Get(),w,h,0,c->expanded.Get(),pass_heap(slot.derive_heap,f,t));
     order(l);move(l,c->residual.Get(),U,S);move(l,c->valid.Get(),U,S);move(l,c->mask.Get(),S,U);
     move(l,c->counters.Get(),U,D3D12_RESOURCE_STATE_COPY_DEST);l->CopyBufferRegion(c->counters.Get(),0,c->zero.Get(),0,48);move(l,c->counters.Get(),D3D12_RESOURCE_STATE_COPY_DEST,U);
     cb.cost=2;c->srv(work,1,4,c->engine.SceneChange(),DXGI_FORMAT_R32_UINT);

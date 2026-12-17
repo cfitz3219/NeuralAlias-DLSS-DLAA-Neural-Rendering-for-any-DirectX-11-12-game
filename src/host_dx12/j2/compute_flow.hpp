@@ -57,6 +57,9 @@ struct Frame {
     // or the camera reported a cut. Read on the CPU only, when the pair retires.
     na::referee::ShadowCamera camera;
     uint64_t coverage_trial = 0; // draw experiment on this image, zero in ordinary play
+    // Keep each recording slot's descriptor heaps for the next recording that takes the slot. A slot is taken only
+    // once its last recording can no longer run, so nothing in flight reads them. false: made anew every time.
+    bool keep_bindings = false;
 };
 struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;Frame frame;bool pair=false;uint64_t colour_epoch=0;uint32_t colour_convention=0;
     // Frame::total: a scene cut was measured on a pair after Frame::last_reset_frame, read back
@@ -68,6 +71,7 @@ struct Ticket {std::shared_ptr<void> context;uint32_t image=0,previous=0,slot=0;
     // recording has not been submitted.
     uint8_t no_pair=0;
     uint8_t depth_encoding=0; // private raster alpha: 0 unavailable, 1 ordinary, 2 reversed
+    uint8_t bindings_made=0; // descriptor heaps this recording had to create (Frame::keep_bindings)
     na::diag::MotionOrigin origin{};
 };
 // fix: the M3 camera correction buffer of this recording (camera_fit_gpu.hpp), or nullptr. The
