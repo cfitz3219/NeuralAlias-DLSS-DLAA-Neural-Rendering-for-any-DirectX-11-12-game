@@ -33,7 +33,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 source = id.xy * uint2(bx, by) + uint2(px, py);
     float4 c = t_color[source];
     float d = t_depth[source];
-    if (coarse != 0) {
+    [branch] if (coarse == 2) {
+        // 2x2 with proven block-centre colour. Repeated material passes
+        // through exactly. Centre fine coverage inside this same block,
+        // without sampling the next surface outside it. Keep alpha, depth
+        // and motion at the original retained pixel.
+        c.rgb = (c.rgb + t_color[source-uint2(1,0)].rgb +
+                 t_color[source-uint2(0,1)].rgb + t_color[source-uint2(1,1)].rgb) * .25;
+    } else if (coarse != 0) {
         float3 change = 0;
         if (bx == 2 && px == 1 && id.x > 0 && id.x + 1 < w) change += correction(source, uint2(1,0), c, d);
         if (by == 2 && py == 1 && id.y > 0 && id.y + 1 < h) change += correction(source, uint2(0,1), c, d);

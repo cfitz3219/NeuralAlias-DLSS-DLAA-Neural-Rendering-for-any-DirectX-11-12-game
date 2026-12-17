@@ -249,6 +249,10 @@ struct Stats {
     double ms=0;char reason[160]{};
     uint32_t stabilized_format=0; // DXGI_FORMAT of the actual motion-history pictures, not the game's input
 };
+// A decision from already retired whole-picture pairs. Query once when
+// issuing the next raster offset, then carry that choice with the frame.
+bool BlockCentred(CameraLane lane, uint64_t source, uint64_t frame, uint64_t rate_since,
+                  unsigned width, unsigned height);
 Stats GetStats();
 // The result is explicitly a last completed PIXEL sample, with its age; it
 // never substitutes an old percentage for evidence that frames still run.

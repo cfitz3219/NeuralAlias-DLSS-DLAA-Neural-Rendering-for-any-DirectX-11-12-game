@@ -2946,6 +2946,7 @@ struct FoldPass {
     // Frame start (fold_advance): what this frame's scene draws were asked to be.
     na::fold::Mode frame_mode = na::fold::Mode::Off;
     na::fold::Spacing spacing = na::fold::JitterSpacing(na::fold::Mode::Off, na::fold::Mode::Off); // this frame's sample spacing
+    bool centred = false;
     uint32_t rate_set = 0;
     uint64_t rate_frame = 0;
     int mip_extra = 0;
@@ -2988,6 +2989,15 @@ void fold_advance(bool running)
     const na::fold::Mode m = running && !Paused() && !back_to_dlaa && !na::scale::AutomaticWorldOwnsNextFrame() ? g_fold.pass.hand.shown : na::fold::Mode::Off;
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed)));
+    // Use the same origin for viewport and projection jitter, and retain
+    // it until the colour plane is described. No change during level warm-up.
+    const bool centred = m == na::fold::Mode::Performance && g_fold.spacing.block.y == 2 &&
+        g.jitter_on && g_fold.rate_set == na::fold::ShadingRateFor(m) && !na::dlss::UsingFsr316() &&
+        na::j2::compute_flow::BlockCentred(na::j2::compute_flow::CameraLane::Dx12,
+            g.eval_selection_version, g.frame, g_fold.rate_frame, g.rw, g.rh);
+    if (centred != g_fold.centred)
+        na::eventlog::Emit("fold", "api=dx12 performance_centre=%u frame=%llu", unsigned(centred), static_cast<unsigned long long>(g.frame));
+    g_fold.centred = centred;
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
     if (rate != g_fold.rate_set) {
         na::observe::SetSceneCoarseShading(rate);
@@ -3455,8 +3465,8 @@ void vpj_advance()
     // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
     const float ramp = neural_alias::RestartJitterScale(g.since_restart + 1, settings::Get().j2_restart_ramp.load(std::memory_order_relaxed));
     if (ramp < 1.f) ++g.stats.restart_ramped;
-    e = {g.frame, static_cast<float>(js.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x),
-                  static_cast<float>(js.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y), amount};
+    e = {g.frame, static_cast<float>(js.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) + na::fold::RasterOrigin(fold_block.x, fold_pick.x, g_fold.centred),
+                  static_cast<float>(js.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) + na::fold::RasterOrigin(fold_block.y, fold_pick.y, g_fold.centred), amount};
     // Exactly what the draws will carry, so the request and the drawn sample compare equal.
     e.x = std::round(e.x * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
     e.y = std::round(e.y * na::observe::kSceneViewportJitterUnits) / na::observe::kSceneViewportJitterUnits;
@@ -3658,8 +3668,8 @@ bool begin_jitter(uint64_t res, uint64_t off, const std::vector<uint8_t>& in_byt
         if (!windowed) { // a folded scene's sample covers a whole block (core/fold_shading.hpp)
             const auto fold_block = g_fold.spacing.block;
             const auto fold_pick = g_fold.spacing.pick;
-            js.x_pixels = js.x_pixels * fold_block.x + na::fold::KeptPixelCentring(fold_block.x, fold_pick.x);
-            js.y_pixels = js.y_pixels * fold_block.y + na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+            js.x_pixels = js.x_pixels * fold_block.x + na::fold::RasterOrigin(fold_block.x, fold_pick.x, g_fold.centred);
+            js.y_pixels = js.y_pixels * fold_block.y + na::fold::RasterOrigin(fold_block.y, fold_pick.y, g_fold.centred);
         }
         std::array<double, 16> src{};
         for (int i = 0; i < 16; ++i) src[i] = m[i];
@@ -6297,7 +6307,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const bool align_material = step.show != Mode::Off && material_rate == na::fold::ShadingRateFor(step.show);
         if (step.show != Mode::Off) {
             na::dlss::EvalDesc fe{};
-            g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok, align_material);
+            g_fold.pass.Record(l, e, step.show, g.slot, false, &fe, kFoldViewId, preset_setting, sampled_ok, align_material,
+                               g_fold.centred);
             e = fe;
             fold_shown = step.show;
             ++(coarse ? g_fold.coarse_frames : g_fold.fine_frames);

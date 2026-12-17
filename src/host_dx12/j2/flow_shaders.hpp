@@ -1670,7 +1670,20 @@ void still_tile(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint 
 }
 
 groupshared float4 still_sorted[128];
-groupshared uint still_count;
+groupshared uint still_count, block_votes;
+// VARIANT: fold/performance-centre. On the eight whole-picture groups only,
+// check one aligned 2x2 per tile in the original (unquantized) colour plane.
+// A flat patch tells us nothing. Preserve both counts in one word per
+// group (at most 128 votes in each half). Ignore alpha, which may carry data.
+uint block_vote(uint2 tile) {
+    const uint2 p = 2 * ((2*tile+1) * (uint2(w,h)/2-1) / uint2(128,32));
+    const float3 a = t_prev[p].rgb;
+    const bool repeated = all(a == t_prev[p+uint2(1,0)].rgb) &&
+                          all(a == t_prev[p+uint2(0,1)].rgb) &&
+                          all(a == t_prev[p+uint2(1,1)].rgb);
+    const bool edge = any(a != t_prev[p+uint2(2,0)].rgb) || any(a != t_prev[p+uint2(0,2)].rgb);
+    return !repeated ? 65536u : edge ? 65537u : 0u;
+}
 [numthreads(128, 1, 1)]
 void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     // VARIANT: camera/scene-pair-ranking
@@ -1679,7 +1692,7 @@ void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     const bool site = group.x >= 4;
     const uint index = site ? group.x - 4 + 20*group.y : 0;
     const uint2 cell = uint2(index % 8, index / 8);
-    if (lane == 0) still_count = 0;
+    if (lane == 0) { still_count = 0; block_votes = 0; }
     const uint row = cell.y*16/5;
     const uint rows = (cell.y+1)*16/5 - row;
     const uint2 tile = site ? uint2(cell.x*8, row) + uint2(lane%8, lane/8)
@@ -1687,6 +1700,8 @@ void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     const float4 v = site && lane >= 8*rows ? float4(1000,1000,1000,1000) : t_cur.Load(int3(tile,0));
     still_sorted[lane] = v;
     GroupMemoryBarrierWithGroupSync();
+    const bool check_blocks = !site && (frame_reset & 2u) != 0;
+    [branch] if (check_blocks) InterlockedAdd(block_votes, block_vote(tile));
     if (v.x < 1000.0) InterlockedAdd(still_count, 1);
     for (uint size = 2; size <= 128; size *= 2) {
         for (uint step = size / 2; step > 0; step /= 2) {
@@ -1702,6 +1717,7 @@ void still_regions(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         const uint n = max(still_count, 1u);
         const float4 fit = (still_sorted[(n-1)/2]+still_sorted[n/2])*0.5;
         if (!site) {
+            if (check_blocks) u_cnt.Store(40*24 + 4*(group.x + 4*group.y), block_votes);
             u_enc[group.xy] = n >= 28 ? fit : float4(1000,1000,1000,1000);
             return;
         }

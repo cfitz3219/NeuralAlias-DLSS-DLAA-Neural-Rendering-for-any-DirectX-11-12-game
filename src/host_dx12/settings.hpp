@@ -230,6 +230,9 @@ struct Settings {
     static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
     std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
+    // VARIANT: fold/performance-centre. Set diagnostics/performance_centre=0
+    // to restore retained-pixel jitter and the local polynomial correction.
+    std::atomic<bool> performance_centre{true};
     std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often

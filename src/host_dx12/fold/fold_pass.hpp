@@ -49,13 +49,14 @@ public:
     void Tag(const char* tag) { tag_ = tag; }
     // Keeps pixel `pick` of each `blk` block of colour, depth and motion into `planes` (descriptor table `table`).
     // Only a matching coarse rate on this scene can authorize colour realignment.
+    // centred carries the convention chosen before drawing the frame, never a new vote.
     // motion_ready: the motion plane already holds the kept vectors (left as it is).
     void Dispatch(ID3D12GraphicsCommandList* l, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion,
-                  const Planes& planes, Block blk, Block pick, uint32_t table, bool motion_ready, bool coarse = false);
+                  const Planes& planes, Block blk, Block pick, uint32_t table, bool motion_ready, bool coarse = false, bool centred = false);
     // Folds `base`'s colour, depth and motion for mode m and describes the result for DLSS in *out (view
     // view_base + m, preset from `preset`). The planes are left readable; Done hands them back.
     void Record(ID3D12GraphicsCommandList* l, const dlss::EvalDesc& base, Mode m, uint32_t slot, bool warming,
-                dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready = false, bool coarse = false);
+                dlss::EvalDesc* out, uint64_t view_base, uint32_t preset, bool motion_ready = false, bool coarse = false, bool centred = false);
     void Done(ID3D12GraphicsCommandList* l, Mode m);
     Planes& PlanesFor(Mode m) { return planes_[static_cast<uint32_t>(m)]; }
     uint32_t Ring() const { return ring_; }
