@@ -1,6 +1,7 @@
 #include "core/camera_fit_gpu.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -496,10 +497,10 @@ bool CameraFit::Init(ID3D12Device* device)
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "accum", "cs_5_0", cf, 0, &a, &err)) ||
-        FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "solve", "cs_5_0", cf, 0, &s, &err)) ||
-        FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "validate", "cs_5_0", cf, 0, &v, &err)) ||
-        FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "decide", "cs_5_0", cf, 0, &dc, &err)))
+    if (FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "accum", "cs_5_0", cf, 0, &a, &err)) ||
+        FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "solve", "cs_5_0", cf, 0, &s, &err)) ||
+        FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "validate", "cs_5_0", cf, 0, &v, &err)) ||
+        FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "camera_fit.hlsl", nullptr, nullptr, "decide", "cs_5_0", cf, 0, &dc, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = root_.Get();

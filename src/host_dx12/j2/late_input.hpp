@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <wrl/client.h>
 #include <utility>
 
@@ -37,7 +38,7 @@ cbuffer Params : register(b0) { uint width; uint height; uint pitch; uint halfFl
     else {uint4 c=uint4(round(saturate(v)*255.0));packed.Store(at,c.x|(c.y<<8)|(c.z<<16)|(c.w<<24));}
 })";
             Ptr<ID3DBlob> code,error,serialized;
-            if(FAILED(D3DCompile(shader,sizeof(shader)-1,"late_input.hlsl",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error)))return false;
+            if(FAILED(::na::shader_cache::Compile(shader,sizeof(shader)-1,"late_input.hlsl",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&error)))return false;
             D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0};
             D3D12_ROOT_PARAMETER params[3]{};
             params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;params[0].DescriptorTable={1,&range};

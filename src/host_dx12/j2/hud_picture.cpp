@@ -1,6 +1,7 @@
 #include "host_dx12/j2/hud_picture.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -154,7 +155,7 @@ struct Program {
   if(FAILED(D3D12SerializeRootSignature(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&sig,&err))||
      FAILED(d->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&root))))return false;
   const char* entries[]={"verify","prepare","compose"};
-  for(int i=0;i<3;++i){ComPtr<ID3DBlob> code;if(FAILED(D3DCompile(shader,sizeof(shader)-1,"hud_picture",nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err)))return false;
+  for(int i=0;i<3;++i){ComPtr<ID3DBlob> code;if(FAILED(::na::shader_cache::Compile(shader,sizeof(shader)-1,"hud_picture",nullptr,nullptr,entries[i],"cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&err)))return false;
    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=root.Get();pd.CS={code->GetBufferPointer(),code->GetBufferSize()};
    if(FAILED(d->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso[i]))))return false;}
   if(!buffer(d,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,zero))return false;

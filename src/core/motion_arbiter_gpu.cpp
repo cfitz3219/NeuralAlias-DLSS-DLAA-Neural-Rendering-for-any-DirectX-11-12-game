@@ -1,6 +1,7 @@
 #include "core/motion_arbiter_gpu.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <cstring>
 
@@ -502,7 +503,7 @@ bool Arbiter::Init(ID3D12Device* device, uint32_t max_frames_in_flight, Passes p
     auto make_pipeline = [&](const char* entry, const D3D_SHADER_MACRO* defines, ComPtr<ID3D12PipelineState>& pipeline) {
         ComPtr<ID3DBlob> code, errors;
         constexpr UINT compile_flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
-        if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", defines, nullptr,
+        if (FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "motion_arbiter.hlsl", defines, nullptr,
                               entry, "cs_5_0", compile_flags, 0, &code, &errors))) return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = root_.Get();

@@ -1,6 +1,7 @@
 #include "host_dx12/nvof/flow_expand.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 using Microsoft::WRL::ComPtr;
 
@@ -242,7 +243,7 @@ struct Constants { uint32_t grid, out_w, out_h, sky; float depth_clear, depth_to
 bool compile(ID3D12Device* dev, ID3D12RootSignature* root, const char* entry, ComPtr<ID3D12PipelineState>& pso)
 {
     ComPtr<ID3DBlob> code, err;
-    if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "flow_expand.hlsl", nullptr, nullptr, entry, "cs_5_0",
+    if (FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "flow_expand.hlsl", nullptr, nullptr, entry, "cs_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};

@@ -1,5 +1,6 @@
 #include "host_dx12/overlay/looking_glass.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -96,9 +97,9 @@ const Compiled &CompiledShaders()
     static std::once_flag once;
     static Compiled c;
     std::call_once(once, [] {
-        c.ok = SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "vs", "vs_5_0",
+        c.ok = SUCCEEDED(::na::shader_cache::Compile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "vs", "vs_5_0",
                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &c.vs, nullptr)) &&
-               SUCCEEDED(D3DCompile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "ps", "ps_5_0",
+               SUCCEEDED(::na::shader_cache::Compile(shader, sizeof(shader) - 1, "Looking Glass", nullptr, nullptr, "ps", "ps_5_0",
                                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &c.ps, nullptr));
     });
     return c;

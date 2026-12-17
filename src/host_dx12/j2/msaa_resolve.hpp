@@ -2,6 +2,7 @@
 #include "host_dx12/depth_format.hpp"
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <wrl/client.h>
 #include <cstring>
 
@@ -25,7 +26,7 @@ class MsaaResolve {
 
     static bool compile(const char* source, const char* entry, const char* target, Ptr<ID3DBlob>& code) {
         Ptr<ID3DBlob> errors;
-        return SUCCEEDED(D3DCompile(source, std::strlen(source), "J2 MSAA", nullptr, nullptr,
+        return SUCCEEDED(::na::shader_cache::Compile(source, std::strlen(source), "J2 MSAA", nullptr, nullptr,
                                     entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors));
     }
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(UINT index) const {

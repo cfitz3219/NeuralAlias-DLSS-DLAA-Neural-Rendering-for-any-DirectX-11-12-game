@@ -3,6 +3,7 @@
 #include "host_dx12/color/color_space.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -342,7 +343,7 @@ bool HudMove::Init(ID3D12Device* device)
         char mode[2] = {char('0' + encoding), 0};
         const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> code, e;
-        if (FAILED(D3DCompile(src.data(), src.size(), "hud_move", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &e))) {
+        if (FAILED(::na::shader_cache::Compile(src.data(), src.size(), "hud_move", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &e))) {
             if (e) error_.assign(static_cast<const char*>(e->GetBufferPointer()), e->GetBufferSize());
             return false;
         }

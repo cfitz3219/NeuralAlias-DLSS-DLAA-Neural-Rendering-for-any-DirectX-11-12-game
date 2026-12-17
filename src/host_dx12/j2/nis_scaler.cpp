@@ -2,6 +2,7 @@
 #include "host_dx12/j2/nis_scaler.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -73,7 +74,7 @@ bool NisScaler::start_compile()
                 const std::string src = build_source(hdr == 1, c->bw, c->bh, tg);
                 ID3DBlob* code = nullptr;
                 ID3DBlob* cerr = nullptr;
-                const HRESULT hr = D3DCompile(src.data(), src.size(), "j2_nis_scaler.hlsl", nullptr, nullptr, "main", "cs_5_0",
+                const HRESULT hr = ::na::shader_cache::Compile(src.data(), src.size(), "j2_nis_scaler.hlsl", nullptr, nullptr, "main", "cs_5_0",
                                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &cerr);
                 if (FAILED(hr)) {
                     c->error = "NIS scaler compile failed: ";

@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <wrl/client.h>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -493,8 +494,8 @@ bool build_programs()
 {
     if (g.programs) return true;
     ComPtr<ID3DBlob> cs_encode, cs_accept, err;
-    if (FAILED(D3DCompile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "encode", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_encode, &err)) ||
-        FAILED(D3DCompile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "accept", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_accept, &err))) {
+    if (FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "encode", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_encode, &err)) ||
+        FAILED(::na::shader_cache::Compile(kShader, sizeof kShader - 1, "j2_flow", nullptr, nullptr, "accept", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs_accept, &err))) {
         if (err) std::snprintf(g.reason, sizeof g.reason, "j2_flow shader: %.140s", static_cast<const char*>(err->GetBufferPointer()));
         return false;
     }

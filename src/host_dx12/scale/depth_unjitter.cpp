@@ -2,6 +2,7 @@
 #include "core/depth_unjitter.hpp"
 #include "depth_unjitter_shader.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <climits>
 #include <utility>
 #include <cstring>
@@ -27,7 +28,7 @@ bool compile(const char* entry, const char* target, Microsoft::WRL::ComPtr<ID3DB
     // The widening of a full-size scene viewport is part of where the picture landed (PR 162);
     // the term is compiled in and its factor is zero for a scene that was not widened.
     const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {nullptr, nullptr}};
-    return SUCCEEDED(D3DCompile(kSource, std::strlen(kSource), "depth with the jitter taken out", definitions, nullptr,
+    return SUCCEEDED(::na::shader_cache::Compile(kSource, std::strlen(kSource), "depth with the jitter taken out", definitions, nullptr,
         entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &errors));
 }
 }

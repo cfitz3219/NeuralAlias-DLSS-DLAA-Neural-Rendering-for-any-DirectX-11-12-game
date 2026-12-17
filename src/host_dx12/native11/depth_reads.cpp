@@ -2,6 +2,7 @@
 #include "core/depth_unjitter.hpp"
 #include "host_dx12/scale/depth_unjitter_shader.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 #include <cmath>
 
 namespace na::native11 {
@@ -24,7 +25,7 @@ bool Compile(const char* entry, const char* profile, ComPtr<ID3DBlob>& code)
 {
     const D3D_SHADER_MACRO definitions[]{{"NA_RASTER_EXPANSION", "1"}, {"NA_ACTIVE_DEPTH_RECT", "1"}, {nullptr, nullptr}};
     const auto& shader = na::depth::unjitter::kSource;
-    return SUCCEEDED(D3DCompile(shader, sizeof shader - 1, "depth_unjitter", definitions, nullptr,
+    return SUCCEEDED(::na::shader_cache::Compile(shader, sizeof shader - 1, "depth_unjitter", definitions, nullptr,
         entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, nullptr));
 }
 

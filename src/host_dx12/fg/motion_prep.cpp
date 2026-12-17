@@ -1,6 +1,7 @@
 #include "host_dx12/fg/motion_prep.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -66,7 +67,7 @@ bool MotionPrep::init(ID3D12Device* device)
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
         return false;
-    if (FAILED(D3DCompile(kShader, sizeof(kShader) - 1, "fg_motion_prep", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
+    if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "fg_motion_prep", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = root_.Get();

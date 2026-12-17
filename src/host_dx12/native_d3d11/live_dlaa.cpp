@@ -49,6 +49,7 @@
 #include "host_dx12/fold/fold_pass.hpp"
 #include "core/fold_shading.hpp"
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -299,7 +300,7 @@ RWTexture2D<float> outputDepth : register(u0);
 }
 )";
         ComPtr<ID3DBlob> code;
-        if (FAILED(D3DCompile(shader, sizeof shader - 1, "Native depth", nullptr, nullptr,
+        if (FAILED(::na::shader_cache::Compile(shader, sizeof shader - 1, "Native depth", nullptr, nullptr,
                               "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, nullptr)) ||
             FAILED(s.native->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
                                                   nullptr, &s.convert_depth))) return false;

@@ -2,6 +2,7 @@
 #include "host_dx12/observe/producers.hpp"
 #include <algorithm>
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 namespace na::scale {
 namespace {
@@ -63,7 +64,7 @@ bool WorldProbe::Prepare(ID3D12Device* device)
     Ptr<ID3DBlob> layout, shader;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &layout, nullptr)) ||
         FAILED(device->CreateRootSignature(0, layout->GetBufferPointer(), layout->GetBufferSize(), IID_PPV_ARGS(&root_))) ||
-        FAILED(D3DCompile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr)))
+        FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &shader, nullptr)))
         return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
     pd.pRootSignature = root_.Get();

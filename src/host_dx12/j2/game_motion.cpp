@@ -1,6 +1,7 @@
 #include "host_dx12/j2/game_motion.hpp"
 
 #include <d3dcompiler.h>
+#include "core/shader_cache.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -194,7 +195,7 @@ bool Feed::Init(ID3D12Device* device, uint32_t slots)
     const UINT cf = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
     for (int k = 0; k < 2; ++k) {
         ComPtr<ID3DBlob> code;
-        if (FAILED(D3DCompile(kSource, sizeof(kSource) - 1, "game_motion.hlsl", nullptr, nullptr, k ? "convert" : "score", "cs_5_0", cf, 0,
+        if (FAILED(::na::shader_cache::Compile(kSource, sizeof(kSource) - 1, "game_motion.hlsl", nullptr, nullptr, k ? "convert" : "score", "cs_5_0", cf, 0,
                               &code, &err)))
             return false;
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
