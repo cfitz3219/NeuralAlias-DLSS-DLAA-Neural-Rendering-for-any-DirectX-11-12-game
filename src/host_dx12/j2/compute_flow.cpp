@@ -11,6 +11,7 @@
 #include "host_dx12/ffx_flow/ffx_flow_shaders.hpp"
 #include "host_dx12/nvof/flow_expand.hpp"
 #include "host_dx12/nr/native_fg.hpp"
+#include "host_dx12/observe/texture_operation.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/diag/release_trace.hpp"
@@ -73,6 +74,7 @@ constexpr unsigned kCutTile=32; // pixels per group axis in flow_shaders.hpp cut
 constexpr unsigned kFitHead=20,kFitValues=na::motion::screen::kValues; // flow_shaders.hpp FIT_HEAD, FIT_VALUES
 constexpr unsigned kGridBytes=sizeof(na::camera::scene::Grid);
 constexpr unsigned kReadback=272+kGridBytes; // counters 0..47, timestamps 48..63, candidates 64..107, screen fit 112..271
+constexpr unsigned kWithheld=4; // Context::withheld
 constexpr unsigned kFitTile=17; // flow_shaders.hpp FIT_TILE
 static_assert(kFitValues==81,"flow_shaders.hpp FIT_VALUES");
 struct Image {
@@ -104,6 +106,10 @@ struct Slot {
     ComPtr<ID3D12Resource> readback;ComPtr<ID3D12QueryHeap> timestamps;
     ComPtr<ID3D12Resource> color_input,depth_input;
     int hist_written=-1; // temporal history this recording's pair writes (published at Committed)
+    // Read by the graphics card each time this recording runs: 1 it may measure, 0 one of its pictures was given to
+    // a newer recording since, so a repeat must leave every kept picture alone (see MayRun). The slot stays this
+    // recording's until the list is recorded anew, so the word never speaks for two recordings at once.
+    ComPtr<ID3D12Resource> permit;volatile uint64_t* permit_word=nullptr;bool withdrawn=false;
 };
 struct Context {
     na::referee::CoverageFitHistory coverage_history[2];
@@ -151,6 +157,8 @@ struct Context {
     std::vector<std::unique_ptr<Image>> images;std::vector<std::unique_ptr<Slot>> leases;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu(unsigned slot,unsigned table,unsigned i){auto a=leases[slot]->heap->GetCPUDescriptorHandleForHeapStart();a.ptr+=SIZE_T(table*kTable+i)*stride;return a;}
     D3D12_GPU_DESCRIPTOR_HANDLE gpu(unsigned slot,unsigned table){auto a=leases[slot]->heap->GetGPUDescriptorHandleForHeapStart();a.ptr+=UINT64(table*kTable)*stride;return a;}
+    ComPtr<ID3D12DescriptorHeap> withheld_views; // the four answers of a pair, for the clears of MayRun
+    ID3D12Resource* withheld(unsigned i){ID3D12Resource* r[kWithheld]{residual.Get(),valid.Get(),mask.Get(),total.Get()};return r[i];}
     bool tex(DXGI_FORMAT f,ComPtr<ID3D12Resource>& r){return tex(f,r,w,h,S);}
     bool tex(DXGI_FORMAT f,ComPtr<ID3D12Resource>& r,unsigned width,unsigned height,D3D12_RESOURCE_STATES state){
         D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -392,13 +400,26 @@ void record_neighbour(Context& c,ID3D12GraphicsCommandList* l,unsigned work,cons
 // recording its list anew (Retired). A game that keeps many lists and comes back to each only after a long
 // round held a picture per list all that time (the tester's DX12 run: 14 pictures of 40 MB where the pair being
 // measured needs two). So a recording the graphics card has finished, handed over exactly once, gives its
-// pictures back at once. A game that hands the same recording over AGAIN is seen at its second hand-over
-// (RecordingLease::Submissions); from then on, for the rest of the run, pictures wait for the strict proof as
-// before, and the pair in progress is started again, so a picture written twice is never measured.
+// pictures back at once, and loses its permit in the same step: should the game run that same list again, the
+// graphics card skips its measurement, so it can neither overwrite nor compare pictures that belong to others by
+// then. A second hand-over is seen at the next recording (RecordingLease::Submissions); from then on, for the rest
+// of the run, pictures wait for the strict proof as before.
 std::atomic<bool> g_lists_run_again{false};
-bool free(Image& i){
-    const bool early=!g_lists_run_again.load(std::memory_order_relaxed);
-    i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[early](const Lease& l){return l.Retired() || (early && l.Submissions()==1 && l.Completed());}),i.uses.end());
+bool give_up(Context& c,const Lease& l){
+    if(g_lists_run_again.load(std::memory_order_relaxed) || l.Submissions()!=1 || !l.Completed())return false;
+    for(auto& s:c.leases){
+        if(!s->lease.SameRecording(l))continue;
+        if(!s->permit_word)return false;
+        if(s->withdrawn)return true;
+        *s->permit_word=0;std::atomic_thread_fence(std::memory_order_seq_cst);
+        // Handed over again in between: that run may have read either value, so its pictures stay its own.
+        if(l.Submissions()!=1 || !l.Completed()){*s->permit_word=1;return false;}
+        return s->withdrawn=true;
+    }
+    return false;
+}
+bool free(Context& c,Image& i){
+    i.uses.erase(std::remove_if(i.uses.begin(),i.uses.end(),[&c](const Lease& l){return l.Retired() || give_up(c,l);}),i.uses.end());
     return i.uses.empty();}
 constexpr ULONGLONG kTrimAfterMs=5000; // a kept picture nobody needed for this long is given back
 void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto& s=*c.leases[index];if((!s.pair && !s.probe) || !s.lease.Retired())continue;
@@ -530,7 +551,7 @@ void collect(Context& c){for(size_t index=0;index<c.leases.size();++index){auto&
 bool prepare_slot(Context& c,unsigned index){
     auto& slot=*c.leases[index];
     if(slot.heap)return true;
-    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kTables*kTable,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kTables*kTable+kWithheld,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
     if(FAILED(c.device->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&slot.heap))) ||
        !c.buffer(kReadback,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,slot.readback)){slot.heap.Reset();return false;}
     D3D12_QUERY_HEAP_DESC qd{};qd.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;qd.Count=2;
@@ -539,8 +560,49 @@ bool prepare_slot(Context& c,unsigned index){
     // Each pass overwrites its own live bindings before dispatch. The only
     // optional live binding is measure's model SRV, which is set even if null.
     for(unsigned table=0;table<kTables;++table)c.defaults(index,table);
+    // The permit. Without it this recording's pictures wait for the strict proof (give_up).
+    if(!c.withheld_views){
+        D3D12_DESCRIPTOR_HEAP_DESC wd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,kWithheld,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+        if(FAILED(c.device->CreateDescriptorHeap(&wd,IID_PPV_ARGS(&c.withheld_views))))return true;
+    }
+    for(unsigned i=0;i<kWithheld;++i){
+        auto* r=c.withheld(i);D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Format=r->GetDesc().Format;d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+        auto a=c.withheld_views->GetCPUDescriptorHandleForHeapStart();a.ptr+=SIZE_T(i)*c.stride;
+        c.device->CreateUnorderedAccessView(r,nullptr,&d,a);c.device->CreateUnorderedAccessView(r,nullptr,&d,c.cpu(index,kTables,i));
+    }
+    void* word=nullptr;const D3D12_RANGE none{};
+    if(c.buffer(8,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,slot.permit) && SUCCEEDED(slot.permit->Map(0,&none,&word)))
+        slot.permit_word=static_cast<volatile uint64_t*>(word);
     return true;
 }
+// The span of a recording that touches kept pictures: it runs only while the recording holds its permit. A repeat
+// without one leaves this pair's answers empty (nothing measured: the camera's motion is used) instead of the
+// answers of whichever frame ran last. The game's own predication is put back as it was.
+struct MayRun {
+    Context& c;Slot& slot;unsigned index;ID3D12GraphicsCommandList* l;bool answers=false;
+    ID3D12Resource* buffer=nullptr;UINT64 offset=0;D3D12_PREDICATION_OP op=D3D12_PREDICATION_OP_EQUAL_ZERO;
+    MayRun(Context& context,unsigned i,ID3D12GraphicsCommandList* list):c(context),slot(*context.leases[i]),index(i),l(list){
+        if(!slot.permit_word)return;
+        if(!na::observe::ListPredication(l,&buffer,&offset,&op))buffer=nullptr;
+        l->SetPredication(slot.permit.Get(),0,D3D12_PREDICATION_OP_EQUAL_ZERO);
+    }
+    ~MayRun(){
+        if(!slot.permit_word)return;
+        if(answers){
+            l->SetPredication(slot.permit.Get(),0,D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            ID3D12DescriptorHeap* heaps[]{slot.heap.Get()};l->SetDescriptorHeaps(1,heaps);
+            D3D12_RESOURCE_BARRIER b[kWithheld];const float zero[4]{};
+            for(unsigned i=0;i<kWithheld;++i)b[i]=tr(c.withheld(i),S,U);
+            l->ResourceBarrier(kWithheld,b);
+            for(unsigned i=0;i<kWithheld;++i){
+                auto g=c.gpu(index,kTables);g.ptr+=UINT64(i)*c.stride;auto a=c.withheld_views->GetCPUDescriptorHandleForHeapStart();a.ptr+=SIZE_T(i)*c.stride;
+                l->ClearUnorderedAccessViewFloat(g,a,c.withheld(i),zero,0,nullptr);b[i]=tr(c.withheld(i),U,S);}
+            l->ResourceBarrier(kWithheld,b);
+        }
+        l->SetPredication(buffer,offset,op);
+    }
+    MayRun(const MayRun&)=delete;MayRun& operator=(const MayRun&)=delete;
+};
 }
 Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resource* color,ID3D12Resource* depth,
               const na::motion::gpu::Inputs& camera,const Frame& f,Tier3& out){
@@ -587,7 +649,7 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     for(const auto& s:c->leases)if(!s->lease.Retired() && s->lease.SameRecording(lease)){
         ++stats.busy;reason("AMD flow already belongs to this executable recording; camera motion used");return {};}
     if(!g_lists_run_again.load(std::memory_order_relaxed))for(const auto& s:c->leases)if(s->lease && !s->lease.Retired() && s->lease.Submissions()>1){
-        // The game ran a recording a second time: a picture given back early may have been written twice.
+        // The game ran a recording a second time. Its permit kept it off the pictures given back early; a run that still held one wrote the same picture again.
         g_lists_run_again.store(true,std::memory_order_relaxed);c->last=-1;++stats.lists_run_again;
         na::eventlog::Emit("motion_pictures","the game handed the same recorded list to the graphics card %u times: kept pictures now wait until each list is recorded anew (as before), and the pair in progress starts again",s->lease.Submissions());
         break;}
@@ -595,12 +657,12 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
     unsigned work=0;while(work<c->leases.size() && in_use(*c->leases[work]))++work;
     if(work==c->leases.size())c->leases.push_back(std::make_unique<Slot>());
     auto& slot=*c->leases[work];if(!prepare_slot(*c,work)){++stats.unavailable;reason("AMD recording descriptor allocation failed; camera motion used");return {};}
-    {uint32_t busy=1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)==c->last || !free(*c->images[j]))++busy; // +1: the one this recording takes
+    {uint32_t busy=1;for(unsigned j=0;j<c->images.size();++j)if(static_cast<int>(j)==c->last || !free(*c,*c->images[j]))++busy; // +1: the one this recording takes
      if(busy>stats.images_busy_peak)stats.images_busy_peak=busy;}
     // A free picture that still has its textures first; then a place whose textures were given back; then a new place.
     int image=-1,empty=-1;unsigned spare=0,held=0;int spare_at=-1;
     for(unsigned j=0;j<c->images.size();++j){auto& i=*c->images[j];if(i.tex)++held;
-        if(static_cast<int>(j)==c->last || !free(i))continue;
+        if(static_cast<int>(j)==c->last || !free(*c,i))continue;
         if(!i.tex){if(empty<0)empty=static_cast<int>(j);}
         else if(image<0)image=static_cast<int>(j);
         else{++spare;spare_at=static_cast<int>(j);}}
@@ -668,6 +730,8 @@ Ticket Record(ID3D12GraphicsCommandList* l,ID3D12CommandQueue* queue,ID3D12Resou
         cb.cost |= 0x20000u;
         if (t.depth_encoding == 2) cb.cost |= 0x40000u;
     }
+    slot.withdrawn=false;if(slot.permit_word)*slot.permit_word=1; // the slot's last recording can no longer run
+    MayRun may_run(*c,work,l);may_run.answers=pair;
     if(slot.timestamps)l->EndQuery(slot.timestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
     move(l,im.tex.Get(),S,U);move(l,im.raw_color.Get(),S,U);
     c->srv(work,0,0,color,d.Format);c->uav(work,0,kUav+0,im.tex.Get(),c->image_format);
