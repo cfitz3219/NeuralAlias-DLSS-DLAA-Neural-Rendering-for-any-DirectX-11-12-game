@@ -54,6 +54,7 @@
 #include "host_dx12/native11/split_camera.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
+#include "host_dx12/native11/gpu_frame_split.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -1789,12 +1790,97 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
         referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
 }
 
+// ---- Where one whole frame's graphics time goes (native11/gpu_frame_split.hpp; log only) ----------------
+struct FrameSplit {
+    gpu_split::Split split;
+    std::atomic<bool> on{true};
+    bool handed = false;               // this frame's scene has been handed over
+    uint64_t next_tick = 0, frame = 0; // Present only, under g_mu
+    uint32_t level = 0, seen_level = ~0u, runs = 0, width = 0, height = 0;
+    ID3D11Device* device = nullptr;    // identity only: queries belong to it
+} g_split;
+constexpr uint32_t kSplitRuns = 120;       // frames timed in one run of the game
+constexpr uint64_t kSplitFirstMs = 8000;   // after the scene is first known, and after the level changes
+constexpr uint64_t kSplitApartMs = 30000;
+
+gpu_split::Part SplitPartOf(const Ctx* x)
+{
+    using gpu_split::Part;
+    if (g_split.handed) return Part::AfterDraws;
+    const Id depth = g_sel_depth.load(std::memory_order_relaxed), second = g_sel_depth2.load(std::memory_order_relaxed);
+    const bool scene_depth = x->depth && (x->depth == depth || (second && x->depth == second));
+    if (!x->rt0) return scene_depth ? Part::SceneDepth : Part::Shadow;
+    if (x->depth && !scene_depth) return Part::Shadow;
+    if (x->coarse_rate || (!g_coarse.load(std::memory_order_relaxed) && x->vpj_want)) return Part::Scene;
+    if (!x->depth_test && x->draw_vertices && x->draw_vertices <= kFullScreenPassVertices) return Part::Screen;
+    if (x->rt_count > 1) return Part::SeveralTargets;
+    if (x->rt0 != g_sel_color.load(std::memory_order_relaxed)) return Part::OtherTarget;
+    return x->depth_test ? Part::OtherScene : Part::NoDepthTest;
+}
+void SplitMark(ID3D11DeviceContext* c, gpu_split::Part part)
+{
+    Inside in;
+    g_split.split.Mark(c, part);
+}
+void SplitCompute(ID3D11DeviceContext* c)
+{
+    if (!g_split.split.Active() || t_inside) return;
+    if (const Ctx* x = Get(c); x && !x->deferred) SplitMark(c, g_split.handed ? gpu_split::Part::AfterCompute : gpu_split::Part::Compute);
+}
+// At the game's Present, before anything of ours: the timed frame ends, or an earlier one is read.
+void SplitPresent(ID3D11Device* device)
+{
+    auto& s = g_split;
+    if (s.device != device) { s.split.Forget(); s.device = device; }
+    if (s.split.Idle()) return;
+    Inside in;
+    ComPtr<ID3D11DeviceContext> c;
+    device->GetImmediateContext(&c);
+    if (s.split.Active()) { s.split.End(c.Get()); return; }
+    gpu_split::Split::Result r;
+    if (!s.split.Poll(c.Get(), r)) return;
+    if (r.failed) {
+        na::eventlog::Emit("native11_gpu_frame_split", "frame=%llu not measured why=\"%s\"", static_cast<unsigned long long>(s.frame), r.failed);
+        return;
+    }
+    na::eventlog::Emit("native11_gpu_frame_split",
+        "frame=%llu block_rate=%u scene=%ux%u whole_ms=%.3f frame_apart_ms=%.3f marks=%u %s "
+        "why=\"the parts add up to the card's whole frame; scene_in_blocks is what the level makes cheaper (at DLAA: what it would), "
+        "other_target, no_depth_test, several_targets and other_scene are scene work still shaded per pixel, by reason; many corners and few pixels "
+        "means geometry, which no level changes; a part also holds the copies, clears and idle moments that follow it\"",
+        static_cast<unsigned long long>(s.frame), s.level, s.width, s.height, r.whole_ms, r.apart_ms, r.marks, gpu_split::Describe(r).c_str());
+}
+// At the end of the same Present: maybe time the next frame.
+void SplitFrame(ID3D11Device* device, bool scene_known)
+{
+    auto& s = g_split;
+    s.handed = false;
+    if (!s.on.load(std::memory_order_relaxed) || !scene_known || s.runs >= kSplitRuns || !s.split.Idle()) return;
+    const uint64_t now = GetTickCount64();
+    const uint32_t level = g_coarse.load(std::memory_order_relaxed);
+    if (level != s.seen_level) { s.seen_level = level; s.next_tick = now + kSplitFirstMs; return; }
+    if (now < s.next_tick) return;
+    s.next_tick = now + kSplitApartMs;
+    ++s.runs;
+    s.frame = g_frame;
+    s.level = level;
+    s.width = g_sel_depth_w.load(std::memory_order_relaxed);
+    s.height = g_sel_depth_h.load(std::memory_order_relaxed);
+    Inside in;
+    ComPtr<ID3D11DeviceContext> c;
+    device->GetImmediateContext(&c);
+    if (!s.split.Begin(device, c.Get()))
+        na::eventlog::Emit("native11_gpu_frame_split", "frame=%llu not measured why=\"the graphics card gave no timestamp queries\"", static_cast<unsigned long long>(s.frame));
+}
+
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
     diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
+    if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
+    g_split.handed = true;
     if (!g_cb) return SetReason("No consumer is attached.");
     if (g_model.Current().screen_region && !verified_reader)
         return SetReason("Waiting for the active scene rectangle to reach the screen.");
@@ -5144,6 +5230,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
         VpjBeforeDraw(c, state);
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
+    if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     const int census = CensusBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
@@ -5450,12 +5537,14 @@ void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_
 {
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
+    SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
+    SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
 }
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
@@ -6075,6 +6164,8 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     }
     // Drivers without native command lists replay the list through the immediate context's own
     // (hooked) functions: those calls are already in the model from the recording.
+    if (g_split.split.Active() && x && !x->deferred && list && !t_inside)
+        SplitMark(c, g_split.handed ? gpu_split::Part::AfterDraws : gpu_split::Part::Lists);
     {
         Inside in;
         O(c, x).execute(c, list, restore);
@@ -6186,6 +6277,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
         ObserveBackbuffer(swap);
     }
+    SplitPresent(game);
     for (auto& entry : g_ctx) {
         auto& context = *entry.second;
         if (!context.game || context.gen != g_device_gen.load() || context.deferred) continue;
@@ -6614,6 +6706,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_vpj_sample.store(sample, std::memory_order_release);
     PainterFrame(sample != 0);
     CensusFrame(sample != 0);
+    SplitFrame(game, s.valid());
     g_jitter_requested = false;
     const bool coarse = g_coarse.load(std::memory_order_relaxed) != 0;
     g_coarse_open.store(coarse, std::memory_order_relaxed); // the next frame's scene may be shaded in blocks
@@ -7093,6 +7186,8 @@ void SetJitterRoute(JitterRoute route)
         if (was_viewport) RetireDepthPermit("viewport jitter ended; the game's own depth is in force", 0, true);
     }
 }
+
+void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 
 void SetQuickDrawRecords(bool enabled)
 {
