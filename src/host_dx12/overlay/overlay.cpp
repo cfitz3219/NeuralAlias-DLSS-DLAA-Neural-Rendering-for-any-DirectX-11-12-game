@@ -958,7 +958,8 @@ void write_fglive_line()
             "steady{setting=%s ready=%u corrected=%llu off_frames=%llu share_pct=%.2f ms=%.3f/%.3f dropped{gap=%llu reset=%llu no_motion=%llu relearn=%llu resize=%llu refused=%llu} why=\"%s\"} "
             "hud_move{variant=%s ready=%u frames=%llu pictures=%llu tiles{moving=%llu fixed=%llu} pixels{moving=%llu fixed=%llu} shift_px=%.2f "
             "pasted_t2{pair=%llu reset=%llu motion=%llu off=%llu size=%llu}} "
-            "display{reported_hz=%.0f max_hz=%.0f dynamic=\"%s\" skipped_above_max=%llu} capture=\"%s\"\r\n",
+            "display{reported_hz=%.0f max_hz=%.0f dynamic=\"%s\" skipped_above_max=%llu} capture=\"%s\" "
+            "real_slot{on=%u kept=%llu eased_out=%llu why=\"a frame without generated pictures keeps its real picture's slot\"}\r\n",
             fg.enabled, fg_choice, can ? 1u : 0u, fg.active, pr.base_fps, pr.shown_fps,
             static_cast<unsigned long long>(pr.generated_shown), static_cast<unsigned long long>(fg.real_frames),
             static_cast<unsigned long long>(lv.frames_inline), static_cast<unsigned long long>(lv.frames_worker),
@@ -986,7 +987,9 @@ void write_fglive_line()
             static_cast<unsigned long long>(lv.move_fb_pair), static_cast<unsigned long long>(lv.move_fb_reset),
             static_cast<unsigned long long>(lv.move_fb_motion), static_cast<unsigned long long>(lv.move_fb_off),
             static_cast<unsigned long long>(lv.move_fb_size),
-            lv.display_reported_hz, lv.display_max_hz, lv.display_dynamic, static_cast<unsigned long long>(lv.skipped_display), lv.capture);
+            lv.display_reported_hz, lv.display_max_hz, lv.display_dynamic, static_cast<unsigned long long>(lv.skipped_display), lv.capture,
+            na::settings::Get().fg_real_slot.load(std::memory_order_relaxed) ? 1u : 0u,
+            static_cast<unsigned long long>(lv.real_slot_kept), static_cast<unsigned long long>(lv.real_slot_ended));
         if (fn > 0) append_status_text(fl, (std::min)(fn, int(sizeof fl) - 1));
         static char last_why[160] = {};
         if (std::strcmp(last_why, why)) { // the log says WHY when it cannot run, once per change
