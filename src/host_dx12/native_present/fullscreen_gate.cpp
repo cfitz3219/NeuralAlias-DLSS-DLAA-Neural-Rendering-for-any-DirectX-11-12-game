@@ -231,7 +231,7 @@ void NoteTarget(uint32_t w, uint32_t h) {
     ++g_targets_other;
 }
 void NoteBuffers(uint32_t w, uint32_t h, const char* how) {
-    if (!g_active.load() || !w || !h) return;
+    if (!g_active.load() || w < 256 || h < 256) return; // NeuralAlias's own small helper chains (DX11 proxy: 64x64)
     {
         std::lock_guard<std::mutex> lock(g_m);
         g_buf_w = w; g_buf_h = h; g_buf_tick = now(); ++g_buf_changes;

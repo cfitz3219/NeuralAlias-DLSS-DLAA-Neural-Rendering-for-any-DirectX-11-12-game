@@ -313,6 +313,19 @@ void gate_note_buffers(IDXGISwapChain* sc, const char* how)
     { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&real))) return; }
     na::native_present::gate::NoteBuffers(real.BufferDesc.Width, real.BufferDesc.Height, how);
 }
+// Gate test: a game's "resize to my window" (0 x 0) gets the window size the game is told, not the real one
+// Windows would fill in. Render-small does its own translation in the presenter.
+void gate_resize_dims(IDXGISwapChain* sc, UINT& w, UINT& h, const void* caller)
+{
+    if ((w && h) || !sc || na::j2::RenderSmall() || !na::native_present::gate::Active() || !na::native_present::GameCaller(caller)) return;
+    DXGI_SWAP_CHAIN_DESC d{};
+    { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&d))) return; }
+    const auto st = na::native_present::GetSizeState();
+    if (!st.enabled || st.hwnd != d.OutputWindow) return;
+    const auto a = na::native_present::AdvertisedSize();
+    if (!w) w = a.w;
+    if (!h) h = a.h;
+}
 // After creation: attach the size spoof to this window with the presenter's rounding.
 void small_attach(HWND w, IDXGISwapChain* sc)
 {
@@ -928,6 +941,18 @@ int menu_fault(EXCEPTION_POINTERS* exception) {
 }
 ULONGLONG g_status_last_tick = 0;
 void append_status_text(const char* text, int n); // below
+// Fullscreen gate test: its status lines (both API routes).
+void write_gate_lines()
+{
+    if (!na::native_present::gate::Active()) return;
+    char gate_text[512] = {}, size_text[512] = {}, screen_text[512] = {}, probe_text[1200] = {}, gate_line[2900];
+    na::native_present::gate::FormatStatus(gate_text, sizeof gate_text);
+    na::native_present::FormatSizeStatus(size_text, sizeof size_text);
+    na::native_present::FormatScreenStatus(screen_text, sizeof screen_text);
+    na::native_present::FormatSizeProbe(probe_text, sizeof probe_text);
+    const int gate_n = snprintf(gate_line, sizeof gate_line, "%s\r\n%s\r\n%s\r\n%s\r\n", gate_text, size_text, screen_text, probe_text);
+    if (gate_n > 0) append_status_text(gate_line, (std::min)(gate_n, int(sizeof gate_line - 1)));
+}
 void flush_events()
 {
     std::vector<std::string> events = na::eventlog::Drain();
@@ -1078,6 +1103,7 @@ void write_status_line()
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
         write_vram_line();
+        write_gate_lines();
         return;
     }
     {
@@ -5065,6 +5091,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_resize(sc, count, w, h, fmt, flags);
@@ -5114,6 +5141,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12)
