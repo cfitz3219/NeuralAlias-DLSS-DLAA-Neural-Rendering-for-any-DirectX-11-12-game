@@ -2999,6 +2999,9 @@ void fold_advance(bool running)
     g_fold.frame_mode = m;
     g_fold.spacing = na::fold::JitterSpacing(m, na::fold::ModeFrom(na::settings::Get().j2_fold_mode.load(std::memory_order_relaxed)));
     const uint32_t rate = g_fold.vrs_ok ? na::fold::ShadingRateFor(m) : 0u;
+    // VARIANT: fold/screen-passes-in-blocks: the full-screen passes before the hand-over, proved pass by pass.
+    na::observe::SetScreenPassBlocks(na::settings::Get().block_screen_passes.load(std::memory_order_relaxed));
+    na::observe::BlockPassFrame();
     if (rate != g_fold.rate_set) {
         na::observe::SetSceneCoarseShading(rate);
         g_fold.rate_set = rate;

@@ -358,6 +358,7 @@ void Load()
         uint32_t(checks[0]-L'0') : Settings::kMotionChecks);
     g_settings.motion_repeat.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"motion_repeat", 1, g_ini_defaults) != 0);
     g_settings.motion_trace.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"diagnostics", L"motion_trace", 0, g_ini_defaults) == 1);
+    g_settings.block_screen_passes.store(!g_ini_defaults[0] || GetPrivateProfileIntW(L"diagnostics", L"block_screen_passes", 1, g_ini_defaults) != 0);
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
     load_from(g_ini_user, true); // user choices win when present

@@ -1,6 +1,7 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
+#include "core/referee_block_pass.hpp"
 #include "core/replay_budget.hpp"
 #include "core/replay_movers.hpp"
 #include "core/anisotropic_auto.hpp"
@@ -289,6 +290,7 @@ struct ListState {
     }
     bool vpj_applied = false;
     uint32_t coarse_rate = 0; // the shading rate we set on this recording (0: the default, nothing to hand back)
+    bool bp_handed_over = false; // this recording has reached the hand-over (FinishSceneRaster) since its Reset
     uint64_t vpj_value = 0, vpj_scene = 0, vpj_depth = 0;
     float vpj_scene_border = 0.f; // the pinned scene draws' raster shape: the border their viewport was widened by (0: none)
     bool vpj_scene_mixed = false; // not one shape
@@ -5880,6 +5882,7 @@ void vpj_viewports_replaced(GL* l, bool reset)
     auto* ls = list_state_locked(l, &id);
     if (!ls) return;
     std::lock_guard<std::mutex> bl(ls->bind_m);
+    if (reset) ls->bp_handed_over = false;
     if (coarse) ls->coarse_rate = 0; // Reset puts the shading rate back to one per pixel
     if (!vpj) return;
     ls->vpj_applied = false;
@@ -5911,6 +5914,321 @@ void coarse_apply(GL* l, uint32_t rate)
     l5->Release();
     (rate ? g_coarse_sets : g_coarse_restores).fetch_add(1, std::memory_order_relaxed);
 }
+// ---- Full-screen passes shaded in blocks (core/referee_block_pass.hpp; DX11: native11/provider.cpp) ----------
+// VARIANT: fold/screen-passes-in-blocks
+// While the Fold is on, a full-screen pass recorded after this recording's scene draws and before its hand-over
+// (one target of the scene's size, no depth view, no unordered-access writes visible to the pixel shader) is
+// shaded in the scene's blocks once the Referee has proved it: a trial frame draws it per pixel and in blocks in
+// the game's own list, copies both results to readable memory, and compares the pixels DLSS keeps. A pass that
+// disagrees, or saves no time, stays as the game drew it. Read once a frame from BlockPassFrame.
+namespace bp = na::referee::block_pass;
+std::atomic<bool> g_bp_on{true};
+struct BlockPlan {
+    GL* list = nullptr;
+    bp::Act act = bp::Act::PerPixel;
+    uint64_t sig = 0;
+    uint32_t rate = 0, w = 0, h = 0, fmt = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> rt;
+    D3D12_VIEWPORT vp{};
+    D3D12_RECT scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT scissor_count = 0;
+};
+thread_local BlockPlan t_bp;
+struct BlockPasses12 {
+    std::mutex m; // everything below
+    bp::Ledger ledger;
+    uint64_t frame = 0;
+    struct Set {
+        Microsoft::WRL::ComPtr<ID3D12Resource> pre, per_pixel, blocks, stamps, mark;
+        Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        uint64_t bytes = 0;
+        uint32_t w = 0, h = 0, fmt = 0;
+    } set;
+    struct Trial { bool active = false, recorded = false; uint64_t sig = 0, id = 0, frame = 0; na::fold::Block block{}; } trial;
+    uint64_t next_id = 1, last_done = 0, freq = 0;
+    uint64_t drawn_blocks = 0, drawn_per_pixel = 0, refused = 0, trials = 0, lost = 0;
+    uint64_t left[size_t(bp::Left::Count)] = {};
+    uint64_t logged = 0;
+    bool changed = false;
+};
+BlockPasses12& g_bp12 = *new BlockPasses12();
+
+// The facts of a texture as it was created.
+bool bp12_texture_locked(na_object_id id, uint32_t* w, uint32_t* h, uint32_t* fmt, uint32_t* samples, uint32_t* flags)
+{
+    const auto key = g_res_keys.find(id);
+    if (key == g_res_keys.end()) return false;
+    const auto o = g_objs.find(key->second);
+    if (o == g_objs.end() || o->second.created.size() < sizeof(na_ev_resource_created)) return false;
+    const auto* e = reinterpret_cast<const na_ev_resource_created*>(o->second.created.data());
+    if (e->hdr.kind != NA_EV_RESOURCE_CREATED || e->dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
+    *w = static_cast<uint32_t>(e->width); *h = e->height; *fmt = e->format; *samples = e->sample_count; *flags = static_cast<uint32_t>(e->resource_flags);
+    return true;
+}
+// The resource itself (alive: the recording binds it now).
+Microsoft::WRL::ComPtr<ID3D12Resource> bp12_resource_locked(na_object_id id)
+{
+    Microsoft::WRL::ComPtr<ID3D12Resource> r;
+    const auto key = g_res_keys.find(id);
+    if (key == g_res_keys.end() || !key->second) return r;
+    static_cast<IUnknown*>(const_cast<void*>(key->second))->QueryInterface(IID_PPV_ARGS(&r));
+    return r;
+}
+// The graphics root signature gives the pixel shader an unordered-access view (written views are not known on
+// this route, so any is counted). An unknown signature counts as one.
+bool bp12_uav_visible_locked(ListState& ls)
+{
+    const Obj* sig = root_sig_obj_locked(ls, 0);
+    if (!sig) return true;
+    const auto& params = sig->root_params;
+    const auto& ranges = sig->root_ranges;
+    for (const auto& p : params) {
+        if (p.visibility != D3D12_SHADER_VISIBILITY_ALL && p.visibility != D3D12_SHADER_VISIBILITY_PIXEL) continue;
+        if (p.param_type == NA_ROOT_UAV) return true;
+        if (p.param_type != NA_ROOT_TABLE) continue;
+        for (uint32_t r = 0; r < p.count; ++r) {
+            if (p.first_range + r >= ranges.size()) return true;
+            if (ranges[p.first_range + r].range_type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) return true;
+        }
+    }
+    return false;
+}
+// The draw reads `id` through a bound table (any format): the scene colour read means the hand-over has come.
+bool bp12_reads_locked(ListState& ls, na_object_id id)
+{
+    if (!id) return false;
+    const Obj* sig = root_sig_obj_locked(ls, 0);
+    if (!sig) return true;
+    const auto& params = sig->root_params;
+    const auto& ranges = sig->root_ranges;
+    for (size_t p = 0; p < ls.args[0].size() && p < params.size(); ++p) {
+        const auto& arg = ls.args[0][p];
+        if (params[p].param_type == NA_ROOT_SRV) continue; // a buffer
+        if (arg.type != 1 || params[p].param_type != NA_ROOT_TABLE) continue;
+        uint32_t slot = 0;
+        auto* heap = bound_heap_for_gpu_locked(ls, arg.value, &slot);
+        if (!heap) return true;
+        for (uint32_t r = 0; r < params[p].count && params[p].first_range + r < ranges.size(); ++r) {
+            const auto& range = ranges[params[p].first_range + r];
+            if (range.range_type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV) continue;
+            if (range.table_offset == NA_UNKNOWN_U32) return true;
+            SlotShared stripe;
+            for (uint32_t k = 0; k < std::min<uint32_t>(range.num_descriptors, 256); ++k) {
+                const uint64_t index = uint64_t(slot) + range.table_offset + k;
+                if (index >= heap->count) break;
+                stripe.lock(heap, index);
+                if (heap->info[static_cast<size_t>(index)].resource == id) return true;
+            }
+        }
+    }
+    return false;
+}
+// Decides, under the recording's locks, what the draw about to be issued gets (t_bp; the draw is issued in
+// draw_with_capture). Called for draws that do not take the scene's sample while block shading is asked for.
+void bp12_plan_locked(GL* l, ListState& ls, uint64_t vertices, uint64_t sample, uint64_t sel_color, uint64_t sel_depth, uint32_t rate)
+{
+    bp::Shape s;
+    s.fold_on = rate && g_bp_on.load(std::memory_order_relaxed);
+    s.vertices = vertices;
+    if (const bp::Left w = bp::Why(s); w == bp::Left::NotOn || w == bp::Left::NotScreenPass) return;
+    s.recorded = l->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT;
+    s.before_handover = sample && ls.vpj_scene == sample && !ls.bp_handed_over && !bp12_reads_locked(ls, sel_color);
+    const na_ev_pipeline_created* pc = pso_created_locked(ls);
+    s.writes_depth = ls.cur_ds != 0; // stencil writes are not known on this route: a bound depth view is left alone
+    s.writes_uav = !pc || bp12_uav_visible_locked(ls);
+    s.in_query = ls.predicate || ls.in_render_pass || ls.active_queries;
+    s.targets = ls.cur_nrt;
+    uint32_t w = 0, h = 0, fmt = 0, samples = 0, flags = 0, dw = 0, dh = 0, dfmt = 0;
+    const bool known = ls.cur_rt && bp12_texture_locked(ls.cur_rt, &w, &h, &fmt, &samples, &flags);
+    s.scene_size = known && resource_dims_locked(sel_depth, &dw, &dh, &dfmt) && w == dw && h == dh;
+    s.one_subresource = ls.cur_rt_sub == 0;
+    s.multisampled = samples > 1 || (flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS); // its state may not be RENDER_TARGET
+    s.viewport_covers = ls.raster_viewports_known && ls.raster_viewport_count == 1 && ls.raster_viewports[0].TopLeftX == 0.f &&
+                        ls.raster_viewports[0].TopLeftY == 0.f && ls.raster_viewports[0].Width == float(w) && ls.raster_viewports[0].Height == float(h);
+    s.scissor_covers = ls.raster_scissors_known && ls.raster_scissor_count >= 1 && ls.raster_scissors[0].left <= 0 && ls.raster_scissors[0].top <= 0 &&
+                       ls.raster_scissors[0].right >= LONG(w) && ls.raster_scissors[0].bottom >= LONG(h);
+    s.bytes_per_pixel = bp::BytesPerPixel(fmt);
+    std::lock_guard<std::mutex> g(g_bp12.m);
+    if (const bp::Left why = bp::Why(s); why != bp::Left::None) { ++g_bp12.left[size_t(why)]; return; }
+    uint64_t sig = pc->stage_hash[NA_STAGE_PS];
+    sig = sig * 0x9e3779b97f4a7c15ull ^ (vertices << 40) ^ (uint64_t(fmt) << 16) ^ rate;
+    const bp::Act act = g_bp12.ledger.Decide(sig, g_bp12.frame, !g_bp12.trial.active);
+    if (act == bp::Act::PerPixel) { ++g_bp12.drawn_per_pixel; return; }
+    BlockPlan p;
+    p.list = l; p.act = act; p.sig = sig; p.rate = rate; p.w = w; p.h = h; p.fmt = fmt;
+    p.rt = bp12_resource_locked(ls.cur_rt);
+    if (!p.rt) { if (act == bp::Act::Trial) g_bp12.ledger.Lost(sig); return; }
+    p.vp = ls.raster_viewports[0];
+    p.scissor_count = ls.raster_scissor_count;
+    std::copy_n(ls.raster_scissors, p.scissor_count, p.scissors);
+    if (act == bp::Act::Trial) {
+        auto& t = g_bp12.trial;
+        t = {};
+        t.active = true; t.sig = sig; t.id = g_bp12.next_id++; t.frame = g_bp12.frame;
+        t.block = na::fold::BlockFor(rate == 5 ? na::fold::Mode::Performance : na::fold::Mode::Quality);
+    }
+    t_bp = std::move(p);
+}
+D3D12_RESOURCE_BARRIER bp12_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+{
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r; b.Transition.Subresource = 0; b.Transition.StateBefore = from; b.Transition.StateAfter = to;
+    return b;
+}
+// In blocks: the shading rate, the nudge, then the edge strip per pixel, unshifted, clipped to itself.
+template <class Issue>
+void bp12_blocks(GL* l, ID3D12GraphicsCommandList5* l5, const BlockPlan& p, Issue& issue)
+{
+    const na::fold::Mode mode = p.rate == 5 ? na::fold::Mode::Performance : na::fold::Mode::Quality;
+    const bp::Nudge n = bp::NudgeFor(mode);
+    D3D12_VIEWPORT v = p.vp;
+    v.TopLeftX += n.dx; v.TopLeftY += n.dy;
+    t_vpj_self = true;
+    l5->RSSetShadingRate(static_cast<D3D12_SHADING_RATE>(p.rate), nullptr);
+    l->RSSetViewports(1, &v);
+    issue();
+    l5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+    l->RSSetViewports(1, &p.vp);
+    t_vpj_self = false;
+    bp::Rect strips[2];
+    const unsigned k = bp::EdgeStrips(mode, p.w, p.h, strips);
+    for (unsigned i = 0; i < k; ++i) {
+        const D3D12_RECT& g = p.scissors[0];
+        const D3D12_RECT r{(std::max)(LONG(strips[i].left), g.left), (std::max)(LONG(strips[i].top), g.top),
+                           (std::min)(LONG(strips[i].right), g.right), (std::min)(LONG(strips[i].bottom), g.bottom)};
+        if (r.right <= r.left || r.bottom <= r.top) continue;
+        l->RSSetScissorRects(1, &r);
+        issue();
+    }
+    if (k) l->RSSetScissorRects(p.scissor_count, p.scissors);
+}
+// The readable copies and timestamps for a target of this size and format (made once, kept for later trials).
+bool bp12_set_ready(ID3D12Device* dev, const BlockPlan& p, D3D12_RESOURCE_DESC rd)
+{
+    auto& s = g_bp12.set;
+    if (s.pre && s.w == p.w && s.h == p.h && s.fmt == p.fmt) return true;
+    s = {};
+    rd.MipLevels = 1; rd.DepthOrArraySize = 1; rd.Flags = D3D12_RESOURCE_FLAG_NONE; rd.Alignment = 0;
+    rd.SampleDesc.Count = 1; rd.SampleDesc.Quality = 0;
+    D3D12_HEAP_PROPERTIES gpu{D3D12_HEAP_TYPE_DEFAULT}, back{D3D12_HEAP_TYPE_READBACK};
+    if (FAILED(dev->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.pre)))) return false;
+    UINT rows = 0; UINT64 row_bytes = 0;
+    dev->GetCopyableFootprints(&rd, 0, 1, 0, &s.fp, &rows, &row_bytes, &s.bytes);
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1; b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    b.Width = s.bytes;
+    if (FAILED(dev->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.per_pixel))) ||
+        FAILED(dev->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.blocks)))) { s = {}; return false; }
+    b.Width = 4 * sizeof(uint64_t);
+    if (FAILED(dev->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.stamps)))) { s = {}; return false; }
+    b.Width = 256;
+    if (FAILED(dev->CreateCommittedResource(&back, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s.mark)))) { s = {}; return false; }
+    D3D12_QUERY_HEAP_DESC q{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
+    if (FAILED(dev->CreateQueryHeap(&q, IID_PPV_ARGS(&s.heap)))) { s = {}; return false; }
+    s.pre->SetName(L"NeuralAlias block pass trial (before)");
+    if (!g_bp12.freq) {
+        D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+        UINT64 f = 0;
+        if (SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) && SUCCEEDED(queue->GetTimestampFrequency(&f))) g_bp12.freq = f;
+    }
+    s.w = p.w; s.h = p.h; s.fmt = p.fmt;
+    return true;
+}
+// A trial in the game's list: per pixel, copied out; the target put back; in blocks, copied out; timestamps
+// resolved; then a mark written once all of it has run on the card.
+template <class Issue>
+bool bp12_trial(GL* l, ID3D12GraphicsCommandList5* l5, const BlockPlan& p, Issue& issue)
+{
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList2> l2;
+    if (FAILED(l->GetDevice(IID_PPV_ARGS(&dev))) || FAILED(l->QueryInterface(IID_PPV_ARGS(&l2)))) return false;
+    BlockPasses12::Set s;
+    uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> g(g_bp12.m);
+        if (!g_bp12.trial.active || g_bp12.trial.sig != p.sig || !bp12_set_ready(dev.Get(), p, p.rt->GetDesc())) return false;
+        s = g_bp12.set;
+        id = g_bp12.trial.id;
+    }
+    ID3D12Resource* rt = p.rt.Get();
+    D3D12_TEXTURE_COPY_LOCATION target{rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, pre{s.pre.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION out_pp{s.per_pixel.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, out_bl{s.blocks.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    target.SubresourceIndex = pre.SubresourceIndex = 0;
+    out_pp.PlacedFootprint = out_bl.PlacedFootprint = s.fp;
+    constexpr auto RT = D3D12_RESOURCE_STATE_RENDER_TARGET, SRC = D3D12_RESOURCE_STATE_COPY_SOURCE, DST = D3D12_RESOURCE_STATE_COPY_DEST;
+    D3D12_RESOURCE_BARRIER b[2];
+    b[0] = bp12_transition(rt, RT, SRC);
+    l->ResourceBarrier(1, b);
+    l->CopyTextureRegion(&pre, 0, 0, 0, &target, nullptr);
+    b[0] = bp12_transition(rt, SRC, RT); b[1] = bp12_transition(s.pre.Get(), DST, SRC);
+    l->ResourceBarrier(2, b);
+    l->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    issue();
+    l->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    b[0] = bp12_transition(rt, RT, SRC);
+    l->ResourceBarrier(1, b);
+    l->CopyTextureRegion(&out_pp, 0, 0, 0, &target, nullptr);
+    b[0] = bp12_transition(rt, SRC, DST);
+    l->ResourceBarrier(1, b);
+    l->CopyTextureRegion(&target, 0, 0, 0, &pre, nullptr);
+    b[0] = bp12_transition(rt, DST, RT); b[1] = bp12_transition(s.pre.Get(), SRC, DST);
+    l->ResourceBarrier(2, b);
+    l->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+    bp12_blocks(l, l5, p, issue);
+    l->EndQuery(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+    b[0] = bp12_transition(rt, RT, SRC);
+    l->ResourceBarrier(1, b);
+    l->CopyTextureRegion(&out_bl, 0, 0, 0, &target, nullptr);
+    b[0] = bp12_transition(rt, SRC, RT);
+    l->ResourceBarrier(1, b);
+    l->ResolveQueryData(s.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, s.stamps.Get(), 0);
+    const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER mark[2]{{s.mark->GetGPUVirtualAddress(), uint32_t(id)},
+                                                       {s.mark->GetGPUVirtualAddress() + 4, uint32_t(id >> 32)}};
+    const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[2]{D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
+    l2->WriteBufferImmediate(2, mark, modes);
+    std::lock_guard<std::mutex> g(g_bp12.m);
+    g_bp12.trial.recorded = true;
+    ++g_bp12.trials;
+    return true;
+}
+// Issues the game's draw the way the plan says (on the list it was planned for). False: not ours, the caller
+// issues the draw itself.
+template <class Issue>
+bool bp12_draw(GL* l, Issue&& issue)
+{
+    if (t_bp.list != l || t_bp.act == bp::Act::PerPixel) return false;
+    const BlockPlan p = std::move(t_bp);
+    t_bp = {};
+    bool handed_over = true; // the game's draw was taken as the hand-over point by its own hooks in between
+    with_list_state(l, [&](ListState& ls) { std::lock_guard<std::mutex> bl(ls.bind_m); handed_over = ls.bp_handed_over; });
+    if (handed_over) {
+        std::lock_guard<std::mutex> g(g_bp12.m);
+        if (p.act == bp::Act::Trial) { g_bp12.trial = {}; g_bp12.ledger.Lost(p.sig); }
+        return false;
+    }
+    ID3D12GraphicsCommandList5* l5 = nullptr;
+    if (FAILED(l->QueryInterface(IID_PPV_ARGS(&l5))) || !l5) {
+        std::lock_guard<std::mutex> g(g_bp12.m);
+        ++g_bp12.refused;
+        if (p.act == bp::Act::Trial) { g_bp12.trial.active = false; g_bp12.ledger.Lost(p.sig); }
+        return false;
+    }
+    bool drawn = false;
+    {
+        HostWorkScope own;
+        if (p.act == bp::Act::Blocks) { bp12_blocks(l, l5, p, issue); drawn = true; }
+        else drawn = bp12_trial(l, l5, p, issue);
+    }
+    l5->Release();
+    std::lock_guard<std::mutex> g(g_bp12.m);
+    if (p.act == bp::Act::Blocks) ++g_bp12.drawn_blocks;
+    else if (!drawn) { g_bp12.trial.active = false; g_bp12.ledger.Lost(p.sig); }
+    return drawn;
+}
 // VARIANT: dlss/see-through-mask: the listener, and the draw the body below found for it (same thread).
 std::atomic<SeeThroughDraw> g_see_through{nullptr};
 thread_local GL* t_see_through = nullptr;
@@ -5927,6 +6245,7 @@ void see_through_done(GL* l)
 void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set);
 void vpj_before_draw(GL* l, uint64_t vertices = 0)
 {
+    t_bp = {}; // VARIANT: fold/screen-passes-in-blocks: a plan is for the draw that follows only
     int coarse_set = -1;
     vpj_before_draw_body(l, vertices, &coarse_set);
     if (coarse_set >= 0) coarse_apply(l, static_cast<uint32_t>(coarse_set));
@@ -6154,6 +6473,8 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
         // fb0d69cd also shaded the full-screen passes of the scene's list in blocks: it found about five
         // draws a frame, changed no frame rate, and the tester's picture broke. Removed.)
         if (coarse_ever) coarse_decide(*ls, want ? coarse_rate : 0, coarse_set);
+        // VARIANT: fold/screen-passes-in-blocks: a proven full-screen pass is drawn in blocks (draw_with_capture).
+        if (!want && coarse_rate && vertices && vertices <= kVpjFullScreenVertices) bp12_plan_locked(l, *ls, vertices, sample, sel_color, sel_depth, coarse_rate);
         if (want && !(ls->raster_viewports_known && ls->raster_viewport_count)) { g_vpj_unknown.fetch_add(1, std::memory_order_relaxed); want = false; }
         if (overlay && !want) { g_vpj_left_total.fetch_add(1, std::memory_order_relaxed); g_vpj_left_after_handover.fetch_add(1, std::memory_order_relaxed); }
         if (sample) vpj_note_still_layer_locked(*ls, sample, sel_depth, want); // VARIANT: jitter/stationary-source-readers
@@ -6801,6 +7122,9 @@ struct ListHook<Slot, R(A...)> {
         };
         const auto draw_with_capture = [&]([[maybe_unused]] bool stable_bindings, auto... arguments)->R {
             if constexpr (Slot == sl::list::DrawInstanced || Slot == sl::list::DrawIndexedInstanced) {
+                // VARIANT: fold/screen-passes-in-blocks: the pass is drawn in blocks, or tried both ways.
+                if (t_bp.list == l && !t_host_work && scope.outermost && !scope.ambiguous && bp12_draw(l, [&] { fn(l, arguments...); }))
+                    return;
                 if (stable_bindings && !t_host_work && scope.outermost && !scope.ambiguous) {
                     if (const auto begin = g_scene_blend_begin.load(std::memory_order_acquire)) {
                         const auto end = g_scene_blend_end.load(std::memory_order_relaxed);
@@ -10442,6 +10766,7 @@ ResolvedRaster FinishSceneRaster(ID3D12CommandList* list, uint64_t color, uint32
     auto* ls = list ? list_state_locked(list, &id) : nullptr;
     if (!ls || !color || !depth) return {};
     std::lock_guard<std::mutex> bl(ls->bind_m);
+    ls->bp_handed_over = true; // VARIANT: fold/screen-passes-in-blocks: nothing after this is before the hand-over
     if (!ls->vpj_scene || ls->vpj_depth != depth) return {};
     auto& raster = ls->vpj_resolved;
     raster = {ls->vpj_scene, color, depth, 0, color_sub, depth_sub, 0};
@@ -10500,6 +10825,99 @@ void SetStillMeshJitter(bool asked)
 {
     if (g_vpj_still_meshes.exchange(asked, std::memory_order_relaxed) != asked && asked)
         g_vpj_still_asks.fetch_add(1, std::memory_order_relaxed);
+}
+// VARIANT: fold/screen-passes-in-blocks (DX12): the switch, and the once-a-frame reading of a finished trial.
+void SetScreenPassBlocks(bool on) { g_bp_on.store(on, std::memory_order_relaxed); }
+void BlockPassFrame()
+{
+    std::lock_guard<std::mutex> g(g_bp12.m);
+    const uint64_t frame = ++g_bp12.frame;
+    auto& t = g_bp12.trial;
+    auto& s = g_bp12.set;
+    if (t.active) {
+        const auto lost = [&](const char* why) {
+            ++g_bp12.lost;
+            g_bp12.ledger.Lost(t.sig);
+            na::eventlog::Emit("dx12_block_passes", "pass=%016llx trial not read: %s", static_cast<unsigned long long>(t.sig), why);
+            t = {};
+            g_bp12.last_done = frame;
+            g_bp12.changed = true;
+        };
+        uint64_t seen = 0;
+        if (t.recorded && s.mark) {
+            void* m = nullptr;
+            const D3D12_RANGE r{0, 8}, none{0, 0};
+            if (SUCCEEDED(s.mark->Map(0, &r, &m)) && m) {
+                uint32_t v[2];
+                std::memcpy(v, m, sizeof v);
+                seen = v[0] | (uint64_t(v[1]) << 32);
+                s.mark->Unmap(0, &none);
+            }
+        }
+        if (!t.recorded) {
+            if (frame > t.frame + 4) lost("the planned draw was not issued");
+        } else if (seen != t.id) {
+            if (frame > t.frame + 600) lost("the list it was recorded in did not run");
+        } else {
+            bp::Trial result;
+            const uint32_t bpp = bp::BytesPerPixel(s.fmt);
+            void *a = nullptr, *b = nullptr, *st = nullptr;
+            const D3D12_RANGE all{0, SIZE_T(s.bytes)}, stamps{0, 4 * sizeof(uint64_t)}, none{0, 0};
+            if (SUCCEEDED(s.per_pixel->Map(0, &all, &a)) && a && SUCCEEDED(s.blocks->Map(0, &all, &b)) && b) {
+                uint32_t rows[96];
+                const unsigned n = bp::KeptRows(s.h, t.block.y, 96, rows);
+                const auto* pa = static_cast<const uint8_t*>(a) + s.fp.Offset;
+                const auto* pb = static_cast<const uint8_t*>(b) + s.fp.Offset;
+                for (unsigned i = 0; i < n; ++i)
+                    bp::CompareKeptRow(pa + size_t(rows[i]) * s.fp.Footprint.RowPitch, pb + size_t(rows[i]) * s.fp.Footprint.RowPitch,
+                                       s.w, bpp, t.block.x, result.kept);
+            }
+            if (a) s.per_pixel->Unmap(0, &none);
+            if (b) s.blocks->Unmap(0, &none);
+            if (g_bp12.freq && SUCCEEDED(s.stamps->Map(0, &stamps, &st)) && st) {
+                uint64_t ts[4];
+                std::memcpy(ts, st, sizeof ts);
+                s.stamps->Unmap(0, &none);
+                if (ts[1] >= ts[0] && ts[3] >= ts[2] && ts[0]) {
+                    result.ms_per_pixel = double(ts[1] - ts[0]) * 1000.0 / double(g_bp12.freq);
+                    result.ms_blocks = double(ts[3] - ts[2]) * 1000.0 / double(g_bp12.freq);
+                }
+            }
+            const bp::Verdict v = g_bp12.ledger.Result(t.sig, result);
+            const bp::Entry* e = g_bp12.ledger.Find(t.sig);
+            na::eventlog::Emit("dx12_block_passes",
+                "pass=%016llx trial frame=%llu block=%ux%u kept_pixels=%llu differing=%llu ms_per_pixel=%.3f ms_blocks=%.3f -> %s (%s, %u of %u trials passed) "
+                "(why: a pass is shaded in blocks only where the pixels DLSS keeps come out the same and it costs less)",
+                static_cast<unsigned long long>(t.sig), static_cast<unsigned long long>(t.frame), t.block.x, t.block.y,
+                static_cast<unsigned long long>(result.kept.compared), static_cast<unsigned long long>(result.kept.differing),
+                result.ms_per_pixel, result.ms_blocks,
+                v == bp::Verdict::Blocks ? "in_blocks" : v == bp::Verdict::PerPixel ? "per_pixel" : "on_trial",
+                e ? bp::ReasonName(e->reason) : "none", e ? unsigned(e->passed) : 0u, e ? unsigned(e->wanted) : 0u);
+            t = {};
+            g_bp12.last_done = frame;
+            g_bp12.changed = true;
+        }
+    }
+    // The readable copies go once no trial has wanted them for a while (a recorded list may still run again soon after).
+    if (!t.active && s.pre && frame > g_bp12.last_done + 1200) s = {};
+    if ((g_bp12.changed || g_bp12.drawn_blocks) && frame >= g_bp12.logged + 1200) {
+        g_bp12.logged = frame;
+        g_bp12.changed = false;
+        const auto k = g_bp12.ledger.Count();
+        char left[320] = "";
+        int at = 0;
+        for (size_t i = size_t(bp::Left::NotScreenPass) + 1; i < size_t(bp::Left::Count); ++i)
+            if (g_bp12.left[i] && at < int(sizeof left) - 48)
+                at += std::snprintf(left + at, sizeof left - size_t(at), "%s%s=%llu", at ? " " : "", bp::LeftName(bp::Left(i)),
+                                    static_cast<unsigned long long>(g_bp12.left[i]));
+        na::eventlog::Emit("dx12_block_passes",
+            "passes in_blocks=%u per_pixel=%u{differ=%u no_saving=%u unchecked=%u} on_trial=%u saved_ms_per_frame=%.3f | draws in_blocks=%llu per_pixel=%llu "
+            "trials=%llu lost=%llu refused=%llu | screen passes left as drawn{%s}",
+            k.blocks, k.per_pixel, k.differs, k.no_saving, k.unchecked, k.unknown, k.saved_ms,
+            static_cast<unsigned long long>(g_bp12.drawn_blocks), static_cast<unsigned long long>(g_bp12.drawn_per_pixel),
+            static_cast<unsigned long long>(g_bp12.trials), static_cast<unsigned long long>(g_bp12.lost),
+            static_cast<unsigned long long>(g_bp12.refused), left);
+    }
 }
 void SetSceneCoarseShading(uint32_t rate)
 {
