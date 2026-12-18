@@ -114,6 +114,11 @@ bool try_live(const char* how, Size target, double target_scale, Size back, doub
         PostMessageW(hwnd, WM_ACTIVATEAPP, TRUE, 0);
         PostMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
         PostMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        Sleep(500);
+        { // a game that minimizes itself when it loses focus is brought back
+            const NativeScope native;
+            if (IsIconic(hwnd)) { ShowWindowAsync(hwnd, SW_RESTORE); line("live_try focus: the game minimized itself; restored"); Sleep(1500); }
+        }
         PostMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(s.output.w, s.output.h));
     }
     bool followed = false;
@@ -148,6 +153,21 @@ DWORD WINAPI runner(void*) {
         if (s.enabled && w && g_frames.load() >= 600) break;
         if (now() - t0 > 600000) { line("result: the game never drew 600 frames into an attached window (window attached=%d swap_chain=%ux%u frames=%llu)", s.enabled ? 1 : 0, w, h, static_cast<unsigned long long>(g_frames.load())); return 0; }
     }
+    // The WM_SIZE a window gets while it is being created carries the real size (nothing can rewrite it
+    // before the window exists). A game that sized its pictures from that message's own numbers is at the
+    // real size now. One resize message with the REAL size goes to the window; the game's window procedure
+    // receives it with the told size (the same rewrite every real resize gets). A message that already
+    // carried the told size would be read as a real, smaller window and shrink the told size a second time.
+    bool nudged = false;
+    {
+        const auto s0 = GetSizeState();
+        uint32_t w = 0, h = 0; uint64_t c = 0; buffers(w, h, c);
+        if (s0.enabled && s0.hwnd && !(close_to(w, s0.render.w) && close_to(h, s0.render.h))) {
+            PostMessageW(s0.hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(s0.output.w, s0.output.h));
+            nudged = true;
+            line("start_nudge: swap chain was %ux%u, game told %ux%u; one resize message sent", w, h, s0.render.w, s0.render.h);
+        }
+    }
     Sleep(15000);
     const auto s = GetSizeState();
     const Size told = s.render, real = s.output;
@@ -157,7 +177,8 @@ DWORD WINAPI runner(void*) {
     char probe[1200] = {}; FormatSizeProbe(probe, sizeof probe);
     const uint64_t at_told = targets_of(told, 0), at_real = targets_of(real, 0);
     const bool swap_follows = close_to(bw, told.w) && close_to(bh, told.h);
-    const char* verdict = swap_follows ? (at_real ? "FOLLOWED (swap chain small; some pictures still at the real size)" : "FOLLOWED")
+    const char* verdict = swap_follows ? (nudged ? "FOLLOWED AFTER ONE RESIZE MESSAGE (started at another size)"
+                                                 : at_real ? "FOLLOWED (swap chain small; some pictures still at the real size)" : "FOLLOWED")
                         : (close_to(bw, real.w) && close_to(bh, real.h)) ? "IGNORED (drew at the real size)" : "OTHER (neither size)";
     std::snprintf(g_verdict, sizeof g_verdict, "start: %s", verdict);
     line("result_start: %s. game told %ux%u, real %ux%u, swap_chain=%ux%u, fullscreen asked by game=%llu, pictures made{%s} at_told=%llu at_real=%llu",

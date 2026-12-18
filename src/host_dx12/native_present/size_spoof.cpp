@@ -136,10 +136,6 @@ void attach_created(HWND hwnd) {
                      static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(h * sc))))};
     if (Attach(hwnd, out, told)) {
         ++g_win_attached;
-        // The WM_SIZE sent while the window was being created carried the real size (no rewrite is
-        // possible before the window exists). One resize with the told size follows it, so a game that
-        // sizes its pictures from the message's own numbers lands on the told size too.
-        PostMessageW(hwnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(told.w, told.h));
         na::eventlog::Emit("fullscreen_gate", "window_attached hwnd=%p real=%ux%u game_told=%ux%u", static_cast<void*>(hwnd), out.w, out.h, told.w, told.h);
     }
 }
