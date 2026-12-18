@@ -132,11 +132,11 @@ void attach_created(HWND hwnd) {
     const LONG w = r.right - r.left, h = r.bottom - r.top;
     if (w <= 0 || h <= 0) return;
     const Size out{static_cast<UINT>(w), static_cast<UINT>(h)};
-    const Size small{static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(w * sc)))),
+    const Size told{static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(w * sc)))),
                      static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(h * sc))))};
-    if (Attach(hwnd, out, small)) {
+    if (Attach(hwnd, out, told)) {
         ++g_win_attached;
-        na::eventlog::Emit("fullscreen_gate", "window_attached hwnd=%p real=%ux%u game_told=%ux%u", static_cast<void*>(hwnd), out.w, out.h, small.w, small.h);
+        na::eventlog::Emit("fullscreen_gate", "window_attached hwnd=%p real=%ux%u game_told=%ux%u", static_cast<void*>(hwnd), out.w, out.h, told.w, told.h);
     }
 }
 HWND WINAPI create_w_detour(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int cx, int cy, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
