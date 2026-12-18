@@ -68,6 +68,7 @@
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/ngx_observe/ngx_observe.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
+#include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
@@ -4667,8 +4668,11 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
     if ((flags & DXGI_PRESENT_TEST) || !na::on12::NativeProxy(sc)) return false;
     const bool live = na::present::LiveFrameGeneration();
     // Wanted by Frame Generation (its back buffer) and by Neural Rendering (it works on the picture without the interface).
+    // Neural Rendering wants it only while it can run: switched on, strength above zero and NVIDIA's file present
+    // (the same test presenter.cpp NeuralRendering starts with). The switch alone kept up to eight full-screen
+    // copies a frame going for a picture nothing read.
     if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 ||
-                                               na::settings::Get().nr_enabled.load(std::memory_order_relaxed) != 0);
+                                               (na::nr::Requested(na::settings::Get()) && na::nr::HasRuntime()));
     else if (na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
         na::nr::NoteWaiting("Neural Rendering needs NeuralAlias's own presentation, which is not active for this game's picture.");
     return live && na::present::Enabled();
