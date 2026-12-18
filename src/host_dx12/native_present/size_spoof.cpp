@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cwchar>
 #include <intrin.h>
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <cstdio>
@@ -39,6 +40,13 @@ std::atomic<uint64_t> g_s_moves{0}, g_s_clamped{0}, g_s_display_change{0}, g_s_r
 std::atomic<uint64_t> g_client_queries{0}, g_window_queries{0}, g_desc_queries{0};
 std::atomic<uint64_t> g_size_messages{0}, g_position_messages{0};
 std::atomic<uint64_t> g_requests{0}, g_completed{0}, g_failed{0};
+std::atomic<double> g_boot_scale{0.0};
+std::atomic<uint64_t> g_win_seen{0}, g_win_mapped{0}, g_win_attached{0};
+using CreateWindowExWFn = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+using CreateWindowExAFn = HWND(WINAPI*)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+CreateWindowExWFn g_create_w = nullptr;
+CreateWindowExAFn g_create_a = nullptr;
+bool g_creation_installed = false;
 bool valid(Size s) { return s.w && s.h && s.w <= 65535 && s.h <= 65535; }
 bool same(Size a, Size b) { return a.w == b.w && a.h == b.h; }
 Size advertised(const SizeState& s) { return s.request && s.request_delivered ? s.requested : s.render; }
@@ -77,6 +85,75 @@ BOOL WINAPI window_detour(HWND hwnd, LPRECT r) {
         if (r) NoteSizeQuery(SizeApi::WindowRect, _ReturnAddress(), static_cast<uint32_t>(r->right - r->left), static_cast<uint32_t>(r->bottom - r->top));
     }
     return ok;
+}
+// The boot screen's map: the primary monitor, origin at its top-left (no game window yet).
+bool boot_map(ScreenMap* m) {
+    const double sc = g_boot_scale.load();
+    if (!(sc > 0.0 && sc < 1.0)) return false;
+    const NativeScope native;
+    const POINT zero{0, 0};
+    const HMONITOR mon = MonitorFromPoint(zero, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{}; mi.cbSize = sizeof mi;
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    const LONG w = mi.rcMonitor.right - mi.rcMonitor.left, h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (w <= 0 || h <= 0) return false;
+    m->hwnd = nullptr; m->monitor = mon; m->primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    m->origin = {mi.rcMonitor.left, mi.rcMonitor.top};
+    m->output = {static_cast<UINT>(w), static_cast<UINT>(h)};
+    m->advertised = {static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(w * sc)))),
+                     static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(h * sc))))};
+    m->sx = double(m->advertised.w) / w; m->sy = double(m->advertised.h) / h;
+    m->monitor_rect = mi.rcMonitor; m->work_rect = mi.rcWork;
+    wcsncpy_s(m->device, _countof(m->device), mi.szDevice, _TRUNCATE);
+    return true;
+}
+// A game top-level window sized for the virtual screen: real position and size before creation.
+bool map_creation(DWORD style, HWND parent, int& x, int& y, int& cx, int& cy) {
+    if ((style & WS_CHILD) || parent) return false;
+    ScreenMap m;
+    if (!boot_map(&m)) return false;
+    if (cx == CW_USEDEFAULT || cy == CW_USEDEFAULT || cx <= 0 || cy <= 0) return false;
+    const double area = double(cx) * cy, screen = double(m.advertised.w) * m.advertised.h;
+    if (area < 0.5 * screen) return false; // splash screens, hidden helpers, message windows
+    const LONG ox = m.monitor_rect.left, oy = m.monitor_rect.top;
+    cx = static_cast<int>(std::lround(cx / m.sx)); cy = static_cast<int>(std::lround(cy / m.sy));
+    const LONG mw = m.monitor_rect.right - m.monitor_rect.left, mh = m.monitor_rect.bottom - m.monitor_rect.top;
+    if (cx > mw) cx = mw;
+    if (cy > mh) cy = mh;
+    if (x != CW_USEDEFAULT) x = to_physical(x, ox, m.sx);
+    if (y != CW_USEDEFAULT && x != CW_USEDEFAULT) y = to_physical(y, oy, m.sy);
+    return true;
+}
+void attach_created(HWND hwnd) {
+    const double sc = g_boot_scale.load();
+    if (!hwnd || !(sc > 0.0 && sc < 1.0)) return;
+    RECT r{};
+    { const NativeScope native; if (!real_client(hwnd, &r)) return; }
+    const LONG w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    const Size out{static_cast<UINT>(w), static_cast<UINT>(h)};
+    const Size small{static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(w * sc)))),
+                     static_cast<UINT>((std::max)(1L, static_cast<LONG>(std::lround(h * sc))))};
+    if (Attach(hwnd, out, small)) {
+        ++g_win_attached;
+        na::eventlog::Emit("fullscreen_gate", "window_attached hwnd=%p real=%ux%u game_told=%ux%u", static_cast<void*>(hwnd), out.w, out.h, small.w, small.h);
+    }
+}
+HWND WINAPI create_w_detour(DWORD ex, LPCWSTR cls, LPCWSTR name, DWORD style, int x, int y, int cx, int cy, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
+    const bool game = GameCaller(_ReturnAddress());
+    bool mapped = false;
+    if (game) { ++g_win_seen; mapped = map_creation(style, parent, x, y, cx, cy); }
+    const HWND w = g_create_w(ex, cls, name, style, x, y, cx, cy, parent, menu, inst, param);
+    if (mapped) { ++g_win_mapped; attach_created(w); }
+    return w;
+}
+HWND WINAPI create_a_detour(DWORD ex, LPCSTR cls, LPCSTR name, DWORD style, int x, int y, int cx, int cy, HWND parent, HMENU menu, HINSTANCE inst, LPVOID param) {
+    const bool game = GameCaller(_ReturnAddress());
+    bool mapped = false;
+    if (game) { ++g_win_seen; mapped = map_creation(style, parent, x, y, cx, cy); }
+    const HWND w = g_create_a(ex, cls, name, style, x, y, cx, cy, parent, menu, inst, param);
+    if (mapped) { ++g_win_mapped; attach_created(w); }
+    return w;
 }
 }
 NativeScope::NativeScope() { ++t_native; }
@@ -349,7 +426,7 @@ void FormatSizeStatus(char* out, uint32_t capacity) {
 bool GetScreenMap(ScreenMap* out) {
     if (!out) return false;
     const auto s = GetSizeState();
-    if (!s.enabled || !s.hwnd) return false;
+    if (!s.enabled || !s.hwnd) return boot_map(out); // fullscreen gate: before the game's window exists
     const Size a = advertised(s);
     if (!valid(a) || !valid(s.output) || same(a, s.output)) return false;
     ScreenMap m;
@@ -479,5 +556,34 @@ void FormatScreenStatus(char* out, uint32_t capacity) {
         static_cast<unsigned long long>(c.output_modes), static_cast<unsigned long long>(c.window_moves),
         static_cast<unsigned long long>(c.clamped), static_cast<unsigned long long>(c.display_change),
         static_cast<unsigned long long>(c.resize_target));
+}
+bool SetBootScreen(double scale) {
+    g_boot_scale.store(scale > 0.0 && scale < 1.0 ? scale : 0.0);
+    return scale > 0.0 && scale < 1.0;
+}
+double BootScreenScale() { return g_boot_scale.load(); }
+bool InstallWindowCreationHook() {
+    std::lock_guard<std::mutex> install(g_install_mutex);
+    if (g_creation_installed) return true;
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    if (!u || !na::hooking::Initialize()) return false;
+    if (!na::hooking::BeginInstallWait("native-present window creation")) return false;
+    const auto w = reinterpret_cast<void*>(GetProcAddress(u, "CreateWindowExW"));
+    const auto a = reinterpret_cast<void*>(GetProcAddress(u, "CreateWindowExA"));
+    const bool ok = w && a && na::hooking::PrepareHook(w, reinterpret_cast<void*>(&create_w_detour), reinterpret_cast<void**>(&g_create_w)) &&
+        na::hooking::PrepareHook(a, reinterpret_cast<void*>(&create_a_detour), reinterpret_cast<void**>(&g_create_a));
+    if (!ok) { na::hooking::AbandonInstall(); return false; }
+    if (!na::hooking::CommitInstall()) return false;
+    g_creation_installed = true;
+    return true;
+}
+WindowCreationStats GetWindowCreationStats() { return {g_win_seen.load(), g_win_mapped.load(), g_win_attached.load()}; }
+bool SetAdvertisedForTest(Size render) {
+    if (!valid(render)) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_state.enabled || !g_state.hwnd) return false;
+    g_state.request = 0; g_state.requested = {}; g_state.request_delivered = false; g_state.request_window = false;
+    g_state.render = render; g_state.generation = ++g_next;
+    return true;
 }
 } // namespace na::native_present

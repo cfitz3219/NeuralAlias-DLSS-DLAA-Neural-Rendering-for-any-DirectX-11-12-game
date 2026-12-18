@@ -1,4 +1,5 @@
 // Native DX11 route: material texture census and replacement (see textures.hpp).
+#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include "host_dx12/native11/textures.hpp"
 #include "host_dx12/native11/proxy_views.hpp"
 
@@ -272,6 +273,9 @@ HRESULT STDMETHODCALLTYPE CreateTexture2D_d(ID3D11Device* dev, const D3D11_TEXTU
                                             ID3D11Texture2D** out)
 {
     const HRESULT hr = g_create_texture(dev, desc, initial, out);
+    // Fullscreen gate test: the size of every screen-sized picture the game makes to draw into.
+    if (SUCCEEDED(hr) && desc && (desc->BindFlags & D3D11_BIND_RENDER_TARGET) && !IsOwnWork())
+        na::native_present::gate::NoteTarget(desc->Width, desc->Height);
     if (FAILED(hr) || !desc || !out || !*out || dev != g_device.load(std::memory_order_acquire) || IsOwnWork()) return hr;
     MaterialsOnTextureCreated(dev, *desc, initial, *out);
     return hr;
