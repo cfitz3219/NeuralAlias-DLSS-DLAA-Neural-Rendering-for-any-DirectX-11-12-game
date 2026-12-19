@@ -64,7 +64,8 @@ constexpr uint32_t kChains = 16; // eight proxy/base pairs; GPU objects remain l
 Originals g_orig;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
-std::atomic<uint64_t> g_generated_dropped{0}; // A71: generated pictures not shown (a whole step late, or the present queue was full)
+std::atomic<uint64_t> g_generated_dropped{0};
+std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
 std::atomic<uint32_t> g_chain_releases{0};    // A71: chains torn down because the game released its last reference
 std::atomic<uint32_t> g_orphaned{0};          // A75: teardowns that timed out (chain kept alive by our reference; retried later)
@@ -216,8 +217,6 @@ struct Job {
     UINT flags = 0;
     LONGLONG arrival = 0;
     float frame_ms = 0;
-    float render_ms = 0; // producer's estimate before the present queue can throttle it
-    bool frame_generation = false;
     uint64_t frame_id = 0;
     ID3D12CommandQueue* queue = nullptr; // the chain holds a reference
     na::referee::gpu::Presentation picture;
@@ -1274,15 +1273,26 @@ void watch_screen(Chain& c, bool generating, bool synced)
         const UINT shown = st.PresentCount - c.screen.shown_at;
         const double hz = seconds > 0 ? refreshes / seconds : 0;
         const double per_refresh = refreshes ? static_cast<double>(shown) / refreshes : 0;
-        na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated shown %llu), "
-                           "presents the display took %u = %.2f per refresh%s; our own screen sync %s (presents put on the refresh %llu)",
+        na::eventlog::Emit("fg_screen", "over %.1f s: display refreshed %u times (%.1f Hz measured; Windows reports %.0f, maximum %.0f); presents made %u (%.1f/s, generated submitted %llu), "
+                           "DXGI present count advanced %u = %.2f per refresh; latest-frame sync %s (stale generated pictures skipped so far %llu)",
                            seconds, refreshes, hz, c.display_reported_hz, c.display_max_hz, presents, seconds > 0 ? presents / seconds : 0.0,
                            static_cast<unsigned long long>(generated - c.screen.generated), shown, per_refresh,
-                           per_refresh > 1.05 ? " (more than one picture per refresh: each extra one tears the screen or is never seen)" : "",
-                           synced ? "on" : "off", static_cast<unsigned long long>(g_screen_synced.load(std::memory_order_relaxed)));
+                           synced ? "on" : "off", static_cast<unsigned long long>(g_superseded.load(std::memory_order_relaxed)));
     }
     c.screen.at = now.QuadPart; c.screen.presents = last; c.screen.refreshes = st.SyncRefreshCount;
     c.screen.shown_at = st.PresentCount; c.screen.sync_qpc = st.SyncQPCTime.QuadPart; c.screen.generated = generated;
+}
+
+// The next slot is owned by the queue until this worker retires it. Only
+// coalesce if its GPU work has finished. A pending submission isn't ready.
+bool newer_group_ready(Chain& c)
+{
+    std::unique_lock<std::mutex> lock(c.jm, std::try_to_lock);
+    if (!lock || c.job_w - c.job_r < 2) return false;
+    const Job& next = c.jobs[(c.job_r + 1) % kJobs];
+    const UINT64 fence = c.slots[next.slot].gen_fence.load(std::memory_order_acquire);
+    const UINT64 done = c.fence->GetCompletedValue();
+    return fence && done != UINT64_MAX && done >= fence;
 }
 
 DWORD WINAPI present_thread(LPVOID p)
@@ -1290,6 +1300,7 @@ DWORD WINAPI present_thread(LPVOID p)
     Chain& c = *static_cast<Chain*>(p);
     g_present_thread_id.store(GetCurrentThreadId());
     timeBeginPeriod(1);
+    FramePacer pacer;
     for (;;) {
         Job job;
         {
@@ -1387,33 +1398,39 @@ DWORD WINAPI present_thread(LPVOID p)
             c.avail_ms = c.avail_ms > 0.f ? c.avail_ms * 0.9f + lag_ms * 0.1f : lag_ms;
         }
         if (c.avail_ms > job.frame_ms) c.avail_ms = job.frame_ms;
-        LONGLONG anchor = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
-        if (anchor < ready.QuadPart) anchor = ready.QuadPart;
-        uint32_t steps = job.count + 1;
-        // Decide after the veto, from the actual number of pictures. Keep the game's own
-        // interval and flags when the active mode cannot fit them at the game's real rate.
+        const LONGLONG ideal = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
+        const uint32_t steps = job.count + 1;
         UINT sync = job.sync, flags = job.flags;
-        const int automatic = job.frame_generation ? FrameGenSyncState(steps, job.render_ms, c.display_reported_hz)
-                                                   : kScreenSyncActive;
-        const bool synced = ApplyScreenSync(job.sync, job.flags, sync, flags, steps, automatic);
-        double interval_ms = static_cast<double>(job.frame_ms) / static_cast<double>(steps);
-        for (uint32_t i = 0; i < steps; ++i) {
-            LONGLONG target = anchor + static_cast<LONGLONG>(interval_ms * static_cast<double>(i) * ticks_per_ms);
+        const bool synced = ApplyScreenSync(c.desc, sync, flags);
+        const double interval_ms = static_cast<double>(job.frame_ms) / static_cast<double>(steps);
+        const LONGLONG step = static_cast<LONGLONG>(interval_ms * ticks_per_ms + 0.5);
+        LONGLONG anchor = (std::max)(ideal, ready.QuadPart);
+        // Keep all real submissions and their receipts. If a newer group is
+        // already complete, retire this one's real frame immediately and
+        // let the flip queue choose the latest complete image at refresh.
+        const bool stale = synced && job.count && c.cap.state != 3 && newer_group_ready(c);
+        if (synced && !stale) anchor = pacer.Start(ideal, ready.QuadPart, step, steps);
+        else pacer = {};
+        if (stale) {
+            g_superseded.fetch_add(job.count, std::memory_order_relaxed);
+            g_generated_dropped.fetch_add(job.count, std::memory_order_relaxed);
+        }
+        for (uint32_t i = stale ? job.count : 0; i < steps; ++i) {
+            const LONGLONG target = stale ? ready.QuadPart : anchor + step * i;
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
+            if (now.QuadPart < target) {
+                wait_until(c, target);
+                QueryPerformanceCounter(&now);
+            }
             bool late = now.QuadPart > target + static_cast<LONGLONG>(2.0 * ticks_per_ms);
             if (late) g_late.fetch_add(1, std::memory_order_relaxed);
-            else wait_until(c, target);
             if (i < job.count) {
                 if (!may_show_generated(c, job)) continue;
-                // A71: a generated picture that is already a whole step late is
-                // not shown (it would only push the real frame later still), and
-                // one that finds the chain's present queue full is not waited
-                // for: this thread must never fall behind the game or block it.
-                // (floor of 4 ms: scheduler jitter alone must not drop pictures when steps are tiny)
-                double drop_after_ms = interval_ms > 4.0 ? interval_ms : 4.0;
-                bool whole_step_late = now.QuadPart > target + static_cast<LONGLONG>(drop_after_ms * ticks_per_ms);
-                if (whole_step_late) {
+                const double drop_after_ms = interval_ms > 4.0 ? interval_ms : 4.0;
+                if (synced ? FramePacer::Superseded(now.QuadPart, target, step) :
+                             now.QuadPart > target + static_cast<LONGLONG>(drop_after_ms * ticks_per_ms)) {
+                    if (synced) g_superseded.fetch_add(1, std::memory_order_relaxed);
                     g_generated_dropped.fetch_add(1, std::memory_order_relaxed);
                     if (c.cap.jobs_seen) if (CaptureShot* shot = capture_shot(c, "generated", job.frame_id, job.engine_frame)) { shot->buffer.Reset(); shot->hr = DXGI_ERROR_WAS_STILL_DRAWING; }
                     continue;
@@ -2487,8 +2504,8 @@ HRESULT Present(const PresentArgs& a)
     } else if (fg_on) {
         c->worker_owner = true;
     }
-    if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, c->frame_ms, c->display_hz)) {
-        // Even the display's maximum refresh is below the game's own rate: x2 could show nothing extra.
+    const bool dynamic_fg = na::settings::Get().fg_mode.load(std::memory_order_relaxed) == 1 && !dlss::UsingFsr316();
+    if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, dynamic_fg, c->frame_ms, c->display_hz)) {
         char why[112];
         snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz);
         fg::NotePaused(why);
@@ -2517,7 +2534,9 @@ HRESULT Present(const PresentArgs& a)
         auto pq=display_queue(*c);
         if(render_done==UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
         if(c->queues_bound) { const HRESULT whr=pq->Wait(c->fence.Get(),render_done); if(FAILED(whr)) return whr; }
-        HRESULT hr = present_texture(*c, pq, src, D3D12_RESOURCE_STATE_PRESENT, s.alloc_present[0].Get(), a.sync, a.flags, false, engine_frame,
+        UINT sync = a.sync, flags = a.flags;
+        ApplyScreenSync(c->desc, sync, flags);
+        HRESULT hr = present_texture(*c, pq, src, D3D12_RESOURCE_STATE_PRESENT, s.alloc_present[0].Get(), sync, flags, false, engine_frame,
                                      UINT_MAX, live && c->off_queries ? static_cast<int>(si) : -1, nullptr,
                                      &a.picture, a.picture_result, a.pp);
         if (live && c->off_queries) s.off_timed = true;
@@ -2902,8 +2921,10 @@ HRESULT Present(const PresentArgs& a)
             const HRESULT wait = pq->Wait(c->fence.Get(), gen_value);
             if (FAILED(wait)) return wait;
         }
+        UINT sync = a.sync, flags = a.flags;
+        ApplyScreenSync(c->desc, sync, flags);
         const HRESULT hr = present_texture(*c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                                           s.alloc_present[0].Get(), a.sync, a.flags, false, engine_frame,
+                                           s.alloc_present[0].Get(), sync, flags, false, engine_frame,
                                            UINT_MAX, -1, nullptr, &delivered_picture, a.picture_result, a.pp);
         release_slot(*c, s, pq);
         if (hr != S_OK) return hr;
@@ -2924,8 +2945,6 @@ HRESULT Present(const PresentArgs& a)
     job.flags = a.flags;
     job.arrival = now.QuadPart;
     job.frame_ms = c->frame_ms > 0 ? c->frame_ms : 16.7f;
-    job.render_ms = c->render_ms;
-    job.frame_generation = live || c->worker_owner;
     if (job.count) {
         std::lock_guard referee_lock(c->referee_mutex);
         job.referee_generation = c->referee_generation;
