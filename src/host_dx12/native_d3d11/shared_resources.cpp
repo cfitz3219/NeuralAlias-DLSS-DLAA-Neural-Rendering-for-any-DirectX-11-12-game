@@ -1,4 +1,5 @@
 #include "shared_resources.hpp"
+#include "host_dx12/diag/handover_split.hpp"
 
 #include <dxgi1_2.h>
 #include <algorithm>
@@ -160,7 +161,9 @@ HRESULT SharedFences::SignalNative(uint64_t* value, bool submit)
     // Submission, not completion: prevents waiting on DX11 work still buffered
     // on the CPU. Do not replace with GetData, CPU Wait, or Unwrap.
     if (submit) {
+        na::diag::handover::Lap(na::diag::handover::SignalCall);
         context_->Flush();
+        na::diag::handover::Lap(na::diag::handover::FlushCall);
         native_submitted_ = next;
     }
     native_value_ = next; *value = next;
