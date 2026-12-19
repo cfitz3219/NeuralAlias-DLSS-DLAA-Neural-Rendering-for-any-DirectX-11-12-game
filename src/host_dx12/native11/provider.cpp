@@ -818,6 +818,19 @@ std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0},
 std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
     g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
+// native11_cpu_frame_split (log only): on the game's Present thread, every frame: the time between its Presents and
+// the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
+// timed on one frame in eight.
+std::atomic<uint64_t> g_cpu_present_tsc{0}, g_cpu_frame_tsc{0}, g_cpu_frames{0}, g_cpu_last_present{0};
+struct PresentTimer {
+    uint64_t t0 = __rdtsc();
+    PresentTimer()
+    {
+        const uint64_t last = g_cpu_last_present.exchange(t0, std::memory_order_relaxed);
+        if (last && t0 > last) { g_cpu_frame_tsc.fetch_add(t0 - last, std::memory_order_relaxed); g_cpu_frames.fetch_add(1, std::memory_order_relaxed); }
+    }
+    ~PresentTimer() { g_cpu_present_tsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
+};
 struct TscScope {
     uint64_t t0;
     std::atomic<uint64_t>& acc;
@@ -1801,7 +1814,9 @@ struct FrameSplit {
 } g_split;
 constexpr uint32_t kSplitRuns = 120;       // frames timed in one run of the game
 constexpr uint64_t kSplitFirstMs = 8000;   // after the scene is first known, and after the level changes
-constexpr uint64_t kSplitApartMs = 30000;
+constexpr uint64_t kSplitApartMs = 10000;
+// native11_cpu_frame_split: one line every 10 s, from the totals since the line before.
+struct CpuSplitMark { uint64_t tick = 0, present = 0, frame = 0, frames = 0, driver = 0, ours = 0, camera = 0, timed = 0; } g_cpu_mark;
 
 gpu_split::Part SplitPartOf(const Ctx* x)
 {
@@ -1849,12 +1864,50 @@ void SplitPresent(ID3D11Device* device)
         "other_target, no_depth_test, several_targets and other_scene are scene work still shaded per pixel, by reason; many corners and few pixels "
         "means geometry, which no level changes; a part also holds the copies, clears and idle moments that follow it\"",
         static_cast<unsigned long long>(s.frame), s.level, s.width, s.height, r.whole_ms, r.apart_ms, r.marks, gpu_split::Describe(r).c_str());
+    const auto m = [](uint64_t v) { return double(v) / 1e6; };
+    na::eventlog::Emit("native11_pipeline_stats",
+        "frame=%llu block_rate=%u scene=%ux%u whole{ia_vertices_m=%.3f ia_primitives_m=%.3f vs_m=%.3f ps_m=%.3f clip_in_m=%.3f clip_out_m=%.3f cs_m=%.3f} "
+        "scene_in_blocks{ia_vertices_m=%.3f ia_primitives_m=%.3f vs_m=%.3f ps_m=%.3f clip_in_m=%.3f clip_out_m=%.3f} "
+        "why=\"the card's own counters (D3D11 pipeline statistics) over the same timed frame as native11_gpu_frame_split; vs below ia_vertices "
+        "means vertices reused from the card's cache; clip_out well below clip_in means most triangles are thrown away before any pixel\"",
+        static_cast<unsigned long long>(s.frame), s.level, s.width, s.height, m(r.counters.ia_vertices), m(r.counters.ia_primitives), m(r.counters.vs),
+        m(r.counters.ps), m(r.counters.c_invocations), m(r.counters.c_primitives), m(r.counters.cs), m(r.scene.ia_vertices), m(r.scene.ia_primitives),
+        m(r.scene.vs), m(r.scene.ps), m(r.scene.c_invocations), m(r.scene.c_primitives));
+}
+// Every 10 s: where the game's Present thread spends a frame, from the totals since the last line.
+void CpuSplitLine()
+{
+    auto& k = g_cpu_mark;
+    const uint64_t now = GetTickCount64();
+    if (!k.tick) { k.tick = now; return; }
+    if (now - k.tick < kSplitApartMs) return;
+    const double tsc_ms = TscPerMs();
+    const uint64_t present = g_cpu_present_tsc.load(), frame = g_cpu_frame_tsc.load(), frames = g_cpu_frames.load();
+    const uint64_t driver = g_tsc_draw_driver.load(), ours = g_tsc_draw_ours.load(), camera = g_tsc_camera.load(), timed = g_timed_frames.load();
+    if (tsc_ms > 0 && frames > k.frames && timed > k.timed) {
+        const double n = double(frames - k.frames), nt = double(timed - k.timed);
+        const double frame_ms = double(frame - k.frame) / tsc_ms / n, present_ms = double(present - k.present) / tsc_ms / n;
+        const double driver_ms = double(driver - k.driver) / tsc_ms / nt, ours_ms = double(ours - k.ours) / tsc_ms / nt;
+        const double camera_ms = double(camera - k.camera) / tsc_ms / nt;
+        const double rest = frame_ms - present_ms - driver_ms - ours_ms - camera_ms;
+        na::eventlog::Emit("native11_cpu_frame_split",
+            "block_rate=%u scene=%ux%u frames=%llu frame_ms=%.3f fps=%.1f in_present_ms=%.3f draw_calls_driver_ms=%.3f our_draw_hooks_ms=%.3f "
+            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f timed_frames=%llu "
+            "why=\"the game's Present thread per frame, averaged over the last 10 s: frame_ms and in_present_ms (blocked inside the real Present) "
+            "from every frame; draw_calls_driver_ms (inside the game's draw calls), our_draw_hooks_ms and our_camera_ms from one frame in eight; "
+            "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them\"",
+            g_coarse.load(std::memory_order_relaxed), g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(frames - k.frames), frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0, present_ms, driver_ms, ours_ms,
+            camera_ms, rest, static_cast<unsigned long long>(timed - k.timed));
+    }
+    k = {now, present, frame, frames, driver, ours, camera, timed};
 }
 // At the end of the same Present: maybe time the next frame.
 void SplitFrame(ID3D11Device* device, bool scene_known)
 {
     auto& s = g_split;
     s.handed = false;
+    if (s.on.load(std::memory_order_relaxed) && scene_known) CpuSplitLine();
     if (!s.on.load(std::memory_order_relaxed) || !scene_known || s.runs >= kSplitRuns || !s.split.Idle()) return;
     const uint64_t now = GetTickCount64();
     const uint32_t level = g_coarse.load(std::memory_order_relaxed);
@@ -6721,7 +6774,9 @@ HRESULT STDMETHODCALLTYPE Present_d(IDXGISwapChain* s, UINT sync, UINT flags)
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
     const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT hr = g_present(s, ours.sync, ours.flags);
+    HRESULT hr;
+    if (outer) { PresentTimer timer; hr = g_present(s, ours.sync, ours.flags); }
+    else hr = g_present(s, ours.sync, ours.flags);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE));
     if (outer) t_in_present = false;
     return hr;
@@ -6733,7 +6788,9 @@ HRESULT STDMETHODCALLTYPE Present1_d(IDXGISwapChain1* s, UINT sync, UINT flags, 
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
     const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT hr = g_present1(s, ours.sync, ours.flags, p);
+    HRESULT hr;
+    if (outer) { PresentTimer timer; hr = g_present1(s, ours.sync, ours.flags, p); }
+    else hr = g_present1(s, ours.sync, ours.flags, p);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE) &&
         (!p || (!p->DirtyRectsCount && !p->pScrollRect)));
     if (outer) t_in_present = false;

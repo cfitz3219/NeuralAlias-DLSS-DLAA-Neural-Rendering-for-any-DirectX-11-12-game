@@ -47,8 +47,12 @@ inline const char* Name(Part p)
 class Split {
 public:
     struct Sum { double ms = 0; uint64_t calls = 0, pixels = 0, vertices = 0; uint32_t runs = 0; };
+    // The card's own counters over the whole timed frame (D3D11 pipeline statistics, all parts summed).
+    struct Counters { uint64_t ia_vertices = 0, ia_primitives = 0, vs = 0, ps = 0, c_invocations = 0, c_primitives = 0, cs = 0; };
     struct Result {
         Sum part[size_t(Part::Count)];
+        Counters counters;
+        Counters scene;   // the same, for the scene_in_blocks part only
         double whole_ms = 0, apart_ms = 0;
         uint32_t marks = 0;
         const char* failed = nullptr; // why nothing was measured
@@ -123,6 +127,12 @@ public:
             to.calls += seg_[i].calls;
             to.pixels += s[i].PSInvocations;
             to.vertices += s[i].VSInvocations;
+            const auto add = [&](Counters& k) {
+                k.ia_vertices += s[i].IAVertices; k.ia_primitives += s[i].IAPrimitives; k.vs += s[i].VSInvocations;
+                k.ps += s[i].PSInvocations; k.c_invocations += s[i].CInvocations; k.c_primitives += s[i].CPrimitives; k.cs += s[i].CSInvocations;
+            };
+            add(out.counters);
+            if (seg_[i].part == Part::Scene) add(out.scene);
             ++to.runs;
             out.whole_ms += ms;
         }
