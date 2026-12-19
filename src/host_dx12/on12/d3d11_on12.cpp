@@ -1,4 +1,5 @@
 #include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
@@ -1815,7 +1816,9 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
                 ComPtr<IDXGISwapChain2> sc2;
                 if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(sc2->SetMaximumFrameLatency(want))) c->latency_applied = want;
             }
+            const uint64_t tw = now_us();
             WaitForSingleObjectEx(c->waitable, 1000, TRUE);
+            na::latency::NoteBlocked(now_us() - tw);
             ++c->latency_waits;
         }
         const uint64_t t0 = now_us();
@@ -1852,7 +1855,7 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
         c->queue->ExecuteCommandLists(1, lists);
         if (CopyObserver observe = g_copy_observer.load()) observe(c->queue.Get(), target.Get(), g_copy_observer_user.load());
         hr = c->queue->Signal(c->fence.Get(), c->fence_value + 1);
-        if (SUCCEEDED(hr)) { s->value = ++c->fence_value; s->timed = c->queries != nullptr; g_tcopies.fetch_add(1, std::memory_order_relaxed); }
+        if (SUCCEEDED(hr)) { s->value = ++c->fence_value; s->timed = c->queries != nullptr; g_tcopies.fetch_add(1, std::memory_order_relaxed); na::latency::MarkCardWork(c->fence.Get(), c->fence_value); }
         else { s->value = UINT64_MAX; g_tcopy_failures.fetch_add(1); g_tlast_hr.store(hr); }
         uint64_t copied = 0;
         if (FAILED(hr = c->fences->SignalEffects(&copied)) || FAILED(hr = c->fences->WaitNative(copied))) {

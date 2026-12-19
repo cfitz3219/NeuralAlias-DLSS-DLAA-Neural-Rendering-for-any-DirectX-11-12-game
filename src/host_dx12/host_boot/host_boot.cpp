@@ -143,6 +143,11 @@ DWORD WINAPI InitThread(LPVOID)
     // NeuralAlias from timing it at Present for one game. Nothing happens without an NVIDIA driver.
     na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
     na::latency::Initialize();
+    // Live comparison of Reflex and the Frame Pacer prototype: test builds only, set in the INI by hand.
+    if (const UINT ab = GetPrivateProfileIntW(L"latency", L"ab_test_seconds", 0, g_ini)) {
+        na::latency::ConfigurePacerTest(ab);
+        boot_log("frame_pacer_ab: Off, Reflex and the Frame Pacer take turns while the game plays (latency ab_test_seconds)");
+    }
     boot_log(na::latency::DriverReady() ? "reflex: NVIDIA low-latency functions ready (timed at Present unless the game has its own Reflex)"
                                         : "reflex: NVIDIA low-latency functions not available; the Reflex switch is greyed out");
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
