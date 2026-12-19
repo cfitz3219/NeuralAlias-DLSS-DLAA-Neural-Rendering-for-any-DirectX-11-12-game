@@ -62,7 +62,7 @@ RenderDeviceCheck render_check;
 Microsoft::WRL::ComPtr<IUnknown> presentation_fallback;
 Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_context;
 uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
-std::atomic<uint64_t> queue_waits{0}, queue_timeouts{0}, queue_wait_us{0};
+const char* fallback_reason = "none"; // literal, guarded by present_lock
 Microsoft::WRL::ComPtr<IUnknown> present_device;
 HWND present_window = nullptr;
 const char* present_kind = "none";
@@ -329,8 +329,12 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             if (presentation_fallback && device == present_device.Get()) {
                 const bool ok = s.status_valid && (requested < 0 || (s.set_result == NVAPI_OK &&
                                 (!regular_poll || (s.low_latency != 0) == (requested > 0))));
-                if (!ok || regular_poll)
+                if (!ok || regular_poll) {
                     render_check.Poll(ok, requested >= 0 && get_latency && s.foreground, matched);
+                    if (render_check.failed && !s.status_valid) fallback_reason = "status_failed";
+                    else if (render_check.failed && s.set_result != NVAPI_OK) fallback_reason = "mode_failed";
+                    else if (render_check.failed) fallback_reason = !ok ? "mode_unconfirmed" : "no_frame_reports";
+                }
             }
         }
     }
@@ -366,6 +370,7 @@ Stats GetStats() {
       s.present_result = present_last; s.chain_switches = binding.switches;
       s.input_samples = input_samples; s.render_boundaries = render_boundaries;
       s.render_misses = render_misses; s.device_fallbacks = device_fallbacks;
+      s.fallback_reason = fallback_reason;
       for (int m = 0; m < 3; ++m) {
           s.cpu_to_present_ms[m] = cpu_to_present.Mean(m);
           s.cpu_to_present_frames[m] = cpu_to_present.Frames(m);
@@ -374,9 +379,6 @@ Stats GetStats() {
     { std::lock_guard<std::mutex> lock(stats_lock);
       s.render_p95 = render_samples.Read().p95; s.gpu_frame_ms = gpu_frame_samples.Read().mean;
       for (int m = 0; m < 3; ++m) { s.mode_ms[static_cast<size_t>(m)] = by_mode.Mean(m); s.mode_frames[static_cast<size_t>(m)] = by_mode.Frames(m); } }
-    s.queue_waits = queue_waits.load();
-    s.queue_timeouts = queue_timeouts.load();
-    if (s.queue_waits) s.queue_wait_ms = static_cast<float>(queue_wait_us.load()) / (1000.f * static_cast<float>(s.queue_waits));
     return s;
 }
 
@@ -385,26 +387,13 @@ void NoteGameQueue(IDXGISwapChain* chain, ID3D12CommandQueue* queue)
     if (t_present_depth == 1 && t_game_chain == chain) t_game_queue = queue;
 }
 
-bool PaceGeneratedFrames(IDXGISwapChain* chain)
-{
-    return chain && t_present_depth == 1 && t_game_chain == chain &&
-           !external_owner.load() && settings::Get().reflex_mode.load() > 0;
-}
-
-void RecordQueueWait(float ms, bool timed_out)
-{
-    queue_wait_us.fetch_add(static_cast<uint64_t>(ms * 1000.f));
-    ++queue_waits;
-    if (timed_out) ++queue_timeouts;
-}
-
 namespace {
 void SignalError(NvAPI_Status result)
 {
     std::lock_guard<std::mutex> lock(present_lock);
     ++present_error_count;
     present_last = result;
-    if (presentation_fallback) render_check.failed = true;
+    if (presentation_fallback) { render_check.failed = true; fallback_reason = "marker_failed"; }
 }
 
 // Resolve the frame on the same thread that started it. A menu, a secondary chain
@@ -490,6 +479,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         present_device = std::move(resolved); present_kind = kind; present_window = found;
         presentation_fallback = std::move(fallback); game_context = std::move(context);
         render_check = {};
+        fallback_reason = "none";
         present_frames.Reset();
     }
     {
@@ -544,6 +534,7 @@ void GamePresentEnd(const PresentToken& token)
         if (end_result != NVAPI_OK) { ++present_error_count; present_last = end_result; }
         else if (token.frame_mode == settings::Get().reflex_mode.load()) completed_modes.Record(token.frame, token.frame_mode);
         if (presentation_fallback && (render_check.failed || end_result != NVAPI_OK)) {
+            if (end_result != NVAPI_OK) fallback_reason = "present_end_failed";
             replacement = std::move(presentation_fallback);
             present_device = replacement; present_kind = "d3d12_presenting_dx11"; window = present_window;
             present_owner.store(replacement.Get(), std::memory_order_release);
@@ -579,7 +570,7 @@ void GamePresentEnd(const PresentToken& token)
         ++present_sleep_count; present_last = result;
         if (result != NVAPI_OK) {
             ++present_error_count;
-            if (presentation_fallback) render_check.failed = true;
+            if (presentation_fallback) { render_check.failed = true; fallback_reason = "sleep_failed"; }
         }
         sleep_samples.Add(slept_ms);
         if (!present_frames.open) {

@@ -375,10 +375,10 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     } else if (l.recent.frames) {
         if (!l.recent.FormatComparison(text, GetTickCount64())) {
             if (mode > 0)
-                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish. Select Off to compare.",
+                std::snprintf(text, sizeof text, "%s %.2f ms to GPU finish. Select Off to compare.",
                               mode == 2 ? "Boost" : "On", l.recent.Mean());
             else
-                std::snprintf(text, sizeof text, "%s %.1f ms to GPU finish (%u frames).",
+                std::snprintf(text, sizeof text, "%s %.2f ms to GPU finish (%u frames).",
                               mode == 0 ? "Off" : "Game", l.recent.Mean(), l.recent.frames);
         }
     } else if (l.latency_result == 0) {
