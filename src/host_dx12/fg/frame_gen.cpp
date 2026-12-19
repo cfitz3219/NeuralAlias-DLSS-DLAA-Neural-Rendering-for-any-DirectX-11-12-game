@@ -753,6 +753,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!receipt->list) g.pending_count.fetch_add(1, std::memory_order_release);
     receipt->list = list;
     receipt->in = in;
+    receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
+                             md.Width == in.render_w && md.Height == in.render_h;
     receipt->in.depth = receipt->in.motion = nullptr;
     receipt->depth = g.recording_depth;
     receipt->motion = g.recording_motion;
@@ -928,14 +930,30 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         return 0;
     }
     g.inputs_fresh = 0;
-    if (!f.picture.Matches(g.last_in.picture) ||
-        (f.picture.source != nr::FrameSource::External && (f.width != g.last_in.out_w || f.height != g.last_in.out_h))) {
+    const auto match = MatchInputs(f, g.last_in);
+    if (match != InputMatch::Exact) {
+        // First occurrence only. Keep identity failures distinct from a size rejection.
+        static unsigned logged = 0; // protected by g.m
+        const unsigned bit = 1u << static_cast<unsigned>(match);
+        if (!(logged & bit)) {
+            logged |= bit;
+            na::eventlog::Emit("fg_inputs", "%s picture=%u/%llu inputs=%u/%llu grid=%ux%u scene=%ux%u display=%ux%u submitted=%u whole_grid=%u",
+                match == InputMatch::ScaledScene ? "scaled scene accepted" : match == InputMatch::WrongFrame ? "frame mismatch" : "size rejected",
+                static_cast<unsigned>(f.picture.source), static_cast<unsigned long long>(f.picture.ordinal),
+                static_cast<unsigned>(g.last_in.picture.source), static_cast<unsigned long long>(g.last_in.picture.ordinal),
+                g.last_in.render_w, g.last_in.render_h, g.last_in.out_w, g.last_in.out_h, f.width, f.height,
+                f.submitted_scene ? 1u : 0u, g.last_in.whole_grid ? 1u : 0u);
+        }
+    }
+    if (match == InputMatch::WrongFrame || match == InputMatch::WrongSize) {
         g.need_reset = 1;
         g.last_count = 0;
         g.active.store(0);
         g.skipped.fetch_add(1);
         g.missing_inputs.fetch_add(1);
-        set_reason("Frame Generation is waiting for depth and motion from this exact displayed picture.");
+        set_reason(match == InputMatch::WrongFrame ?
+            "Frame Generation is waiting for depth and motion from this exact displayed picture." :
+            "Frame Generation needs the complete scene at a size that matches the displayed picture.");
         return 0;
     }
     if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
