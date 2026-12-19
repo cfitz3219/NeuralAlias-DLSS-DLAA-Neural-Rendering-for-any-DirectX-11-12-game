@@ -362,36 +362,20 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
     if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
-    const size_t now = static_cast<size_t>(s.reflex);
-    char text[160];
-    if (l.timing == na::latency::Timing::Present && !l.present_frames) {
-        s.reflex_note = "Waiting for the first game frame."; return;
-    } else if (l.recent.settings.mode != mode || !l.available) {
-        s.reflex_note = "Waiting for the current Reflex setting."; return;
-    } else if (mode >= 0 && l.set_result != 0) {
-        s.reflex_note = "The driver did not apply this Reflex setting."; return;
-    } else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0))) {
-        s.reflex_note = "Waiting for the driver to confirm Reflex."; return;
-    } else if (l.recent.confirmed) {
-        if (!l.recent.FormatComparison(text, GetTickCount64())) {
-            const bool input = l.recent.HasInput(GetTickCount64());
-            std::snprintf(text, sizeof text, "%s to GPU | %s %.2f ms%s",
-                          input ? "Input read" : "Frame start",
-                          mode == 2 ? "Boost" : mode == 1 ? "On" : mode == 0 ? "Off" : "Game",
-                          input ? l.recent.last_input_ms : l.recent.Mean(),
-                          mode > 0 ? " | Select Off to compare" : "");
-        }
-    } else if (l.latency_result == 0) {
-        s.reflex_note = "Waiting for fresh GPU timing."; return;
-    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
-        std::snprintf(text, sizeof text, "No GPU timing. CPU to Present %.1f ms (session average).", l.cpu_to_present_ms[now]);
-    } else {
-        s.reflex_note = "No GPU delay reading from the driver."; return;
-    }
-    if (l.menu_reading) s.reflex_note = std::string("Menu | ") + text;
-    else if (l.recent.confirmed && GetTickCount64() > l.recent.measured_at + 1000)
-        s.reflex_note = std::string("Last play | ") + text;
-    else s.reflex_note = text;
+    const char* status = nullptr;
+    if (l.timing == na::latency::Timing::Present && !l.present_frames)
+        status = "Waiting for the first game frame.";
+    else if (l.last_gameplay.settings.mode != mode || !l.available)
+        status = "Waiting for the current Reflex setting.";
+    else if (mode >= 0 && l.set_result != 0)
+        status = "The driver did not apply this Reflex setting.";
+    else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0)))
+        status = "Waiting for the driver to confirm Reflex.";
+    else if (!l.last_gameplay.confirmed && l.latency_result != 0)
+        status = "No GPU timing from the driver.";
+    char text[192];
+    l.last_gameplay.FormatGameplay(text, status);
+    s.reflex_note = text;
 }
 
 static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, bool offered)

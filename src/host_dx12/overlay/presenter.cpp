@@ -2330,7 +2330,7 @@ HRESULT Present(const PresentArgs& a)
     ComPtr<ID3D12Device> latency_device;
     DXGI_SWAP_CHAIN_DESC latency_desc{};
     if (SUCCEEDED(a.queue->GetDevice(IID_PPV_ARGS(&latency_device))) && SUCCEEDED(a.sc->GetDesc(&latency_desc)))
-        na::latency::Update(latency_device.Get(), latency_desc.OutputWindow);
+        na::latency::Update(latency_device.Get(), latency_desc.OutputWindow, a.menu_open);
     const bool nonblocking = (a.flags & DXGI_PRESENT_DO_NOT_WAIT) != 0;
     const bool inline_request = nonblocking || a.pp;
     std::unique_lock<std::mutex> lock(c->m, std::defer_lock);

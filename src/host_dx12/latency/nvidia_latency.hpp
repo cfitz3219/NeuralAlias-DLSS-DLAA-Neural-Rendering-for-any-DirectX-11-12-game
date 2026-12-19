@@ -20,8 +20,7 @@ struct Stats {
     int32_t latency_result = -1;
     uint64_t latency_polls = 0, latency_polls_ok = 0;
     uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
-    RecentDelay recent, menu_recent, last_gameplay;
-    bool menu_reading = false;
+    RecentDelay recent, last_gameplay; // live poll for the log, frozen gameplay for the UI
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
@@ -58,7 +57,7 @@ bool DriverReady();
 // Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
 // Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
 // Sleep is timed at the game's Present (GamePresentEnd below).
-void Update(IUnknown* device, HWND window);
+void Update(IUnknown* device, HWND window, bool menu_open);
 void EngineBegin(uint64_t frame);
 void EngineMark(uint64_t frame, Phase phase);
 void GeneratedPresent(uint64_t frame, bool end);

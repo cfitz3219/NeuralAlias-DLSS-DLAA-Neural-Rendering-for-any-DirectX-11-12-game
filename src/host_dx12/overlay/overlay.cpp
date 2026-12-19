@@ -951,7 +951,7 @@ int format_path_line(char* lm, size_t size, const na::latency::Stats& l)
 {
     const auto w = na::on12::GetProxyWaitStats();
     return snprintf(lm, size, "reflex_path reading=%s reading_at_ms=%llu overlap_mode=%u overlap_result=%d async_result=%d driver_present_ms=%.3f driver_present_n=%u gpu_active_ms=%.3f gpu_active_n=%u input_other_thread=%llu late_input_frames=%llu pcl=%u real_calls=%llu real_accepted=%llu generated_calls=%llu generated_accepted=%llu real_id=%llu generated_id=%llu generated_index=%u async_marks=%llu async_errors=%llu proxy_before_input=%llu mean_ms=%.3f proxy_after_draw=%llu mean_ms=%.3f proxy_timeouts=%llu proxy_errors=%llu\r\n",
-                    l.menu_reading ? "overlay" : "game", l.recent.measured_at, l.overlap_mode, l.overlap_result, l.async_result, l.driver_present_ms, l.driver_present_count,
+                    l.recent.confirmed && !l.recent.mixed ? "game" : "waiting", l.recent.confirmed ? l.recent.measured_at : 0ull, l.overlap_mode, l.overlap_result, l.async_result, l.driver_present_ms, l.driver_present_count,
                     l.gpu_active_ms, l.gpu_active_count, l.input_other_thread, l.late_input_frames, l.pcl_available, l.actual_real, l.accepted_real,
                     l.actual_generated, l.accepted_generated, l.last_real_frame, l.last_generated_frame,
                     l.last_generated_index, l.async_marks, l.async_errors, w.early, w.early ? w.early_us / (1000.0 * w.early) : 0.0,
