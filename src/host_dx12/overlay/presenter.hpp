@@ -189,6 +189,7 @@ struct LiveStats {
     uint32_t live = 0, ready = 0, preparing = 0, inline_owner = 1;
     uint64_t frames_inline = 0, frames_worker = 0;
     uint64_t skipped_no_hudfree = 0, skipped_menu = 0, skipped_preparing = 0, skipped_veto = 0;
+    uint64_t real_slot_kept = 0, real_slot_ended = 0; // frames whose real picture kept its slot; times the delay eased out
     uint64_t skipped_hud_search = 0; // generated pictures held back while the HUD-free variant found its copy point
     // GPU milliseconds, last and smoothed: Off path copy; x2 path: real-frame copy, HUD-free copy,
     // Frame Generation evaluate, HUD paste.
