@@ -370,16 +370,16 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         s.reflex_note = "Waiting for the current Reflex setting."; return;
     } else if (mode >= 0 && l.set_result != 0) {
         s.reflex_note = "The driver did not apply this Reflex setting."; return;
-    } else if (mode >= 0 && l.status_valid && (l.low_latency != 0) != (mode > 0)) {
+    } else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0))) {
         s.reflex_note = "Waiting for the driver to confirm Reflex."; return;
-    } else if (l.recent.frames) {
+    } else if (l.recent.confirmed) {
         if (!l.recent.FormatComparison(text, GetTickCount64())) {
-            if (mode > 0)
-                std::snprintf(text, sizeof text, "%s %.2f ms to GPU finish. Select Off to compare.",
-                              mode == 2 ? "Boost" : "On", l.recent.Mean());
-            else
-                std::snprintf(text, sizeof text, "%s %.2f ms to GPU finish (%u frames).",
-                              mode == 0 ? "Off" : "Game", l.recent.Mean(), l.recent.frames);
+            const bool input = l.recent.HasInput(GetTickCount64());
+            std::snprintf(text, sizeof text, "%s to GPU | %s %.2f ms%s",
+                          input ? "Input read" : "Frame start",
+                          mode == 2 ? "Boost" : mode == 1 ? "On" : mode == 0 ? "Off" : "Game",
+                          input ? l.recent.last_input_ms : l.recent.Mean(),
+                          mode > 0 ? " | Select Off to compare" : "");
         }
     } else if (l.latency_result == 0) {
         s.reflex_note = "Waiting for fresh GPU timing."; return;

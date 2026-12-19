@@ -62,6 +62,9 @@ struct State {
     DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
     uint32_t in_w = 0, in_h = 0;
     EvalInputs last_in{};
+    // Guarded by m. Remember which mapping supplied the interpolation history.
+    uint32_t scene_w = 0, scene_h = 0, display_w = 0, display_h = 0;
+    unsigned logged_matches = 0;
     uint32_t have_inputs = 0;
     uint32_t inputs_fresh = 0; // an evaluate happened since the last Generate
     // Route B: motion prepared for Frame Generation (fill + dead zone) and for the steadying (fill only).
@@ -931,13 +934,14 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
     }
     g.inputs_fresh = 0;
     const auto match = MatchInputs(f, g.last_in);
-    if (match != InputMatch::Exact) {
-        // First occurrence only. Keep identity failures distinct from a size rejection.
-        static unsigned logged = 0; // protected by g.m
+    const bool changed = g.scene_w != g.last_in.out_w || g.scene_h != g.last_in.out_h ||
+                         g.display_w != f.width || g.display_h != f.height;
+    {
         const unsigned bit = 1u << static_cast<unsigned>(match);
-        if (!(logged & bit)) {
-            logged |= bit;
+        if (!(g.logged_matches & bit)) {
+            g.logged_matches |= bit;
             na::eventlog::Emit("fg_inputs", "%s picture=%u/%llu inputs=%u/%llu grid=%ux%u scene=%ux%u display=%ux%u submitted=%u whole_grid=%u",
+                match == InputMatch::Exact ? "matching picture" :
                 match == InputMatch::ScaledScene ? "scaled scene accepted" : match == InputMatch::WrongFrame ? "frame mismatch" : "size rejected",
                 static_cast<unsigned>(f.picture.source), static_cast<unsigned long long>(f.picture.ordinal),
                 static_cast<unsigned>(g.last_in.picture.source), static_cast<unsigned long long>(g.last_in.picture.ordinal),
@@ -955,6 +959,15 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
             "Frame Generation is waiting for depth and motion from this exact displayed picture." :
             "Frame Generation needs the complete scene at a size that matches the displayed picture.");
         return 0;
+    }
+    if (changed) {
+        // A change of reconstruction size can keep the same render grid
+        // and textures. Never interpolate across the old color mapping.
+        g.scene_w = g.last_in.out_w; g.scene_h = g.last_in.out_h;
+        g.display_w = f.width; g.display_h = f.height;
+        g.need_reset = 1;
+        g.last_count = 0;
+        g.logged_matches = 1u << static_cast<unsigned>(match);
     }
     if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
         g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
@@ -1186,6 +1199,7 @@ void Shutdown()
     g.have_inputs = 0;
     g.inputs_fresh = 0;
     g.in_w = g.in_h = 0;
+    g.scene_w = g.scene_h = g.display_w = g.display_h = g.logged_matches = 0;
     g.feat_w = g.feat_h = g.feat_rw = g.feat_rh = 0;
     g.feat_format = DXGI_FORMAT_UNKNOWN;
     g.feat_hudless = 0;

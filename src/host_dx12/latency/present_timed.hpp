@@ -99,9 +99,14 @@ struct PresentFrames {
 // NVAPI returns a window of old frame IDs, including after a mode change. Only credit our
 // completed frame to the position it actually ran under. A reused slot rejects the older ID.
 struct CompletedModes {
-    struct Entry { uint64_t id = 0; int mode = -1; };
+    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; };
     std::array<Entry, 256> frames{};
-    void Record(uint64_t id, int mode) { if (id) frames[id % frames.size()] = {id, mode}; }
+    void Record(uint64_t id, int mode, uint32_t generated = 0) {
+        if (id) frames[id % frames.size()] = {id, mode, generated};
+    }
+    uint32_t Generated(uint64_t id) const {
+        return Find(id) >= 0 ? frames[id % frames.size()].generated : 0u;
+    }
     int Find(uint64_t id) const {
         const auto& slot = frames[id % frames.size()];
         return id && slot.id == id ? slot.mode : -1;
@@ -144,17 +149,32 @@ struct FrameSignals {
     }
 };
 
-// A bridged DX11 device can accept the mode but never report completed frames.
-// Keep its presenting device as a one-way fallback, without alternating every frame.
+// Only count consecutive, settled foreground polls on one mode. A startup
+// disagreement or a background window tells us nothing about DX11 support.
 struct RenderDeviceCheck {
-    unsigned empty = 0;
+    unsigned empty = 0, disagreements = 0;
     bool failed = false;
+    void ResetEvidence() { empty = disagreements = 0; }
     void Poll(bool accepted, bool foreground, bool matched)
     {
-        if (!accepted) failed = true;
-        else if (!foreground || matched) empty = 0;
-        else if (++empty >= 4) failed = true;
+        if (!foreground) { ResetEvidence(); return; }
+        if (!accepted) {
+            empty = 0;
+            if (++disagreements >= 3) failed = true;
+        } else {
+            disagreements = 0;
+            if (matched) empty = 0;
+            else if (++empty >= 4) failed = true;
+        }
     }
+};
+
+// Never attribute a delayed presentation to a rebuilt chain or to a
+// different controller. No saved raw device pointer is dereferenced.
+struct Submission {
+    uint64_t frame = 0, generation = 0;
+    int mode = -1;
+    bool Current(uint64_t epoch) const { return frame && generation == epoch; }
 };
 
 // A poll can contain frames from before a switch, even on a return to the same
@@ -174,14 +194,27 @@ struct RecentDelay {
     bool primed = false;
     uint32_t frames = 0;
     float sum_ms = 0;
-    float off_ms = 0;
-    uint64_t off_at = 0;
+    float off_ms = 0, off_input_ms = 0;
+    uint32_t off_inputs = 0;
+    bool confirmed = false;
+    // Compare real frames with the same number of accepted intermediates.
+    uint32_t generated = 0, off_generated = 0, last_input_generated = 0;
+    bool mixed = false;
+    float last_input_ms = 0;
+    uint64_t last_input_at = 0;
+    uint32_t last_inputs = 0;
+    uint64_t off_at = 0, off_input_at = 0;
     uint32_t inputs = 0;
     float input_sum_ms = 0;
 
     void Restart(Settings current, uint64_t last_started)
     {
-        if (current.mode <= 0 || !settings.SameSetup(current)) off_ms = 0;
+        if (current.mode <= 0 || !settings.SameSetup(current)) {
+            off_ms = off_input_ms = 0;
+            off_inputs = 0;
+        }
+        confirmed = false;
+        last_inputs = 0;
         settings = current;
         after = last_started;
         primed = false;
@@ -192,14 +225,16 @@ struct RecentDelay {
     {
         frames = 0; sum_ms = 0;
         inputs = 0; input_sum_ms = 0;
-        if (!succeeded) off_ms = 0;
+        mixed = confirmed = false;
         const bool ready = succeeded && primed;
         if (succeeded) primed = true;
         return ready;
     }
-    void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0)
+    void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0, uint32_t accepted = 0)
     {
         if (id <= after || frame_mode < 0 || frame_mode != settings.mode || !(ms > 0.f && ms <= 1000.f)) return;
+        if (!frames) generated = accepted;
+        else if (generated != accepted) mixed = true;
         ++frames; sum_ms += ms;
         if (input_ms > 0 && input_ms <= ms) { ++inputs; input_sum_ms += input_ms; }
     }
@@ -207,29 +242,45 @@ struct RecentDelay {
     float Mean() const { return frames ? sum_ms / static_cast<float>(frames) : 0.f; }
     void FinishPoll(uint64_t now, bool mode_confirmed)
     {
-        if (!mode_confirmed) off_ms = 0;
-        else if (settings.mode == 0 && frames) {
+        confirmed = mode_confirmed && frames >= 4;
+        if (!confirmed) return;
+        if (!mixed && inputs >= 4) {
+            last_input_generated = generated;
+            last_input_ms = InputMean();
+            last_input_at = now;
+            last_inputs = inputs;
+        }
+        if (settings.mode == 0 && !mixed) {
+            off_generated = generated;
             off_ms = Mean();
             off_at = now;
+            if (inputs >= 4) { off_input_ms = InputMean(); off_inputs = inputs; off_input_at = now; }
+            else if (last_input_generated != generated || now - last_input_at > 5000) off_inputs = 0;
         }
     }
     float OffReference(uint64_t now) const
     {
-        // Long sessions can cover unrelated scenes. Require a fresh Off sample after 30 s.
-        return settings.mode > 0 && frames && now >= off_at && now - off_at <= 30000 ? off_ms : 0.f;
+        return settings.mode > 0 && confirmed && !mixed && generated == off_generated && now >= off_at && now - off_at <= 120000 ? off_ms : 0.f;
+    }
+    bool HasInput(uint64_t now) const
+    {
+        // Keep the gameplay reading briefly while the menu captures input.
+        return confirmed && !mixed && generated == last_input_generated && last_inputs >= 4 && now >= last_input_at && now - last_input_at <= 5000;
     }
     template<size_t N>
     bool FormatComparison(char (&text)[N], uint64_t now) const
     {
-        const float baseline = OffReference(now);
-        if (!baseline) return false;
+        if (!OffReference(now)) return false;
+        const bool input = off_inputs >= 4 && HasInput(now) && now >= off_input_at && now - off_input_at <= 120000;
+        const float baseline = input ? off_input_ms : off_ms;
         // Use the log's precision and subtract the displayed values.
         const int off = static_cast<int>(baseline * 100.f + 0.5f);
-        const int active = static_cast<int>(Mean() * 100.f + 0.5f);
+        const int active = static_cast<int>((input ? last_input_ms : Mean()) * 100.f + 0.5f);
         const int diff = active - off;
         const char* mode = settings.mode == 2 ? "Boost" : "On";
-        std::snprintf(text, N, "Last Off %.2f ms | %s %.2f ms (%+.2f ms)",
-                      off / 100.0, mode, active / 100.0, diff / 100.0);
+        std::snprintf(text, N, "%s to GPU | Off %.2f ms (%llus ago) | %s %.2f ms (%+.2f)",
+                      input ? "Input read" : "Frame start", off / 100.0,
+                      static_cast<unsigned long long>((now - (input ? off_input_at : off_at)) / 1000), mode, active / 100.0, diff / 100.0);
         return true;
     }
 };
