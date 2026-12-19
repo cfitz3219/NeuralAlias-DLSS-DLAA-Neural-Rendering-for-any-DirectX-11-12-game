@@ -62,6 +62,9 @@ struct State {
     DXGI_FORMAT motion_format = DXGI_FORMAT_UNKNOWN;
     uint32_t in_w = 0, in_h = 0;
     EvalInputs last_in{};
+    // Guarded by m. Remember which mapping supplied the interpolation history.
+    uint32_t scene_w = 0, scene_h = 0, display_w = 0, display_h = 0;
+    unsigned logged_matches = 0;
     uint32_t have_inputs = 0;
     uint32_t inputs_fresh = 0; // an evaluate happened since the last Generate
     // Route B: motion prepared for Frame Generation (fill + dead zone) and for the steadying (fill only).
@@ -753,6 +756,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     if (!receipt->list) g.pending_count.fetch_add(1, std::memory_order_release);
     receipt->list = list;
     receipt->in = in;
+    receipt->in.whole_grid = dd.Width == in.render_w && dd.Height == in.render_h &&
+                             md.Width == in.render_w && md.Height == in.render_h;
     receipt->in.depth = receipt->in.motion = nullptr;
     receipt->depth = g.recording_depth;
     receipt->motion = g.recording_motion;
@@ -928,15 +933,41 @@ uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const F
         return 0;
     }
     g.inputs_fresh = 0;
-    if (!f.picture.Matches(g.last_in.picture) ||
-        (f.picture.source != nr::FrameSource::External && (f.width != g.last_in.out_w || f.height != g.last_in.out_h))) {
+    const auto match = MatchInputs(f, g.last_in);
+    const bool changed = g.scene_w != g.last_in.out_w || g.scene_h != g.last_in.out_h ||
+                         g.display_w != f.width || g.display_h != f.height;
+    {
+        const unsigned bit = 1u << static_cast<unsigned>(match);
+        if (!(g.logged_matches & bit)) {
+            g.logged_matches |= bit;
+            na::eventlog::Emit("fg_inputs", "%s picture=%u/%llu inputs=%u/%llu grid=%ux%u scene=%ux%u display=%ux%u submitted=%u whole_grid=%u",
+                match == InputMatch::Exact ? "matching picture" :
+                match == InputMatch::ScaledScene ? "scaled scene accepted" : match == InputMatch::WrongFrame ? "frame mismatch" : "size rejected",
+                static_cast<unsigned>(f.picture.source), static_cast<unsigned long long>(f.picture.ordinal),
+                static_cast<unsigned>(g.last_in.picture.source), static_cast<unsigned long long>(g.last_in.picture.ordinal),
+                g.last_in.render_w, g.last_in.render_h, g.last_in.out_w, g.last_in.out_h, f.width, f.height,
+                f.submitted_scene ? 1u : 0u, g.last_in.whole_grid ? 1u : 0u);
+        }
+    }
+    if (match == InputMatch::WrongFrame || match == InputMatch::WrongSize) {
         g.need_reset = 1;
         g.last_count = 0;
         g.active.store(0);
         g.skipped.fetch_add(1);
         g.missing_inputs.fetch_add(1);
-        set_reason("Frame Generation is waiting for depth and motion from this exact displayed picture.");
+        set_reason(match == InputMatch::WrongFrame ?
+            "Frame Generation is waiting for depth and motion from this exact displayed picture." :
+            "Frame Generation needs the complete scene at a size that matches the displayed picture.");
         return 0;
+    }
+    if (changed) {
+        // A change of reconstruction size can keep the same render grid
+        // and textures. Never interpolate across the old color mapping.
+        g.scene_w = g.last_in.out_w; g.scene_h = g.last_in.out_h;
+        g.display_w = f.width; g.display_h = f.height;
+        g.need_reset = 1;
+        g.last_count = 0;
+        g.logged_matches = 1u << static_cast<unsigned>(match);
     }
     if(f.engine_frame && !g.last_in.camera_free && g.last_in.engine_frame!=f.engine_frame) { // Route B has no engine frame to match
         g.need_reset=1; g.active.store(0); g.skipped.fetch_add(1);
@@ -1168,6 +1199,7 @@ void Shutdown()
     g.have_inputs = 0;
     g.inputs_fresh = 0;
     g.in_w = g.in_h = 0;
+    g.scene_w = g.scene_h = g.display_w = g.display_h = g.logged_matches = 0;
     g.feat_w = g.feat_h = g.feat_rw = g.feat_rh = 0;
     g.feat_format = DXGI_FORMAT_UNKNOWN;
     g.feat_hudless = 0;

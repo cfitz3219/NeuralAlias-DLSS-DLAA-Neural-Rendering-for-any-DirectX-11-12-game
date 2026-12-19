@@ -278,7 +278,12 @@ public:
             ((s.n.go && value == s.began_value) || (s.proven_at && value == s.proven_value));
         if (changed || experimenting) CancelProof(s);
         if (changed) {
-            s.changed_at = now_ms ? now_ms : 1;
+            // Withholding generated pictures invalidates queued work immediately. It is
+            // not a tuning change. A fresh picture that passes the HUD and GPU checks can
+            // ask for its normal permit as soon as it is ready, even just after a menu.
+            const bool safety_hold = c == Control::FrameGen && lane == kLaneShared &&
+                                     !experimenting && !judged_by_value && value == 0;
+            s.changed_at = safety_hold ? 0 : (now_ms ? now_ms : 1);
             if (holder_ >= 0 && holder_ != int(i)) ++slots_[holder_].n.disturbed;
         }
         if (experimenting && !s.live) {

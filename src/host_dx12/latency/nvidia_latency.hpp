@@ -11,11 +11,16 @@
 namespace na::latency {
 struct Stats {
     uint32_t available = 0, status_valid = 0, low_latency = 0;
+    uint32_t sleep_interval_us = 0, overlap_mode = 0;
+    int32_t overlap_result = -1, async_result = 0;
+    float gpu_active_ms = 0, driver_present_ms = 0;
+    uint32_t gpu_active_count = 0, driver_present_count = 0;
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
     int32_t latency_result = -1;
-    uint64_t latency_polls = 0;
-    uint64_t game_mode_calls = 0, native_samples = 0;
+    uint64_t latency_polls = 0, latency_polls_ok = 0;
+    uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
+    RecentDelay recent, last_gameplay; // live poll for the log, frozen gameplay for the UI
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
@@ -29,6 +34,12 @@ struct Stats {
     const char* timing_why = "";
     const char* present_device = "none"; // which device the driver is told about
     uint64_t present_frames = 0, present_sleeps = 0, present_errors = 0, chain_switches = 0;
+    uint64_t input_other_thread = 0, late_input_frames = 0;
+    uint64_t actual_real = 0, actual_generated = 0, accepted_real = 0, accepted_generated = 0;
+    uint64_t async_marks = 0, async_errors = 0, last_real_frame = 0, last_generated_frame = 0;
+    uint32_t last_generated_index = 0;
+    uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
+    const char* fallback_reason = "none";
     int32_t present_result = -1;
     float sleep_ms = 0, sleep_p95 = 0;   // time the game's thread waited in the driver's Sleep (last 256 frames)
     float render_p95 = 0, gpu_frame_ms = 0; // driver report: frame start to GPU end (95th percentile), GPU frame time
@@ -46,7 +57,7 @@ bool DriverReady();
 // Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
 // Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
 // Sleep is timed at the game's Present (GamePresentEnd below).
-void Update(IUnknown* device, HWND window);
+void Update(IUnknown* device, HWND window, bool menu_open);
 void EngineBegin(uint64_t frame);
 void EngineMark(uint64_t frame, Phase phase);
 void GeneratedPresent(uint64_t frame, bool end);
@@ -63,6 +74,31 @@ struct PresentToken {
     int frame_mode = -1;
     Microsoft::WRL::ComPtr<IUnknown> device;
 };
-PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags);
+PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open);
 void GamePresentEnd(const PresentToken& token);
+
+// These calls only identify when the game read input or began graphics work.
+// No input values are passed. Source is an identity, never dereferenced here.
+void NoteGameQueue(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
+void GameInputRead();
+bool InputWindowOpen();
+// Transfer the real frame exactly once, at inline presentation or job publication.
+Submission TakeSubmission(IDXGISwapChain* chain);
+void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned generated_index,
+                      bool end, HRESULT result = S_OK, bool worker = false);
+bool DeferProxyWait(IDXGISwapChain* chain);
+template<class F> HRESULT DirectPresent(IDXGISwapChain* chain, F&& call)
+{
+    const auto shot = TakeSubmission(chain);
+    MarkPresentation(shot, nullptr, 0, false);
+    const HRESULT hr = call();
+    MarkPresentation(shot, nullptr, 0, true, hr);
+    return hr;
+}
+extern thread_local const void* pending_graphics_source;
+void FirstGameSubmission();
+inline void GameGraphics(const void* source)
+{
+    if (source && source == pending_graphics_source) FirstGameSubmission();
+}
 }

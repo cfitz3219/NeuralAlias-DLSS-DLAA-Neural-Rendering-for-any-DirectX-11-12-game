@@ -126,6 +126,9 @@ void RewriteDesc1(IDXGISwapChain* chain, DXGI_SWAP_CHAIN_DESC1* desc);
 // First thing in the game's Present / Present1: hand the virtual buffer's
 // picture to the chain's current D3D12 buffer (D3D11 work flushed first).
 void BeforePresent(IDXGISwapChain* chain, unsigned flags);
+void ConsumeDeferredLatency(IDXGISwapChain* chain);
+struct ProxyWaitStats { unsigned long long early, late, timeouts, errors, early_us, late_us; };
+ProxyWaitStats GetProxyWaitStats();
 // Right after the game's Present / Present1 returned: how long DXGI took (CPU us), for the
 // status line's per-present split (handoff / copy / reacquire / DXGI).
 void AfterPresent(IDXGISwapChain* chain, unsigned flags, unsigned long long present_us);
@@ -155,7 +158,8 @@ bool NativeProxyOn(); // [present] dx11_proxy=1 was read at start
 // the native menu draws on it). AddRef'ed, or null.
 ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device);
 bool NativeProxy(IDXGISwapChain* chain);
-ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain); // AddRef'ed, or null
+// Acquire the matched device pair in a single lookup. Both results are AddRef'ed.
+ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain, ID3D11Device** renderer = nullptr);
 // After the presenter submitted its frame for a proxy chain (it read the HUD-free picture and the game's
 // frame on our queue): the game's next D3D11 writes wait for that on the GPU (shared fences).
 void AfterPresenterFrame(IDXGISwapChain* chain);

@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"
 
@@ -3312,8 +3313,11 @@ void CensusAfter(ID3D11DeviceContext* c, int at)
     c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
 }
 
+// Bind, map and query calls can precede input. Only actual work on
+// the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (!x) return nullptr;
     x->draw_vertices = vertices;
@@ -5373,12 +5377,14 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 }
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
@@ -5711,6 +5717,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
 
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(view);
@@ -5789,6 +5796,7 @@ void STDMETHODCALLTYPE ResolveSubresource_d(ID3D11DeviceContext* c, ID3D11Resour
 }
 void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11DepthStencilView* v, UINT flags, FLOAT d, UINT8 s)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(v);
@@ -5918,6 +5926,7 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
 }
 void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x && list) {
@@ -6548,7 +6557,7 @@ HRESULT STDMETHODCALLTYPE Present_d(IDXGISwapChain* s, UINT sync, UINT flags)
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
     const HRESULT hr = g_present(s, ours.sync, ours.flags);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE));
     if (outer) t_in_present = false;
@@ -6560,7 +6569,7 @@ HRESULT STDMETHODCALLTYPE Present1_d(IDXGISwapChain1* s, UINT sync, UINT flags, 
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
     const HRESULT hr = g_present1(s, ours.sync, ours.flags, p);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE) &&
         (!p || (!p->DirtyRectsCount && !p->pScrollRect)));
