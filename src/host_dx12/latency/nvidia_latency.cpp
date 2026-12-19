@@ -469,8 +469,8 @@ int PacerStatusLine(char* out, size_t size)
                       t.Mean(t.stuck_ms), t.Mean(t.wait_ms), t.Mean(t.game_ms), t.frames ? 100.0 * double(t.queued_frames) / double(t.frames) : 0.0);
     }
     if (n > 0 && size_t(n) < size)
-        n += snprintf(out + n, size - size_t(n), " | rule{phase=%s wait_ms=%.2f card_ms=%.2f game_ms=%.2f door=%u engaged=%llu rested=%llu not_movable=%llu hitches=%llu resets=%llu why=\"%s\"} card_clock{done=%llu timeouts=%llu dropped=%llu}\r\n",
-                      PhaseName(rule.phase), rule.wait, rule.card, rule.game, rule.door_on ? 1u : 0u, static_cast<unsigned long long>(rule.engaged),
+        n += snprintf(out + n, size - size_t(n), " | rule{phase=%s wait_ms=%.2f scale=%.2f guard_cuts=%llu interval0_ms=%.2f card_ms=%.2f game_ms=%.2f door=%u engaged=%llu rested=%llu not_movable=%llu hitches=%llu resets=%llu why=\"%s\"} card_clock{done=%llu timeouts=%llu dropped=%llu}\r\n",
+                      PhaseName(rule.phase), rule.wait, rule.scale, static_cast<unsigned long long>(rule.guard_cuts), rule.interval0, rule.card, rule.game, rule.door_on ? 1u : 0u, static_cast<unsigned long long>(rule.engaged),
                       static_cast<unsigned long long>(rule.rested), static_cast<unsigned long long>(rule.not_movable), static_cast<unsigned long long>(rule.hitches),
                       static_cast<unsigned long long>(rule.resets), rule.why, static_cast<unsigned long long>(watch_done.load()),
                       static_cast<unsigned long long>(watch_timeouts.load()), static_cast<unsigned long long>(watch_dropped.load()));

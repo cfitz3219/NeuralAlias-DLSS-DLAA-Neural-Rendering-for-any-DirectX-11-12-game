@@ -49,11 +49,19 @@ struct PacerRule {
     float sum_stuck = 0, sum_queue = 0, sum_interval = 0, run_stuck = 0, elapsed_ms = 0, rest_ms = 0;
     uint64_t engaged = 0, rested = 0, not_movable = 0, hitches = 0, resets = 0;
     const char* why = "measuring with no wait";
+    // Frame-rate guard: the wait may only replace time the frame would have spent in line. If the frame
+    // interval grows past the no-wait interval by more than kFpsLoss, the wait is scaled down at once and
+    // only creeps back while the interval holds.
+    static constexpr float kFpsLoss = 0.02f;
+    float scale = 1.f, run_interval = 0;
+    uint32_t guard_n = 0;
+    uint64_t guard_cuts = 0;
 
     void Begin(Phase p, const char* reason)
     {
         phase = p; why = reason; wait = 0;
         n = m = run_n = 0; sum_stuck = sum_queue = sum_interval = run_stuck = elapsed_ms = 0;
+        run_interval = 0; guard_n = 0;
     }
     // A scene cut or a change of level, resolution, Frame Generation or Neural Rendering: old estimates
     // describe another workload. Let go of the wait and measure again.
@@ -91,10 +99,13 @@ struct PacerRule {
             Begin(Phase::Run, door_on ? "finished frames wait at the hand-over; that wait is moved to the start of the frame"
                                       : "finished frames queue in front of the card; that wait is moved to the start of the frame");
             ++engaged;
-            return wait = Decide(f, true);
+            return wait = scale * Decide(f, true);
         case Phase::Run:
             elapsed_ms += f.interval_ms;
-            wait = Decide(f, false);
+            Guard(f);
+            // Repeated cuts can also mean the load rose since the no-wait measurement: measure again.
+            if (scale < 0.4f && elapsed_ms >= 2000.f) { scale = 0.6f; Begin(Phase::Probe, "frame rate fell; measuring again with no wait"); return wait = 0; }
+            wait = scale * Decide(f, false);
             // The hand-over estimate is only as fresh as its last no-wait measurement.
             if (phase == Phase::Run && door_on && !CardFresh() && elapsed_ms >= kReprobeMs) Begin(Phase::Probe, "measuring again with no wait");
             return wait;
@@ -105,6 +116,14 @@ struct PacerRule {
     bool CardFresh() const { return card > 0 && card_age <= kStaleFrames; }
 
 private:
+    void Guard(const PacerInput& f)
+    {
+        run_interval = run_interval > 0 ? run_interval + (f.interval_ms - run_interval) / 8.f : f.interval_ms;
+        if (++guard_n < 8 || interval0 <= 0) return;
+        guard_n = 0;
+        if (run_interval > interval0 * (1.f + kFpsLoss) + 0.05f) { scale *= 0.8f; ++guard_cuts; }
+        else if (run_interval < interval0 * (1.f + kFpsLoss / 2.f)) scale = (std::min)(1.f, scale + 0.05f);
+    }
     float Decide(const PacerInput& f, bool first)
     {
         float by_door = 0;
