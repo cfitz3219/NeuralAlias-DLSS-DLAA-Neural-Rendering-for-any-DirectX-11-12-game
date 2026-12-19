@@ -245,10 +245,10 @@ void Initialize() {
 }
 bool DriverReady() { return ready.load(std::memory_order_acquire) && set_mode && native_sleep && native_marker; }
 void SetPresentTimingAllowed(bool allowed) { present_allowed.store(allowed, std::memory_order_release); }
-namespace { void UpdateDevice(IUnknown* device, HWND window, bool from_present); }
-void Update(IUnknown* device, HWND window) { UpdateDevice(device, window, false); }
+namespace { void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_open); }
+void Update(IUnknown* device, HWND window, bool menu_open) { UpdateDevice(device, window, false, menu_open); }
 namespace {
-void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
+void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_open) {
     if (!settings::EffectsReady() || !device || !ready.load(std::memory_order_acquire)) return;
     // Let the outer game Present own the mode and the poll once per frame. A worker or the
     // DX11 bridge must not move the mode to another device or poll on a second thread.
@@ -277,9 +277,9 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             last_started = present_frames.frame;
         }
         s.recent.Restart(current, last_started);
-        s.menu_recent.Restart(current, last_started);
-        s.last_gameplay = {};
+        s.last_gameplay = s.recent; // pending, preserving the matching Off reading
     }
+    if (menu_open) s.recent.primed = false; // even when Home opens and closes between polls
     s.available = 1;
     const bool generic = from_present && !have_game_params && !external_owner.load() && !tlou1::TimingAttached();
     if (requested != applied || generic != applied_generic) {
@@ -330,8 +330,7 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             NV_LATENCY_RESULT_PARAMS result{}; result.version = NV_LATENCY_RESULT_PARAMS_VER;
             ++s.latency_polls;
             s.latency_result = get_latency(device, &result);
-            const bool collect = s.recent.BeginPoll(s.latency_result == NVAPI_OK);
-            s.menu_recent.BeginPoll(s.latency_result == NVAPI_OK);
+            const bool collect = s.recent.BeginPoll(s.latency_result == NVAPI_OK, s.foreground && !menu_open);
             if (s.latency_result == NVAPI_OK) {
                 ++s.latency_polls_ok;
                 uint64_t newest = last_native_frame;
@@ -364,12 +363,11 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
                                 s.driver_present_ms += blocked;
                             }
                         }
-                        if (collect) {
+                        if (collect && (!own_frames || !completed.Menu(r.frameID))) {
                             float input_ms = 0;
                             if (own_frames && r.inputSampleTime >= r.simStartTime && r.inputSampleTime <= r.simEndTime)
                                 NativeDuration(r.inputSampleTime, r.gpuRenderEndTime, input_ms);
-                            auto& batch = completed.Menu(r.frameID) ? s.menu_recent : s.recent;
-                            batch.Add(r.frameID, frame_mode, ms, input_ms, completed.Generated(r.frameID));
+                            s.recent.Add(r.frameID, frame_mode, ms, input_ms, completed.Generated(r.frameID));
                         }
                     }
                 }
@@ -381,7 +379,6 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             const bool confirmed = s.foreground && s.set_result == NVAPI_OK && s.status_valid &&
                                    (s.low_latency != 0) == (requested > 0);
             s.recent.FinishPoll(now, confirmed);
-            s.menu_recent.FinishPoll(now, confirmed);
             if (s.recent.confirmed && !s.recent.mixed) s.last_gameplay = s.recent;
         }
         if (from_present) {
@@ -434,10 +431,9 @@ Stats GetStats() {
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
     // The menu can redraw before the first Present with the new settings.
     const auto current = ReadingSettings(settings::Get().reflex_mode.load());
-    if (!(s.recent.settings == current)) s.recent.Restart(current, 0);
-    else if (s.menu_recent.confirmed && !s.recent.confirmed) {
-        if (KeepGameplay(s.last_gameplay, current, GetTickCount64())) s.recent = s.last_gameplay;
-        else { s.recent = s.menu_recent; s.menu_reading = true; }
+    if (!(s.recent.settings == current)) {
+        s.recent.Restart(current, 0);
+        s.last_gameplay = s.recent;
     }
     { std::lock_guard<std::mutex> lock(audit_lock); s.audit = audit; }
     s.sleep_observer = sleep_observed.load(); s.marker_observer = marker_observed.load();
@@ -705,7 +701,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
     }
     pending_graphics_source = nullptr;
     t_game_chain = chain;
-    UpdateDevice(device.Get(), window, true); // the mode on this device: applied on a device or switch change only
+    UpdateDevice(device.Get(), window, true, menu_open); // the mode on this device: applied on a device or switch change only
     if (frame) {
         NvAPI_Status r = close_simulation ? BeginRender(device.Get(), frame) : NVAPI_OK;
         if (r != NVAPI_OK) SignalError(r);
@@ -749,7 +745,7 @@ void GamePresentEnd(const PresentToken& token)
             }
         }
         device = replacement.Get();
-        UpdateDevice(device, window, true);
+        UpdateDevice(device, window, true, true); // Device handoff is never a gameplay sample.
     }
     // Let the driver schedule the next frame before input. NVIDIA also
     // requests one Sleep in Off mode, where a driver limiter may still wait.

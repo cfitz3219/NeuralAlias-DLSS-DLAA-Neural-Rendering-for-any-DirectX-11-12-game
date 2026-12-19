@@ -232,11 +232,12 @@ struct RecentDelay {
 
     void Restart(Settings current, uint64_t last_started)
     {
-        if (current.mode <= 0 || !settings.SameSetup(current)) {
+        if (current.mode < 0 || !settings.SameSetup(current)) {
             off_ms = off_input_ms = 0;
             off_inputs = 0;
         }
-        confirmed = false;
+        confirmed = mixed = false;
+        measured_at = 0;
         last_inputs = 0;
         settings = current;
         after = last_started;
@@ -244,13 +245,15 @@ struct RecentDelay {
         frames = 0; sum_ms = 0;
         inputs = 0; input_sum_ms = 0;
     }
-    bool BeginPoll(bool succeeded)
+    // A native game can own its frame IDs. Flush the driver's rolling report
+    // once after closing Home or regaining focus, even on that path.
+    bool BeginPoll(bool succeeded, bool gameplay = true)
     {
         frames = 0; sum_ms = 0;
         inputs = 0; input_sum_ms = 0;
         mixed = confirmed = false;
-        const bool ready = succeeded && primed;
-        if (succeeded) primed = true;
+        const bool ready = succeeded && gameplay && primed;
+        primed = succeeded && gameplay;
         return ready;
     }
     void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0, uint32_t accepted = 0)
@@ -288,7 +291,7 @@ struct RecentDelay {
     }
     bool HasInput(uint64_t now) const
     {
-        // Keep the gameplay reading briefly while the menu captures input.
+        // Prefer a recent observed input read when both settings have one.
         return confirmed && !mixed && generated == last_input_generated && last_inputs >= 4 && now >= last_input_at && now - last_input_at <= 5000;
     }
     template<size_t N>
@@ -302,20 +305,37 @@ struct RecentDelay {
         const int active = static_cast<int>((input ? last_input_ms : Mean()) * 100.f + 0.5f);
         const int diff = active - off;
         const char* mode = settings.mode == 2 ? "Boost" : "On";
-        std::snprintf(text, N, "%s to GPU | Off %.2f ms (%llus ago) | %s %.2f ms (%+.2f)",
+        std::snprintf(text, N, "Last play | %s to GPU | Off %.2f ms (%llus earlier) | %s %.2f ms (%+.2f ms)",
                       input ? "Input read" : "Frame start", off / 100.0,
                       static_cast<unsigned long long>((now - (input ? off_input_at : off_at)) / 1000), mode, active / 100.0, diff / 100.0);
         return true;
     }
+    // The UI reads a frozen, confirmed gameplay sample. Measure age at the
+    // sample itself so inspecting Home cannot change the metric or the pair.
+    template<size_t N>
+    void FormatGameplay(char (&text)[N], const char* status = nullptr) const
+    {
+        const char* mode = settings.mode == 2 ? "Boost" : settings.mode == 1 ? "On" : "Off";
+        if (status || !confirmed || mixed) {
+            if (!status) status = "Return to gameplay to measure latency.";
+            if (off_ms > 0)
+                std::snprintf(text, N, "Last play | Frame start to GPU | Off %.2f ms | %s", off_ms, status);
+            else std::snprintf(text, N, "%s", status);
+            return;
+        }
+        if (FormatComparison(text, measured_at)) return;
+        if (settings.mode > 0 && off_ms > 0 && off_generated == generated) {
+            // Retain an older reference, but don't calculate a fresh delta from it.
+            std::snprintf(text, N, "Last play | Frame start to GPU | Off %.2f ms (older) | %s %.2f ms | Play with Off to refresh.",
+                          off_ms, mode, Mean());
+            return;
+        }
+        const bool input = HasInput(measured_at);
+        std::snprintf(text, N, "Last play | %s to GPU | %s %.2f ms%s",
+                      input ? "Input read" : "Frame start", mode, input ? last_input_ms : Mean(),
+                      settings.mode > 0 ? " | Play with Off to compare." : "");
+    }
 };
-
-// Never compare a gameplay sample to an overlay sample. Opening Home
-// keeps the last gameplay pair available while the user reads it.
-inline bool KeepGameplay(const RecentDelay& game, const RecentDelay::Settings& settings, uint64_t now)
-{
-    return game.confirmed && !game.mixed && game.settings == settings &&
-           now >= game.measured_at && now - game.measured_at <= 30000;
-}
 
 // Session totals for the diagnostic log. Different positions may cover entirely
 // different scenes and workloads. They cannot establish which mode was faster.
