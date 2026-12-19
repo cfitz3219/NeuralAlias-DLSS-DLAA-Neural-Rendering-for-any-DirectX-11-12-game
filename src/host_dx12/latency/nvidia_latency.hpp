@@ -11,13 +11,17 @@
 namespace na::latency {
 struct Stats {
     uint32_t available = 0, status_valid = 0, low_latency = 0;
-    uint32_t sleep_interval_us = 0;
+    uint32_t sleep_interval_us = 0, overlap_mode = 0;
+    int32_t overlap_result = -1, async_result = 0;
+    float gpu_active_ms = 0, driver_present_ms = 0;
+    uint32_t gpu_active_count = 0, driver_present_count = 0;
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
     int32_t latency_result = -1;
     uint64_t latency_polls = 0, latency_polls_ok = 0;
     uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
-    RecentDelay recent;
+    RecentDelay recent, menu_recent, last_gameplay;
+    bool menu_reading = false;
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
@@ -71,7 +75,7 @@ struct PresentToken {
     int frame_mode = -1;
     Microsoft::WRL::ComPtr<IUnknown> device;
 };
-PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags);
+PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open);
 void GamePresentEnd(const PresentToken& token);
 
 // These calls only identify when the game read input or began graphics work.

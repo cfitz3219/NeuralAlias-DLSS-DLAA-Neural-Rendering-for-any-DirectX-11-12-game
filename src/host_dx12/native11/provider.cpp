@@ -1058,9 +1058,6 @@ bool IsCandidate(Id id)
 Ctx* Get(ID3D11DeviceContext* c)
 {
     if (t_inside || !c) return nullptr;
-    // The armed identity is the presenting game's immediate context. Consume it
-    // once, before taking any provider locks or issuing work of our own.
-    na::latency::GameGraphics(c);
     const uint32_t gen = g_device_gen.load(std::memory_order_acquire);
     if (t_last_ctx == c && t_last_gen == gen) {
         if (t_last && t_last->game) return t_last;
@@ -3387,8 +3384,11 @@ void CensusAfter(ID3D11DeviceContext* c, int at)
     c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
 }
 
+// Bind, map and query calls can precede input. Only actual work on
+// the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (!x) return nullptr;
     x->draw_vertices = vertices;
@@ -5448,12 +5448,14 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 }
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
@@ -5786,6 +5788,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
 
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(view);
@@ -5864,6 +5867,7 @@ void STDMETHODCALLTYPE ResolveSubresource_d(ID3D11DeviceContext* c, ID3D11Resour
 }
 void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11DepthStencilView* v, UINT flags, FLOAT d, UINT8 s)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(v);
@@ -5993,6 +5997,7 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
 }
 void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x && list) {

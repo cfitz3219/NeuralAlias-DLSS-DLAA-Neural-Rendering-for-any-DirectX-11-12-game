@@ -36,6 +36,7 @@ IUnknown* device_identity = nullptr; // identity only; never dereferenced outsid
 NV_SET_SLEEP_MODE_PARAMS game_params{};
 bool have_game_params = false;
 int applied = -2;
+bool applied_generic = false;
 ULONGLONG last_poll = 0;
 uint64_t last_native_frame = 0;
 std::atomic<uint64_t> game_calls{0};
@@ -77,6 +78,7 @@ RenderDeviceCheck render_check;
 ProxyBudget proxy_budget;
 uint64_t window_calls = 0, window_sleep_us = 0;
 bool async_disabled = false;
+int last_async_error = 0;
 Microsoft::WRL::ComPtr<IUnknown> presentation_fallback;
 Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_context;
 uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
@@ -208,7 +210,7 @@ NvAPI_Status __cdecl SetMode(IUnknown* dev, NV_SET_SLEEP_MODE_PARAMS* params) {
         device_identity = dev; applied = -2; last_native_frame = 0; last_poll = 0;
         ++timing_generation;
     }
-    game_params = *params; have_game_params = true;
+    game_params = *params; have_game_params = true; applied_generic = false;
     const int requested = settings::Get().reflex_mode.load();
     const bool effects_ready=settings::EffectsReady();
     auto selected = effects_ready?ModeRequest(*params, requested):*params;
@@ -275,9 +277,15 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             last_started = present_frames.frame;
         }
         s.recent.Restart(current, last_started);
+        s.menu_recent.Restart(current, last_started);
+        s.last_gameplay = {};
     }
     s.available = 1;
-    if (requested != applied) {
+    const bool generic = from_present && !have_game_params && !external_owner.load() && !tlou1::TimingAttached();
+    if (requested != applied || generic != applied_generic) {
+        applied_generic = generic;
+        s.overlap_mode = 0;
+        s.overlap_result = -1;
         if (from_present) {
             std::lock_guard<std::mutex> reset(present_lock);
             render_check.ResetEvidence();
@@ -288,8 +296,15 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
         else {
             NV_SET_SLEEP_MODE_PARAMS p = have_game_params ? game_params : NV_SET_SLEEP_MODE_PARAMS{};
             p.version = NV_SET_SLEEP_MODE_PARAMS_VER;
-            p = ModeRequest(p, requested);
+            p = SubmissionMode(p, requested, generic);
+            s.overlap_mode = generic && requested > 0 ? 1u : 0u;
             s.set_result = set_mode(device, &p);
+            s.overlap_result = s.overlap_mode ? s.set_result : -1;
+            if (s.overlap_mode && s.set_result != NVAPI_OK) {
+                p.bUseMinQueueTime = false;
+                s.set_result = set_mode(device, &p);
+                s.overlap_mode = 0;
+            }
             // A foreground status disagreement gets one delayed retry below.
             applied = requested;
         }
@@ -309,11 +324,14 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
         s.vsync_override = s.status_valid && p.bCplVsyncOn;
         s.independent_flip = s.status_valid && p.bFullscreenIFlip;
         s.native_samples = 0; s.native_render_ms = 0;
+        s.gpu_active_count = s.driver_present_count = 0;
+        s.gpu_active_ms = s.driver_present_ms = 0;
         if (get_latency) {
             NV_LATENCY_RESULT_PARAMS result{}; result.version = NV_LATENCY_RESULT_PARAMS_VER;
             ++s.latency_polls;
             s.latency_result = get_latency(device, &result);
             const bool collect = s.recent.BeginPoll(s.latency_result == NVAPI_OK);
+            s.menu_recent.BeginPoll(s.latency_result == NVAPI_OK);
             if (s.latency_result == NVAPI_OK) {
                 ++s.latency_polls_ok;
                 uint64_t newest = last_native_frame;
@@ -335,19 +353,36 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
                         const int frame_mode = own_frames ? completed.Find(r.frameID) : (attribute ? mode : -1);
                         if (own_frames && frame_mode >= 0) matched = true;
                         by_mode.Add(frame_mode, ms);
+                        if (frame_mode == mode) {
+                            if (r.gpuActiveRenderTimeUs && r.gpuActiveRenderTimeUs < 1000000) {
+                                ++s.gpu_active_count;
+                                s.gpu_active_ms += static_cast<float>(r.gpuActiveRenderTimeUs) / 1000.f;
+                            }
+                            float blocked = 0;
+                            if (NativeDuration(r.presentStartTime, r.presentEndTime, blocked)) {
+                                ++s.driver_present_count;
+                                s.driver_present_ms += blocked;
+                            }
+                        }
                         if (collect) {
                             float input_ms = 0;
                             if (own_frames && r.inputSampleTime >= r.simStartTime && r.inputSampleTime <= r.simEndTime)
                                 NativeDuration(r.inputSampleTime, r.gpuRenderEndTime, input_ms);
-                            s.recent.Add(r.frameID, frame_mode, ms, input_ms, completed.Generated(r.frameID));
+                            auto& batch = completed.Menu(r.frameID) ? s.menu_recent : s.recent;
+                            batch.Add(r.frameID, frame_mode, ms, input_ms, completed.Generated(r.frameID));
                         }
                     }
                 }
+                if (s.gpu_active_count) s.gpu_active_ms /= static_cast<float>(s.gpu_active_count);
+                if (s.driver_present_count) s.driver_present_ms /= static_cast<float>(s.driver_present_count);
                 last_native_frame = newest;
                 if (s.native_samples) s.native_render_ms /= static_cast<float>(s.native_samples);
             }
-            s.recent.FinishPoll(now, s.foreground && s.set_result == NVAPI_OK && s.status_valid &&
-                                    (s.low_latency != 0) == (requested > 0));
+            const bool confirmed = s.foreground && s.set_result == NVAPI_OK && s.status_valid &&
+                                   (s.low_latency != 0) == (requested > 0);
+            s.recent.FinishPoll(now, confirmed);
+            s.menu_recent.FinishPoll(now, confirmed);
+            if (s.recent.confirmed && !s.recent.mixed) s.last_gameplay = s.recent;
         }
         if (from_present) {
             const bool ok = s.status_valid && (requested < 0 || (s.set_result == NVAPI_OK &&
@@ -377,7 +412,9 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
                 NV_SET_SLEEP_MODE_PARAMS retry_mode{};
                 retry_mode.version = NV_SET_SLEEP_MODE_PARAMS_VER;
                 retry_mode = ModeRequest(retry_mode, requested);
+                // A mode the driver did not confirm gets a standard-mode retry.
                 s.set_result = set_mode(device, &retry_mode);
+                s.overlap_mode = 0;
             }
         }
     }
@@ -398,6 +435,10 @@ Stats GetStats() {
     // The menu can redraw before the first Present with the new settings.
     const auto current = ReadingSettings(settings::Get().reflex_mode.load());
     if (!(s.recent.settings == current)) s.recent.Restart(current, 0);
+    else if (s.menu_recent.confirmed && !s.recent.confirmed) {
+        if (KeepGameplay(s.last_gameplay, current, GetTickCount64())) s.recent = s.last_gameplay;
+        else { s.recent = s.menu_recent; s.menu_reading = true; }
+    }
     { std::lock_guard<std::mutex> lock(audit_lock); s.audit = audit; }
     s.sleep_observer = sleep_observed.load(); s.marker_observer = marker_observed.load();
     s.audit_dropped = audit_dropped.load(std::memory_order_relaxed);
@@ -414,6 +455,7 @@ Stats GetStats() {
       s.input_other_thread = input_other_thread; s.late_input_frames = late_inputs.load();
       s.actual_real = shown.real; s.actual_generated = shown.generated;
       s.accepted_real = shown.real_ok; s.accepted_generated = shown.generated_ok;
+      s.async_result = last_async_error;
       s.async_marks = shown.async_ok; s.async_errors = shown.async_failed;
       s.last_real_frame = shown.real_id; s.last_generated_frame = shown.generated_id;
       s.last_generated_index = shown.index;
@@ -505,8 +547,19 @@ bool DeferProxyWait(IDXGISwapChain* chain)
 Submission TakeSubmission(IDXGISwapChain* chain)
 {
     if (t_present_depth != 1 || t_game_chain != chain || !t_shot.frame) return {};
-    const auto shot = t_shot;
+    auto shot = t_shot;
     t_shot = {};
+    if (external_owner.load() || tlou1::TimingAttached()) return {};
+    Microsoft::WRL::ComPtr<IUnknown> device;
+    {
+        std::lock_guard<std::mutex> lock(present_lock);
+        if (!shot.Current(timing_generation.load()) || !present_device || present_timing != Timing::Present) return {};
+        device = present_device;
+    }
+    // Include the bridge copy and reconstruction/generation submissions in
+    // the render phase. Close it before DXGI or before publishing the job.
+    const auto status = PresentMark(device.Get(), shot.frame, RENDERSUBMIT_END);
+    if (status != NVAPI_OK) { SignalError(status); shot.mode = -1; }
     return shot;
 }
 
@@ -521,8 +574,10 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
         device = present_device;
         // Only the DX12 owner may tag its dedicated DX12 queue. Never tag
         // the bridge queue with IDs owned by a DX11 renderer.
-        queue_mark = worker && private_queue && async_marker && !presentation_fallback && !async_disabled;
-        renderer_mark = worker && presentation_fallback && async_marker11 && !async_disabled;
+        // Use the regular PRESENT pair for the real frame, including
+        // on the worker. Only intermediates are out of band.
+        queue_mark = index && worker && private_queue && async_marker && !presentation_fallback && !async_disabled;
+        renderer_mark = index && worker && presentation_fallback && async_marker11 && !async_disabled;
     }
     const auto type = index ? (end ? OUT_OF_BAND_PRESENT_END : OUT_OF_BAND_PRESENT_START)
                             : (end ? PRESENT_END : PRESENT_START);
@@ -537,13 +592,14 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
         status = renderer_mark ? async_marker11(device.Get(), &p) : async_marker(private_queue, &p);
         if (status == NVAPI_OK) pcl::Mark(static_cast<uint32_t>(type), shot.frame);
     }
+    const auto async_result = status;
     const bool async_ok = status == NVAPI_OK;
     if (!async_ok) status = PresentMark(device.Get(), shot.frame, type);
     std::lock_guard<std::mutex> lock(present_lock);
     if (!shot.Current(timing_generation.load())) return;
     if (queue_mark || renderer_mark) {
         if (async_ok) ++shown.async_ok;
-        else { ++shown.async_failed; async_disabled = true; }
+        else { ++shown.async_failed; last_async_error = async_result; async_disabled = true; }
     }
     if (status != NVAPI_OK) {
         ++present_error_count; present_last = status;
@@ -560,13 +616,13 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
             ++shown.real_ok;
             proxy_budget.Presented();
             if (status == NVAPI_OK && shot.mode == settings::Get().reflex_mode.load())
-                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0);
+                completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu);
         }
         shown.generated_this_frame = 0;
     }
 }
 
-PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
+PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
@@ -652,9 +708,8 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
     UpdateDevice(device.Get(), window, true); // the mode on this device: applied on a device or switch change only
     if (frame) {
         NvAPI_Status r = close_simulation ? BeginRender(device.Get(), frame) : NVAPI_OK;
-        if (r == NVAPI_OK) r = PresentMark(device.Get(), frame, RENDERSUBMIT_END);
         if (r != NVAPI_OK) SignalError(r);
-        else t_shot = {frame, timing_generation.load(), token.frame_mode};
+        else t_shot = {frame, timing_generation.load(), token.frame_mode, menu_open};
     }
     token.timed = true; token.frame = frame; token.device = std::move(device);
     return token;
@@ -667,7 +722,7 @@ void GamePresentEnd(const PresentToken& token)
     IUnknown* device = token.device.Get();
     // Actual completion belongs to DXGI. A failed enqueue must not create
     // a phantom Present or a comparable timing sample.
-    t_shot = {};
+    if (t_shot.frame) (void)TakeSubmission(t_game_chain);
     Microsoft::WRL::ComPtr<IUnknown> replacement;
     HWND window = nullptr;
     {

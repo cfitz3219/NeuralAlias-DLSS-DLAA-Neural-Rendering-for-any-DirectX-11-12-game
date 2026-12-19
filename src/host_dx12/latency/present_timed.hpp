@@ -99,10 +99,13 @@ struct PresentFrames {
 // NVAPI returns a window of old frame IDs, including after a mode change. Only credit our
 // completed frame to the position it actually ran under. A reused slot rejects the older ID.
 struct CompletedModes {
-    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; };
+    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; bool menu = false; };
     std::array<Entry, 256> frames{};
-    void Record(uint64_t id, int mode, uint32_t generated = 0) {
-        if (id) frames[id % frames.size()] = {id, mode, generated};
+    void Record(uint64_t id, int mode, uint32_t generated = 0, bool menu = false) {
+        if (id) frames[id % frames.size()] = {id, mode, generated, menu};
+    }
+    bool Menu(uint64_t id) const {
+        return Find(id) >= 0 && frames[id % frames.size()].menu;
     }
     uint32_t Generated(uint64_t id) const {
         return Find(id) >= 0 ? frames[id % frames.size()].generated : 0u;
@@ -192,6 +195,7 @@ struct ProxyBudget {
 struct Submission {
     uint64_t frame = 0, generation = 0;
     int mode = -1;
+    bool menu = false;
     bool Current(uint64_t epoch) const { return frame && generation == epoch; }
 };
 
@@ -215,6 +219,7 @@ struct RecentDelay {
     float off_ms = 0, off_input_ms = 0;
     uint32_t off_inputs = 0;
     bool confirmed = false;
+    uint64_t measured_at = 0;
     // Compare real frames with the same number of accepted intermediates.
     uint32_t generated = 0, off_generated = 0, last_input_generated = 0;
     bool mixed = false;
@@ -262,6 +267,7 @@ struct RecentDelay {
     {
         confirmed = mode_confirmed && frames >= 4;
         if (!confirmed) return;
+        measured_at = now;
         if (!mixed && inputs >= 4) {
             last_input_generated = generated;
             last_input_ms = InputMean();
@@ -302,6 +308,14 @@ struct RecentDelay {
         return true;
     }
 };
+
+// Never compare a gameplay sample to an overlay sample. Opening Home
+// keeps the last gameplay pair available while the user reads it.
+inline bool KeepGameplay(const RecentDelay& game, const RecentDelay::Settings& settings, uint64_t now)
+{
+    return game.confirmed && !game.mixed && game.settings == settings &&
+           now >= game.measured_at && now - game.measured_at <= 30000;
+}
 
 // Session totals for the diagnostic log. Different positions may cover entirely
 // different scenes and workloads. They cannot establish which mode was faster.

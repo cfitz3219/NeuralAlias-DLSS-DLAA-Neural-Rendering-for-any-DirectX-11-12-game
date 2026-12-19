@@ -388,7 +388,10 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     } else {
         s.reflex_note = "No GPU delay reading from the driver."; return;
     }
-    s.reflex_note = text;
+    if (l.menu_reading) s.reflex_note = std::string("Menu | ") + text;
+    else if (l.recent.confirmed && GetTickCount64() > l.recent.measured_at + 1000)
+        s.reflex_note = std::string("Last play | ") + text;
+    else s.reflex_note = text;
 }
 
 static void FillNeuralRendering(Snapshot& s, const na::settings::Settings& st, bool offered)
