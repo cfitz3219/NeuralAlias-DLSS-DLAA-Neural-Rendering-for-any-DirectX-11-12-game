@@ -114,7 +114,7 @@ struct Settings {
     std::atomic<int32_t> win_x{0}, win_y{0}, win_w{0}, win_h{0};
     // Neural Rendering (A30, [nr] section). Off by default; percentages 0..100.
     std::atomic<uint32_t> nr_enabled{0};
-    std::atomic<uint32_t> nr_intensity{100};
+    std::atomic<uint32_t> nr_intensity{50}; // 50 = NVIDIA's default look, 100 = fine detail doubled (nr_controls.hpp)
     std::atomic<uint32_t> j2_color_contrast{1};
     std::atomic<uint32_t> j2_sharpness{kDefaultSharpenSlider}; // menu 0..100 = shader strength 0..150
     std::atomic<uint32_t> j2_debug_jitter{0}; // session only, normal declaration at launch
