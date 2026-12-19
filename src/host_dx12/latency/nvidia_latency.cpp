@@ -28,6 +28,8 @@ decltype(&NvAPI_D3D_GetSleepStatus) get_status = nullptr;
 decltype(&NvAPI_D3D_GetLatency) get_latency = nullptr;
 decltype(&NvAPI_D3D_Sleep) native_sleep = nullptr;
 decltype(&NvAPI_D3D_SetLatencyMarker) native_marker = nullptr;
+using AsyncMarker11 = NvAPI_Status(__cdecl*)(IUnknown*, NV_ASYNC_FRAME_MARKER_PARAMS*);
+AsyncMarker11 async_marker11 = nullptr; // NvAPI_D3D11_SetAsyncFrameMarker (driver 565+), may be absent
 std::atomic<bool> sleep_observed{false}, marker_observed{false};
 std::mutex audit_lock;
 NativeAudit audit;
@@ -62,6 +64,10 @@ std::mutex present_lock;                    // never held during the driver's Sl
 ChainBinding binding;
 PresentFrames present_frames;
 Microsoft::WRL::ComPtr<IUnknown> present_device;
+Microsoft::WRL::ComPtr<IUnknown> present_game11; // DX11 bridge: the game's own D3D11 device behind the presenter
+Microsoft::WRL::ComPtr<IUnknown> last_timed;     // the device Reflex was last told about at Present
+std::atomic<int> current_arm{-1};               // the live comparison's arm, readable without pacer_lock
+uint64_t async_ok = 0, async_errors = 0; int32_t async_last = 0;
 HWND present_window = nullptr;
 const char* present_kind = "none";
 Timing present_timing = Timing::None;
@@ -118,6 +124,9 @@ NvAPI_Status PresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYP
     p.frameID = frame; p.markerType = type;
     return native_marker(device, &p);
 }
+
+// NVIDIA's call for a frame shown somewhere other than the device's own Present (here: the D3D12 presenter).
+void AsyncPresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYPE type);
 
 NativeCall BeginCall(IUnknown* device, void* caller) {
     LARGE_INTEGER qpc{}; QueryPerformanceCounter(&qpc);
@@ -186,6 +195,7 @@ void Initialize() {
     if (!hooking::HookFunction(target, reinterpret_cast<void*>(&SetMode), reinterpret_cast<void**>(&set_mode))) return;
     if (auto sleep_target = query(0x852cd1d2))
         sleep_observed.store(hooking::HookFunction(sleep_target, reinterpret_cast<void*>(&ObserveSleep), reinterpret_cast<void**>(&native_sleep)));
+    async_marker11 = reinterpret_cast<AsyncMarker11>(query(0x59c2c510));
     if (auto marker_target = query(0xd9984c05))
         marker_observed.store(hooking::HookFunction(marker_target, reinterpret_cast<void*>(&ObserveMarker), reinterpret_cast<void**>(&native_marker)));
     // The module and hooking session intentionally live until process exit.
@@ -308,6 +318,17 @@ Stats GetStats() {
     return s;
 }
 
+namespace {
+void AsyncPresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYPE type)
+{
+    NV_ASYNC_FRAME_MARKER_PARAMS p{}; p.version = NV_ASYNC_FRAME_MARKER_PARAMS_VER;
+    p.frameID = frame; p.markerType = type; p.presentFrameID = frame;
+    const NvAPI_Status r = async_marker11(device, &p);
+    std::lock_guard<std::mutex> lock(present_lock);
+    if (r == NVAPI_OK) ++async_ok; else { ++async_errors; async_last = r; }
+}
+} // namespace
+
 // ---- Frame Pacer prototype and the live comparison with Reflex (frame_pacer.hpp) ----
 // Only active while [latency] ab_test_seconds is set: the arms take turns and each frame is measured
 // the same way, by NeuralAlias's own clock: frame start (after every wait) to the card finishing it.
@@ -389,7 +410,7 @@ void PreciseWait(float ms)
         YieldProcessor();
     }
 }
-int ArmMode(Arm a) { return a == Arm::Reflex ? 1 : 0; }
+int ArmMode(Arm a) { return a == Arm::Reflex || a == Arm::ReflexGame ? 1 : 0; }
 uint64_t WorkloadSignature()
 {
     const auto& st = settings::Get();
@@ -404,7 +425,11 @@ float PacerFrameEnd(uint64_t frame, uint64_t return_us, uint64_t blocked_us, Arm
 {
     std::lock_guard<std::mutex> lock(pacer_lock);
     *switched = ab.Tick(return_us, ended, ended_stats);
-    if (*switched) { mode_override.store(ArmMode(ab.arm), std::memory_order_release); rule.Reset("new arm; measuring with no wait"); }
+    if (*switched) {
+        mode_override.store(ArmMode(ab.arm), std::memory_order_release);
+        current_arm.store(static_cast<int>(ab.arm), std::memory_order_release);
+        rule.Reset("new arm; measuring with no wait");
+    }
     const uint64_t sig = WorkloadSignature();
     if (sig != pacer_signature) { pacer_signature = sig; rule.Reset(); }
     auto& r = records[frame % records.size()];
@@ -446,6 +471,7 @@ void ConfigurePacerTest(unsigned seconds)
     std::lock_guard<std::mutex> lock(pacer_lock);
     ab.window_us = static_cast<uint64_t>((std::max)(seconds, 6u)) * 1000000ull;
     mode_override.store(ArmMode(ab.arm), std::memory_order_release);
+    current_arm.store(static_cast<int>(ab.arm), std::memory_order_release);
     pacer_test_on.store(true, std::memory_order_release);
 }
 void NoteBlocked(uint64_t us) { if (t_present_depth && t_pacer_frame) t_blocked_us += us; }
@@ -461,12 +487,18 @@ int PacerStatusLine(char* out, size_t size)
     std::lock_guard<std::mutex> lock(pacer_lock);
     int n = snprintf(out, size, "frame_pacer_ab arm=%s window=%llu window_s=%llu", ArmName(ab.arm), static_cast<unsigned long long>(ab.window_id),
                      static_cast<unsigned long long>(ab.window_us / 1000000));
-    for (unsigned a = 0; a < 3 && n > 0 && size_t(n) < size; ++a) {
+    for (unsigned a = 0; a < static_cast<unsigned>(Arm::Count) && n > 0 && size_t(n) < size; ++a) {
         const auto& t = ab.total[a];
         const auto d = t.delay_recent.Read();
         n += snprintf(out + n, size - size_t(n), " | %s{windows=%llu frames=%llu fps=%.1f delay_ms=%.2f delay_p95=%.2f stuck_ms=%.2f wait_ms=%.2f game_ms=%.2f queued_pct=%.0f}",
                       ArmName(static_cast<Arm>(a)), static_cast<unsigned long long>(t.windows), static_cast<unsigned long long>(t.frames), t.Fps(), t.Delay(), d.p95,
                       t.Mean(t.stuck_ms), t.Mean(t.wait_ms), t.Mean(t.game_ms), t.frames ? 100.0 * double(t.queued_frames) / double(t.frames) : 0.0);
+    }
+    if (n > 0 && size_t(n) < size) {
+        uint64_t ok = 0, bad = 0; int32_t last = 0; bool has11 = false; const char* kind = "none";
+        { std::lock_guard<std::mutex> p(present_lock); ok = async_ok; bad = async_errors; last = async_last; has11 = present_game11 != nullptr; kind = present_kind; }
+        n += snprintf(out + n, size - size_t(n), " | reflex_game{device=%s bridge=%s async_marker=%s ok=%llu errors=%llu last=%d}", has11 ? "game_d3d11" : "same_as_reflex", kind,
+                      async_marker11 ? "yes" : "absent", static_cast<unsigned long long>(ok), static_cast<unsigned long long>(bad), last);
     }
     if (n > 0 && size_t(n) < size)
         n += snprintf(out + n, size - size_t(n), " | rule{phase=%s wait_ms=%.2f scale=%.2f guard_cuts=%llu interval0_ms=%.2f card_ms=%.2f game_ms=%.2f door=%u engaged=%llu rested=%llu not_movable=%llu hitches=%llu resets=%llu why=\"%s\"} card_clock{done=%llu timeouts=%llu dropped=%llu}\r\n",
@@ -511,9 +543,12 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         const char* kind = "none";
         HWND found = nullptr;
         auto resolved = ResolveDevice(chain, &kind, &found);
+        Microsoft::WRL::ComPtr<ID3D11Device> game11;
+        game11.Attach(na::on12::NativeProxyGameDevice(chain));
         std::lock_guard<std::mutex> lock(present_lock);
         if (binding.switches != token.binding_generation) return token;
         present_device = std::move(resolved); present_kind = kind; present_window = found;
+        present_game11 = game11;
         present_frames.Reset();
     }
     {
@@ -528,6 +563,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
             return token;
         }
         device = present_device; window = present_window;
+        if (present_game11 && current_arm.load(std::memory_order_acquire) == static_cast<int>(Arm::ReflexGame)) device = present_game11;
         present_owner.store(device.Get(), std::memory_order_release);
         const int mode = RequestedMode();
         float ms = 0;
@@ -537,10 +573,22 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         }
         frame = present_frames.Present();
     }
+    // Moving Reflex to another device: the one left behind is switched off first, so only one is ever paced.
+    if (last_timed && last_timed.Get() != device.Get()) {
+        std::lock_guard<std::mutex> lock(control);
+        NV_SET_SLEEP_MODE_PARAMS p = have_game_params ? game_params : NV_SET_SLEEP_MODE_PARAMS{};
+        p.version = NV_SET_SLEEP_MODE_PARAMS_VER;
+        p = ModeRequest(p, 0);
+        set_mode(last_timed.Get(), &p);
+    }
+    last_timed = device;
     UpdateDevice(device.Get(), window, true); // the mode on this device: applied on a device or switch change only
+    const bool game11_timed = present_game11 && device.Get() == present_game11.Get();
     if (frame) {
         NvAPI_Status r = PresentMark(device.Get(), frame, RENDERSUBMIT_END);
         if (r == NVAPI_OK) r = PresentMark(device.Get(), frame, PRESENT_START);
+        // The picture is really shown by the D3D12 presenter: tell the game's device where that happens.
+        if (game11_timed && async_marker11) AsyncPresentMark(device.Get(), frame, OUT_OF_BAND_PRESENT_START);
         if (r != NVAPI_OK) { std::lock_guard<std::mutex> lock(present_lock); ++present_error_count; present_last = r; }
     }
     if (frame && pacer_test_on.load(std::memory_order_acquire)) {
@@ -559,6 +607,11 @@ void GamePresentEnd(const PresentToken& token)
     if (!token.timed || !token.device) return;
     IUnknown* device = token.device.Get();
     const auto end_result = token.frame ? PresentMark(device, token.frame, PRESENT_END) : NVAPI_OK;
+    if (token.frame && async_marker11) {
+        bool game11 = false;
+        { std::lock_guard<std::mutex> lock(present_lock); game11 = present_game11 && present_game11.Get() == device; }
+        if (game11) AsyncPresentMark(device, token.frame, OUT_OF_BAND_PRESENT_END);
+    }
     float pacer_wait = 0;
     const bool pacing = token.frame && t_pacer_frame == token.frame && pacer_test_on.load(std::memory_order_acquire);
     if (pacing) {
@@ -597,7 +650,7 @@ void GamePresentEnd(const PresentToken& token)
     uint64_t next = 0;
     {
         std::lock_guard<std::mutex> lock(present_lock);
-        if (token.binding_generation != binding.switches || present_device.Get() != device || present_timing != Timing::Present) return;
+        if (token.binding_generation != binding.switches || (present_device.Get() != device && present_game11.Get() != device) || present_timing != Timing::Present) return;
         ++present_sleep_count; present_last = result;
         if (result != NVAPI_OK) ++present_error_count;
         if (end_result != NVAPI_OK) { ++present_error_count; present_last = end_result; }

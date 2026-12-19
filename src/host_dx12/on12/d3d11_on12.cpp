@@ -2046,6 +2046,16 @@ ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain)
     return c->d12.Get();
 }
 
+ID3D11Device* NativeProxyGameDevice(IDXGISwapChain* chain)
+{
+    if (!g_tchain_count.load(std::memory_order_relaxed)) return nullptr;
+    std::lock_guard<std::recursive_mutex> lk(g_tm);
+    const TChain* c = tfind(chain);
+    if (!c || !c->native || !c->d11) return nullptr;
+    c->d11->AddRef();
+    return c->d11.Get();
+}
+
 bool ProxyLatency(IDXGISwapChain* chain, unsigned* applied, unsigned long long* waits)
 {
     if (!g_tchain_count.load(std::memory_order_relaxed)) return false;

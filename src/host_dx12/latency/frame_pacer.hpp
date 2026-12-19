@@ -148,12 +148,15 @@ private:
 };
 
 // ---- The live comparison: Off, Reflex and the pacer take turns in one play session ----
-enum class Arm : uint8_t { Off, Reflex, Pacer, Count };
+// ReflexGame: Reflex told about the game's own D3D11 device instead of NeuralAlias's D3D12 presenter
+// (DX11 games shown through the bridge; elsewhere it is the same as Reflex).
+enum class Arm : uint8_t { Off, Reflex, ReflexGame, Pacer, Count };
 inline const char* ArmName(Arm a)
 {
     switch (a) {
     case Arm::Off: return "off";
     case Arm::Reflex: return "reflex";
+    case Arm::ReflexGame: return "reflex_game";
     case Arm::Pacer: return "pacer";
     case Arm::Count: break;
     }
@@ -169,13 +172,13 @@ struct ArmStats {
     float Delay() const { return delay_frames ? static_cast<float>(delay_ms / static_cast<double>(delay_frames)) : 0.f; }
 };
 
-// Each arm runs for window_us, in the order Off, Reflex, Pacer, again and again, so every arm sees the
+// Each arm runs for window_us, in the order Off, Reflex, ReflexGame, Pacer, again and again, so every arm sees the
 // same places in the game. The first settle_us of a window are not counted (the switch settles).
 struct AbTest {
     uint64_t window_us = 0, settle_us = 2000000;
     Arm arm = Arm::Off;
     uint64_t since_us = 0, window_id = 0;
-    std::array<ArmStats, 3> total{};
+    std::array<ArmStats, static_cast<size_t>(Arm::Count)> total{};
     ArmStats window{};
     float typical_interval = 0;
 
