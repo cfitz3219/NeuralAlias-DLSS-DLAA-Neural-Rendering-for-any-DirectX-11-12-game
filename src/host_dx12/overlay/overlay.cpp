@@ -517,7 +517,17 @@ inline bool lock_input_for_this_thread()
 // are excluded. The Reflex path never receives the contents of a read.
 inline void note_game_input()
 {
-    if (!t_overlay_input && !g_open.load(std::memory_order_relaxed)) na::latency::GameInputRead();
+    if (!t_overlay_input && !g_open.load(std::memory_order_relaxed)) {
+        const DWORD error = GetLastError();
+        na::latency::GameInputRead();
+        SetLastError(error);
+    }
+}
+// Only count a keyboard or mouse poll from the game itself inside the observed
+// frame. Do not pass the key, button or its value to the latency code.
+inline void note_game_poll(const void* caller)
+{
+    if (na::latency::pending_graphics_source && na::native_present::GameCaller(caller)) note_game_input();
 }
 void neutralise_raw(RAWINPUT* ri)
 {
@@ -618,7 +628,9 @@ BOOL WINAPI DetourGetClipCursor(LPRECT r)
 SHORT WINAPI DetourGetAsyncKeyState(int vk)
 {
     if (lock_input_for_this_thread() && !na::dlss_debug::SyntheticKeyAllowed(vk)) return 0;
-    return g_orig_get_async_key_state(vk);
+    const SHORT state = g_orig_get_async_key_state(vk);
+    note_game_poll(_ReturnAddress());
+    return state;
 }
 BOOL WINAPI DetourGetKeyboardState(PBYTE state)
 {
@@ -636,7 +648,9 @@ SHORT WINAPI DetourGetKeyState(int vk)
 {
     // Mouse buttons and keys read through GetKeyState (VK_LBUTTON is common for "fire").
     if (lock_input_for_this_thread() && !na::dlss_debug::SyntheticKeyAllowed(vk)) return 0;
-    return g_orig_get_key_state(vk);
+    const SHORT state = g_orig_get_key_state(vk);
+    note_game_poll(_ReturnAddress());
+    return state;
 }
 // DirectInput 8 (keyboard/mouse through IDirectInputDevice8::GetDeviceState /
 // GetDeviceData). The device methods live in dinput8.dll and are shared by
@@ -707,6 +721,7 @@ void install_dinput_hooks()
 }
 void install_input_hooks()
 {
+    na::native_present::RegisterGameModule(GetModuleHandleW(nullptr));
     install_dinput_hooks();
     HMODULE u = GetModuleHandleW(L"user32.dll");
     if (!u) return;
@@ -931,7 +946,7 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
     const int sw = na::settings::Get().reflex_mode.load();
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
-    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fg_waits=%llu fg_wait_ms=%.2f fg_timeouts=%llu | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
+    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fallback_reason=%s | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
                   na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
                   static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
                   static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
@@ -942,7 +957,7 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
                   latency.cpu_to_present_ms[slot], latency.cpu_to_present_frames[slot],
                   latency.recent.InputMean(), latency.recent.inputs,
                   latency.input_samples, latency.render_boundaries, latency.render_misses, latency.device_fallbacks,
-                  latency.queue_waits, latency.queue_wait_ms, latency.queue_timeouts,
+                  latency.fallback_reason,
                   latency.mode_ms[0], static_cast<unsigned long long>(latency.mode_frames[0]), latency.mode_ms[1], static_cast<unsigned long long>(latency.mode_frames[1]),
                   latency.mode_ms[2], static_cast<unsigned long long>(latency.mode_frames[2]), static_cast<unsigned long long>(latency.chain_switches),
                   na::settings::Get().fg_enabled.load() != 0 ? 1u : 0u, latency.timing_why);

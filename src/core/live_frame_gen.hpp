@@ -424,6 +424,25 @@ struct PresentPause {
     bool Over(uint64_t present, uint64_t now_ms) const { return present >= until_present || (until_ms && now_ms >= until_ms); }
 };
 
+// Only actual real-frame arrivals can establish that the game alone exceeds the
+// display ceiling. A time estimate with queue waits subtracted can be much shorter.
+// Every pause resets interpolation history, so reject isolated spikes and leave a
+// small gap between entering and exiting the pause.
+struct DisplayCeiling {
+    unsigned above = 0;
+    bool Pause(bool generating, float real_ms, float maximum_hz)
+    {
+        constexpr unsigned sustained = 8;
+        if (!generating || !(real_ms > 0.f && maximum_hz > 0.f) ||
+            !(real_ms * maximum_hz < 1000.f)) {
+            above = 0;
+        } else if (above < sustained) {
+            above = real_ms * maximum_hz * 1.02f < 1000.f ? above + 1 : 0;
+        }
+        return above == sustained;
+    }
+};
+
 // Where inside the interface run the copy belongs. Games draw more than the HUD in
 // that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must

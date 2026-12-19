@@ -31,8 +31,7 @@ struct Stats {
     const char* present_device = "none"; // which device the driver is told about
     uint64_t present_frames = 0, present_sleeps = 0, present_errors = 0, chain_switches = 0;
     uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
-    uint64_t queue_waits = 0, queue_timeouts = 0;
-    float queue_wait_ms = 0;
+    const char* fallback_reason = "none";
     int32_t present_result = -1;
     float sleep_ms = 0, sleep_p95 = 0;   // time the game's thread waited in the driver's Sleep (last 256 frames)
     float render_p95 = 0, gpu_frame_ms = 0; // driver report: frame start to GPU end (95th percentile), GPU frame time
@@ -80,6 +79,4 @@ inline void GameGraphics(const void* source)
 {
     if (source && source == pending_graphics_source) FirstGameSubmission();
 }
-bool PaceGeneratedFrames(IDXGISwapChain* chain);
-void RecordQueueWait(float ms, bool timed_out);
 }

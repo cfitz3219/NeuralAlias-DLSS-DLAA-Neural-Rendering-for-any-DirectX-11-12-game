@@ -284,6 +284,7 @@ struct Chain {
     bool orphaned = false;              // A75: the game let go but our teardown timed out; retried from later presents / Shutdown
     ULONGLONG orphan_retry_at = 0;      // the next tick such a retry may run (the retry runs on a game's Present)
     uint32_t hitch_skips = 0;
+    na::fglive::DisplayCeiling display_ceiling;
     float display_hz = 0.f;                // x2's ceiling: the display's maximum refresh (else the reported rate)
     float min_luminance = 0.f, max_luminance = 1000.f;
     float display_reported_hz = 0.f, display_max_hz = 0.f;
@@ -2486,10 +2487,10 @@ HRESULT Present(const PresentArgs& a)
     } else if (fg_on) {
         c->worker_owner = true;
     }
-    if (live && fg_on && c->display_hz > 0.f && c->render_ms > 0.f && 1000.f / c->render_ms > c->display_hz * 1.02f) {
+    if (c->display_ceiling.Pause(live && fg_on && !a.menu_open, c->frame_ms, c->display_hz)) {
         // Even the display's maximum refresh is below the game's own rate: x2 could show nothing extra.
         char why[112];
-        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->render_ms, c->display_hz);
+        snprintf(why, sizeof why, "Frame Generation waits: the game already renders %.0f fps, above the display's maximum of %.0f Hz.", 1000.f / c->frame_ms, c->display_hz);
         fg::NotePaused(why);
         g_skip_display.fetch_add(1, std::memory_order_relaxed);
         fg_on = false;
@@ -2954,21 +2955,6 @@ HRESULT Present(const PresentArgs& a)
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;
-        // Pace the producer before it can sample the next real frame. The worker
-        // can consume this job while we wait. Keep all slots for GPU resource
-        // lifetime and allow one full real/generated group to overlap the game.
-        const unsigned budget = na::latency::QueueWaitMs(
-            SUCCEEDED(reuse) && na::latency::PaceGeneratedFrames(a.sc), job.count, c->backlog, job.frame_ms);
-        if (budget) {
-            c->jcv.notify_all();
-            QueryPerformanceCounter(&b0);
-            const bool drained = c->jcv.wait_for(jl, std::chrono::milliseconds(budget),
-                                                 [&] { return c->backlog <= 1 || c->stop; });
-            QueryPerformanceCounter(&b1);
-            const float waited = 1000.f * static_cast<float>(b1.QuadPart - b0.QuadPart) / static_cast<float>(c->qpc.QuadPart);
-            c->last_blocked_ms += waited;
-            na::latency::RecordQueueWait(waited, !drained);
-        }
     }
     c->jcv.notify_all();
     return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff
@@ -3107,6 +3093,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.game_latency = 0;
     c.latency_applied = 0;
     c.frame_ms = c.shown_ms = c.render_ms = c.last_blocked_ms = 0.f;
+    c.display_ceiling = {};
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
     c.job_w = c.job_r = c.backlog = 0;
     c.referee_held_generated = false; // the hook owns the chain and its worker has drained

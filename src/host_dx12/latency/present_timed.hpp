@@ -12,7 +12,6 @@
 //
 // Plain logic only (no Windows or Direct3D), so the CPU tests can run it.
 #include <array>
-#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
@@ -158,15 +157,6 @@ struct RenderDeviceCheck {
     }
 };
 
-// One real frame may remain in the worker (including all its generated pictures).
-// Only throttle when a second real frame has actually accumulated. Bound the wait
-// to one measured frame, at most 16 ms, even when the window stops presenting.
-inline unsigned QueueWaitMs(bool active, unsigned generated, unsigned pending, float frame_ms)
-{
-    if (!active || !generated || pending <= 1 || !(frame_ms > 0.f)) return 0;
-    return frame_ms >= 16.f ? 16u : static_cast<unsigned>(std::ceil(frame_ms));
-}
-
 // A poll can contain frames from before a switch, even on a return to the same
 // mode. Compare only the latest batch against a recent, confirmed Off reading.
 struct RecentDelay {
@@ -233,13 +223,13 @@ struct RecentDelay {
     {
         const float baseline = OffReference(now);
         if (!baseline) return false;
-        // Subtract the displayed tenths so the numbers always agree.
-        const int off = static_cast<int>(baseline * 10.f + 0.5f);
-        const int active = static_cast<int>(Mean() * 10.f + 0.5f);
+        // Use the log's precision and subtract the displayed values.
+        const int off = static_cast<int>(baseline * 100.f + 0.5f);
+        const int active = static_cast<int>(Mean() * 100.f + 0.5f);
         const int diff = active - off;
         const char* mode = settings.mode == 2 ? "Boost" : "On";
-        std::snprintf(text, N, "Last Off %.1f ms | %s %.1f ms (%+.1f ms)",
-                      off / 10.0, mode, active / 10.0, diff / 10.0);
+        std::snprintf(text, N, "Last Off %.2f ms | %s %.2f ms (%+.2f ms)",
+                      off / 100.0, mode, active / 100.0, diff / 100.0);
         return true;
     }
 };
