@@ -426,7 +426,8 @@ void FormatSizeStatus(char* out, uint32_t capacity) {
 bool GetScreenMap(ScreenMap* out) {
     if (!out) return false;
     const auto s = GetSizeState();
-    if (!s.enabled || !s.hwnd) return boot_map(out); // fullscreen gate: before the game's window exists
+    // Fullscreen gate: before the game's window exists, or when the attached window is gone, the boot screen answers.
+    if (!s.enabled || !s.hwnd || !IsWindow(s.hwnd)) return boot_map(out);
     const Size a = advertised(s);
     if (!valid(a) || !valid(s.output) || same(a, s.output)) return false;
     ScreenMap m;

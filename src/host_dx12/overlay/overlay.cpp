@@ -339,6 +339,9 @@ void small_attach(HWND w, IDXGISwapChain* sc)
         { na::native_present::NativeScope native; if (!GetClientRect(w, &r)) return; }
         out = {static_cast<UINT>(r.right - r.left), static_cast<UINT>(r.bottom - r.top)};
         if (!out.w || !out.h) return;
+        // Our own hidden 64x64 check windows also create swap chains: attaching one replaced the boot screen,
+        // and once it was destroyed the game read the REAL screen until its own chain existed (DX11 stand-in, Dec 18).
+        if (out.w < 256 || out.h < 256) return;
         if (na::native_present::GetSizeState().enabled && na::native_present::GetSizeState().hwnd == w) return; // attached at creation
         // A game that sized its own window to the screen it is told (by a path the creation hook never saw)
         // means to cover the screen: the real size is its MONITOR, never that already-small window. Measuring
