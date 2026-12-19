@@ -781,7 +781,7 @@ void DrawFrameGenerationRow()
     if (!on || !possible) return;
     static const char* kFgModes[] = {"Fixed", "Dynamic"};
     int mode = st.fg_mode.load() ? 1 : 0;
-    BeginRow("Mode", "Fixed uses your chosen multiplier. Dynamic selects a multiplier from 2x up to your limit. NeuralAlias waits for refresh only when the active display mode can fit the extra pictures. Otherwise it keeps the game's timing and tearing is possible. The game's own V-Sync always takes priority.", DropdownWidth());
+    BeginRow("Mode", "Fixed keeps your chosen multiplier above the display refresh rate. Dynamic adapts to the target. The game's own V-Sync takes priority.", DropdownWidth());
     if (Combo("fgmode", &mode, kFgModes, 2, DropdownWidth())) {
         st.fg_mode.store(mode ? 1u : 0u);
         na::settings::Save();
@@ -1374,14 +1374,13 @@ void DrawDlssDebug()
     {
         // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
         bool ours = na::present::ScreenSync();
-        BeginRow("V-Sync (ours)", "Enabled on startup and when you turn Frame Generation on. The game's own V-Sync takes priority. During Frame Generation we skip the extra wait if no picture was generated or the display cannot keep up.", S(220));
+        BeginRow("V-Sync (ours)", "Uses the latest ready picture on supported windowed and borderless displays. Frame Generation spaces pictures at the game's rate times the multiplier. The game's own V-Sync takes priority.", S(220));
         if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
         EndRow();
         const int st = na::present::ScreenSyncState();
         Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
-             st == na::present::kScreenSyncRealOnly ? "No generated picture. Using the game's timing." :
-             st == na::present::kScreenSyncNoRoom ? "Using the game's timing to avoid a refresh limit." :
-             st == na::present::kScreenSyncActive ? "Pacing pictures to the display's refresh." : "Waiting for the game's first picture.");
+             st == na::present::kScreenSyncUnsupported ? "Using game timing. Latest-frame sync needs a windowed flip chain." :
+             st == na::present::kScreenSyncActive ? "Latest ready picture at refresh. No added FPS cap." : "Waiting for the game's first picture.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));

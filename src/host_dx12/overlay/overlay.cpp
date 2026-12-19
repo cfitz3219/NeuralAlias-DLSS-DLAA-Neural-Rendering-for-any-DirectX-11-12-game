@@ -4832,7 +4832,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         const uint64_t tp = qpc_us();
         HRESULT hr;
         if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sync, flags); hr = g_orig_present(sc, ours.sync, ours.flags); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present(sc, ours.sync, ours.flags); } // our own V-Sync
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr);
         return hr;
@@ -4864,7 +4864,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     work_step.End();
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const na::present::ScreenSyncScope ours(sc, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
     const HRESULT result = g_orig_present(sc, ours.sync, ours.flags);
     show_step.End();
     const uint64_t t2 = qpc_us();
@@ -4892,7 +4892,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         const uint64_t tp = qpc_us();
         HRESULT hr;
         if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sync, flags); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); } // our own V-Sync
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr, pp);
         return hr;
@@ -4923,7 +4923,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     work_step.End();
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    const na::present::ScreenSyncScope ours(sc, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
     const HRESULT result = g_orig_present1(sc, ours.sync, ours.flags, pp);
     show_step.End();
     const uint64_t t2 = qpc_us();

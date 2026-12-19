@@ -319,7 +319,7 @@ void FillDebug(Snapshot& s, bool native11)
         const bool ours = na::present::ScreenSync();
         const int state = na::present::ScreenSyncState();
         const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" :
-            state == na::present::kScreenSyncNoRoom || state == na::present::kScreenSyncRealOnly ? "Auto" : "On";
+            state == na::present::kScreenSyncUnsupported ? "Game timing" : state == na::present::kScreenSyncActive ? "Latest frame" : "On";
         s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
     }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
