@@ -230,6 +230,9 @@ struct Settings {
     std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
     std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
+    // [diagnostics] fg_real_slot=0: a frame without generated pictures shows its real picture at once again
+    // (variant fg/real-picture-keeps-its-slot, core/live_frame_gen.hpp RealSlot).
+    std::atomic<bool> fg_real_slot{true};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
     std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.

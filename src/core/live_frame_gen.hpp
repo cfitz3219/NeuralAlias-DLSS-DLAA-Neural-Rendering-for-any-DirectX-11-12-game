@@ -753,4 +753,33 @@ inline void PasteHud(const float* real, const float* hudfree, float* generated, 
             }
         }
 }
+// Variant fg/real-picture-keeps-its-slot. With generated pictures the real picture of a frame is shown late on
+// purpose: after the generation time and after its generated pictures (delay = avail + frame * count/(count+1)).
+// A frame whose generated pictures are skipped (runtime veto, a held resume, HUD search, a missing picture)
+// used to show its real picture at once: about half a frame early, and the next frame's generated picture
+// then came a whole frame plus the generation time later (at 30 real fps: 16.7, 16.7, 11.6, 38, 16.7 ms).
+// The real picture now keeps the slot it had: one skipped frame leaves real pictures evenly spaced. Over a
+// longer stop (menu, Frame Generation paused or switched off) the delay eases away so no latency is kept:
+// held whole for the first 120 ms without generated pictures, then it falls to a fifth in about a quarter of
+// a second, in steps too small to see, and ends.
+struct RealSlot {
+    float delay_ms = 0.f;   // how late the last real picture was shown after its arrival
+    float stopped_ms = 0.f; // how long frames have come without generated pictures
+    // count: generated pictures this frame will show. avail_ms: smoothed generation time. Returns the delay
+    // from the frame's arrival to the first picture of this frame (generated when count > 0, else the real one).
+    float Anchor(uint32_t count, float frame_ms, float avail_ms, bool hold) {
+        if (!(frame_ms > 0.f)) frame_ms = 16.7f;
+        if (count) {
+            delay_ms = avail_ms + frame_ms * float(count) / float(count + 1);
+            stopped_ms = 0.f;
+            return avail_ms;
+        }
+        if (!hold) { delay_ms = 0.f; return 0.f; }
+        stopped_ms += frame_ms;
+        if (stopped_ms > 120.f) delay_ms *= std::exp(-frame_ms / 150.f);
+        if (delay_ms > frame_ms * 1.5f) delay_ms = frame_ms * 1.5f; // the frame rate rose since the delay was set
+        if (delay_ms < 0.25f) delay_ms = 0.f;
+        return delay_ms;
+    }
+};
 } // namespace na::fglive
