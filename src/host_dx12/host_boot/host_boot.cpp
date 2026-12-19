@@ -13,6 +13,7 @@
 #include "host_dx12/adapters/tlou1/apply.hpp"
 #include "host_dx12/adapters/tsushima/apply.hpp"
 #include "host_dx12/adapters/unreal/cvar_probe.hpp"
+#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/adapters/unreal/screen_percentage.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
@@ -180,6 +181,27 @@ DWORD WINAPI InitThread(LPVOID)
     const bool native_scale_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"native_scale", 0, g_ini) == 1;
     const bool read_hook_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"read_hook", 0, g_ini) == 1;
     const bool render_small_asked = added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1;
+    // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
+    // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
+    // size live? Its own results file beside the status log. Not with render-small (that has its own screen). First, like the read hook:
+    // most games measure the screen once, at start-up.
+    if (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1) {
+        wchar_t gate_path[MAX_PATH] = {}, custom[MAX_PATH] = {}, num[32] = {};
+        lstrcpynW(gate_path, g_ini, MAX_PATH);
+        if (GetPrivateProfileStringW(L"host", L"status_log", L"", custom, MAX_PATH, g_ini) > 0) lstrcpynW(gate_path, custom, MAX_PATH);
+        for (int i = lstrlenW(gate_path) - 1; i >= 0; --i)
+            if (gate_path[i] == L'\\' || gate_path[i] == L'/') { gate_path[i] = 0; break; }
+        wchar_t name[64];
+        swprintf_s(name, L"\\NeuralAlias-fullscreen-gate-%lu.txt", GetCurrentProcessId());
+        if (lstrlenW(gate_path) + lstrlenW(name) < MAX_PATH) lstrcatW(gate_path, name); else gate_path[0] = 0;
+        GetPrivateProfileStringW(L"present", L"gate_scale", L"0.667", num, 32, g_ini);
+        const double gate_scale = _wtof(num);
+        GetPrivateProfileStringW(L"present", L"gate_scale_live", L"0.5", num, 32, g_ini);
+        const double gate_live = _wtof(num);
+        boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
+                     ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
+                     : "fullscreen gate test: FAILED to start");
+    }
     if ((native_scale_asked || read_hook_asked) && GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&
         !na::settings::SafeStart()) {
         wchar_t scale_log[MAX_PATH];
