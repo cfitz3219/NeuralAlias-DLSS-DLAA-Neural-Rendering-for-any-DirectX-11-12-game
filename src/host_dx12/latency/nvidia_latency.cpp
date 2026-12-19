@@ -24,6 +24,7 @@ decltype(&NvAPI_D3D_GetLatency) get_latency = nullptr;
 decltype(&NvAPI_D3D_Sleep) native_sleep = nullptr;
 decltype(&NvAPI_D3D_SetLatencyMarker) native_marker = nullptr;
 decltype(&NvAPI_D3D12_SetAsyncFrameMarker) async_marker = nullptr;
+decltype(&NvAPI_D3D11_SetAsyncFrameMarker) async_marker11 = nullptr;
 std::atomic<bool> sleep_observed{false}, marker_observed{false};
 std::mutex audit_lock;
 NativeAudit audit;
@@ -73,6 +74,9 @@ std::atomic<uint64_t> timing_generation{0};
 PresentFrames present_frames;
 FrameSignals signals;
 RenderDeviceCheck render_check;
+ProxyBudget proxy_budget;
+uint64_t window_calls = 0, window_sleep_us = 0;
+bool async_disabled = false;
 Microsoft::WRL::ComPtr<IUnknown> presentation_fallback;
 Microsoft::WRL::ComPtr<ID3D11DeviceContext> game_context;
 uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
@@ -224,6 +228,7 @@ void Initialize() {
     auto init = reinterpret_cast<decltype(&NvAPI_Initialize)>(query(0x0150e828));
     if (!init || init() != NVAPI_OK) return;
     async_marker = reinterpret_cast<decltype(async_marker)>(query(0x13c98f73));
+    async_marker11 = reinterpret_cast<decltype(async_marker11)>(query(0x59c2c510));
     auto target = query(0xac1ca9e0);
     get_status = reinterpret_cast<decltype(get_status)>(query(0xaef96ca1));
     get_latency = reinterpret_cast<decltype(get_latency)>(query(0x1a587f9c));
@@ -276,6 +281,8 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
         if (from_present) {
             std::lock_guard<std::mutex> reset(present_lock);
             render_check.ResetEvidence();
+            window_calls = window_sleep_us = 0;
+            sleep_samples = {};
         }
         if (requested < 0 && !have_game_params) applied = requested;
         else {
@@ -297,6 +304,7 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
         s.foreground = window && GetForegroundWindow() == window;
         s.low_latency = s.status_valid && p.bLowLatencyMode;
         s.game_sleep = s.status_valid && p.bUseGameSleep;
+        s.sleep_interval_us = s.status_valid ? p.sleepIntervalUs : 0;
         s.fullscreen_vrr = s.status_valid && s.foreground && p.bFsVrr;
         s.vsync_override = s.status_valid && p.bCplVsyncOn;
         s.independent_flip = s.status_valid && p.bFullscreenIFlip;
@@ -348,18 +356,21 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
             {
                 std::lock_guard<std::mutex> read(present_lock);
                 if (device == present_device.Get()) {
+                    const bool pacing = RenderDeviceCheck::Pacing(requested > 0, s.game_sleep != 0,
+                        s.sleep_interval_us, window_calls, window_sleep_us);
+                    window_calls = window_sleep_us = 0;
                     if (regular_poll) {
-                        render_check.Poll(ok, requested >= 0 && s.foreground, !get_latency || matched);
+                        render_check.Poll(ok, requested >= 0 && s.foreground, requested == 0 || !get_latency || matched || pacing);
                         retry = !ok && render_check.disagreements == 1 && !have_game_params;
                     }
                     if (presentation_fallback && render_check.failed) {
                         fallback_reason = !s.status_valid ? "status_failed" : s.set_result != NVAPI_OK ?
                             "mode_failed" : !ok ? "mode_unconfirmed" : "no_frame_reports";
                     }
-                    if (!regular_poll || (!ok && render_check.disagreements <= 3 && s.foreground) || (presentation_fallback && !matched && s.foreground))
-                        na::eventlog::Emit("reflex_device", "device=%s mode=%d set=%d status=%d on=%u sleep=%u fg_window=%u matched=%d disagreement=%u empty=%u retry=%d",
+                    if (!regular_poll || (!ok && render_check.disagreements <= 3 && s.foreground) || (presentation_fallback && render_check.empty))
+                        na::eventlog::Emit("reflex_device", "device=%s mode=%d set=%d status=%d on=%u sleep=%u interval_us=%u pacing=%u foreground=%u matched=%d disagreement=%u empty=%u retry=%d",
                                           present_kind, requested, s.set_result, s.query_result, s.low_latency, s.game_sleep,
-                                          s.foreground, matched ? 1 : 0, render_check.disagreements, render_check.empty, retry ? 1 : 0);
+                                          s.sleep_interval_us, pacing ? 1u : 0u, s.foreground, matched ? 1 : 0, render_check.disagreements, render_check.empty, retry ? 1 : 0);
                 }
             }
             if (retry && !external_owner.load()) {
@@ -485,8 +496,8 @@ void FirstGameSubmission()
 
 bool DeferProxyWait(IDXGISwapChain* chain)
 {
-    if (t_present_depth != 1 || t_game_chain != chain || external_owner.load() ||
-        settings::Get().reflex_mode.load() <= 0) return false;
+    // Keep Off and On on the same side of the wait for a fair comparison.
+    if (t_present_depth != 1 || t_game_chain != chain || external_owner.load()) return false;
     t_deferred = true;
     return true;
 }
@@ -499,35 +510,41 @@ Submission TakeSubmission(IDXGISwapChain* chain)
     return shot;
 }
 
-void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned index, bool end, HRESULT result)
+void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned index, bool end, HRESULT result, bool worker)
 {
     if (!shot.Current(timing_generation.load()) || external_owner.load() || tlou1::TimingAttached()) return;
     Microsoft::WRL::ComPtr<IUnknown> device;
-    bool queue_mark = false;
+    bool queue_mark = false, renderer_mark = false;
     {
         std::lock_guard<std::mutex> lock(present_lock);
         if (present_timing != Timing::Present || !shot.Current(timing_generation.load()) || !present_device) return;
         device = present_device;
         // Only the DX12 owner may tag its dedicated DX12 queue. Never tag
         // the bridge queue with IDs owned by a DX11 renderer.
-        queue_mark = index && private_queue && async_marker && !presentation_fallback && !shown.async_failed;
+        queue_mark = worker && private_queue && async_marker && !presentation_fallback && !async_disabled;
+        renderer_mark = worker && presentation_fallback && async_marker11 && !async_disabled;
     }
     const auto type = index ? (end ? OUT_OF_BAND_PRESENT_END : OUT_OF_BAND_PRESENT_START)
                             : (end ? PRESENT_END : PRESENT_START);
     NvAPI_Status status = NVAPI_ERROR;
-    if (queue_mark) {
+    if (queue_mark || renderer_mark) {
         NV_ASYNC_FRAME_MARKER_PARAMS p{};
         p.version = NV_ASYNC_FRAME_MARKER_PARAMS_VER;
         p.frameID = shot.frame;
         p.markerType = type;
-        status = async_marker(private_queue, &p);
+        // The real frame ID stays the same across all its pictures. Keep
+        // vendor-only fields zero, as in the Streamline queue implementation.
+        status = renderer_mark ? async_marker11(device.Get(), &p) : async_marker(private_queue, &p);
         if (status == NVAPI_OK) pcl::Mark(static_cast<uint32_t>(type), shot.frame);
     }
     const bool async_ok = status == NVAPI_OK;
     if (!async_ok) status = PresentMark(device.Get(), shot.frame, type);
     std::lock_guard<std::mutex> lock(present_lock);
     if (!shot.Current(timing_generation.load())) return;
-    if (queue_mark) ++(async_ok ? shown.async_ok : shown.async_failed);
+    if (queue_mark || renderer_mark) {
+        if (async_ok) ++shown.async_ok;
+        else { ++shown.async_failed; async_disabled = true; }
+    }
     if (status != NVAPI_OK) {
         ++present_error_count; present_last = status;
         if (!index && presentation_fallback) { render_check.failed = true; fallback_reason = "present_marker_failed"; }
@@ -541,6 +558,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
         ++shown.real; shown.real_id = shot.frame;
         if (result == S_OK) {
             ++shown.real_ok;
+            proxy_budget.Presented();
             if (status == NVAPI_OK && shot.mode == settings::Get().reflex_mode.load())
                 completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0);
         }
@@ -578,7 +596,9 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         if (!binding.Accept(reinterpret_cast<uintptr_t>(chain), NowUs(), &rebound)) return token; // another window's chain
         input_window.store(0);
         late_window.store(0);
-        if (rebound || present_timing != timing) { ++timing_generation; signals = {}; }
+        if (rebound || present_timing != timing) {
+            ++timing_generation; signals = {}; proxy_budget = {}; async_disabled = false;
+        }
         present_timing = timing; present_why = why;
         token.binding_generation = binding.switches;
         if (rebound) { cpu_to_present = {}; completed_modes = {}; sleep_samples = {}; present_frames.Reset(); }
@@ -656,6 +676,7 @@ void GamePresentEnd(const PresentToken& token)
         if (presentation_fallback && render_check.failed) {
             ++timing_generation;
             render_check = {};
+            proxy_budget = {}; async_disabled = false;
             replacement = std::move(presentation_fallback);
             present_device = replacement; present_kind = "d3d12_presenting_dx11"; window = present_window;
             present_owner.store(replacement.Get(), std::memory_order_release);
@@ -675,16 +696,22 @@ void GamePresentEnd(const PresentToken& token)
         device = replacement.Get();
         UpdateDevice(device, window, true);
     }
-    // The game's next frame begins now. With Reflex on, the driver holds the game's thread here until the
-    // graphics card is about to need that frame, so the frame is made from the newest input instead of
-    // waiting in line. With Reflex off the call returns at once (NVIDIA asks for it either way, so the
-    // driver keeps measuring and Off can be compared with On).
+    // Let the driver schedule the next frame before input. NVIDIA also
+    // requests one Sleep in Off mode, where a driver limiter may still wait.
     const uint64_t before = NowUs();
     const NvAPI_Status result = native_sleep(device);
-    const float slept_ms = static_cast<float>(NowUs() - before) / 1000.f;
+    const uint64_t driver_us = NowUs() - before;
+    const float slept_ms = static_cast<float>(driver_us) / 1000.f;
     // Both budgets run against the same queue drain. Any remaining proxy
     // wait finishes before the next simulation and input, outside our locks.
-    if (t_deferred) na::on12::ConsumeDeferredLatency(t_game_chain);
+    if (t_deferred) {
+        bool due = false;
+        {
+            std::lock_guard<std::mutex> lock(present_lock);
+            due = token.binding_generation == binding.switches && device == present_device.Get() && proxy_budget.Take();
+        }
+        if (due) na::on12::ConsumeDeferredLatency(t_game_chain);
+    }
     const uint64_t wake = NowUs();
     uint64_t next = 0;
     bool split = false;
@@ -697,6 +724,7 @@ void GamePresentEnd(const PresentToken& token)
             if (presentation_fallback) { render_check.failed = true; fallback_reason = "sleep_failed"; }
         }
         sleep_samples.Add(slept_ms);
+        if (result == NVAPI_OK) { ++window_calls; window_sleep_us += driver_us; }
         if (!present_frames.open) {
             next = present_frames.Start(wake, settings::Get().reflex_mode.load());
             t_observe_frame = next;

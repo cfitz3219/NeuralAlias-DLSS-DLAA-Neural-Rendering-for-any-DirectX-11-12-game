@@ -1810,7 +1810,7 @@ void ConsumeDeferredLatency(IDXGISwapChain* chain)
             GetCurrentProcess(), &owned, SYNCHRONIZE, FALSE, 0)) result = WAIT_FAILED;
     }
     if (owned) {
-        result = WaitForSingleObject(owned, 1000);
+        result = WaitForSingleObject(owned, 32);
         CloseHandle(owned);
     }
     record_proxy_wait(true, result, now_us() - start);

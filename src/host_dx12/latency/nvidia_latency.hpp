@@ -11,6 +11,7 @@
 namespace na::latency {
 struct Stats {
     uint32_t available = 0, status_valid = 0, low_latency = 0;
+    uint32_t sleep_interval_us = 0;
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
     int32_t latency_result = -1;
@@ -81,7 +82,7 @@ bool InputWindowOpen();
 // Transfer the real frame exactly once, at inline presentation or job publication.
 Submission TakeSubmission(IDXGISwapChain* chain);
 void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned generated_index,
-                      bool end, HRESULT result = S_OK);
+                      bool end, HRESULT result = S_OK, bool worker = false);
 bool DeferProxyWait(IDXGISwapChain* chain);
 template<class F> HRESULT DirectPresent(IDXGISwapChain* chain, F&& call)
 {

@@ -154,6 +154,12 @@ struct FrameSignals {
 struct RenderDeviceCheck {
     unsigned empty = 0, disagreements = 0;
     bool failed = false;
+    // If the driver actually paces the game, missing reports alone are not
+    // grounds for switching control to a device that only copies pixels.
+    static bool Pacing(bool on, bool driver_saw_sleep, unsigned interval_us, uint64_t calls, uint64_t total_us)
+    {
+        return on && driver_saw_sleep && (interval_us > 0 || (calls >= 4 && total_us / calls >= 100));
+    }
     void ResetEvidence() { empty = disagreements = 0; }
     void Poll(bool accepted, bool foreground, bool matched)
     {
@@ -166,6 +172,18 @@ struct RenderDeviceCheck {
             if (matched) empty = 0;
             else if (++empty >= 4) failed = true;
         }
+    }
+};
+
+// Only completed real presentations supply a proxy budget. A refused
+// copy, test or occluded chain must never wait for a nonexistent token.
+struct ProxyBudget {
+    uint64_t accepted = 0, consumed = 0;
+    void Presented() { ++accepted; }
+    bool Take() {
+        if (accepted == consumed) return false;
+        consumed = accepted;
+        return true;
     }
 };
 

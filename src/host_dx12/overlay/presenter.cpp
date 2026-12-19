@@ -1055,9 +1055,9 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         auto* dedicated = c.queues_bound ? queue : nullptr;
         if (no_wait) na::latency::GeneratedPresent(engine_frame, false);
         else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
-        na::latency::MarkPresentation(shot_id, dedicated, generated_index, false);
+        na::latency::MarkPresentation(shot_id, dedicated, generated_index, false, S_OK, work != nullptr);
         hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
-        na::latency::MarkPresentation(shot_id, dedicated, generated_index, true, hr);
+        na::latency::MarkPresentation(shot_id, dedicated, generated_index, true, hr, work != nullptr);
         if (no_wait) na::latency::GeneratedPresent(engine_frame, true);
         else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     }
