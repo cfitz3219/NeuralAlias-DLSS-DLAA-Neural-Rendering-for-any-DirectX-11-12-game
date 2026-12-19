@@ -303,6 +303,7 @@ void small_native_dims(HWND w, UINT& width, UINT& height)
 // The game is told a smaller screen: render-small, or the fullscreen gate test (no presenter there:
 // the game's own smaller swap chain is stretched to its window by Windows).
 void gate_cover_monitor(HWND w, bool on);
+bool g_gate_cover_sticky = false;
 bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
 double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
 // Gate test: the size the game's swap chain really holds now (what DXGI made of 0 = window size).
@@ -339,6 +340,28 @@ void small_attach(HWND w, IDXGISwapChain* sc)
         out = {static_cast<UINT>(r.right - r.left), static_cast<UINT>(r.bottom - r.top)};
         if (!out.w || !out.h) return;
         if (na::native_present::GetSizeState().enabled && na::native_present::GetSizeState().hwnd == w) return; // attached at creation
+        // A game that sized its own window to the screen it is told (by a path the creation hook never saw)
+        // means to cover the screen: the real size is its MONITOR, never that already-small window. Measuring
+        // the window here told the game a second, smaller screen and left the picture in a corner (first real
+        // game run, 2026-12-18). The window is attached first, so the real resize reaches the game as no change.
+        MONITORINFO mi{}; mi.cbSize = sizeof mi;
+        bool have_mon = false;
+        { na::native_present::NativeScope native; have_mon = GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi) != FALSE; }
+        if (have_mon) {
+            const na::native_present::Size mon{static_cast<UINT>(mi.rcMonitor.right - mi.rcMonitor.left),
+                                               static_cast<UINT>(mi.rcMonitor.bottom - mi.rcMonitor.top)};
+            const na::native_present::Size told = small_render_for(mon, small_scale());
+            const auto near_px = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 2; };
+            const bool sized_for_told = near_px(out.w, told.w) && near_px(out.h, told.h);
+            if (mon.w && mon.h && (sized_for_told || na::native_present::gate::FakeFullscreen())) {
+                const bool ok = na::native_present::Attach(w, mon, told);
+                g_gate_cover_sticky = sized_for_told; // the game never asked to leave this: a fullscreen "off" keeps it
+                gate_cover_monitor(w, true);
+                na::eventlog::Emit("fullscreen_gate", "cover_monitor window=%ux%u monitor=%ux%u told=%ux%u why=%s attached=%d",
+                                   out.w, out.h, mon.w, mon.h, told.w, told.h, sized_for_told ? "window_at_told_size" : "fullscreen_asked", ok ? 1 : 0);
+                return;
+            }
+        }
     }
     na::native_present::Attach(w, out, small_render_for(out, small_scale()));
 }
@@ -5033,7 +5056,7 @@ void gate_cover_monitor(HWND w, bool on)
         SetWindowLongPtrW(w, GWL_STYLE, (g_gate_style & ~LONG_PTR(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
         SetWindowPos(w, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-    } else if (g_gate_style) {
+    } else if (g_gate_style && !g_gate_cover_sticky) {
         SetWindowLongPtrW(w, GWL_STYLE, g_gate_style);
         SetWindowPos(w, nullptr, g_gate_rect.left, g_gate_rect.top, g_gate_rect.right - g_gate_rect.left,
                      g_gate_rect.bottom - g_gate_rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
