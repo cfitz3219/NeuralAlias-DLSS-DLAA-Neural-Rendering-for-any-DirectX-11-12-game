@@ -2766,6 +2766,8 @@ HRESULT Present(const PresentArgs& a)
         fi.engine_frame=engine_frame;
         if (delivered_picture.owns_temporal_inputs)
             fi.picture = {delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal};
+        fi.submitted_scene = delivered_picture.swapchain == a.sc && delivered_picture.submitted &&
+                             !delivered_picture.stale_recording;
         fi.color = gen_color;
         fi.format = c->desc.BufferDesc.Format;
         fi.width = c->desc.BufferDesc.Width;

@@ -302,7 +302,7 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
     }
     const auto fmt = ffxApiGetSurfaceFormatDX12(f.format);
     if (fmt == FFX_API_SURFACE_FORMAT_UNKNOWN || output->GetDesc().Format != f.format ||
-        in.out_w != f.width || in.out_h != f.height) {
+        ((in.out_w != f.width || in.out_h != f.height) && fg::MatchInputs(f, in) != fg::InputMatch::ScaledScene)) {
         *why = "FSR Frame Generation is waiting for matching input and presentation extents and formats."; return false;
     }
     uint32_t flags = 0;
