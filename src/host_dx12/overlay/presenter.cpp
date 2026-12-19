@@ -2385,8 +2385,10 @@ HRESULT Present(const PresentArgs& a)
         if (a.reduced_input) a.reduced_input(a.queue, src, a.user);
     } else if (a.frame) a.frame(a.queue, src, a.user);
     else {
-        const auto source = a.picture.native11 && a.picture.owns_temporal_inputs ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::External;
-        NeuralRendering(a.queue, src, a.color_space, {source, a.picture.ordinal});
+        const auto source = !a.picture.owns_temporal_inputs ? nr::FrameSource::External :
+                            a.picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12;
+        const bool submitted = a.picture.swapchain == a.sc && a.picture.submitted && !a.picture.stale_recording;
+        NeuralRendering(a.queue, src, a.color_space, {source, a.picture.ordinal, submitted});
     }
     // The menu belongs to this game's frame. Composite before copying to the
     // owned presentation slot; the worker never touches ImGui or its lifetime.
@@ -3011,6 +3013,9 @@ HRESULT Present(const PresentArgs& a)
     job.frame_id = c->frame_id - 1; // incremented above
     job.picture = delivered_picture;
     job.picture_result = a.picture_result;
+    // Driver callbacks must run outside the job lock. Failed enqueueing
+    // leaves the render phase closed and never invents a Present.
+    job.reflex = na::latency::TakeSubmission(a.sc);
     {
         std::unique_lock<std::mutex> jl(c->jm);
         LARGE_INTEGER b0, b1;
@@ -3029,8 +3034,6 @@ HRESULT Present(const PresentArgs& a)
             release_slot(*c, s, pq);
             return DXGI_ERROR_WAS_STILL_DRAWING;
         }
-        // Transfer ownership only once the job really has a slot.
-        job.reflex = na::latency::TakeSubmission(a.sc);
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;

@@ -141,14 +141,9 @@ inline InputMatch MatchInputs(const FrameInfo& f, const EvalInputs& in)
     if (f.picture.source == nr::FrameSource::External ||
         (f.width == in.out_w && f.height == in.out_h)) return InputMatch::Exact;
     if (!f.submitted_scene || !in.camera_free || !in.mv_low_res || !in.whole_grid ||
-        in.depth_base_x || in.depth_base_y || in.mv_base_x || in.mv_base_y ||
-        !in.render_w || !in.render_h || in.render_w > in.out_w || in.render_h > in.out_h ||
-        in.out_w >= f.width || in.out_h >= f.height) return InputMatch::WrongSize;
-    // Tolerate at most one scene pixel of rounding on the shorter axis.
-    const uint64_t x = uint64_t(in.out_w) * f.height;
-    const uint64_t y = uint64_t(in.out_h) * f.width;
-    const uint32_t longest = f.width > f.height ? f.width : f.height;
-    return (x > y ? x - y : y - x) <= longest ? InputMatch::ScaledScene : InputMatch::WrongSize;
+        in.depth_base_x || in.depth_base_y || in.mv_base_x || in.mv_base_y) return InputMatch::WrongSize;
+    return nr::UniformEnlargement(in.render_w, in.render_h, in.out_w, in.out_h, f.width, f.height)
+        ? InputMatch::ScaledScene : InputMatch::WrongSize;
 }
 
 // Records the generated frames for `f` on `list` (open, ours, executed by

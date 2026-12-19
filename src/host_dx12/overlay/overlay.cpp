@@ -950,8 +950,9 @@ int format_queue_line(char* lm, size_t size, const na::latency::Stats& latency, 
 int format_path_line(char* lm, size_t size, const na::latency::Stats& l)
 {
     const auto w = na::on12::GetProxyWaitStats();
-    return snprintf(lm, size, "reflex_path input_other_thread=%llu late_input_frames=%llu pcl=%u real_calls=%llu real_accepted=%llu generated_calls=%llu generated_accepted=%llu real_id=%llu generated_id=%llu generated_index=%u async_marks=%llu async_errors=%llu proxy_before_input=%llu mean_ms=%.3f proxy_after_draw=%llu mean_ms=%.3f proxy_timeouts=%llu proxy_errors=%llu\r\n",
-                    l.input_other_thread, l.late_input_frames, l.pcl_available, l.actual_real, l.accepted_real,
+    return snprintf(lm, size, "reflex_path reading=%s reading_at_ms=%llu overlap_mode=%u overlap_result=%d async_result=%d driver_present_ms=%.3f driver_present_n=%u gpu_active_ms=%.3f gpu_active_n=%u input_other_thread=%llu late_input_frames=%llu pcl=%u real_calls=%llu real_accepted=%llu generated_calls=%llu generated_accepted=%llu real_id=%llu generated_id=%llu generated_index=%u async_marks=%llu async_errors=%llu proxy_before_input=%llu mean_ms=%.3f proxy_after_draw=%llu mean_ms=%.3f proxy_timeouts=%llu proxy_errors=%llu\r\n",
+                    l.menu_reading ? "overlay" : "game", l.recent.measured_at, l.overlap_mode, l.overlap_result, l.async_result, l.driver_present_ms, l.driver_present_count,
+                    l.gpu_active_ms, l.gpu_active_count, l.input_other_thread, l.late_input_frames, l.pcl_available, l.actual_real, l.accepted_real,
                     l.actual_generated, l.accepted_generated, l.last_real_frame, l.last_generated_frame,
                     l.last_generated_index, l.async_marks, l.async_errors, w.early, w.early ? w.early_us / (1000.0 * w.early) : 0.0,
                     w.late, w.late ? w.late_us / (1000.0 * w.late) : 0.0, w.timeouts, w.errors);
@@ -4041,8 +4042,10 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
     // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
-    const auto source = receipt.owns_temporal_inputs ? na::nr::FrameSource::Dx12 : na::nr::FrameSource::External;
-    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal});
+    const auto source = !receipt.owns_temporal_inputs ? na::nr::FrameSource::External :
+                        receipt.native11 ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::Dx12;
+    const bool submitted = receipt.swapchain && receipt.submitted && !receipt.stale_recording;
+    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal, submitted});
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -4755,7 +4758,7 @@ struct ReflexFrame {
     {
         if (na::present::IsPresentThread()) return;
         counted = true;
-        token = na::latency::GamePresentBegin(sc, flags);
+        token = na::latency::GamePresentBegin(sc, flags, g_open.load(std::memory_order_acquire));
     }
     ~ReflexFrame() { if (counted) na::latency::GamePresentEnd(token); }
     ReflexFrame(const ReflexFrame&) = delete;
