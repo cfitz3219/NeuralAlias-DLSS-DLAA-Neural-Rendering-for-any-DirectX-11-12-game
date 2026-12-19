@@ -11,6 +11,7 @@
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/input_map.hpp"
+#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include <intrin.h>
 #include <algorithm>
 #include <cmath>
@@ -107,6 +108,7 @@ constexpr uint32_t kSwapGetDeviceSlot = 7;        // IDXGIDeviceSubObject::GetDe
 constexpr uint32_t kSwapResizeBuffersSlot = 13;
 constexpr uint32_t kSwapResizeTargetSlot = 14;
 constexpr uint32_t kSwapSetFullscreenStateSlot = 10; // IDXGISwapChain::SetFullscreenState
+constexpr uint32_t kSwapGetFullscreenStateSlot = 11; // IDXGISwapChain::GetFullscreenState (fullscreen gate test)
 constexpr uint32_t kSwap1Present1Slot = 22;
 constexpr uint32_t kSwapGetDescSlot = 12;   // IDXGISwapChain::GetDesc (render-small size spoof)
 constexpr uint32_t kSwap1GetDesc1Slot = 18; // IDXGISwapChain1::GetDesc1
@@ -298,20 +300,88 @@ void small_native_dims(HWND w, UINT& width, UINT& height)
     const auto st = na::native_present::GetSizeState();
     if (st.enabled && st.hwnd == w && width == st.render.w && height == st.render.h) { width = st.output.w; height = st.output.h; }
 }
+// The game is told a smaller screen: render-small, or the fullscreen gate test (no presenter there:
+// the game's own smaller swap chain is stretched to its window by Windows).
+void gate_cover_monitor(HWND w, bool on);
+bool g_gate_cover_sticky = false;
+std::atomic<bool> g_gate_covered{false}; // the gate has the game's window over its whole monitor
+std::atomic<uint32_t> g_gate_recovers{0};
+constexpr uint32_t kGateRecoverLimit = 8; // a game that keeps shrinking its window is left alone after this
+bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
+double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
+// Gate test: the size the game's swap chain really holds now (what DXGI made of 0 = window size).
+void gate_note_buffers(IDXGISwapChain* sc, const char* how)
+{
+    if (!sc || !na::native_present::gate::Active()) return;
+    DXGI_SWAP_CHAIN_DESC real{};
+    { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&real))) return; }
+    na::native_present::gate::NoteBuffers(real.BufferDesc.Width, real.BufferDesc.Height, how);
+}
+// Gate test: a game's "resize to my window" (0 x 0) gets the window size the game is told, not the real one
+// Windows would fill in. Render-small does its own translation in the presenter.
+void gate_resize_dims(IDXGISwapChain* sc, UINT& w, UINT& h, const void* caller)
+{
+    if ((w && h) || !sc || na::j2::RenderSmall() || !na::native_present::gate::Active() || !na::native_present::GameCaller(caller)) return;
+    DXGI_SWAP_CHAIN_DESC d{};
+    { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&d))) return; }
+    const auto st = na::native_present::GetSizeState();
+    if (!st.enabled || st.hwnd != d.OutputWindow) return;
+    const auto a = na::native_present::AdvertisedSize();
+    if (!w) w = a.w;
+    if (!h) h = a.h;
+}
 // After creation: attach the size spoof to this window with the presenter's rounding.
 void small_attach(HWND w, IDXGISwapChain* sc)
 {
-    if (!na::j2::RenderSmall() || !w || !sc) return;
+    if (!small_screen() || !w || !sc) return;
     DXGI_SWAP_CHAIN_DESC real{};
     { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&real))) return; }
-    const na::native_present::Size out{real.BufferDesc.Width, real.BufferDesc.Height};
-    na::native_present::Attach(w, out, small_render_for(out, static_cast<double>(na::present::RenderScale())));
+    na::native_present::Size out{real.BufferDesc.Width, real.BufferDesc.Height};
+    if (!na::j2::RenderSmall()) { // gate: the chain is the game's smaller one; the window is real
+        RECT r{};
+        { na::native_present::NativeScope native; if (!GetClientRect(w, &r)) return; }
+        out = {static_cast<UINT>(r.right - r.left), static_cast<UINT>(r.bottom - r.top)};
+        if (!out.w || !out.h) return;
+        // Our own hidden 64x64 check windows also create swap chains: attaching one replaced the boot screen,
+        // and once it was destroyed the game read the REAL screen until its own chain existed (DX11 stand-in, Dec 18).
+        if (out.w < 256 || out.h < 256) return;
+        if (na::native_present::GetSizeState().enabled && na::native_present::GetSizeState().hwnd == w) return; // attached at creation
+        // A game that sized its own window to the screen it is told (by a path the creation hook never saw)
+        // means to cover the screen: the real size is its MONITOR, never that already-small window. Measuring
+        // the window here told the game a second, smaller screen and left the picture in a corner (first real
+        // game run, 2026-12-18). The window is attached first, so the real resize reaches the game as no change.
+        MONITORINFO mi{}; mi.cbSize = sizeof mi;
+        bool have_mon = false;
+        { na::native_present::NativeScope native; have_mon = GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi) != FALSE; }
+        if (have_mon) {
+            const na::native_present::Size mon{static_cast<UINT>(mi.rcMonitor.right - mi.rcMonitor.left),
+                                               static_cast<UINT>(mi.rcMonitor.bottom - mi.rcMonitor.top)};
+            const na::native_present::Size told = small_render_for(mon, small_scale());
+            const auto near_px = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 2; };
+            const bool sized_for_told = near_px(out.w, told.w) && near_px(out.h, told.h);
+            if (mon.w && mon.h && (sized_for_told || na::native_present::gate::FakeFullscreen())) {
+                const bool ok = na::native_present::Attach(w, mon, told);
+                g_gate_cover_sticky = sized_for_told; // the game never asked to leave this: a fullscreen "off" keeps it
+                gate_cover_monitor(w, true);
+                na::eventlog::Emit("fullscreen_gate", "cover_monitor window=%ux%u monitor=%ux%u told=%ux%u why=%s attached=%d",
+                                   out.w, out.h, mon.w, mon.h, told.w, told.h, sized_for_told ? "window_at_told_size" : "fullscreen_asked", ok ? 1 : 0);
+                return;
+            }
+        }
+    }
+    na::native_present::Attach(w, out, small_render_for(out, small_scale()));
 }
 HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
+    // Gate test: exclusive fullscreen asked at creation is kept away from the game (the window covers its monitor).
+    if (d && !d->Windowed && na::native_present::gate::Active() && na::native_present::GameCaller(_ReturnAddress())) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Windowed = TRUE;
+        na::native_present::gate::SetFakeFullscreen(true);
+    }
     // DX11 game on our 11on12 device: its swap chain becomes a real D3D12 chain on our queue
     // (the game keeps one virtual D3D11 back buffer; see on12::TranslateSwapChain).
     ComPtr<ID3D12CommandQueue> on12_queue;
@@ -333,6 +403,8 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
         na::on12::NoteChainCreated(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         if (d) small_attach(d->OutputWindow, *out);
+        if (d && !d->Windowed && na::native_present::gate::FakeFullscreen()) gate_cover_monitor(d->OutputWindow, true);
+        gate_note_buffers(*out, "created");
     }
     return hr;
 }
@@ -342,6 +414,18 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
     DXGI_SWAP_CHAIN_DESC1 copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(w, copy.Width, copy.Height); }
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed_fs{};
+    if (fs && !fs->Windowed && na::native_present::gate::Active() && na::native_present::GameCaller(_ReturnAddress())) {
+        windowed_fs = *fs; windowed_fs.Windowed = TRUE; fs = &windowed_fs; // gate test: no exclusive fullscreen
+        na::native_present::gate::SetFakeFullscreen(true);
+    }
+    // Gate test: the game's smaller picture is stretched to its window by Windows. A swap chain that asks for
+    // no stretching would show it small in the top-left corner of the covered monitor.
+    if (d && d->Scaling == DXGI_SCALING_NONE && !na::j2::RenderSmall() && na::native_present::gate::Active() &&
+        na::native_present::GameCaller(_ReturnAddress())) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Scaling = DXGI_SCALING_STRETCH;
+    }
     ComPtr<ID3D12CommandQueue> on12_queue; // DX11 bridge: real D3D12 chain on our queue
     if (d && (na::on12::Enabled() || na::on12::NativeProxyOn())) {
         DXGI_SWAP_CHAIN_DESC1 real{};
@@ -359,6 +443,8 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
         na::on12::NoteChainCreated(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         small_attach(w, *out);
+        if (fs == &windowed_fs) gate_cover_monitor(w, true);
+        gate_note_buffers(*out, "created");
     }
     return hr;
 }
@@ -546,7 +632,7 @@ UINT WINAPI DetourGetRawInputBuffer(PRAWINPUT data, PUINT size, UINT header)
     const void* caller = _ReturnAddress();
     UINT r = g_orig_get_raw_input_buffer(data, size, header);
     const bool locked = lock_input_for_this_thread();
-    if (r != static_cast<UINT>(-1) && r != 0 && data && (locked || na::j2::RenderSmall())) {
+    if (r != static_cast<UINT>(-1) && r != 0 && data && (locked || small_screen())) {
         RAWINPUT* p = data;
         for (UINT i = 0; i < r; ++i) {
             if (locked) neutralise_raw(p);
@@ -891,6 +977,18 @@ int menu_fault(EXCEPTION_POINTERS* exception) {
 }
 ULONGLONG g_status_last_tick = 0;
 void append_status_text(const char* text, int n); // below
+// Fullscreen gate test: its status lines (both API routes).
+void write_gate_lines()
+{
+    if (!na::native_present::gate::Active()) return;
+    char gate_text[512] = {}, size_text[512] = {}, screen_text[512] = {}, probe_text[1200] = {}, gate_line[2900];
+    na::native_present::gate::FormatStatus(gate_text, sizeof gate_text);
+    na::native_present::FormatSizeStatus(size_text, sizeof size_text);
+    na::native_present::FormatScreenStatus(screen_text, sizeof screen_text);
+    na::native_present::FormatSizeProbe(probe_text, sizeof probe_text);
+    const int gate_n = snprintf(gate_line, sizeof gate_line, "%s\r\n%s\r\n%s\r\n%s\r\n", gate_text, size_text, screen_text, probe_text);
+    if (gate_n > 0) append_status_text(gate_line, (std::min)(gate_n, int(sizeof gate_line - 1)));
+}
 void flush_events()
 {
     std::vector<std::string> events = na::eventlog::Drain();
@@ -1041,6 +1139,7 @@ void write_status_line()
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
         write_vram_line();
+        write_gate_lines();
         return;
     }
     {
@@ -1240,6 +1339,15 @@ void write_status_line()
                 j2.frames ? double(j2.jitter_cpu_us) / double(j2.frames) : 0.0, (unsigned long long)j2.jitter_cpu_max_us,
                 j2.window_unpacked_note, j2.window_note);
             if (wn > 0) WriteFile(f, wl, DWORD((std::min)(wn, int(sizeof wl - 1))), &written, nullptr);
+        }
+        if (na::native_present::gate::Active()) { // fullscreen gate test
+            char gate_text[512] = {}, size_text[512] = {}, screen_text[512] = {}, probe_text[1200] = {}, gate_line[2900];
+            na::native_present::gate::FormatStatus(gate_text, sizeof gate_text);
+            na::native_present::FormatSizeStatus(size_text, sizeof size_text);
+            na::native_present::FormatScreenStatus(screen_text, sizeof screen_text);
+            na::native_present::FormatSizeProbe(probe_text, sizeof probe_text);
+            const int gate_n = snprintf(gate_line, sizeof gate_line, "%s\r\n%s\r\n%s\r\n%s\r\n", gate_text, size_text, screen_text, probe_text);
+            if (gate_n > 0) WriteFile(f, gate_line, DWORD((std::min)(gate_n, int(sizeof gate_line - 1))), &written, nullptr);
         }
         if (na::j2::RenderSmall()) { // render-small S1/S2 counters (the formatters)
             char size_text[512] = {}, input_text[512] = {}, screen_text[512] = {}, size_line[1600];
@@ -2513,13 +2621,31 @@ void nudge_restore(HWND hwnd)
 // coordinates are mapped once into the game's render-size client.
 LRESULT call_game_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (na::j2::RenderSmall()) {
+    if (small_screen()) {
         WINDOWPOS scratch{}; // must outlive the game's call
         // A REAL window resize (not our posted request): the new physical size and its render size
         // go together, with the presenter's exact scale and rounding.
         if (msg == WM_SIZE && wp != SIZE_MINIMIZED && msg != na::native_present::ResizeMessage()) {
             const na::native_present::Size out{LOWORD(lp), HIWORD(lp)};
-            if (out.w && out.h) na::native_present::BeginWindowResize(hwnd, out, small_render_for(out, static_cast<double>(na::present::RenderScale())));
+            // Gate: the window covers its monitor and the game itself put it at the size it is TOLD (a window
+            // call we do not translate: a placement restore, a mode-sized ResizeTarget, a focus handler). That is
+            // not a new real screen. Reading it as one would tell the game a second, smaller screen (the double
+            // shrink of the first real game run). The game keeps its told size and the window goes back over
+            // the monitor once the game has handled the message.
+            const auto st = na::native_present::GetSizeState();
+            const auto told = na::native_present::AdvertisedSize();
+            const auto near_px = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 2; };
+            const bool game_shrank_covered = g_gate_covered.load() && st.enabled && st.hwnd == hwnd && out.w && out.h &&
+                near_px(out.w, told.w) && near_px(out.h, told.h) && !(near_px(out.w, st.output.w) && near_px(out.h, st.output.h));
+            if (game_shrank_covered) {
+                const LRESULT r = CallWindowProcW(g_state.orig_wndproc, hwnd, msg, wp, lp); // already the told size
+                const uint32_t n = g_gate_recovers.fetch_add(1) + 1;
+                if (n <= kGateRecoverLimit) gate_cover_monitor(hwnd, true);
+                na::eventlog::Emit("fullscreen_gate", "window_shrunk_by_game to=%ux%u told=%ux%u real=%ux%u covered_again=%d count=%u",
+                                   out.w, out.h, told.w, told.h, st.output.w, st.output.h, n <= kGateRecoverLimit ? 1 : 0, n);
+                return r;
+            }
+            if (out.w && out.h) na::native_present::BeginWindowResize(hwnd, out, small_render_for(out, small_scale()));
         }
         if (na::native_present::PrepareSizeMessage(hwnd, msg, wp, lp, scratch) == na::native_present::MessageAction::Consume) return 0;
         na::native_present::MapGameMouseMessage(hwnd, msg, lp);
@@ -4703,6 +4829,7 @@ struct ReflexFrame {
 
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
+    na::native_present::gate::NotePresent();
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
@@ -4765,6 +4892,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
 HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
                                          const DXGI_PRESENT_PARAMETERS* pp)
 {
+    na::native_present::gate::NotePresent();
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
@@ -4943,15 +5071,61 @@ void retire_nr_backbuffers(IDXGISwapChain* sc) {
 // window modes; the event shows whether exclusive fullscreen ever needs its own handling).
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
 SetFullscreenStateFn g_orig_set_fullscreen = nullptr;
+// Gate test: the game's own exclusive fullscreen becomes its window covering its monitor, and the game is
+// told it is fullscreen. The display mode never changes, so the smaller picture the game is asked for can
+// be shown on the full-size screen.
+LONG_PTR g_gate_style = 0;
+RECT g_gate_rect{};
+void gate_cover_monitor(HWND w, bool on)
+{
+    if (!w) return;
+    const na::native_present::NativeScope native;
+    if (on) {
+        MONITORINFO mi{}; mi.cbSize = sizeof mi;
+        if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return;
+        if (!g_gate_style) { g_gate_style = GetWindowLongPtrW(w, GWL_STYLE); GetWindowRect(w, &g_gate_rect); }
+        SetWindowLongPtrW(w, GWL_STYLE, (g_gate_style & ~LONG_PTR(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
+        SetWindowPos(w, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        g_gate_covered.store(true);
+    } else if (g_gate_style && !g_gate_cover_sticky) {
+        SetWindowLongPtrW(w, GWL_STYLE, g_gate_style);
+        SetWindowPos(w, nullptr, g_gate_rect.left, g_gate_rect.top, g_gate_rect.right - g_gate_rect.left,
+                     g_gate_rect.bottom - g_gate_rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+        g_gate_style = 0;
+        g_gate_covered.store(false);
+    }
+}
 HRESULT STDMETHODCALLTYPE DetourSetFullscreenState(IDXGISwapChain* sc, BOOL fullscreen, IDXGIOutput* target)
 {
     const bool game = na::native_present::GameCaller(_ReturnAddress());
+    if (game && na::native_present::gate::Active()) {
+        HWND w = nullptr;
+        { DXGI_SWAP_CHAIN_DESC d{}; const na::native_present::NativeScope native; if (SUCCEEDED(sc->GetDesc(&d))) w = d.OutputWindow; }
+        na::native_present::gate::SetFakeFullscreen(fullscreen != FALSE);
+        gate_cover_monitor(w, fullscreen != FALSE);
+        na::eventlog::Emit("fullscreen_gate", "set_fullscreen want=%d kept_windowed=1 told=%ux%u", fullscreen ? 1 : 0,
+                           na::native_present::AdvertisedSize().w, na::native_present::AdvertisedSize().h);
+        return S_OK;
+    }
     const HRESULT hr = g_orig_set_fullscreen(sc, fullscreen, target);
     BOOL now = FALSE;
     { const na::native_present::NativeScope native; ComPtr<IDXGIOutput> o; sc->GetFullscreenState(&now, &o); }
     na::eventlog::Emit("swapchain", "set_fullscreen want=%d target=%p hr=0x%08lx now=%d caller=%s advertised=%ux%u",
         fullscreen ? 1 : 0, static_cast<void*>(target), static_cast<unsigned long>(hr), now ? 1 : 0, game ? "game" : "other",
         na::native_present::AdvertisedSize().w, na::native_present::AdvertisedSize().h);
+    return hr;
+}
+using GetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL*, IDXGIOutput**);
+GetFullscreenStateFn g_orig_get_fullscreen = nullptr;
+HRESULT STDMETHODCALLTYPE DetourGetFullscreenState(IDXGISwapChain* sc, BOOL* fullscreen, IDXGIOutput** target)
+{
+    const HRESULT hr = g_orig_get_fullscreen(sc, fullscreen, target);
+    if (SUCCEEDED(hr) && fullscreen && na::native_present::gate::Active() && na::native_present::gate::FakeFullscreen() &&
+        na::native_present::GameCaller(_ReturnAddress())) {
+        *fullscreen = TRUE;
+        if (target && !*target) { const na::native_present::NativeScope native; sc->GetContainingOutput(target); }
+    }
     return hr;
 }
 HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE_DESC* requested)
@@ -4973,6 +5147,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_resize(sc, count, w, h, fmt, flags);
@@ -4997,6 +5172,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
+        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
         return result;
     }
     // Reset may have retired the native FG recording without another Present.
@@ -5015,11 +5191,13 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     const auto result=g_orig_resize(sc,count,w,h,fmt,flags);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
+    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
     na::observe::SwapchainResized(sc,result);return result;
 }
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12)
@@ -5043,6 +5221,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
         na::native11::AfterResize(sc, result);
+        if (SUCCEEDED(result)) gate_note_buffers(sc, "resized");
         return result;
     }
     na::nr::native::Maintain();
@@ -5057,6 +5236,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
+    if(SUCCEEDED(result))gate_note_buffers(sc,"resized");
     na::observe::SwapchainResized(sc,result);
     if(SUCCEEDED(result) && queues){
         UINT actual=count;
@@ -5398,15 +5578,20 @@ bool StartCore(const char* route_tag, PanelFn controls)
                                              reinterpret_cast<void**>(&g_orig_execute));
             // Only render-small needs to separate logical ResizeTarget from
             // physical output. Native-DLSS routes retain their existing hooks.
-            if (ok && na::j2::RenderSmall())
+            if (ok && small_screen())
                 ok = prepare_start_hook(sc.Get(), kSwapResizeTargetSlot,
                                         reinterpret_cast<void*>(&DetourResizeTarget),
                                         reinterpret_cast<void**>(&g_orig_resize_target));
             // Log-only fullscreen-switch observer; optional, never blocks the core hooks.
-            if (ok && na::j2::RenderSmall())
+            if (ok && small_screen())
                 prepare_start_hook(sc.Get(), kSwapSetFullscreenStateSlot,
                                    reinterpret_cast<void*>(&DetourSetFullscreenState),
                                    reinterpret_cast<void**>(&g_orig_set_fullscreen));
+            // Gate test: the game is told it is fullscreen while its window covers the monitor.
+            if (ok && na::native_present::gate::Active())
+                ok = prepare_start_hook(sc.Get(), kSwapGetFullscreenStateSlot,
+                                        reinterpret_cast<void*>(&DetourGetFullscreenState),
+                                        reinterpret_cast<void**>(&g_orig_get_fullscreen));
             // A59 presenter: GetBuffer / GetCurrentBackBufferIndex / ResizeBuffers1.
             // The full observer owns these slots when requested. This narrow
             // trace is for Route A freezes with that observer disabled.
