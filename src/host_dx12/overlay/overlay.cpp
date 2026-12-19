@@ -112,6 +112,7 @@ constexpr uint32_t kSwapGetFullscreenStateSlot = 11; // IDXGISwapChain::GetFulls
 constexpr uint32_t kSwap1Present1Slot = 22;
 constexpr uint32_t kSwapGetDescSlot = 12;   // IDXGISwapChain::GetDesc (render-small size spoof)
 constexpr uint32_t kSwap1GetDesc1Slot = 18; // IDXGISwapChain1::GetDesc1
+constexpr uint32_t kSwap1GetFullscreenDescSlot = 19; // IDXGISwapChain1::GetFullscreenDesc
 constexpr uint32_t kSwap2SetMaxLatencySlot = 31;  // IDXGISwapChain2::SetMaximumFrameLatency (A62)
 constexpr uint32_t kSwap2GetMaxLatencySlot = 32;  // IDXGISwapChain2::GetMaximumFrameLatency (A62)
 constexpr uint32_t kSwap2GetLatencyObjectSlot = 33;
@@ -302,7 +303,9 @@ void small_native_dims(HWND w, UINT& width, UINT& height)
 }
 // The game is told a smaller screen: render-small, or the fullscreen gate test (no presenter there:
 // the game's own smaller swap chain is stretched to its window by Windows).
-void gate_cover_monitor(HWND w, bool on);
+bool use_borderless() { return na::native_present::gate::Borderless() || na::native_present::gate::Active(); }
+bool gate_cover_monitor(IDXGISwapChain* sc, HWND w, bool on, IDXGIOutput* output = nullptr);
+bool borderless_fullscreen(IDXGISwapChain* sc);
 bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
 double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
 // Gate test: the size the game's swap chain really holds now (what DXGI made of 0 = window size).
@@ -347,11 +350,11 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
-    // Gate test: exclusive fullscreen asked at creation is kept away from the game (the window covers its monitor).
-    if (d && !d->Windowed && na::native_present::gate::Active() && na::native_present::GameCaller(_ReturnAddress())) {
+    const bool cover = d && d->OutputWindow && !d->Windowed && use_borderless() && na::native_present::GameCaller(_ReturnAddress());
+    if (cover) {
         if (!use_copy) { copy = *d; use_copy = true; }
         copy.Windowed = TRUE;
-        na::native_present::gate::SetFakeFullscreen(true);
+        copy.BufferDesc.RefreshRate = {0, 0};
     }
     // DX11 game on our 11on12 device: its swap chain becomes a real D3D12 chain on our queue
     // (the game keeps one virtual D3D11 back buffer; see on12::TranslateSwapChain).
@@ -368,13 +371,16 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
         // for on its own device (the 11on12 chain the earlier bridge builds used).
         if (SUCCEEDED(hr) && out && *out) { (*out)->Release(); *out = nullptr; }
         on12_queue.Reset();
-        { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, d, out); }
+        DXGI_SWAP_CHAIN_DESC fallback = *d;
+        if (cover) { fallback.Windowed = TRUE; fallback.BufferDesc.RefreshRate = {0, 0}; }
+        { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, cover ? &fallback : d, out); }
     }
     if (SUCCEEDED(hr) && out && *out) {
         na::on12::NoteChainCreated(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         if (d) small_attach(d->OutputWindow, *out);
-        if (d && !d->Windowed && na::native_present::gate::FakeFullscreen()) gate_cover_monitor(d->OutputWindow, true);
+        if (cover && !gate_cover_monitor(*out, d->OutputWindow, true))
+            (*out)->SetFullscreenState(TRUE, nullptr);
         gate_note_buffers(*out, "created");
     }
     return hr;
@@ -386,9 +392,9 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(w, copy.Width, copy.Height); }
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC windowed_fs{};
-    if (fs && !fs->Windowed && na::native_present::gate::Active() && na::native_present::GameCaller(_ReturnAddress())) {
+    if (w && fs && !fs->Windowed && use_borderless() && na::native_present::GameCaller(_ReturnAddress())) {
         windowed_fs = *fs; windowed_fs.Windowed = TRUE; fs = &windowed_fs; // gate test: no exclusive fullscreen
-        na::native_present::gate::SetFakeFullscreen(true);
+        windowed_fs.RefreshRate = {0, 0};
     }
     ComPtr<ID3D12CommandQueue> on12_queue; // DX11 bridge: real D3D12 chain on our queue
     if (d && (na::on12::Enabled() || na::on12::NativeProxyOn())) {
@@ -407,7 +413,8 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
         na::on12::NoteChainCreated(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         small_attach(w, *out);
-        if (fs == &windowed_fs) gate_cover_monitor(w, true);
+        if (fs == &windowed_fs && !gate_cover_monitor(*out, w, true, o))
+            (*out)->SetFullscreenState(TRUE, o);
         gate_note_buffers(*out, "created");
     }
     return hr;
@@ -444,6 +451,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC
     const HRESULT hr = g_orig_get_desc(sc, d);
     if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) {
         na::on12::RewriteDesc(sc, d); // DX11 bridge: the game sees the D3D11 description it asked for
+        if (use_borderless() && na::native_present::GameCaller(caller) && borderless_fullscreen(sc)) d->Windowed = FALSE;
         if (na::j2::RenderSmall() && na::native_present::GameCaller(caller)) na::native_present::RewriteDesc(d);
     }
     return hr;
@@ -5051,40 +5059,64 @@ void retire_nr_backbuffers(IDXGISwapChain* sc) {
 // window modes; the event shows whether exclusive fullscreen ever needs its own handling).
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, BOOL, IDXGIOutput*);
 SetFullscreenStateFn g_orig_set_fullscreen = nullptr;
-// Gate test: the game's own exclusive fullscreen becomes its window covering its monitor, and the game is
-// told it is fullscreen. The display mode never changes, so the smaller picture the game is asked for can
-// be shown on the full-size screen.
-LONG_PTR g_gate_style = 0;
-RECT g_gate_rect{};
-void gate_cover_monitor(HWND w, bool on)
+// Keep the original window state on its owning swap chain. Secondary chains
+// must neither inherit fullscreen nor restore another window's rectangle.
+constexpr GUID kBorderlessState = {0x2d57dc1b, 0x1803, 0x45d3, {0x9b,0x04,0xe3,0x20,0x8f,0x16,0x74,0xcc}};
+struct BorderlessState { HWND window; LONG_PTR style; RECT rect; };
+bool borderless_fullscreen(IDXGISwapChain* sc)
 {
-    if (!w) return;
+    BorderlessState state{};
+    UINT size = sizeof state;
+    return SUCCEEDED(sc->GetPrivateData(kBorderlessState, &size, &state)) && state.window;
+}
+bool gate_cover_monitor(IDXGISwapChain* sc, HWND w, bool on, IDXGIOutput* output)
+{
+    if (!w || !IsWindow(w)) return false;
     const na::native_present::NativeScope native;
-    if (on) {
-        MONITORINFO mi{}; mi.cbSize = sizeof mi;
-        if (!GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi)) return;
-        if (!g_gate_style) { g_gate_style = GetWindowLongPtrW(w, GWL_STYLE); GetWindowRect(w, &g_gate_rect); }
-        SetWindowLongPtrW(w, GWL_STYLE, (g_gate_style & ~LONG_PTR(WS_CAPTION | WS_THICKFRAME)) | WS_POPUP);
-        SetWindowPos(w, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-    } else if (g_gate_style) {
-        SetWindowLongPtrW(w, GWL_STYLE, g_gate_style);
-        SetWindowPos(w, nullptr, g_gate_rect.left, g_gate_rect.top, g_gate_rect.right - g_gate_rect.left,
-                     g_gate_rect.bottom - g_gate_rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
-        g_gate_style = 0;
+    BorderlessState state{};
+    UINT size = sizeof state;
+    const bool saved = SUCCEEDED(sc->GetPrivateData(kBorderlessState, &size, &state)) && state.window == w;
+    if (!on && !saved) return false;
+    const LONG_PTR before = GetWindowLongPtrW(w, GWL_STYLE);
+    if (!saved) {
+        state.window = w;
+        state.style = before;
+        if (!GetWindowRect(w, &state.rect)) return false;
     }
+    RECT target = state.rect;
+    if (on) {
+        DXGI_OUTPUT_DESC d{};
+        HMONITOR monitor = output && SUCCEEDED(output->GetDesc(&d)) ? d.Monitor : MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{}; mi.cbSize = sizeof mi;
+        if (!GetMonitorInfoW(monitor, &mi)) return false;
+        target = mi.rcMonitor;
+        if (!saved && FAILED(sc->SetPrivateData(kBorderlessState, sizeof state, &state))) return false;
+        if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
+    }
+    const LONG_PTR style = on ? (before & ~LONG_PTR(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZE)) | WS_POPUP : state.style;
+    SetLastError(0);
+    const bool styled = SetWindowLongPtrW(w, GWL_STYLE, style) != 0 || GetLastError() == 0;
+    if (!styled || !SetWindowPos(w, HWND_TOP, target.left, target.top, target.right - target.left,
+                                 target.bottom - target.top, SWP_FRAMECHANGED | SWP_NOACTIVATE |
+                                 SWP_ASYNCWINDOWPOS | (on ? 0u : SWP_NOZORDER))) {
+        if (styled) SetWindowLongPtrW(w, GWL_STYLE, before);
+        if (!saved) sc->SetPrivateData(kBorderlessState, 0, nullptr);
+        return false;
+    }
+    if (!on) sc->SetPrivateData(kBorderlessState, 0, nullptr);
+    if (na::native_present::gate::Active()) na::native_present::gate::SetFakeFullscreen(on);
+    na::eventlog::Emit("fullscreen_gate", "set_fullscreen want=%d kept_windowed=1 window=%ldx%ld",
+                       on ? 1 : 0, target.right - target.left, target.bottom - target.top);
+    return true;
 }
 HRESULT STDMETHODCALLTYPE DetourSetFullscreenState(IDXGISwapChain* sc, BOOL fullscreen, IDXGIOutput* target)
 {
     const bool game = na::native_present::GameCaller(_ReturnAddress());
-    if (game && na::native_present::gate::Active()) {
-        HWND w = nullptr;
-        { DXGI_SWAP_CHAIN_DESC d{}; const na::native_present::NativeScope native; if (SUCCEEDED(sc->GetDesc(&d))) w = d.OutputWindow; }
-        na::native_present::gate::SetFakeFullscreen(fullscreen != FALSE);
-        gate_cover_monitor(w, fullscreen != FALSE);
-        na::eventlog::Emit("fullscreen_gate", "set_fullscreen want=%d kept_windowed=1 told=%ux%u", fullscreen ? 1 : 0,
-                           na::native_present::AdvertisedSize().w, na::native_present::AdvertisedSize().h);
-        return S_OK;
+    if (game && use_borderless() && (fullscreen || !target)) {
+        DXGI_SWAP_CHAIN_DESC d{};
+        const na::native_present::NativeScope native;
+        if (SUCCEEDED(sc->GetDesc(&d)) && d.Windowed &&
+            gate_cover_monitor(sc, d.OutputWindow, fullscreen != FALSE, target)) return S_OK;
     }
     const HRESULT hr = g_orig_set_fullscreen(sc, fullscreen, target);
     BOOL now = FALSE;
@@ -5099,11 +5131,20 @@ GetFullscreenStateFn g_orig_get_fullscreen = nullptr;
 HRESULT STDMETHODCALLTYPE DetourGetFullscreenState(IDXGISwapChain* sc, BOOL* fullscreen, IDXGIOutput** target)
 {
     const HRESULT hr = g_orig_get_fullscreen(sc, fullscreen, target);
-    if (SUCCEEDED(hr) && fullscreen && na::native_present::gate::Active() && na::native_present::gate::FakeFullscreen() &&
+    if (SUCCEEDED(hr) && fullscreen && use_borderless() && borderless_fullscreen(sc) &&
         na::native_present::GameCaller(_ReturnAddress())) {
         *fullscreen = TRUE;
         if (target && !*target) { const na::native_present::NativeScope native; sc->GetContainingOutput(target); }
     }
+    return hr;
+}
+using GetFullscreenDescFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, DXGI_SWAP_CHAIN_FULLSCREEN_DESC*);
+GetFullscreenDescFn g_orig_get_fullscreen_desc = nullptr;
+HRESULT STDMETHODCALLTYPE DetourGetFullscreenDesc(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_FULLSCREEN_DESC* desc)
+{
+    const HRESULT hr = g_orig_get_fullscreen_desc(sc, desc);
+    if (SUCCEEDED(hr) && desc && na::native_present::GameCaller(_ReturnAddress()) && borderless_fullscreen(sc))
+        desc->Windowed = FALSE;
     return hr;
 }
 HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE_DESC* requested)
@@ -5114,6 +5155,8 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
         { const na::native_present::NativeScope native;
           hr = sc->GetDesc(&desc); }
         DXGI_MODE_DESC physical = *requested;
+        if (SUCCEEDED(hr) && na::native_present::gate::Borderless() && borderless_fullscreen(sc))
+            return S_OK; // Keep the monitor mode. The game's ResizeBuffers still sets its picture size.
         if (SUCCEEDED(hr) && na::native_present::RewriteResizeTarget(desc.OutputWindow, &physical)) {
             na::eventlog::Emit("virtual_screen", "resize_target game=%ux%u physical=%ux%u", requested->Width, requested->Height,
                                physical.Width, physical.Height);
@@ -5555,22 +5598,24 @@ bool StartCore(const char* route_tag, PanelFn controls)
                  prepare_start_hook(queue.Get(), kQueueExecuteSlot,
                                              reinterpret_cast<void*>(&DetourExecute),
                                              reinterpret_cast<void**>(&g_orig_execute));
-            // Only render-small needs to separate logical ResizeTarget from
-            // physical output. Native-DLSS routes retain their existing hooks.
-            if (ok && small_screen())
+            if (ok && (small_screen() || use_borderless()))
                 ok = prepare_start_hook(sc.Get(), kSwapResizeTargetSlot,
                                         reinterpret_cast<void*>(&DetourResizeTarget),
                                         reinterpret_cast<void**>(&g_orig_resize_target));
-            // Log-only fullscreen-switch observer; optional, never blocks the core hooks.
-            if (ok && small_screen())
-                prepare_start_hook(sc.Get(), kSwapSetFullscreenStateSlot,
-                                   reinterpret_cast<void*>(&DetourSetFullscreenState),
-                                   reinterpret_cast<void**>(&g_orig_set_fullscreen));
-            // Gate test: the game is told it is fullscreen while its window covers the monitor.
-            if (ok && na::native_present::gate::Active())
+            if (ok && (small_screen() || use_borderless())) {
+                const bool installed = prepare_start_hook(sc.Get(), kSwapSetFullscreenStateSlot,
+                                        reinterpret_cast<void*>(&DetourSetFullscreenState),
+                                        reinterpret_cast<void**>(&g_orig_set_fullscreen));
+                if (use_borderless()) ok = installed;
+            }
+            if (ok && use_borderless())
                 ok = prepare_start_hook(sc.Get(), kSwapGetFullscreenStateSlot,
                                         reinterpret_cast<void*>(&DetourGetFullscreenState),
                                         reinterpret_cast<void**>(&g_orig_get_fullscreen));
+            if (ok && use_borderless())
+                ok = prepare_start_hook(sc.Get(), kSwap1GetFullscreenDescSlot,
+                                        reinterpret_cast<void*>(&DetourGetFullscreenDesc),
+                                        reinterpret_cast<void**>(&g_orig_get_fullscreen_desc));
             // A59 presenter: GetBuffer / GetCurrentBackBufferIndex / ResizeBuffers1.
             // The full observer owns these slots when requested. This narrow
             // trace is for Route A freezes with that observer disabled.
@@ -5608,7 +5653,7 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 // Swap-chain creation on the shared factory vtable (after our own dummy
                 // chain exists, so it is never recorded). Late attachments recover
                 // per-buffer queues from submitted writes instead.
-                if (na::j2::RenderSmall() || na::on12::Enabled() || na::on12::NativeProxyOn()) { // render-small size spoof / DX11 bridge or proxy description
+                if (use_borderless() || na::j2::RenderSmall() || na::on12::Enabled() || na::on12::NativeProxyOn()) { // render-small size spoof / DX11 bridge or proxy description
                     prepare_start_hook(sc.Get(), kSwapGetDescSlot, reinterpret_cast<void*>(&DetourGetDesc),
                                        reinterpret_cast<void**>(&g_orig_get_desc));
                     prepare_start_hook(sc.Get(), kSwap1GetDesc1Slot, reinterpret_cast<void*>(&DetourGetDesc1),

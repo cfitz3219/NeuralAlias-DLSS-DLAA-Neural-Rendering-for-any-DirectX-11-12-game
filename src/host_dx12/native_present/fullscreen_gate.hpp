@@ -21,6 +21,10 @@
 #include <cstdint>
 
 namespace na::native_present::gate {
+// Keep exclusive requests on the desktop mode independently of the test.
+// This path never starts the sizing probe, runner or simulated focus events.
+bool EnableBorderless();
+bool Borderless();
 // Boot worker, before the core attaches. result_path: the results file (may be null).
 bool Start(double scale, double live_scale, const wchar_t* result_path);
 bool Active();

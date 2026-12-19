@@ -201,6 +201,11 @@ DWORD WINAPI InitThread(LPVOID)
         boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
                      ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
                      : "fullscreen gate test: FAILED to start");
+    } else if (!render_small_asked && !na::settings::SafeStart() &&
+               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", 0, g_ini) == 1) {
+        boot_log(na::native_present::gate::EnableBorderless()
+                     ? "fullscreen: preserve desktop mode for fullscreen requests, no size or focus test"
+                     : "fullscreen: game module unavailable, using native mode");
     }
     if ((native_scale_asked || read_hook_asked) && GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&
         !na::settings::SafeStart()) {

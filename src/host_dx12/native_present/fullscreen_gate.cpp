@@ -22,6 +22,7 @@ uint32_t g_buf_w = 0, g_buf_h = 0;
 uint64_t g_buf_tick = 0, g_buf_changes = 0;
 char g_buf_how[24] = {};
 std::atomic<bool> g_active{false}, g_fake{false};
+std::atomic<bool> g_borderless{false};
 std::atomic<double> g_scale{0.0};
 double g_start_scale = 0.0, g_live_scale = 0.0;
 std::atomic<uint64_t> g_frames{0}, g_fake_calls{0};
@@ -231,6 +232,12 @@ bool Start(double scale, double live_scale, const wchar_t* result_path) {
     if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
     return true;
 }
+bool EnableBorderless() {
+    if (!RegisterGameModule(GetModuleHandleW(nullptr))) return false;
+    g_borderless.store(true);
+    return true;
+}
+bool Borderless() { return g_borderless.load(); }
 bool Active() { return g_active.load(); }
 double Scale() { return g_scale.load(); }
 bool FakeFullscreen() { return g_fake.load(); }
