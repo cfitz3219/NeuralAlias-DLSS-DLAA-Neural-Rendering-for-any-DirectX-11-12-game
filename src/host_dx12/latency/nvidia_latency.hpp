@@ -65,4 +65,14 @@ struct PresentToken {
 };
 PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags);
 void GamePresentEnd(const PresentToken& token);
+
+// Frame Pacer prototype (frame_pacer.hpp), live comparison with Reflex. [latency] ab_test_seconds=N
+// (0 = off, the default): Off, Reflex and the pacer take turns for N seconds each while the game plays.
+void ConfigurePacerTest(unsigned seconds);
+// Inside the game's Present: time the thread was blocked handing the picture over (the queue token and
+// the display's Present), and the fence value that marks the frame's card work done (DX11 proxy copy).
+void NoteBlocked(uint64_t us);
+void MarkCardWork(ID3D12Fence* fence, uint64_t value);
+// One status line while the comparison runs; 0 otherwise.
+int PacerStatusLine(char* out, size_t size);
 }

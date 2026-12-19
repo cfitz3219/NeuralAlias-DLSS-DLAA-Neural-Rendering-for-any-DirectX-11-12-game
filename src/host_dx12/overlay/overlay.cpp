@@ -1043,6 +1043,9 @@ void write_status_line()
         char reflex[900];
         const int count = format_reflex_line(reflex, sizeof reflex, na::latency::GetStats());
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        char pacer[1400];
+        const int pc = na::latency::PacerStatusLine(pacer, sizeof pacer);
+        if (pc > 0) append_status_text(pacer, (std::min)(pc, int(sizeof pacer) - 1));
         write_fglive_line();
         write_vram_line();
         return;
@@ -4724,7 +4727,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         const uint64_t tp = qpc_us();
         HRESULT hr;
         if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sync, flags); hr = g_orig_present(sc, ours.sync, ours.flags); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sync, flags); const uint64_t tb = qpc_us(); hr = g_orig_present(sc, ours.sync, ours.flags); na::latency::NoteBlocked(qpc_us() - tb); } // our own V-Sync
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr);
         return hr;
@@ -4760,6 +4763,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     const HRESULT result = g_orig_present(sc, ours.sync, ours.flags);
     show_step.End();
     const uint64_t t2 = qpc_us();
+    na::latency::NoteBlocked(t2 - t1);
     acknowledge_picture(witness, flags, result);
     finish_deferred_present(sc, after_present.Get());
     note_present_timing(menu_open, (t1 - t0) + (after_present ? qpc_us() - t2 : 0), t2 - t1);
@@ -4783,7 +4787,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         const uint64_t tp = qpc_us();
         HRESULT hr;
         if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sync, flags); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sync, flags); const uint64_t tb = qpc_us(); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); na::latency::NoteBlocked(qpc_us() - tb); } // our own V-Sync
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr, pp);
         return hr;
@@ -4818,6 +4822,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     const HRESULT result = g_orig_present1(sc, ours.sync, ours.flags, pp);
     show_step.End();
     const uint64_t t2 = qpc_us();
+    na::latency::NoteBlocked(t2 - t1);
     acknowledge_picture(witness, flags, result, pp);
     finish_deferred_present(sc, after_present.Get());
     na::on12::AfterPresent(sc, flags, t2 - t1);

@@ -1,6 +1,7 @@
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/latency/policy.hpp"
 #include "host_dx12/latency/pcl_stats.hpp"
+#include "host_dx12/latency/frame_pacer.hpp"
 #include "host_dx12/settings.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
@@ -10,8 +11,14 @@
 #include <d3d11.h>
 #include <nvapi.h>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <intrin.h>
+#include "host_dx12/diag/event_log.hpp"
+#include <d3d12.h>
+#include <deque>
+#include <thread>
+#include <cstdio>
 
 namespace na::latency {
 namespace {
@@ -43,6 +50,9 @@ uint64_t engine_sleep_count = 0, engine_marker_count = 0, engine_errors = 0;
 uint64_t last_sleep_frame = 0;
 int32_t engine_result = -1;
 std::atomic<bool> initialized{false};
+// Live comparison (frame_pacer.hpp AbTest): while it runs, the arm decides the driver's mode, not the menu.
+std::atomic<int> mode_override{-100};
+int RequestedMode() { const int o = mode_override.load(std::memory_order_acquire); return o != -100 ? o : settings::Get().reflex_mode.load(); }
 
 // ---- Reflex timed at the game's Present (present_timed.hpp) ----
 thread_local unsigned t_present_depth = 0; // only the outermost Present of a thread is the game's frame
@@ -151,7 +161,7 @@ NvAPI_Status __cdecl SetMode(IUnknown* dev, NV_SET_SLEEP_MODE_PARAMS* params) {
     game_calls.fetch_add(1);
     if (device_identity != dev) { device_identity = dev; applied = -2; last_native_frame = 0; }
     game_params = *params; have_game_params = true;
-    const int requested = settings::Get().reflex_mode.load();
+    const int requested = RequestedMode();
     const bool effects_ready=settings::EffectsReady();
     auto selected = effects_ready?ModeRequest(*params, requested):*params;
     const auto result = set_mode(dev, &selected);
@@ -194,7 +204,7 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present) {
     std::unique_lock<std::mutex> lock(control, std::try_to_lock);
     if (!lock.owns_lock()) return;
     const auto now = GetTickCount64();
-    const int requested = settings::Get().reflex_mode.load();
+    const int requested = RequestedMode();
     const bool new_device = device_identity != device;
     if (new_device) {
         device_identity = device; applied = -2; have_game_params = false; last_poll = 0; last_native_frame = 0;
@@ -298,10 +308,181 @@ Stats GetStats() {
     return s;
 }
 
+// ---- Frame Pacer prototype and the live comparison with Reflex (frame_pacer.hpp) ----
+// Only active while [latency] ab_test_seconds is set: the arms take turns and each frame is measured
+// the same way, by NeuralAlias's own clock: frame start (after every wait) to the card finishing it.
+namespace {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+thread_local uint64_t t_pacer_frame = 0;   // the frame whose Present runs on this thread
+thread_local uint64_t t_blocked_us = 0;    // time blocked handing that picture over
+thread_local bool t_card_marked = false;   // its card work was marked by the DX11 proxy copy
+thread_local IDXGISwapChain* t_pacer_chain = nullptr;
+std::atomic<bool> pacer_test_on{false};
+struct FrameRecord { uint64_t id = 0, start_us = 0, entry_us = 0, done_us = 0, window = 0; Arm arm = Arm::Off; bool counted = false; };
+std::mutex pacer_lock; // never held during a wait
+std::array<FrameRecord, 128> records{};
+PacerRule rule;
+AbTest ab;
+uint64_t pacer_last_start = 0, pacer_last_return = 0, resolved_upto = 0, pacer_signature = 0;
+float pacer_applied = 0, last_queue = 0;
+Microsoft::WRL::ComPtr<ID3D12Fence> own_fence; // DX12 games: signalled on the game's queue after its Present
+ID3D12Device* own_fence_device = nullptr;
+uint64_t own_fence_value = 0;
+struct PendingCard { Microsoft::WRL::ComPtr<ID3D12Fence> fence; uint64_t value = 0, id = 0; };
+std::mutex watch_lock;
+std::condition_variable watch_cv;
+std::deque<PendingCard> watch;
+std::atomic<bool> watcher_started{false};
+std::atomic<uint64_t> watch_dropped{0}, watch_timeouts{0}, watch_done{0};
+
+// The card clock: one thread waits for each frame's fence in order and stamps the moment it completed.
+void CardWatcher()
+{
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (;;) {
+        PendingCard p;
+        {
+            std::unique_lock<std::mutex> lock(watch_lock);
+            watch_cv.wait(lock, [] { return !watch.empty(); });
+            p = std::move(watch.front()); watch.pop_front();
+        }
+        if (!ev || !p.fence) continue;
+        if (p.fence->GetCompletedValue() < p.value) {
+            if (FAILED(p.fence->SetEventOnCompletion(p.value, ev)) || WaitForSingleObject(ev, 1000) != WAIT_OBJECT_0) {
+                watch_timeouts.fetch_add(1, std::memory_order_relaxed);
+                CloseHandle(ev); ev = CreateEventW(nullptr, FALSE, FALSE, nullptr); // a late signal must not end the next wait
+                continue;
+            }
+        }
+        const uint64_t now = NowUs();
+        std::lock_guard<std::mutex> lock(pacer_lock);
+        auto& r = records[p.id % records.size()];
+        if (r.id == p.id && !r.done_us) { r.done_us = now; watch_done.fetch_add(1, std::memory_order_relaxed); }
+    }
+}
+void WatchCard(ID3D12Fence* fence, uint64_t value, uint64_t id)
+{
+    if (!watcher_started.exchange(true)) std::thread(CardWatcher).detach();
+    std::lock_guard<std::mutex> lock(watch_lock);
+    if (watch.size() >= 64) { watch.pop_front(); watch_dropped.fetch_add(1, std::memory_order_relaxed); }
+    PendingCard p; p.fence = fence; p.value = value; p.id = id;
+    watch.push_back(std::move(p));
+    watch_cv.notify_one();
+}
+// A wait that ends on time: a high-resolution timer for most of it, then a short spin.
+void PreciseWait(float ms)
+{
+    if (!(ms > 0.05f)) return;
+    const uint64_t until = NowUs() + static_cast<uint64_t>(ms * 1000.f);
+    thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    for (;;) {
+        const uint64_t now = NowUs();
+        if (now >= until) return;
+        const uint64_t left = until - now;
+        if (timer && left > 700) {
+            LARGE_INTEGER due{}; due.QuadPart = -static_cast<LONGLONG>((left - 500) * 10);
+            if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) { WaitForSingleObject(timer, 100); continue; }
+        }
+        if (!timer && left > 2000) { Sleep(1); continue; }
+        YieldProcessor();
+    }
+}
+int ArmMode(Arm a) { return a == Arm::Reflex ? 1 : 0; }
+uint64_t WorkloadSignature()
+{
+    const auto& st = settings::Get();
+    return (uint64_t(st.fg_enabled.load()) << 40) ^ (uint64_t(st.fg_multiplier.load()) << 32) ^ (uint64_t(st.nr_enabled.load()) << 24) ^
+           (uint64_t(st.j2_level_shown.load()) << 8) ^ uint64_t(st.j2_upscaler.load());
+}
+const char* PhaseName(PacerRule::Phase p) { return p == PacerRule::Phase::Probe ? "measuring" : p == PacerRule::Phase::Run ? "waiting" : "resting"; }
+
+// Frame n's Present returned (before the driver's Sleep). Returns the pacer's wait for the next frame
+// (0 outside the pacer arm), and the window that just ended, if any.
+float PacerFrameEnd(uint64_t frame, uint64_t return_us, uint64_t blocked_us, Arm* ended, ArmStats* ended_stats, bool* switched)
+{
+    std::lock_guard<std::mutex> lock(pacer_lock);
+    *switched = ab.Tick(return_us, ended, ended_stats);
+    if (*switched) { mode_override.store(ArmMode(ab.arm), std::memory_order_release); rule.Reset("new arm; measuring with no wait"); }
+    const uint64_t sig = WorkloadSignature();
+    if (sig != pacer_signature) { pacer_signature = sig; rule.Reset(); }
+    auto& r = records[frame % records.size()];
+    PacerInput in;
+    if (r.id == frame && r.start_us && r.entry_us >= r.start_us && pacer_last_return && return_us > pacer_last_return) {
+        in.game_ms = static_cast<float>(r.entry_us - r.start_us) / 1000.f;
+        in.stuck_ms = static_cast<float>(blocked_us) / 1000.f;
+        in.interval_ms = static_cast<float>(return_us - pacer_last_return) / 1000.f;
+        in.wait_ms = pacer_applied;
+    }
+    pacer_last_return = return_us;
+    // Frames the card has finished, oldest first: queue in front of the card at hand-over, card time
+    // when it went straight from one frame to the next, and the delay each arm is judged by.
+    bool queued = false;
+    if (resolved_upto + records.size() / 2 < frame) resolved_upto = frame - records.size() / 2;
+    for (uint64_t id = resolved_upto + 1; id <= frame; ++id) {
+        const auto& cur = records[id % records.size()];
+        const auto& prev = records[(id - 1) % records.size()];
+        if (cur.id != id) { resolved_upto = id; continue; }
+        if (!cur.done_us) break;
+        resolved_upto = id;
+        if (cur.counted && cur.start_us && cur.done_us > cur.start_us) ab.AddDelay(cur.arm, cur.window, static_cast<float>(cur.done_us - cur.start_us) / 1000.f);
+        if (prev.id != id - 1 || !prev.done_us) continue;
+        last_queue = prev.done_us > cur.entry_us ? static_cast<float>(prev.done_us - cur.entry_us) / 1000.f : 0.f;
+        queued = last_queue > 0;
+        if (queued && cur.done_us > prev.done_us) in.card_ms = static_cast<float>(cur.done_us - prev.done_us) / 1000.f;
+    }
+    in.queue_ms = last_queue;
+    if (!(in.interval_ms > 0)) return 0;
+    if (ab.Counting(return_us)) ab.AddFrame(in, queued);
+    if (ab.arm != Arm::Pacer) return 0;
+    return rule.Next(in);
+}
+} // namespace
+
+void ConfigurePacerTest(unsigned seconds)
+{
+    if (!seconds) return;
+    std::lock_guard<std::mutex> lock(pacer_lock);
+    ab.window_us = static_cast<uint64_t>((std::max)(seconds, 6u)) * 1000000ull;
+    mode_override.store(ArmMode(ab.arm), std::memory_order_release);
+    pacer_test_on.store(true, std::memory_order_release);
+}
+void NoteBlocked(uint64_t us) { if (t_present_depth && t_pacer_frame) t_blocked_us += us; }
+void MarkCardWork(ID3D12Fence* fence, uint64_t value)
+{
+    if (!t_present_depth || !t_pacer_frame || !fence || !pacer_test_on.load(std::memory_order_acquire)) return;
+    t_card_marked = true;
+    WatchCard(fence, value, t_pacer_frame);
+}
+int PacerStatusLine(char* out, size_t size)
+{
+    if (!pacer_test_on.load(std::memory_order_acquire) || !size) return 0;
+    std::lock_guard<std::mutex> lock(pacer_lock);
+    int n = snprintf(out, size, "frame_pacer_ab arm=%s window=%llu window_s=%llu", ArmName(ab.arm), static_cast<unsigned long long>(ab.window_id),
+                     static_cast<unsigned long long>(ab.window_us / 1000000));
+    for (unsigned a = 0; a < 3 && n > 0 && size_t(n) < size; ++a) {
+        const auto& t = ab.total[a];
+        const auto d = t.delay_recent.Read();
+        n += snprintf(out + n, size - size_t(n), " | %s{windows=%llu frames=%llu fps=%.1f delay_ms=%.2f delay_p95=%.2f stuck_ms=%.2f wait_ms=%.2f game_ms=%.2f queued_pct=%.0f}",
+                      ArmName(static_cast<Arm>(a)), static_cast<unsigned long long>(t.windows), static_cast<unsigned long long>(t.frames), t.Fps(), t.Delay(), d.p95,
+                      t.Mean(t.stuck_ms), t.Mean(t.wait_ms), t.Mean(t.game_ms), t.frames ? 100.0 * double(t.queued_frames) / double(t.frames) : 0.0);
+    }
+    if (n > 0 && size_t(n) < size)
+        n += snprintf(out + n, size - size_t(n), " | rule{phase=%s wait_ms=%.2f card_ms=%.2f game_ms=%.2f door=%u engaged=%llu rested=%llu not_movable=%llu hitches=%llu resets=%llu why=\"%s\"} card_clock{done=%llu timeouts=%llu dropped=%llu}\r\n",
+                      PhaseName(rule.phase), rule.wait, rule.card, rule.game, rule.door_on ? 1u : 0u, static_cast<unsigned long long>(rule.engaged),
+                      static_cast<unsigned long long>(rule.rested), static_cast<unsigned long long>(rule.not_movable), static_cast<unsigned long long>(rule.hitches),
+                      static_cast<unsigned long long>(rule.resets), rule.why, static_cast<unsigned long long>(watch_done.load()),
+                      static_cast<unsigned long long>(watch_timeouts.load()), static_cast<unsigned long long>(watch_dropped.load()));
+    return n;
+}
+
 PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
+    const uint64_t entry_us = NowUs();
+    t_pacer_frame = 0; t_blocked_us = 0; t_card_marked = false; t_pacer_chain = nullptr;
     // Reflex's Present-end sleep is a CPU wait, even if DXGI itself returns immediately.
     if (!chain || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT)) ||
         !ready.load(std::memory_order_acquire)) return token;
@@ -348,7 +529,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         }
         device = present_device; window = present_window;
         present_owner.store(device.Get(), std::memory_order_release);
-        const int mode = settings::Get().reflex_mode.load();
+        const int mode = RequestedMode();
         float ms = 0;
         if (present_frames.CpuTimeToPresent(NowUs(), mode, ms)) {
             cpu_to_present.Add(mode, ms);
@@ -362,6 +543,12 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         if (r == NVAPI_OK) r = PresentMark(device.Get(), frame, PRESENT_START);
         if (r != NVAPI_OK) { std::lock_guard<std::mutex> lock(present_lock); ++present_error_count; present_last = r; }
     }
+    if (frame && pacer_test_on.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(pacer_lock);
+        auto& r = records[frame % records.size()];
+        r = {}; r.id = frame; r.start_us = pacer_last_start; r.entry_us = entry_us; r.arm = ab.arm; r.window = ab.window_id; r.counted = ab.Counting(entry_us);
+        t_pacer_frame = frame; t_pacer_chain = chain;
+    }
     token.timed = true; token.frame = frame; token.device = std::move(device);
     return token;
 }
@@ -372,14 +559,41 @@ void GamePresentEnd(const PresentToken& token)
     if (!token.timed || !token.device) return;
     IUnknown* device = token.device.Get();
     const auto end_result = token.frame ? PresentMark(device, token.frame, PRESENT_END) : NVAPI_OK;
+    float pacer_wait = 0;
+    const bool pacing = token.frame && t_pacer_frame == token.frame && pacer_test_on.load(std::memory_order_acquire);
+    if (pacing) {
+        const uint64_t return_us = NowUs();
+        // A DX12 game: mark the end of its frame's card work on its own queue (a DX11 game's proxy copy did it).
+        if (!t_card_marked && t_pacer_chain) {
+            Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+            Microsoft::WRL::ComPtr<ID3D12Device> d12;
+            if (SUCCEEDED(t_pacer_chain->GetDevice(IID_PPV_ARGS(&queue))) && queue && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&d12))) && d12) {
+                if (own_fence_device != d12.Get()) {
+                    own_fence.Reset(); own_fence_value = 0; own_fence_device = d12.Get();
+                    d12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&own_fence));
+                }
+                if (own_fence && SUCCEEDED(queue->Signal(own_fence.Get(), ++own_fence_value))) WatchCard(own_fence.Get(), own_fence_value, token.frame);
+            }
+        }
+        Arm ended = Arm::Off; ArmStats st; bool switched = false;
+        pacer_wait = PacerFrameEnd(token.frame, return_us, t_blocked_us, &ended, &st, &switched);
+        if (switched && st.frames)
+            na::eventlog::Emit("frame_pacer_ab", "window_end arm=%s frames=%llu fps=%.1f delay_ms=%.2f (%llu) stuck_ms=%.2f wait_ms=%.2f game_ms=%.2f queued_pct=%.0f",
+                               ArmName(ended), static_cast<unsigned long long>(st.frames), st.Fps(), st.Delay(), static_cast<unsigned long long>(st.delay_frames),
+                               st.Mean(st.stuck_ms), st.Mean(st.wait_ms), st.Mean(st.game_ms), 100.0 * double(st.queued_frames) / double(st.frames));
+        t_pacer_frame = 0; t_pacer_chain = nullptr;
+    }
     // The game's next frame begins now. With Reflex on, the driver holds the game's thread here until the
     // graphics card is about to need that frame, so the frame is made from the newest input instead of
     // waiting in line. With Reflex off the call returns at once (NVIDIA asks for it either way, so the
     // driver keeps measuring and Off can be compared with On).
     const uint64_t before = NowUs();
     const NvAPI_Status result = native_sleep(device);
+    const float slept_ms = static_cast<float>(NowUs() - before) / 1000.f;
+    // The pacer's wait: after the driver's (which does nothing in the pacer's turn), before the next frame.
+    if (pacer_wait > 0) { const uint64_t w0 = NowUs(); PreciseWait(pacer_wait); pacer_wait = static_cast<float>(NowUs() - w0) / 1000.f; }
     const uint64_t wake = NowUs();
-    const float slept_ms = static_cast<float>(wake - before) / 1000.f;
+    if (pacing) { std::lock_guard<std::mutex> lock(pacer_lock); pacer_last_start = wake; pacer_applied = pacer_wait; }
     uint64_t next = 0;
     {
         std::lock_guard<std::mutex> lock(present_lock);
@@ -387,10 +601,10 @@ void GamePresentEnd(const PresentToken& token)
         ++present_sleep_count; present_last = result;
         if (result != NVAPI_OK) ++present_error_count;
         if (end_result != NVAPI_OK) { ++present_error_count; present_last = end_result; }
-        else if (token.frame_mode == settings::Get().reflex_mode.load()) completed_modes.Record(token.frame, token.frame_mode);
+        else if (token.frame_mode == RequestedMode()) completed_modes.Record(token.frame, token.frame_mode);
         sleep_samples.Add(slept_ms);
         if (!present_frames.open) {
-            next = present_frames.Start(wake, settings::Get().reflex_mode.load());
+            next = present_frames.Start(wake, RequestedMode());
             ++present_frame_count;
         }
     }
