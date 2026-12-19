@@ -54,6 +54,11 @@ struct Consumer {
     FILE* map_log{};
     unsigned maps_written{}, maps_wanted{}, map_interval{};
     bool camera_enabled=true;
+    // [discovery] samples=1: copy whole game pictures and camera blocks back to the processor for the log
+    // (sample/gpu_camera_hypothesis lines, evidence files). Nothing in the program reads the result; each copy
+    // made a new readback buffer and command list on the game's submit path (Sniper Resistance, beta d5ba565:
+    // 274 picture-sized copies, 8 GB in 12.5 min). Off unless a diagnostic run asks for it.
+    bool samples_enabled=false;
     uint64_t skipped_kinds=UINT64_MAX;
 };
 void ApplyCameraPolicy(Consumer& c) {
@@ -408,7 +413,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
             default:break;
             }
         }
-        if(now-c.last_sample>=500) {
+        if(c.samples_enabled && now-c.last_sample>=500) {
             c.last_sample=now;
             std::vector<na::discovery::SamplePlan> plans;
             std::map<std::pair<uint64_t,uint64_t>,unsigned> priority; // lower = sooner (C13 ranking)
@@ -443,7 +448,7 @@ void __cdecl Sink(const na_event_batch* batch,void* user) {
                 else {retry.failures=std::min(retry.failures+1,5u);retry.due=now+(1000ull<<retry.failures);}
             }
         }
-        for(const auto& sample:c.acquisition.Pump()) {
+        if(c.samples_enabled) for(const auto& sample:c.acquisition.Pump()) {
             if(sample.status==na::discovery::AcquisitionStatus::Ready) ++c.samples;
             else ++c.failed_samples;
             auto& retry=c.retry[{sample.plan.resource,sample.plan.offset}];
@@ -514,8 +519,12 @@ extern "C" int na_adapter_start() {
     }
     wchar_t evidence_dir[MAX_PATH]{};GetPrivateProfileStringW(L"discovery",L"evidence_dir",L"",evidence_dir,MAX_PATH,ini_path);
     c->evidence_dir=evidence_dir; // optional pre-created local directory; at most 128 MiB per session
+    c->samples_enabled=GetPrivateProfileIntW(L"discovery",L"samples",0,ini_path)==1;
     c->log=_wfsopen(path,L"w",_SH_DENYWR); // Permit live readers; refuse a second writer.
     if(!c->log) {delete c;return 0;}
+    std::fprintf(c->log,"{\"type\":\"sampling\",\"enabled\":%s,\"why\":\"%s\"}\n",c->samples_enabled?"true":"false",
+        c->samples_enabled?"[discovery] samples=1: game pictures are copied back for this log (diagnostic run)"
+                          :"picture copies for the log are off; the scene pick does not need them ([discovery] samples=1 turns them on)");
     // Stage M: frame maps written to their own log.
     if(GetPrivateProfileIntW(L"stage_m",L"map",0,ini_path)==1) {
         wchar_t map_path[MAX_PATH]{};GetPrivateProfileStringW(L"stage_m",L"log",L"",map_path,MAX_PATH,ini_path);

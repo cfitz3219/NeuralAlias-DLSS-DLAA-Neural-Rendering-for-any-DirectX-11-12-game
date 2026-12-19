@@ -66,6 +66,7 @@ std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
 std::atomic<uint64_t> g_generated_dropped{0};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
+std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
 std::atomic<uint32_t> g_chain_releases{0};    // A71: chains torn down because the game released its last reference
 std::atomic<uint32_t> g_orphaned{0};          // A75: teardowns that timed out (chain kept alive by our reference; retried later)
@@ -207,6 +208,7 @@ struct Capture {
 };
 
 struct Job {
+    na::latency::Submission reflex;
     uint32_t slot = 0;
     uint32_t count = 0;
     bool read_runtime_veto = false;
@@ -277,6 +279,7 @@ struct Chain {
     uint64_t frame_id = 0;
     LARGE_INTEGER last_arrival{}, last_shown{}, qpc{};
     float frame_ms = 0.f, shown_ms = 0.f;
+    na::fglive::RealSlot real_slot;     // where the real picture of a frame is shown (present thread only)
     float avail_ms = 0.f;               // A73: smoothed time from the game's present to its pictures being ready (present thread only)
     float render_ms = 0.f;              // A74 review: the game's own interval EXCLUDING time it spent blocked inside our Present (Frame Generation's base rate)
     float last_blocked_ms = 0.f;        // time the previous Present spent waiting on our slot ring / job queue
@@ -995,7 +998,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
                         ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false, uint64_t engine_frame = 0,
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
-                        const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* generated = nullptr)
+                        const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0)
 {
     if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
@@ -1046,17 +1049,23 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         na::referee::gpu::OnPresent(*picture, queue, full_picture ? bb : nullptr, g_orig.execute);
     g_real_present_caller.store(GetCurrentThreadId());
     LARGE_INTEGER called; QueryPerformanceCounter(&called);
-    if (no_wait) na::latency::GeneratedPresent(engine_frame, false);
-    else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
-    HRESULT hr = generated && !may_show_generated(c, *generated) ? DXGI_ERROR_WAS_STILL_DRAWING :
-        pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
+    HRESULT hr = DXGI_ERROR_WAS_STILL_DRAWING;
+    if (!generated_index || (work && may_show_generated(c, *work))) {
+        const auto shot_id = work ? work->reflex : na::latency::TakeSubmission(c.sc);
+        auto* dedicated = c.queues_bound ? queue : nullptr;
+        if (no_wait) na::latency::GeneratedPresent(engine_frame, false);
+        else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
+        na::latency::MarkPresentation(shot_id, dedicated, generated_index, false, S_OK, work != nullptr);
+        hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
+        na::latency::MarkPresentation(shot_id, dedicated, generated_index, true, hr, work != nullptr);
+        if (no_wait) na::latency::GeneratedPresent(engine_frame, true);
+        else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
+    }
     const bool accepted = hr == S_OK && full_picture;
     if (picture && picture->swapchain) {
         na::referee::gpu::PresentResult(picture->swapchain, picture->ordinal, accepted);
         if (result) result(*picture, accepted);
     }
-    if (no_wait) na::latency::GeneratedPresent(engine_frame, true);
-    else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     if (shot) {
         shot->sync = sync;
         shot->flags = pflags;
@@ -1301,6 +1310,10 @@ DWORD WINAPI present_thread(LPVOID p)
     g_present_thread_id.store(GetCurrentThreadId());
     timeBeginPeriod(1);
     FramePacer pacer;
+    DisplayClock display;
+    LONGLONG retry_stats = 0, report_clock = 0;
+    uint64_t corrections = 0, observations = 0, consecutive = 0, refresh_gaps = 0;
+    UINT last_displayed = 0, last_refresh = 0;
     for (;;) {
         Job job;
         {
@@ -1383,8 +1396,7 @@ DWORD WINAPI present_thread(LPVOID p)
         // (session 13: 4,588 of 5,545 dropped). The whole sequence is shifted
         // by the smoothed generation time (steady, so the cadence stays even),
         // and never starts before the generate fence has actually passed.
-        // This is what NVIDIA's own pacer does: real and generated frames are
-        // presented after generation, spaced across the frame interval.
+        // Space real and generated frames across the measured interval.
         LARGE_INTEGER ready;
         QueryPerformanceCounter(&ready);
         float lag_ms = static_cast<float>(1000.0 * static_cast<double>(ready.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart));
@@ -1398,7 +1410,14 @@ DWORD WINAPI present_thread(LPVOID p)
             c.avail_ms = c.avail_ms > 0.f ? c.avail_ms * 0.9f + lag_ms * 0.1f : lag_ms;
         }
         if (c.avail_ms > job.frame_ms) c.avail_ms = job.frame_ms;
-        const LONGLONG ideal = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
+        // Variant fg/real-picture-keeps-its-slot: a frame whose generated pictures were skipped keeps its real
+        // picture on the slot it had (eased away over a longer stop) instead of showing it half a frame early.
+        const float held_before = c.real_slot.delay_ms;
+        const float first_ms = c.real_slot.Anchor(job.count, job.frame_ms, c.avail_ms,
+                                                  na::settings::Get().fg_real_slot.load(std::memory_order_relaxed));
+        if (!job.count && first_ms > 0.f) g_real_slot_held.fetch_add(1, std::memory_order_relaxed);
+        if (!job.count && held_before > 0.f && first_ms == 0.f) g_real_slot_ended.fetch_add(1, std::memory_order_relaxed);
+        const LONGLONG ideal = job.arrival + static_cast<LONGLONG>(static_cast<double>(first_ms) * ticks_per_ms);
         const uint32_t steps = job.count + 1;
         UINT sync = job.sync, flags = job.flags;
         const bool synced = ApplyScreenSync(c.desc, sync, flags);
@@ -1409,14 +1428,50 @@ DWORD WINAPI present_thread(LPVOID p)
         // already complete, retire this one's real frame immediately and
         // let the flip queue choose the latest complete image at refresh.
         const bool stale = synced && job.count && c.cap.state != 3 && newer_group_ready(c);
-        if (synced && !stale) anchor = pacer.Start(ideal, ready.QuadPart, step, steps);
-        else pacer = {};
+        if (synced && !stale && job.count) {
+            if (ready.QuadPart >= retry_stats) {
+                DXGI_FRAME_STATISTICS st{};
+                const HRESULT sr = c.sc->GetFrameStatistics(&st);
+                QueryPerformanceCounter(&ready);
+                if (sr == S_OK && st.SyncQPCTime.QuadPart) {
+                    display.Observe(ready.QuadPart, c.qpc.QuadPart, st.SyncQPCTime.QuadPart, st.SyncRefreshCount);
+                    // Count intervals only between adjacent, distinct DXGI
+                    // samples. Skipped IDs do not prove a visible gap.
+                    if (st.PresentCount && st.PresentCount != last_displayed) {
+                        ++observations;
+                        if (last_displayed && st.PresentCount == last_displayed + 1 && st.PresentRefreshCount > last_refresh) {
+                            ++consecutive;
+                            if (st.PresentRefreshCount - last_refresh > 1) ++refresh_gaps;
+                        }
+                        last_displayed = st.PresentCount;
+                        last_refresh = st.PresentRefreshCount;
+                    }
+                } else {
+                    display = {};
+                    last_displayed = 0;
+                    retry_stats = ready.QuadPart + c.qpc.QuadPart / 4;
+                }
+            }
+            anchor = pacer.Start(ideal, ready.QuadPart, step, steps);
+            if (!report_clock || ready.QuadPart - report_clock >= c.qpc.QuadPart * 5) {
+                report_clock = ready.QuadPart;
+                na::eventlog::Emit("fg_clock", "locked=%u period_ms=%.3f earlier=%llu observed_changes=%llu adjacent=%llu multi_refresh=%llu",
+                    display.stable >= 4 ? 1u : 0u, display.period / ticks_per_ms,
+                    corrections, observations, consecutive, refresh_gaps);
+            }
+        } else {
+            pacer = {};
+            display = {};
+            last_displayed = 0;
+        }
         if (stale) {
             g_superseded.fetch_add(job.count, std::memory_order_relaxed);
             g_generated_dropped.fetch_add(job.count, std::memory_order_relaxed);
         }
         for (uint32_t i = stale ? job.count : 0; i < steps; ++i) {
-            const LONGLONG target = stale ? ready.QuadPart : anchor + step * i;
+            const LONGLONG planned = stale ? ready.QuadPart : anchor + step * i;
+            const LONGLONG target = display.Target(planned, ready.QuadPart, step, c.qpc.QuadPart);
+            if (target != planned) ++corrections;
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             if (now.QuadPart < target) {
@@ -1428,7 +1483,7 @@ DWORD WINAPI present_thread(LPVOID p)
             if (i < job.count) {
                 if (!may_show_generated(c, job)) continue;
                 const double drop_after_ms = interval_ms > 4.0 ? interval_ms : 4.0;
-                if (synced ? FramePacer::Superseded(now.QuadPart, target, step) :
+                if (synced ? FramePacer::Superseded(now.QuadPart, planned, step) :
                              now.QuadPart > target + static_cast<LONGLONG>(drop_after_ms * ticks_per_ms)) {
                     if (synced) g_superseded.fetch_add(1, std::memory_order_relaxed);
                     g_generated_dropped.fetch_add(1, std::memory_order_relaxed);
@@ -1438,7 +1493,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id, job.engine_frame) : nullptr;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
                                               sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
-                                              shot, nullptr, nullptr, nullptr, &job);
+                                              shot, nullptr, nullptr, nullptr, &job, i + 1);
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
                 else if (ghr == S_OK) {
@@ -1450,7 +1505,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
                                 sync, flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
-                                &job.picture, job.picture_result);
+                                &job.picture, job.picture_result, nullptr, &job);
                 if (SUCCEEDED(rhr)) s.copied_mask |= 1u<<i;
             }
         }
@@ -2023,6 +2078,7 @@ LiveStats GetLiveStats()
     s.skipped_menu = g_skip_menu.load();
     s.skipped_preparing = g_skip_preparing.load();
     s.skipped_veto = g_vetoed.load();
+    s.real_slot_kept = g_real_slot_held.load(); s.real_slot_ended = g_real_slot_ended.load();
     s.off_ms = g_t_off.last.load(); s.off_avg = g_t_off.avg.load();
     s.copy_ms = g_t_copy.last.load(); s.copy_avg = g_t_copy.avg.load();
     s.hudcopy_ms = g_t_hudcopy.last.load(); s.hudcopy_avg = g_t_hudcopy.avg.load();
@@ -2973,6 +3029,8 @@ HRESULT Present(const PresentArgs& a)
             release_slot(*c, s, pq);
             return DXGI_ERROR_WAS_STILL_DRAWING;
         }
+        // Transfer ownership only once the job really has a slot.
+        job.reflex = na::latency::TakeSubmission(a.sc);
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;

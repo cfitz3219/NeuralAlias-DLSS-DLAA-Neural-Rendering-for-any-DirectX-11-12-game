@@ -11,6 +11,7 @@
 namespace na::latency {
 struct Stats {
     uint32_t available = 0, status_valid = 0, low_latency = 0;
+    uint32_t sleep_interval_us = 0;
     uint32_t game_sleep = 0, foreground = 0, fullscreen_vrr = 0, vsync_override = 0, independent_flip = 0;
     int32_t set_result = -1, query_result = -1;
     int32_t latency_result = -1;
@@ -30,6 +31,10 @@ struct Stats {
     const char* timing_why = "";
     const char* present_device = "none"; // which device the driver is told about
     uint64_t present_frames = 0, present_sleeps = 0, present_errors = 0, chain_switches = 0;
+    uint64_t input_other_thread = 0, late_input_frames = 0;
+    uint64_t actual_real = 0, actual_generated = 0, accepted_real = 0, accepted_generated = 0;
+    uint64_t async_marks = 0, async_errors = 0, last_real_frame = 0, last_generated_frame = 0;
+    uint32_t last_generated_index = 0;
     uint64_t input_samples = 0, render_boundaries = 0, render_misses = 0, device_fallbacks = 0;
     const char* fallback_reason = "none";
     int32_t present_result = -1;
@@ -73,6 +78,20 @@ void GamePresentEnd(const PresentToken& token);
 // No input values are passed. Source is an identity, never dereferenced here.
 void NoteGameQueue(IDXGISwapChain* chain, ID3D12CommandQueue* queue);
 void GameInputRead();
+bool InputWindowOpen();
+// Transfer the real frame exactly once, at inline presentation or job publication.
+Submission TakeSubmission(IDXGISwapChain* chain);
+void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsigned generated_index,
+                      bool end, HRESULT result = S_OK, bool worker = false);
+bool DeferProxyWait(IDXGISwapChain* chain);
+template<class F> HRESULT DirectPresent(IDXGISwapChain* chain, F&& call)
+{
+    const auto shot = TakeSubmission(chain);
+    MarkPresentation(shot, nullptr, 0, false);
+    const HRESULT hr = call();
+    MarkPresentation(shot, nullptr, 0, true, hr);
+    return hr;
+}
 extern thread_local const void* pending_graphics_source;
 void FirstGameSubmission();
 inline void GameGraphics(const void* source)

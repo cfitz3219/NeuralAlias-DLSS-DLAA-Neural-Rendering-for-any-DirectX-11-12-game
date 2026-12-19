@@ -14,6 +14,8 @@ std::atomic<bool> ready{false}, ping{false}, click{false};
 }
 void Initialize() {
 #if defined(NA_HAVE_PCL_STATS)
+    static std::atomic<bool> started{false};
+    if (started.exchange(true)) return;
     PCLSTATS_INIT(0);
     ready.store(g_PCLStatsQuitEvent && g_PCLStatsPingThread, std::memory_order_release);
 #endif

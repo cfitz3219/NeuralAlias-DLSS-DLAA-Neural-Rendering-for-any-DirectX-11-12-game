@@ -89,6 +89,45 @@ struct FramePacer {
         return step > 0 && now - target >= step - step / 4;
     }
 };
+// Fit stable refresh samples from this chain. Stale and disjoint
+// statistics or a changing VRR cadence invalidate the phase.
+struct DisplayClock {
+    int64_t sampled = 0, period = 0;
+    uint32_t refresh = 0, stable = 0;
+
+    void Observe(int64_t now, int64_t frequency, int64_t tick, uint32_t count)
+    {
+        if (frequency <= 0 || tick <= 0 || tick > now || now - tick > frequency / 10) { *this = {}; return; }
+        if (tick == sampled && count == refresh) return;
+        const auto elapsed = tick - sampled;
+        const auto delta = count - refresh;
+        const bool valid = sampled && elapsed > 0 && elapsed <= frequency / 10 && count > refresh && delta <= 64;
+        sampled = tick;
+        refresh = count;
+        const auto measured = valid ? elapsed / delta : 0;
+        if (!measured || measured < frequency / 1000 || measured > frequency / 20) {
+            period = 0; stable = 0;
+        } else if (!period || measured < period - period / 40 || measured > period + period / 40) {
+            period = measured; stable = 1;
+        } else {
+            period += (measured - period) / 4;
+            if (stable < 8) ++stable;
+        }
+    }
+
+    // Advance a planned submission that would just miss a measured refresh.
+    // Never wait for vblank or change the free-running step.
+    int64_t Target(int64_t planned, int64_t ready, int64_t step, int64_t frequency) const
+    {
+        if (stable < 4 || period <= 0 || step <= 0 || planned <= ready || ready < sampled ||
+            ready - sampled > period * 3 || planned - sampled > period * 6) return planned;
+        const int64_t lead = (frequency / 2500 < period / 8) ? frequency / 2500 : period / 8;
+        const int64_t past = (planned - sampled + lead) % period;
+        const int64_t max_shift = (step / 6 < frequency / 1000) ? step / 6 : frequency / 1000;
+        if (past > max_shift || planned - past < ready) return planned;
+        return planned - past;
+    }
+};
 // For a hook that calls the original Present: only the outermost hook on a thread decides, so two of our
 // hooks in a chain never take the first one's answer for the game's own V-Sync.
 struct ScreenSyncScope {
