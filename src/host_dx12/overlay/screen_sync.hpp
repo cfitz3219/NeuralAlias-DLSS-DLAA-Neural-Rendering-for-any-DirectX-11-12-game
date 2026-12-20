@@ -8,7 +8,11 @@
 // ones. On a windowed chain, leaving ALLOW_TEARING clear keeps scanout in
 // Windows' hands. Do not request a refresh wait per picture or infer a cap
 // from the monitor mode. Exclusive and legacy chains lack these semantics.
-// The switch starts on. Switching Frame Generation from Off to On enables it again.
+// The switch is the V-Sync row of the Frame Generation menu, remembered per game (the tester 2026-12-19:
+// "Add a V-Sync switch"). On: as above, and fixed Frame Generation holds the game to the screen's ceiling.
+// Off: presents carry ALLOW_TEARING on a windowed flip chain that allows it, so output runs free past the
+// refresh rate and may tear. Chains we create or see created get the chain flag (hidden from the game) so
+// the switch works live in both directions.
 //
 // Header-only (inline variables) so the native DX11 provider, the overlay and the presenter share one state
 // without a link dependency between their libraries.
@@ -20,7 +24,7 @@
 namespace na::present {
 
 enum : int { kScreenSyncIdle = 0, kScreenSyncActive, kScreenSyncGameVsync, kScreenSyncSwitchedOff,
-             kScreenSyncUnsupported };
+             kScreenSyncUnsupported, kScreenSyncFree };
 
 inline bool SupportsLatestFrame(const DXGI_SWAP_CHAIN_DESC& d)
 {
@@ -35,7 +39,7 @@ inline thread_local int t_screen_sync_depth = 0;
 inline bool ScreenSync() { return g_screen_sync.load(std::memory_order_relaxed); }
 inline int ScreenSyncState() { return g_screen_sync_state.load(std::memory_order_relaxed); }
 
-inline void SetScreenSync(bool on, const char* why = "in the debugging menu")
+inline void SetScreenSync(bool on, const char* why = "in the menu")
 {
     if (g_screen_sync.exchange(on, std::memory_order_relaxed) != on)
         na::eventlog::Emit("screen_sync", "our own V-Sync switched %s %s", on ? "on" : "off", why);
@@ -46,17 +50,58 @@ inline void SetScreenSync(bool on, const char* why = "in the debugging menu")
 inline bool ApplyScreenSync(const DXGI_SWAP_CHAIN_DESC& desc, UINT& sync, UINT& flags)
 {
     if (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE)) return false;
-    const int state = !ScreenSync() ? kScreenSyncSwitchedOff : sync ? kScreenSyncGameVsync :
+    const bool can_tear = !sync && SupportsLatestFrame(desc) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    const int state = !ScreenSync() ? (can_tear ? kScreenSyncFree : kScreenSyncSwitchedOff) : sync ? kScreenSyncGameVsync :
                       SupportsLatestFrame(desc) ? kScreenSyncActive : kScreenSyncUnsupported;
     if (g_screen_sync_state.exchange(state, std::memory_order_relaxed) != state)
         na::eventlog::Emit("screen_sync", "%s (game interval %u, windowed %u, effect %u)",
                            state == kScreenSyncActive ? "latest frame, interval zero, tearing flag cleared"
                            : state == kScreenSyncGameVsync ? "game V-Sync takes priority"
                            : state == kScreenSyncUnsupported ? "using game timing on an exclusive or legacy chain"
-                           : "off", sync, static_cast<unsigned>(desc.Windowed), static_cast<unsigned>(desc.SwapEffect));
+                           : state == kScreenSyncFree ? "off: running free, tearing allowed"
+                           : "off: game timing (this chain cannot tear)", sync, static_cast<unsigned>(desc.Windowed), static_cast<unsigned>(desc.SwapEffect));
+    if (state == kScreenSyncFree) flags |= static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING);
     if (state != kScreenSyncActive) return false;
     flags &= ~static_cast<UINT>(DXGI_PRESENT_ALLOW_TEARING);
     return true;
+}
+
+// The chain flag that lets V-Sync Off tear. It can only be given at creation and must be repeated at every
+// resize, so it is added to every flip chain the system can tear on, marked on the chain itself, hidden
+// from the game's own description queries and put back into the game's resize flags.
+inline constexpr GUID kTearingOurs = {0x6e1f0c52, 0x3b7a, 0x4c1d, {0x9a, 0x44, 0x1d, 0x70, 0x5e, 0x2b, 0xc3, 0x91}};
+inline bool AddTearing(IUnknown* factory, DXGI_SWAP_EFFECT effect, UINT chain_flags)
+{
+    if (chain_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) return false;
+    if (effect != DXGI_SWAP_EFFECT_FLIP_DISCARD && effect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) return false;
+    IDXGIFactory5* f5 = nullptr;
+    BOOL supported = FALSE;
+    if (factory && SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&f5))) && f5) {
+        if (FAILED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &supported, sizeof supported))) supported = FALSE;
+        f5->Release();
+    }
+    return supported != FALSE;
+}
+inline void MarkTearingOurs(IDXGISwapChain* chain)
+{
+    const UINT one = 1;
+    if (chain) chain->SetPrivateData(kTearingOurs, sizeof one, &one);
+    na::eventlog::Emit("screen_sync", "chain created with the tearing flag added by us (V-Sync Off can run free)");
+}
+inline bool TearingOurs(IDXGISwapChain* chain)
+{
+    UINT value = 0, size = sizeof value;
+    return chain && SUCCEEDED(chain->GetPrivateData(kTearingOurs, &size, &value)) && value == 1;
+}
+inline UINT KeepTearing(IDXGISwapChain* chain, UINT resize_flags)
+{
+    return !(resize_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) && TearingOurs(chain)
+        ? resize_flags | static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : resize_flags;
+}
+inline void HideTearing(IDXGISwapChain* chain, UINT& described_flags)
+{
+    if ((described_flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) && TearingOurs(chain))
+        described_flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
 }
 
 // Fixed generation produces every requested picture off screen. Admission
@@ -189,7 +234,7 @@ struct ScreenSyncScope {
     {
         if (t_screen_sync_depth++ == 0 && !(flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE))) {
             DXGI_SWAP_CHAIN_DESC d{};
-            if (chain && !sync && ScreenSync()) chain->GetDesc(&d);
+            if (chain && !sync) chain->GetDesc(&d);
             ApplyScreenSync(d, sync, flags);
         }
     }

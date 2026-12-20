@@ -771,7 +771,6 @@ void DrawFrameGenerationRow()
     if (Switch("fg", &on)) {
         st.fg_enabled.store(on ? 1u : 0u);
         if (on) { na::fg::ResetLatch(); st.fg_frozen_at.store(0); } // A69: re-enabling clears the safe-mode note
-        if (on) na::present::SetScreenSync(true, "because Frame Generation was switched on"); // our own V-Sync back on
         na::settings::Save();
     }
     ImGui::EndDisabled();
@@ -1377,13 +1376,13 @@ void DrawDlssDebug()
         Hint(na::diag::crumbs::StatusLine().c_str());
     }
     {
-        // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
+        // Our own V-Sync (variant fg/our-own-screen-sync): remembered per game.
         bool ours = na::present::ScreenSync();
-        BeginRow("V-Sync (ours)", "Uses the latest ready picture on supported windowed and borderless displays. Frame Generation spaces pictures at the game's rate times the multiplier. The game's own V-Sync takes priority.", S(220));
-        if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
+        BeginRow("V-Sync", "On: tear-free. Fixed Frame Generation holds the game so every picture fits the screen's refresh rate.\nOff: output runs free past the refresh rate and may tear.\nThe game's own V-Sync takes priority.", S(220));
+        if (ImGui::Checkbox("##screensync", &ours)) na::present::SetFrameGenVsync(ours);
         EndRow();
         const int st = na::present::ScreenSyncState();
-        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
+        Hint(!ours ? (st == na::present::kScreenSyncFree ? "Off. Running free; may tear." : "Off.") : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
              st == na::present::kScreenSyncUnsupported ? "Using game timing. Latest-frame sync needs a windowed flip chain." :
              st == na::present::kScreenSyncActive ? "Latest ready picture at refresh. Output can be limited by refresh." : "Waiting for the game's first picture.");
     }

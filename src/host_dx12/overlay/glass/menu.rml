@@ -390,6 +390,13 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 							<div class="opt" data-class-on="fg_model == 2" data-event-click="set_fg_model(2)">Quality</div>
 						</div>
 					</div>
+					<div class="rowl" data-if="fg_offered"><span>V-Sync</span>
+						<div class="seg small" id="vsseg">
+							<div class="hlglow" id="vshlglow"/><div class="hl" id="vshl"/>
+							<div class="opt" data-class-on="fg_vsync" data-event-click="set_fg_vsync(1)">On</div>
+							<div class="opt" data-class-on="!fg_vsync" data-event-click="set_fg_vsync(0)">Off</div>
+						</div>
+					</div>
 					<h4 class="second">RESPONSIVENESS</h4>
 					<div class="rowl" data-class-na="!reflex_offered"><span data-if="frame_pacer">Frame Pacer</span><span data-if="!frame_pacer">NVIDIA Reflex</span>
 						<div class="seg small" id="rfseg">

@@ -2254,15 +2254,19 @@ void SetFrameGeneration(uint32_t generated)
 {
     ++g_rate_epoch;
     na::settings::Settings& st = na::settings::Get();
-    const bool was_on = st.fg_enabled.load(std::memory_order_relaxed) != 0;
     na::fg::SetLiveChoice(generated);
-    if (generated && !was_on) SetScreenSync(true, "because Frame Generation was switched on");
     const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
     const uint32_t ask = na::fglive::ModelToAskWhenTurnedOn(generated, st.fg_model.load(), nvidia);
     if (ask) {
         na::eventlog::Emit("fg_model", "Frame Generation turned on with no model chosen for this game: %s selected by itself", na::fglive::ModelLabel(ask));
         SetFrameGenModel(ask);
     }
+}
+void SetFrameGenVsync(bool on)
+{
+    if (ScreenSync() == on) return;
+    SetScreenSync(on, "in the Frame Generation menu");
+    na::settings::Save();
 }
 FrameGenModel GetFrameGenModel()
 {

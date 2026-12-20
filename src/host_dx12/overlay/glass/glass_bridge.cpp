@@ -199,6 +199,11 @@ void SetReflex(int mode)
     na::eventlog::Emit("glass_menu", "action=%s value=%s", na::latency::UsesFramePacer() ? "frame_pacer" : "reflex", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
 }
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
+void SetFrameGenVsync(bool on)
+{
+    na::present::SetFrameGenVsync(on);
+    na::eventlog::Emit("glass_menu", "action=vsync value=%s", on ? "On" : "Off");
+}
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
 // what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
@@ -233,7 +238,7 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync, kDbgSeeThrough };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgSeeThrough };
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -273,7 +278,6 @@ void DebugAction(int id)
         na::eventlog::Emit("glass_menu", "action=see_through value=%u", on);
         break;
     }
-    case kDbgScreenSync: na::present::SetScreenSync(!na::present::ScreenSync()); break; // our own V-Sync for Frame Gen
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -314,14 +318,6 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
         {kDbgSeeThrough, "Smoke, fire and glass mask", na::settings::Get().j2_see_through.load() ? "On" : "Off", false, true},
     };
-    {
-        // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
-        const bool ours = na::present::ScreenSync();
-        const int state = na::present::ScreenSyncState();
-        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" :
-            state == na::present::kScreenSyncUnsupported ? "Game timing" : state == na::present::kScreenSyncActive ? "Latest frame" : "On";
-        s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
-    }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
@@ -430,6 +426,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
     s.fg_model_offered = false;
     const auto fg = na::slb::GetFgState();
     s.fg_offered = fg.set_hooked != 0;
+    s.fg_vsync = na::present::ScreenSync();
     s.fg_can = fg.set_calls != 0;
     s.fg_x3 = fg.max_frames != UINT32_MAX && fg.max_frames >= 2;
     s.fg_count = fg.sent_mode == 0 || fg.sent_mode == UINT32_MAX ? 0 : static_cast<int>(fg.sent_frames);
@@ -511,6 +508,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fsr_offered = choice.fsr_offered;
     }
     s.fg_offered = na::present::LiveFrameGeneration();
+    s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
     FillReflex(s, st);
     { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
@@ -553,6 +551,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
+    a.set_frame_gen_vsync = &SetFrameGenVsync;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

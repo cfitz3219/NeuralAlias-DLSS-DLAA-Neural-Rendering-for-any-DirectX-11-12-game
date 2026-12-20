@@ -145,6 +145,9 @@ void SetFrameGenModel(uint32_t model);
 // Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
 // Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
 void SetFrameGeneration(uint32_t generated);
+// V-Sync On / Off from either Home menu, remembered per game, live. On: tear-free, fixed Frame Generation
+// holds the game to the screen's ceiling. Off: output runs free past the refresh rate and may tear.
+void SetFrameGenVsync(bool on);
 na::fglive::GameplayRates LastGameplayRates(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast

@@ -410,20 +410,34 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
         DXGI_SWAP_CHAIN_DESC real{};
         if (na::on12::TranslateSwapChain(dev, use_copy ? copy : *d, real, on12_queue.ReleaseAndGetAddressOf())) { copy = real; use_copy = true; }
     }
+    // V-Sync Off needs the chain to allow tearing from creation (fg/our-own-screen-sync).
+    bool tearing_added = false;
+    if (d && na::present::AddTearing(f, use_copy ? copy.SwapEffect : d->SwapEffect, use_copy ? copy.Flags : d->Flags)) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Flags |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        tearing_added = true;
+    }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, use_copy ? &copy : d, out); }
+    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+        tearing_added = false;
+        copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, &copy, out);
+    }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->BufferDesc.Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
         // The D3D12 chain cannot serve the game: release it and create exactly what the game asked
         // for on its own device (the 11on12 chain the earlier bridge builds used).
         if (SUCCEEDED(hr) && out && *out) { (*out)->Release(); *out = nullptr; }
         on12_queue.Reset();
+        tearing_added = false;
         DXGI_SWAP_CHAIN_DESC fallback = *d;
         if (cover) { fallback.Windowed = TRUE; fallback.BufferDesc.RefreshRate = {0, 0}; }
         { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, cover ? &fallback : d, out); }
     }
     if (SUCCEEDED(hr) && out && *out) {
         na::on12::NoteChainCreated(*out);
+        if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         if (d) small_attach(d->OutputWindow, *out, cover);
         if (cover && !gate_cover_monitor(*out, d->OutputWindow, true))
@@ -455,16 +469,30 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
         DXGI_SWAP_CHAIN_DESC1 real{};
         if (na::on12::TranslateSwapChain1(dev, use_copy ? copy : *d, real, on12_queue.ReleaseAndGetAddressOf())) { copy = real; use_copy = true; }
     }
+    // V-Sync Off needs the chain to allow tearing from creation (fg/our-own-screen-sync).
+    bool tearing_added = false;
+    if (d && na::present::AddTearing(f, use_copy ? copy.SwapEffect : d->SwapEffect, use_copy ? copy.Flags : d->Flags)) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Flags |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        tearing_added = true;
+    }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, w, use_copy ? &copy : d, fs, o, out); }
+    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+        tearing_added = false;
+        copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, dev, w, &copy, fs, o, out);
+    }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
         if (SUCCEEDED(hr) && out && *out) { (*out)->Release(); *out = nullptr; }
         on12_queue.Reset();
+        tearing_added = false;
         { na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, dev, w, d, fs, o, out); }
     }
     if (SUCCEEDED(hr) && out && *out) {
         na::on12::NoteChainCreated(*out);
+        if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         small_attach(w, *out, fs == &windowed_fs);
         if (fs == &windowed_fs && !gate_cover_monitor(*out, w, true, o))
@@ -505,6 +533,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC
     const HRESULT hr = g_orig_get_desc(sc, d);
     if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) {
         na::on12::RewriteDesc(sc, d); // DX11 bridge: the game sees the D3D11 description it asked for
+        na::present::HideTearing(sc, d->Flags);
         if (use_borderless() && na::native_present::GameCaller(caller) && game_told_fullscreen(sc)) d->Windowed = FALSE;
         if (na::j2::RenderSmall() && na::native_present::GameCaller(caller)) na::native_present::RewriteDesc(d);
     }
@@ -514,7 +543,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DE
 {
     const void* caller = _ReturnAddress();
     const HRESULT hr = g_orig_get_desc1(sc, d);
-    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) na::on12::RewriteDesc1(sc, d);
+    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) { na::on12::RewriteDesc1(sc, d); na::present::HideTearing(sc, d->Flags); }
     if (SUCCEEDED(hr) && d && na::j2::RenderSmall() && na::native_present::GameCaller(caller)) {
         HWND w = nullptr;
         { na::native_present::NativeScope native; if (FAILED(sc->GetHwnd(&w))) w = nullptr; }
@@ -5309,6 +5338,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
@@ -5359,6 +5389,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
