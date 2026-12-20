@@ -43,6 +43,9 @@
 #include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/ngx_observe/gpu_timing.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
+#include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/color/color_space.hpp"
+#include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/retry_ladder.hpp"
@@ -8453,6 +8456,12 @@ struct SmallRing {
     uint32_t ublend_w = 0, ublend_h = 0;
     DXGI_FORMAT ublend_f = DXGI_FORMAT_UNKNOWN;
     bool hud_protect_off = false;        // last completed mask covered too much: learn, do not apply
+    // Frame Generation on top of render-small with no native HUD layers: DLSS is given the game's own picture without its
+    // interface (the live HUD-free copy point, render size), and the interface is laid back over the full-size result
+    // (fg/hud_paste RecordScaled), as on the DX11 route. The picture is kept alive until its ring slot's work completed.
+    na::fg::HudPaste paste;
+    bool paste_failed = false;
+    ComPtr<ID3D12Resource> keep_hudfree[kRing];
 } g_small;
 na::j2::NisScaler g_hud_nis;
 std::atomic<bool> g_hud_view{false}; // tint HUD pixels (menu: Show HUD mask)
@@ -9225,6 +9234,18 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     na::j2::native_hud::Layer layer;
     const bool layer_frame = supplied?(layer=*supplied,true):na::j2::native_hud::TakeFrame(frame, rw, rh, ow, oh, &layer,queue);
     const bool separate_scene=replay&&layer.reconstruction;
+    // Frame Generation on top of render-small: the presenter asks this upscale for its picture without the interface.
+    // Without native HUD layers, the game's own HUD-free picture for this frame (the live copy point, one-shot, taken
+    // before this route's lock as everywhere else) goes into DLSS and the interface is laid back on after it.
+    ID3D12Resource* const fg_hudfree = !replay ? na::present::UpscaleHudFreeTarget() : nullptr;
+    ComPtr<ID3D12Resource> live_hf; // render size, RENDER_TARGET at rest
+    if (fg_hudfree && !layer_frame) {
+        const char* why = nullptr;
+        if (ID3D12Resource* hf = LiveHudFree(&why)) {
+            const auto hd = hf->GetDesc();
+            if (hd.Width == rw && hd.Height == rh && na::color::ViewFormat(hd.Format) == na::color::ViewFormat(frame->GetDesc().Format)) live_hf = hf;
+        }
+    }
     const ExecuteFn forward = g_forward.load(std::memory_order_relaxed);
     const na::observe::HostWorkScope host; // our list is never observed as the game's
     std::lock_guard<std::mutex> lock(g.m);
@@ -9357,6 +9378,24 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     const bool hud_want = !native_hud::Automatic()&&!layer_frame && g_hud_mask_on.load(std::memory_order_relaxed) && hud_nis > 0 && !hdr && can_dlss &&
                           hud_init() && hud_targets(frame, rw, rh, ow, oh);
     const DXGI_FORMAT of = typed(out->GetDesc().Format);
+    const uint32_t paste_encoding = na::color::ShaderMode(na::color::ForStoredPicture(out->GetDesc().Format, hdr));
+    if (live_hf && !g_small.paste_failed && !g_small.paste.Ready() && !g_small.paste.Init(g_small.device.Get(), false)) g_small.paste_failed = true;
+    // The interface is laid back on only by a pass that is ready for this picture: otherwise DLSS keeps the game's picture.
+    const bool use_live_hf = live_hf && can_dlss && !hud_want && !g_small.paste_failed && g_small.paste.ScaledReady(paste_encoding);
+    bool fg_written = false, fg_judged = false; // the presenter's HUD-free picture was recorded (by the copy point it judges)
+    const auto copy_hudfree = [&](ID3D12Resource* src, UINT src_state) {
+        constexpr UINT SRC = D3D12_RESOURCE_STATE_COPY_SOURCE, DST = D3D12_RESOURCE_STATE_COPY_DEST,
+                       NPS = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if (src_state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) b.push_back(uav_barrier(src));
+        add(b, src, src_state, SRC);
+        add(b, fg_hudfree, NPS, DST);
+        flush(l, b);
+        l->CopyResource(fg_hudfree, src);
+        add(b, src, SRC, src_state);
+        add(b, fg_hudfree, DST, NPS);
+        flush(l, b);
+        fg_written = true;
+    };
     // hud_unblend: the UI's effect is removed from DLSS's input first; the layers are laid on only
     // while the self-check agrees (else the picture is exactly the game's).
     ID3D12Resource* unblended = nullptr;
@@ -9381,6 +9420,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                          (wdx * wdx + wdy * wdy) >= 0.04f && hud_init();
     if (can_dlss) {
         add(b, g.motion.Get(), UAV, NPSR);
+        if (use_live_hf) add(b, live_hf.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, NPSR);
         flush(l, b);
         if(layer_frame&&layer.picture) {
             draw_picture=separate_scene||layer.picture->Prepare(l,frame,ff,g.motion.Get(),layer.n0,layer.n1,layer.view,layer.grey,layer.srgb,layer.clean_allowed,of,g_hud_view.load(std::memory_order_relaxed));
@@ -9472,7 +9512,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             if (hud_mask) ++g.stats.hud_fb_applied; else ++g.stats.hud_fb_learn_only;
         }
         na::dlss::EvalDesc e{};
-        e.color = separate_scene?layer.reconstruction->Scene():draw_picture?layer.picture->Input():unblended?unblended:frame;
+        e.color = separate_scene?layer.reconstruction->Scene():draw_picture?layer.picture->Input():unblended?unblended:use_live_hf?live_hf.Get():frame;
         const DXGI_FORMAT input_format=typed(e.color->GetDesc().Format);
         // Jitter shift: the declared offset moved into the colour, so the picture does not shake.
         if (!vpj_mode() && (colour_jitter.x != 0 || colour_jitter.y != 0) && na::settings::Get().j2_jitter_shift.load(std::memory_order_relaxed) != 0 &&
@@ -9510,6 +9550,29 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;
         dlss = na::dlss::Evaluate(l, e, &evaluation_reset);
+        // Frame Generation on top of render-small: it works on the full-size picture after this upscale. Its depth and
+        // motion are this frame's at render size (as the Fold gives them), with no game camera (the proven camera-free
+        // configuration), published when this list is submitted (the forward goes through Frame Generation's Execute).
+        if (dlss && !probe_replay && g_live_fg.load(std::memory_order_relaxed) && na::fg::WantsInputs()) {
+            flush(l, b);
+            na::fg::EvalInputs fin{};
+            fin.engine_frame = d.frame;
+            fin.depth = e.depth;
+            fin.motion = e.motion;
+            fin.render_w = rw; fin.render_h = rh;
+            fin.out_w = ow; fin.out_h = oh;
+            fin.jitter_x = e.jitter_x; fin.jitter_y = e.jitter_y;
+            fin.mv_scale_x = e.mv_scale_x; fin.mv_scale_y = e.mv_scale_y;
+            fin.mv_low_res = true;
+            fin.depth_inverted = e.depth_inverted ? 1u : 0u;
+            fin.reset = evaluation_reset ? 1u : 0u;
+            fin.reset_reason = evaluation_reset ? (d.reset ? 1u : 2u) : 0u;
+            fin.camera_near = e.camera_near; fin.camera_far = e.camera_far;
+            fin.vertical_fov = e.vertical_fov; fin.infinite_depth = e.infinite_depth;
+            fin.camera_free = true;
+            fin.picture = {na::nr::FrameSource::Dx12, d.frame};
+            na::fg::OnEvaluate(l, fin);
+        }
         if (dlss && record_nr) {
             na::nr::EvalInputs guides{};
             guides.depth = e.depth;
@@ -9588,6 +9651,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 }
             }
             if (hud_layer && have_sharp) {
+                // The native HUD layers kept the interface out of DLSS: this is the picture without it (they check
+                // themselves; nothing for the copy point's judge).
+                if (fg_hudfree) copy_hudfree(cur, cur == out ? out_state : UAV);
                 cur = layer_composite(l, si, cur, out, &out_state, of, ow, oh, layer, b);
                 ++g.stats.small_hud_layer;
             }
@@ -9601,6 +9667,16 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 out_state = DST;
             }
             add(b, out, out_state, UAV);
+            if (use_live_hf) {
+                // DLSS was given the picture without the interface: that is Frame Generation's, then the interface is laid
+                // back over the full-size result from the drawn picture (judged by the copy point's coverage judge).
+                copy_hudfree(out, UAV);
+                fg_judged = true;
+                b.push_back(uav_barrier(out));
+                flush(l, b);
+                if (g_small.paste.RecordScaled(l, out, frame, live_hf.Get(), rw, rh, ow, oh, of, si, paste_encoding)) ++g.stats.small_hud_layer;
+                else { fg_written = false; small_note("Render-small: the interface could not be laid back on; HUD missing this frame."); }
+            }
         } else {
             ++g.stats.small_dlss_failed;
             char why[128];
@@ -9618,6 +9694,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     }
     if (hud_ran) add(b, g_small.mask.Get(), NPSR, UAV);
     if (unblend_ran) add(b, g_small.ublend.Get(), NPSR, UAV);
+    if (use_live_hf) add(b, live_hf.Get(), NPSR, D3D12_RESOURCE_STATE_RENDER_TARGET);
     if (!dlss) {
         flush(l, b);
         small_stretch(l, separate_scene?layer.reconstruction->Scene():probe_replay?layer.picture->Scene():replay&&draw_picture?layer.picture->Input():unblended?unblended:frame, out, ow, oh, si);
@@ -9636,7 +9713,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             ++g.stats.small_hud_layer;
         }
     }
-    if(dlss&&draw_picture&&!replay){flush(l,b);if(layer.picture->Composite(l,out))++g.stats.small_hud_layer;else g_small.hud_ticket[si]={};}
+    if(dlss&&draw_picture&&!replay){
+        flush(l,b);
+        if(fg_hudfree)copy_hudfree(out,UAV); // the native HUD picture kept the interface out of DLSS (it checks itself)
+        if(layer.picture->Composite(l,out))++g.stats.small_hud_layer;else g_small.hud_ticket[si]={};
+    }
     if(!dlss)g_small.hud_ticket[si]={};
     if(replay&&draw_picture){flush(l,b);(separate_scene?layer.reconstruction:layer.picture)->SeedNativeAlpha(l,out);}
     if(separate_scene&&layer.ui_output&&!layer.picture->SeedNativeScene(l,layer.ui_output,layer.ui_view)){
@@ -9770,6 +9851,9 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     g_small.value[si] = g_small.next++;
     queue->Signal(g_small.fence.Get(), g_small.value[si]);
     g_small.slot = (si + 1) % kRing;
+    g_small.keep_hudfree[si] = use_live_hf ? live_hf : nullptr;
+    if (dlss && fg_written) na::present::UpscaleHudFreeWritten(fg_judged);
+    if (!dlss && !replay) na::present::UpscaleMissed(); // stretched: the presenter may show the last picture instead
     if(probe_replay)return true; // not a presented scene, capture gap, camera cut or history event
     {   // Every frame, cheap (CPU): the capture's frames.csv shows the frames around a stretch/reset.
         na::capture::j2::FrameNote fnote;
