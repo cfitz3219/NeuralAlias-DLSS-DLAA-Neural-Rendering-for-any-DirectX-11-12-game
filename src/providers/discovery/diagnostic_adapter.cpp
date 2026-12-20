@@ -516,7 +516,7 @@ extern "C" int na_adapter_start() {
     if (na::settings::AddedUpscalingAllowed()) {
         if (GetPrivateProfileIntW(L"j2", L"native_scale", 0, ini_path) == 1) c->heuristics.AllowRenderScale(1.0/3.0);
         else if (GetPrivateProfileIntW(L"present", L"render_small", 0, ini_path) == 1) c->heuristics.AllowRenderScale(0.5);
-    } else if (GetPrivateProfileIntW(L"present", L"small_window", 0, ini_path) == 1) c->heuristics.AllowRenderScale(0.5); // smaller window: Performance
+    } else if (GetPrivateProfileIntW(L"present", L"small_window", 1, ini_path) == 1) c->heuristics.AllowRenderScale(0.5); // smaller window (on unless 0): Performance
     wchar_t evidence_dir[MAX_PATH]{};GetPrivateProfileStringW(L"discovery",L"evidence_dir",L"",evidence_dir,MAX_PATH,ini_path);
     c->evidence_dir=evidence_dir; // optional pre-created local directory; at most 128 MiB per session
     c->samples_enabled=GetPrivateProfileIntW(L"discovery",L"samples",0,ini_path)==1;

@@ -2087,7 +2087,10 @@ ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device) { return device ? n
 bool GameBufferExtent(IDXGISwapChain* chain, unsigned* w, unsigned* h)
 {
     if (!g_tchain_count.load(std::memory_order_relaxed)) return false;
-    std::lock_guard<std::recursive_mutex> lk(g_tm);
+    // Asked from the DX11 provider's Present: never waits for the chain lock (whoever holds it may be waiting for that
+    // Present); a busy lock answers 'not known', and the next Present asks again.
+    std::unique_lock<std::recursive_mutex> lk(g_tm, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
     const TChain* c = tfind(chain);
     if (!c || !c->width || !c->height) return false;
     if (w) *w = c->width;

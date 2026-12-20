@@ -183,11 +183,13 @@ DWORD WINAPI InitThread(LPVOID)
     const bool added_upscaling = na::settings::AddedUpscalingAllowed();
     const bool native_scale_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"native_scale", 0, g_ini) == 1;
     const bool read_hook_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"read_hook", 0, g_ini) == 1;
-    // Smaller-window upscaling ([present] small_window=1, native_present/small_window.hpp): Quality and Performance tell
+    // Smaller-window upscaling ([present] small_window, on unless set to 0; native_present/small_window.hpp): Quality and Performance tell
     // the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there goes to the Fold.
     // It runs on the render-small machinery below and is not behind the master switch that holds the older injected
     // upscaling modes off (Cort, 2026-12-20: "turn on upscaling to our new method").
-    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 0, g_ini) == 1;
+    // A game that runs DLSS itself (Route A) keeps its own levels.
+    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 1, g_ini) == 1 &&
+                                    GetPrivateProfileIntW(L"route_a", L"enabled", 0, g_ini) != 1;
     const bool render_small_asked = small_window_asked || (added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1);
     // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
     // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
@@ -447,8 +449,10 @@ DWORD WINAPI InitThread(LPVOID)
     const bool small_asked = !native_scale_asked && !scene_asked && render_small_asked;
     // Render-small needs the presenter, which Route A normally switches on. A game with
     // [route_a] enabled=0 (Anno) still gets it here; [present] proxy=0 keeps it off.
+    // The smaller window also has the presenter when live Frame Generation will switch it on below (packages write
+    // [present] proxy=0 and [fg] live=1).
     if ((small_asked || scene_asked) && !route_a && na::j2::Configured() &&
-        GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1)
+        (GetPrivateProfileIntW(L"present", L"proxy", 1, g_ini) == 1 || (small_window_asked && GetPrivateProfileIntW(L"fg", L"live", 0, g_ini) == 1)))
         na::present::SetEnabled(true);
     const bool render_small = small_asked && na::j2::Configured() && na::present::Enabled();
     if (small_asked && !render_small)

@@ -324,6 +324,32 @@ bool game_told_fullscreen(IDXGISwapChain* sc)
 }
 bool small_screen() { return na::j2::RenderSmall() || na::native_present::gate::Active(); }
 double small_scale() { return na::j2::RenderSmall() ? static_cast<double>(na::present::RenderScale()) : na::native_present::gate::Scale(); }
+// Render-small: a smaller size is in effect when the size the game is told differs from the real screen.
+bool small_size_told()
+{
+    if (!na::j2::RenderSmall() || !na::present::Enabled()) return false;
+    const auto st = na::native_present::GetSizeState();
+    const auto adv = na::native_present::AdvertisedSize();
+    return st.enabled && adv.w && adv.h && !(adv.w == st.output.w && adv.h == st.output.h);
+}
+// A resize of the game's: the real chain keeps the window's size only for a size of ours (the one told now, or a level's
+// size from before, passed again on the way back). Any other size is the game's own choice, at DLAA as without
+// NeuralAlias: its buffers become what it asked for (a stand-in that sized its buffers apart from its window lost its
+// scene when every size was turned into the window's, 2026-12-20).
+void small_translate_resize(IDXGISwapChain* sc, UINT* w, UINT* h)
+{
+    if (!na::j2::RenderSmall() || !w || !h) return;
+    bool ours = (*w == 0 && *h == 0) || small_size_told();
+    if (!ours) {
+        const auto out = na::native_present::GetSizeState().output;
+        const auto close_px = [](UINT a, UINT b) { return (a > b ? a - b : b - a) <= 2; };
+        for (const double f : {0.667, 0.5}) {
+            const auto s = small_render_for(out, f);
+            if (out.w && close_px(*w, s.w) && close_px(*h, s.h)) ours = true;
+        }
+    }
+    if (ours) na::present::TranslateResize(sc, w, h);
+}
 // Gate test: the size the game's swap chain really holds now (what DXGI made of 0 = window size).
 void gate_note_buffers(IDXGISwapChain* sc, const char* how)
 {
@@ -4672,7 +4698,7 @@ na::native_present::ctl::Extent g_sw_buffers{};
 // while the real chain keeps the window's size. The same advertisement the presenter's buffers follow.
 bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsigned* w, unsigned* h)
 {
-    if (!na::j2::RenderSmall() || !na::present::Enabled() || !w || !h) return false;
+    if (!w || !h || !small_size_told()) return false; // at DLAA the game's buffer is what it asked for
     const na::native_present::Size adv = na::native_present::AdvertisedSize();
     if (!adv.w || !adv.h || adv.w > real_w || adv.h > real_h || (adv.w == real_w && adv.h == real_h)) return false;
     *w = adv.w;
@@ -5488,7 +5514,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
         if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // Render-small: the real chain follows the window; the game's own back buffer is rebuilt at the told size.
-        if (na::on12::NativeProxy(sc)) na::present::TranslateResize(sc, &w, &h);
+        if (na::on12::NativeProxy(sc)) small_translate_resize(sc, &w, &h);
         // DX11 proxy chain: D3D12 chain parameters; the shared back buffer is rebuilt on success.
         if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
             na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
@@ -5511,7 +5537,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         if (g_state.swapchain == sc) release_buffers_locked();
     }
     if(!na::present::BeforeResize(sc))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
-    na::present::TranslateResize(sc,&w,&h); // render-small: the real chain follows the window
+    small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     // DX11 bridge: D3D12 chain parameters; the game's buffer waits for the verdict. Our copies
     // still running refuse the resize with nothing changed; the presenter's transaction closes too.
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;}
@@ -5540,7 +5566,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
-        if (proxy) na::present::TranslateResize(sc, &w, &h); // render-small: as ResizeBuffers above
+        if (proxy) small_translate_resize(sc, &w, &h); // render-small: as ResizeBuffers above
         if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
             na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
             na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
@@ -5560,7 +5586,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         if (g_state.swapchain == sc) release_buffers_locked();
     }
     if(!na::present::BeforeResize(sc))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
-    na::present::TranslateResize(sc,&w,&h); // render-small: the real chain follows the window
+    small_translate_resize(sc, &w, &h); // render-small: the real chain follows the window for a size of ours
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;} // DX11 bridge; same contract as ResizeBuffers
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
     na::on12::AfterResize(sc,result);
