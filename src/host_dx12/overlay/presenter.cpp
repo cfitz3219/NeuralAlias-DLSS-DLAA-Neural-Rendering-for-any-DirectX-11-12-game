@@ -94,7 +94,7 @@ std::atomic<UpscaleFn> g_upscale{nullptr};
 // comparing Present-time DLAA with in-frame DLAA on the same game.
 std::atomic<bool> g_present_dlaa{false};
 std::atomic<void*> g_upscale_user{nullptr};
-std::atomic<uint64_t> g_upscaled{0}, g_upscale_failed{0};
+std::atomic<uint64_t> g_upscaled{0}, g_upscale_failed{0}, g_stretch_menu{0};
 std::atomic<uint32_t> g_scaled_w{0}, g_scaled_h{0}, g_native_w{0}, g_native_h{0};
 // Route B live Frame Generation (SetLiveFrameGeneration).
 std::atomic<bool> g_live{false};
@@ -2977,6 +2977,25 @@ HRESULT Present(const PresentArgs& a)
                                           transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         c->list_gen->ResourceBarrier(2, post);
     }
+    // Render-small without DLSS on this frame (the frames around a level switch, before DLSS has this frame's depth and
+    // motion): the menu still draws at full size on the full-size picture. The stretched (or copied) picture is
+    // submitted first, the menu draws on it on the game's queue, then this list goes on from the same allocator (its
+    // first part is in flight, not reset).
+    if (c->scaled && !upscaled && a.menu) {
+        auto* out = s.real_copy.Get();
+        const auto to_present = transition(out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT);
+        c->list_gen->ResourceBarrier(1, &to_present);
+        recorded = c->list_gen->Close();
+        if (FAILED(recorded)) return abandon_slot(recorded);
+        ID3D12CommandList* stretched[] = {c->list_gen.Get()};
+        a.queue->ExecuteCommandLists(1, stretched);
+        a.menu(a.sc, a.queue, out, a.user);
+        g_stretch_menu.fetch_add(1, std::memory_order_relaxed);
+        recorded = c->list_gen->Reset(s.alloc_gen.Get(), nullptr);
+        if (FAILED(recorded)) return abandon_slot(recorded);
+        const auto back = transition(out, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        c->list_gen->ResourceBarrier(1, &back);
+    }
     // Live x2 (T2): Frame Generation is given this frame's HUD-free picture as its back buffer.
     // Without one there is nothing safe to generate from: this frame shows the real picture only.
     ID3D12Resource* gen_color = s.real_copy.Get();
@@ -3382,7 +3401,7 @@ Stats GetStats()
     s.fg_avg_ms = g_fg_avg_ms.load();
     s.scaled_w = g_scaled_w.load(); s.scaled_h = g_scaled_h.load();
     s.native_w = g_native_w.load(); s.native_h = g_native_h.load();
-    s.upscaled = g_upscaled.load(); s.upscale_failed = g_upscale_failed.load();
+    s.upscaled = g_upscaled.load(); s.upscale_failed = g_upscale_failed.load(); s.menu_on_stretched = g_stretch_menu.load();
     {
         std::lock_guard<std::mutex> lock(g_reason_m);
         strncpy_s(s.reason, g_reason, _TRUNCATE);

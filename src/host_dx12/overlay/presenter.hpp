@@ -283,6 +283,7 @@ struct Stats {
     float fg_ms, fg_avg_ms;    // GPU time of the copy + generation work per real frame
     uint32_t scaled_w, scaled_h, native_w, native_h; // render-small: proxy and real sizes (0 = not scaled)
     uint64_t upscaled, upscale_failed;               // render-small: pictures upscaled / left with the old picture
+    uint64_t menu_on_stretched;                      // render-small: frames without DLSS whose menu was still drawn at full size
     char reason[112];
 };
 Stats GetStats();
