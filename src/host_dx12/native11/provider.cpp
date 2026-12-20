@@ -817,6 +817,11 @@ std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0},
 // check shown alone; hud = the picture without the interface; replay = Object Replay after the draw.
 std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
     g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
+// The hand-over (Fire) when a draw hook calls it (the screen-reader check, or the draw event at the scene's end): it is inside
+// draw_ours, event and screen_reader, and native11_handover_split counts the same time again. Shown alone so the parts
+// can be read without counting it twice (2026-12-19: a CPU breakdown added the two). t_draw_hook: inside a timed draw hook.
+std::atomic<uint64_t> g_tsc_part_handover{0};
+thread_local uint32_t t_draw_hook = 0;
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 // native11_cpu_frame_split (log only): on the game's Present thread, every frame: the time between its Presents and
 // the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
@@ -846,9 +851,12 @@ struct TscScope {
 };
 struct DrawTimer {
     uint64_t t0 = g_time_frame.load(std::memory_order_relaxed) ? __rdtsc() : 0, driver = 0;
+    DrawTimer() { if (t0) ++t_draw_hook; }
+    DrawTimer(const DrawTimer&) = delete;
     ~DrawTimer()
     {
         if (!t0) return;
+        --t_draw_hook;
         const uint64_t all = __rdtsc() - t0;
         g_tsc_draw_ours.fetch_add(all > driver ? all - driver : 0, std::memory_order_relaxed);
         g_tsc_draw_driver.fetch_add(driver, std::memory_order_relaxed);
@@ -1939,6 +1947,8 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
     diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
+    const uint64_t in_draw_t0 = t_draw_hook ? __rdtsc() : 0; // log only: the hand-over's share of the draw parts
+    struct InDraw { uint64_t t0; ~InDraw() { if (t0) g_tsc_part_handover.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); } } in_draw{in_draw_t0};
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
     if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
@@ -7571,11 +7581,11 @@ int FormatStatus(char* out, unsigned long n)
     const char* camera_work = g_eval_paused.load(std::memory_order_relaxed) ? "paused" :
         g_camera_suspended.load(std::memory_order_relaxed) ? "backoff" : use == CameraUse::Off ? "off" : "active";
     const int more = std::snprintf(out + head + tail, n - head - tail,
-                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f}"
+                                   " draw_parts_ms_per_frame{event=%.3f jitter=%.3f coarse=%.3f forward_with_driver=%.3f screen_reader=%.3f hud=%.3f replay=%.3f handover_inside_draw_hooks=%.3f}"
                                    " camera_use{mode=%s work=%s handed_without_looking=%llu handed_none_found=%llu} "
                                    "depth_direction{%s writes_less=%u writes_greater=%u equal=%u clears=%u clear=%.6g unproven_frames=%llu flips=%llu camera_disagrees=%llu}",
                                    cpu_ms(g_tsc_part_event), cpu_ms(g_tsc_part_jitter), cpu_ms(g_tsc_part_coarse), cpu_ms(g_tsc_part_forward),
-                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_replay),
+                                   cpu_ms(g_tsc_part_reader), cpu_ms(g_tsc_part_hud), cpu_ms(g_tsc_part_replay), cpu_ms(g_tsc_part_handover),
                                    use == CameraUse::Off ? "off" : use == CameraUse::Optional ? "optional" : "required", camera_work,
                                    static_cast<unsigned long long>(s.camera_off), static_cast<unsigned long long>(s.camera_absent),
                                    depth_proven == DepthCompare::NearIsLess ? "near_is_less" : depth_proven == DepthCompare::NearIsGreater ? "near_is_greater" : "unproven",
