@@ -102,6 +102,11 @@ void SetLevel(int index)
     if (index < 0 || index >= kLevelCount) return;
     na::settings::Settings& st = na::settings::Get();
     const uint32_t stored = kLevelList[index].stored;
+    if (st.level_window_test.load()) { // the level is the window size the game is told; no Fold
+        if (st.level_window_asked.exchange(stored) != stored)
+            na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevelList[index].name);
+        return;
+    }
     if (st.j2_fold_mode.load() == stored) return;
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).
@@ -464,7 +469,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.enabled = !na::j2::Paused();
     s.jitter_r2 = st.j2_jitter_r2.load() != 0;
     const bool native11 = na::on12::NativeRoute();
-    const uint32_t stored = st.j2_fold_mode.load();
+    const uint32_t stored = st.level_window_test.load() ? st.level_window_asked.load() : st.j2_fold_mode.load();
     const WorldNow world = ReadWorld(native11, stored);
     s.level = IndexOfStored(stored);
     s.levels.clear();

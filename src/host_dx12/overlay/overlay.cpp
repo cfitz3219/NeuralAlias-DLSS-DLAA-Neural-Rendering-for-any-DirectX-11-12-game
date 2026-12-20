@@ -4892,6 +4892,7 @@ struct ReflexFrame {
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     na::native_present::gate::NotePresent();
+    na::native_present::gate::NoteLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed)); // level window test only
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
@@ -4957,6 +4958,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
                                          const DXGI_PRESENT_PARAMETERS* pp)
 {
     na::native_present::gate::NotePresent();
+    na::native_present::gate::NoteLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed)); // level window test only
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);

@@ -40,4 +40,12 @@ void NoteBuffers(uint32_t w, uint32_t h, const char* how);
 void NotePresent();
 // One status line ("fullscreen_gate ...").
 void FormatStatus(char* out, uint32_t capacity);
+// Level window test ([present] level_window_test=1, test packages only). The same start as the gate test (the
+// game is told 0.667 of the screen from its first moment, so its window is attached), then, once it draws,
+// the level picked in the menu sets the size it is told: DLAA the full screen, Quality 0.667, Performance 0.5,
+// each changed live by the display-change message (the route the gate test saw followed both ways). The
+// caller keeps the Fold off while this runs. Each change: one "fullscreen_gate level_window ..." line.
+bool StartLevels(const wchar_t* result_path);
+// The level the menu asks for now (0 DLAA, 1 Quality, 2 Performance, 3 Balanced read as Quality); cheap.
+void NoteLevel(uint32_t level);
 } // namespace na::native_present::gate

@@ -962,7 +962,8 @@ void DrawLiveDlaa()
         constexpr uint32_t storage[]{0, 1, 2}; // the setting's values in the list's order
         na::settings::Settings& fs = na::settings::Get();
         const bool native = na::on12::NativeRoute();
-        const uint32_t saved = fs.j2_fold_mode.load();
+        const bool window_test = fs.level_window_test.load() != 0; // the level is the window size the game is told
+        const uint32_t saved = window_test ? fs.level_window_asked.load() : fs.j2_fold_mode.load();
         const int level = saved == 2 ? 2 : int((std::min)(saved, 1u)); // an earlier build's Balanced (3) reads as Quality
         using WorldState = na::native11::WorldRouteStatus::State;
         const na::native11::WorldRouteStatus world = native ? na::native11::WorldRoute() : na::native11::WorldRouteStatus{};
@@ -990,7 +991,11 @@ void DrawLiveDlaa()
         ImGui::SetNextItemWidth(S(150));
         if (ImGui::BeginCombo("##j2fold", kLevels[level])) {
             for (int i = 0; i < 3; ++i) {
-                if (ImGui::Selectable(kLevels[i], i == level) && i != level) {
+                const bool picked = ImGui::Selectable(kLevels[i], i == level) && i != level;
+                if (picked && window_test) {
+                    fs.level_window_asked.store(storage[i]);
+                    na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
+                } else if (picked) {
                     fs.j2_fold_mode.store(storage[i]);
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.
                     if (fs.j2_texture_detail_x100.load() <= 0) {

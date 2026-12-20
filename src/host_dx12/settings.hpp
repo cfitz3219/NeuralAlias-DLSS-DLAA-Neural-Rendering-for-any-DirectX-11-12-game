@@ -131,6 +131,12 @@ struct Settings {
     // The level that is on screen now (same values as j2_fold_mode: 0 DLAA, 1 Quality, 2 Performance,
     // 3 Balanced), written by the route that delivers it. Not saved. The LOD bias follows it.
     std::atomic<uint32_t> j2_level_shown{0};
+    // Level window test ([present] level_window_test=1, test packages only; native_present/fullscreen_gate.hpp):
+    // the level picked in the menu sets the screen size the game is told (DLAA the full screen, Quality 0.667,
+    // Performance 0.5) and the game redraws at that size. j2_fold_mode stays 0, so no block shading is added
+    // and a level measures the smaller window alone. level_window_asked holds the menu's pick. Not saved.
+    std::atomic<uint32_t> level_window_test{0};
+    std::atomic<uint32_t> level_window_asked{0};
     // Anisotropic filtering on the game's world textures, no menu control:
     // hidden [j2] anisotropic_filter = -1 automatic (default), 0 off (the game's own), 16 forced.
     // Re-read live when either ini changes (PollHiddenSettings). Rule: core/anisotropic_auto.hpp.

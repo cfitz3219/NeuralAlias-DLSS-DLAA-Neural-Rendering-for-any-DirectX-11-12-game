@@ -185,7 +185,10 @@ DWORD WINAPI InitThread(LPVOID)
     // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
     // size live? Its own results file beside the status log. Not with render-small (that has its own screen). First, like the read hook:
     // most games measure the screen once, at start-up.
-    if (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1) {
+    // Level window test ([present] level_window_test=1, test packages only): the same start, then the menu's level
+    // sets the size the game is told (DLAA full, Quality 0.667, Performance 0.5) with the Fold kept off.
+    const bool level_window_test = !render_small_asked && GetPrivateProfileIntW(L"present", L"level_window_test", 0, g_ini) == 1;
+    if (level_window_test || (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1)) {
         wchar_t gate_path[MAX_PATH] = {}, custom[MAX_PATH] = {}, num[32] = {};
         lstrcpynW(gate_path, g_ini, MAX_PATH);
         if (GetPrivateProfileStringW(L"host", L"status_log", L"", custom, MAX_PATH, g_ini) > 0) lstrcpynW(gate_path, custom, MAX_PATH);
@@ -198,6 +201,12 @@ DWORD WINAPI InitThread(LPVOID)
         const double gate_scale = _wtof(num);
         GetPrivateProfileStringW(L"present", L"gate_scale_live", L"0.5", num, 32, g_ini);
         const double gate_live = _wtof(num);
+        if (level_window_test) {
+            const bool on = na::native_present::gate::StartLevels(gate_path[0] ? gate_path : nullptr);
+            na::settings::Get().level_window_test.store(on ? 1u : 0u);
+            boot_log(on ? "level window test: on (the menu's level sets the window size the game is told: DLAA full screen, Quality 0.667, Performance 0.5; no block shading)"
+                        : "level window test: FAILED to start");
+        } else
         boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
                      ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
                      : "fullscreen gate test: FAILED to start");
