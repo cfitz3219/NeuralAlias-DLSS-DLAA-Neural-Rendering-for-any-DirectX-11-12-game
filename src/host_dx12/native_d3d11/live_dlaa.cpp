@@ -224,6 +224,44 @@ void fold_rate(Session& s, na::fold::Mode m, uint64_t frame)
     na::eventlog::Emit("fold11", "block shading asked: rate=%u (0 none, 4 = 2x1, 5 = 2x2) from frame %llu", rate, static_cast<unsigned long long>(frame));
 }
 
+// Identity trace (log only): one line per hand-over with every value that decides what the frame shows and
+// what the next frame is asked for, so two builds can be compared frame by frame. Off unless the environment
+// variable NA_HANDOVER_TRACE names a file; floats are written exactly (hex).
+struct Trace {
+    bool filled = false, measured = false, reset = false, evaluated = false, flow_pair = false, replay = false;
+    uint32_t restart_why = 0, render_w = 0, render_h = 0, out_w = 0, out_h = 0, preset = 0, fold_shown = 0, fold_next = 0,
+             since_restart = 0, sharpened = 0, slot = 0, fold_rate = 0, amount = 0;
+    float jitter_x = 0, jitter_y = 0, next_x = 0, next_y = 0;
+    uint64_t view = 0, next_frame = 0, last_frame = 0;
+};
+Trace g_trace;
+FILE* TraceFile()
+{
+    static FILE* f = [] {
+        FILE* out = nullptr;
+        char path[MAX_PATH] = "";
+        if (GetEnvironmentVariableA("NA_HANDOVER_TRACE", path, MAX_PATH) && path[0]) fopen_s(&out, path, "w");
+        return out;
+    }();
+    return f;
+}
+void TraceWrite(uint64_t frame, bool ok, const char* why)
+{
+    FILE* f = TraceFile();
+    const Trace t = g_trace;
+    g_trace = Trace{};
+    if (!f) return;
+    if (!t.filled) { std::fprintf(f, "frame=%llu ok=%d why=\"%s\"\n", (unsigned long long)frame, ok ? 1 : 0, why ? why : ""); return; }
+    std::fprintf(f, "frame=%llu ok=%d why=\"%s\" slot=%u measured=%d reset=%d restart=%u evaluated=%d jitter=%a,%a size=%ux%u->%ux%u preset=%u "
+                 "view=%llx fold_shown=%u fold_next=%u fold_rate=%u since_restart=%u flow_pair=%d replay=%d sharpened=%u last_frame=%llu "
+                 "next{frame=%llu amount=%u x=%a y=%a}\n",
+                 (unsigned long long)frame, ok ? 1 : 0, why ? why : "", t.slot, t.measured, t.reset, t.restart_why, t.evaluated, t.jitter_x, t.jitter_y,
+                 t.render_w, t.render_h, t.out_w, t.out_h, t.preset, (unsigned long long)t.view, t.fold_shown, t.fold_next, t.fold_rate,
+                 t.since_restart, t.flow_pair, t.replay, t.sharpened, (unsigned long long)t.last_frame, (unsigned long long)t.next_frame,
+                 t.amount, t.next_x, t.next_y);
+    std::fflush(f);
+}
+
 bool Skip(const char* why)
 {
     reason.store(why, std::memory_order_relaxed);
@@ -574,6 +612,18 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
     QueryPerformanceCounter(&t0);
     const bool result = EvaluateFrameTimed(context, frame);
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&hz);
+    if (TraceFile()) {
+        if (g_first_setup.load(std::memory_order_acquire) != 1) {
+            std::lock_guard<std::mutex> lk(mutex);
+            const auto& s = State();
+            g_trace.next_frame = s.requested_jitter_frame; g_trace.amount = s.requested_jitter_amount;
+            g_trace.next_x = s.requested_jitter_x; g_trace.next_y = s.requested_jitter_y;
+            g_trace.fold_next = static_cast<uint32_t>(s.fold_next); g_trace.since_restart = s.since_restart;
+            g_trace.last_frame = s.last_frame;
+            g_trace.fold_rate = g_fold_rate.load(std::memory_order_relaxed);
+        }
+        TraceWrite(frame.frame, result, result ? nullptr : reason.load(std::memory_order_relaxed));
+    }
     const uint64_t ms = static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000 / hz.QuadPart);
     uint64_t longest = g_longest_call_ms.load(std::memory_order_relaxed);
     while (ms > longest && !g_longest_call_ms.compare_exchange_weak(longest, ms, std::memory_order_relaxed)) {}
@@ -2125,6 +2175,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                 s.requested_jitter_y * (float(out_h) / ci.height), na::fold::RasterBorder(spacing));
     };
     s.since_restart = reset_history ? 0u : s.since_restart + 1u;
+    g_trace.filled = true; g_trace.slot = index; g_trace.measured = measured; g_trace.reset = eval.reset;
+    g_trace.restart_why = static_cast<uint32_t>(restart_why); g_trace.evaluated = evaluated;
+    g_trace.jitter_x = eval.jitter_x; g_trace.jitter_y = eval.jitter_y;
+    g_trace.render_w = eval.render_w; g_trace.render_h = eval.render_h; g_trace.out_w = eval.out_w; g_trace.out_h = eval.out_h;
+    g_trace.preset = eval.preset; g_trace.view = eval.view_id; g_trace.fold_shown = static_cast<uint32_t>(fold_shown);
+    g_trace.flow_pair = flow.pair; g_trace.replay = replay_motion_selected; g_trace.sharpened = sharpened;
     // Measured: the next frame's sample is asked for here, not at delivery, so one failed DLSS step
     // does not take a sample out of the sequence. Bounded: see kJitterGraceFrames.
     if (measured && frame.raster.qualified && j2::Jitter() && s.last_frame && frame.frame > s.last_frame &&
