@@ -2,6 +2,7 @@
 #include "host_dx12/nr/sl_consumer.hpp"
 #include "host_dx12/gpu/services.hpp"
 #include "host_dx12/diag/dred.hpp"
+#include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/dlss/dlss_backend.hpp"
@@ -771,6 +772,8 @@ void OnEvaluate(ID3D12GraphicsCommandList* list, const EvalInputs& in)
     pending->list = list;
     pending->recording_order = ++g.recording_order;
     pending->in = in;
+    pending->in.whole_grid = !dbx && !dby && !mbx && !mby && dd.Width == rw && dd.Height == rh &&
+                             md.Width == rw && md.Height == rh;
     pending->in.depth = pending->in.motion = nullptr; // no borrowed resource pointers outlive the call
     g.inputs_seen.fetch_add(1, std::memory_order_relaxed);
 }
@@ -898,9 +901,11 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
     PendingInputs* completed_input = nullptr;
     const bool owned = game_frame.source != FrameSource::External;
     const D3D12_RESOURCE_DESC bb = backbuffer->GetDesc();
+    bool rejected_size = false;
     for (auto& p : g.pending) {
-        if (!game_frame.Matches(p.in.frame) ||
-            (owned && (p.in.out_w != bb.Width || p.in.out_h != bb.Height))) continue;
+        const auto match = MatchScene(game_frame, p.in, static_cast<uint32_t>(bb.Width), bb.Height);
+        if (match == SceneMatch::WrongPicture) continue;
+        if (match == SceneMatch::WrongSize) { rejected_size = true; continue; }
         if (!p.list && p.serial > g.last_consumed_input && p.fence &&
             (p.queue.Get() == queue || p.fence->GetCompletedValue() >= p.submitted) &&
             (!completed_input || p.serial > completed_input->serial)) completed_input = &p;
@@ -909,7 +914,8 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         g.skipped.fetch_add(1, std::memory_order_relaxed);
         if (GetTickCount64() - g.last_evaluate_tick >= 500) g.active.store(0);
         if (owned) g.reset_pending = true;
-        if (!g.active.load()) set_reason(owned ? "Neural Rendering is waiting for this picture's depth and motion."
+        if (!g.active.load()) set_reason(rejected_size ? "Neural Rendering needs a full scene matching the screen proportions." :
+                                              owned ? "Neural Rendering is waiting for this picture's depth and motion."
                                               : "Neural Rendering is waiting for completed game inputs.");
         return;
     }
@@ -919,7 +925,23 @@ void OnPresent(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, DXGI_COLOR
         return;
     }
     g.ready = completed_input;
-    g.last_in = g.ready->in;
+    const auto& current = g.ready->in;
+    if (owned && (g.last_in.out_w != current.out_w || g.last_in.out_h != current.out_h ||
+                  g.in_w != current.render_w || g.in_h != current.render_h ||
+                  g.width != bb.Width || g.height != bb.Height)) {
+        g.reset_pending = true;
+        if (current.out_w != bb.Width || current.out_h != bb.Height) {
+            static uint64_t last_report = 0;
+            const auto now = GetTickCount64();
+            if (!last_report || now - last_report >= 5000) {
+                last_report = now;
+                na::eventlog::Emit("nr_inputs", "scaled scene accepted api=%u frame=%llu grid=%ux%u scene=%ux%u display=%ux%u",
+                    static_cast<unsigned>(game_frame.source), static_cast<unsigned long long>(game_frame.ordinal),
+                    current.render_w, current.render_h, current.out_w, current.out_h, static_cast<unsigned>(bb.Width), bb.Height);
+            }
+        }
+    }
+    g.last_in = current;
     g.depth_copy = g.ready->depth; g.motion_copy = g.ready->motion;
     g.in_w = g.ready->valid_w; g.in_h = g.ready->valid_h;
     g.motion_format = g.ready->motion->GetDesc().Format;

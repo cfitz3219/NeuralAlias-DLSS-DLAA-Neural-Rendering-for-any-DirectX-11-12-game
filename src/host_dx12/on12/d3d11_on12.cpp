@@ -1,4 +1,5 @@
 #include "host_dx12/on12/d3d11_on12.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/host_boot/host_boot.hpp"
 #include "host_dx12/capture/referee_gpu.hpp"
@@ -1779,6 +1780,42 @@ void RewriteDesc1(IDXGISwapChain* chain, DXGI_SWAP_CHAIN_DESC1* d)
     if (c->latency_ours) d->Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
 }
 
+namespace {
+std::atomic<uint64_t> early_waits{0}, late_waits{0}, wait_timeouts{0}, wait_errors{0}, early_us{0}, late_us{0};
+void record_proxy_wait(bool early, DWORD result, uint64_t elapsed)
+{
+    ++(early ? early_waits : late_waits);
+    (early ? early_us : late_us).fetch_add(elapsed);
+    if (result == WAIT_TIMEOUT) ++wait_timeouts;
+    else if (result != WAIT_OBJECT_0) ++wait_errors;
+}
+}
+ProxyWaitStats GetProxyWaitStats()
+{
+    return {early_waits.load(), late_waits.load(), wait_timeouts.load(), wait_errors.load(), early_us.load(), late_us.load()};
+}
+void ConsumeDeferredLatency(IDXGISwapChain* chain)
+{
+    HANDLE owned = nullptr;
+    const auto start = now_us();
+    DWORD result = WAIT_FAILED;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_tm);
+        TChain* c = tfind(chain);
+        if (!c || c->resizing || !c->latency_ours || !c->waitable) return;
+        ++c->latency_waits;
+        result = WaitForSingleObject(c->waitable, 0);
+        // Never hold the bridge lock while waiting on the display worker.
+        if (result == WAIT_TIMEOUT && !DuplicateHandle(GetCurrentProcess(), c->waitable,
+            GetCurrentProcess(), &owned, SYNCHRONIZE, FALSE, 0)) result = WAIT_FAILED;
+    }
+    if (owned) {
+        result = WaitForSingleObject(owned, 32);
+        CloseHandle(owned);
+    }
+    record_proxy_wait(true, result, now_us() - start);
+}
+
 void BeforePresent(IDXGISwapChain* chain, unsigned flags)
 {
     if (!g_tchain_count.load(std::memory_order_relaxed) || (flags & DXGI_PRESENT_TEST)) return;
@@ -1815,8 +1852,12 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
                 ComPtr<IDXGISwapChain2> sc2;
                 if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&sc2))) && SUCCEEDED(sc2->SetMaximumFrameLatency(want))) c->latency_applied = want;
             }
-            WaitForSingleObjectEx(c->waitable, 1000, TRUE);
-            ++c->latency_waits;
+            if (!(flags & DXGI_PRESENT_DO_NOT_WAIT) && !na::latency::DeferProxyWait(chain)) {
+                const auto start = now_us();
+                const auto result = WaitForSingleObject(c->waitable, 1000);
+                record_proxy_wait(false, result, now_us() - start);
+                ++c->latency_waits;
+            }
         }
         const uint64_t t0 = now_us();
         uint64_t drawn = 0;
@@ -1852,7 +1893,12 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
         c->queue->ExecuteCommandLists(1, lists);
         if (CopyObserver observe = g_copy_observer.load()) observe(c->queue.Get(), target.Get(), g_copy_observer_user.load());
         hr = c->queue->Signal(c->fence.Get(), c->fence_value + 1);
-        if (SUCCEEDED(hr)) { s->value = ++c->fence_value; s->timed = c->queries != nullptr; g_tcopies.fetch_add(1, std::memory_order_relaxed); }
+        if (SUCCEEDED(hr)) {
+            s->value = ++c->fence_value;
+            na::latency::PacerCopy(c->fence.Get(), s->value);
+            s->timed = c->queries != nullptr;
+            g_tcopies.fetch_add(1, std::memory_order_relaxed);
+        }
         else { s->value = UINT64_MAX; g_tcopy_failures.fetch_add(1); g_tlast_hr.store(hr); }
         uint64_t copied = 0;
         if (FAILED(hr = c->fences->SignalEffects(&copied)) || FAILED(hr = c->fences->WaitNative(copied))) {
@@ -2033,12 +2079,14 @@ bool NativeProxy(IDXGISwapChain* chain)
     return c && c->native;
 }
 
-ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain)
+ID3D12Device* NativeProxyPresentationDevice(IDXGISwapChain* chain, ID3D11Device** renderer)
 {
+    if (renderer) *renderer = nullptr;
     if (!g_tchain_count.load(std::memory_order_relaxed)) return nullptr;
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     const TChain* c = tfind(chain);
     if (!c || !c->native || !c->d12) return nullptr;
+    if (renderer && c->d11) c->d11.CopyTo(renderer);
     c->d12->AddRef();
     return c->d12.Get();
 }

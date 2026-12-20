@@ -23,6 +23,7 @@
 //   * any missing evidence skips the frame with a reason; the game's frame is never changed then.
 //   * native sampler policy is handled by samplers.cpp, sharing the own-work exclusion.
 #include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/native11/samplers.hpp"
 #include "host_dx12/native11/textures.hpp"
 
@@ -30,6 +31,7 @@
 #include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/adapters/wwii/scene_camera.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/diag/handover_split.hpp"
 #include "host_dx12/diag/vram_ledger.hpp"
 #include "host_dx12/j2/see_through.hpp"
 #include "host_dx12/overlay/screen_sync.hpp"
@@ -52,6 +54,7 @@
 #include "host_dx12/native11/split_camera.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
+#include "host_dx12/native11/gpu_frame_split.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -538,7 +541,7 @@ TrialReader g_trial_reader = nullptr;
 std::atomic<ParitySignal> g_parity_signal{nullptr}; // referee/parity-role-swap
 
 std::mutex g_mu; // model, lists, camera bytes, references, stats
-FrameModel g_model;
+FrameModel g_model = [] { FrameModel m; m.SetRememberRecords(true); return m; }();
 ScreenCheck g_screen;
 ScreenCheck g_post_screen;
 LitScene g_lit;
@@ -644,6 +647,22 @@ uint32_t g_rotation_misses = 0;   // found while keeping everything, then no byt
 bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 bool g_prev_found_collecting = false;
 std::unordered_map<Id, CameraUploads> g_cb_latest;
+// native11/quick-draw-records: where the last scene draw's upload records are, per binding slot. Both maps keep their
+// elements in place while others are added, so a pointer holds until something is taken out: every such place calls
+// ForgetUploadPlaces. `absent`: the buffer had no kept upload when `added` uploads had ever been first kept.
+struct UploadPlace {
+    Id cb = 0;
+    uint32_t first = 0, count = 0;
+    const CameraUploads* latest = nullptr;
+    CameraUpload* kept = nullptr;
+    bool absent = false;
+    uint64_t added = 0;
+};
+UploadPlace g_upload_place[kCbBindSlots];
+uint64_t g_uploads_added = 0;
+std::atomic<bool> g_quick_records{true};
+uint64_t g_places_reused = 0, g_places_found = 0;
+void ForgetUploadPlaces() { for (auto& p : g_upload_place) p = {}; }
 std::unordered_map<Id, uint64_t> g_cb_incarnation; // candidate camera buffers: lifetime id, tagged at upload (live object)
 
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
@@ -799,6 +818,19 @@ std::atomic<uint64_t> g_tsc_camera{0}, g_tsc_draw_ours{0}, g_tsc_draw_driver{0},
 std::atomic<uint64_t> g_tsc_part_event{0}, g_tsc_part_jitter{0}, g_tsc_part_coarse{0}, g_tsc_part_forward{0},
     g_tsc_part_reader{0}, g_tsc_part_hud{0}, g_tsc_part_replay{0};
 std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
+// native11_cpu_frame_split (log only): on the game's Present thread, every frame: the time between its Presents and
+// the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
+// timed on one frame in eight.
+std::atomic<uint64_t> g_cpu_present_tsc{0}, g_cpu_frame_tsc{0}, g_cpu_frames{0}, g_cpu_last_present{0};
+struct PresentTimer {
+    uint64_t t0 = __rdtsc();
+    PresentTimer()
+    {
+        const uint64_t last = g_cpu_last_present.exchange(t0, std::memory_order_relaxed);
+        if (last && t0 > last) { g_cpu_frame_tsc.fetch_add(t0 - last, std::memory_order_relaxed); g_cpu_frames.fetch_add(1, std::memory_order_relaxed); }
+    }
+    ~PresentTimer() { g_cpu_present_tsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
+};
 struct TscScope {
     uint64_t t0;
     std::atomic<uint64_t>& acc;
@@ -1302,12 +1334,16 @@ CaptureWindows CameraWindows(Id id)
     return {};
 }
 
+const CameraUpload* UploadFrom(const CameraUploads& uploads, uint32_t version, uint32_t first, uint32_t count);
 const CameraUpload* UploadForDraw(Id id, uint32_t first, uint32_t count)
 {
     const auto found = g_cb_latest.find(id);
     if (found == g_cb_latest.end()) return nullptr;
-    const auto& uploads = found->second;
-    const uint32_t version = g_model.CbVersion(id);
+    return UploadFrom(found->second, g_model.CbVersion(id), first, count);
+}
+
+const CameraUpload* UploadFrom(const CameraUploads& uploads, uint32_t version, uint32_t first, uint32_t count)
+{
     if (uploads.primary.version != version) return nullptr;
     if (!uploads.primary.windowed) return &uploads.primary;
     size_t start = 0, length = 0;
@@ -1764,11 +1800,137 @@ void ReadWorldProbe(ID3D11DeviceContext* c, WorldProbe& probe)
         referee::Name(g_route.check.Inputs()), g_route.check.LastFraction(), g_route.check.LastMotion(), g_route.check.Looks());
 }
 
+// ---- Where one whole frame's graphics time goes (native11/gpu_frame_split.hpp; log only) ----------------
+struct FrameSplit {
+    gpu_split::Split split;
+    std::atomic<bool> on{true};
+    bool handed = false;               // this frame's scene has been handed over
+    uint64_t next_tick = 0, frame = 0; // Present only, under g_mu
+    uint32_t level = 0, seen_level = ~0u, runs = 0, width = 0, height = 0;
+    ID3D11Device* device = nullptr;    // identity only: queries belong to it
+} g_split;
+constexpr uint32_t kSplitRuns = 120;       // frames timed in one run of the game
+constexpr uint64_t kSplitFirstMs = 8000;   // after the scene is first known, and after the level changes
+constexpr uint64_t kSplitApartMs = 10000;
+// native11_cpu_frame_split: one line every 10 s, from the totals since the line before.
+struct CpuSplitMark { uint64_t tick = 0, present = 0, frame = 0, frames = 0, driver = 0, ours = 0, camera = 0, timed = 0; } g_cpu_mark;
+
+gpu_split::Part SplitPartOf(const Ctx* x)
+{
+    using gpu_split::Part;
+    if (g_split.handed) return Part::AfterDraws;
+    const Id depth = g_sel_depth.load(std::memory_order_relaxed), second = g_sel_depth2.load(std::memory_order_relaxed);
+    const bool scene_depth = x->depth && (x->depth == depth || (second && x->depth == second));
+    if (!x->rt0) return scene_depth ? Part::SceneDepth : Part::Shadow;
+    if (x->depth && !scene_depth) return Part::Shadow;
+    if (x->coarse_rate || (!g_coarse.load(std::memory_order_relaxed) && x->vpj_want)) return Part::Scene;
+    if (!x->depth_test && x->draw_vertices && x->draw_vertices <= kFullScreenPassVertices) return Part::Screen;
+    if (x->rt_count > 1) return Part::SeveralTargets;
+    if (x->rt0 != g_sel_color.load(std::memory_order_relaxed)) return Part::OtherTarget;
+    return x->depth_test ? Part::OtherScene : Part::NoDepthTest;
+}
+void SplitMark(ID3D11DeviceContext* c, gpu_split::Part part)
+{
+    Inside in;
+    g_split.split.Mark(c, part);
+}
+void SplitCompute(ID3D11DeviceContext* c)
+{
+    if (!g_split.split.Active() || t_inside) return;
+    if (const Ctx* x = Get(c); x && !x->deferred) SplitMark(c, g_split.handed ? gpu_split::Part::AfterCompute : gpu_split::Part::Compute);
+}
+// At the game's Present, before anything of ours: the timed frame ends, or an earlier one is read.
+void SplitPresent(ID3D11Device* device)
+{
+    auto& s = g_split;
+    if (s.device != device) { s.split.Forget(); s.device = device; }
+    if (s.split.Idle()) return;
+    Inside in;
+    ComPtr<ID3D11DeviceContext> c;
+    device->GetImmediateContext(&c);
+    if (s.split.Active()) { s.split.End(c.Get()); return; }
+    gpu_split::Split::Result r;
+    if (!s.split.Poll(c.Get(), r)) return;
+    if (r.failed) {
+        na::eventlog::Emit("native11_gpu_frame_split", "frame=%llu not measured why=\"%s\"", static_cast<unsigned long long>(s.frame), r.failed);
+        return;
+    }
+    na::eventlog::Emit("native11_gpu_frame_split",
+        "frame=%llu block_rate=%u scene=%ux%u whole_ms=%.3f frame_apart_ms=%.3f marks=%u %s "
+        "why=\"the parts add up to the card's whole frame; scene_in_blocks is what the level makes cheaper (at DLAA: what it would), "
+        "other_target, no_depth_test, several_targets and other_scene are scene work still shaded per pixel, by reason; many corners and few pixels "
+        "means geometry, which no level changes; a part also holds the copies, clears and idle moments that follow it\"",
+        static_cast<unsigned long long>(s.frame), s.level, s.width, s.height, r.whole_ms, r.apart_ms, r.marks, gpu_split::Describe(r).c_str());
+    const auto m = [](uint64_t v) { return double(v) / 1e6; };
+    na::eventlog::Emit("native11_pipeline_stats",
+        "frame=%llu block_rate=%u scene=%ux%u whole{ia_vertices_m=%.3f ia_primitives_m=%.3f vs_m=%.3f ps_m=%.3f clip_in_m=%.3f clip_out_m=%.3f cs_m=%.3f} "
+        "scene_in_blocks{ia_vertices_m=%.3f ia_primitives_m=%.3f vs_m=%.3f ps_m=%.3f clip_in_m=%.3f clip_out_m=%.3f} "
+        "why=\"the card's own counters (D3D11 pipeline statistics) over the same timed frame as native11_gpu_frame_split; vs below ia_vertices "
+        "means vertices reused from the card's cache; clip_out well below clip_in means most triangles are thrown away before any pixel\"",
+        static_cast<unsigned long long>(s.frame), s.level, s.width, s.height, m(r.counters.ia_vertices), m(r.counters.ia_primitives), m(r.counters.vs),
+        m(r.counters.ps), m(r.counters.c_invocations), m(r.counters.c_primitives), m(r.counters.cs), m(r.scene.ia_vertices), m(r.scene.ia_primitives),
+        m(r.scene.vs), m(r.scene.ps), m(r.scene.c_invocations), m(r.scene.c_primitives));
+}
+// Every 10 s: where the game's Present thread spends a frame, from the totals since the last line.
+void CpuSplitLine()
+{
+    auto& k = g_cpu_mark;
+    const uint64_t now = GetTickCount64();
+    if (!k.tick) { k.tick = now; return; }
+    if (now - k.tick < kSplitApartMs) return;
+    const double tsc_ms = TscPerMs();
+    const uint64_t present = g_cpu_present_tsc.load(), frame = g_cpu_frame_tsc.load(), frames = g_cpu_frames.load();
+    const uint64_t driver = g_tsc_draw_driver.load(), ours = g_tsc_draw_ours.load(), camera = g_tsc_camera.load(), timed = g_timed_frames.load();
+    if (tsc_ms > 0 && frames > k.frames && timed > k.timed) {
+        const double n = double(frames - k.frames), nt = double(timed - k.timed);
+        const double frame_ms = double(frame - k.frame) / tsc_ms / n, present_ms = double(present - k.present) / tsc_ms / n;
+        const double driver_ms = double(driver - k.driver) / tsc_ms / nt, ours_ms = double(ours - k.ours) / tsc_ms / nt;
+        const double camera_ms = double(camera - k.camera) / tsc_ms / nt;
+        const double rest = frame_ms - present_ms - driver_ms - ours_ms - camera_ms;
+        na::eventlog::Emit("native11_cpu_frame_split",
+            "block_rate=%u scene=%ux%u frames=%llu frame_ms=%.3f fps=%.1f in_present_ms=%.3f draw_calls_driver_ms=%.3f our_draw_hooks_ms=%.3f "
+            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f timed_frames=%llu "
+            "why=\"the game's Present thread per frame, averaged over the last 10 s: frame_ms and in_present_ms (blocked inside the real Present) "
+            "from every frame; draw_calls_driver_ms (inside the game's draw calls), our_draw_hooks_ms and our_camera_ms from one frame in eight; "
+            "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them\"",
+            g_coarse.load(std::memory_order_relaxed), g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
+            static_cast<unsigned long long>(frames - k.frames), frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0, present_ms, driver_ms, ours_ms,
+            camera_ms, rest, static_cast<unsigned long long>(timed - k.timed));
+    }
+    k = {now, present, frame, frames, driver, ours, camera, timed};
+}
+// At the end of the same Present: maybe time the next frame.
+void SplitFrame(ID3D11Device* device, bool scene_known)
+{
+    auto& s = g_split;
+    s.handed = false;
+    if (s.on.load(std::memory_order_relaxed) && scene_known) CpuSplitLine();
+    if (!s.on.load(std::memory_order_relaxed) || !scene_known || s.runs >= kSplitRuns || !s.split.Idle()) return;
+    const uint64_t now = GetTickCount64();
+    const uint32_t level = g_coarse.load(std::memory_order_relaxed);
+    if (level != s.seen_level) { s.seen_level = level; s.next_tick = now + kSplitFirstMs; return; }
+    if (now < s.next_tick) return;
+    s.next_tick = now + kSplitApartMs;
+    ++s.runs;
+    s.frame = g_frame;
+    s.level = level;
+    s.width = g_sel_depth_w.load(std::memory_order_relaxed);
+    s.height = g_sel_depth_h.load(std::memory_order_relaxed);
+    Inside in;
+    ComPtr<ID3D11DeviceContext> c;
+    device->GetImmediateContext(&c);
+    if (!s.split.Begin(device, c.Get()))
+        na::eventlog::Emit("native11_gpu_frame_split", "frame=%llu not measured why=\"the graphics card gave no timestamp queries\"", static_cast<unsigned long long>(s.frame));
+}
+
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
+    diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
     ++g_stats.fired;
     SetSceneHanded(true); // whatever the outcome below, the game's scene draws for this frame are over
+    if (g_split.split.Active() && immediate) SplitMark(immediate, gpu_split::Part::Ours);
+    g_split.handed = true;
     if (!g_cb) return SetReason("No consumer is attached.");
     if (g_model.Current().screen_region && !verified_reader)
         return SetReason("Waiting for the active scene rectangle to reach the screen.");
@@ -2204,13 +2366,17 @@ void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boun
     }
     const SceneCallback cb = g_cb;
     void* user = g_cb_user;
+    split.draws = f.scene_draws;
     lk.unlock();
+    diag::handover::Lap(diag::handover::Provider);
     bool ok = false;
     {
         Inside in; // the consumer's D3D11 calls on the game's context are not observed
         ok = cb(user, immediate, f);
     }
+    diag::handover::Lap(diag::handover::Rest);
     lk.lock();
+    split.delivered = ok;
     if (!ok && f.world_level && world) {
         // Restore already placed the spatial result. A rejecting evaluator cannot repeatedly
         // reduce the next frame; the ordinary renderer and the other resolution routes resume.
@@ -2247,7 +2413,25 @@ void SaveCameraUpload(Id resource, uint32_t version, CameraUploads uploads)
 {
     uploads.primary.version = version;
     for (auto& upload : uploads.additional) upload.version = version;
-    g_cb_latest[resource] = std::move(uploads);
+    const auto [it, first_kept] = g_cb_latest.insert_or_assign(resource, std::move(uploads));
+    g_uploads_added += first_kept;
+}
+// WHY log, once per frame under g_mu: how often a scene draw's records were where the draw before it had left them.
+void SayDrawRecords()
+{
+    static uint32_t frames = 0, windows = 0;
+    if (++frames < 600) return;
+    frames = 0;
+    const auto [reused, found] = g_model.TakeRecordCounts();
+    const bool on = g_quick_records.load(std::memory_order_relaxed);
+    if (windows < 2 || windows % 30 == 0)
+        na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} why=\"%s\"",
+                           on ? 1 : 0, static_cast<unsigned long long>(reused), static_cast<unsigned long long>(found),
+                           static_cast<unsigned long long>(g_places_reused), static_cast<unsigned long long>(g_places_found),
+                           on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
+                              : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
+    ++windows;
+    g_places_reused = g_places_found = 0;
 }
 // `ws` and `ps`: the slots the relative layout names for the world range and the projection range.
 void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world, const CameraUpload& projection)
@@ -2280,6 +2464,7 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
 {
     if (e.kind != Kind::Draw || !CameraTracking() || !g_model.IsSceneDraw(e)) return;
     TscScope timed(g_tsc_camera);
+    const bool quick = g_quick_records.load(std::memory_order_relaxed);
     // Ranges read at this very draw stand for the draw's own upload version.
     std::array<CameraUpload, kCbBindSlots> exact_upload;
     if (exact) {
@@ -2293,7 +2478,16 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
     }
     const auto upload_for = [&](int slot) -> const CameraUpload* {
         if (exact_upload[slot].bytes) return &exact_upload[slot];
-        return UploadForDraw(e.cb[slot], e.cb_first[slot], e.cb_count[slot]);
+        if (!quick) return UploadForDraw(e.cb[slot], e.cb_first[slot], e.cb_count[slot]);
+        UploadPlace& p = g_upload_place[slot];
+        if (p.cb != e.cb[slot]) { p = {}; p.cb = e.cb[slot]; }
+        if (!p.latest && !(p.absent && p.added == g_uploads_added)) {
+            const auto it = g_cb_latest.find(p.cb);
+            p.absent = it == g_cb_latest.end();
+            p.added = g_uploads_added;
+            if (!p.absent) p.latest = &it->second;
+        }
+        return p.latest ? UploadFrom(*p.latest, g_model.CbVersionAt(slot, p.cb), e.cb_first[slot], e.cb_count[slot]) : nullptr;
     };
     const CameraUpload* split[2]{};
     const int ws = static_cast<int>(g_rel_layout.world_binding), ps = static_cast<int>(g_rel_layout.projection_binding);
@@ -2305,7 +2499,23 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
         if (!e.cb[slot]) continue;
         const auto* upload = upload_for(slot);
         if (!upload || !upload->bytes) continue;
-        g_scene_uploads[{e.cb[slot], slot, e.cb_first[slot], e.cb_count[slot]}] = *upload;
+        UploadPlace& p = g_upload_place[slot];
+        if (quick && p.kept && p.cb == e.cb[slot] && p.first == e.cb_first[slot] && p.count == e.cb_count[slot]) {
+            CameraUpload& kept = *p.kept;
+            if (kept.version != upload->version || kept.bytes != upload->bytes || kept.first_constant != upload->first_constant ||
+                kept.windowed != upload->windowed) kept = *upload;
+            ++g_places_reused;
+        } else {
+            CameraUpload& kept = g_scene_uploads[{e.cb[slot], slot, e.cb_first[slot], e.cb_count[slot]}];
+            kept = *upload;
+            if (quick) {
+                if (p.cb != e.cb[slot]) { p = {}; p.cb = e.cb[slot]; }
+                p.first = e.cb_first[slot];
+                p.count = e.cb_count[slot];
+                p.kept = &kept;
+            }
+            ++g_places_found;
+        }
         if (slot == ws) split[0] = upload;
         else if (slot == ps) split[1] = upload;
         if (slot == lp) {
@@ -3039,6 +3249,7 @@ void PainterFinish(ID3D11DeviceContext* c)
     namespace pt = na::referee::painter;
     auto& p = g_painter;
     if (!p.active) return;
+    diag::handover::PainterScope timed;
     p.active = false;
     Inside in;
     const bool immediate = c && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
@@ -3312,8 +3523,11 @@ void CensusAfter(ID3D11DeviceContext* c, int at)
     c->End(g_census.stamp[size_t(at) * 2 + 1].Get());
 }
 
+// Bind, map and query calls can precede input. Only actual work on
+// the bound immediate context ends the observed simulation window.
 Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (!x) return nullptr;
     x->draw_vertices = vertices;
@@ -5069,6 +5283,7 @@ void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool r
         VpjBeforeDraw(c, state);
     if (state && !state->deferred && state->coarse_rate && !g_coarse_open.load(std::memory_order_relaxed))
         CoarseBeforeDraw(c, state); // the scene was handed over by this very draw's event: it is not shaded in blocks
+    if (g_split.split.Active() && state && !state->deferred && !t_inside) SplitMark(c, SplitPartOf(state));
     const int census = CensusBefore(c, state);
     const WorldDraw drawn = DrawWorld(c, state, forward, repeatable);
     CensusAfter(c, census);
@@ -5373,14 +5588,18 @@ void BeforeWorldDispatch(ID3D11DeviceContext* c, Ctx* x)
 }
 void STDMETHODCALLTYPE Dispatch_d(ID3D11DeviceContext* c, UINT x_groups, UINT y_groups, UINT z_groups)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
+    SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch(c, x_groups, y_groups, z_groups); });
 }
 void STDMETHODCALLTYPE DispatchIndirect_d(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = (g_world_level.load(std::memory_order_relaxed) || g_depth_reads_enabled.load(std::memory_order_relaxed)) ? Get(c) : nullptr;
     BeforeWorldDispatch(c, x);
+    SplitCompute(c);
     ForwardDepthRead(c, x, true, [&] { O(c, x).dispatch_indirect(c, args, offset); });
 }
 HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* m)
@@ -5711,6 +5930,7 @@ void TrackPlacementColorWrite(ID3D11DeviceContext* c, Ctx* x, Id resource)
 
 void STDMETHODCALLTYPE ClearRenderTargetView_d(ID3D11DeviceContext* c, ID3D11RenderTargetView* view, const FLOAT color[4])
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(view);
@@ -5789,6 +6009,7 @@ void STDMETHODCALLTYPE ResolveSubresource_d(ID3D11DeviceContext* c, ID3D11Resour
 }
 void STDMETHODCALLTYPE ClearDepthStencilView_d(ID3D11DeviceContext* c, ID3D11DepthStencilView* v, UINT flags, FLOAT d, UINT8 s)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     if (x && x->world) {
         const auto id = ResourceOfView(v);
@@ -5918,6 +6139,7 @@ HRESULT STDMETHODCALLTYPE FinishCommandList_d(ID3D11DeviceContext* c, BOOL resto
 }
 void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore)
 {
+    if (!t_inside) na::latency::GameGraphics(c);
     Ctx* x = Get(c);
     FinishWorld(c, x);
     if (x && list) {
@@ -6000,6 +6222,8 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
     }
     // Drivers without native command lists replay the list through the immediate context's own
     // (hooked) functions: those calls are already in the model from the recording.
+    if (g_split.split.Active() && x && !x->deferred && list && !t_inside)
+        SplitMark(c, g_split.handed ? gpu_split::Part::AfterDraws : gpu_split::Part::Lists);
     {
         Inside in;
         O(c, x).execute(c, list, restore);
@@ -6111,6 +6335,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
         ObserveBackbuffer(swap);
     }
+    SplitPresent(game);
     for (auto& entry : g_ctx) {
         auto& context = *entry.second;
         if (!context.game || context.gen != g_device_gen.load() || context.deferred) continue;
@@ -6303,6 +6528,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         if (k < kMaxCandidates + 1 && c.first != s.camera_cb) g_cand[k++].store(c.first);
     while (k < kMaxCandidates + 1) g_cand[k++].store(0);
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
+    SayDrawRecords();
     g_split_draw = {};
     g_split_votes.clear();
     g_split_candidate.store(g_split_world, std::memory_order_relaxed);
@@ -6324,6 +6551,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_camera_suspended.store(true, std::memory_order_relaxed);
             g_held.valid = false;
             g_cb_latest.clear();
+            ForgetUploadPlaces();
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
             na::eventlog::Emit("native11_camera_budget", "frame=%llu retry_scene_frames=%u",
@@ -6362,6 +6590,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             for (const auto& candidate : g_cand) keep |= candidate.load() == it->first;
             if (!keep) it = g_cb_latest.erase(it); else ++it;
         }
+        ForgetUploadPlaces();
     }
     g_sel_color.store(s.color, std::memory_order_relaxed);
     g_sel_layer.store(g_model.Layer(), std::memory_order_relaxed);
@@ -6535,6 +6764,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_vpj_sample.store(sample, std::memory_order_release);
     PainterFrame(sample != 0);
     CensusFrame(sample != 0);
+    SplitFrame(game, s.valid());
     g_jitter_requested = false;
     const bool coarse = g_coarse.load(std::memory_order_relaxed) != 0;
     g_coarse_open.store(coarse, std::memory_order_relaxed); // the next frame's scene may be shaded in blocks
@@ -6548,8 +6778,10 @@ HRESULT STDMETHODCALLTYPE Present_d(IDXGISwapChain* s, UINT sync, UINT flags)
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT hr = g_present(s, ours.sync, ours.flags);
+    const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    HRESULT hr;
+    if (outer) { PresentTimer timer; hr = g_present(s, ours.sync, ours.flags); }
+    else hr = g_present(s, ours.sync, ours.flags);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE));
     if (outer) t_in_present = false;
     return hr;
@@ -6560,8 +6792,10 @@ HRESULT STDMETHODCALLTYPE Present1_d(IDXGISwapChain1* s, UINT sync, UINT flags, 
     PresentReceipt receipt{};
     const bool observed = outer && !(flags & DXGI_PRESENT_TEST) && OnPresent(s, &receipt);
     t_in_present = true;
-    const na::present::ScreenSyncScope ours(sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT hr = g_present1(s, ours.sync, ours.flags, p);
+    const na::present::ScreenSyncScope ours(s, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
+    HRESULT hr;
+    if (outer) { PresentTimer timer; hr = g_present1(s, ours.sync, ours.flags, p); }
+    else hr = g_present1(s, ours.sync, ours.flags, p);
     if (observed) ObservePresentResult(s, receipt.ordinal, hr == S_OK && !(flags & DXGI_PRESENT_DO_NOT_SEQUENCE) &&
         (!p || (!p->DirtyRectsCount && !p->pScrollRect)));
     if (outer) t_in_present = false;
@@ -6983,6 +7217,7 @@ void Uninstall()
     g_frame_delivered_lit = false;
     g_cb_latest.clear();
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
     g_large_cb_windows.clear();
     g_model.SetCameraTracking(CameraTracking());
     g_collect_camera.store(CameraTracking(), std::memory_order_relaxed);
@@ -7014,6 +7249,16 @@ void SetJitterRoute(JitterRoute route)
     }
 }
 
+void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
+
+void SetQuickDrawRecords(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_quick_records.store(enabled, std::memory_order_relaxed);
+    g_model.SetRememberRecords(enabled);
+    ForgetUploadPlaces();
+}
+
 void SetDepthReads(bool enabled)
 {
     if (g_depth_reads_enabled.exchange(enabled) == enabled) return;
@@ -7031,6 +7276,7 @@ static void ResetCameraAcquisition()
     g_held.valid = false;
     g_cb_latest.clear();
     g_scene_uploads.clear();
+    ForgetUploadPlaces();
     g_large_cb_windows.clear();
     const bool tracking = CameraTracking();
     g_collect_camera.store(tracking, std::memory_order_relaxed);

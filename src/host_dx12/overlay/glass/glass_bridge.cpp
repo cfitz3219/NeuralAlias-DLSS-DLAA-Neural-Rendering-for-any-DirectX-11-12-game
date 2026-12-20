@@ -196,9 +196,14 @@ void SetReflex(int mode)
     if (mode < 0 || mode > 2) return;
     na::settings::Get().reflex_mode.store(mode);
     na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=reflex value=%s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
+    na::eventlog::Emit("glass_menu", "action=%s value=%s", na::latency::UsesFramePacer() ? "frame_pacer" : "reflex", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
 }
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
+void SetFrameGenVsync(bool on)
+{
+    na::present::SetFrameGenVsync(on);
+    na::eventlog::Emit("glass_menu", "action=vsync value=%s", on ? "On" : "Off");
+}
 
 // LOD Bias is a TOTAL on the game's textures: the menu shows what the game brings plus
 // what NeuralAlias adds, the level sets it by itself, and the player may set any total; only the
@@ -233,7 +238,7 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgScreenSync, kDbgSeeThrough };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgSeeThrough };
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -273,7 +278,6 @@ void DebugAction(int id)
         na::eventlog::Emit("glass_menu", "action=see_through value=%u", on);
         break;
     }
-    case kDbgScreenSync: na::present::SetScreenSync(!na::present::ScreenSync()); break; // our own V-Sync for Frame Gen
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -314,13 +318,6 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
         {kDbgSeeThrough, "Smoke, fire and glass mask", na::settings::Get().j2_see_through.load() ? "On" : "Off", false, true},
     };
-    {
-        // Our own V-Sync for Frame Generation: on at every start; stands aside while the game's own V-Sync is on.
-        const bool ours = na::present::ScreenSync();
-        const int state = na::present::ScreenSyncState();
-        const char* value = !ours ? "Off" : state == na::present::kScreenSyncGameVsync ? "Game V-Sync on" : "On";
-        s.debug_diagnose.push_back({kDbgScreenSync, "V-Sync (ours)", value, ours, true});
-    }
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.
     text[0] = 0;
@@ -352,29 +349,32 @@ void SetJitterR2(bool r2)
 
 bool Applies() { return na::j2::Configured() || NativeDlss(); }
 
-// The note says what times Reflex in this game, then what the driver measured: the delay from a frame's
-// start to the graphics card finishing it, for the switch position in use and, once known, for Off.
+// Show frame-start to GPU-finish timing. Never substitute the session mean for Off.
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
     s.reflex_offered = na::latency::DriverReady();
-    const int mode = st.reflex_mode.load();
+    s.frame_pacer = na::latency::UsesFramePacer();
+    const int selected = st.reflex_mode.load();
+    const int mode = s.frame_pacer && selected > 0 ? 1 : selected;
     s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
     if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
-    const size_t now = static_cast<size_t>(s.reflex);
-    char text[160];
-    if (l.mode_frames[now]) {
-        if (s.reflex != 0 && l.mode_frames[0])
-            std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms (Off: %.1f ms).", l.mode_ms[now], l.mode_ms[0]);
-        else std::snprintf(text, sizeof text, "Frame start to GPU finish %.1f ms.", l.mode_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && l.cpu_to_present_frames[now]) {
-        std::snprintf(text, sizeof text, "CPU frame to Present %.1f ms. No GPU delay reading.", l.cpu_to_present_ms[now]);
-    } else if (l.timing == na::latency::Timing::Present && !l.present_frames) {
-        s.reflex_note = "Waiting for the first game frame."; return;
-    } else {
-        s.reflex_note = "No GPU delay reading from the driver."; return;
-    }
+    const char* status = nullptr;
+    if (l.timing == na::latency::Timing::Present && !l.present_frames)
+        status = "Waiting for the first game frame.";
+    else if (l.last_gameplay.settings.mode != mode || !l.available)
+        status = "Waiting for the new setting.";
+    else if (mode >= 0 && l.set_result != 0)
+        status = "The driver did not apply the setting.";
+    else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0 && !s.frame_pacer)))
+        status = "Waiting for the driver to confirm the setting.";
+    else if (!l.last_gameplay.confirmed && l.latency_result != 0)
+        status = "No GPU timing from the driver.";
+    char text[192];
+    if (s.frame_pacer)
+        l.pacer_comparison.Format(text);
+    else l.last_gameplay.FormatGameplay(text, status);
     s.reflex_note = text;
 }
 
@@ -426,6 +426,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
     s.fg_model_offered = false;
     const auto fg = na::slb::GetFgState();
     s.fg_offered = fg.set_hooked != 0;
+    s.fg_vsync = na::present::ScreenSync();
     s.fg_can = fg.set_calls != 0;
     s.fg_x3 = fg.max_frames != UINT32_MAX && fg.max_frames >= 2;
     s.fg_count = fg.sent_mode == 0 || fg.sent_mode == UINT32_MAX ? 0 : static_cast<int>(fg.sent_frames);
@@ -507,6 +508,7 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fsr_offered = choice.fsr_offered;
     }
     s.fg_offered = na::present::LiveFrameGeneration();
+    s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
     FillReflex(s, st);
     { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
@@ -516,6 +518,19 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
         s.fg_x3 = !fsr && na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported); // FSR 3.1 generates one picture (x2)
         if (fsr && s.fg_count > 1) s.fg_count = 1;
+        if (s.fg_offered && s.fg_count) {
+            const auto rates = na::present::LastGameplayRates(static_cast<uint32_t>(s.fg_count));
+            char text[64]{};
+            if (rates.accepted) {
+                std::snprintf(text, sizeof text, "Last x%d \xC2\xB7 %u FPS made", s.fg_count + 1, unsigned(rates.produced));
+                s.fg_rate = text;
+                std::snprintf(text, sizeof text, "%u FPS accepted", unsigned(rates.accepted));
+                s.fg_output = text;
+            } else {
+                std::snprintf(text, sizeof text, "Waiting for x%d", s.fg_count + 1);
+                s.fg_rate = text;
+            }
+        }
         const auto model = na::present::GetFrameGenModel();
         s.fg_model = static_cast<int>(model.chosen);
         s.fg_model_note = model.why;
@@ -536,6 +551,7 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;
     a.set_frame_gen_model = &SetFrameGenModel;
+    a.set_frame_gen_vsync = &SetFrameGenVsync;
     a.set_dlss_model = &SetDlssModel;
     a.set_neural_rendering = &SetNeuralRendering;
     a.set_upscaler = &SetUpscaler;

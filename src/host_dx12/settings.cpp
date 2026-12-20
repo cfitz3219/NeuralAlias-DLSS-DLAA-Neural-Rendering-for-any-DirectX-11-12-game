@@ -1,6 +1,7 @@
 #include "core/dxbc_centroid.hpp"
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/settings.hpp"
+#include "host_dx12/overlay/screen_sync.hpp"
 #include "core/jitter_domain.hpp"
 #include "core/anisotropic_auto.hpp"
 #include "core/live_frame_gen.hpp"
@@ -104,7 +105,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     const bool nr=GetPrivateProfileIntW(L"nr",L"enabled",0,ini)!=0;
     if(&target==&g_settings)SetNrEnabled(nr,only_if_present?NrWriteSource::UserIni:NrWriteSource::DefaultIni);
     else target.nr_enabled.store(nr?1u:0u);
-    target.nr_intensity.store(pct(L"intensity", 100));
+    target.nr_intensity.store(pct(L"intensity", 50));
     const int nr_style = static_cast<int>(GetPrivateProfileIntW(L"nr", L"style", -1, ini));
     if (nr_style >= 0) target.nr_style.store(static_cast<uint32_t>(nr_style));
     else if (!only_if_present) target.nr_style.store(0);
@@ -344,6 +345,9 @@ void BindFrameGenerationToGame(const wchar_t* game)
     g_loaded_values.fg_multiplier.store(g_settings.fg_multiplier.load());
     g_settings.fg_model.store(na::fglive::ModelFromStored(g_ini_user[0] ? GetPrivateProfileIntW(L"fg_model_games", key, 0, g_ini_user) : 0u));
     g_settings.fg_steady.store(g_ini_user[0] ? (GetPrivateProfileIntW(L"fg_steady_games", key, 1, g_ini_user) ? 1u : 0u) : 1u);
+    // V-Sync On (default) / Off, this game's own choice (fg/our-own-screen-sync).
+    na::present::SetScreenSync(!g_ini_user[0] || GetPrivateProfileIntW(L"fg_vsync_games", key, 1, g_ini_user) != 0,
+                               "from this game's saved choice");
 }
 const wchar_t* FrameGenerationGameKey() { return g_fg_game; }
 
@@ -497,6 +501,8 @@ bool SaveFromWorker()
         ok &= WritePrivateProfileStringW(L"fg_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", g_settings.fg_steady.load() ? 1u : 0u);
         ok &= WritePrivateProfileStringW(L"fg_steady_games", g_fg_game, v, ini) != 0;
+        swprintf_s(v, L"%u", na::present::ScreenSync() ? 1u : 0u);
+        ok &= WritePrivateProfileStringW(L"fg_vsync_games", g_fg_game, v, ini) != 0;
         swprintf_s(v, L"%u", na::fglive::ModelFromStored(g_settings.fg_model.load()));
         ok &= WritePrivateProfileStringW(L"fg_model_games", g_fg_game, v, ini) != 0;
     } else {

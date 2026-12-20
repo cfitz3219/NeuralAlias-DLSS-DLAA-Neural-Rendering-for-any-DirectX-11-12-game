@@ -320,6 +320,7 @@ render_small=0
 native_hud=0
 present_dlaa=0
 size_probe=0
+fullscreen_borderless=1
 [adapter]
 enabled=1
 [observe]
@@ -361,6 +362,7 @@ render_small=0
 native_hud=0
 present_dlaa=0
 size_probe=0
+fullscreen_borderless=1
 dx11_proxy=1
 [adapter]
 enabled=0

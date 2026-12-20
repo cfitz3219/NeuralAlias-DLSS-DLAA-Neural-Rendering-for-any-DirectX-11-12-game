@@ -64,9 +64,11 @@ struct Snapshot {
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
     int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
+    std::string fg_rate, fg_output; // previous gameplay window, never the menu's rate
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
+    bool fg_vsync = true;       // V-Sync: On = tear-free and held to the screen, Off = runs free and may tear
     int dlss_model = 255;       // 255 Automatic (K for DLAA and Quality, M below), 12 L, 13 M, 11 K, 10 J
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
@@ -90,6 +92,7 @@ struct Snapshot {
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
     std::string lod_word;       // "Applied", "Preparing" or empty
     // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
+    bool frame_pacer = false;
     bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
     int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
     std::string reflex_note;     // what times it in this game, or the measured delay
@@ -108,6 +111,7 @@ struct Actions {
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3
     void (*set_frame_gen_model)(int model) = nullptr;      // 2 Quality, 3 Fast
+    void (*set_frame_gen_vsync)(bool on) = nullptr;
     void (*set_dlss_model)(int model) = nullptr;           // 255 Automatic, 12 L, 13 M, 11 K, 10 J
     void (*set_jitter_r2)(bool r2) = nullptr;
     void (*set_neural_rendering)(bool on) = nullptr;

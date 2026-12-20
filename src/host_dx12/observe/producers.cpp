@@ -1,4 +1,5 @@
 // C8a: H1 observation producers. See producers.hpp.
+#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/replay_budget.hpp"
@@ -1138,6 +1139,9 @@ void note_resource(ID3D12Device* dev, IUnknown* obj, uint32_t creation_kind, ID3
     ID3D12Resource* res = nullptr;
     if (FAILED(obj->QueryInterface(__uuidof(ID3D12Resource), reinterpret_cast<void**>(&res))) || !res) return;
     const D3D12_RESOURCE_DESC d = res->GetDesc();
+    // Fullscreen gate test: the size of every screen-sized picture the game makes to draw into.
+    if (!t_host_work && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) && d.Width <= 0xffffffffull)
+        na::native_present::gate::NoteTarget(static_cast<uint32_t>(d.Width), d.Height);
     const uint64_t va = d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? res->GetGPUVirtualAddress() : 0;
     uint32_t heap_type = NA_UNKNOWN_U32;
     bool cpu_visible = false;

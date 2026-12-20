@@ -377,7 +377,7 @@ inline float CoverLimit(float fixed_limit, float screen_static, float margin = .
 }
 struct CoverJudge {
     uint32_t over = 0, need = 90;
-    uint32_t clean_needed = 0;
+    uint32_t clean_needed = 0, clean_run = 0;
     uint64_t judged = 0, dropped = 0;
     float last_share = 0.f;
     float limit = 0.5f; // CoverLimit(0.5, the Referee's interface share)
@@ -400,11 +400,14 @@ struct CoverJudge {
         if (!total_px || !frames) return false;
         need = 6;
         const bool restart = Feed(interface_px, total_px, frames);
-        if (last_share > limit) clean_needed = 2;
-        else clean_needed = frames >= clean_needed ? 0 : clean_needed - frames;
+        if (last_share > limit) { clean_needed = 2; clean_run = 0; }
+        else {
+            clean_needed = frames >= clean_needed ? 0 : clean_needed - frames;
+            if (clean_run < 24) clean_run += frames;
+        }
         return restart;
     }
-    void Reset() { over = 0; clean_needed = 0; }
+    void Reset() { over = clean_needed = clean_run = 0; }
 };
 
 // What the judgement on the picture answers for a frame's generated pictures.
@@ -424,12 +427,54 @@ struct PresentPause {
     bool Over(uint64_t present, uint64_t now_ms) const { return present >= until_present || (until_ms && now_ms >= until_ms); }
 };
 
+// A first trace can be only the end of the frame in which FG was enabled.
+// Retry the next full frame, then back off on menus or unsupported layouts.
+// Never shorten a refusal based on measured leakage or unsafe command lists.
+struct HudTraceRetry {
+    unsigned misses = 0;
+    bool playing = false;
+    // An unrecognizable menu should never spend the next scene's retry budget.
+    // A barred or unsafe trace has misses == 0 and must keep its own timer.
+    void Observe(bool active, PresentPause& pause) {
+        if (active && !playing && misses) { misses = 0; pause.Clear(); }
+        playing = active;
+    }
+    uint32_t Next()
+    {
+        constexpr uint32_t pauses[] = {1, 3, 8, 20, 60, 180};
+        if (misses >= sizeof(pauses) / sizeof(*pauses)) return 600;
+        return pauses[misses++];
+    }
+    void Reset() { misses = 0; }
+};
+
+// Only Dynamic adapts to the display. Fixed and the fixed-only backend always
+// reset this history, even when switching directly out of a Dynamic pause.
+// Only actual real-frame arrivals can establish that the game alone exceeds the
+// display ceiling. A time estimate with queue waits subtracted can be much shorter.
+// Every pause resets interpolation history, so reject isolated spikes and leave a
+// small gap between entering and exiting the pause.
+struct DisplayCeiling {
+    unsigned above = 0;
+    bool Pause(bool generating, bool dynamic, float real_ms, float maximum_hz)
+    {
+        constexpr unsigned sustained = 8;
+        if (!generating || !dynamic || !(real_ms > 0.f && maximum_hz > 0.f) ||
+            !(real_ms * maximum_hz < 1000.f)) {
+            above = 0;
+        } else if (above < sustained) {
+            above = real_ms * maximum_hz * 1.02f < 1000.f ? above + 1 : 0;
+        }
+        return above == sustained;
+    }
+};
+
 // Where inside the interface run the copy belongs. Games draw more than the HUD in
 // that run: full-screen layers first (a vignette, screen dirt, a damage tint), the real interface after them.
 // Copying at the run's very start then separates most of the screen as "interface", which Frame Generation must
 // hold still: the picture shakes (Call of Duty WWII 0bd0894b, 2026-12-02: 30 draws, 59-61% of the screen).
 // The copy may instead be taken after the first `skip` draws of the run, and the picture says which skip is
-// right. Bisect as if coverage falls monotonically, then probe a bounded number of missed points
+// right. Check the first few layers, bisect as if coverage falls monotonically, then probe missed points
 // if that finds no split. During search, show the game's real picture only.
 struct SplitSearch {
     enum class State : uint8_t { Trying, Settled, Failed };
@@ -441,13 +486,14 @@ struct SplitSearch {
     uint32_t waited = 0, frames = 0, trials = 0;
     double px = 0, total = 0;
     float last_share = 0.f;
-    // A uint32_t range takes at most 33 bisections. Leave one entry for the previously rejected point.
-    std::array<uint32_t, 35> tested{};
+    // Allow for two near-start probes in addition to bisection, rejection and a remembered point.
+    std::array<uint32_t, 37> tested{};
     uint32_t tested_count = 0, scan = 0, extra = 0;
     bool scanning = false;
     static constexpr uint32_t no_copy = UINT32_MAX;
     uint32_t last_verified = no_copy;
     bool retrying_verified = false;
+    uint32_t nearby = 0;
     uint64_t last_measured = 0;
     bool tracking_measurements = false, measurement_gap = false;
     bool holds_permit = false;
@@ -490,14 +536,15 @@ struct SplitSearch {
         last_verified = rejected;
         lo = rejected < run ? rejected + 1 : run;
         if (rejected < run) NoteTested(rejected);
+        nearby = 2; // extra scene-wide layers often move the boundary by one or two draws
         if (alternative < run && alternative != rejected) {
             skip = alternative;
             retrying_verified = true;
         } else if (lo >= run) TryUntested();
-        else skip = lo + (hi - lo) / 2;
+        else { skip = lo; --nearby; }
     }
     bool HasOtherCopy() const { return run > 1; }
-    // The list holds every point one search can try (33 halvings, the rejected point, the earlier one).
+    // Remember every probe before the fallback scan so it spends its budget on untested copies.
     // The count is kept inside the list whatever a later change to the search does.
     void NoteTested(uint32_t point)
     {
@@ -522,7 +569,7 @@ struct SplitSearch {
         return Step::Fail;
     }
     // One or more judged frames at the current skip. `decided` is set when a trial ended (for the log).
-    Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr)
+    Step Feed(uint64_t interface_px, uint64_t total_px, uint32_t judged, bool* decided = nullptr, bool fixed_grid = false)
     {
         if (decided) *decided = false;
         if (state == State::Settled) return Step::Show;
@@ -531,7 +578,11 @@ struct SplitSearch {
         if (!total_px || !judged) return Step::Hold;
         if (waited < settle) { waited += judged; return Step::Hold; }
         px += double(interface_px); total += double(total_px); frames += judged;
-        if (frames < sample) return Step::Hold;
+        // Every live observation tests the same pixel grid. Reject early only if
+        // even zero hits in every remaining frame could not save this point.
+        // A passing trial still needs all observations, after the full settling period.
+        if (frames < sample && !(fixed_grid && judged == 1 && total == double(frames) * double(total_px) &&
+            float(px / (double(sample) * double(total_px))) > limit)) return Step::Hold;
         last_share = float(px / total);
         ++trials;
         if (decided) *decided = true;
@@ -559,7 +610,15 @@ struct SplitSearch {
             state = State::Settled;
             return Step::Show;
         }
-        skip = lo + (hi - lo) / 2;
+        // A single full-screen pass often precedes the HUD. Try its far side immediately.
+        // On a miss, preserve the original midpoint path so isolated splits well into a
+        // long run are still visited. Only probe near the start again if that midpoint passed.
+        const bool from_start = tested[0] == 0 && last_verified == no_copy;
+        if (nearby && last_share > limit && lo < hi) { skip = lo; --nearby; }
+        else if (from_start && trials == 1) skip = 1;
+        else if (from_start && trials == 2) skip = 1 + (hi - 1) / 2;
+        else if (from_start && trials == 3 && lo == 2 && hi > 3) skip = 3;
+        else skip = lo + (hi - lo) / 2;
         return Step::Hold;
     }
 };

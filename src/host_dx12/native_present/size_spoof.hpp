@@ -113,6 +113,24 @@ struct ScreenMap {
     wchar_t device[32] = {};
     Size advertised{}, output{};
 };
+// Fullscreen gate test (2026-12-18): the virtual screen from the first moment the game runs,
+// before it has a window or a swap chain. Many games measure the monitor once, at start-up
+// (Sniper Elite 5, Nov 6: three monitor reads at start, none later), so a virtual screen that
+// only appears once the swap chain exists is never seen. With a boot screen set and no game
+// window attached yet, the primary monitor's answers (monitor rect, display modes, screen
+// metrics, DXGI output desktop and mode lists) are scaled by `scale`, origin at the monitor's
+// top-left. Once a game window is attached, its own map takes over. 0 (or >= 1) clears.
+bool SetBootScreen(double scale);
+double BootScreenScale();
+// CreateWindowExW/A for the game's own top-level windows while a boot screen is set: a window
+// the game sizes for the (virtual) screen is created at the real size, then attached with
+// render = real client x scale. Small helper windows (under half the virtual screen) are left alone.
+bool InstallWindowCreationHook();
+struct WindowCreationStats { uint64_t seen = 0, mapped = 0, attached = 0; };
+WindowCreationStats GetWindowCreationStats();
+// Change the advertised (render) size of the attached window directly, without a resize request
+// (the gate's live tries post their own messages). False when nothing is attached.
+bool SetAdvertisedForTest(Size render);
 bool GetScreenMap(ScreenMap* out);
 RECT MapScreenRect(const ScreenMap& m, RECT physical);
 // Caller-filter BEFORE these (the probe detours do). Each returns true when it changed a value.

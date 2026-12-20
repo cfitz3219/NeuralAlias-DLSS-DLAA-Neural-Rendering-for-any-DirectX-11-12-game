@@ -13,6 +13,7 @@
 #include "host_dx12/adapters/tlou1/apply.hpp"
 #include "host_dx12/adapters/tsushima/apply.hpp"
 #include "host_dx12/adapters/unreal/cvar_probe.hpp"
+#include "host_dx12/native_present/fullscreen_gate.hpp"
 #include "host_dx12/sl_boundary/sl_boundary.hpp"
 #include "host_dx12/adapters/unreal/screen_percentage.hpp"
 #include "host_dx12/adapters/mode_control.hpp"
@@ -22,6 +23,8 @@
 #include "host_dx12/host_boot/session.hpp"
 #include "host_dx12/j2/live_dlaa.hpp"
 #include "host_dx12/native11/hud_free.hpp"
+#include "host_dx12/native11/input_provider.hpp"
+#include "host_dx12/j2/compute_flow.hpp"
 #include "host_dx12/j2/native_hud.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/j2/projection_window.hpp"
@@ -143,6 +146,8 @@ DWORD WINAPI InitThread(LPVOID)
     // NeuralAlias from timing it at Present for one game. Nothing happens without an NVIDIA driver.
     na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
     na::latency::Initialize();
+    na::latency::SetPacerAllowed(GetPrivateProfileIntW(L"latency", L"frame_pacer", 1, g_ini) != 0);
+    na::latency::SetRefreshHoldAllowed(GetPrivateProfileIntW(L"diagnostics", L"fg_refresh_hold", 1, g_ini) != 0);
     boot_log(na::latency::DriverReady() ? "reflex: NVIDIA low-latency functions ready (timed at Present unless the game has its own Reflex)"
                                         : "reflex: NVIDIA low-latency functions not available; the Reflex switch is greyed out");
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
@@ -178,6 +183,32 @@ DWORD WINAPI InitThread(LPVOID)
     const bool native_scale_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"native_scale", 0, g_ini) == 1;
     const bool read_hook_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"read_hook", 0, g_ini) == 1;
     const bool render_small_asked = added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1;
+    // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
+    // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
+    // size live? Its own results file beside the status log. Not with render-small (that has its own screen). First, like the read hook:
+    // most games measure the screen once, at start-up.
+    if (!render_small_asked && GetPrivateProfileIntW(L"present", L"fullscreen_gate", 0, g_ini) == 1) {
+        wchar_t gate_path[MAX_PATH] = {}, custom[MAX_PATH] = {}, num[32] = {};
+        lstrcpynW(gate_path, g_ini, MAX_PATH);
+        if (GetPrivateProfileStringW(L"host", L"status_log", L"", custom, MAX_PATH, g_ini) > 0) lstrcpynW(gate_path, custom, MAX_PATH);
+        for (int i = lstrlenW(gate_path) - 1; i >= 0; --i)
+            if (gate_path[i] == L'\\' || gate_path[i] == L'/') { gate_path[i] = 0; break; }
+        wchar_t name[64];
+        swprintf_s(name, L"\\NeuralAlias-fullscreen-gate-%lu.txt", GetCurrentProcessId());
+        if (lstrlenW(gate_path) + lstrlenW(name) < MAX_PATH) lstrcatW(gate_path, name); else gate_path[0] = 0;
+        GetPrivateProfileStringW(L"present", L"gate_scale", L"0.667", num, 32, g_ini);
+        const double gate_scale = _wtof(num);
+        GetPrivateProfileStringW(L"present", L"gate_scale_live", L"0.5", num, 32, g_ini);
+        const double gate_live = _wtof(num);
+        boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
+                     ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
+                     : "fullscreen gate test: FAILED to start");
+    } else if (!render_small_asked && !na::settings::SafeStart() &&
+               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", 0, g_ini) == 1) {
+        boot_log(na::native_present::gate::EnableBorderless()
+                     ? "fullscreen: preserve desktop mode for fullscreen requests, no size or focus test"
+                     : "fullscreen: game module unavailable, using native mode");
+    }
     if ((native_scale_asked || read_hook_asked) && GetPrivateProfileIntW(L"j2", L"enabled", 0, g_ini) == 1 &&
         !na::settings::SafeStart()) {
         wchar_t scale_log[MAX_PATH];
@@ -514,6 +545,9 @@ DWORD WINAPI InitThread(LPVOID)
         }
     }
     na::capture::j2::SetFlatMapLightingTest(GetPrivateProfileIntW(L"diagnostics", L"flat_map_lighting_test", 0, g_ini) == 1);
+    na::j2::compute_flow::SetKeepBindings(GetPrivateProfileIntW(L"diagnostics", L"keep_motion_bindings", 1, g_ini) != 0);
+    na::native11::SetGpuFrameSplit(GetPrivateProfileIntW(L"diagnostics", L"dx11_gpu_frame_split", 1, g_ini) != 0);
+    na::native11::SetQuickDrawRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_quick_draw_records", 1, g_ini) != 0);
     na::j2::EnableCameraInputDiagnostic(GetPrivateProfileIntW(L"diagnostics", L"camera_inputs", 0, g_ini) == 1);
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);

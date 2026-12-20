@@ -771,7 +771,6 @@ void DrawFrameGenerationRow()
     if (Switch("fg", &on)) {
         st.fg_enabled.store(on ? 1u : 0u);
         if (on) { na::fg::ResetLatch(); st.fg_frozen_at.store(0); } // A69: re-enabling clears the safe-mode note
-        if (on) na::present::SetScreenSync(true, "because Frame Generation was switched on"); // our own V-Sync back on
         na::settings::Save();
     }
     ImGui::EndDisabled();
@@ -781,7 +780,7 @@ void DrawFrameGenerationRow()
     if (!on || !possible) return;
     static const char* kFgModes[] = {"Fixed", "Dynamic"};
     int mode = st.fg_mode.load() ? 1 : 0;
-    BeginRow("Mode", "Fixed always shows the chosen number of pictures per rendered frame. Dynamic picks the multiplier for you: at least 2x, more when needed to reach your display's refresh rate, up to the maximum. Frame Generation never switches itself off while it is on. Leave the game's own V-Sync off: NeuralAlias then paces the pictures to your display's refresh itself, up to its maximum, without tearing and without the game's frame-rate lock. If the game's V-Sync is on, NeuralAlias stands aside and the game's V-Sync decides.", DropdownWidth());
+    BeginRow("Mode", "Fixed keeps your chosen multiplier above the display refresh rate. Dynamic adapts to the target. The game's own V-Sync takes priority.", DropdownWidth());
     if (Combo("fgmode", &mode, kFgModes, 2, DropdownWidth())) {
         st.fg_mode.store(mode ? 1u : 0u);
         na::settings::Save();
@@ -856,9 +855,15 @@ void DrawLatencyDetails()
     using namespace na::ui;
     const auto s = na::latency::GetStats(); const auto p = na::present::GetStats();
     char text[512];
+    if (na::latency::UsesFramePacer()) {
+        s.pacer_comparison.Format(text);
+        Hint(text);
+        return;
+    }
     snprintf(text, sizeof(text), "Generated pictures ready: %.1f ms (95%% %.1f, %u samples). Real picture submitted: %.1f ms (95%% %.1f). These start at game Present, not at your input, and exclude scanout.", p.ready_age.mean, p.ready_age.p95, p.ready_age.count, p.real_age.mean, p.real_age.p95); Hint(text);
     snprintf(text, sizeof(text), "Submission interval %.2f ms (95%% %.2f); Present call %.2f ms. V-Sync interval %u; driver V-Sync override %s; fullscreen VRR %s.", p.submit_interval.mean, p.submit_interval.p95, p.present_call.mean, p.requested_sync, !s.status_valid ? "unknown" : s.vsync_override ? "On" : "Off", !s.status_valid || !s.foreground ? "unknown" : s.fullscreen_vrr ? "On" : "not reported"); Hint(text);
-    snprintf(text, sizeof(text), "Native latency samples %llu; simulation-to-GPU %.2f ms (not full FG/display latency). Driver set/query results %d/%d.", static_cast<unsigned long long>(s.native_samples), s.native_render_ms, s.set_result, s.query_result); Hint(text);
+    s.last_gameplay.FormatGameplay(text);
+    Hint(text);
     snprintf(text, sizeof(text), "Engine timing: %llu complete frames, %llu rejected phases, %llu driver errors. Matched frame IDs are carried through the presentation queue.", static_cast<unsigned long long>(s.engine_complete), static_cast<unsigned long long>(s.engine_rejected), static_cast<unsigned long long>(s.engine_errors)); Hint(text);
     snprintf(text, sizeof(text), "Incoming timing calls: sleep %llu, simulation start %llu, input sample %llu. Observation %s; lost observations %llu. Call counts alone do not verify engine placement.", static_cast<unsigned long long>(s.audit.calls[na::latency::NativeAudit::Sleep].count), static_cast<unsigned long long>(s.audit.calls[0].count), static_cast<unsigned long long>(s.audit.calls[6].count), s.sleep_observer && s.marker_observer ? "active" : "incomplete", static_cast<unsigned long long>(s.audit_dropped)); Hint(text);
 }
@@ -1371,13 +1376,15 @@ void DrawDlssDebug()
         Hint(na::diag::crumbs::StatusLine().c_str());
     }
     {
-        // Our own V-Sync for Frame Generation (variant fg/our-own-screen-sync): on at every start, not remembered.
+        // Our own V-Sync (variant fg/our-own-screen-sync): remembered per game.
         bool ours = na::present::ScreenSync();
-        BeginRow("V-Sync (ours)", "On at every start, with or without Frame Generation. While the game's own V-Sync is off, every picture waits for the display's refresh. Stands aside when the game's own V-Sync is on. Switching Frame Generation on switches it back on.", S(220));
-        if (ImGui::Checkbox("##screensync", &ours)) na::present::SetScreenSync(ours);
+        BeginRow("V-Sync", "On: tear-free. Fixed Frame Generation holds the game so every picture fits the screen's refresh rate.\nOff: output runs free past the refresh rate and may tear.\nThe game's own V-Sync takes priority.", S(220));
+        if (ImGui::Checkbox("##screensync", &ours)) na::present::SetFrameGenVsync(ours);
         EndRow();
         const int st = na::present::ScreenSyncState();
-        Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "Standing aside: the game's own V-Sync is on." : st == na::present::kScreenSyncActive ? "Pacing pictures to the display's refresh." : "Waiting for the game's first picture.");
+        Hint(!ours ? (st == na::present::kScreenSyncFree ? "Off. Running free; may tear." : "Off.") : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
+             st == na::present::kScreenSyncUnsupported ? "Using game timing. Latest-frame sync needs a windowed flip chain." :
+             st == na::present::kScreenSyncActive ? "Latest ready picture at refresh. Output can be limited by refresh." : "Waiting for the game's first picture.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));
@@ -1496,16 +1503,26 @@ static void DrawLiveFrameGeneration()
     const na::fg::Stats fs = na::fg::GetStats();
     const auto lv = na::present::GetLiveStats();
     const auto hud = na::j2::GetLiveHudStatsAnyApi();
-    const auto pr = na::present::GetStats();
     char line[320];
     if (!can && !waiting) StatusLine(2, why);
     else if (!on) StatusLine(0, waiting ? why : "Off. Pictures are presented exactly as the game renders them.");
     else {
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"
         else StatusLine(fs.latched_off ? 2 : (fs.active ? 1 : 0), fs.reason);
+        const auto rates = na::present::LastGameplayRates(generated);
+        if (rates.accepted)
+            snprintf(line, sizeof line, "Last x%u gameplay   %u FPS made   %u FPS accepted by Windows",
+                     generated + 1, unsigned(rates.produced), unsigned(rates.accepted));
+        else snprintf(line, sizeof line, "Waiting for x%u gameplay", generated + 1);
+        Hint(line);
         if (fs.active || fs.generated) {
-            snprintf(line, sizeof line, "%.0f pictures per second shown from %.0f rendered. Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
-                     pr.shown_fps, pr.base_fps, lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
+            snprintf(line, sizeof line, "Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
+                     lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
+            Hint(line);
+        }
+        if (lv.display_reported_hz > 1.f && lv.display_max_hz > lv.display_reported_hz + 1.f) {
+            snprintf(line, sizeof line, "Active display mode %.0f Hz. This display also offers %.0f Hz at this resolution.",
+                     lv.display_reported_hz, lv.display_max_hz);
             Hint(line);
         }
         snprintf(line, sizeof line, "HUD: %s", hud.learned ? hud.method : hud.verdict);

@@ -11,6 +11,14 @@ template<class Params> Params ModeRequest(Params p, int mode) {
     if (mode >= 0) { p.bLowLatencyMode = mode == 1 || mode == 2; p.bLowLatencyBoost = mode == 2; }
     return p;
 }
+// On a composite path one real frame can have several submissions and
+// overlapping queues. Ask the driver to consider both forms of overlap.
+// A game or engine integration owns its own settings.
+template<class Params> Params SubmissionMode(Params p, int mode, bool host_owned) {
+    p = ModeRequest(p, mode);
+    if (host_owned && mode >= 0) p.bUseMinQueueTime = mode == 1 || mode == 2;
+    return p;
+}
 inline bool NativeDuration(uint64_t start, uint64_t end, float& ms) {
     if (!start || end <= start || end - start > 1000000) return false;
     ms = static_cast<float>(end - start) / 1000.f;
