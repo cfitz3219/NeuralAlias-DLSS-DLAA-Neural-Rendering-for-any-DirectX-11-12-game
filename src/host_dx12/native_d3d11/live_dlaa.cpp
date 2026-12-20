@@ -601,6 +601,35 @@ void SyncCameraUse()
 namespace {
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame);
 std::atomic<uint64_t> g_longest_call_ms{0};
+// The next frame's sample is asked for when the game presents (hand-over design, step 3). What the hand-over
+// leaves to that moment waits here, under `mutex`.
+struct JitterAsk {
+    native11::SceneFrame frame;
+    bool r2 = false, physical = false, fsr = false;
+    uint32_t fold_mode = 0, restart_ramp = 0, since_restart = 0;
+    na::fold::Mode fold_next = na::fold::Mode::Off;
+    neural_alias::JitterDiagnostic debug_jitter{0};
+    float scale_x = 1.f, scale_y = 1.f;  // the output's size over the picture's
+    // The provider's counts for the frame, as they stood when it was handed over (later draws add to them).
+    uint32_t overlay_moved = 0, unjittered = 0;
+    uint64_t left[na::referee::kLeftClasses]{};
+};
+struct Pending {
+    JitterAsk asks[2];   // a measured frame asks early and again at delivery
+    unsigned count = 0;
+    bool trace = false, trace_ok = false;
+    uint64_t trace_frame = 0;
+    char trace_why[256] = {};
+};
+Pending g_pending;
+std::atomic<bool> g_pending_any{false};
+void FinishPending(Session& s);
+void AskAtPresent()
+{
+    if (!g_pending_any.load(std::memory_order_acquire) || g_first_setup.load(std::memory_order_acquire) == 1) return;
+    std::lock_guard<std::mutex> lk(mutex);
+    FinishPending(State());
+}
 }
 uint64_t LongestCallMs() { return g_longest_call_ms.load(std::memory_order_relaxed); }
 
@@ -608,21 +637,27 @@ uint64_t LongestCallMs() { return g_longest_call_ms.load(std::memory_order_relax
 // the frame ended on, so a stall names itself in the log instead of needing a debugger.
 bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
 {
+    static const bool present_start = (native11::SetPresentStart(&AskAtPresent), true);
+    (void)present_start;
     LARGE_INTEGER t0, t1, hz;
     QueryPerformanceCounter(&t0);
     const bool result = EvaluateFrameTimed(context, frame);
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&hz);
     if (TraceFile()) {
         if (g_first_setup.load(std::memory_order_acquire) != 1) {
+            // Written once the frame's asks are answered (at the present, FinishPending).
             std::lock_guard<std::mutex> lk(mutex);
             const auto& s = State();
-            g_trace.next_frame = s.requested_jitter_frame; g_trace.amount = s.requested_jitter_amount;
-            g_trace.next_x = s.requested_jitter_x; g_trace.next_y = s.requested_jitter_y;
             g_trace.fold_next = static_cast<uint32_t>(s.fold_next); g_trace.since_restart = s.since_restart;
             g_trace.last_frame = s.last_frame;
             g_trace.fold_rate = g_fold_rate.load(std::memory_order_relaxed);
+            g_pending.trace = true; g_pending.trace_ok = result; g_pending.trace_frame = frame.frame;
+            const char* why = result ? "" : reason.load(std::memory_order_relaxed);
+            strncpy_s(g_pending.trace_why, why ? why : "", _TRUNCATE);
+            g_pending_any.store(true, std::memory_order_release);
+        } else {
+            TraceWrite(frame.frame, result, result ? nullptr : reason.load(std::memory_order_relaxed));
         }
-        TraceWrite(frame.frame, result, result ? nullptr : reason.load(std::memory_order_relaxed));
     }
     const uint64_t ms = static_cast<uint64_t>((t1.QuadPart - t0.QuadPart) * 1000 / hz.QuadPart);
     uint64_t longest = g_longest_call_ms.load(std::memory_order_relaxed);
@@ -678,8 +713,89 @@ struct Handover {
     // packed for (-1 none), and the slot's texture that holds the frame's final picture for the copy back.
     int replay_cur = -1;
     SharedTexture* deliver = nullptr;
+    // The provider's counts for this frame as they stand at the hand-over (step 3: the asks read these).
+    uint32_t overlay_moved = 0, unjittered = 0;
+    uint64_t left[na::referee::kLeftClasses]{};
 };
 bool Record(Session& s, Handover& h);
+// The next frame's sample, asked with the values the hand-over read (step 3: answered at the present).
+void RunAsk(Session& s, const JitterAsk& a)
+{
+    const auto& frame = a.frame;
+    const auto phase = static_cast<uint32_t>(frame.frame);
+    const bool r2 = a.r2;
+    const na::fold::Mode level = a.fold_next;
+    const auto requested = na::fold::ModeFrom(a.fold_mode);
+    const auto spacing = na::fold::JitterSpacing(requested == na::fold::Mode::Off ? requested : level, requested);
+    const auto fold_block = spacing.block;
+    const auto fold_pick = spacing.pick;
+    const bool spaced = fold_block.x * fold_block.y > 1;
+    // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
+    // same for both sequences and for both upscaling methods: the world drawn small has the count of its
+    // level (it had DLAA's), the Fold the count of its blocks.
+    const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
+                                      : na::fold::JitterCycle(a.physical ? frame.world_level : 0u);
+    if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
+        na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
+                           spaced ? "upscaled-shading" : a.physical ? "upscaled" : "dlaa", spaced ? uint32_t(level) : a.physical ? frame.world_level : 0u);
+    const auto sample = native11::DlaaJitterSample(phase, r2, positions, a.fsr);
+    // The matched depth and material raster can use the full sequence.
+    // VARIANT: referee/sample-locked-dropout
+    // The Referee's reaction to pixels that drop out on some samples: the meshes the fixed rules
+    // left on the game's grid take the sample too, and the sample stays at full strength while
+    // it tries or keeps that (a weaker sample would hide the dropouts it is checking for).
+    const bool still_meshes = !a.debug_jitter.value && referee::gpu::SceneStillMeshes(frame.presentation_source,
+        referee::shadow::Path::Native11, frame.color.incarnation, frame.depth.incarnation, frame.scene_stream,
+        frame.frame, frame.screen_proof);
+    native11::SetStillMeshJitter(still_meshes);
+    {   // VARIANT: jitter/scene-overlays | jitter/depth-tested-only: the Referee's overlay watch decides (on
+        // unless dropouts followed the move); it reads this frame's counts.
+        referee::gpu::NoteSceneMeshes(referee::shadow::Path::Native11, a.overlay_moved, a.unjittered);
+        const char* why = nullptr;
+        const bool overlays = a.debug_jitter.value || referee::gpu::SceneOverlays(frame.presentation_source, referee::shadow::Path::Native11, &why);
+        native11::SetSceneOverlayJitter(overlays, why);
+        // VARIANT: referee/coverage-trial: this frame's draws left off the jitter, by class, to the Referee; its
+        // classes back to the provider.
+        uint64_t left[na::referee::kLeftClasses];
+        std::copy(std::begin(a.left), std::end(a.left), left);
+        referee::gpu::NoteLeftByClass(referee::shadow::Path::Native11, left);
+        const auto decision = referee::gpu::LastCoverageDecision(referee::shadow::Path::Native11);
+        native11::SetCoverage(referee::gpu::CoverageMoveMask(referee::shadow::Path::Native11), decision.trial, decision.decisions,
+                              decision.cls, decision.kept);
+        native11::AskWhoPainted(decision.unexplained);
+    }
+    const auto amount = !frame.raster.shader_depth_aligned && !still_meshes && !a.debug_jitter.value &&
+        frame.recovery_tool == referee::RecoveryTool::None &&
+        referee::RouteTrial::WatchTicket(frame.trial_ticket)
+        ? referee::gpu::SceneJitterAmount(frame.presentation_source, referee::shadow::Path::Native11,
+            frame.color.incarnation, frame.depth.incarnation, frame.scene_stream, frame.frame, frame.screen_proof)
+        : referee::normal_jitter;
+    s.requested_jitter_frame = frame.frame + 1;
+    s.requested_jitter_amount = amount;
+    // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
+    const float ramp = neural_alias::RestartJitterScale(a.since_restart + 1, a.restart_ramp);
+    if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
+    // A folded level: the sample moves around the kept pixel's block, at the block's scale.
+    s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) +
+                           na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
+    s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
+                           na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
+    // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
+    native11::SetNextJitter(s.requested_jitter_x * a.scale_x,
+                            s.requested_jitter_y * a.scale_y, na::fold::RasterBorder(spacing));
+}
+void FinishPending(Session& s)
+{
+    for (unsigned i = 0; i < g_pending.count; ++i) RunAsk(s, g_pending.asks[i]);
+    g_pending.count = 0;
+    if (g_pending.trace) {
+        g_pending.trace = false;
+        g_trace.next_frame = s.requested_jitter_frame; g_trace.amount = s.requested_jitter_amount;
+        g_trace.next_x = s.requested_jitter_x; g_trace.next_y = s.requested_jitter_y;
+        TraceWrite(g_pending.trace_frame, g_pending.trace_ok, g_pending.trace_ok ? nullptr : g_pending.trace_why);
+    }
+    g_pending_any.store(false, std::memory_order_release);
+}
 
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 {
@@ -687,6 +803,11 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // The native provider has witnessed a real rendered scene. Wake the
     // existing session worker so it can qualify settings and enable effects.
     if (context) host::RendererObserved();
+    // A second hand-over before a present: the last one's asks are answered first, as they were inside it.
+    if (g_pending_any.load(std::memory_order_acquire) && g_first_setup.load(std::memory_order_acquire) != 1) {
+        std::lock_guard<std::mutex> lk(mutex);
+        FinishPending(State());
+    }
     native11::SetNextJitter(0, 0);
     // Seal at the scene boundary. Later draws belong to post-processing or HUD.
     const bool replay_setting = settings::Get().j2_draw_replay.load(std::memory_order_relaxed) != 0 &&
@@ -1093,6 +1214,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
         h.deliver = sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
     }
+    h.overlay_moved = native11::OverlayMeshesMoved();
+    h.unjittered = native11::UnjitteredSceneMeshes();
+    native11::LeftByClass(h.left);
     return Record(s, h);
 }
 
@@ -2251,68 +2375,16 @@ bool Record(Session& s, Handover& h)
         s.replay_prev = -1;
         s.replay_prev_draws.clear();
     }
+    // Step 3: the ask is kept with what it reads and answered at the present (FinishPending), where the provider
+    // takes the sample for the next frame.
     const auto ask_next_jitter = [&] {
-        const auto phase = static_cast<uint32_t>(frame.frame);
-        const bool r2 = h.jitter_r2 != 0;
-        const na::fold::Mode level = s.fold_next;
-        const auto requested = na::fold::ModeFrom(h.fold_mode);
-        const auto spacing = na::fold::JitterSpacing(requested == na::fold::Mode::Off ? requested : level, requested);
-        const auto fold_block = spacing.block;
-        const auto fold_pick = spacing.pick;
-        const bool spaced = fold_block.x * fold_block.y > 1;
-        // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
-        // same for both sequences and for both upscaling methods: the world drawn small has the count of its
-        // level (it had DLAA's), the Fold the count of its blocks.
-        const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
-                                          : na::fold::JitterCycle(physical ? frame.world_level : 0u);
-        if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
-            na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
-                               spaced ? "upscaled-shading" : physical ? "upscaled" : "dlaa", spaced ? uint32_t(level) : physical ? frame.world_level : 0u);
-        const auto sample = native11::DlaaJitterSample(phase, r2, positions, fsr);
-        // The matched depth and material raster can use the full sequence.
-        // VARIANT: referee/sample-locked-dropout
-        // The Referee's reaction to pixels that drop out on some samples: the meshes the fixed rules
-        // left on the game's grid take the sample too, and the sample stays at full strength while
-        // it tries or keeps that (a weaker sample would hide the dropouts it is checking for).
-        const bool still_meshes = !debug_jitter.value && referee::gpu::SceneStillMeshes(frame.presentation_source,
-            referee::shadow::Path::Native11, frame.color.incarnation, frame.depth.incarnation, frame.scene_stream,
-            frame.frame, frame.screen_proof);
-        native11::SetStillMeshJitter(still_meshes);
-        {   // VARIANT: jitter/scene-overlays | jitter/depth-tested-only: the Referee's overlay watch decides (on
-            // unless dropouts followed the move); it reads this frame's counts.
-            referee::gpu::NoteSceneMeshes(referee::shadow::Path::Native11, native11::OverlayMeshesMoved(), native11::UnjitteredSceneMeshes());
-            const char* why = nullptr;
-            const bool overlays = debug_jitter.value || referee::gpu::SceneOverlays(frame.presentation_source, referee::shadow::Path::Native11, &why);
-            native11::SetSceneOverlayJitter(overlays, why);
-            // VARIANT: referee/coverage-trial: this frame's draws left off the jitter, by class, to the Referee; its
-            // classes back to the provider.
-            uint64_t left[na::referee::kLeftClasses];
-            native11::LeftByClass(left);
-            referee::gpu::NoteLeftByClass(referee::shadow::Path::Native11, left);
-            const auto decision = referee::gpu::LastCoverageDecision(referee::shadow::Path::Native11);
-            native11::SetCoverage(referee::gpu::CoverageMoveMask(referee::shadow::Path::Native11), decision.trial, decision.decisions,
-                                  decision.cls, decision.kept);
-            native11::AskWhoPainted(decision.unexplained);
-        }
-        const auto amount = !frame.raster.shader_depth_aligned && !still_meshes && !debug_jitter.value &&
-            frame.recovery_tool == referee::RecoveryTool::None &&
-            referee::RouteTrial::WatchTicket(frame.trial_ticket)
-            ? referee::gpu::SceneJitterAmount(frame.presentation_source, referee::shadow::Path::Native11,
-                frame.color.incarnation, frame.depth.incarnation, frame.scene_stream, frame.frame, frame.screen_proof)
-            : referee::normal_jitter;
-        s.requested_jitter_frame = frame.frame + 1;
-        s.requested_jitter_amount = amount;
-        // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
-        const float ramp = neural_alias::RestartJitterScale(s.since_restart + 1, h.restart_ramp);
-        if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
-        // A folded level: the sample moves around the kept pixel's block, at the block's scale.
-        s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) +
-                               na::fold::KeptPixelCentring(fold_block.x, fold_pick.x); // 0 for a one-pixel block
-        s.requested_jitter_y = static_cast<float>(sample.y_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.y) +
-                               na::fold::KeptPixelCentring(fold_block.y, fold_pick.y);
-        // The viewport is widened by the largest offset this spacing can give (the first column and row stay drawn).
-        native11::SetNextJitter(s.requested_jitter_x * (float(out_w) / ci.width),
-                                s.requested_jitter_y * (float(out_h) / ci.height), na::fold::RasterBorder(spacing));
+        auto& a = g_pending.asks[g_pending.count < 2 ? g_pending.count++ : 1];
+        a.frame = frame; a.r2 = h.jitter_r2 != 0; a.physical = physical; a.fsr = fsr;
+        a.fold_mode = h.fold_mode; a.restart_ramp = h.restart_ramp; a.since_restart = s.since_restart; a.fold_next = s.fold_next;
+        a.debug_jitter = debug_jitter; a.scale_x = float(out_w) / ci.width; a.scale_y = float(out_h) / ci.height;
+        a.overlay_moved = h.overlay_moved; a.unjittered = h.unjittered;
+        std::copy(std::begin(h.left), std::end(h.left), a.left);
+        g_pending_any.store(true, std::memory_order_release);
     };
     s.since_restart = reset_history ? 0u : s.since_restart + 1u;
     g_trace.filled = true; g_trace.slot = index; g_trace.measured = measured; g_trace.reset = eval.reset;

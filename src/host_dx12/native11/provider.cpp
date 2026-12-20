@@ -696,6 +696,7 @@ uint64_t g_scene_key[2] = {};             // colour and depth lifetime ids
 // The effective camera acquisition mode.
 std::atomic<uint8_t> g_camera_use{static_cast<uint8_t>(CameraUse::Required)};
 std::atomic<bool> g_eval_paused{false}, g_camera_suspended{false};
+std::atomic<void (*)()> g_present_start{nullptr}; // SetPresentStart
 uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
 bool g_frame_delivered = false;
 std::atomic<Id> g_last_scene_input{0};
@@ -6359,6 +6360,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     if (t_inside) return false;
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return false;
+    if (const auto start = g_present_start.load(std::memory_order_acquire)) start(); // before g_mu: it may set the sample
     std::lock_guard<std::mutex> l(g_mu);
     if (generation && generation < g_swap_generation) return false;
     if (swap != g_swap || (generation && generation != g_swap_generation)) {
@@ -7350,6 +7352,8 @@ void SetComparisonRecording(bool enabled)
     g_comparison_stale_work = false;
     g_comparison_epoch.store(enabled ? ++g_next_comparison_epoch : 0, std::memory_order_release);
 }
+
+void SetPresentStart(void (*fn)()) { g_present_start.store(fn, std::memory_order_release); }
 
 void SetEvaluationPaused(bool paused)
 {

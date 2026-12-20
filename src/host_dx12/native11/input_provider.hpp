@@ -351,6 +351,9 @@ void SetGpuFrameSplit(bool enabled);
 enum class CameraUse : uint8_t { Required = 0, Optional = 1, Off = 2 };
 void SetCameraUse(CameraUse use, bool rank_scene = true);
 void SetEvaluationPaused(bool paused);
+// Called on the presenting thread at the start of every present the provider sees, outside its lock and before
+// the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
+void SetPresentStart(void (*fn)());
 ProviderStats Stats();
 int FormatStatus(char* out, unsigned long n); // one status line: "native11 frames= fired= ..."
 
