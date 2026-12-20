@@ -69,6 +69,7 @@ void GamePresentEnd(const PresentToken& token);
 // Frame Pacer prototype (frame_pacer.hpp), live comparison with Reflex. [latency] ab_test_seconds=N
 // (0 = off, the default): Off, Reflex and the pacer take turns for N seconds each while the game plays.
 void ConfigurePacerTest(unsigned seconds);
+void SetPacerAllowed(bool allowed); // [latency] frame_pacer (default 1): the pacer is the low-latency setting for DX11 games on the bridge
 // Inside the game's Present: time the thread was blocked handing the picture over (the queue token and
 // the display's Present), and the fence value that marks the frame's card work done (DX11 proxy copy).
 void NoteBlocked(uint64_t us);

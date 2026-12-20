@@ -143,6 +143,7 @@ DWORD WINAPI InitThread(LPVOID)
     // NeuralAlias from timing it at Present for one game. Nothing happens without an NVIDIA driver.
     na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
     na::latency::Initialize();
+    na::latency::SetPacerAllowed(GetPrivateProfileIntW(L"latency", L"frame_pacer", 1, g_ini) != 0);
     // Live comparison of Reflex and the Frame Pacer prototype: test builds only, set in the INI by hand.
     if (const UINT ab = GetPrivateProfileIntW(L"latency", L"ab_test_seconds", 0, g_ini)) {
         na::latency::ConfigurePacerTest(ab);

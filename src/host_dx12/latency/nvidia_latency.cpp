@@ -341,6 +341,11 @@ thread_local uint64_t t_blocked_us = 0;    // time blocked handing that picture 
 thread_local bool t_card_marked = false;   // its card work was marked by the DX11 proxy copy
 thread_local IDXGISwapChain* t_pacer_chain = nullptr;
 std::atomic<bool> pacer_test_on{false};
+// The Frame Pacer as the real low-latency setting: a DX11 game shown through our D3D12 presenter, with the
+// menu's low-latency switch on and no Reflex of the game's own. Reflex is then left off on the presenter
+// (it cannot see the game's work there; live test 2026-12-19) so only one thing paces the frame.
+std::atomic<bool> pacer_allowed{true}, pacer_live{false};
+bool PacerOn() { return pacer_test_on.load(std::memory_order_acquire) || pacer_live.load(std::memory_order_acquire); }
 struct FrameRecord { uint64_t id = 0, start_us = 0, entry_us = 0, done_us = 0, window = 0; Arm arm = Arm::Off; bool counted = false; };
 std::mutex pacer_lock; // never held during a wait
 std::array<FrameRecord, 128> records{};
@@ -460,7 +465,8 @@ float PacerFrameEnd(uint64_t frame, uint64_t return_us, uint64_t blocked_us, Arm
     in.queue_ms = last_queue;
     if (!(in.interval_ms > 0)) return 0;
     if (ab.Counting(return_us)) ab.AddFrame(in, queued);
-    if (ab.arm != Arm::Pacer) return 0;
+    const bool live = !ab.Enabled() && pacer_live.load(std::memory_order_acquire);
+    if (!live && ab.arm != Arm::Pacer) return 0;
     return rule.Next(in);
 }
 } // namespace
@@ -474,19 +480,30 @@ void ConfigurePacerTest(unsigned seconds)
     current_arm.store(static_cast<int>(ab.arm), std::memory_order_release);
     pacer_test_on.store(true, std::memory_order_release);
 }
+void SetPacerAllowed(bool allowed) { pacer_allowed.store(allowed, std::memory_order_release); }
 void NoteBlocked(uint64_t us) { if (t_present_depth && t_pacer_frame) t_blocked_us += us; }
 void MarkCardWork(ID3D12Fence* fence, uint64_t value)
 {
-    if (!t_present_depth || !t_pacer_frame || !fence || !pacer_test_on.load(std::memory_order_acquire)) return;
+    if (!t_present_depth || !t_pacer_frame || !fence || !PacerOn()) return;
     t_card_marked = true;
     WatchCard(fence, value, t_pacer_frame);
 }
 int PacerStatusLine(char* out, size_t size)
 {
-    if (!pacer_test_on.load(std::memory_order_acquire) || !size) return 0;
+    if (!PacerOn() || !size) return 0;
     std::lock_guard<std::mutex> lock(pacer_lock);
-    int n = snprintf(out, size, "frame_pacer_ab arm=%s window=%llu window_s=%llu", ArmName(ab.arm), static_cast<unsigned long long>(ab.window_id),
-                     static_cast<unsigned long long>(ab.window_us / 1000000));
+    int n = 0;
+    if (!ab.Enabled()) {
+        n = snprintf(out, size, "frame_pacer live=1 (low latency on, DX11 game through the D3D12 presenter; Reflex left off there)");
+        if (n > 0 && size_t(n) < size)
+            n += snprintf(out + n, size - size_t(n), " | rule{phase=%s wait_ms=%.2f scale=%.2f guard_cuts=%llu interval0_ms=%.2f card_ms=%.2f game_ms=%.2f door=%u engaged=%llu rested=%llu not_movable=%llu resets=%llu why=\"%s\"}\r\n",
+                          PhaseName(rule.phase), rule.wait, rule.scale, static_cast<unsigned long long>(rule.guard_cuts), rule.interval0, rule.card, rule.game, rule.door_on ? 1u : 0u,
+                          static_cast<unsigned long long>(rule.engaged), static_cast<unsigned long long>(rule.rested), static_cast<unsigned long long>(rule.not_movable),
+                          static_cast<unsigned long long>(rule.resets), rule.why);
+        return n;
+    }
+    n = snprintf(out, size, "frame_pacer_ab arm=%s window=%llu window_s=%llu", ArmName(ab.arm), static_cast<unsigned long long>(ab.window_id),
+                 static_cast<unsigned long long>(ab.window_us / 1000000));
     for (unsigned a = 0; a < static_cast<unsigned>(Arm::Count) && n > 0 && size_t(n) < size; ++a) {
         const auto& t = ab.total[a];
         const auto d = t.delay_recent.Read();
@@ -530,6 +547,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
     HWND window = nullptr;
     uint64_t frame = 0;
     bool resolve = false;
+    bool live_changed = false;
     {
         std::lock_guard<std::mutex> lock(present_lock);
         bool rebound = false;
@@ -562,6 +580,15 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
             present_owner.store(nullptr, std::memory_order_release);
             return token;
         }
+        if (!pacer_test_on.load(std::memory_order_acquire)) {
+            // Low latency on a DX11 game through the bridge: the pacer, not Reflex on the presenter.
+            const bool live = pacer_allowed.load(std::memory_order_acquire) && present_game11 && settings::Get().reflex_mode.load() >= 1;
+            if (live != pacer_live.load(std::memory_order_relaxed)) {
+                pacer_live.store(live, std::memory_order_release);
+                mode_override.store(live ? 0 : -100, std::memory_order_release);
+                live_changed = true; // the rule is reset below, outside present_lock (pacer_lock is taken first elsewhere)
+            }
+        }
         device = present_device; window = present_window;
         if (present_game11 && current_arm.load(std::memory_order_acquire) == static_cast<int>(Arm::ReflexGame)) device = present_game11;
         present_owner.store(device.Get(), std::memory_order_release);
@@ -572,6 +599,10 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
             token.frame_mode = mode;
         }
         frame = present_frames.Present();
+    }
+    if (live_changed) {
+        std::lock_guard<std::mutex> pl(pacer_lock);
+        rule.Reset(pacer_live.load() ? "low latency switched on; measuring with no wait" : "low latency switched off");
     }
     // Moving Reflex to another device: the one left behind is switched off first, so only one is ever paced.
     if (last_timed && last_timed.Get() != device.Get()) {
@@ -591,7 +622,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags)
         if (game11_timed && async_marker11) AsyncPresentMark(device.Get(), frame, OUT_OF_BAND_PRESENT_START);
         if (r != NVAPI_OK) { std::lock_guard<std::mutex> lock(present_lock); ++present_error_count; present_last = r; }
     }
-    if (frame && pacer_test_on.load(std::memory_order_acquire)) {
+    if (frame && PacerOn()) {
         std::lock_guard<std::mutex> lock(pacer_lock);
         auto& r = records[frame % records.size()];
         r = {}; r.id = frame; r.start_us = pacer_last_start; r.entry_us = entry_us; r.arm = ab.arm; r.window = ab.window_id; r.counted = ab.Counting(entry_us);
@@ -613,7 +644,7 @@ void GamePresentEnd(const PresentToken& token)
         if (game11) AsyncPresentMark(device, token.frame, OUT_OF_BAND_PRESENT_END);
     }
     float pacer_wait = 0;
-    const bool pacing = token.frame && t_pacer_frame == token.frame && pacer_test_on.load(std::memory_order_acquire);
+    const bool pacing = token.frame && t_pacer_frame == token.frame && PacerOn();
     if (pacing) {
         const uint64_t return_us = NowUs();
         // A DX12 game: mark the end of its frame's card work on its own queue (a DX11 game's proxy copy did it).

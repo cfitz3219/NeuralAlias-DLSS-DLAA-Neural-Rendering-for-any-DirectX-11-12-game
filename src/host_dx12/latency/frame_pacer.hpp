@@ -121,8 +121,11 @@ private:
         run_interval = run_interval > 0 ? run_interval + (f.interval_ms - run_interval) / 8.f : f.interval_ms;
         if (++guard_n < 8 || interval0 <= 0) return;
         guard_n = 0;
-        if (run_interval > interval0 * (1.f + kFpsLoss) + 0.05f) { scale *= 0.8f; ++guard_cuts; }
-        else if (run_interval < interval0 * (1.f + kFpsLoss / 2.f)) scale = (std::min)(1.f, scale + 0.05f);
+        // When the card is the limit, frames cannot come faster than the card makes them, wait or not:
+        // a game that moved into heavier scenery since the no-wait measurement is not a loss caused by us.
+        const float allowed = (std::max)(interval0, CardFresh() ? card : 0.f);
+        if (run_interval > allowed * (1.f + kFpsLoss) + 0.05f) { scale *= 0.8f; ++guard_cuts; }
+        else if (run_interval < allowed * (1.f + kFpsLoss / 2.f)) scale = (std::min)(1.f, scale + 0.05f);
     }
     float Decide(const PacerInput& f, bool first)
     {
