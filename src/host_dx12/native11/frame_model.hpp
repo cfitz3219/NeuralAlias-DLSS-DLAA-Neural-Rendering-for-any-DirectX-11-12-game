@@ -402,9 +402,17 @@ public:
     }
 
     // ---- feeding (in GPU order: immediate events live, list events at execute) ----
+    // Immediate CB writes need only the resource id. Deferred playback uses
+    // the same ordinal/version update from the full event.
+    uint32_t FeedCbUpdate(Id resource)
+    {
+        ++events_;
+        return track_camera_ ? ++cb_version_[resource] : 0;
+    }
     // Returns, for CbUpdate, the buffer's new version (the engine files its bytes under it).
     uint32_t Feed(const Event& e)
     {
+        if (e.kind == Kind::CbUpdate) return FeedCbUpdate(e.resource);
         ++events_;
         switch (e.kind) {
         case Kind::Draw: Draw(e); break;
@@ -432,7 +440,7 @@ public:
             }
             break;
         case Kind::ColorWrite: target_[e.resource].last_other_write = events_; break;
-        case Kind::CbUpdate: return track_camera_ ? ++cb_version_[e.resource] : 0; // nodes stay put: Memo may point at them
+        case Kind::CbUpdate: break; // handled above (nodes stay put: Memo may point at them)
         }
         return 0;
     }
@@ -738,7 +746,7 @@ private:
             if (track_camera_) {
                 CountCbs(e);
                 if (sel_.camera_cb && sel_.camera_slot >= 0 && e.cb[sel_.camera_slot] == sel_.camera_cb)
-                    ++camera_versions_[CbVersion(sel_.camera_cb)];
+                    ++camera_versions_[CbVersionAt(sel_.camera_slot, sel_.camera_cb)];
             }
         } else if (sel_.valid() && e.rt0 == sel_.color) {
             ++overlay_draws_;
@@ -759,9 +767,12 @@ private:
                 m.cb = e.cb[i];
                 m.use = &cb_scene_[{e.cb[i], i}];
             }
-            if (!m.version) { // never updated as far as we know: asked again, the first update may have come
+            // Entries only grow while this memo lives. A previously absent
+            // version can appear only when another node has been added.
+            if (!m.version && m.known_versions != cb_version_.size()) {
                 const auto known = cb_version_.find(e.cb[i]);
                 if (known != cb_version_.end()) m.version = &known->second;
+                m.known_versions = cb_version_.size();
             }
             if (!m.range || m.first != e.cb_first[i] || m.count != e.cb_count[i]) {
                 m.range = &cb_ranges_[{e.cb[i], i, e.cb_first[i], e.cb_count[i]}];
@@ -1152,6 +1163,7 @@ private:
         CbUse* use = nullptr;
         CbUse* range = nullptr;
         const uint32_t* version = nullptr;
+        size_t known_versions = 0;
     };
     struct Memo {
         Memo() = default;

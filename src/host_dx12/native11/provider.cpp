@@ -52,6 +52,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
+#include "host_dx12/native11/camera_uploads.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
@@ -659,6 +660,8 @@ uint32_t g_rotation_misses = 0;   // found while keeping everything, then no byt
 bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 bool g_prev_found_collecting = false;
 std::unordered_map<Id, CameraUploads> g_cb_latest;
+CameraCopies g_camera_scratch;
+CameraCopies::Counts g_copy_counts; // small immediate writes in the same window as SayDrawRecords
 // native11/quick-draw-records: where the last scene draw's upload records are, per binding slot. Both maps keep their
 // elements in place while others are added, so a pointer holds until something is taken out: every such place calls
 // ForgetUploadPlaces. `absent`: the buffer had no kept upload when `added` uploads had ever been first kept.
@@ -697,6 +700,7 @@ uint64_t g_scene_key[2] = {};             // colour and depth lifetime ids
 std::atomic<uint8_t> g_camera_use{static_cast<uint8_t>(CameraUse::Required)};
 std::atomic<bool> g_eval_paused{false}, g_camera_suspended{false};
 std::atomic<void (*)()> g_present_start{nullptr}; // SetPresentStart
+std::atomic<void (*)()> g_resize_start{nullptr}; // SetResizeStart
 uint32_t g_camera_failures = 0, g_camera_retry_frames = 0;
 bool g_frame_delivered = false;
 std::atomic<Id> g_last_scene_input{0};
@@ -2464,18 +2468,20 @@ void SayDrawRecords()
     frames = 0;
     const auto [reused, found] = g_model.TakeRecordCounts();
     const bool on = g_quick_records.load(std::memory_order_relaxed);
-    if (windows < 2 || windows % 30 == 0)
+    if (windows < 2 || windows % 30 == 0 || (g_copy_counts.copied && windows % 5 == 0))
         na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} "
-                           "native11_lean_records{on=%d empty_tables_skipped=%llu driver_size_asks_skipped=%llu} why=\"%s\"",
+                           "native11_lean_records{on=%d empty_tables_skipped=%llu driver_size_asks_skipped=%llu small_immediate_copies{total=%llu reused_storage=%llu}} why=\"%s\"",
                            on ? 1 : 0, static_cast<unsigned long long>(reused), static_cast<unsigned long long>(found),
                            static_cast<unsigned long long>(g_places_reused), static_cast<unsigned long long>(g_places_found),
                            g_lean_records.load(std::memory_order_relaxed) ? 1 : 0,
                            static_cast<unsigned long long>(g_lean_tables_skipped.load(std::memory_order_relaxed)),
                            static_cast<unsigned long long>(g_lean_desc_skipped.load(std::memory_order_relaxed)),
+                           static_cast<unsigned long long>(g_copy_counts.copied), static_cast<unsigned long long>(g_copy_counts.reused),
                            on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
                               : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
     ++windows;
     g_places_reused = g_places_found = 0;
+    g_copy_counts = {};
 }
 // `ws` and `ps`: the slots the relative layout names for the world range and the projection range.
 void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world, const CameraUpload& projection)
@@ -3462,7 +3468,7 @@ void CensusTick(ID3D11DeviceContext* c, Ctx* x)
     if (x->deferred) return;
     const uint8_t st = s.state.load(std::memory_order_relaxed);
     if (st == PassCensus::Idle) {
-        if (!s.want_start.exchange(false, std::memory_order_relaxed)) return;
+        if (!s.want_start.load(std::memory_order_relaxed) || !s.want_start.exchange(false, std::memory_order_relaxed)) return;
         ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire);
         if (!dev) return;
         Inside in;
@@ -3480,7 +3486,7 @@ void CensusTick(ID3D11DeviceContext* c, Ctx* x)
         return;
     }
     if (st == PassCensus::Active) {
-        if (!s.want_close.exchange(false, std::memory_order_relaxed)) return;
+        if (!s.want_close.load(std::memory_order_relaxed) || !s.want_close.exchange(false, std::memory_order_relaxed)) return;
         Inside in;
         c->End(s.disjoint.Get());
         s.polls = 0;
@@ -3767,19 +3773,36 @@ void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size
 {
     Ctx* x = Get(c);
     if (!x) return;
+    const Id id = IdOf(r);
+    const bool keep = bytes && size && IsCandidate(id);
+    uint64_t inc = 0;
+    if (keep) {
+        Inside in;
+        inc = IncarnationOf(r);
+    }
+    const auto remember_lifetime = [&] {
+        if (g_cb_incarnation.size() > 256) g_cb_incarnation.clear();
+        g_cb_incarnation[id] = inc;
+    };
+    // Lean records: a small immediate write has no draw or read boundary, so only its version (in order, also for
+    // writes with no bytes kept) and its bytes are filed, in reusable storage that no one else holds any more.
+    if (!x->deferred && !windows && size <= CameraCopies::kMaxBytes && g_lean_records.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> l(g_mu);
+        const uint32_t v = g_model.FeedCbUpdate(id);
+        if (keep) {
+            remember_lifetime();
+            CameraUploads uploads;
+            uploads.primary.bytes = g_camera_scratch.Copy(bytes, size, g_copy_counts);
+            SaveCameraUpload(id, v, std::move(uploads));
+        }
+        return;
+    }
     Event e;
     e.kind = Kind::CbUpdate;
-    e.resource = IdOf(r);
-    const bool keep = IsCandidate(e.resource) && bytes && size;
+    e.resource = id;
     if (keep) {
-        uint64_t inc = 0;
-        {
-            Inside in;
-            inc = IncarnationOf(r);
-        }
         std::lock_guard<std::mutex> l(g_mu);
-        if (g_cb_incarnation.size() > 256) g_cb_incarnation.clear();
-        g_cb_incarnation[e.resource] = inc;
+        remember_lifetime();
     }
     CameraUploads uploads;
     if (keep && windows) {
@@ -6598,6 +6621,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_camera_suspended.store(true, std::memory_order_relaxed);
             g_held.valid = false;
             g_cb_latest.clear();
+            g_camera_scratch = {};
             ForgetUploadPlaces();
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
@@ -7199,7 +7223,11 @@ void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted)
     g_post_screen.PresentResult(ordinal, accepted);
     g_lit.screen.PresentResult(ordinal, accepted);
 }
-void BeforeResize(void* swapchain) { ReleaseResizeInputs(static_cast<IDXGISwapChain*>(swapchain)); }
+void BeforeResize(void* swapchain)
+{
+    if (const auto start = g_resize_start.load(std::memory_order_acquire)) start(); // before g_mu and any release
+    ReleaseResizeInputs(static_cast<IDXGISwapChain*>(swapchain));
+}
 void AfterResize(void* swapchain, long result) { UpdateResizeExtent(static_cast<IDXGISwapChain*>(swapchain), result); }
 OwnWorkScope::OwnWorkScope() : was_(t_inside) { t_inside = true; }
 OwnWorkScope::~OwnWorkScope() { t_inside = was_; }
@@ -7278,6 +7306,7 @@ void Uninstall()
     g_frame_delivered = false;
     g_frame_delivered_lit = false;
     g_cb_latest.clear();
+    g_camera_scratch = {};
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     g_large_cb_windows.clear();
@@ -7338,6 +7367,7 @@ static void ResetCameraAcquisition()
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_held.valid = false;
     g_cb_latest.clear();
+    g_camera_scratch = {};
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     g_large_cb_windows.clear();
@@ -7354,6 +7384,7 @@ void SetComparisonRecording(bool enabled)
 }
 
 void SetPresentStart(void (*fn)()) { g_present_start.store(fn, std::memory_order_release); }
+void SetResizeStart(void (*fn)()) { g_resize_start.store(fn, std::memory_order_release); }
 void NoteLateRefusal(uint64_t frame)
 {
     std::lock_guard<std::mutex> l(g_mu);
