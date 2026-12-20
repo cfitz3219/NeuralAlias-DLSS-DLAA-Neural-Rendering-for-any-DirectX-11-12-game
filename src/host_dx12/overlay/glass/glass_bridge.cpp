@@ -376,7 +376,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     else if (!l.last_gameplay.confirmed && l.latency_result != 0)
         status = "No GPU timing from the driver.";
     char text[192];
-    if (s.frame_pacer && (!status || l.pacer_comparison.saved.on.n))
+    if (s.frame_pacer)
         l.pacer_comparison.Format(text);
     else l.last_gameplay.FormatGameplay(text, status);
     s.reflex_note = text;
@@ -520,13 +520,6 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
         s.fg_x3 = !fsr && na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported); // FSR 3.1 generates one picture (x2)
         if (fsr && s.fg_count > 1) s.fg_count = 1;
-        const auto rates = na::present::LastFixedRates();
-        if (fg_on && !st.fg_mode.load() && rates.multiplier == unsigned(s.fg_count + 1)) {
-            char output[128];
-            std::snprintf(output, sizeof output, "Last x%u | %.0f rendered | %.0f produced | %.0f sent to Windows (FPS)",
-                          rates.multiplier, rates.rendered, rates.produced, rates.accepted);
-            s.fg_rates = output;
-        }
         const auto model = na::present::GetFrameGenModel();
         s.fg_model = static_cast<int>(model.chosen);
         s.fg_model_note = model.why;

@@ -504,7 +504,6 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC
     const void* caller = _ReturnAddress();
     const HRESULT hr = g_orig_get_desc(sc, d);
     if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) {
-        d->BufferCount = na::present::ClientBufferCount(sc, d->BufferCount);
         na::on12::RewriteDesc(sc, d); // DX11 bridge: the game sees the D3D11 description it asked for
         if (use_borderless() && na::native_present::GameCaller(caller) && game_told_fullscreen(sc)) d->Windowed = FALSE;
         if (na::j2::RenderSmall() && na::native_present::GameCaller(caller)) na::native_present::RewriteDesc(d);
@@ -515,10 +514,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DE
 {
     const void* caller = _ReturnAddress();
     const HRESULT hr = g_orig_get_desc1(sc, d);
-    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) {
-        d->BufferCount = na::present::ClientBufferCount(sc, d->BufferCount);
-        na::on12::RewriteDesc1(sc, d);
-    }
+    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) na::on12::RewriteDesc1(sc, d);
     if (SUCCEEDED(hr) && d && na::j2::RenderSmall() && na::native_present::GameCaller(caller)) {
         HWND w = nullptr;
         { na::native_present::NativeScope native; if (FAILED(sc->GetHwnd(&w))) w = nullptr; }
@@ -5332,7 +5328,6 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
             na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
             return DXGI_ERROR_INVALID_CALL;
         }
-        if (!count) count = na::present::ClientBufferCount(sc, 0);
         const auto result = g_orig_resize(sc, count, w, h, fmt, flags);
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
@@ -5353,7 +5348,6 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
     // DX11 bridge: D3D12 chain parameters; the game's buffer waits for the verdict. Our copies
     // still running refuse the resize with nothing changed; the presenter's transaction closes too.
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;}
-    if (!count) count = na::present::ClientBufferCount(sc, 0);
     const auto result=g_orig_resize(sc,count,w,h,fmt,flags);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);
@@ -5383,7 +5377,6 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         }
         // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
         const bool proxy = na::on12::NativeProxy(sc);
-        if (!count) count = na::present::ClientBufferCount(sc, 0);
         const auto result = g_orig_resize1(sc, count, w, h, fmt, flags, proxy ? nullptr : node_masks, proxy ? nullptr : queues);
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
@@ -5400,7 +5393,6 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
     if(!na::present::BeforeResize(sc))return DXGI_ERROR_INVALID_CALL; // outstanding buffer use; size unchanged
     na::present::TranslateResize(sc,&w,&h); // render-small: the real chain follows the window
     if(!na::on12::BeforeResize(sc,&count,&fmt,&flags)){na::present::AfterResize(sc,DXGI_ERROR_INVALID_CALL);return DXGI_ERROR_INVALID_CALL;} // DX11 bridge; same contract as ResizeBuffers
-    if (!count) count = na::present::ClientBufferCount(sc, 0);
     const auto result=g_orig_resize1(sc, count, w, h, fmt, flags, node_masks, queues);
     na::on12::AfterResize(sc,result);
     na::present::AfterResize(sc,result);

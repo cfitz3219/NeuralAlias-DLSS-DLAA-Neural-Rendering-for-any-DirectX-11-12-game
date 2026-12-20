@@ -410,23 +410,17 @@ struct PacerComparison {
     }
     template<size_t N>
     void Format(char (&text)[N]) const {
-        if (saved.on.n) {
-            const int off = int(saved.off.Mean() * 100.f + .5f);
-            const int on = int(saved.on.Mean() * 100.f + .5f);
-            const char* label = saved.automatic ? "Off (warm-up)" : "Off";
-            if (!saved.on.waited)
-                std::snprintf(text, N, "Last play | Frame to GPU | %s %.2f ms | On %.2f ms (no wait applied)", label, off/100., on/100.);
-            else
-                std::snprintf(text, N, "Last play | Frame to GPU | %s %.2f ms | On %.2f ms (%+.2f ms)",
-                              label, off/100., on/100., (on-off)/100.);
-            return;
+        // Keep the last complete gameplay comparison visible during Home.
+        // Never turn an absent report into a measurement of zero.
+        const Pair* best = saved.on.n ? &saved : nullptr;
+        if (!best) {
+            for (const auto& p : pending)
+                if (p.off.n >= 4 && (!best || p.last > best->last)) best = &p;
         }
-        const Pair* best = nullptr;
-        for (const auto& p : pending) if (p.off.n >= 4 && (!best || p.last > best->last)) best = &p;
-        if (best) std::snprintf(text, N, "Frame to GPU | Off %.2f ms | %s", best->off.Mean(),
-            setup.mode > 0 ? "Measuring On during gameplay." : "Turn on to compare.");
-        else std::snprintf(text, N, "%s", setup.mode > 0 ?
-            "Off and On are measured automatically during gameplay." : "Measuring Off during gameplay.");
+        char off[24] = "--", on[24] = "--";
+        if (best && best->off.n >= 4) std::snprintf(off, sizeof off, "%.2f", best->off.Mean());
+        if (best && best->on.n >= 4) std::snprintf(on, sizeof on, "%.2f", best->on.Mean());
+        std::snprintf(text, N, "Latency   Off %s ms   |   On %s ms", off, on);
     }
 };
 

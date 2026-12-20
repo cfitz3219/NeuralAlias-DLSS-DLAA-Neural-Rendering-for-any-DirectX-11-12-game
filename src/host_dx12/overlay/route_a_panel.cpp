@@ -856,10 +856,14 @@ void DrawLatencyDetails()
     using namespace na::ui;
     const auto s = na::latency::GetStats(); const auto p = na::present::GetStats();
     char text[512];
+    if (na::latency::UsesFramePacer()) {
+        s.pacer_comparison.Format(text);
+        Hint(text);
+        return;
+    }
     snprintf(text, sizeof(text), "Generated pictures ready: %.1f ms (95%% %.1f, %u samples). Real picture submitted: %.1f ms (95%% %.1f). These start at game Present, not at your input, and exclude scanout.", p.ready_age.mean, p.ready_age.p95, p.ready_age.count, p.real_age.mean, p.real_age.p95); Hint(text);
     snprintf(text, sizeof(text), "Submission interval %.2f ms (95%% %.2f); Present call %.2f ms. V-Sync interval %u; driver V-Sync override %s; fullscreen VRR %s.", p.submit_interval.mean, p.submit_interval.p95, p.present_call.mean, p.requested_sync, !s.status_valid ? "unknown" : s.vsync_override ? "On" : "Off", !s.status_valid || !s.foreground ? "unknown" : s.fullscreen_vrr ? "On" : "not reported"); Hint(text);
-    if (na::latency::UsesFramePacer()) s.pacer_comparison.Format(text);
-    else s.last_gameplay.FormatGameplay(text);
+    s.last_gameplay.FormatGameplay(text);
     Hint(text);
     snprintf(text, sizeof(text), "Engine timing: %llu complete frames, %llu rejected phases, %llu driver errors. Matched frame IDs are carried through the presentation queue.", static_cast<unsigned long long>(s.engine_complete), static_cast<unsigned long long>(s.engine_rejected), static_cast<unsigned long long>(s.engine_errors)); Hint(text);
     snprintf(text, sizeof(text), "Incoming timing calls: sleep %llu, simulation start %llu, input sample %llu. Observation %s; lost observations %llu. Call counts alone do not verify engine placement.", static_cast<unsigned long long>(s.audit.calls[na::latency::NativeAudit::Sleep].count), static_cast<unsigned long long>(s.audit.calls[0].count), static_cast<unsigned long long>(s.audit.calls[6].count), s.sleep_observer && s.marker_observer ? "active" : "incomplete", static_cast<unsigned long long>(s.audit_dropped)); Hint(text);

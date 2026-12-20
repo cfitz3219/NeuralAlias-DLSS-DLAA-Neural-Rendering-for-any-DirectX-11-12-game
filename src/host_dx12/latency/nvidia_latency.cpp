@@ -622,9 +622,10 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
         NV_ASYNC_FRAME_MARKER_PARAMS p{};
         p.version = NV_ASYNC_FRAME_MARKER_PARAMS_VER;
         p.frameID = shot.frame;
-        p.markerType = type;
-        // The real frame ID stays the same across all its pictures. Keep
-        // vendor-only fields zero, as in the Streamline queue implementation.
+        // SetAsyncFrameMarker already selects the asynchronous path. The
+        // driver accepts PRESENT_START/END here on both APIs. The distinct
+        // OUT_OF_BAND values are for PCL and the regular marker fallback.
+        p.markerType = end ? PRESENT_END : PRESENT_START;
         status = renderer_mark ? async_marker11(device.Get(), &p) : async_marker(private_queue, &p);
         if (status == NVAPI_OK) pcl::Mark(static_cast<uint32_t>(type), shot.frame);
     }

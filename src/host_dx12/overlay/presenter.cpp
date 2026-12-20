@@ -65,7 +65,6 @@ Originals g_orig;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
 std::atomic<uint64_t> g_generated_dropped{0};
-FixedRates g_fixed_rates{};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
@@ -281,7 +280,8 @@ struct Chain {
     std::thread live_prep;
     ULONGLONG live_retry_after = 0;           // a refused preparation (memory budget) is asked again after this tick
     uint32_t live_interps = 0;                // generated pictures per frame the live textures hold (x2: 1, x3: 2)
-    ULONGLONG live_off_since = 0;             // x2 turned Off at this tick with its textures still held (0: not)
+    ULONGLONG live_off_since = 0;
+    UINT64 live_last_render = 0, live_last_display = 0;
     ULONGLONG regrow_since = 0;               // another count or model was chosen at this tick and the release is still waiting (0: not)
     bool regrow_said = false;                 // the log already said what that release waits for
     ComPtr<ID3D12QueryHeap> off_queries;      // 2 per slot: before / after the Off path's copy (presentation queue)
@@ -331,9 +331,6 @@ struct Chain {
 };
 Chain g_chains[kChains];
 std::atomic<ID3D12CommandQueue*> g_private_queues[kChains]{};
-// Descriptor queries can re-enter DXGI under a driver lock. Do not take the
-// presenter mutex just to translate the physical flip-ring length.
-std::atomic<IDXGISwapChain*> g_extra_buffer[kChains]{};
 std::mutex g_chains_m;
 
 void hold_generated(Chain& chain)
@@ -658,28 +655,13 @@ bool ensure_ready_locked(Chain& c)
         }
         // Only real buffers change queue ownership. The game holds proxies.
         // Setup/resize runs with no worker jobs or retained real buffers.
-        const UINT original = c.desc.BufferCount;
-        // With only two buffers, one may be scanning out and the other
-        // waiting for the next refresh. Give the private queue a third
-        // destination. The game keeps both original proxies and indices.
-        const bool spare = ScreenSync() && original == 2 && SupportsLatestFrame(c.desc) &&
-            !(c.desc.Flags & (DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY | DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED |
-                              DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
-        const UINT physical = spare ? 3u : original;
-        std::vector<UINT> masks(physical, 1);
-        std::vector<IUnknown*> queues(physical, c.presentation_queue.Get());
-        auto bind = [&](UINT count) {
-            return g_orig.resize_queues(c.sc3.Get(), count, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height,
-                c.desc.BufferDesc.Format, c.desc.Flags, masks.data(), queues.data());
-        };
-        HRESULT hr = bind(physical);
-        if (spare && SUCCEEDED(hr)) {
-            c.desc.BufferCount = physical;
-            g_extra_buffer[&c-g_chains].store(c.sc, std::memory_order_release);
-        } else if (spare) {
-            na::eventlog::Emit("fg_buffers", "extra buffer declined hr=0x%08X", static_cast<unsigned>(hr));
-            hr = bind(original);
-        }
+        // Leave the physical buffer count and DXGI's public descriptor in
+        // agreement, including for external overlays and count-zero resizes.
+        std::vector<UINT> masks(c.desc.BufferCount, 1);
+        std::vector<IUnknown*> queues(c.desc.BufferCount, c.presentation_queue.Get());
+        const HRESULT hr = g_orig.resize_queues(c.sc3.Get(), c.desc.BufferCount,
+            c.desc.BufferDesc.Width, c.desc.BufferDesc.Height, c.desc.BufferDesc.Format,
+            c.desc.Flags, masks.data(), queues.data());
         c.queues_bound = SUCCEEDED(hr);
         na::eventlog::Emit("fg_buffers", "game=%u physical=%u independent=%u",
             c.proxy_count.load(), c.desc.BufferCount, c.queues_bound ? 1u : 0u);
@@ -820,6 +802,7 @@ bool release_size_dependent_locked(Chain& c)
     if (!drain_locked(c, 2000) || !wait_fence(c, c.last_signal.load(), 2000) || !wait_presentation(c,c.presentation_last.load(),2000)) return false;
     if (g_live.load(std::memory_order_acquire)) { // drained above: the next frames start on the game's thread
         c.live_ready.store(false, std::memory_order_release);
+        c.live_off_since = 0;
         g_live_ready.store(0);
         c.worker_owner = false;
         g_inline_owner.store(1);
@@ -1015,6 +998,7 @@ void prepare_live_locked(Chain& c)
 void release_live_locked(Chain& c, const char* why_now = nullptr)
 {
     c.live_ready.store(false, std::memory_order_release);
+    c.live_off_since = 0;
     c.live_interps = 0;
     c.coverage_fence = 0;
     c.coverage_source.Reset();
@@ -1715,11 +1699,6 @@ DWORD WINAPI present_thread(LPVOID p)
             if (elapsed >= c.qpc.QuadPart * 2) {
                 const double seconds = double(elapsed) / double(c.qpc.QuadPart);
                 const double n = static_cast<double>(stat.groups);
-                {
-                    std::lock_guard<std::mutex> metrics(g_metrics_m);
-                    g_fixed_rates = {steps, n / seconds, (n + double(stat.generated)) / seconds,
-                                     double(stat.reals + stat.accepted) / seconds};
-                }
                 na::eventlog::Emit("fg_fast_sync", "api=%s real_fps=%.1f produced_fps=%.1f accepted_fps=%.1f replaced=%llu busy=%llu late=%llu "
                     "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu",
                     job.picture.native11 ? "dx11" : "dx12", n / seconds, (n + double(stat.generated)) / seconds,
@@ -2434,14 +2413,6 @@ void apply_latency_locked(Chain& c, uint32_t count)
 bool Enabled() { return g_enabled.load(std::memory_order_acquire); }
 bool IsPresentThread() { return GetCurrentThreadId() == g_present_thread_id.load(std::memory_order_relaxed); }
 
-UINT ClientBufferCount(IDXGISwapChain* sc, UINT count)
-{
-    if (sc && (count == 3 || !count))
-        for (auto& owner : g_extra_buffer)
-            if (owner.load(std::memory_order_acquire) == sc) return 2;
-    return count;
-}
-
 bool Proxied(IDXGISwapChain* sc)
 {
     if (!Enabled() || !sc) return false;
@@ -2461,7 +2432,6 @@ bool NoteExternalOwner(IDXGISwapChain* sc) {
 void AfterResize(IDXGISwapChain* sc,HRESULT result) {
     Chain* c=nullptr;{std::lock_guard<std::mutex> lock(g_chains_m);c=find_chain(sc);}
     if(!c)return;std::lock_guard<std::mutex> lock(c->m);
-    if(SUCCEEDED(result)) g_extra_buffer[c-g_chains].store(nullptr, std::memory_order_release);
     if(FAILED(result) && g_upscale.load(std::memory_order_acquire)){ // render-small: a pending live size did not happen
         const auto st=na::native_present::GetSizeState();
         if(st.request && st.request_delivered)na::native_present::CompleteResize(st.request,false,{});
@@ -2771,12 +2741,23 @@ HRESULT Present(const PresentArgs& a)
         if (family_switch && !ready && !c->worker_owner && backlog_now == 0 && !c->live_prep.joinable() && fg::Holding() && fg::InputsQuiet() &&
             wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0))
             fg::Shutdown(); // no textures, but the inputs' copies (or a refused earlier release) are still held
-        if (fg_on || c->worker_owner || !ready) c->live_off_since = 0;
+        if (fg_on || c->worker_owner || backlog_now || !ready) c->live_off_since = 0;
         else {
             const ULONGLONG now_ms = GetTickCount64();
-            if (!c->live_off_since) c->live_off_since = now_ms;
-            else if ((regrow || family_switch || now_ms - c->live_off_since >= kLiveReleaseAfterMs) && fg::InputsQuiet() && backlog_now == 0 && !c->live_prep.joinable() &&
-                     wait_fence(*c, c->last_signal.load(), 0) && wait_presentation(*c, c->presentation_last.load(), 0)) {
+            // The worker is drained. Subsequent inline frames read the game
+            // proxy directly and cannot touch the retiring FG textures. Save
+            // both queue positions once. Chasing every inline Present here can
+            // leave x3 preparing for the entire session on a busy display.
+            if (!c->live_off_since) {
+                c->live_off_since = now_ms;
+                c->live_last_render = c->last_signal.load(std::memory_order_acquire);
+                c->live_last_display = c->presentation_last.load(std::memory_order_acquire);
+            }
+            if ((regrow || family_switch || now_ms - c->live_off_since >= kLiveReleaseAfterMs) &&
+                fg::InputsQuiet() && !c->live_prep.joinable() &&
+                wait_fence(*c, c->live_last_render, 0) && wait_presentation(*c, c->live_last_display, 0)) {
+                if (regrow) na::eventlog::Emit("fg_retire", "previous_x=%u requested_x=%u drain_ms=%llu render=%llu display=%llu",
+                    c->live_interps + 1, live_wanted() + 1, now_ms - c->live_off_since, c->live_last_render, c->live_last_display);
                 const auto lv_before = g_model_remake.load(std::memory_order_acquire);
                 release_live_locked(*c, regrow ? (model_now ? "another model was chosen" : "another count was chosen") : family_switch ? "DLSS or FSR 3.1 was chosen" : nullptr);
                 c->live_off_since = 0;
@@ -3310,12 +3291,6 @@ HRESULT Present(const PresentArgs& a)
     return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff
 }
 
-FixedRates LastFixedRates()
-{
-    std::lock_guard<std::mutex> metrics(g_metrics_m);
-    return g_fixed_rates;
-}
-
 Stats GetStats()
 {
     Stats s{};
@@ -3416,14 +3391,13 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.off_queries.Reset();
     c.off_readback.Reset();
     c.live_ready.store(false);
+    c.live_off_since = 0;
     c.worker_owner = false;
     for (Slot& s : c.slots) { s.hudfree.Reset(); s.off_timed = false; s.live_split = false; }
     c.fence.Reset();
     c.presentation_fence.Reset(); c.presentation_queue.Reset();
-    g_extra_buffer[&c-g_chains].store(nullptr, std::memory_order_release);
     g_private_queues[&c-g_chains].store(nullptr,std::memory_order_release);
     c.presentation_next=1; c.presentation_last=0; c.queues_bound=false; c.stats={};
-    { std::lock_guard<std::mutex> metrics(g_metrics_m); g_fixed_rates = {}; }
     if (c.fence_event) CloseHandle(c.fence_event);
     c.fence_event = nullptr;
     c.fence_next = 1;
