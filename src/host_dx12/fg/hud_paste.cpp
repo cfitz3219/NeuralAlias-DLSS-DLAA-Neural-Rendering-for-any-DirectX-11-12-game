@@ -16,7 +16,7 @@ namespace {
 constexpr char kShader[] = R"(
 Texture2D<float4> real_frame : register(t0);
 Texture2D<float4> hud_free : register(t1);
-cbuffer K : register(b0) { uint w, h; };
+cbuffer K : register(b0) { uint w, h, ow, oh; }; // the drawn picture's size (and the scaled paste's output size)
 // NA_PICTURE (na::color::ShaderMode): 2 linear FP16 (the proven rule), 0 SDR display-encoded
 // (the stored value is already in display terms), 1 PQ (decoded to the linear scale of mode 2).
 #if NA_PICTURE == 0
@@ -61,6 +61,58 @@ void main(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0) coverage[0] = hits;
 }
+#elif SCALED
+// The smaller window: `generated` is the DLSS picture at the full size (ow x oh); the pair is at the drawn size (w x h).
+// Where the drawn picture differs from its HUD-free one (the same rule, widened by one pixel), its interface is laid
+// over DLSS's picture, scaled up with Catmull-Rom clamped to its four nearest pixels (edges kept, no ringing).
+RWTexture2D<float4> generated : register(u0);
+SamplerState linear_clamp : register(s0);
+float4 sharp(float2 uv)
+{
+    float2 size = float2(w, h);
+    float2 sp = uv * size;
+    float2 t1 = floor(sp - 0.5) + 0.5;
+    float2 f = sp - t1;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t12 = (t1 + w2 / w12) / size, t0 = (t1 - 1.0) / size, t3 = (t1 + 2.0) / size;
+    float4 r = real_frame.SampleLevel(linear_clamp, float2(t12.x, t0.y), 0) * (w12.x * w0.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t0.x, t12.y), 0) * (w0.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, t12, 0) * (w12.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t3.x, t12.y), 0) * (w3.x * w12.y) +
+               real_frame.SampleLevel(linear_clamp, float2(t12.x, t3.y), 0) * (w12.x * w3.y);
+    r /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    int2 b = int2(floor(sp - 0.5));
+    int2 lo = clamp(b, int2(0, 0), int2(w - 1, h - 1)), hi = clamp(b + 1, int2(0, 0), int2(w - 1, h - 1));
+    float4 a = real_frame[lo], c = real_frame[int2(hi.x, lo.y)], d = real_frame[int2(lo.x, hi.y)], e = real_frame[hi];
+    return clamp(r, min(min(a, c), min(d, e)), max(max(a, c), max(d, e)));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= ow || id.y >= oh) return;
+    float2 uv = (float2(id.xy) + 0.5) / float2(ow, oh);
+    float2 sp = uv * float2(w, h) - 0.5;
+    int2 b = int2(floor(sp));
+    float2 f = sp - float2(b);
+    // The flags of the 4x4 drawn pixels around this point, then each of the four nearest widened by one pixel.
+    uint flag[16];
+    [unroll] for (int i = 0; i < 16; ++i) flag[i] = hud_at(b + int2(i % 4 - 1, i / 4 - 1));
+    float m[4];
+    [unroll] for (int k = 0; k < 4; ++k) {
+        int cx = k % 2 + 1, cy = k / 2 + 1;
+        uint any = 0;
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+            [unroll] for (int dx = -1; dx <= 1; ++dx) any |= flag[(cy + dy) * 4 + cx + dx];
+        m[k] = float(any);
+    }
+    float cover = lerp(lerp(m[0], m[1], f.x), lerp(m[2], m[3], f.x), f.y);
+    if (cover <= 0.0) return;
+    generated[id.xy] = lerp(generated[id.xy], sharp(uv), cover);
+}
 #else
 RWTexture2D<float4> generated : register(u0);
 groupshared uint flags[18 * 18];
@@ -90,8 +142,13 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     p[0].DescriptorTable = {2, ranges};
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    p[1].Constants = {0, 0, 2};
-    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    p[1].Constants = {0, 0, 4}; // w, h (and the scaled paste's output size)
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rd{2, p, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig, err, code;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root_))))
@@ -102,8 +159,8 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
     ComPtr<ID3D12PipelineState> made[kEncodings];
     for (uint32_t e = 0; e < kEncodings; ++e) {
         char mode[2] = {char('0' + e), 0};
-        auto compile = [&](bool measure, ComPtr<ID3D12PipelineState>& result) {
-            const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {nullptr, nullptr}};
+        auto compile = [&](bool measure, ComPtr<ID3D12PipelineState>& result, bool scaled = false) {
+            const D3D_SHADER_MACRO defines[] = {{"NA_PICTURE", mode}, {"MEASURE_COVERAGE", measure ? "1" : "0"}, {"SCALED", scaled ? "1" : "0"}, {nullptr, nullptr}};
             code.Reset();
             err.Reset();
             if (FAILED(::na::shader_cache::Compile(kShader, sizeof(kShader) - 1, "hud_paste", defines, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err)))
@@ -115,6 +172,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
         };
         compile(false, made[e]);
         if (measure_coverage) compile(true, coverage_pso_[e]);
+        compile(false, scaled_[e], true); // the smaller window's paste (a failed one leaves that encoding's HUD in DLSS's input)
     }
     if (!made[kLinear]) return false;
     D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 3 * (kPages + (measure_coverage ? 1u : 0u)), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
@@ -145,7 +203,7 @@ bool HudPaste::Init(ID3D12Device* device, bool measure_coverage)
 
 void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, ID3D12Resource* real, ID3D12Resource* hudfree,
                     uint32_t w, uint32_t h, DXGI_FORMAT view, uint32_t page, ID3D12Resource* output,
-                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav)
+                    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav, uint32_t ow, uint32_t oh)
 {
     auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += SIZE_T(page) * 3 * inc_;
@@ -167,8 +225,8 @@ void HudPaste::Bind(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso, I
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(pso);
     list->SetComputeRootDescriptorTable(0, gpu);
-    const uint32_t k[2] = {w, h};
-    list->SetComputeRoot32BitConstants(1, 2, k, 0);
+    const uint32_t k[4] = {w, h, ow, oh};
+    list->SetComputeRoot32BitConstants(1, 4, k, 0);
 }
 
 bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated, ID3D12Resource* real, ID3D12Resource* hudfree,
@@ -185,6 +243,23 @@ bool HudPaste::Record(ID3D12GraphicsCommandList* list, ID3D12Resource* generated
     b.UAV.pResource = generated;
     list->ResourceBarrier(1, &b);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+    list->ResourceBarrier(1, &b);
+    return true;
+}
+
+bool HudPaste::RecordScaled(ID3D12GraphicsCommandList* list, ID3D12Resource* output, ID3D12Resource* real, ID3D12Resource* hudfree,
+                            uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, DXGI_FORMAT format, uint32_t slot, uint32_t encoding)
+{
+    if (!list || !output || !real || !hudfree || !w || !h || !ow || !oh || encoding >= kEncodings || !scaled_[encoding]) return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = na::color::ViewFormat(format);
+    u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    Bind(list, scaled_[encoding].Get(), real, hudfree, w, h, u.Format, slot % kPages, output, u, ow, oh);
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    b.UAV.pResource = output; // DLSS's writes land before ours
+    list->ResourceBarrier(1, &b);
+    list->Dispatch((ow + 7) / 8, (oh + 7) / 8, 1);
     list->ResourceBarrier(1, &b);
     return true;
 }

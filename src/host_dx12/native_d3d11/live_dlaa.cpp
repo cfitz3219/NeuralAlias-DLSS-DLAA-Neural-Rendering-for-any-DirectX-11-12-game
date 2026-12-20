@@ -48,6 +48,9 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
+#include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/native11/hud_free.hpp"
+#include "host_dx12/color/color_space.hpp"
 #include "core/fold_shading.hpp"
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -3014,10 +3017,21 @@ struct PresentPass {
     // History: DLSS continues only from the previous frame at the same sizes.
     uint64_t last_frame = 0;
     uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+    // The interface kept out of DLSS: DLSS is given the drawn picture without its interface (native11/hud_free), then
+    // the interface is laid over the full-size result from the drawn picture (fg/hud_paste RecordScaled).
+    na::fg::HudPaste paste;
+    bool paste_failed = false;
+    ComPtr<ID3D12Resource> keep_hudfree[kPresentRing];
+    uint64_t frames = 0;
+    // A sample of how much of the screen is separated as interface, read once its frame has completed: most of the
+    // screen is not an interface (a map, a pause screen, or a wrong copy point), so the interface goes through DLSS a while.
+    uint64_t cover_value = 0;
+    uint64_t hud_off_until = 0;
+    char hud_said[200] = "-";
 };
 std::mutex g_pass_m;
 PresentPass g_pass;
-std::atomic<uint64_t> g_present_ok{0}, g_present_refused{0};
+std::atomic<uint64_t> g_present_ok{0}, g_present_refused{0}, g_hud_kept_out{0}, g_hud_through{0};
 std::atomic<const char*> g_present_why{"no frame yet"};
 constexpr uint64_t kPresentView = kNativeView + 0x200; // its own DLSS history, apart from the frame's DLAA
 
@@ -3068,11 +3082,51 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     auto* l = g_pass.list.Get();
     if (FAILED(g_pass.alloc[si]->Reset()) || FAILED(l->Reset(g_pass.alloc[si].Get(), nullptr))) return refuse("its list could not be reset");
     constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
+    ++g_pass.frames;
+    // The interface: kept out of DLSS where this frame's picture without it is ready, otherwise through DLSS (said once per reason).
+    const DXGI_FORMAT out_format = out->GetDesc().Format;
+    const uint32_t encoding = na::color::ShaderMode(na::color::ForStoredPicture(out_format, hdr));
+    if (g_pass.cover_value && g_pass.fence->GetCompletedValue() >= g_pass.cover_value) {
+        uint32_t hits = 0;
+        if (g_pass.paste.ReadCoverage(hits) && hits * 2 > na::fg::HudPaste::kCoverageSamples) {
+            g_pass.hud_off_until = g_pass.frames + 600;
+            na::eventlog::Emit("small_window11", "hud separated=%u/%u of the screen: not an interface; through DLSS for 600 frames",
+                               hits, na::fg::HudPaste::kCoverageSamples);
+        }
+        g_pass.cover_value = 0;
+    }
+    const char* hud_why = nullptr;
+    ComPtr<ID3D12Resource> hudfree;
+    if (g_pass.frames < g_pass.hud_off_until)
+        hud_why = "what was separated as interface covered most of the screen (a map, a pause screen, or not an interface); looked for again later";
+    else if (!g_pass.paste_failed && !g_pass.paste.Ready() && !g_pass.paste.Init(device.Get(), /*measure_coverage=*/true))
+        g_pass.paste_failed = true;
+    if (!hud_why && (g_pass.paste_failed || !g_pass.paste.ScaledReady(encoding)))
+        hud_why = "the interface paste pass could not be made for this picture's format";
+    if (!hud_why) {
+        ID3D12Resource* hf = na::native11::hud_free::EffectsPicture(&hud_why);
+        if (hf) {
+            const auto hd = hf->GetDesc();
+            if (hd.Width != rw || hd.Height != rh) hud_why = "the picture without the interface is not the size drawn";
+            else if (na::color::ViewFormat(hd.Format) != na::color::ViewFormat(frame->GetDesc().Format))
+                hud_why = "the picture without the interface is not the drawn picture's format";
+            else hudfree = hf;
+        } else if (!hud_why || !*hud_why) hud_why = "the picture without the interface is not ready";
+    }
+    {
+        const char* now = hudfree ? "" : hud_why;
+        if (strcmp(now, g_pass.hud_said) != 0) {
+            strncpy_s(g_pass.hud_said, now, _TRUNCATE);
+            if (hudfree) na::eventlog::Emit("small_window11", "hud=kept_out_of_dlss (laid over the full-size picture)");
+            else na::eventlog::Emit("small_window11", "hud=through_dlss why=\"%s\"", now);
+        }
+    }
     Barrier(l, frame, PRESENT, kRead);
     Barrier(l, out, kRead, kWrite);
     Barrier(l, d.motion.Get(), kWrite, kRead);
+    if (hudfree) Barrier(l, hudfree.Get(), D3D12_RESOURCE_STATE_COMMON, kRead);
     dlss::EvalDesc e{};
-    e.color = frame;
+    e.color = hudfree ? hudfree.Get() : frame;
     e.depth = d.depth.Get();
     e.motion = d.motion.Get();
     e.output = out;
@@ -3096,6 +3150,13 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
+    bool kept_out = false, measured = false;
+    if (ok && hudfree) {
+        kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
+        if (kept_out && !g_pass.cover_value && g_pass.frames % 8 == 0)
+            measured = g_pass.paste.MeasureCoverage(l, frame, hudfree.Get(), rw, rh, frame->GetDesc().Format, encoding);
+    }
+    if (hudfree) Barrier(l, hudfree.Get(), kRead, D3D12_RESOURCE_STATE_COMMON);
     Barrier(l, d.motion.Get(), kRead, kWrite);
     Barrier(l, frame, kRead, PRESENT);
     Barrier(l, out, kWrite, PRESENT);
@@ -3109,6 +3170,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     }
     g_pass.keep_depth[si] = d.depth;
     g_pass.keep_motion[si] = d.motion;
+    g_pass.keep_hudfree[si] = hudfree;
     ID3D12CommandList* lists[] = {l};
     dlss::BeforeExecute(queue, 1, lists);
     {
@@ -3118,6 +3180,8 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     dlss::OnExecuted(queue, 1, lists);
     g_pass.value[si] = g_pass.next++;
     queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
+    if (measured) g_pass.cover_value = g_pass.value[si];
+    (kept_out ? g_hud_kept_out : g_hud_through).fetch_add(1, std::memory_order_relaxed);
     g_pass.slot = (si + 1) % kPresentRing;
     g_pass.last_frame = d.frame;
     g_pass.rw = rw; g_pass.rh = rh; g_pass.ow = ow; g_pass.oh = oh;
@@ -3130,9 +3194,11 @@ void PresentStatus(char* out, size_t capacity)
 {
     if (!out || !capacity) return;
     const char* why = g_present_why.load(std::memory_order_relaxed);
-    std::snprintf(out, capacity, "small window (DX11): DLSS at Present %llu, stretched %llu%s%s",
+    std::snprintf(out, capacity, "small window (DX11): DLSS at Present %llu, stretched %llu, interface kept out of DLSS %llu, through DLSS %llu%s%s",
                   static_cast<unsigned long long>(g_present_ok.load(std::memory_order_relaxed)),
                   static_cast<unsigned long long>(g_present_refused.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_hud_kept_out.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_hud_through.load(std::memory_order_relaxed)),
                   why && *why ? "; last: " : "", why ? why : "");
 }
 

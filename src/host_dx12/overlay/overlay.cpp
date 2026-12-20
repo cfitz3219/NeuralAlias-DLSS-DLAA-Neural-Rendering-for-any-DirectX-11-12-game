@@ -5082,9 +5082,17 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
     // Neural Rendering wants it only while it can run: switched on, strength above zero and NVIDIA's file present
     // (the same test presenter.cpp NeuralRendering starts with). The switch alone kept up to eight full-screen
     // copies a frame going for a picture nothing read.
-    if (live) na::native11::hud_free::SetWanted(na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 ||
-                                               (na::nr::Requested(na::settings::Get()) && na::nr::HasRuntime()));
-    else if (na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
+    // And by the smaller window while the game draws small: DLSS is given the picture without the interface, and the
+    // interface is laid over the full-size result (native_d3d11 PresentUpscale).
+    const bool drawn_small = na::j2::RenderSmall() && na::present::GetStats().scaled_w != 0;
+    const bool wanted = (live && (na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 ||
+                                  (na::nr::Requested(na::settings::Get()) && na::nr::HasRuntime()))) || drawn_small;
+    // Wanting it only for the smaller window is given back when the game draws its whole screen again.
+    static std::atomic<bool> s_for_small{false};
+    if (live || drawn_small) na::native11::hud_free::SetWanted(wanted);
+    else if (s_for_small.load(std::memory_order_relaxed)) na::native11::hud_free::SetWanted(false);
+    s_for_small.store(drawn_small && !live, std::memory_order_relaxed);
+    if (!live && na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
         na::nr::NoteWaiting("Neural Rendering needs NeuralAlias's own presentation, which is not active for this game's picture.");
     // Render-small (the smaller window): the presenter owns the full-size picture the small one is upscaled into,
     // and draws the Home menu on it afterwards.
