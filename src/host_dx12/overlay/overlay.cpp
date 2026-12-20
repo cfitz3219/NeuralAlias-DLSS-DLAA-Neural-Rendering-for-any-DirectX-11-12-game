@@ -236,6 +236,9 @@ uint64_t qpc_us()
     LARGE_INTEGER t; QueryPerformanceCounter(&t);
     return static_cast<uint64_t>(double(t.QuadPart) * f);
 }
+// The game thread's own work per frame (GameWorkClock, beside the Present hooks).
+std::atomic<uint64_t> g_game_exit_us{0};
+std::atomic<uint32_t> g_game_work_us{0};
 void note_present_timing(bool open, uint64_t ours, uint64_t orig)
 {
     auto& t = g_present_timing[open ? 1 : 0];
@@ -4691,7 +4694,7 @@ void small_note_line(const char* what, const na::native_present::ctl::Status& c)
 // The menu's pick (level_window_asked) goes to the judge once per game Present; its plan sets the size the
 // game is told (through the changeover controller below) and the Fold (j2_fold_mode), never both on.
 std::atomic<bool> g_sw_route{false};
-bool g_sw_dx12 = true;
+std::atomic<bool> g_sw_dx12{true}; // written on the game's thread (and at boot), read by the watch thread
 uint32_t g_sw_fold = UINT32_MAX;          // the Fold level last set from the plan
 na::native_present::ctl::Extent g_sw_buffers{};
 // A DX11 proxy chain: the game's own back buffer is the size it is told (the presenter's render-size buffers),
@@ -4712,9 +4715,9 @@ void sw_follow_api()
     namespace sw = na::native_present::small_window;
     const bool dx12 = !na::on12::NativeRoute();
     static bool checked = false;
-    if (checked && dx12 == g_sw_dx12) return;
+    if (checked && dx12 == g_sw_dx12.load()) return;
     checked = true;
-    if (dx12 != g_sw_dx12) {
+    if (dx12 != g_sw_dx12.load()) {
         g_sw_dx12 = dx12;
         sw::Reset(na::referee::memory::ChoiceHint(dx12, "present.small_window.fold") == na::referee::Memory::Hint::Preferred);
     }
@@ -4730,15 +4733,15 @@ void sw_take_verdict()
     if (!sw::TakeVerdictChange(v, why, remember)) return;
     const sw::Status s = sw::Get();
     char row[320];
-    snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f slower_ms=%llu told=%ux%u remembered=%d\r\n",
-             sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, static_cast<unsigned long long>(s.slower_ms),
-             s.told_w, s.told_h, remember ? 1 : 0);
+    snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f dlaa_work_ms=%.2f level_work_ms=%.2f slower_ms=%llu told=%ux%u remembered=%d\r\n",
+             sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, s.dlaa_work_ms, s.level_work_ms,
+             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, remember ? 1 : 0);
     status_note(row);
     na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f", sw::VerdictName(v), sw::WhyName(why),
                        s.level, s.dlaa_fps, s.level_fps);
     // The Referee's memory for this game install: a "fold" row starts the next launch on the Fold; deleting it
     // tries the small window again.
-    if (remember) na::referee::memory::NoteChoice(g_sw_dx12, v == sw::Verdict::Fold ? "present.small_window.fold" : "present.small_window.kept", true);
+    if (remember) na::referee::memory::NoteChoice(g_sw_dx12.load(), v == sw::Verdict::Fold ? "present.small_window.fold" : "present.small_window.kept", true);
 }
 // Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
 // only while the window is visible and in front), and the verdict's log line and memory row.
@@ -4769,7 +4772,9 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
     const uint32_t level = st.level_window_asked.load(std::memory_order_relaxed);
     const bool fg = na::present::LiveFrameGeneration() && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
-    const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, g_open.load(std::memory_order_relaxed), fg, 0.0,
+    // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
+    const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
+    const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, g_open.load(std::memory_order_relaxed), fg, work_ms,
                                  static_cast<double>(na::present::GetStats().display_hz));
     if (scene.w && scene.h) sw::Scene(scene.w, scene.h);
     const ctl::Status c = ctl::Get();
@@ -4791,7 +4796,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
     }
     // DX11: DLSS runs at Present while the presenter shows the picture drawn small (from the first frame at the
     // smaller size, also on the way back to full size), and inside the frame otherwise.
-    if (!g_sw_dx12) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
+    if (!g_sw_dx12.load()) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
     return p.reduce ? (level == 2 ? 3 : 1) : 0;
 }
 void small_follow_mode()
@@ -5102,6 +5107,24 @@ struct StallFrame {
                                r.where, static_cast<unsigned long long>(r.total_ms), r.slowest, static_cast<unsigned long long>(r.slowest_ms));
     }
 };
+// The game thread's own work per frame: from the moment our Present hook returned to the game to the moment the game
+// calls Present again. The time inside Present (the display's wait under V-Sync, a full flip queue) and our own waits
+// before returning (Reflex's sleep, the pacer: ReflexFrame is destroyed before this) are left out. The smaller
+// window's judge compares this at the refresh cap, where frame rates say nothing (rule c). A gap over a second
+// (loading, a pause, the window in the background) is no frame's work.
+struct GameWorkClock {
+    bool counted = false;
+    explicit GameWorkClock(UINT flags)
+    {
+        if (na::present::IsPresentThread() || (flags & DXGI_PRESENT_TEST)) return;
+        counted = true;
+        const uint64_t now = qpc_us(), exit = g_game_exit_us.load(std::memory_order_relaxed);
+        g_game_work_us.store(exit && now > exit && now - exit < 1000000 ? static_cast<uint32_t>(now - exit) : 0u, std::memory_order_relaxed);
+    }
+    ~GameWorkClock() { if (counted) g_game_exit_us.store(qpc_us(), std::memory_order_relaxed); }
+    GameWorkClock(const GameWorkClock&) = delete;
+    GameWorkClock& operator=(const GameWorkClock&) = delete;
+};
 struct ReflexFrame {
     bool counted = false;
     na::latency::PresentToken token;
@@ -5121,6 +5144,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     na::native_present::gate::NotePresent();
     na::native_present::gate::NoteLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed)); // level window test only
     StallFrame stall_frame("present");
+    GameWorkClock work_clock(flags); // before ReflexFrame: its exit time includes Reflex's sleep
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, sync, flags); });
@@ -5187,6 +5211,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     na::native_present::gate::NotePresent();
     na::native_present::gate::NoteLevel(na::settings::Get().level_window_asked.load(std::memory_order_relaxed)); // level window test only
     StallFrame stall_frame("present");
+    GameWorkClock work_clock(flags); // before ReflexFrame: its exit time includes Reflex's sleep
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
     if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
