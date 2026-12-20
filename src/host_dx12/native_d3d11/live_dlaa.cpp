@@ -49,6 +49,7 @@
 #include "host_dx12/on12/d3d11_on12.hpp"
 #include "host_dx12/fold/fold_pass.hpp"
 #include "host_dx12/fg/hud_paste.hpp"
+#include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/color/color_space.hpp"
 #include "core/fold_shading.hpp"
@@ -3150,9 +3151,40 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;
     const bool ok = dlss::Evaluate(l, e, &history_reset);
+    // Frame Generation on top of the smaller window: it works on the full-size picture after this upscale. Its depth and
+    // motion are this frame's at render size (DLSS conventions, the same as the Fold gives it), published when this list
+    // is submitted (the hooked ExecuteCommandLists below), and its picture without the interface is DLSS's output before
+    // the interface is laid back on.
+    if (ok && fg::WantsInputs()) {
+        fg::EvalInputs fi;
+        fi.engine_frame = d.frame;
+        fi.picture = {nr::FrameSource::Dx11, d.frame};
+        fi.depth = d.depth.Get();
+        fi.motion = d.motion.Get();
+        fi.render_w = rw; fi.render_h = rh;
+        fi.out_w = ow; fi.out_h = oh;
+        fi.jitter_x = d.jitter_x; fi.jitter_y = d.jitter_y;
+        fi.mv_scale_x = d.mv_scale_x; fi.mv_scale_y = d.mv_scale_y;
+        fi.mv_low_res = true;
+        fi.reset = history_reset ? 1u : 0u;
+        fi.reset_reason = history_reset ? 2u : 0u;
+        fi.depth_inverted = d.depth_inverted ? 1u : 0u;
+        fi.mv_jittered = d.mv_jittered ? 1u : 0u;
+        fi.camera_free = true;
+        fg::OnEvaluate(l, fi);
+    }
+    ID3D12Resource* const fg_hudfree = ok && hudfree ? present::UpscaleHudFreeTarget() : nullptr;
+    if (fg_hudfree) {
+        Barrier(l, out, kWrite, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(l, fg_hudfree, kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyResource(fg_hudfree, out);
+        Barrier(l, fg_hudfree, D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+        Barrier(l, out, D3D12_RESOURCE_STATE_COPY_SOURCE, kWrite);
+    }
     bool kept_out = false, measured = false;
     if (ok && hudfree) {
         kept_out = g_pass.paste.RecordScaled(l, out, frame, hudfree.Get(), rw, rh, ow, oh, out_format, si, encoding);
+        if (kept_out && fg_hudfree) present::UpscaleHudFreeWritten(/*copy_point_judged=*/true); // the shared DX11 copy point
         if (kept_out && !g_pass.cover_value && g_pass.frames % 8 == 0)
             measured = g_pass.paste.MeasureCoverage(l, frame, hudfree.Get(), rw, rh, frame->GetDesc().Format, encoding);
     }
