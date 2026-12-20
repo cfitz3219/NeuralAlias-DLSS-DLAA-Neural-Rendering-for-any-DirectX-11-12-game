@@ -137,6 +137,10 @@ struct Settings {
     // and a level measures the smaller window alone. level_window_asked holds the menu's pick. Not saved.
     std::atomic<uint32_t> level_window_test{0};
     std::atomic<uint32_t> level_window_asked{0};
+    // Smaller-window upscaling ([present] small_window=1; native_present/small_window.hpp): Quality and Performance
+    // tell the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there falls
+    // back to the Fold for good. The menu's pick is in level_window_asked; j2_fold_mode follows the judge.
+    std::atomic<uint32_t> small_window{0};
     // Anisotropic filtering on the game's world textures, no menu control:
     // hidden [j2] anisotropic_filter = -1 automatic (default), 0 off (the game's own), 16 forced.
     // Re-read live when either ini changes (PollHiddenSettings). Rule: core/anisotropic_auto.hpp.

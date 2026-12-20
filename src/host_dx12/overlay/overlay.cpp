@@ -10,6 +10,8 @@
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
+#include "host_dx12/native_present/small_window.hpp"
+#include "host_dx12/diag/referee_recovery.hpp"
 #include "host_dx12/native_present/input_map.hpp"
 #include "host_dx12/native_present/fullscreen_gate.hpp"
 #include <intrin.h>
@@ -4656,6 +4658,80 @@ void small_note_line(const char* what, const na::native_present::ctl::Status& c)
              c.output.w, c.output.h, c.matches, c.contradictions);
     status_note(row);
 }
+// ---- Smaller-window upscaling: the menu's level, the judge, the Fold fallback ------------------
+// The menu's pick (level_window_asked) goes to the judge once per game Present; its plan sets the size the
+// game is told (through the changeover controller below) and the Fold (j2_fold_mode), never both on.
+std::atomic<bool> g_sw_route{false};
+bool g_sw_dx12 = true;
+uint32_t g_sw_fold = UINT32_MAX;          // the Fold level last set from the plan
+na::native_present::ctl::Extent g_sw_buffers{};
+void sw_take_verdict()
+{
+    namespace sw = na::native_present::small_window;
+    sw::Verdict v{}; sw::Why why{}; bool remember = false;
+    if (!sw::TakeVerdictChange(v, why, remember)) return;
+    const sw::Status s = sw::Get();
+    char row[320];
+    snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f slower_ms=%llu told=%ux%u remembered=%d\r\n",
+             sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, static_cast<unsigned long long>(s.slower_ms),
+             s.told_w, s.told_h, remember ? 1 : 0);
+    status_note(row);
+    na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f", sw::VerdictName(v), sw::WhyName(why),
+                       s.level, s.dlaa_fps, s.level_fps);
+    // The Referee's memory for this game install: a "fold" row starts the next launch on the Fold; deleting it
+    // tries the small window again.
+    if (remember) na::referee::memory::NoteChoice(g_sw_dx12, v == sw::Verdict::Fold ? "present.small_window.fold" : "present.small_window.kept", true);
+}
+// Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
+// only while the window is visible and in front), and the verdict's log line and memory row.
+DWORD WINAPI sw_watch(void*)
+{
+    namespace np = na::native_present;
+    for (;;) {
+        Sleep(250);
+        const np::SizeState s = np::GetSizeState();
+        bool visible = true, focused = true;
+        if (s.enabled && s.hwnd) {
+            const np::NativeScope native;
+            visible = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd);
+            focused = GetForegroundWindow() == s.hwnd;
+        }
+        na::native_present::small_window::Poll(GetTickCount64(), visible, focused);
+        sw_take_verdict();
+    }
+}
+// The judge's plan for this Present. Returns the changeover controller's mode (0 full size, 1 Quality 0.667,
+// 3 Performance 0.5) and sets the Fold.
+int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
+{
+    namespace sw = na::native_present::small_window;
+    namespace ctl = na::native_present::ctl;
+    na::settings::Settings& st = na::settings::Get();
+    const uint32_t level = st.level_window_asked.load(std::memory_order_relaxed);
+    const bool fg = na::present::LiveFrameGeneration() && st.fg_enabled.load(std::memory_order_relaxed) != 0;
+    if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
+    const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, g_open.load(std::memory_order_relaxed), fg, 0.0,
+                                 static_cast<double>(na::present::GetStats().display_hz));
+    if (scene.w && scene.h) sw::Scene(scene.w, scene.h);
+    const ctl::Status c = ctl::Get();
+    if (!ctl::Same(c.buffers, g_sw_buffers)) {
+        g_sw_buffers = c.buffers;
+        sw::Buffers(now, c.buffers.w, c.buffers.h, c.output.w, c.output.h);
+    }
+    const uint32_t fold = p.fold ? (level == 2 ? 2u : 1u) : 0u;
+    if (fold != g_sw_fold) {
+        g_sw_fold = fold;
+        st.j2_fold_mode.store(fold);
+        // The Fold's texture detail (the same step as picking a level in the menu without this route).
+        if (st.j2_texture_detail_x100.load() <= 0) st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+        if (!na::j2::Paused() && (fold || na::present::RenderScale() >= 1.f)) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
+        const sw::Status s = sw::Get();
+        char row[200];
+        snprintf(row, sizeof row, "small_window level=%u fold=%u why=%s%s\r\n", level, fold, sw::WhyName(s.why), s.fg_fold ? " fg_on -> fold" : "");
+        status_note(row);
+    }
+    return p.reduce ? (level == 2 ? 3 : 1) : 0;
+}
 void small_follow_mode()
 {
     namespace np = na::native_present;
@@ -4687,6 +4763,9 @@ void small_follow_mode()
     const ctl::Extent scene = fresh ? ctl::Extent{js.seen_scene_w, js.seen_scene_h} : ctl::Extent{};
     if (scene.w && scene.h) g_small_scene_seen = true;
     ctl::Observe(scene);
+    // Smaller-window upscaling: the judge picks the size (or the Fold) from the menu's level.
+    const int route_mode = g_sw_route.load(std::memory_order_relaxed) ? small_window_mode(now, scene) : -1;
+    if (route_mode >= 0) g_small_mode_now = route_mode;
     auto carry_out = [&](const ctl::Action& a) {
         const ctl::Status c = ctl::Get();
         switch (a.kind) {
@@ -4700,6 +4779,7 @@ void small_follow_mode()
                 small_note_line("ask_refused", ctl::Get());
                 break;
             }
+            if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = st.output; }
             small_note_line(a.kind == ctl::ActionKind::Ask ? "ask" : "restore", ctl::Get());
             break;
@@ -4711,6 +4791,9 @@ void small_follow_mode()
             // Texture detail follows the applied mode's total, including the
             // native sampler bias once. DLAA restores the menu's Texture mip bias
             // choice (automatic = total -1).
+            if (g_sw_route.load(std::memory_order_relaxed) && na::settings::Get().j2_fold_mode.load()) // the Fold carries the level: its own detail
+                na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
+            else
             na::observe::SetSamplerMipBiasLive(na::j2::SmallMipBias(static_cast<float>(na::settings::Get().j2_mip_bias_x100.load()) / 100.f, a.scale));
             small_note_line(a.scale < 1.f ? "applied" : "applied_native_dlaa", c);
             break;
@@ -4725,7 +4808,7 @@ void small_follow_mode()
         default: break;
         }
     };
-    const int mode = (std::min)(static_cast<int>(na::settings::Get().j2_scale_mode.load()), 3); // no Ultra Performance here
+    const int mode = route_mode >= 0 ? route_mode : (std::min)(static_cast<int>(na::settings::Get().j2_scale_mode.load()), 3); // no Ultra Performance here
     carry_out(ctl::Tick(now));
     if (!g_small_scene_seen) return;
     {
@@ -6129,6 +6212,29 @@ PictureRebuild GetPictureRebuild()
 }
 
 uint64_t PresentsSinceLastEvaluate() { return g_presents_since_eval.load(std::memory_order_relaxed); }
+
+void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
+{
+    namespace sw = na::native_present::small_window;
+    g_sw_dx12 = dx12;
+    const bool remembered = na::referee::memory::ChoiceHint(dx12, "present.small_window.fold") == na::referee::Memory::Hint::Preferred;
+    sw::Reset(remembered);
+    // Asked for but unable to start: the menu sets the Fold directly, as without this route.
+    if (unavailable) { sw::Unavailable(GetTickCount64()); on = false; }
+    na::settings::Get().small_window.store(on ? 1u : 0u);
+    g_sw_route.store(on);
+    if (!on) return;
+    static bool started = false;
+    if (!started) {
+        started = true;
+        const HANDLE t = CreateThread(nullptr, 0, &sw_watch, nullptr, 0, nullptr);
+        if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
+    }
+    char row[240];
+    snprintf(row, sizeof row, "small_window route=on api=%s remembered_fold=%d (Quality 0.667 and Performance 0.5 of the screen, DLSS at Present; Fold on failure)\r\n",
+             dx12 ? "dx12" : "dx11", remembered ? 1 : 0);
+    status_note(row);
+}
 
 int CurrentPageIndex() { return static_cast<int>(na::menu::CurrentPage()) - 1; }
 

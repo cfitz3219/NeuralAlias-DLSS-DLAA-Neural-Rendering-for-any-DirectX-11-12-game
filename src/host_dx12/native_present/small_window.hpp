@@ -59,7 +59,7 @@ const char* VerdictName(Verdict v);
 struct Plan {
     double told_scale = 1.0;  // the size the game is told, as a fraction of the real screen (1 = full)
     bool fold = false;        // the Fold carries this level (j2 fold mode = the level)
-    bool small = false;       // the small window carries this level (Present-time DLSS)
+    bool reduce = false;      // the small window carries this level (Present-time DLSS)
 };
 
 struct Status {

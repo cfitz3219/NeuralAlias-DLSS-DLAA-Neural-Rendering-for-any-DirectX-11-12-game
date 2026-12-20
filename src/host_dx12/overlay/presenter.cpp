@@ -2913,6 +2913,9 @@ HRESULT Present(const PresentArgs& a)
     auto delivered_picture = a.picture;
     bool upscaled = false;
     if (c->scaled) {
+        // Frame Generation reads a full-size real picture of its own; while the game draws small (a level still on
+        // its way to the Fold after Frame Generation was switched on), this frame shows the real picture only.
+        want_fg = false;
         const UpscaleFn fn = g_upscale.load(std::memory_order_acquire);
         upscaled = fn && fn(a.queue, src, c->pw, c->ph, s.real_copy.Get(), c->desc.BufferDesc.Width, c->desc.BufferDesc.Height,
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));

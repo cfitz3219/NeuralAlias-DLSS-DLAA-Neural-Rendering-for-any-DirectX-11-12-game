@@ -70,7 +70,7 @@ Plan plan_locked()
     Plan p;
     const uint32_t l = g_level == UINT32_MAX ? 0u : g_level;
     if (l == 0) return p; // DLAA: full size, no Fold
-    if (small_in_use_locked()) { p.small = true; p.told_scale = LevelScale(l); return p; }
+    if (small_in_use_locked()) { p.reduce = true; p.told_scale = LevelScale(l); return p; }
     // Fold: only once the game is back at full size.
     p.fold = !g_s.restoring;
     return p;
@@ -210,11 +210,11 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen)
 {
     std::lock_guard<std::mutex> lock(g_m);
     g_s.told_w = w; g_s.told_h = h; g_s.told_at = now ? now : 1; g_s.followed_at = 0;
-    const bool small = g_real_w && !(near_px(w, g_real_w) && near_px(h, g_real_h));
+    const bool smaller = g_real_w && !(near_px(w, g_real_w) && near_px(h, g_real_h));
     const bool there = near_px(g_buf_w, w) && near_px(g_buf_h, h);
-    g_waiting_buffers = small && !there;
-    g_waiting_scene = small && scene_seen;
-    if (small && there) g_s.followed_at = g_s.told_at;
+    g_waiting_buffers = smaller && !there;
+    g_waiting_scene = smaller && scene_seen;
+    if (smaller && there) g_s.followed_at = g_s.told_at;
 }
 
 void DeviceLost(uint64_t now)

@@ -61,6 +61,11 @@ bool Stop();
 // rather than pretending a stale confirmation is current.
 uint64_t PresentsSinceLastEvaluate();
 
+// Smaller-window upscaling (native_present/small_window.hpp), at boot after the Referee's memory is read:
+// on = the route serves Quality/Performance; dx12 = the game's API (its Referee memory row). When the route
+// was asked for but cannot start (`unavailable`), every level is carried by the Fold and the log says so.
+void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable = nullptr);
+
 struct Stats {
     uint64_t frames_rendered;
     uint64_t menu_busy_skips;

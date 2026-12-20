@@ -183,7 +183,12 @@ DWORD WINAPI InitThread(LPVOID)
     const bool added_upscaling = na::settings::AddedUpscalingAllowed();
     const bool native_scale_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"native_scale", 0, g_ini) == 1;
     const bool read_hook_asked = added_upscaling && GetPrivateProfileIntW(L"j2", L"read_hook", 0, g_ini) == 1;
-    const bool render_small_asked = added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1;
+    // Smaller-window upscaling ([present] small_window=1, native_present/small_window.hpp): Quality and Performance tell
+    // the game a smaller screen and DLSS upscales its whole frame at Present; a level that fails there goes to the Fold.
+    // It runs on the render-small machinery below and is not behind the master switch that holds the older injected
+    // upscaling modes off (Cort, 2026-12-20: "turn on upscaling to our new method").
+    const bool small_window_asked = !na::settings::SafeStart() && GetPrivateProfileIntW(L"present", L"small_window", 0, g_ini) == 1;
+    const bool render_small_asked = small_window_asked || (added_upscaling && GetPrivateProfileIntW(L"present", L"render_small", 0, g_ini) == 1);
     // Fullscreen gate test (test packages only): does a game in exclusive fullscreen or borderless draw at a
     // smaller size when every size answer agrees on a smaller screen from its first moment, and can it change
     // size live? Its own results file beside the status log. Not with render-small (that has its own screen). First, like the read hook:
@@ -450,6 +455,16 @@ DWORD WINAPI InitThread(LPVOID)
         boot_log(!na::j2::Configured() ? "render-small: requested but OFF ([j2] enabled=1 and [observe] producers=1 needed)"
                                        : "render-small: requested but OFF ([present] proxy=0)");
     na::j2::SetRenderSmall(render_small);
+    if (small_window_asked) {
+        const char* why_not = render_small ? nullptr : !na::j2::Configured() ? "NeuralAlias's own DLSS is not configured" : "the presenter is off ([present] proxy=0)";
+        na::overlay::SetSmallWindowRoute(render_small, !native11, why_not);
+        if (why_not) {
+            char line[200];
+            snprintf(line, sizeof line, "small window: requested but OFF (%s); the Fold carries Quality and Performance", why_not);
+            boot_log(line);
+        } else boot_log(native11 ? "small window: on (DX11): Quality and Performance tell the game a smaller screen; DLSS upscales at Present; Fold on failure"
+                                 : "small window: on (DX12): Quality and Performance tell the game a smaller screen; DLSS upscales at Present; Fold on failure");
+    }
     // NeuralAlias's own DLSS file: in a folder of its own beside NeuralAlias (NeuralAlias-DLSS), so a
     // package never replaces a file of the game's, and an old DLSS file a game ships beside its program
     // is not the one used (Crusader Kings III 2026-11-27: 2.4.0.0, which refuses DLAA on every frame).
@@ -476,7 +491,8 @@ DWORD WINAPI InitThread(LPVOID)
         const char* refused = nullptr;
         if (route_a) refused = "this game runs DLSS itself (Route A)";
         else if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
-        else if (small_asked || scene_asked) refused = "render-small uses the presenter for scaling";
+        else if ((small_asked && !small_window_asked) || scene_asked) refused = "render-small uses the presenter for scaling";
+        // Smaller window: while Frame Generation is on, a level is carried by the Fold (full size), never the small window.
         if (refused) {
             char line[200];
             snprintf(line, sizeof line, "live frame generation: requested but OFF (%s)", refused);
