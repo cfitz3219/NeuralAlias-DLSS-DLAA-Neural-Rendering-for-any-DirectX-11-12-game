@@ -12,6 +12,7 @@ struct PacerFeedback {
     bool real = false, missed = false;
     float producer_ms = 0, output_ms = 0, game_ms = 0, blocked_ms = 0, applied_ms = 0;
     float queue_ms = 0, ready_lead_ms = 0, generation_ms = 0, slot_ms = 0, slot_error_ms = 0;
+    float producer_period_ms = 0, card_ms = 0;
 };
 
 struct FramePacer {
@@ -45,17 +46,28 @@ struct FramePacer {
             return Skip("missed_or_vetoed");
         if (!(f.slot_ms > 0 && f.output_ms > 0 && f.producer_ms > 0 && f.game_ms > 0))
             return Release("incomplete");
-        const float group = f.slot_ms * float(f.expected + 1);
-        if (f.slot_error_ms > (std::max)(1.f, .55f * f.slot_ms) ||
-            f.output_ms > group + f.slot_ms * .85f || f.producer_ms > group + f.slot_ms ||
-            f.game_ms + f.generation_ms > group + f.slot_ms || f.backlog > 2)
+        // With replaceable output, the worker spaces pictures by the
+        // game's work alone. That excludes the queue time we want to
+        // move. Judge the producer against real arrivals and completed
+        // GPU groups. Only the display worker knows which slots survived.
+        const bool independent = f.producer_period_ms > 0 && f.card_ms > 0;
+        const float group = independent ? f.producer_period_ms : f.slot_ms * float(f.expected + 1);
+        if (f.backlog > 2) return Skip("slot_at_risk");
+        if (independent) {
+            if (f.output_ms > 2.f * group || f.card_ms > 1.5f * group || f.producer_ms > 1.5f * group ||
+                (std::max)(f.game_ms, f.generation_ms) > group + .5f)
+                return Skip("producer_at_risk");
+        } else if (f.slot_error_ms > (std::max)(1.f, .55f * f.slot_ms) ||
+                   f.output_ms > group + f.slot_ms * .85f || f.producer_ms > group + f.slot_ms ||
+                   f.game_ms + f.generation_ms > group + f.slot_ms) {
             return Skip("slot_at_risk");
+        }
 
         // Learn the real cadence without adding any delay. Track both ends:
         // a healthy producer average alone can hide a missed display slot.
         const float a = samples < 8 ? 1.f / float(samples + 1) : .125f;
         input += a * (f.producer_ms - input);
-        output += a * (f.output_ms - output);
+        output += a * ((independent ? f.card_ms : f.output_ms) - output);
         const float margin = (std::max)(.5f, .15f * f.slot_ms);
         // Only transfer observed queueing or ring pressure. A deliberate
         // RealSlot hold or a display alignment wait by itself earns nothing.

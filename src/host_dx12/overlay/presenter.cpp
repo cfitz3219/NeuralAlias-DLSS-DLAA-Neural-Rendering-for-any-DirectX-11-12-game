@@ -65,6 +65,7 @@ Originals g_orig;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
 std::atomic<uint64_t> g_generated_dropped{0};
+FixedRates g_fixed_rates{};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
@@ -249,6 +250,7 @@ struct Chain {
     // Only the display thread reads or writes the interval counters.
     struct OutputWindow {
         LONGLONG since = 0;
+        unsigned multiplier = 0;
         uint64_t groups = 0, generated = 0, accepted = 0, reals = 0;
         uint64_t replaced = 0, busy = 0, late = 0;
         double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0;
@@ -329,6 +331,9 @@ struct Chain {
 };
 Chain g_chains[kChains];
 std::atomic<ID3D12CommandQueue*> g_private_queues[kChains]{};
+// Descriptor queries can re-enter DXGI under a driver lock. Do not take the
+// presenter mutex just to translate the physical flip-ring length.
+std::atomic<IDXGISwapChain*> g_extra_buffer[kChains]{};
 std::mutex g_chains_m;
 
 void hold_generated(Chain& chain)
@@ -597,11 +602,15 @@ UINT64 signal_display(Chain& c, ID3D12CommandQueue* queue)
     return receipt;
 }
 
-void release_slot(Chain& c, Slot& s, ID3D12CommandQueue* queue, bool no_display_work = false)
+void release_slot(Chain& c, Slot& s, ID3D12CommandQueue* queue, bool no_display_work = false,
+                  UINT64 last_read = 0)
 {
-    // A replaced group with no display reads is already complete on the
-    // producer fence. Do not make its allocator wait behind an unrelated flip.
-    s.free_fence.store(no_display_work ? 0 : signal_display(c, queue), std::memory_order_release);
+    // Keep the post-Present marker for resize, teardown and direct proxy
+    // reads. An offscreen slot and its copy allocator can be reused as soon
+    // as the GPU finishes reading them, before DXGI retires the flip.
+    const auto drained = no_display_work ? 0 : signal_display(c, queue);
+    const auto reusable = last_read && last_read != UINT64_MAX ? last_read : drained;
+    s.free_fence.store(reusable, std::memory_order_release);
     { std::lock_guard<std::mutex> lock(c.jm); s.owned.store(false, std::memory_order_release); }
     c.jcv.notify_all();
 }
@@ -649,11 +658,31 @@ bool ensure_ready_locked(Chain& c)
         }
         // Only real buffers change queue ownership. The game holds proxies.
         // Setup/resize runs with no worker jobs or retained real buffers.
-        std::vector<UINT> masks(c.desc.BufferCount,1);
-        std::vector<IUnknown*> queues(c.desc.BufferCount,c.presentation_queue.Get());
-        const HRESULT hr=g_orig.resize_queues(c.sc3.Get(),c.desc.BufferCount,c.desc.BufferDesc.Width,c.desc.BufferDesc.Height,
-            c.desc.BufferDesc.Format,c.desc.Flags,masks.data(),queues.data());
-        c.queues_bound=SUCCEEDED(hr);
+        const UINT original = c.desc.BufferCount;
+        // With only two buffers, one may be scanning out and the other
+        // waiting for the next refresh. Give the private queue a third
+        // destination. The game keeps both original proxies and indices.
+        const bool spare = ScreenSync() && original == 2 && SupportsLatestFrame(c.desc) &&
+            !(c.desc.Flags & (DXGI_SWAP_CHAIN_FLAG_DISPLAY_ONLY | DXGI_SWAP_CHAIN_FLAG_HW_PROTECTED |
+                              DXGI_SWAP_CHAIN_FLAG_RESTRICTED_CONTENT));
+        const UINT physical = spare ? 3u : original;
+        std::vector<UINT> masks(physical, 1);
+        std::vector<IUnknown*> queues(physical, c.presentation_queue.Get());
+        auto bind = [&](UINT count) {
+            return g_orig.resize_queues(c.sc3.Get(), count, c.desc.BufferDesc.Width, c.desc.BufferDesc.Height,
+                c.desc.BufferDesc.Format, c.desc.Flags, masks.data(), queues.data());
+        };
+        HRESULT hr = bind(physical);
+        if (spare && SUCCEEDED(hr)) {
+            c.desc.BufferCount = physical;
+            g_extra_buffer[&c-g_chains].store(c.sc, std::memory_order_release);
+        } else if (spare) {
+            na::eventlog::Emit("fg_buffers", "extra buffer declined hr=0x%08X", static_cast<unsigned>(hr));
+            hr = bind(original);
+        }
+        c.queues_bound = SUCCEEDED(hr);
+        na::eventlog::Emit("fg_buffers", "game=%u physical=%u independent=%u",
+            c.proxy_count.load(), c.desc.BufferCount, c.queues_bound ? 1u : 0u);
     }
     // A71 (the team B-007): the real back buffers are NOT retained. DXGI keeps a
     // swap chain alive while any of its buffers is referenced, so a cached
@@ -1020,7 +1049,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
                         const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0,
-                        bool* confirmed = nullptr)
+                        bool* confirmed = nullptr, UINT64* last_read = nullptr)
 {
     if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
@@ -1069,6 +1098,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         (!pp || (!pp->DirtyRectsCount && !pp->pScrollRect));
     if (picture && picture->swapchain)
         na::referee::gpu::OnPresent(*picture, queue, full_picture ? bb : nullptr, g_orig.execute);
+    if (last_read) *last_read = signal_display(c, queue);
     g_real_present_caller.store(GetCurrentThreadId());
     LARGE_INTEGER called; QueryPerformanceCounter(&called);
     HRESULT hr = DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1332,10 +1362,11 @@ bool newer_group_ready(Chain& c)
 // for vblank or for an unbounded fence. Only a signalled GPU value counts.
 struct FlipRoom {
     HANDLE event = nullptr;
-    UINT64 armed = 0;
+    UINT64 armed = 0, last_read = 0;
     ~FlipRoom() { if (event) CloseHandle(event); }
     bool Available(Chain& c, LONGLONG deadline) {
-        const UINT64 sent = c.presentation_last.load(std::memory_order_acquire);
+        const UINT64 sent = last_read && last_read != UINT64_MAX ? last_read :
+                            c.presentation_last.load(std::memory_order_acquire);
         auto* fence = c.presentation_fence.Get();
         return LatestFrame::RoomBy(sent, deadline,
             [&] { return fence->GetCompletedValue(); },
@@ -1464,6 +1495,9 @@ DWORD WINAPI present_thread(LPVOID p)
         const bool synced = ApplyScreenSync(c.desc, sync, flags);
         const bool latest = synced && LatestFrame::Eligible(c.desc, job.fixed, job.count, job.sync, job.flags,
                                                              c.cap.state == 3) && c.queues_bound;
+        const float producer_period_ms = latest ? job.frame_ms : 0.f;
+        UINT64 last_read = 0;
+        if (!latest) room.last_read = 0;
         if (latest) {
             job.frame_ms = LatestFrame::Period(job.frame_ms, job.work_ms);
             c.avail_ms = (std::min)(c.avail_ms, job.frame_ms);
@@ -1599,12 +1633,12 @@ DWORD WINAPI present_thread(LPVOID p)
                 submitted = true;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
                                               sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
-                                              shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed);
+                                              shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed, latest ? &last_read : nullptr);
                 if (latest) {
                     LARGE_INTEGER end; QueryPerformanceCounter(&end);
                     submit_ms += double(end.QuadPart - now.QuadPart) / ticks_per_ms;
                     if (ghr == DXGI_ERROR_WAS_STILL_DRAWING) ++busy;
-                    signal_display(c, pq);
+                    if (last_read) room.last_read = last_read;
                 }
                 if (confirmed) {
                     ++generated_ok;
@@ -1628,7 +1662,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 submitted = true;
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
                                 sync, flags, latest, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
-                                &job.picture, job.picture_result, nullptr, &job, 0, &real_ok);
+                                &job.picture, job.picture_result, nullptr, &job, 0, &real_ok, latest ? &last_read : nullptr);
                 if (latest) {
                     LARGE_INTEGER end; QueryPerformanceCounter(&end);
                     submit_ms += double(end.QuadPart - now.QuadPart) / ticks_per_ms;
@@ -1639,7 +1673,7 @@ DWORD WINAPI present_thread(LPVOID p)
         }
         na::latency::PacerPresented(job.reflex, generated_ok, real_ok,
                                     group_late || stale || gaps_before != refresh_gaps, float(interval_ms),
-                                    replaced, newer_real);
+                                    replaced, newer_real, producer_period_ms);
         finish_generated_resume(c, job.referee_resume, false);
         if (c.cap.state == 3 && ++c.cap.jobs_seen > c.cap.triples) capture_write(c);
         watch_screen(c, job.count != 0, synced);
@@ -1650,6 +1684,8 @@ DWORD WINAPI present_thread(LPVOID p)
         if (!latest) c.stats = {};
         else {
             auto& stat = c.stats;
+            if (stat.multiplier && stat.multiplier != steps) stat = {};
+            stat.multiplier = steps;
             if (!stat.since) stat.since = job.arrival;
             ++stat.groups;
             stat.generated += job.count;
@@ -1667,6 +1703,11 @@ DWORD WINAPI present_thread(LPVOID p)
             if (elapsed >= c.qpc.QuadPart * 2) {
                 const double seconds = double(elapsed) / double(c.qpc.QuadPart);
                 const double n = static_cast<double>(stat.groups);
+                {
+                    std::lock_guard<std::mutex> metrics(g_metrics_m);
+                    g_fixed_rates = {steps, n / seconds, (n + double(stat.generated)) / seconds,
+                                     double(stat.reals + stat.accepted) / seconds};
+                }
                 na::eventlog::Emit("fg_fast_sync", "api=%s real_fps=%.1f produced_fps=%.1f accepted_fps=%.1f replaced=%llu busy=%llu late=%llu "
                     "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X",
                     job.picture.native11 ? "dx11" : "dx12", n / seconds, (n + double(stat.generated)) / seconds,
@@ -1677,7 +1718,8 @@ DWORD WINAPI present_thread(LPVOID p)
                 stat.since = finished.QuadPart;
             }
         }
-        release_slot(c, s, pq, latest && newer_real && !submitted);
+        if (last_read) room.last_read = last_read;
+        release_slot(c, s, pq, latest && newer_real && !submitted, last_read);
         {
             std::lock_guard<std::mutex> lock(c.jm);
             ++c.job_r;
@@ -2381,6 +2423,14 @@ void apply_latency_locked(Chain& c, uint32_t count)
 bool Enabled() { return g_enabled.load(std::memory_order_acquire); }
 bool IsPresentThread() { return GetCurrentThreadId() == g_present_thread_id.load(std::memory_order_relaxed); }
 
+UINT ClientBufferCount(IDXGISwapChain* sc, UINT count)
+{
+    if (sc && (count == 3 || !count))
+        for (auto& owner : g_extra_buffer)
+            if (owner.load(std::memory_order_acquire) == sc) return 2;
+    return count;
+}
+
 bool Proxied(IDXGISwapChain* sc)
 {
     if (!Enabled() || !sc) return false;
@@ -2400,6 +2450,7 @@ bool NoteExternalOwner(IDXGISwapChain* sc) {
 void AfterResize(IDXGISwapChain* sc,HRESULT result) {
     Chain* c=nullptr;{std::lock_guard<std::mutex> lock(g_chains_m);c=find_chain(sc);}
     if(!c)return;std::lock_guard<std::mutex> lock(c->m);
+    if(SUCCEEDED(result)) g_extra_buffer[c-g_chains].store(nullptr, std::memory_order_release);
     if(FAILED(result) && g_upscale.load(std::memory_order_acquire)){ // render-small: a pending live size did not happen
         const auto st=na::native_present::GetSizeState();
         if(st.request && st.request_delivered)na::native_present::CompleteResize(st.request,false,{});
@@ -3248,6 +3299,12 @@ HRESULT Present(const PresentArgs& a)
     return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff
 }
 
+FixedRates LastFixedRates()
+{
+    std::lock_guard<std::mutex> metrics(g_metrics_m);
+    return g_fixed_rates;
+}
+
 Stats GetStats()
 {
     Stats s{};
@@ -3352,8 +3409,10 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     for (Slot& s : c.slots) { s.hudfree.Reset(); s.off_timed = false; s.live_split = false; }
     c.fence.Reset();
     c.presentation_fence.Reset(); c.presentation_queue.Reset();
+    g_extra_buffer[&c-g_chains].store(nullptr, std::memory_order_release);
     g_private_queues[&c-g_chains].store(nullptr,std::memory_order_release);
     c.presentation_next=1; c.presentation_last=0; c.queues_bound=false; c.stats={};
+    { std::lock_guard<std::mutex> metrics(g_metrics_m); g_fixed_rates = {}; }
     if (c.fence_event) CloseHandle(c.fence_event);
     c.fence_event = nullptr;
     c.fence_next = 1;

@@ -21,6 +21,7 @@ struct Stats {
     uint64_t latency_polls = 0, latency_polls_ok = 0;
     uint64_t game_mode_calls = 0, native_samples = 0; // new frame reports in the latest poll
     RecentDelay recent, last_gameplay; // live poll for the log, frozen gameplay for the UI
+    PacerComparison pacer_comparison;
     float native_render_ms = 0; // native sim-start to GPU-end, NOT scanout or full FG latency
     uint32_t sleep_observer = 0, marker_observer = 0;
     uint64_t audit_dropped = 0;
@@ -60,7 +61,7 @@ void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, u
                      unsigned width, unsigned height, bool cut);
 void PacerEnqueued(Submission, unsigned backlog, float blocked);
 void PacerPresented(Submission, unsigned accepted, bool real, bool missed, float slot_ms,
-                    unsigned replaced = 0, bool newer_real = false);
+                    unsigned replaced = 0, bool newer_real = false, float producer_period_ms = 0);
 void LatestFrameQueued(IDXGISwapChain* chain);
 int PacerStatusLine(char* line, size_t size);
 bool StopPacer();

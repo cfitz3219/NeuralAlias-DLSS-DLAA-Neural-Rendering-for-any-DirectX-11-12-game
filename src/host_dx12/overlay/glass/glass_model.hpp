@@ -93,6 +93,7 @@ struct Snapshot {
     bool frame_pacer = false;
     bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
     int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
+    std::string fg_rates;
     std::string reflex_note;     // what times it in this game, or the measured delay
     std::vector<DebugItem> debug_capture;  // the Debug menu's two cards
     std::vector<DebugItem> debug_diagnose;

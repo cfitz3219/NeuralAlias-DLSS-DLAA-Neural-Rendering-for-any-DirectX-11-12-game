@@ -96,13 +96,19 @@ struct PresentFrames {
     void Reset() { open = false; }
 };
 
+enum class PacerSample : uint8_t { None, ManualOff, Probe, Running, NoWait };
+
 // NVAPI returns a window of old frame IDs, including after a mode change. Only credit our
 // completed frame to the position it actually ran under. A reused slot rejects the older ID.
 struct CompletedModes {
-    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; bool menu = false; };
+    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; bool menu = false; PacerSample pacer = PacerSample::None; };
     std::array<Entry, 256> frames{};
-    void Record(uint64_t id, int mode, uint32_t generated = 0, bool menu = false) {
-        if (id) frames[id % frames.size()] = {id, mode, generated, menu};
+    void Record(uint64_t id, int mode, uint32_t generated = 0, bool menu = false,
+                PacerSample pacer = PacerSample::None) {
+        if (id) frames[id % frames.size()] = {id, mode, generated, menu, pacer};
+    }
+    PacerSample Sample(uint64_t id) const {
+        return Find(id) >= 0 && !Menu(id) ? frames[id % frames.size()].pacer : PacerSample::None;
     }
     bool Menu(uint64_t id) const {
         return Find(id) >= 0 && frames[id % frames.size()].menu;
@@ -196,6 +202,7 @@ struct Submission {
     uint64_t frame = 0, generation = 0;
     int mode = -1;
     bool menu = false;
+    PacerSample pacer = PacerSample::None;
     bool Current(uint64_t epoch) const { return frame && generation == epoch; }
 };
 
@@ -206,9 +213,11 @@ struct RecentDelay {
         int mode = -2;
         uint32_t multiplier = 0, neural = 0, level = 0, upscaler = 0;
         uint64_t timing_generation = 0;
+        uint32_t fg_mode = 0, fg_target = 0;
         bool SameSetup(const Settings& b) const {
             return multiplier == b.multiplier && neural == b.neural && level == b.level &&
-                   upscaler == b.upscaler && timing_generation == b.timing_generation;
+                   upscaler == b.upscaler && timing_generation == b.timing_generation &&
+                   fg_mode == b.fg_mode && fg_target == b.fg_target;
         }
         bool operator==(const Settings& b) const { return mode == b.mode && SameSetup(b); }
     } settings;
@@ -334,6 +343,90 @@ struct RecentDelay {
         std::snprintf(text, N, "Last play | %s to GPU | %s %.2f ms%s",
                       input ? "Input read" : "Frame start", mode, input ? last_input_ms : Mean(),
                       settings.mode > 0 ? " | Play with Off to compare." : "");
+    }
+};
+
+// DX11 only. Reuse the Pacer's normal no-wait measurement, without
+// changing the user's switch or inserting extra unpaced frames. A poll
+// may contain several phases or different numbers of accepted pictures.
+// Attribute each completed frame individually and pair like with like.
+struct PacerComparison {
+    struct Batch {
+        float sum = 0;
+        unsigned n = 0, waited = 0;
+        void Add(float ms, bool paced) {
+            sum += ms;
+            ++n;
+            if (paced) ++waited;
+        }
+        float Mean() const { return n ? sum / float(n) : 0.f; }
+    };
+    struct Pair {
+        Batch off, on;
+        uint64_t last = 0;
+        bool automatic = false;
+    };
+    RecentDelay::Settings setup;
+    std::array<Pair, 3> pending{};
+    Pair saved{};
+    uint64_t after = 0, prompt_until = 0;
+    bool in_menu = false;
+    void Prepare(RecentDelay::Settings next, uint64_t started, uint64_t now, bool menu) {
+        if (!setup.SameSetup(next)) *this = {};
+        if (!(setup == next)) {
+            after = started;
+            prompt_until = now + 2000;
+        }
+        if (in_menu && !menu) {
+            prompt_until = now + 2000;
+            // A menu interrupts an unfinished observation. Keep the last
+            // complete pair and an explicit manual Off for the same setup.
+            for (auto& p : pending) if (p.automatic) p = {};
+        }
+        setup = next;
+        in_menu = menu;
+    }
+    void Add(uint64_t id, uint32_t generated, PacerSample sample, float ms, uint64_t now) {
+        if (in_menu || id <= after || sample == PacerSample::None || !(ms > 0 && ms <= 1000) ||
+            generated >= pending.size() || bool(generated) != bool(setup.multiplier)) return;
+        if ((sample == PacerSample::ManualOff) != (setup.mode == 0)) return;
+        auto& p = pending[generated];
+        const bool probe = sample == PacerSample::Probe;
+        if (probe || sample == PacerSample::ManualOff) {
+            if (p.on.n || p.automatic != probe || now - p.last > 1000 || p.off.n >= 32) {
+                // Keep a full probe until the following On frames arrive.
+                if (probe && p.automatic && !p.on.n && p.off.n >= 32 && now - p.last <= 1000) return;
+                p = {};
+            }
+            p.automatic = probe;
+            p.off.Add(ms, false);
+            p.last = now;
+            return;
+        }
+        if (p.off.n < 4 || now - p.last > (p.automatic ? 3000u : 120000u) || p.on.n >= 32) return;
+        p.on.Add(ms, sample == PacerSample::Running);
+        if (p.on.n >= 8 && (!saved.on.n || p.last > saved.last ||
+            (p.last == saved.last && p.on.n >= saved.on.n))) saved = p;
+    }
+    template<size_t N>
+    void Format(char (&text)[N]) const {
+        if (saved.on.n) {
+            const int off = int(saved.off.Mean() * 100.f + .5f);
+            const int on = int(saved.on.Mean() * 100.f + .5f);
+            const char* label = saved.automatic ? "Off (warm-up)" : "Off";
+            if (!saved.on.waited)
+                std::snprintf(text, N, "Last play | Frame to GPU | %s %.2f ms | On %.2f ms (no wait applied)", label, off/100., on/100.);
+            else
+                std::snprintf(text, N, "Last play | Frame to GPU | %s %.2f ms | On %.2f ms (%+.2f ms)",
+                              label, off/100., on/100., (on-off)/100.);
+            return;
+        }
+        const Pair* best = nullptr;
+        for (const auto& p : pending) if (p.off.n >= 4 && (!best || p.last > best->last)) best = &p;
+        if (best) std::snprintf(text, N, "Frame to GPU | Off %.2f ms | %s", best->off.Mean(),
+            setup.mode > 0 ? "Measuring On during gameplay." : "Turn on to compare.");
+        else std::snprintf(text, N, "%s", setup.mode > 0 ?
+            "Off and On are measured automatically during gameplay." : "Measuring Off during gameplay.");
     }
 };
 

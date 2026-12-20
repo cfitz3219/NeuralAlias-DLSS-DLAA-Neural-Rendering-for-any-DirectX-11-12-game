@@ -398,6 +398,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 						</div>
 					</div>
 					<div class="note" data-if="reflex_note != ''">{{reflex_note}}</div>
+					<div class="note" data-if="fg_rates != ''">{{fg_rates}}</div>
 				</div>
 			</div>
 			<div class="card last">

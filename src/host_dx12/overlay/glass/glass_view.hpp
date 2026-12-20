@@ -68,7 +68,7 @@ private:
     bool frame_pacer_ = false;
     bool reflex_offered_ = false;
     int reflex_ = 1;
-    Rml::String reflex_note_;
+    Rml::String reflex_note_, fg_rates_;
     float rf_hl_[2] = {-1.f, -1.f};
     int nr_style_ = 0, nr_style_count_ = 1;
     std::vector<int> nr_styles_; // 1, 2, 3 ...

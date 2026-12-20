@@ -106,6 +106,8 @@ bool HandleGetIndex(IDXGISwapChain* sc, UINT* out);
 // references (it releases its "back buffers" before resizing, as DXGI requires).
 bool BeforeResize(IDXGISwapChain* sc); // false: keep old images/size; submitted work has not retired
 bool Proxied(IDXGISwapChain* sc);
+// A private third flip buffer never changes the game's proxy count.
+UINT ClientBufferCount(IDXGISwapChain* sc, UINT count);
 // A known external presenter may not acquire new NeuralAlias buffers. Already
 // acquired proxies keep their delivery path until a successful resize.
 bool NoteExternalOwner(IDXGISwapChain* sc);
@@ -281,6 +283,9 @@ struct Stats {
     char reason[112];
 };
 Stats GetStats();
+// Last complete gameplay window. DXGI acceptance is distinct from scanout.
+struct FixedRates { unsigned multiplier = 0; double rendered = 0, produced = 0, accepted = 0; };
+FixedRates LastFixedRates();
 
 bool IsPresentThread();
 bool OwnsQueue(ID3D12CommandQueue* queue);

@@ -125,6 +125,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("reflex_offered", &reflex_offered_);
     c.Bind("reflex", &reflex_);
     c.Bind("reflex_note", &reflex_note_);
+    c.Bind("fg_rates", &fg_rates_);
     c.Bind("upscaler_offered", &upscaler_offered_);
     c.Bind("upscaler", &upscaler_);
     c.Bind("dlss_offered", &dlss_offered_);
@@ -430,6 +431,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(reflex_offered_, s.reflex_offered)) dirty("reflex_offered");
     if (Assign(reflex_, s.reflex)) dirty("reflex");
     if (Assign(reflex_note_, Rml::String(s.reflex_note))) dirty("reflex_note");
+    if (Assign(fg_rates_, Rml::String(s.fg_rates))) dirty("fg_rates");
     if (Assign(game_, Rml::String(s.game))) dirty("game");
     if (Assign(jitter_r2_, s.jitter_r2) || jitter_name_.empty()) {
         jitter_name_ = jitter_r2_ ? "R2" : "Halton";

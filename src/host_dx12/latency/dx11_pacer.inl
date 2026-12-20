@@ -20,7 +20,7 @@ struct Pacing {
     std::mutex lock;
     std::array<PacerRecord, 16> ring{};
     RecentDelay::Settings setup;
-    unsigned fg_mode = 0, target = 0;
+    unsigned fg_mode = 0, target = 0, observed_groups = 0;
     uint64_t start = 0, returned = 0, consumed = 0, last = 0;
     uint64_t accepted = 0, missed = 0, decisions = 0, waits = 0;
     float applied = 0, queue = 0, requested = 0;
@@ -33,6 +33,7 @@ struct Pacing {
         ++cancel_wait;
         consumed = last;
         fg.Release(why);
+        observed_groups = 0;
         requested = 0;
     }
     void Reset(const char* why) {
@@ -112,9 +113,11 @@ int SelectedMode() {
 bool CanPace() {
     return UsesFramePacer() && driver_released.load() && SelectedMode() == 1;
 }
-void PacerBegin(Submission shot, HWND window, uint64_t entry) {
+void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     if (!pacer_route.load()) return;
-    const bool play = shot.frame && shot.mode == 1 && !shot.menu && CanPace() && window && GetForegroundWindow() == window;
+    const bool gameplay = shot.frame && !shot.menu && window && GetForegroundWindow() == window;
+    if (gameplay && shot.mode == 0 && driver_released.load()) shot.pacer = PacerSample::ManualOff;
+    const bool play = gameplay && shot.mode == 1 && CanPace();
     const auto setup = ReadingSettings(shot.mode);
     const auto& st = settings::Get();
     const unsigned mode = st.fg_mode.load(), target = st.fg_target_fps.load();
@@ -136,6 +139,16 @@ void PacerBegin(Submission shot, HWND window, uint64_t entry) {
     r.generated = st.fg_enabled.load() != 0;
     r.f.game_ms = Elapsed(entry, pace.start);
     r.f.applied_ms = pace.applied;
+    // The preceding decision ran before this frame started. Label the
+    // frame here so a later poll, Home or worker handoff cannot relabel it.
+    // If safety checks continue to withhold a wait, report an On
+    // interval with no wait applied rather than an endless warm-up.
+    const bool probing = r.generated ? pace.fg.samples <= 8 && pace.observed_groups < 24 :
+                                       pace.ordinary.phase == PacerRule::Phase::Probe;
+    if (r.f.applied_ms > .05f) shot.pacer = PacerSample::Running;
+    else if (!probing) shot.pacer = PacerSample::NoWait;
+    else if (r.f.applied_ms == 0 && (r.generated || pace.ordinary.n >= PacerRule::kSettleFrames))
+        shot.pacer = PacerSample::Probe;
 }
 void PacerMark(Submission shot, unsigned index, bool end, HRESULT result, bool worker) {
     if (!pacer_route.load() || shot.mode != 1 || shot.menu) return;
@@ -220,6 +233,7 @@ float Decide(PacerRecord& r, uint64_t now) {
         f.output_ms = Elapsed(cur.shown_at, prev.shown_at);
         f.queue_ms = Elapsed(prev.done, cur.entry);
         f.generation_ms = Elapsed(cur.done, cur.copy);
+        f.card_ms = Elapsed(cur.done, prev.done);
         f.ready_lead_ms = Elapsed(cur.first, cur.done);
         pace.latest = f;
         ++pace.decisions;
@@ -325,7 +339,7 @@ void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
     r.returned = true;
 }
 void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, float slot_ms,
-                    unsigned replaced, bool newer_real) {
+                    unsigned replaced, bool newer_real, float producer_period_ms) {
     if (!shot.frame || !pacer_route.load()) return;
     const auto now = NowUs();
     std::lock_guard lock(pace.lock);
@@ -336,6 +350,7 @@ void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, 
     r.f.accepted = accepted;
     r.f.replaced = replaced;
     r.f.slot_ms = slot_ms;
+    r.f.producer_period_ms = producer_period_ms;
     if (r.longest > 0)
         r.f.slot_error_ms = (std::max)(r.longest - slot_ms, slot_ms - r.shortest);
     r.f.missed = missed || !real || accepted + replaced != r.f.expected || (accepted && !r.first);
@@ -353,7 +368,10 @@ void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, 
         ++cancel_wait;
         pace.consumed = r.id;
         pace.requested = pace.fg.Skip("missed_or_vetoed");
-    } else ++pace.accepted;
+    } else {
+        ++pace.accepted;
+        if (accepted && pace.observed_groups < 24) ++pace.observed_groups;
+    }
 }
 int PacerStatusLine(char* line, size_t size) {
     if (!UsesFramePacer()) return 0;
