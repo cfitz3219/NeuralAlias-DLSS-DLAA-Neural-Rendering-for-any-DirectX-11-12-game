@@ -252,7 +252,7 @@ struct Chain {
         LONGLONG since = 0;
         unsigned multiplier = 0;
         uint64_t groups = 0, generated = 0, accepted = 0, reals = 0;
-        uint64_t replaced = 0, busy = 0, late = 0;
+        uint64_t replaced = 0, busy = 0, late = 0, independent = 0;
         double wait_ms = 0, gpu_ms = 0, work_ms = 0, submit_ms = 0, room_ms = 0;
     } stats;
     bool queues_bound=false;
@@ -1049,7 +1049,8 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
                         const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0,
-                        bool* confirmed = nullptr, UINT64* last_read = nullptr)
+                        bool* confirmed = nullptr, UINT64* last_read = nullptr,
+                        LatestFrame::Copies* copies = nullptr)
 {
     if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
@@ -1091,6 +1092,10 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
     setup_hr = c.list_present->Close();
     if (FAILED(setup_hr)) return setup_hr;
     ID3D12CommandList* lists[] = {c.list_present.Get()};
+    // Count submitted copies, not polls, retries or candidates we skipped.
+    if (copies && copies->last && copies->destination != idx &&
+        LatestFrame::Busy(copies->last, c.presentation_fence->GetCompletedValue()))
+        ++c.stats.independent;
     if(g_orig.execute) g_orig.execute(queue,1,lists); // private queue is not a game input producer
     else queue->ExecuteCommandLists(1, lists);
     const UINT pflags = flags | (no_wait ? static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT) : 0u);
@@ -1098,7 +1103,10 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         (!pp || (!pp->DirtyRectsCount && !pp->pScrollRect));
     if (picture && picture->swapchain)
         na::referee::gpu::OnPresent(*picture, queue, full_picture ? bb : nullptr, g_orig.execute);
-    if (last_read) *last_read = signal_display(c, queue);
+    if (last_read) {
+        *last_read = signal_display(c, queue);
+        if (copies) copies->Record(idx, *last_read);
+    }
     g_real_present_caller.store(GetCurrentThreadId());
     LARGE_INTEGER called; QueryPerformanceCounter(&called);
     HRESULT hr = DXGI_ERROR_WAS_STILL_DRAWING;
@@ -1362,12 +1370,16 @@ bool newer_group_ready(Chain& c)
 // for vblank or for an unbounded fence. Only a signalled GPU value counts.
 struct FlipRoom {
     HANDLE event = nullptr;
-    UINT64 armed = 0, last_read = 0;
+    UINT64 armed = 0;
+    LatestFrame::Copies copies;
     ~FlipRoom() { if (event) CloseHandle(event); }
     bool Available(Chain& c, LONGLONG deadline) {
-        const UINT64 sent = last_read && last_read != UINT64_MAX ? last_read :
-                            c.presentation_last.load(std::memory_order_acquire);
         auto* fence = c.presentation_fence.Get();
+        const auto fallback = c.presentation_last.load(std::memory_order_acquire);
+        const UINT64 last = copies.last && copies.last != UINT64_MAX ? copies.last : fallback;
+        if (!LatestFrame::Busy(last, fence->GetCompletedValue())) return true;
+        const UINT index = g_orig.get_index ? g_orig.get_index(c.sc3.Get()) : UINT_MAX;
+        const auto sent = copies.Required(index, c.desc.BufferCount, fallback);
         return LatestFrame::RoomBy(sent, deadline,
             [&] { return fence->GetCompletedValue(); },
             [] { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; },
@@ -1497,7 +1509,8 @@ DWORD WINAPI present_thread(LPVOID p)
                                                              c.cap.state == 3) && c.queues_bound;
         const float producer_period_ms = latest ? job.frame_ms : 0.f;
         UINT64 last_read = 0;
-        if (!latest) room.last_read = 0;
+        if (!latest) room.copies = {};
+        if (!latest || c.stats.multiplier != job.count + 1) c.stats = {};
         if (latest) {
             job.frame_ms = LatestFrame::Period(job.frame_ms, job.work_ms);
             c.avail_ms = (std::min)(c.avail_ms, job.frame_ms);
@@ -1633,12 +1646,12 @@ DWORD WINAPI present_thread(LPVOID p)
                 submitted = true;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
                                               sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
-                                              shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed, latest ? &last_read : nullptr);
+                                              shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed, latest ? &last_read : nullptr,
+                                              latest ? &room.copies : nullptr);
                 if (latest) {
                     LARGE_INTEGER end; QueryPerformanceCounter(&end);
                     submit_ms += double(end.QuadPart - now.QuadPart) / ticks_per_ms;
                     if (ghr == DXGI_ERROR_WAS_STILL_DRAWING) ++busy;
-                    if (last_read) room.last_read = last_read;
                 }
                 if (confirmed) {
                     ++generated_ok;
@@ -1662,7 +1675,8 @@ DWORD WINAPI present_thread(LPVOID p)
                 submitted = true;
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
                                 sync, flags, latest, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
-                                &job.picture, job.picture_result, nullptr, &job, 0, &real_ok, latest ? &last_read : nullptr);
+                                &job.picture, job.picture_result, nullptr, &job, 0, &real_ok, latest ? &last_read : nullptr,
+                                latest ? &room.copies : nullptr);
                 if (latest) {
                     LARGE_INTEGER end; QueryPerformanceCounter(&end);
                     submit_ms += double(end.QuadPart - now.QuadPart) / ticks_per_ms;
@@ -1681,10 +1695,8 @@ DWORD WINAPI present_thread(LPVOID p)
         { std::lock_guard<std::mutex> metrics(g_metrics_m); g_real_ages.Add(static_cast<float>(1000.0 * static_cast<double>(finished.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart))); }
         // Separate completed offscreen production from accepted DXGI
         // handoffs. Neither counter is a claim about physical scanout.
-        if (!latest) c.stats = {};
-        else {
+        if (latest) {
             auto& stat = c.stats;
-            if (stat.multiplier && stat.multiplier != steps) stat = {};
             stat.multiplier = steps;
             if (!stat.since) stat.since = job.arrival;
             ++stat.groups;
@@ -1709,16 +1721,15 @@ DWORD WINAPI present_thread(LPVOID p)
                                      double(stat.reals + stat.accepted) / seconds};
                 }
                 na::eventlog::Emit("fg_fast_sync", "api=%s real_fps=%.1f produced_fps=%.1f accepted_fps=%.1f replaced=%llu busy=%llu late=%llu "
-                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X",
+                    "work_ms=%.2f slot_cpu_ms=%.2f slot_gpu_ms=%.2f room_ms=%.2f handoff_ms=%.2f sync=%u flags=0x%X independent_copies=%llu",
                     job.picture.native11 ? "dx11" : "dx12", n / seconds, (n + double(stat.generated)) / seconds,
                     double(stat.reals + stat.accepted) / seconds, stat.replaced, stat.busy, stat.late,
                     stat.work_ms / n, (stat.wait_ms - stat.gpu_ms) / n, stat.gpu_ms / n,
-                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT));
+                    stat.room_ms / n, stat.submit_ms / n, sync, flags | static_cast<UINT>(DXGI_PRESENT_DO_NOT_WAIT), stat.independent);
                 stat = {};
                 stat.since = finished.QuadPart;
             }
         }
-        if (last_read) room.last_read = last_read;
         release_slot(c, s, pq, latest && newer_real && !submitted, last_read);
         {
             std::lock_guard<std::mutex> lock(c.jm);

@@ -77,6 +77,27 @@ struct LatestFrame {
         return sent && sent != UINT64_MAX && done != UINT64_MAX && done < sent;
     }
 
+    // One ordered display queue. With a spare buffer DXGI can rotate to a
+    // different destination before the previous copy completes. Wait for
+    // the older copy in that case. A retry on the same index (including a
+    // rejected Present) still needs the most recent copy to finish.
+    struct Copies {
+        uint64_t older = 0, last = 0;
+        unsigned destination = 0;
+
+        void Record(unsigned index, uint64_t receipt) {
+            older = last;
+            last = receipt;
+            destination = index;
+        }
+        uint64_t Required(unsigned index, unsigned count, uint64_t fallback) const {
+            if (!last || last == UINT64_MAX) return fallback;
+            if (count < 3 || index >= count || index == destination || older == UINT64_MAX)
+                return last;
+            return older;
+        }
+    };
+
     // Keep the newest eligible candidate until the following picture's
     // deadline. Sampling Busy only once can throw away every x2 picture
     // when the previous flip retires a fraction of a millisecond later.
