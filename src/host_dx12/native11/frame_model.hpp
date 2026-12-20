@@ -745,8 +745,16 @@ private:
             }
             if (track_camera_) {
                 CountCbs(e);
-                if (sel_.camera_cb && sel_.camera_slot >= 0 && e.cb[sel_.camera_slot] == sel_.camera_cb)
-                    ++camera_versions_[CbVersionAt(sel_.camera_slot, sel_.camera_cb)];
+                if (sel_.camera_cb && sel_.camera_slot >= 0 && e.cb[sel_.camera_slot] == sel_.camera_cb) {
+                    const uint32_t v = CbVersionAt(sel_.camera_slot, sel_.camera_cb);
+                    if (remember_ && memo_.camera_count && memo_.camera_version == v) {
+                        ++*memo_.camera_count; // the same version as the draw before: no search of the map
+                    } else {
+                        uint32_t& n = camera_versions_[v];
+                        ++n;
+                        if (remember_) { memo_.camera_count = &n; memo_.camera_version = v; }
+                    }
+                }
             }
         } else if (sel_.valid() && e.rt0 == sel_.color) {
             ++overlay_draws_;
@@ -1172,6 +1180,7 @@ private:
         {
             for (auto& s : slot) s = {};
             depth = nullptr; pair = nullptr; target = nullptr;
+            camera_count = nullptr; camera_version = 0;
             return *this;
         }
         SlotMemo slot[kCbBindSlots];
@@ -1180,6 +1189,8 @@ private:
         Cand* depth = nullptr;
         PairCount* pair = nullptr;
         TargetUse* target = nullptr;
+        uint32_t* camera_count = nullptr; // camera_versions_ entry of camera_version (std::map nodes do not move)
+        uint32_t camera_version = 0;
     } memo_;
     bool remember_ = false;
     uint64_t records_reused_ = 0, records_found_ = 0;
