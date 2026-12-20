@@ -865,7 +865,10 @@ void install_input_hooks()
         }
     }
     g_input_hooks.store(n, std::memory_order_release);
-    if (na::j2::RenderSmall()) {
+    // Whenever the game is told a smaller screen (render-small or the fullscreen gate): its cursor clip is in
+    // that smaller space. Unmapped, the real cursor is locked into the top-left part of the real screen
+    // (first real game run of the gate: the bottom third of the screen could not be reached).
+    if (small_screen()) {
         const struct { const char* name; void* detour; void** original; } clip[2] = {
             {"ClipCursor", reinterpret_cast<void*>(&DetourClipCursor), reinterpret_cast<void**>(&g_orig_clip_cursor)},
             {"GetClipCursor", reinterpret_cast<void*>(&DetourGetClipCursor), reinterpret_cast<void**>(&g_orig_get_clip_cursor)},
