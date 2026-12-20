@@ -59,7 +59,7 @@ thread_local IDXGISwapChain* t_game_chain = nullptr; // identities for this oute
 thread_local ID3D12CommandQueue* t_game_queue = nullptr;
 thread_local uint64_t t_observe_frame = 0;
 thread_local Submission t_shot{};
-thread_local bool t_deferred = false;
+thread_local bool t_deferred = false, t_latest = false;
 // Publish only after SIMULATION_START. Never send an input callback to an
 // older frame or let a late sample cross the render boundary.
 std::atomic<uint64_t> input_window{0}, late_window{0};
@@ -555,6 +555,14 @@ bool DeferProxyWait(IDXGISwapChain* chain)
     return true;
 }
 
+// Only a successful handoff to the fixed, tear-free presentation worker
+// can replace the bridge's private latency wait. The game still owns any
+// waitable object it requested itself. Consume the budget to avoid carryover.
+void LatestFrameQueued(IDXGISwapChain* chain)
+{
+    if (t_present_depth == 1 && t_game_chain == chain && t_deferred) t_latest = true;
+}
+
 Submission TakeSubmission(IDXGISwapChain* chain)
 {
     if (t_present_depth != 1 || t_game_chain != chain || !t_shot.frame) return {};
@@ -643,7 +651,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
     t_game_chain = nullptr;
     t_game_queue = nullptr;
     t_shot = {};
-    t_deferred = false;
+    t_deferred = t_latest = false;
     // Reflex's Present-end sleep is a CPU wait, even if DXGI itself returns immediately.
     if (!chain || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT)) ||
         !ready.load(std::memory_order_acquire)) return token;
@@ -788,7 +796,7 @@ void GamePresentEnd(const PresentToken& token)
             std::lock_guard<std::mutex> lock(present_lock);
             due = token.binding_generation == binding.switches && device == present_device.Get() && proxy_budget.Take();
         }
-        if (due) na::on12::ConsumeDeferredLatency(t_game_chain);
+        if (due && !t_latest) na::on12::ConsumeDeferredLatency(t_game_chain);
     }
     if (result == NVAPI_OK && local_frame) PacerWait(token.frame, before);
     local_frame = 0;

@@ -59,6 +59,38 @@ inline bool ApplyScreenSync(const DXGI_SWAP_CHAIN_DESC& desc, UINT& sync, UINT& 
     return true;
 }
 
+// Fixed generation produces every requested picture off screen. Admission
+// to the flip queue is a separate decision. Never use the monitor's Hz as
+// the production clock or write to an occupied back buffer speculatively.
+struct LatestFrame {
+    static bool Eligible(const DXGI_SWAP_CHAIN_DESC& d, bool fixed, unsigned generated,
+                         unsigned sync, unsigned flags, bool capture) {
+        return fixed && generated && !capture && !sync && SupportsLatestFrame(d) &&
+            !(flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_SEQUENCE | DXGI_PRESENT_DO_NOT_WAIT));
+    }
+    // A slot wait is the display feeding back into the producer. Including
+    // it in the next group's spacing would reproduce that wait indefinitely.
+    static float Period(float arrival_ms, float work_ms) {
+        return work_ms > 0 && work_ms < arrival_ms ? work_ms : arrival_ms;
+    }
+    static bool Busy(uint64_t sent, uint64_t done) {
+        return sent && sent != UINT64_MAX && done != UINT64_MAX && done < sent;
+    }
+
+    // Keep the newest eligible candidate until the following picture's
+    // deadline. Sampling Busy only once can throw away every x2 picture
+    // when the previous flip retires a fraction of a millisecond later.
+    template<class Completed, class Clock, class Pause>
+    static bool RoomBy(uint64_t sent, int64_t deadline, Completed completed, Clock clock, Pause pause) {
+        while (Busy(sent, completed())) {
+            const auto left = deadline - clock();
+            if (left <= 0) return false;
+            pause(left);
+        }
+        return true;
+    }
+};
+
 // Per presentation thread, in QPC ticks. Carry phase across real frames.
 // Correct small arrival jitter gradually, but never add more than half a
 // picture of delay. A mode change, a veto or a stall starts a new cadence.

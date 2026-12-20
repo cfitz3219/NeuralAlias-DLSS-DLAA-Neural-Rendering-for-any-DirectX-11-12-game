@@ -8,7 +8,7 @@ namespace na::referee {
 // All times share the same monotonic clock. The worker's scheduled gap from
 // first intermediate to real is intentionally excluded from available time.
 struct PacerFeedback {
-    unsigned expected = 0, accepted = 0, backlog = 0;
+    unsigned expected = 0, accepted = 0, backlog = 0, replaced = 0;
     bool real = false, missed = false;
     float producer_ms = 0, output_ms = 0, game_ms = 0, blocked_ms = 0, applied_ms = 0;
     float queue_ms = 0, ready_lead_ms = 0, generation_ms = 0, slot_ms = 0, slot_error_ms = 0;
@@ -41,7 +41,7 @@ struct FramePacer {
 
     float Next(const PacerFeedback& f) {
         if (!f.expected || !f.real) return Release("no_real_group");
-        if (f.accepted != f.expected || f.missed)
+        if (f.accepted + f.replaced != f.expected || f.missed)
             return Skip("missed_or_vetoed");
         if (!(f.slot_ms > 0 && f.output_ms > 0 && f.producer_ms > 0 && f.game_ms > 0))
             return Release("incomplete");

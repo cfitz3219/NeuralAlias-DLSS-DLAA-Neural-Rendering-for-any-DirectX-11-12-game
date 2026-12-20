@@ -8,6 +8,7 @@ struct PacerRecord {
     uint64_t id = 0, epoch = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
     uint64_t admission = 0, last_call = 0;
     float shortest = 0, longest = 0;
+    unsigned last_index = 0;
     unsigned width = 0, height = 0;
     bool generated = false, returned = false;
     referee::PacerFeedback f;
@@ -145,17 +146,22 @@ void PacerMark(Submission shot, unsigned index, bool end, HRESULT result, bool w
     auto& r = pace.At(shot.frame);
     if (!r.Matches(shot)) return;
     if (worker) {
-        if (index == 1) r.first = now;
+        if (index && !r.first) r.first = now;
+        const unsigned position = index ? index : r.f.expected + 1;
         // Compare actual hand-off times, including real -> generated across groups.
         const auto& prev = pace.At(r.id - 1);
         const uint64_t last = r.last_call ? r.last_call :
             (prev.id == r.id - 1 && prev.admission == r.admission && prev.f.expected == r.f.expected ? prev.last_call : 0);
         if (last) {
-            const auto gap = Elapsed(now, last);
+            // Only judge the spacing of actual handoffs. A deliberately
+            // replaced intermediate occupies a logical slot, not a late one.
+            const unsigned slots = position > r.last_index ? position - r.last_index : 1;
+            const auto gap = Elapsed(now, last) / float(slots);
             if (!r.shortest || gap < r.shortest) r.shortest = gap;
             if (gap > r.longest) r.longest = gap;
         }
         r.last_call = now;
+        r.last_index = position;
     }
     else if (result == S_OK) r.f.blocked_ms += Elapsed(now, direct_begin);
     else pace.Reset("present_failed");
@@ -318,7 +324,8 @@ void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
     r.f.blocked_ms = blocked;
     r.returned = true;
 }
-void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, float slot_ms) {
+void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, float slot_ms,
+                    unsigned replaced, bool newer_real) {
     if (!shot.frame || !pacer_route.load()) return;
     const auto now = NowUs();
     std::lock_guard lock(pace.lock);
@@ -327,10 +334,17 @@ void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, 
     r.shown_at = now;
     r.f.real = real;
     r.f.accepted = accepted;
+    r.f.replaced = replaced;
     r.f.slot_ms = slot_ms;
     if (r.longest > 0)
         r.f.slot_error_ms = (std::max)(r.longest - slot_ms, slot_ms - r.shortest);
-    r.f.missed = missed || !real || accepted != r.f.expected || !r.first;
+    r.f.missed = missed || !real || accepted + replaced != r.f.expected || (accepted && !r.first);
+    if (newer_real) {
+        ++cancel_wait;
+        pace.consumed = r.id;
+        pace.requested = pace.fg.Skip("newer_real_ready");
+        return;
+    }
     if (r.f.missed) {
         ++pace.missed;
         if (!real) { pace.Release("real_present_failed"); return; }
@@ -348,7 +362,7 @@ int PacerStatusLine(char* line, size_t size) {
     return snprintf(line, size, "frame_pacer dx11=1 on=%d driver_released=%d referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
         SelectedMode() > 0, int(driver_released.load()), int(pace.enabled && settings::Get().fg_enabled.load()),
         !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
-        f.accepted + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
+        f.expected + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
         pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
         f.queue_ms, f.blocked_ms, f.generation_ms, f.ready_lead_ms, f.backlog, Clock().lost.load());
 }
