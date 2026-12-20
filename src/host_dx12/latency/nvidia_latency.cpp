@@ -571,6 +571,67 @@ bool DeferProxyWait(IDXGISwapChain* chain)
     return true;
 }
 
+namespace {
+std::atomic<bool> hold_allowed{true};
+std::atomic<uint64_t> hold_interval_us{0}, hold_seen_us{0};
+std::atomic<uint64_t> hold_frames{0}, hold_waits{0}, hold_wait_us{0};
+std::atomic<uint32_t> hold_steps{0};
+std::atomic<float> hold_ceiling{0.f};
+thread_local RefreshHold t_hold;
+// The game's next real frame under fixed Frame Generation: not before the screen has room for its group.
+void HoldForRefresh()
+{
+    const uint64_t interval = hold_interval_us.load(std::memory_order_acquire);
+    const uint64_t now = NowUs();
+    // No group shown for a quarter second (menu, pause, Frame Generation off, a cut): nothing to hold for.
+    if (!interval || !hold_allowed.load(std::memory_order_acquire) || now - hold_seen_us.load(std::memory_order_acquire) > 250000) {
+        t_hold = {};
+        return;
+    }
+    const uint64_t until = t_hold.Start(now, interval);
+    hold_frames.fetch_add(1, std::memory_order_relaxed);
+    if (until <= now + 50) return;
+    struct Timer {
+        HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+        ~Timer() { if (h) CloseHandle(h); }
+    };
+    thread_local Timer timer;
+    for (;;) {
+        const uint64_t t = NowUs();
+        if (t >= until) break;
+        const uint64_t left = until - t;
+        if (timer.h && left > 550) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -LONGLONG((left - 300) * 10);
+            if (SetWaitableTimerEx(timer.h, &due, 0, nullptr, nullptr, nullptr, 0)) { WaitForSingleObject(timer.h, DWORD(left / 1000 + 2)); continue; }
+        }
+        if (!timer.h && left > 2000) Sleep(1);
+        else YieldProcessor();
+    }
+    hold_waits.fetch_add(1, std::memory_order_relaxed);
+    hold_wait_us.fetch_add(NowUs() - now, std::memory_order_relaxed);
+}
+} // namespace
+void SetRefreshHoldAllowed(bool allowed) { hold_allowed.store(allowed, std::memory_order_release); }
+void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz)
+{
+    bool vrr = false;
+    { std::lock_guard<std::mutex> lock(stats_lock); vrr = stats.fullscreen_vrr != 0; }
+    const uint64_t interval = RefreshHold::IntervalUs(pictures_per_real_frame, display_hz, vrr);
+    hold_interval_us.store(interval, std::memory_order_release);
+    hold_steps.store(pictures_per_real_frame, std::memory_order_relaxed);
+    hold_ceiling.store(RefreshHold::CeilingFps(display_hz, vrr), std::memory_order_relaxed);
+    if (interval) hold_seen_us.store(NowUs(), std::memory_order_release);
+}
+int RefreshHoldStatusLine(char* line, size_t size)
+{
+    const uint64_t interval = hold_interval_us.load(), frames = hold_frames.load(), waits = hold_waits.load(), us = hold_wait_us.load();
+    if (!frames && !interval) return 0;
+    return snprintf(line, size, "fg_refresh_hold allowed=%u x=%u ceiling_fps=%.1f real_interval_ms=%.3f frames=%llu held=%llu mean_hold_ms=%.3f\r\n",
+        hold_allowed.load() ? 1u : 0u, hold_steps.load(), hold_ceiling.load(), double(interval) / 1000.0,
+        static_cast<unsigned long long>(frames), static_cast<unsigned long long>(waits), waits ? double(us) / 1000.0 / double(waits) : 0.0);
+}
+
 // Only a successful handoff to the fixed, tear-free presentation worker
 // can replace the bridge's private latency wait. The game still owns any
 // waitable object it requested itself. Consume the budget to avoid carryover.
@@ -815,6 +876,9 @@ void GamePresentEnd(const PresentToken& token)
         }
         if (due && !t_latest) na::on12::ConsumeDeferredLatency(t_game_chain);
     }
+    // Fixed Frame Generation: the screen's ceiling first (DX11 and DX12 alike, low latency on or off);
+    // the pacer's own wait then only uses what is left of its budget, so the two never add up.
+    HoldForRefresh();
     if (result == NVAPI_OK && local_frame) PacerWait(token.frame, before);
     local_frame = 0;
     const uint64_t wake = NowUs();

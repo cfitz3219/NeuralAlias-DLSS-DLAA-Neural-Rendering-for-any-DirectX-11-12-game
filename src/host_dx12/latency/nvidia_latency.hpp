@@ -63,6 +63,12 @@ void PacerEnqueued(Submission, unsigned backlog, float blocked);
 void PacerPresented(Submission, unsigned accepted, bool real, bool missed, float slot_ms,
                     unsigned replaced = 0, bool newer_real = false, float producer_period_ms = 0);
 void LatestFrameQueued(IDXGISwapChain* chain);
+// Fixed Frame Generation on a synced, tear-free chain: the presenter reports each shown group
+// (pictures per real frame, the display's maximum refresh rate). The game's next frame is then held so
+// real rate x multiplier stays at the screen's ceiling (frame_pacer.hpp RefreshHold). 0 clears it.
+void FrameGenGroupShown(unsigned pictures_per_real_frame, float display_hz);
+void SetRefreshHoldAllowed(bool allowed); // [diagnostics] fg_refresh_hold (default 1)
+int RefreshHoldStatusLine(char* line, size_t size);
 int PacerStatusLine(char* line, size_t size);
 bool StopPacer();
 // The driver's mode, Sleep and marker functions were all reached (an NVIDIA graphics card and driver).

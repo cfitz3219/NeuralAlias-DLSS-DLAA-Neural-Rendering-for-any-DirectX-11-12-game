@@ -1498,6 +1498,8 @@ DWORD WINAPI present_thread(LPVOID p)
         const bool latest = synced && LatestFrame::Eligible(c.desc, job.fixed, job.count, job.sync, job.flags,
                                                              c.cap.state == 3) && c.queues_bound;
         const float producer_period_ms = latest ? job.frame_ms : 0.f;
+        // Fixed multiplier on a synced chain: the game is held so its groups fit the screen (0 clears it).
+        na::latency::FrameGenGroupShown(latest ? job.count + 1 : 0u, latest ? c.display_hz : 0.f);
         // Two buffers have no independent destination to overlap. Keep
         // copy, markers and Present together, then signal as a unit.
         // Only a spare physical buffer can use the early copy receipt.
@@ -2592,6 +2594,8 @@ HRESULT Present(const PresentArgs& a)
             // the multiplier, which kept the game slow: a one-way ratchet.
             // A delay transferred to the input boundary is still queue time.
             // Keep it in the display cadence but out of Dynamic's game cost.
+            // The fixed-multiplier refresh hold (latency RefreshHold) is deliberately NOT taken out: it is the
+            // real frame interval the screen allows, and the generated pictures must be spaced across it.
             float render = ms - c->last_blocked_ms - na::latency::AppliedFrameGenWait();
             if (render < 0.5f) render = 0.5f;
             c->render_ms = c->render_ms > 0 ? c->render_ms * 0.8f + render * 0.2f : render;

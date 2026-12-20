@@ -149,4 +149,34 @@ private:
     }
 };
 
+// ---- Fixed Frame Generation never makes more pictures than the screen can show ----
+// NVIDIA's own Frame Generation behaves this way: with a fixed multiplier and V-Sync, the GAME is held so
+// that real rate x multiplier stays at the screen's ceiling; every generated picture is shown, evenly
+// spaced, none is made to be thrown away. On a variable-refresh screen the ceiling sits a little under the
+// maximum refresh rate (hz - hz*hz/3600: 116 at 120, 138 at 144, 157 at 165, 224 at 240), so the screen
+// stays inside its variable range; on a fixed-refresh screen it is the refresh rate itself.
+struct RefreshHold {
+    static float CeilingFps(float hz, bool variable_refresh)
+    {
+        if (!(hz > 1.f)) return 0.f;
+        return variable_refresh ? hz - hz * hz / 3600.f : hz;
+    }
+    // The shortest time between two real frames, in microseconds (0: no hold).
+    static uint64_t IntervalUs(unsigned pictures_per_real_frame, float hz, bool variable_refresh)
+    {
+        const float fps = CeilingFps(hz, variable_refresh);
+        if (pictures_per_real_frame < 2 || !(fps > 1.f)) return 0;
+        return static_cast<uint64_t>(1000000.0 * double(pictures_per_real_frame) / double(fps) + 0.5);
+    }
+    uint64_t previous = 0; // when the previous real frame was allowed to start
+    // When the next real frame may start. A game slower than the ceiling is never held; time lost to a
+    // slow frame is not made up afterwards.
+    uint64_t Start(uint64_t now_us, uint64_t interval_us)
+    {
+        const uint64_t due = previous && interval_us ? previous + interval_us : now_us;
+        previous = due > now_us ? due : now_us;
+        return previous;
+    }
+};
+
 } // namespace na::latency

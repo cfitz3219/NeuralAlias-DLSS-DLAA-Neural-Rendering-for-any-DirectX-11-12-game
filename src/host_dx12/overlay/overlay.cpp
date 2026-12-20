@@ -1228,6 +1228,8 @@ void write_status_line()
                 pair.off.Mean(), pair.off.n, pair.on.Mean(), pair.on.n, pair.on.waited, pair.last);
             if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         }
+        count = na::latency::RefreshHoldStatusLine(reflex, sizeof reflex);
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         count = na::latency::PacerStatusLine(reflex, sizeof reflex);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
