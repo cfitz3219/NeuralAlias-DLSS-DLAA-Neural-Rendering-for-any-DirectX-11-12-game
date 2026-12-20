@@ -684,6 +684,14 @@ std::atomic<uint64_t> g_lean_tables_skipped{0}, g_lean_desc_skipped{0};
 uint64_t g_places_reused = 0, g_places_found = 0;
 void ForgetUploadPlaces() { for (auto& p : g_upload_place) p = {}; }
 std::unordered_map<Id, uint64_t> g_cb_incarnation; // candidate camera buffers: lifetime id, tagged at upload (live object)
+// native11/lean-draw-events ([diagnostics] dx11_lean_draw_events, on): a scene draw files its viewport inside the one
+// lock its event takes (it took a lock of its own before), and the sampler policy is asked again after the event only
+// when the event handed the picture over (nothing else in it can change that policy). Proof: native11_lean_draw_events
+// in the native11_draw_records line.
+std::atomic<bool> g_lean_events{true};
+std::atomic<uint64_t> g_fires{0}; // hand-overs started (Fire), any thread
+std::atomic<uint64_t> g_lean_vp_folded{0}, g_lean_policy_skipped{0};
+struct SceneViewport { float x, y, w, h; };
 
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 ViewUse g_color_view, g_depth_view;
@@ -1968,6 +1976,7 @@ void SplitFrame(ID3D11Device* device, bool scene_known)
 void Fire(ID3D11DeviceContext* immediate, std::unique_lock<std::mutex>& lk, Boundary boundary, bool verified_reader = false,
           ID3D11Resource* lit_color = nullptr, ViewUse lit_view = {}, uint64_t lit_proof = 0, ScaledReaderFacts scaled = {})
 {
+    g_fires.fetch_add(1, std::memory_order_relaxed);
     diag::handover::Scope split; // log only: where this call's time goes (diag/handover_split.hpp)
     const uint64_t in_draw_t0 = t_draw_hook ? __rdtsc() : 0; // log only: the hand-over's share of the draw parts
     struct InDraw { uint64_t t0; ~InDraw() { if (t0) g_tsc_part_handover.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); } } in_draw{in_draw_t0};
@@ -2470,13 +2479,17 @@ void SayDrawRecords()
     const bool on = g_quick_records.load(std::memory_order_relaxed);
     if (windows < 2 || windows % 30 == 0 || (g_copy_counts.copied && windows % 5 == 0))
         na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} "
-                           "native11_lean_records{on=%d empty_tables_skipped=%llu driver_size_asks_skipped=%llu small_immediate_copies{total=%llu reused_storage=%llu}} why=\"%s\"",
+                           "native11_lean_records{on=%d empty_tables_skipped=%llu driver_size_asks_skipped=%llu small_immediate_copies{total=%llu reused_storage=%llu}} "
+                           "native11_lean_draw_events{on=%d viewports_in_event_lock=%llu sampler_asks_skipped=%llu} why=\"%s\"",
                            on ? 1 : 0, static_cast<unsigned long long>(reused), static_cast<unsigned long long>(found),
                            static_cast<unsigned long long>(g_places_reused), static_cast<unsigned long long>(g_places_found),
                            g_lean_records.load(std::memory_order_relaxed) ? 1 : 0,
                            static_cast<unsigned long long>(g_lean_tables_skipped.load(std::memory_order_relaxed)),
                            static_cast<unsigned long long>(g_lean_desc_skipped.load(std::memory_order_relaxed)),
                            static_cast<unsigned long long>(g_copy_counts.copied), static_cast<unsigned long long>(g_copy_counts.reused),
+                           g_lean_events.load(std::memory_order_relaxed) ? 1 : 0,
+                           static_cast<unsigned long long>(g_lean_vp_folded.load(std::memory_order_relaxed)),
+                           static_cast<unsigned long long>(g_lean_policy_skipped.load(std::memory_order_relaxed)),
                            on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
                               : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
     ++windows;
@@ -2689,7 +2702,7 @@ void TrackPlacementWrite(const Event& e, const Ctx* live = nullptr)
 }
 
 void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads = {}, const ExactSet& exact = {},
-          bool pixel_read = false)
+          bool pixel_read = false, const SceneViewport* scene_vp = nullptr)
 {
     if (x->deferred) {
         if (x->events.size() >= kMaxListEvents) {
@@ -2709,6 +2722,12 @@ void Emit(Ctx* x, ID3D11DeviceContext* c, const Event& e, CameraUploads uploads 
     }
     std::unique_lock<std::mutex> l(g_mu);
     const auto& scene = g_model.Current();
+    if (scene_vp && e.depth == scene.depth) { // a scene draw's viewport, filed first as under its own lock before
+        g_scene_vp_x = scene_vp->x;
+        g_scene_vp_y = scene_vp->y;
+        g_scene_vp_w = scene_vp->w;
+        g_scene_vp_h = scene_vp->h;
+    }
     // VARIANT: point/native11-screen-verified
     const bool screen_enabled = g_screen_enabled.load(std::memory_order_relaxed);
     const bool screen_verified = pixel_read && screen_enabled && g_screen.Verified(scene.color, scene.depth);
@@ -3646,7 +3665,11 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
         }
         e.placement_writer = x->writer_shader;
     }
-    if (!x->deferred && (picture_draw || layer_draw)) {
+    const bool lean = g_lean_events.load(std::memory_order_relaxed);
+    SceneViewport scene_vp{x->vp_x, x->vp_y, x->vp_w, x->vp_h};
+    const bool fold_vp = lean && !x->deferred && (picture_draw || layer_draw);
+    if (fold_vp) g_lean_vp_folded.fetch_add(1, std::memory_order_relaxed);
+    if (!lean && !x->deferred && (picture_draw || layer_draw)) {
         // Scene-draw facts the frame model does not keep: viewport extent and the camera's offset binding.
         std::lock_guard<std::mutex> l(g_mu);
         const Selection& s = g_model.Current();
@@ -3659,8 +3682,14 @@ Ctx* DrawEvent(ID3D11DeviceContext* c, uint64_t vertices, bool indirect)
     }
     ExactSet exact;
     if ((picture_draw || layer_draw) && camera_tracking) { TscScope timed(g_tsc_camera); exact = ExactForDraw(c, x); } // camera bytes: not read when no camera is looked for
-    Emit(x, c, e, {}, exact);
-    if (!x->deferred) refresh_samplers(); // this draw may be the first after the scene (the HUD rules hand over inside Emit)
+    const uint64_t fires = g_fires.load(std::memory_order_relaxed);
+    Emit(x, c, e, {}, exact, false, fold_vp ? &scene_vp : nullptr);
+    if (!x->deferred) {
+        // This draw may be the first after the scene (the HUD rules hand over inside Emit). An event that started no
+        // hand-over changes neither the sampler policy nor the textures; asking again then gives the same answer.
+        if (!lean || g_fires.load(std::memory_order_relaxed) != fires) refresh_samplers();
+        else g_lean_policy_skipped.fetch_add(1, std::memory_order_relaxed);
+    }
     return x;
 }
 // The scene colour first met through a read, before any bind as a render target: its view as read.
@@ -7342,6 +7371,7 @@ void SetJitterRoute(JitterRoute route)
 
 void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_order_relaxed); }
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
+void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
 
 void SetQuickDrawRecords(bool enabled)
 {

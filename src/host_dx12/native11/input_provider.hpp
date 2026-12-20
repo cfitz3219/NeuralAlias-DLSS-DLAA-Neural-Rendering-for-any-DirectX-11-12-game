@@ -337,6 +337,9 @@ void SetQuickDrawRecords(bool enabled);
 // Per-draw and per-upload work that changes no decision is skipped ([diagnostics] dx11_lean_records, on).
 // Proof: native11_lean_records{on empty_tables_skipped driver_size_asks_skipped} in native11_draw_records.
 void SetLeanRecords(bool enabled);
+// A scene draw's viewport is filed inside its event's lock, and the sampler policy is asked again after the event only when
+// it handed the picture over ([diagnostics] dx11_lean_draw_events, on). Proof: native11_lean_draw_events in native11_draw_records.
+void SetLeanDrawEvents(bool enabled);
 // [diagnostics] dx11_gpu_frame_split (on): times one whole frame in about 30 s, by kind of work (gpu_frame_split.hpp).
 void SetGpuFrameSplit(bool enabled);
 // Whether a frame needs a camera to be handed over.
