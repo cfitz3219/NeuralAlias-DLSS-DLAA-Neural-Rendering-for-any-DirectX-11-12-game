@@ -50,6 +50,7 @@
 #include "host_dx12/background/work.hpp"
 #include "host_dx12/native11/lit_scene.hpp"
 #include "host_dx12/native11/split_camera.hpp"
+#include "host_dx12/native11/camera_uploads.hpp"
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "providers/camera/camera_admission.hpp"
@@ -472,7 +473,7 @@ struct Ctx {
     bool list_writes_unknown = false;
     ViewUse rt_view, ds_view;
     std::vector<DeferredUpload> cb_bytes; // (event index, bytes) for CbUpdate events
-    std::unordered_map<Id, void*> mapped; // candidate constant buffers mapped right now
+    CameraMappings mapped;
     // Large constant buffers this context has itself mapped for writing since its state began.
     struct LargeMap { uint32_t size = 0, epoch = 0; bool no_overwrite = false; };
     std::unordered_map<Id, LargeMap> large;
@@ -644,6 +645,8 @@ uint32_t g_rotation_misses = 0;   // found while keeping everything, then no byt
 bool g_frame_fired = false, g_frame_found = false, g_frame_no_bytes = false; // this frame's boundary
 bool g_prev_found_collecting = false;
 std::unordered_map<Id, CameraUploads> g_cb_latest;
+CameraCopies g_camera_scratch;
+CameraCopies::Counts g_copy_counts; // small immediate writes in the same window as SayDrawRecords
 // native11/quick-draw-records: where the last scene draw's upload records are, per binding slot. Both maps keep their
 // elements in place while others are added, so a pointer holds until something is taken out: every such place calls
 // ForgetUploadPlaces. `absent`: the buffer had no kept upload when `added` uploads had ever been first kept.
@@ -1095,7 +1098,7 @@ Ctx* Get(ID3D11DeviceContext* c)
             slot->open_checks.clear();
             slot->events.clear();
             slot->cb_bytes.clear();
-            slot->mapped.clear();
+            slot->mapped = {};
             slot->large.clear();
             slot->draw_bytes.clear();
         }
@@ -2278,14 +2281,17 @@ void SayDrawRecords()
     frames = 0;
     const auto [reused, found] = g_model.TakeRecordCounts();
     const bool on = g_quick_records.load(std::memory_order_relaxed);
-    if (windows < 2 || windows % 30 == 0)
-        na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} why=\"%s\"",
+    if (windows < 2 || windows % 30 == 0 || (g_copy_counts.copied && windows % 5 == 0))
+        na::eventlog::Emit("native11_draw_records", "on=%d frames=600 binding_records{reused=%llu looked_up=%llu} upload_records{reused=%llu looked_up=%llu} "
+                           "small_immediate_copies{total=%llu reused_storage=%llu} why=\"%s\"",
                            on ? 1 : 0, static_cast<unsigned long long>(reused), static_cast<unsigned long long>(found),
                            static_cast<unsigned long long>(g_places_reused), static_cast<unsigned long long>(g_places_found),
+                           static_cast<unsigned long long>(g_copy_counts.copied), static_cast<unsigned long long>(g_copy_counts.reused),
                            on ? "a scene draw with the same buffer and range in a slot as the draw before it updates the same record without searching for it; any other binding is looked up in full"
                               : "switched off ([diagnostics] dx11_quick_draw_records=0): every slot of every scene draw is looked up");
     ++windows;
     g_places_reused = g_places_found = 0;
+    g_copy_counts = {};
 }
 // `ws` and `ps`: the slots the relative layout names for the world range and the projection range.
 void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world, const CameraUpload& projection)
@@ -2314,24 +2320,11 @@ void RememberSplitDraw(const Event& e, int ws, int ps, const CameraUpload& world
 
 // Pin the immutable upload actually used by each scene range. A later upload
 // or a different binding in the same ring cannot erase this draw's evidence.
-void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact = nullptr)
+void RememberBoundUploads(const Event& e, const CameraUpload* exact_upload)
 {
-    if (e.kind != Kind::Draw || !CameraTracking() || !g_model.IsSceneDraw(e)) return;
-    TscScope timed(g_tsc_camera);
     const bool quick = g_quick_records.load(std::memory_order_relaxed);
-    // Ranges read at this very draw stand for the draw's own upload version.
-    std::array<CameraUpload, kCbBindSlots> exact_upload;
-    if (exact) {
-        for (const auto& r : *exact) {
-            if (r.slot < 0 || r.slot >= kCbBindSlots || !r.upload.bytes || !e.cb[r.slot] ||
-                r.upload.first_constant != e.cb_first[r.slot] ||
-                r.upload.bytes->size() != size_t(e.cb_count[r.slot]) * 16) continue;
-            exact_upload[r.slot] = r.upload;
-            exact_upload[r.slot].version = g_model.CbVersion(e.cb[r.slot]);
-        }
-    }
     const auto upload_for = [&](int slot) -> const CameraUpload* {
-        if (exact_upload[slot].bytes) return &exact_upload[slot];
+        if (exact_upload && exact_upload[slot].bytes) return &exact_upload[slot];
         if (!quick) return UploadForDraw(e.cb[slot], e.cb_first[slot], e.cb_count[slot]);
         UploadPlace& p = g_upload_place[slot];
         if (p.cb != e.cb[slot]) { p = {}; p.cb = e.cb[slot]; }
@@ -2387,6 +2380,22 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
         if (!upload || !UploadRange(*upload, e.cb_first[slot], e.cb_count[slot], start, length)) continue;
         g_rel_learner.NoteDraw(static_cast<uint64_t>(slot), upload->bytes->data() + start, length);
     }
+}
+void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact)
+{
+    if (e.kind != Kind::Draw || !CameraTracking() || !g_model.IsSceneDraw(e)) return;
+    TscScope timed(g_tsc_camera);
+    // Only draws with exact ranges need to construct a shared owner per slot.
+    if (!exact || exact->empty()) return RememberBoundUploads(e, nullptr);
+    std::array<CameraUpload, kCbBindSlots> exact_upload;
+    for (const auto& r : *exact) {
+        if (r.slot < 0 || r.slot >= kCbBindSlots || !r.upload.bytes || !e.cb[r.slot] ||
+            r.upload.first_constant != e.cb_first[r.slot] ||
+            r.upload.bytes->size() != size_t(e.cb_count[r.slot]) * 16) continue;
+        exact_upload[r.slot] = r.upload;
+        exact_upload[r.slot].version = g_model.CbVersion(e.cb[r.slot]);
+    }
+    RememberBoundUploads(e, exact_upload.data());
 }
 // Called in immediate draw order and while replaying executed command lists.
 void NoteViewportDraw(const Event& e)
@@ -2782,7 +2791,7 @@ ExactSet ExactForDraw(ID3D11DeviceContext* c, Ctx* x)
         const uint32_t first = x->cb_first[s], count = x->cb_num[s];
         const auto it = id ? x->large.find(id) : x->large.end();
         if (it == x->large.end() || !it->second.no_overwrite || !count || count > kExactMaxConstants ||
-            first > UINT16_MAX || (uint64_t(first) + count) * 16 > it->second.size || x->mapped.count(id)) {
+            first > UINT16_MAX || (uint64_t(first) + count) * 16 > it->second.size || x->mapped.Find(id)) {
             if (k.id) { changed = changed || k.bytes; k = {}; }
             continue;
         }
@@ -3267,7 +3276,7 @@ void CensusTick(ID3D11DeviceContext* c, Ctx* x)
     if (x->deferred) return;
     const uint8_t st = s.state.load(std::memory_order_relaxed);
     if (st == PassCensus::Idle) {
-        if (!s.want_start.exchange(false, std::memory_order_relaxed)) return;
+        if (!s.want_start.load(std::memory_order_relaxed) || !s.want_start.exchange(false, std::memory_order_relaxed)) return;
         ID3D11Device* dev = g_device_raw.load(std::memory_order_acquire);
         if (!dev) return;
         Inside in;
@@ -3285,7 +3294,7 @@ void CensusTick(ID3D11DeviceContext* c, Ctx* x)
         return;
     }
     if (st == PassCensus::Active) {
-        if (!s.want_close.exchange(false, std::memory_order_relaxed)) return;
+        if (!s.want_close.load(std::memory_order_relaxed) || !s.want_close.exchange(false, std::memory_order_relaxed)) return;
         Inside in;
         c->End(s.disjoint.Get());
         s.polls = 0;
@@ -3572,19 +3581,36 @@ void CbUpdate(ID3D11DeviceContext* c, ID3D11Resource* r, const void* bytes, size
 {
     Ctx* x = Get(c);
     if (!x) return;
+    const Id id = IdOf(r);
+    const bool keep = bytes && size && IsCandidate(id);
+    uint64_t inc = 0;
+    if (keep) {
+        Inside in;
+        inc = IncarnationOf(r);
+    }
+    const auto remember_lifetime = [&] {
+        if (g_cb_incarnation.size() > 256) g_cb_incarnation.clear();
+        g_cb_incarnation[id] = inc;
+    };
+    if (!x->deferred && !windows && size <= CameraCopies::kMaxBytes) {
+        // No draw/read boundary on a CB write. Record its event and version
+        // in order, including writes that have no captured bytes.
+        std::lock_guard<std::mutex> l(g_mu);
+        const uint32_t v = g_model.FeedCbUpdate(id);
+        if (keep) {
+            remember_lifetime();
+            CameraUploads uploads;
+            uploads.primary.bytes = g_camera_scratch.Copy(bytes, size, g_copy_counts);
+            SaveCameraUpload(id, v, std::move(uploads));
+        }
+        return;
+    }
     Event e;
     e.kind = Kind::CbUpdate;
-    e.resource = IdOf(r);
-    const bool keep = IsCandidate(e.resource) && bytes && size;
+    e.resource = id;
     if (keep) {
-        uint64_t inc = 0;
-        {
-            Inside in;
-            inc = IncarnationOf(r);
-        }
         std::lock_guard<std::mutex> l(g_mu);
-        if (g_cb_incarnation.size() > 256) g_cb_incarnation.clear();
-        g_cb_incarnation[e.resource] = inc;
+        remember_lifetime();
     }
     CameraUploads uploads;
     if (keep && windows) {
@@ -5458,7 +5484,7 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
         const Id id = IdOf(r);
         UINT size = 0;
         if (IsCandidate(id) && IsConstantBuffer(r, &size)) {
-            x->mapped[id] = m->pData;
+            x->mapped.Remember(id, {m->pData, size});
             if (size > kMaxCbBytes && (type == D3D11_MAP_WRITE_DISCARD || type == D3D11_MAP_WRITE_NO_OVERWRITE)) {
                 if (x->large.size() >= 64 && !x->large.count(id)) x->large.clear();
                 auto& large = x->large[id];
@@ -5468,7 +5494,7 @@ HRESULT STDMETHODCALLTYPE Map_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT 
             } else if (!x->large.empty()) {
                 x->large.erase(id);
             }
-        } else if (!x->mapped.empty()) x->mapped.erase(id);
+        } else x->mapped.Forget(id);
     }
     return hr;
 }
@@ -5478,34 +5504,31 @@ void STDMETHODCALLTYPE Unmap_d(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s
     if (x) {
         const Id id = IdOf(r);
         if (!CameraTracking()) {
-            if (!x->mapped.empty()) x->mapped.erase(id);
+            x->mapped.Forget(id);
             O(c, x).unmap(c, r, sub);
             return;
         }
         TscScope timed(g_tsc_camera);
-        UINT size = 0;
-        bool cb = false;
-        {
-            Inside in;
-            cb = IsConstantBuffer(r, &size);
-        }
-        auto it = x->mapped.find(id);
-        if (it != x->mapped.end()) {
+        if (const auto* mapping = x->mapped.Find(id)) {
             // The game's own write-combined mapping is read once, only for the few candidate buffers.
-            if (cb && it->second) {
+            const auto [data, size] = *mapping;
+            if (data) {
                 if (size <= kMaxCbBytes) {
-                    JitterUpload(it->second, size, id); // before the GPU can see the bytes
-                    CbUpdate(c, r, it->second, size);
+                    if (!g_vpj_route.load(std::memory_order_relaxed)) JitterUpload(data, size, id);
+                    CbUpdate(c, r, data, size);
                 } else {
                     // Observe a bounded window while the map is live. Large
                     // buffers are never rewritten by matrix jitter.
                     const CaptureWindows windows = CameraWindows(id);
-                    CbUpdate(c, r, it->second, size, &windows);
+                    CbUpdate(c, r, data, size, &windows);
                 }
             }
-            x->mapped.erase(it);
-        } else if (cb) {
-            CbUpdate(c, r, nullptr, 0); // not a candidate: still a version change for the model
+            x->mapped.Forget(id);
+        } else {
+            UINT size = 0;
+            bool cb;
+            { Inside in; cb = IsConstantBuffer(r, &size); }
+            if (cb) CbUpdate(c, r, nullptr, 0); // not a candidate: still a version change for the model
         }
     }
     O(c, x).unmap(c, r, sub);
@@ -6390,6 +6413,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
             g_camera_suspended.store(true, std::memory_order_relaxed);
             g_held.valid = false;
             g_cb_latest.clear();
+            g_camera_scratch = {};
             ForgetUploadPlaces();
             g_large_cb_windows.clear();
             g_model.SetCameraTracking(false);
@@ -7050,6 +7074,7 @@ void Uninstall()
     g_frame_delivered = false;
     g_frame_delivered_lit = false;
     g_cb_latest.clear();
+    g_camera_scratch = {};
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     g_large_cb_windows.clear();
@@ -7107,6 +7132,7 @@ static void ResetCameraAcquisition()
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_held.valid = false;
     g_cb_latest.clear();
+    g_camera_scratch = {};
     g_scene_uploads.clear();
     ForgetUploadPlaces();
     g_large_cb_windows.clear();
