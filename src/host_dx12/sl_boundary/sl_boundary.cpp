@@ -1,3 +1,4 @@
+#include "host_dx12/overlay/screen_sync.hpp"
 #include "host_dx12/host_boot/process_log.hpp"
 #include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/sl_boundary/sl_boundary.hpp"
@@ -627,6 +628,7 @@ void overlay_after_resize(IDXGISwapChain* sc,HRESULT result)
 
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT flags)
 {
+    flags = na::present::KeepTearing(sc, flags); // V-Sync Off: the chain flag we added stays through a resize
     overlay_before_resize(sc);
     const HRESULT hr = g_orig_resize(sc, n, w, h, f, flags);
     if (SUCCEEDED(hr)) bump_epoch(sc);
@@ -641,6 +643,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT n, UINT
     std::vector<IUnknown*> canonical;
     UINT queue_count=n;if(!queue_count){DXGI_SWAP_CHAIN_DESC1 desc{};if(SUCCEEDED(sc->GetDesc1(&desc)))queue_count=desc.BufferCount;}
     if(queues && queue_count){for(UINT i=0;i<queue_count;++i){owned.push_back(canonical_queue(queues[i]));canonical.push_back(owned.back().Get());}}
+    flags = na::present::KeepTearing(sc, flags);
     overlay_before_resize(sc);
     const HRESULT hr = g_orig_resize1(sc, n, w, h, f, flags, masks, queues);
     if(SUCCEEDED(hr) && !canonical.empty()){

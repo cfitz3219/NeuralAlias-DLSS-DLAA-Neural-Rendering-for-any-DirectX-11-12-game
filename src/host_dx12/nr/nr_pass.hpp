@@ -28,6 +28,7 @@ enum class FrameSource { External, Dx11, Dx12 };
 struct GameFrame {
     FrameSource source = FrameSource::External;
     uint64_t ordinal = 0;
+    bool submitted_scene = false; // current, non-stale scene on the presenting chain
 
     bool Matches(const GameFrame& guide) const
     {
@@ -50,7 +51,28 @@ struct EvalInputs {
     uint32_t mv_base_x = 0xFFFFFFFFu, mv_base_y = 0xFFFFFFFFu;
     uint32_t mv_low_res = 1;
     GameFrame frame{};
+    bool whole_grid = false;
 };
+
+// Both temporal effects consume the same scene. A game can finish
+// reconstruction below the swap-chain size and enlarge it before the HUD.
+// Allow at most one pixel of rounding on the shorter axis.
+inline bool UniformEnlargement(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t w, uint32_t h)
+{
+    if (!rw || !rh || rw > ow || rh > oh || ow >= w || oh >= h) return false;
+    const uint64_t x = uint64_t(ow) * h, y = uint64_t(oh) * w;
+    return (x > y ? x - y : y - x) <= (w > h ? w : h);
+}
+
+enum class SceneMatch { Exact, Enlarged, WrongPicture, WrongSize };
+inline SceneMatch MatchScene(GameFrame picture, const EvalInputs& in, uint32_t w, uint32_t h)
+{
+    if (!picture.Matches(in.frame)) return SceneMatch::WrongPicture;
+    if (picture.source == FrameSource::External || (in.out_w == w && in.out_h == h)) return SceneMatch::Exact;
+    if (!picture.submitted_scene || !in.whole_grid || !in.mv_low_res ||
+        !UniformEnlargement(in.render_w, in.render_h, in.out_w, in.out_h, w, h)) return SceneMatch::WrongSize;
+    return SceneMatch::Enlarged;
+}
 
 // True when the evaluate detour should read parameters and call OnEvaluate.
 bool WantsInputs();

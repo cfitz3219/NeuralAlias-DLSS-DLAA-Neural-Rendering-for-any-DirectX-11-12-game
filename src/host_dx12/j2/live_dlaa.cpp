@@ -662,9 +662,10 @@ struct LiveHud {
     uint64_t fresh_present = 0;    // the present count when it was submitted: valid only for the very next Present
     uint64_t shown[3]{};           // the pictures the game presented lately (the presenter's proxies)
     uint64_t learn_attempts = 0, redraws = 0, submitted = 0, skipped = 0, blended = 0, relearns = 0;
+    na::fglive::HudTraceRetry retry;
     na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint64_t presents = 0, attempts_at_present = 0, copies_at_present = 0;
-    uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents (relearn after 120)
+    uint32_t frames_without_final = 0, frames_without_copy = 0; // consecutive presents without the learned route
     uint32_t learned = 0, run = 0;
     uint64_t sheet = 0;
     bool barrier_logged = false, first_ok_logged = false, first_submit_logged = false;
@@ -995,6 +996,7 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
     for (size_t i = 0; i < g_live_hud.retired.size();)
         if (g_live_hud.retired[i].second <= g_live_hud.presents) g_live_hud.retired.erase(g_live_hud.retired.begin() + static_cast<std::ptrdiff_t>(i)); else ++i;
     if (shown && !live_hud_is_shown(shown)) { g_live_hud.shown[2] = g_live_hud.shown[1]; g_live_hud.shown[1] = g_live_hud.shown[0]; g_live_hud.shown[0] = shown; }
+    g_live_hud.retry.Observe(na::present::HudGameplayRequested(), g_live_hud.learn_after);
     if (!g_live_hud.learned) return false;
     if (g_live_hud.cover_drop) { // judged on the picture: not an interface. Real frames only; looked for again later.
         g_live_hud.cover_drop = false;
@@ -1018,12 +1020,14 @@ bool live_hud_present(uint64_t shown, uint64_t sheet_copies)
     g_live_hud.frames_without_final = final_seen ? 0 : g_live_hud.frames_without_final + 1;
     if (!copied) live_hud_skip("no HUD was drawn on the learned sheet this frame (menu, loading or cutscene)");
     else if (!final_seen) live_hud_skip("the game's final draw into the shown picture was not seen this frame");
-    if (g_live_hud.frames_without_copy >= 120 || g_live_hud.frames_without_final >= 120) {
-        const bool no_copy = g_live_hud.frames_without_copy >= 120;
+    const unsigned missing = g_live_hud.retry.playing ? 12u : 120u;
+    if (g_live_hud.frames_without_copy >= missing || g_live_hud.frames_without_final >= missing) {
+        const bool no_copy = g_live_hud.frames_without_copy >= missing;
+        na::referee_ledger::EndHudSearch(g_live_hud.split, true);
         ++g_live_hud.relearns;
         na::present::NoteHudRelearn(); // the still-area steadying drops its frame pair
-        na::eventlog::Emit("fg_hud", "relearning the HUD sheet (%llu): %s for 120 frames in a row", static_cast<unsigned long long>(g_live_hud.relearns),
-                           no_copy ? "nothing was drawn on the learned sheet" : "no final draw into the shown picture was seen");
+        na::eventlog::Emit("fg_hud", "relearning the HUD sheet (%llu): %s for %u frames in a row", static_cast<unsigned long long>(g_live_hud.relearns),
+                           no_copy ? "nothing was drawn on the learned sheet" : "no final draw into the shown picture was seen", missing);
         g_live_hud.frames_without_copy = g_live_hud.frames_without_final = 0;
         g_live_hud.learned = 0;
         g_live_snapshot_k.store(-1, std::memory_order_release);
@@ -10112,6 +10116,7 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     g_live_snapshot_k.store(snapshot?int64_t(snap.draws_before):-1,std::memory_order_release);
                     if(snapshot){
                         for(auto& c:g_live_hud.counts)c={};
+                        g_live_hud.retry.Reset(); na::present::NoteHudRelearn();
                         g_live_hud.learned=1u;g_live_hud.sheet=0;g_live_hud.run=snap.run;
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
                         snprintf(g_live_hud.verdict,sizeof g_live_hud.verdict,"%s (sheet: %s)",na::fglive::SnapshotWhy(snap.verdict),
@@ -10127,11 +10132,15 @@ void NativeTracePresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, bool s
                     if(!live_found){
                         const size_t n=strlen(g_live_hud.verdict);
                         if(n+1<sizeof g_live_hud.verdict){g_live_hud.verdict[n]=')';g_live_hud.verdict[n+1]=0;}
-                        g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64()); // look again in about ten seconds
+                        if (same_list_why || !g_live_hud.cover_barred_until.Over(g_live_hud.presents, GetTickCount64())) {
+                            g_live_hud.retry.Reset();
+                            g_live_hud.learn_after.Set(g_live_hud.presents, 600, GetTickCount64());
+                        } else g_live_hud.learn_after.Set(g_live_hud.presents, g_live_hud.retry.Next(), GetTickCount64());
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"none: HUD not separable, real frames only");
                     }else{
                         g_live_hud.shown[0]=shown;g_live_hud.shown[1]=g_live_hud.shown[2]=0;
                         snprintf(g_live_hud.method,sizeof g_live_hud.method,"%s",na::fglive::HudVariantName(late?na::fglive::HudVariant::SheetAfterScene:na::fglive::HudVariant::SheetRedraw));
+                        g_live_hud.retry.Reset(); na::present::NoteHudRelearn();
                         const bool same=g_live_hud.known_run&&learned.run+4>=g_live_hud.known_run&&learned.run<=g_live_hud.known_run+4;
                         na::referee_ledger::EndHudSearch(g_live_hud.split, true);
                         g_live_hud.split.Start(learned.run,same?g_live_hud.known_skip:0,na::fglive::CoverLimit(.25f,na::referee::belief::InterfaceShare()));
@@ -11433,7 +11442,8 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         if (!total_px || !frames || !na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         bool decided = false;
         const uint32_t tried = split.skip;
-        const auto step = split.Feed(interface_px, total_px, frames, &decided);
+        const auto step = split.Feed(interface_px, total_px, frames, &decided, true);
+        if (split.skip != tried) na::present::NoteHudRelearn();
         if (step != SplitSearch::Step::Hold) na::referee_ledger::EndHudSearch(split, true);
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         if (decided)
@@ -11451,14 +11461,18 @@ uint32_t LiveHudJudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t fr
         if (step == SplitSearch::Step::Show) { g_live_hud.known_skip = split.skip; g_live_hud.known_run = split.run; g_live_hud.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames))
+    if (!g_live_hud.cover.RecheckSplit(interface_px, total_px, frames)) {
+        // Limit consecutive failures, not the number of HUD changes in a session.
+        if (g_live_hud.cover.clean_run >= 24) g_live_hud.researches = 0;
         return g_live_hud.cover.clean_needed ? kCoverHold : kCoverShow;
+    }
     if (split.HasOtherCopy() && g_live_hud.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(split, true)) return kCoverHold;
         ++g_live_hud.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            split.skip, double(g_live_hud.cover.last_share) * 100.0, g_live_hud.researches);
         split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        na::present::NoteHudRelearn();
         split.holds_permit = true;
         g_hud_sheet_skip.store(split.skip, std::memory_order_release);
         return kCoverHold;

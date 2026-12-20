@@ -410,20 +410,34 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
         DXGI_SWAP_CHAIN_DESC real{};
         if (na::on12::TranslateSwapChain(dev, use_copy ? copy : *d, real, on12_queue.ReleaseAndGetAddressOf())) { copy = real; use_copy = true; }
     }
+    // V-Sync Off needs the chain to allow tearing from creation (fg/our-own-screen-sync).
+    bool tearing_added = false;
+    if (d && na::present::AddTearing(f, use_copy ? copy.SwapEffect : d->SwapEffect, use_copy ? copy.Flags : d->Flags)) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Flags |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        tearing_added = true;
+    }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, use_copy ? &copy : d, out); }
+    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+        tearing_added = false;
+        copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, &copy, out);
+    }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->BufferDesc.Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
         // The D3D12 chain cannot serve the game: release it and create exactly what the game asked
         // for on its own device (the 11on12 chain the earlier bridge builds used).
         if (SUCCEEDED(hr) && out && *out) { (*out)->Release(); *out = nullptr; }
         on12_queue.Reset();
+        tearing_added = false;
         DXGI_SWAP_CHAIN_DESC fallback = *d;
         if (cover) { fallback.Windowed = TRUE; fallback.BufferDesc.RefreshRate = {0, 0}; }
         { na::native_present::NativeScope native; hr = g_orig_create_swapchain(f, dev, cover ? &fallback : d, out); }
     }
     if (SUCCEEDED(hr) && out && *out) {
         na::on12::NoteChainCreated(*out);
+        if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         if (d) small_attach(d->OutputWindow, *out, cover);
         if (cover && !gate_cover_monitor(*out, d->OutputWindow, true))
@@ -455,16 +469,30 @@ HRESULT STDMETHODCALLTYPE DetourCreateForHwnd(IDXGIFactory2* f, IUnknown* dev, H
         DXGI_SWAP_CHAIN_DESC1 real{};
         if (na::on12::TranslateSwapChain1(dev, use_copy ? copy : *d, real, on12_queue.ReleaseAndGetAddressOf())) { copy = real; use_copy = true; }
     }
+    // V-Sync Off needs the chain to allow tearing from creation (fg/our-own-screen-sync).
+    bool tearing_added = false;
+    if (d && na::present::AddTearing(f, use_copy ? copy.SwapEffect : d->SwapEffect, use_copy ? copy.Flags : d->Flags)) {
+        if (!use_copy) { copy = *d; use_copy = true; }
+        copy.Flags |= static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        tearing_added = true;
+    }
     HRESULT hr;
     { na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, w, use_copy ? &copy : d, fs, o, out); }
+    if (tearing_added && FAILED(hr) && !on12_queue) { // the driver refused the extra flag: exactly as before
+        tearing_added = false;
+        copy.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, dev, w, &copy, fs, o, out);
+    }
     if (on12_queue && (FAILED(hr) || !out || !*out ||
                        !na::on12::AttachSwapChain(*out, dev, d->Format, d->BufferCount, d->SwapEffect, d->SampleDesc, d->BufferUsage))) {
         if (SUCCEEDED(hr) && out && *out) { (*out)->Release(); *out = nullptr; }
         on12_queue.Reset();
+        tearing_added = false;
         { na::native_present::NativeScope native; hr = g_orig_create_for_hwnd(f, dev, w, d, fs, o, out); }
     }
     if (SUCCEEDED(hr) && out && *out) {
         na::on12::NoteChainCreated(*out);
+        if (tearing_added) na::present::MarkTearingOurs(*out);
         note_swapchain_queue(on12_queue ? static_cast<IUnknown*>(on12_queue.Get()) : dev, *out);
         small_attach(w, *out, fs == &windowed_fs);
         if (fs == &windowed_fs && !gate_cover_monitor(*out, w, true, o))
@@ -505,6 +533,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC
     const HRESULT hr = g_orig_get_desc(sc, d);
     if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) {
         na::on12::RewriteDesc(sc, d); // DX11 bridge: the game sees the D3D11 description it asked for
+        na::present::HideTearing(sc, d->Flags);
         if (use_borderless() && na::native_present::GameCaller(caller) && game_told_fullscreen(sc)) d->Windowed = FALSE;
         if (na::j2::RenderSmall() && na::native_present::GameCaller(caller)) na::native_present::RewriteDesc(d);
     }
@@ -514,7 +543,7 @@ HRESULT STDMETHODCALLTYPE DetourGetDesc1(IDXGISwapChain1* sc, DXGI_SWAP_CHAIN_DE
 {
     const void* caller = _ReturnAddress();
     const HRESULT hr = g_orig_get_desc1(sc, d);
-    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) na::on12::RewriteDesc1(sc, d);
+    if (SUCCEEDED(hr) && d && !caller_in_our_module(caller)) { na::on12::RewriteDesc1(sc, d); na::present::HideTearing(sc, d->Flags); }
     if (SUCCEEDED(hr) && d && na::j2::RenderSmall() && na::native_present::GameCaller(caller)) {
         HWND w = nullptr;
         { na::native_present::NativeScope native; if (FAILED(sc->GetHwnd(&w))) w = nullptr; }
@@ -639,7 +668,7 @@ inline void note_game_input()
 // frame. Do not pass the key, button or its value to the latency code.
 inline void note_game_poll(const void* caller)
 {
-    if (na::latency::pending_graphics_source && na::native_present::GameCaller(caller)) note_game_input();
+    if (na::latency::InputWindowOpen() && na::native_present::GameCaller(caller)) note_game_input();
 }
 void neutralise_raw(RAWINPUT* ri)
 {
@@ -697,7 +726,7 @@ BOOL WINAPI DetourGetCursorPos(LPPOINT p)
         return TRUE;
     }
     const BOOL ok = g_orig_get_cursor_pos(p);
-    if (ok && p) na::native_present::MapCursorRead(p, caller);
+    if (ok && p) { note_game_poll(caller); na::native_present::MapCursorRead(p, caller); }
     return ok;
 }
 HCURSOR WINAPI DetourSetCursor(HCURSOR cursor)
@@ -1069,12 +1098,28 @@ void write_vram_line()
     vn += std::snprintf(vram_line + vn, sizeof(vram_line) - size_t(vn), "\r\n");
     append_status_text(vram_line, (std::min)(vn, int(sizeof(vram_line) - 1)));
 }
+int format_queue_line(char* lm, size_t size, const na::latency::Stats& latency, const na::present::Stats& pr)
+{
+    return snprintf(lm, size, "latency request=%d available=%u confirmed=%u game_sleep=%u sleep_interval_us=%u native_n=%llu native_ms=%.2f set=%d query=%d foreground=%u vrr=%u cpl_vsync=%u iflip=%u sync=%u flags=0x%X ready_ms=%.2f ready_p95=%.2f real_age_ms=%.2f real_age_p95=%.2f interval_ms=%.2f interval_p95=%.2f present_ms=%.2f backlog=%u\r\n", na::settings::Get().reflex_mode.load(), latency.available, latency.low_latency, latency.game_sleep, latency.sleep_interval_us, static_cast<unsigned long long>(latency.native_samples), latency.native_render_ms, latency.set_result, latency.query_result, latency.foreground, latency.fullscreen_vrr, latency.vsync_override, latency.independent_flip, pr.requested_sync, pr.requested_flags, pr.ready_age.mean, pr.ready_age.p95, pr.real_age.mean, pr.real_age.p95, pr.submit_interval.mean, pr.submit_interval.p95, pr.present_call.mean, pr.backlog);
+}
+int format_path_line(char* lm, size_t size, const na::latency::Stats& l)
+{
+    const auto w = na::on12::GetProxyWaitStats();
+    return snprintf(lm, size, "reflex_path reading=%s reading_at_ms=%llu overlap_mode=%u overlap_result=%d async_result=%d driver_present_ms=%.3f driver_present_n=%u gpu_active_ms=%.3f gpu_active_n=%u input_other_thread=%llu late_input_frames=%llu pcl=%u real_calls=%llu real_accepted=%llu generated_calls=%llu generated_accepted=%llu real_id=%llu generated_id=%llu generated_index=%u async_marks=%llu async_errors=%llu proxy_before_input=%llu mean_ms=%.3f proxy_after_draw=%llu mean_ms=%.3f proxy_timeouts=%llu proxy_errors=%llu\r\n",
+                    l.recent.confirmed && !l.recent.mixed ? "game" : "waiting", l.recent.confirmed ? l.recent.measured_at : 0ull, l.overlap_mode, l.overlap_result, l.async_result, l.driver_present_ms, l.driver_present_count,
+                    l.gpu_active_ms, l.gpu_active_count, l.input_other_thread, l.late_input_frames, l.pcl_available, l.actual_real, l.accepted_real,
+                    l.actual_generated, l.accepted_generated, l.last_real_frame, l.last_generated_frame,
+                    l.last_generated_index, l.async_marks, l.async_errors, w.early, w.early ? w.early_us / (1000.0 * w.early) : 0.0,
+                    w.late, w.late ? w.late_us / (1000.0 * w.late) : 0.0, w.timeouts, w.errors);
+}
 int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
-    const int sw = na::settings::Get().reflex_mode.load();
+    const bool pacer = na::latency::UsesFramePacer();
+    const int raw = na::settings::Get().reflex_mode.load();
+    const int sw = pacer && raw > 0 ? 1 : raw;
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
-    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fallback_reason=%s | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation=%u why=\"%s\"\r\n",
-                  na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
+    return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fallback_reason=%s | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation_requested=%u why=\"%s\"\r\n",
+                  na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? (pacer ? "Pacer" : "On") : "game", latency.present_device,
                   static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
                   static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
                   latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms, latency.latency_result, latency.latency_polls,
@@ -1198,7 +1243,23 @@ void write_status_line()
                                    t.wHour, t.wMinute, t.wSecond, fps, fps > 0 ? 1000.0 / fps : 0.0, status);
         append_status_text(line, (std::min)(bytes, int(sizeof line) - 1));
         char reflex[1280];
-        const int count = format_reflex_line(reflex, sizeof reflex, na::latency::GetStats());
+        const auto l = na::latency::GetStats();
+        int count = format_queue_line(reflex, sizeof reflex, l, na::present::GetStats());
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        count = format_path_line(reflex, sizeof reflex, l);
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        count = format_reflex_line(reflex, sizeof reflex, l);
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        if (na::latency::UsesFramePacer()) {
+            const auto& pair = l.pacer_comparison.saved;
+            count = snprintf(reflex, sizeof reflex, "pacer_comparison x=%u warmup=%u off_ms=%.2f off_n=%u on_ms=%.2f on_n=%u waited_n=%u pair_at=%llu\r\n",
+                (std::max)(1u, l.pacer_comparison.setup.multiplier), pair.automatic ? 1u : 0u,
+                pair.off.Mean(), pair.off.n, pair.on.Mean(), pair.on.n, pair.on.waited, pair.last);
+            if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        }
+        count = na::latency::RefreshHoldStatusLine(reflex, sizeof reflex);
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        count = na::latency::PacerStatusLine(reflex, sizeof reflex);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
         write_vram_line();
@@ -1850,9 +1911,13 @@ void write_status_line()
     }
     const auto latency = na::latency::GetStats();
     char lm[1280];
-    int ln = snprintf(lm, sizeof(lm), "latency request=%d available=%u confirmed=%u game_sleep=%u native_n=%llu native_ms=%.2f set=%d query=%d foreground=%u vrr=%u cpl_vsync=%u iflip=%u sync=%u flags=0x%X ready_ms=%.2f ready_p95=%.2f real_age_ms=%.2f real_age_p95=%.2f interval_ms=%.2f interval_p95=%.2f present_ms=%.2f backlog=%u\r\n", na::settings::Get().reflex_mode.load(), latency.available, latency.low_latency, latency.game_sleep, static_cast<unsigned long long>(latency.native_samples), latency.native_render_ms, latency.set_result, latency.query_result, latency.foreground, latency.fullscreen_vrr, latency.vsync_override, latency.independent_flip, pr.requested_sync, pr.requested_flags, pr.ready_age.mean, pr.ready_age.p95, pr.real_age.mean, pr.real_age.p95, pr.submit_interval.mean, pr.submit_interval.p95, pr.present_call.mean, pr.backlog);
+    int ln = format_queue_line(lm, sizeof lm, latency, pr);
+    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
+    ln = format_path_line(lm, sizeof lm, latency);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = format_reflex_line(lm, sizeof lm, latency);
+    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
+    ln = na::latency::PacerStatusLine(lm, sizeof lm);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = snprintf(lm, sizeof(lm), "reflex_observers sleep=%u marker=%u dropped=%llu (incoming calls, not engine-placement qualification)\r\n", latency.sleep_observer, latency.marker_observer, static_cast<unsigned long long>(latency.audit_dropped));
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
@@ -4175,8 +4240,10 @@ void process_frame(ID3D12CommandQueue* queue, ID3D12Resource* frame, na::referee
     na::j2::NativeProbePresent(queue, frame, g_orig_execute, receipt.ordinal, receipt.swapchain, receipt.await_result);
     // Live Neural Rendering (before capture and the menu). With a HUD-free picture for this frame it works on
     // that picture and the interface is put back exactly, so Frame Generation's interface mask stays exact.
-    const auto source = receipt.owns_temporal_inputs ? na::nr::FrameSource::Dx12 : na::nr::FrameSource::External;
-    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal});
+    const auto source = !receipt.owns_temporal_inputs ? na::nr::FrameSource::External :
+                        receipt.native11 ? na::nr::FrameSource::Dx11 : na::nr::FrameSource::Dx12;
+    const bool submitted = receipt.swapchain && receipt.submitted && !receipt.stale_recording;
+    na::present::NeuralRendering(queue, frame, cs, {source, receipt.ordinal, submitted});
     na::motion::OnPresent(queue, frame, cs);  // A52: live optical flow (after NR, before capture)
     {
         // J2 evidence capture: the presented image joins this frame's evaluation (if one
@@ -4866,8 +4933,8 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
     return live && na::present::Enabled();
 }
 
-// NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the markers go around the
-// game's Present and the driver's wait runs right after it returns, once everything below has finished
+// NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the real and generated markers
+// wrap DXGI, including on the worker. The driver wait runs once at the end of the outer game hook
 // (the object lives for the whole hook). The presenter's own presents are not the game's frames.
 // Stall watch (core/stall_watch.hpp): a Present or a command submission that held a game thread
 // for a quarter of a second or more is written to the log with the step that took the time.
@@ -4889,7 +4956,7 @@ struct ReflexFrame {
     {
         if (na::present::IsPresentThread()) return;
         counted = true;
-        token = na::latency::GamePresentBegin(sc, flags);
+        token = na::latency::GamePresentBegin(sc, flags, g_open.load(std::memory_order_acquire));
     }
     ~ReflexFrame() { if (counted) na::latency::GamePresentEnd(token); }
     ReflexFrame(const ReflexFrame&) = delete;
@@ -4903,7 +4970,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
-    if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present(sc, sync, flags);
+    if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, sync, flags); });
     if (api == na::on12::GraphicsApi::Dx11) {
         // DX11 proxy chain: the game's picture into the real D3D12 buffer first (or into the presenter's
         // buffer when the presenter serves the chain: live Frame Generation); the Home menu then draws on
@@ -4915,13 +4982,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         HRESULT hr;
         na::native11::PresentClockBegin(); // processor stopwatch (native11_cpu_frame_split) on the proxy route
         if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present(sc, ours.sync, ours.flags); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, ours.sync, ours.flags); }); } // our own V-Sync
         na::native11::PresentClockEnd();
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr);
         return hr;
     }
-    if (na::present::IsPresentThread()) return g_orig_present(sc, sync, flags); // never re-entered by design; safety
+    if (na::present::IsPresentThread()) return na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, sync, flags); }); // never re-entered by design; safety
     na::observe::RefreshReadFilter(); // no observer lock is held here; cheap unless the scene colour or its copies changed
     if (!(flags & DXGI_PRESENT_TEST)) g_native_game_presents.fetch_add(1, std::memory_order_acq_rel);
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
@@ -4949,7 +5016,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
     const na::present::ScreenSyncScope ours(sc, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT result = g_orig_present(sc, ours.sync, ours.flags);
+    const HRESULT result = na::latency::DirectPresent(sc, [&] { return g_orig_present(sc, ours.sync, ours.flags); });
     show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result);
@@ -4969,7 +5036,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     StallFrame stall_frame("present");
     ReflexFrame reflex(sc, flags);
     const auto api = presentation_api(sc);
-    if (api == na::on12::GraphicsApi::Dx11On12) return g_orig_present1(sc, sync, flags, pp);
+    if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
     if (api == na::on12::GraphicsApi::Dx11) {
         const bool served = dx11_served(sc, flags);
         na::on12::BeforePresent(sc, flags); // DX11 proxy chain (see DetourPresent)
@@ -4978,13 +5045,13 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         HRESULT hr;
         na::native11::PresentClockBegin(); // processor stopwatch on the proxy route
         if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
-        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); } // our own V-Sync
+        else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, ours.sync, ours.flags, pp); }); } // our own V-Sync
         na::native11::PresentClockEnd();
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr, pp);
         return hr;
     }
-    if (na::present::IsPresentThread()) return g_orig_present1(sc, sync, flags, pp);
+    if (na::present::IsPresentThread()) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
     na::observe::RefreshReadFilter(); // no observer lock is held here; cheap unless the scene colour or its copies changed
     if (!(flags & DXGI_PRESENT_TEST)) g_native_game_presents.fetch_add(1, std::memory_order_acq_rel);
     na::dlss::ReleaseIfDeviceRemoved(); // G2-004: never pin a removed device across the game's recovery
@@ -5011,7 +5078,7 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     const uint64_t t1 = qpc_us();
     na::stall::Step show_step("the game's own present call (driver and display)");
     const na::present::ScreenSyncScope ours(sc, sync, flags); // our own V-Sync (fg/our-own-screen-sync)
-    const HRESULT result = g_orig_present1(sc, ours.sync, ours.flags, pp);
+    const HRESULT result = na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, ours.sync, ours.flags, pp); });
     show_step.End();
     const uint64_t t2 = qpc_us();
     acknowledge_picture(witness, flags, result, pp);
@@ -5277,6 +5344,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DXGI_MODE
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w,
                                               UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
@@ -5327,6 +5395,7 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags,
                                                const UINT* node_masks, IUnknown* const* queues)
 {
+    flags = na::present::KeepTearing(sc, flags);
     gate_resize_dims(sc, w, h, _ReturnAddress());
     na::referee::gpu::InvalidatePresentation(sc);
     const auto api = presentation_api(sc);
@@ -5946,7 +6015,7 @@ bool Stop()
         g_stop_incomplete.store(1, std::memory_order_release);
         return false;
     }
-    if(!na::background::Stop(5000)){
+    if(!na::latency::StopPacer() || !na::background::Stop(5000)){
         g_stop_incomplete.store(1,std::memory_order_release);return false;
     }
     g_stop_incomplete.store(0, std::memory_order_release);

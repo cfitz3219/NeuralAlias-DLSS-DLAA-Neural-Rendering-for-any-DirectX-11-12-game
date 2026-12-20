@@ -1,0 +1,402 @@
+// Included inside na::latency. The DX11 copy and the final generation list
+// have distinct fences. Neither the game thread nor the presenter waits here.
+namespace {
+std::atomic<bool> pacer_allowed{true}, pacer_route{false}, driver_released{false};
+std::atomic<uint64_t> cancel_wait{0};
+thread_local uint64_t local_frame = 0, direct_begin = 0;
+struct PacerRecord {
+    uint64_t id = 0, epoch = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
+    uint64_t admission = 0, last_call = 0;
+    float shortest = 0, longest = 0;
+    unsigned last_index = 0;
+    unsigned width = 0, height = 0;
+    bool generated = false, returned = false;
+    referee::PacerFeedback f;
+    bool Matches(Submission shot) const {
+        return id && id == shot.frame && epoch == shot.generation;
+    }
+};
+struct Pacing {
+    std::mutex lock;
+    std::array<PacerRecord, 16> ring{};
+    RecentDelay::Settings setup;
+    unsigned fg_mode = 0, target = 0, observed_groups = 0;
+    uint64_t start = 0, returned = 0, consumed = 0, last = 0;
+    uint64_t accepted = 0, missed = 0, decisions = 0, waits = 0;
+    float applied = 0, queue = 0, requested = 0;
+    bool enabled = false;
+    PacerRule ordinary;
+    referee::FramePacer fg;
+    referee::PacerFeedback latest{};
+    PacerRecord& At(uint64_t id) { return ring[id % ring.size()]; }
+    void Release(const char* why) {
+        ++cancel_wait;
+        consumed = last;
+        fg.Release(why);
+        observed_groups = 0;
+        requested = 0;
+    }
+    void Reset(const char* why) {
+        Release(why);
+        ring = {};
+        start = returned = last = consumed = 0;
+        applied = queue = 0;
+        ordinary.Reset();
+        enabled = false;
+    }
+} pace;
+
+float Elapsed(uint64_t end, uint64_t begin) {
+    return begin && end > begin ? float(end - begin) * .001f : 0.f;
+}
+struct PendingCard {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0, id = 0, epoch = 0;
+    bool generation = false;
+};
+struct CardClock {
+    std::mutex lock;
+    std::condition_variable cv;
+    HANDLE thread = nullptr;
+    bool stop = false;
+    std::deque<PendingCard> jobs;
+    std::atomic<uint64_t> lost{0};
+};
+// No thread destructor under the loader lock. Shutdown joins before unloading.
+CardClock& Clock() { static CardClock* clock = new CardClock; return *clock; }
+DWORD WINAPI CardWatcher(void*) {
+    auto& w = Clock();
+    HANDLE event = nullptr;
+    for (;;) {
+        PendingCard p;
+        {
+            std::unique_lock lock(w.lock);
+            w.cv.wait(lock, [&] { return w.stop || !w.jobs.empty(); });
+            if (w.stop) break;
+            p = std::move(w.jobs.front());
+            w.jobs.pop_front();
+        }
+        if (p.fence->GetCompletedValue() < p.value) {
+            if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!event || FAILED(p.fence->SetEventOnCompletion(p.value, event)) ||
+                WaitForSingleObject(event, 500) != WAIT_OBJECT_0) {
+                ++w.lost;
+                if (event) CloseHandle(event);
+                event = nullptr; // do not reuse a late signal
+                continue;
+            }
+        }
+        const uint64_t stamp = NowUs();
+        const auto value = p.fence->GetCompletedValue();
+        if (value == UINT64_MAX || value < p.value) { ++w.lost; continue; }
+        std::lock_guard lock(pace.lock);
+        auto& r = pace.At(p.id);
+        if (r.id == p.id && r.epoch == p.epoch) (p.generation ? r.done : r.copy) = stamp;
+    }
+    if (event) CloseHandle(event);
+    return 0;
+}
+void WatchCard(ID3D12Fence* fence, uint64_t value, uint64_t id, uint64_t epoch, bool generation) {
+    if (!fence || !value || value == UINT64_MAX || !id) return;
+    auto& w = Clock();
+    std::lock_guard lock(w.lock);
+    if (w.stop) return;
+    if (!w.thread) w.thread = CreateThread(nullptr, 0, CardWatcher, nullptr, 0, nullptr);
+    if (!w.thread || w.jobs.size() >= 32) { ++w.lost; return; }
+    w.jobs.push_back({fence, value, id, epoch, generation});
+    w.cv.notify_one();
+}
+int SelectedMode() {
+    const int mode = settings::Get().reflex_mode.load();
+    return UsesFramePacer() && mode > 0 ? 1 : mode;
+}
+bool CanPace() {
+    return UsesFramePacer() && driver_released.load() && SelectedMode() == 1;
+}
+void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
+    if (!pacer_route.load()) return;
+    const bool gameplay = shot.frame && !shot.menu && window && GetForegroundWindow() == window;
+    if (gameplay && shot.mode == 0 && driver_released.load()) shot.pacer = PacerSample::ManualOff;
+    const bool play = gameplay && shot.mode == 1 && CanPace();
+    const auto setup = ReadingSettings(shot.mode);
+    const auto& st = settings::Get();
+    const unsigned mode = st.fg_mode.load(), target = st.fg_target_fps.load();
+    std::lock_guard lock(pace.lock);
+    if (pace.enabled && (!play || !(pace.setup == setup) || pace.last + 1 != shot.frame ||
+                         pace.fg_mode != mode || pace.target != target || Elapsed(entry, pace.start) > 100.f))
+        pace.Reset(play ? "workload_changed" : "paused");
+    if (!play) return;
+    pace.enabled = true;
+    pace.setup = setup;
+    pace.fg_mode = mode;
+    pace.target = target;
+    local_frame = pace.last = shot.frame;
+    auto& r = pace.At(shot.frame);
+    r = {};
+    r.id = shot.frame;
+    r.epoch = shot.generation;
+    r.entry = entry;
+    r.generated = st.fg_enabled.load() != 0;
+    r.f.game_ms = Elapsed(entry, pace.start);
+    r.f.applied_ms = pace.applied;
+    // The preceding decision ran before this frame started. Label the
+    // frame here so a later poll, Home or worker handoff cannot relabel it.
+    // If safety checks continue to withhold a wait, report an On
+    // interval with no wait applied rather than an endless warm-up.
+    const bool probing = r.generated ? pace.fg.samples <= 8 && pace.observed_groups < 24 :
+                                       pace.ordinary.phase == PacerRule::Phase::Probe;
+    if (r.f.applied_ms > .05f) shot.pacer = PacerSample::Running;
+    else if (!probing) shot.pacer = PacerSample::NoWait;
+    else if (r.f.applied_ms == 0 && (r.generated || pace.ordinary.n >= PacerRule::kSettleFrames))
+        shot.pacer = PacerSample::Probe;
+}
+void PacerMark(Submission shot, unsigned index, bool end, HRESULT result, bool worker) {
+    if (!pacer_route.load() || shot.mode != 1 || shot.menu) return;
+    const auto now = NowUs();
+    if (!worker && !end) { direct_begin = now; return; }
+    if (worker && end) return;
+    std::lock_guard lock(pace.lock);
+    auto& r = pace.At(shot.frame);
+    if (!r.Matches(shot)) return;
+    if (worker) {
+        if (index && !r.first) r.first = now;
+        const unsigned position = index ? index : r.f.expected + 1;
+        // Compare actual hand-off times, including real -> generated across groups.
+        const auto& prev = pace.At(r.id - 1);
+        const uint64_t last = r.last_call ? r.last_call :
+            (prev.id == r.id - 1 && prev.admission == r.admission && prev.f.expected == r.f.expected ? prev.last_call : 0);
+        if (last) {
+            // Only judge the spacing of actual handoffs. A deliberately
+            // replaced intermediate occupies a logical slot, not a late one.
+            const unsigned slots = position > r.last_index ? position - r.last_index : 1;
+            const auto gap = Elapsed(now, last) / float(slots);
+            if (!r.shortest || gap < r.shortest) r.shortest = gap;
+            if (gap > r.longest) r.longest = gap;
+        }
+        r.last_call = now;
+        r.last_index = position;
+    }
+    else if (result == S_OK) r.f.blocked_ms += Elapsed(now, direct_begin);
+    else pace.Reset("present_failed");
+}
+// Consume each receipt at most once. A late worker cannot authorize a wait
+// across a HUD hold, a cut, a size change or a different actual multiplier.
+float Decide(PacerRecord& r, uint64_t now) {
+    r.f.producer_ms = Elapsed(now, pace.returned);
+    pace.returned = now;
+    if (!r.generated) {
+        PacerInput in;
+        in.interval_ms = r.f.producer_ms;
+        in.game_ms = r.f.game_ms;
+        in.wait_ms = r.f.applied_ms;
+        in.stuck_ms = r.f.blocked_ms;
+        for (auto id = (std::max)(pace.consumed + 1, r.id > 4 ? r.id - 4 : 1ull); id <= r.id; ++id) {
+            const auto& cur = pace.At(id);
+            const auto& prev = pace.At(id - 1);
+            if (cur.id != id || !cur.copy) continue;
+            pace.consumed = id;
+            if (prev.id != id - 1 || !prev.copy) continue;
+            pace.queue = Elapsed(prev.copy, cur.entry);
+            if (pace.queue > 0) in.card_ms = Elapsed(cur.copy, prev.copy);
+        }
+        if (!in.interval_ms || !in.game_ms || r.id > pace.consumed + 4) return 0;
+        in.queue_ms = pace.queue;
+        return pace.ordinary.Next(in);
+    }
+    if (r.f.missed) return 0; // worker already withdrew this ticket
+    if (!r.f.expected || !r.returned) {
+        pace.Release("generation_paused");
+        return 0;
+    }
+    if (r.id > pace.consumed + 4) {
+        pace.Release("stale_feedback");
+        return 0;
+    }
+    for (uint64_t id = pace.consumed + 1; id <= r.id; ++id) {
+        const auto& cur = pace.At(id);
+        if (cur.id != id || !cur.done || !cur.copy || !cur.shown_at) break;
+        pace.consumed = id;
+        const auto& prev = pace.At(id - 1);
+        if (!prev.id || prev.id != id - 1 || !prev.done || !prev.shown_at ||
+            cur.admission != prev.admission || cur.f.expected != prev.f.expected ||
+            cur.width != prev.width || cur.height != prev.height) {
+            pace.fg.Release("new_group");
+            continue;
+        }
+        // An interval straddling a miss cannot establish cadence. Keep
+        // earlier measurements and wait for a clean pair of receipts.
+        if (prev.f.missed) {
+            pace.fg.Skip("waiting_for_clean_pair");
+            continue;
+        }
+        auto f = cur.f;
+        f.output_ms = Elapsed(cur.shown_at, prev.shown_at);
+        f.queue_ms = Elapsed(prev.done, cur.entry);
+        f.generation_ms = Elapsed(cur.done, cur.copy);
+        f.card_ms = Elapsed(cur.done, prev.done);
+        f.ready_lead_ms = Elapsed(cur.first, cur.done);
+        pace.latest = f;
+        ++pace.decisions;
+        pace.fg.Next(f);
+    }
+    // If the game slowed down before matching feedback arrived, do not spend
+    // any part of this frame's remaining slot on a previously earned wait.
+    if (pace.fg.wait > 0 && (r.f.producer_ms > pace.fg.baseline + .5f * pace.latest.slot_ms ||
+                            r.f.game_ms + pace.fg.wait > pace.fg.baseline)) {
+        return pace.fg.Skip("current_frame_slow");
+    }
+    return pace.fg.wait;
+}
+
+void PacerWait(uint64_t frame, uint64_t before) {
+    if (!local_frame || local_frame != frame || !CanPace()) return;
+    local_frame = 0;
+    const uint64_t ticket = cancel_wait.load();
+    float ms = 0;
+    {
+        std::lock_guard lock(pace.lock);
+        auto& r = pace.At(frame);
+        if (r.id != frame || r.epoch != timing_generation.load() || pace.last != frame) return;
+        if (r.generated != (settings::Get().fg_enabled.load() != 0)) { pace.Reset("fg_changed"); return; }
+        pace.requested = ms = Decide(r, before);
+    }
+    // Driver Off and the DX11 proxy can still block. Spend only what remains
+    // of the one before-input budget. A worker veto revokes the ticket.
+    const uint64_t start = NowUs();
+    const uint64_t until = before + uint64_t(ms * 1000.f);
+    if (until > start + 50) {
+        struct Timer {
+            HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            ~Timer() { if (h) CloseHandle(h); }
+        };
+        thread_local Timer timer;
+        while (ticket == cancel_wait.load() && CanPace()) {
+            const auto now = NowUs();
+            if (now >= until) break;
+            const auto left = until - now;
+            if (timer.h && left > 550) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -LONGLONG((left - 300) * 10);
+                if (SetWaitableTimerEx(timer.h, &due, 0, nullptr, nullptr, nullptr, 0)) {
+                    WaitForSingleObject(timer.h, DWORD(left / 1000 + 2));
+                    continue;
+                }
+            }
+            if (!timer.h && left > 2000) Sleep(1);
+            else YieldProcessor();
+        }
+    }
+    const auto wake = NowUs();
+    std::lock_guard lock(pace.lock);
+    if (pace.last == frame) {
+        pace.start = wake;
+        pace.applied = ms > 0 ? Elapsed(wake, start) : 0.f;
+        if (pace.applied > .05f) ++pace.waits;
+    }
+}
+} // namespace
+
+void SetPacerAllowed(bool allowed) { pacer_allowed.store(allowed); }
+bool UsesFramePacer() {
+    return pacer_route.load() && !external_owner.load() && !tlou1::TimingAttached();
+}
+float AppliedFrameGenWait() {
+    if (!local_frame || !pacer_route.load()) return 0;
+    std::lock_guard lock(pace.lock);
+    const auto& r = pace.At(local_frame);
+    return r.generated && r.id == local_frame ? r.f.applied_ms : 0;
+}
+void PacerCopy(ID3D12Fence* fence, uint64_t value) {
+    if (local_frame && t_present_depth == 1) WatchCard(fence, value, local_frame, timing_generation.load(), false);
+}
+void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsigned count,
+                     uint64_t admission, unsigned width, unsigned height, bool cut) {
+    if (!shot.frame || shot.frame != local_frame || !CanPace()) return;
+    {
+        std::lock_guard lock(pace.lock);
+        auto& r = pace.At(shot.frame);
+        if (!r.Matches(shot) || !r.generated) return;
+        const auto& prev = pace.At(r.id - 1);
+        if (!count || cut) { pace.Release(cut ? "scene_cut" : "generation_paused"); return; }
+        if (prev.admission != admission || prev.f.expected != count || prev.width != width || prev.height != height) {
+            pace.Release("group_changed");
+            pace.consumed = r.id - 1;
+        }
+        r.admission = admission;
+        r.width = width;
+        r.height = height;
+        r.f.expected = count;
+    }
+    WatchCard(fence, value, shot.frame, shot.generation, true);
+}
+void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
+    if (!local_frame || shot.frame != local_frame) return;
+    std::lock_guard lock(pace.lock);
+    auto& r = pace.At(shot.frame);
+    if (!r.Matches(shot)) return;
+    r.f.backlog = backlog;
+    r.f.blocked_ms = blocked;
+    r.returned = true;
+}
+void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, float slot_ms,
+                    unsigned replaced, bool newer_real, float producer_period_ms) {
+    if (!shot.frame || !pacer_route.load()) return;
+    const auto now = NowUs();
+    std::lock_guard lock(pace.lock);
+    auto& r = pace.At(shot.frame);
+    if (!r.Matches(shot) || !r.f.expected || r.id <= pace.consumed) return;
+    r.shown_at = now;
+    r.f.real = real;
+    r.f.accepted = accepted;
+    r.f.replaced = replaced;
+    r.f.slot_ms = slot_ms;
+    r.f.producer_period_ms = producer_period_ms;
+    if (r.longest > 0)
+        r.f.slot_error_ms = (std::max)(r.longest - slot_ms, slot_ms - r.shortest);
+    r.f.missed = missed || !real || accepted + replaced != r.f.expected || (accepted && !r.first);
+    if (newer_real) {
+        ++cancel_wait;
+        pace.consumed = r.id;
+        pace.requested = pace.fg.Skip("newer_real_ready");
+        return;
+    }
+    if (r.f.missed) {
+        ++pace.missed;
+        if (!real) { pace.Release("real_present_failed"); return; }
+        // Retire through the reported frame only. The producer may be two
+        // frames ahead and those newer frames still have valid receipts due.
+        ++cancel_wait;
+        pace.consumed = r.id;
+        pace.requested = pace.fg.Skip("missed_or_vetoed");
+    } else {
+        ++pace.accepted;
+        if (accepted && pace.observed_groups < 24) ++pace.observed_groups;
+    }
+}
+int PacerStatusLine(char* line, size_t size) {
+    if (!UsesFramePacer()) return 0;
+    std::lock_guard lock(pace.lock);
+    const auto& f = pace.latest;
+    return snprintf(line, size, "frame_pacer dx11=1 on=%d driver_released=%d referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
+        SelectedMode() > 0, int(driver_released.load()), int(pace.enabled && settings::Get().fg_enabled.load()),
+        !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
+        f.expected + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
+        pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
+        f.queue_ms, f.blocked_ms, f.generation_ms, f.ready_lead_ms, f.backlog, Clock().lost.load());
+}
+bool StopPacer() {
+    if (!pacer_route.load() && !pacer_allowed.load()) return true;
+    pacer_route.store(false);
+    ++cancel_wait;
+    auto& w = Clock();
+    {
+        std::lock_guard lock(w.lock);
+        w.stop = true;
+        w.jobs.clear();
+        w.cv.notify_one();
+    }
+    if (w.thread && WaitForSingleObject(w.thread, 1500) != WAIT_OBJECT_0) return false;
+    if (w.thread) CloseHandle(w.thread);
+    w.thread = nullptr;
+    return true;
+}

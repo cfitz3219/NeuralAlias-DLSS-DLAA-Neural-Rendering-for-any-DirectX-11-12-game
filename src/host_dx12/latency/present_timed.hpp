@@ -96,12 +96,26 @@ struct PresentFrames {
     void Reset() { open = false; }
 };
 
+enum class PacerSample : uint8_t { None, ManualOff, Probe, Running, NoWait };
+
 // NVAPI returns a window of old frame IDs, including after a mode change. Only credit our
 // completed frame to the position it actually ran under. A reused slot rejects the older ID.
 struct CompletedModes {
-    struct Entry { uint64_t id = 0; int mode = -1; };
+    struct Entry { uint64_t id = 0; int mode = -1; uint32_t generated = 0; bool menu = false; PacerSample pacer = PacerSample::None; };
     std::array<Entry, 256> frames{};
-    void Record(uint64_t id, int mode) { if (id) frames[id % frames.size()] = {id, mode}; }
+    void Record(uint64_t id, int mode, uint32_t generated = 0, bool menu = false,
+                PacerSample pacer = PacerSample::None) {
+        if (id) frames[id % frames.size()] = {id, mode, generated, menu, pacer};
+    }
+    PacerSample Sample(uint64_t id) const {
+        return Find(id) >= 0 && !Menu(id) ? frames[id % frames.size()].pacer : PacerSample::None;
+    }
+    bool Menu(uint64_t id) const {
+        return Find(id) >= 0 && frames[id % frames.size()].menu;
+    }
+    uint32_t Generated(uint64_t id) const {
+        return Find(id) >= 0 ? frames[id % frames.size()].generated : 0u;
+    }
     int Find(uint64_t id) const {
         const auto& slot = frames[id % frames.size()];
         return id && slot.id == id ? slot.mode : -1;
@@ -144,17 +158,52 @@ struct FrameSignals {
     }
 };
 
-// A bridged DX11 device can accept the mode but never report completed frames.
-// Keep its presenting device as a one-way fallback, without alternating every frame.
+// Only count consecutive, settled foreground polls on one mode. A startup
+// disagreement or a background window tells us nothing about DX11 support.
 struct RenderDeviceCheck {
-    unsigned empty = 0;
+    unsigned empty = 0, disagreements = 0;
     bool failed = false;
+    // If the driver actually paces the game, missing reports alone are not
+    // grounds for switching control to a device that only copies pixels.
+    static bool Pacing(bool on, bool driver_saw_sleep, unsigned interval_us, uint64_t calls, uint64_t total_us)
+    {
+        return on && driver_saw_sleep && (interval_us > 0 || (calls >= 4 && total_us / calls >= 100));
+    }
+    void ResetEvidence() { empty = disagreements = 0; }
     void Poll(bool accepted, bool foreground, bool matched)
     {
-        if (!accepted) failed = true;
-        else if (!foreground || matched) empty = 0;
-        else if (++empty >= 4) failed = true;
+        if (!foreground) { ResetEvidence(); return; }
+        if (!accepted) {
+            empty = 0;
+            if (++disagreements >= 3) failed = true;
+        } else {
+            disagreements = 0;
+            if (matched) empty = 0;
+            else if (++empty >= 4) failed = true;
+        }
     }
+};
+
+// Only completed real presentations supply a proxy budget. A refused
+// copy, test or occluded chain must never wait for a nonexistent token.
+struct ProxyBudget {
+    uint64_t accepted = 0, consumed = 0;
+    void Presented() { ++accepted; }
+    bool Take() {
+        if (accepted == consumed) return false;
+        consumed = accepted;
+        return true;
+    }
+};
+
+// Never attribute a delayed presentation to a rebuilt chain or to a
+// different controller. No saved raw device pointer is dereferenced.
+struct Submission {
+    uint64_t frame = 0, generation = 0;
+    int mode = -1;
+    bool menu = false;
+    PacerSample pacer = PacerSample::None;
+    bool Current(uint64_t epoch) const { return frame && generation == epoch; }
 };
 
 // A poll can contain frames from before a switch, even on a return to the same
@@ -164,9 +213,11 @@ struct RecentDelay {
         int mode = -2;
         uint32_t multiplier = 0, neural = 0, level = 0, upscaler = 0;
         uint64_t timing_generation = 0;
+        uint32_t fg_mode = 0, fg_target = 0;
         bool SameSetup(const Settings& b) const {
             return multiplier == b.multiplier && neural == b.neural && level == b.level &&
-                   upscaler == b.upscaler && timing_generation == b.timing_generation;
+                   upscaler == b.upscaler && timing_generation == b.timing_generation &&
+                   fg_mode == b.fg_mode && fg_target == b.fg_target;
         }
         bool operator==(const Settings& b) const { return mode == b.mode && SameSetup(b); }
     } settings;
@@ -174,32 +225,51 @@ struct RecentDelay {
     bool primed = false;
     uint32_t frames = 0;
     float sum_ms = 0;
-    float off_ms = 0;
-    uint64_t off_at = 0;
+    float off_ms = 0, off_input_ms = 0;
+    uint32_t off_inputs = 0;
+    bool confirmed = false;
+    uint64_t measured_at = 0;
+    // Compare real frames with the same number of accepted intermediates.
+    uint32_t generated = 0, off_generated = 0, last_input_generated = 0;
+    bool mixed = false;
+    float last_input_ms = 0;
+    uint64_t last_input_at = 0;
+    uint32_t last_inputs = 0;
+    uint64_t off_at = 0, off_input_at = 0;
     uint32_t inputs = 0;
     float input_sum_ms = 0;
 
     void Restart(Settings current, uint64_t last_started)
     {
-        if (current.mode <= 0 || !settings.SameSetup(current)) off_ms = 0;
+        if (current.mode < 0 || !settings.SameSetup(current)) {
+            off_ms = off_input_ms = 0;
+            off_inputs = 0;
+        }
+        confirmed = mixed = false;
+        measured_at = 0;
+        last_inputs = 0;
         settings = current;
         after = last_started;
         primed = false;
         frames = 0; sum_ms = 0;
         inputs = 0; input_sum_ms = 0;
     }
-    bool BeginPoll(bool succeeded)
+    // A native game can own its frame IDs. Flush the driver's rolling report
+    // once after closing Home or regaining focus, even on that path.
+    bool BeginPoll(bool succeeded, bool gameplay = true)
     {
         frames = 0; sum_ms = 0;
         inputs = 0; input_sum_ms = 0;
-        if (!succeeded) off_ms = 0;
-        const bool ready = succeeded && primed;
-        if (succeeded) primed = true;
+        mixed = confirmed = false;
+        const bool ready = succeeded && gameplay && primed;
+        primed = succeeded && gameplay;
         return ready;
     }
-    void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0)
+    void Add(uint64_t id, int frame_mode, float ms, float input_ms = 0, uint32_t accepted = 0)
     {
         if (id <= after || frame_mode < 0 || frame_mode != settings.mode || !(ms > 0.f && ms <= 1000.f)) return;
+        if (!frames) generated = accepted;
+        else if (generated != accepted) mixed = true;
         ++frames; sum_ms += ms;
         if (input_ms > 0 && input_ms <= ms) { ++inputs; input_sum_ms += input_ms; }
     }
@@ -207,30 +277,150 @@ struct RecentDelay {
     float Mean() const { return frames ? sum_ms / static_cast<float>(frames) : 0.f; }
     void FinishPoll(uint64_t now, bool mode_confirmed)
     {
-        if (!mode_confirmed) off_ms = 0;
-        else if (settings.mode == 0 && frames) {
+        confirmed = mode_confirmed && frames >= 4;
+        if (!confirmed) return;
+        measured_at = now;
+        if (!mixed && inputs >= 4) {
+            last_input_generated = generated;
+            last_input_ms = InputMean();
+            last_input_at = now;
+            last_inputs = inputs;
+        }
+        if (settings.mode == 0 && !mixed) {
+            off_generated = generated;
             off_ms = Mean();
             off_at = now;
+            if (inputs >= 4) { off_input_ms = InputMean(); off_inputs = inputs; off_input_at = now; }
+            else if (last_input_generated != generated || now - last_input_at > 5000) off_inputs = 0;
         }
     }
     float OffReference(uint64_t now) const
     {
-        // Long sessions can cover unrelated scenes. Require a fresh Off sample after 30 s.
-        return settings.mode > 0 && frames && now >= off_at && now - off_at <= 30000 ? off_ms : 0.f;
+        return settings.mode > 0 && confirmed && !mixed && generated == off_generated && now >= off_at && now - off_at <= 120000 ? off_ms : 0.f;
+    }
+    bool HasInput(uint64_t now) const
+    {
+        // Prefer a recent observed input read when both settings have one.
+        return confirmed && !mixed && generated == last_input_generated && last_inputs >= 4 && now >= last_input_at && now - last_input_at <= 5000;
     }
     template<size_t N>
     bool FormatComparison(char (&text)[N], uint64_t now) const
     {
-        const float baseline = OffReference(now);
-        if (!baseline) return false;
+        if (!OffReference(now)) return false;
+        const bool input = off_inputs >= 4 && HasInput(now) && now >= off_input_at && now - off_input_at <= 120000;
+        const float baseline = input ? off_input_ms : off_ms;
         // Use the log's precision and subtract the displayed values.
         const int off = static_cast<int>(baseline * 100.f + 0.5f);
-        const int active = static_cast<int>(Mean() * 100.f + 0.5f);
+        const int active = static_cast<int>((input ? last_input_ms : Mean()) * 100.f + 0.5f);
         const int diff = active - off;
         const char* mode = settings.mode == 2 ? "Boost" : "On";
-        std::snprintf(text, N, "Last Off %.2f ms | %s %.2f ms (%+.2f ms)",
-                      off / 100.0, mode, active / 100.0, diff / 100.0);
+        std::snprintf(text, N, "Last play | %s to GPU | Off %.2f ms (%llus earlier) | %s %.2f ms (%+.2f ms)",
+                      input ? "Input read" : "Frame start", off / 100.0,
+                      static_cast<unsigned long long>((now - (input ? off_input_at : off_at)) / 1000), mode, active / 100.0, diff / 100.0);
         return true;
+    }
+    // The UI reads a frozen, confirmed gameplay sample. Measure age at the
+    // sample itself so inspecting Home cannot change the metric or the pair.
+    template<size_t N>
+    void FormatGameplay(char (&text)[N], const char* status = nullptr) const
+    {
+        const char* mode = settings.mode == 2 ? "Boost" : settings.mode == 1 ? "On" : "Off";
+        if (status || !confirmed || mixed) {
+            if (!status) status = "Return to gameplay to measure latency.";
+            if (off_ms > 0)
+                std::snprintf(text, N, "Last play | Frame start to GPU | Off %.2f ms | %s", off_ms, status);
+            else std::snprintf(text, N, "%s", status);
+            return;
+        }
+        if (FormatComparison(text, measured_at)) return;
+        if (settings.mode > 0 && off_ms > 0 && off_generated == generated) {
+            // Retain an older reference, but don't calculate a fresh delta from it.
+            std::snprintf(text, N, "Last play | Frame start to GPU | Off %.2f ms (older) | %s %.2f ms | Play with Off to refresh.",
+                          off_ms, mode, Mean());
+            return;
+        }
+        const bool input = HasInput(measured_at);
+        std::snprintf(text, N, "Last play | %s to GPU | %s %.2f ms%s",
+                      input ? "Input read" : "Frame start", mode, input ? last_input_ms : Mean(),
+                      settings.mode > 0 ? " | Play with Off to compare." : "");
+    }
+};
+
+// DX11 only. Reuse the Pacer's normal no-wait measurement, without
+// changing the user's switch or inserting extra unpaced frames. A poll
+// may contain several phases or different numbers of accepted pictures.
+// Attribute each completed frame individually and pair like with like.
+struct PacerComparison {
+    struct Batch {
+        float sum = 0;
+        unsigned n = 0, waited = 0;
+        void Add(float ms, bool paced) {
+            sum += ms;
+            ++n;
+            if (paced) ++waited;
+        }
+        float Mean() const { return n ? sum / float(n) : 0.f; }
+    };
+    struct Pair {
+        Batch off, on;
+        uint64_t last = 0;
+        bool automatic = false;
+    };
+    RecentDelay::Settings setup;
+    std::array<Pair, 3> pending{};
+    Pair saved{};
+    uint64_t after = 0, prompt_until = 0;
+    bool in_menu = false;
+    void Prepare(RecentDelay::Settings next, uint64_t started, uint64_t now, bool menu) {
+        if (!setup.SameSetup(next)) *this = {};
+        if (!(setup == next)) {
+            after = started;
+            prompt_until = now + 2000;
+        }
+        if (in_menu && !menu) {
+            prompt_until = now + 2000;
+            // A menu interrupts an unfinished observation. Keep the last
+            // complete pair and an explicit manual Off for the same setup.
+            for (auto& p : pending) if (p.automatic) p = {};
+        }
+        setup = next;
+        in_menu = menu;
+    }
+    void Add(uint64_t id, uint32_t generated, PacerSample sample, float ms, uint64_t now) {
+        if (in_menu || id <= after || sample == PacerSample::None || !(ms > 0 && ms <= 1000) ||
+            generated >= pending.size() || bool(generated) != bool(setup.multiplier)) return;
+        if ((sample == PacerSample::ManualOff) != (setup.mode == 0)) return;
+        auto& p = pending[generated];
+        const bool probe = sample == PacerSample::Probe;
+        if (probe || sample == PacerSample::ManualOff) {
+            if (p.on.n || p.automatic != probe || now - p.last > 1000 || p.off.n >= 32) {
+                // Keep a full probe until the following On frames arrive.
+                if (probe && p.automatic && !p.on.n && p.off.n >= 32 && now - p.last <= 1000) return;
+                p = {};
+            }
+            p.automatic = probe;
+            p.off.Add(ms, false);
+            p.last = now;
+            return;
+        }
+        if (p.off.n < 4 || now - p.last > (p.automatic ? 3000u : 120000u) || p.on.n >= 32) return;
+        p.on.Add(ms, sample == PacerSample::Running);
+        if (p.on.n >= 8 && (!saved.on.n || p.last > saved.last ||
+            (p.last == saved.last && p.on.n >= saved.on.n))) saved = p;
+    }
+    template<size_t N>
+    void Format(char (&text)[N]) const {
+        // Keep the last complete gameplay comparison visible during Home.
+        // Never turn an absent report into a measurement of zero.
+        const Pair* best = saved.on.n ? &saved : nullptr;
+        if (!best) {
+            for (const auto& p : pending)
+                if (p.off.n >= 4 && (!best || p.last > best->last)) best = &p;
+        }
+        char off[24] = "--", on[24] = "--";
+        if (best && best->off.n >= 4) std::snprintf(off, sizeof off, "%.2f", best->off.Mean());
+        if (best && best->on.n >= 4) std::snprintf(on, sizeof on, "%.2f", best->on.Mean());
+        std::snprintf(text, N, "Latency   Off %s ms   |   On %s ms", off, on);
     }
 };
 

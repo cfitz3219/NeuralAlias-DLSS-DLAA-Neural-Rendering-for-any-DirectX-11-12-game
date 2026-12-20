@@ -69,6 +69,7 @@ struct EvalInputs {
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
     bool infinite_depth = false;
     nr::GameFrame picture{};
+    bool whole_grid = false; // set from the actual depth and motion textures at capture
 };
 // Route B: where the package keeps NVIDIA's Frame Generation file (read-only; nothing is copied).
 // Used for the plain-words reason when the runtime is missing or too old.
@@ -126,7 +127,27 @@ struct FrameInfo {
     ID3D12Resource* ui_alpha = nullptr;
     float min_luminance = 0.f, max_luminance = 1000.f; // display nits when available
     nr::GameFrame picture{};
+    bool submitted_scene = false; // this chain's provider delivered the current scene
 };
+
+enum class InputMatch { Exact, ScaledScene, WrongFrame, WrongSize };
+
+// A game can enlarge the reconstructed scene before drawing its interface.
+// The depth and motion stay on the render grid. Only accept a uniform enlargement
+// of a complete, submitted scene with the very same provider and frame ordinal.
+inline InputMatch MatchInputs(const FrameInfo& f, const EvalInputs& in)
+{
+    if (!f.picture.Matches(in.picture)) return InputMatch::WrongFrame;
+    if (f.picture.source == nr::FrameSource::External ||
+        (f.width == in.out_w && f.height == in.out_h)) return InputMatch::Exact;
+    if (!f.submitted_scene || !in.camera_free || !in.mv_low_res || !in.whole_grid ||
+        in.depth_base_x || in.depth_base_y || in.mv_base_x || in.mv_base_y) return InputMatch::WrongSize;
+    return nr::UniformEnlargement(in.render_w, in.render_h, in.out_w, in.out_h, f.width, f.height)
+        ? InputMatch::ScaledScene : InputMatch::WrongSize;
+}
+
+// Start asynchronous setup only, using the current owned scene while the HUD is checked.
+void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f);
 
 // Records the generated frames for `f` on `list` (open, ours, executed by
 // the caller on the game's direct queue AFTER the game's frame). Writes

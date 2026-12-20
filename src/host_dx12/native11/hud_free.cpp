@@ -1,6 +1,7 @@
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/diag/referee_ledger.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/referee_belief.hpp"
@@ -70,6 +71,7 @@ struct State {
     bool recording = false;            // this frame's draws are recorded
     std::vector<Op> ops;
     uint64_t frame = 0;
+    na::fglive::HudTraceRetry retry;
     na::fglive::PresentPause learn_after; // a failed learning is tried again after this
     uint32_t learned = 0;
     na::fglive::HudVariant variant = na::fglive::HudVariant::None;
@@ -578,6 +580,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     }
     if (!Wanted()) {
         std::lock_guard<std::mutex> lock(g.m);
+        g.retry.playing = false;
         g.fresh = false; g.recording = false; g.ops.clear();
         g.shown_draws = 0; g.taken = g.pre_taken = g.list_hit = g.pre_over = false;
         g.pre_copies = 0; g.edge.Reset();
@@ -585,6 +588,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
     }
     std::lock_guard<std::mutex> lock(g.m);
     ++g.frame;
+    g.retry.Observe(na::present::HudGameplayRequested(), g.learn_after);
     g.shown_id = shown;
     if (g.recording) { // the recorded frame ends here: learn it
         g.recording = false;
@@ -597,6 +601,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             (sheet.verdict == na::fglive::SheetVerdict::Found || na::fglive::SheetAfterSceneFits(sheet));
         if (deferred) {
             snprintf(g.verdict, sizeof g.verdict, "%s", kDeferredVerdict);
+            g.retry.Reset();
             g.learn_after.Set(g.frame, 600, GetTickCount64());
         } else if (na::fglive::UsesSheet(g.variant)) {
             g.sheet = sheet.sheet;
@@ -620,6 +625,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         } else if (barred) {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: what was separated as interface covered most of the screen (%.0f%%), so it is not an interface; "
                      "looked for again later", double(g.cover.last_share) * 100.0);
+            g.retry.Reset();
             g.learn_after.Set(g.frame, 600, GetTickCount64());
         } else if (g.variant == na::fglive::HudVariant::Snapshot) {
             g.snap_k = snap.draws_before;
@@ -627,9 +633,10 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
         } else {
             snprintf(g.verdict, sizeof g.verdict, "No generated pictures: the HUD could not be separated (sheet: %s; interface on the shown picture: %s; over the scene: %s)",
                      na::fglive::SheetWhy(sheet.verdict), na::fglive::SnapshotWhy(snap.verdict), na::fglive::SheetAfterSceneWhy(sheet));
-            g.learn_after.Set(g.frame, 600, GetTickCount64());
+            g.learn_after.Set(g.frame, g.retry.Next(), GetTickCount64());
         }
         g.learned = g.variant != na::fglive::HudVariant::None ? 1u : 0u;
+        if (g.learned) { g.retry.Reset(); na::present::NoteHudRelearn(); }
         snprintf(g.method, sizeof g.method, "%s", na::fglive::HudVariantName(g.variant));
         na::eventlog::Emit("hud_free11", "learn attempt %llu over %zu ops: %s -> %s", static_cast<unsigned long long>(g.learn_attempts), g.ops.size(),
                            g.method, g.verdict);
@@ -654,14 +661,16 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
                  : g.pre_over ? "the picture switches between scene and interface draws too often in one frame to copy it each time"
                  : g.variant != na::fglive::HudVariant::Snapshot ? "no HUD sheet or final draw was seen this frame (menu, loading or cutscene)"
                                                                      : "the interface's first draw on the shown picture was not seen this frame");
-            if (++g.frames_without >= 120) {
+            if (++g.frames_without >= (g.retry.playing ? 12u : 120u)) {
+                na::referee_ledger::EndHudSearch(g.split, false);
+                na::present::NoteHudRelearn();
                 ++g.relearns;
                 g.learned = 0;
                 g.variant = na::fglive::HudVariant::None;
                 g.sheet_res.Reset();
                 g.learn_after.Clear(g.frame);
                 snprintf(g.verdict, sizeof g.verdict, "The HUD is being learned again (the frame's shape changed).");
-                na::eventlog::Emit("hud_free11", "relearning (%llu): no HUD-free picture for 120 frames", static_cast<unsigned long long>(g.relearns));
+                na::eventlog::Emit("hud_free11", "relearning (%llu): no HUD-free picture for %u frames", static_cast<unsigned long long>(g.relearns), g.frames_without);
             }
         }
     }
@@ -751,7 +760,8 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         if (!total_px || !frames || !na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
         bool decided = false;
         const uint32_t tried = g.split.skip;
-        const auto step = g.split.Feed(interface_px, total_px, frames, &decided);
+        const auto step = g.split.Feed(interface_px, total_px, frames, &decided, true);
+        if (g.split.skip != tried) na::present::NoteHudRelearn();
         if (step != SplitSearch::Step::Hold) na::referee_ledger::EndHudSearch(g.split, false);
         if (decided)
             na::eventlog::Emit("hud_split", "trial %u: copy taken %u draws into the run of %u, separated as interface %.1f%% of the screen (limit %.0f%%) -> %s %u",
@@ -767,14 +777,18 @@ uint32_t JudgeCover(uint64_t interface_px, uint64_t total_px, uint32_t frames)
         if (step == SplitSearch::Step::Show) { g.known_skip = g.split.skip; g.known_run = g.split.run; g.cover.Reset(); }
         return kCoverHold; // also on the frame it settles: that frame's picture was taken at the last trial's point
     }
-    if (!g.cover.RecheckSplit(interface_px, total_px, frames))
+    if (!g.cover.RecheckSplit(interface_px, total_px, frames)) {
+        // Limit consecutive failures, not the number of HUD changes in a session.
+        if (g.cover.clean_run >= 24) g.researches = 0;
         return g.cover.clean_needed ? kCoverHold : kCoverShow;
+    }
     if (g.split.HasOtherCopy() && g.researches < 2) {
         if (!na::referee_ledger::BeginHudSearch(g.split, false)) return kCoverHold;
         ++g.researches;
         na::eventlog::Emit("hud_split", "the settled copy point (%u draws into the run) now separates %.0f%% of the screen: searching again (%u)",
                            g.split.skip, double(g.cover.last_share) * 100.0, g.researches);
         g.split.RestartAfterLeak(na::fglive::CoverLimit(.25f, screen_static));
+        na::present::NoteHudRelearn();
         g.split.holds_permit = true;
         return kCoverHold;
     }
@@ -823,7 +837,7 @@ void Reset()
     g.fresh = g.taken = g.pre_taken = g.list_hit = g.pre_over = false; g.shown_draws = 0; g.learn_after.Clear(g.frame);
     g.pre_copies = 0; g.edge.Reset(); g.cover = {}; g.cover_barred_until.Clear();
     na::referee_ledger::EndHudSearch(g.split, false);
-    g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0;
+    g.split = {}; g.streak = {}; g.known_skip = g.known_run = g.researches = 0; g.retry.Reset();
 }
 
 } // namespace na::native11::hud_free
