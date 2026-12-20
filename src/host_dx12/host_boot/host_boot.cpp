@@ -496,7 +496,7 @@ DWORD WINAPI InitThread(LPVOID)
         if (route_a) refused = "this game runs DLSS itself (Route A)";
         else if (!na::j2::Configured()) refused = "NeuralAlias's own DLSS is not configured ([j2] enabled=1 and [observe] producers=1 needed)";
         else if ((small_asked && !small_window_asked) || scene_asked) refused = "render-small uses the presenter for scaling";
-        // Smaller window: while Frame Generation is on, a level is carried by the Fold (full size), never the small window.
+        // Smaller window: Frame Generation runs on top of it, on the full-size picture after the upscale at Present.
         if (refused) {
             char line[200];
             snprintf(line, sizeof line, "live frame generation: requested but OFF (%s)", refused);

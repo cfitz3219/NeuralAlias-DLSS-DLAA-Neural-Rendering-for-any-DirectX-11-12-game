@@ -6,7 +6,7 @@
 namespace na::native_present::small_window {
 namespace {
 using L = Limits;
-struct Sample { uint64_t t; double fps; double work_ms; };
+struct Sample { uint64_t t; double fps; double work_ms; bool fg; };
 std::mutex g_m;
 Status g_s;
 bool g_started = false;
@@ -19,7 +19,8 @@ double g_bucket_work = 0.0;
 uint32_t g_bucket_work_n = 0;
 bool g_bucket_clean = true;         // the whole bucket was play (scene, no menu, settled)
 uint64_t g_slower_since = 0;        // (c): first slower bucket of the current run (0 = none)
-std::vector<Sample> g_dlaa;         // DLAA's steady seconds (the last kDlaaWindowMs of play)
+std::vector<Sample> g_dlaa;         // DLAA's steady seconds (the last kDlaaWindowMs of play), each with Frame Generation on or off
+bool g_fg = false;                  // Frame Generation is on: a level is compared with DLAA's seconds in the same state
 double g_display_hz = 0.0;
 // Told size and what followed.
 bool g_waiting_buffers = false, g_waiting_scene = false;
@@ -41,7 +42,7 @@ double median(std::vector<double> v)
 void dlaa_refresh_locked()
 {
     std::vector<double> f, w;
-    for (const Sample& s : g_dlaa) { f.push_back(s.fps); if (s.work_ms > 0) w.push_back(s.work_ms); }
+    for (const Sample& s : g_dlaa) if (s.fg == g_fg) { f.push_back(s.fps); if (s.work_ms > 0) w.push_back(s.work_ms); }
     g_s.dlaa_fps = median(f);
     g_s.dlaa_work_ms = w.size() * 2 >= f.size() && !w.empty() ? median(w) : 0.0;
 }
@@ -57,7 +58,7 @@ void fail_locked(Why why, uint64_t now)
     g_change_remember = why != Why::Unavailable && why != Why::Remembered;
 }
 bool small_level_locked() { return g_level == 1 || g_level == 2; }
-bool small_in_use_locked() { return g_s.verdict != Verdict::Fold && !g_s.fg_fold && small_level_locked(); }
+bool small_in_use_locked() { return g_s.verdict != Verdict::Fold && small_level_locked(); }
 // The restore is finished when the game's chain is back at full size (or it took too long).
 void restore_check_locked(uint64_t now)
 {
@@ -88,7 +89,7 @@ void close_bucket_locked(uint64_t now)
     g_s.level_fps = fps;
     g_s.level_work_ms = work;
     if (g_level == 0) {
-        g_dlaa.push_back({now, fps, work});
+        g_dlaa.push_back({now, fps, work, g_fg});
         while (!g_dlaa.empty() && now - g_dlaa.front().t > L::kDlaaWindowMs) g_dlaa.erase(g_dlaa.begin());
         dlaa_refresh_locked();
         return;
@@ -141,7 +142,7 @@ void Reset(bool remembered_fold)
     g_started = true;
     g_level = UINT32_MAX; g_level_at = 0; g_last_present = 0;
     g_bucket_at = 0; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
-    g_slower_since = 0; g_dlaa.clear(); g_display_hz = 0;
+    g_slower_since = 0; g_dlaa.clear(); g_fg = false; g_display_hz = 0;
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
     g_restore_at = 0; g_change = false; g_change_remember = false; g_last_small_frame = 0;
@@ -161,7 +162,15 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
         g_waiting_buffers = g_waiting_scene = false; // a newer Told starts them again
         g_bucket_at = now; g_bucket_frames = 0; g_bucket_work = 0; g_bucket_work_n = 0; g_bucket_clean = true;
     }
-    g_s.fg_fold = fg_on && small_level_locked() && g_s.verdict != Verdict::Fold;
+    // Frame Generation runs on top of the smaller window (on the full-size picture after the upscale). Its own work is in
+    // the game's frame, so a level is compared only with DLAA's seconds in the same Frame Generation state.
+    if (fg_on != g_fg) {
+        g_fg = fg_on;
+        dlaa_refresh_locked();
+        g_slower_since = 0; g_s.slower_ms = 0;
+        g_bucket_clean = false;
+    }
+    g_s.fg_fold = false;
     restore_check_locked(now);
     // (a)/(b) timers for the size told after this level change.
     if (small_in_use_locked() && g_s.told_at) {

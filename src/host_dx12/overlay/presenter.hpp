@@ -83,6 +83,17 @@ using UpscaleFn = bool (*)(ID3D12CommandQueue* queue, ID3D12Resource* frame, uin
                            ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
 void SetRenderScale(float scale, UpscaleFn upscale, void* user);
 float RenderScale();
+// Frame Generation on top of render-small: it runs on the full-size picture after the upscale. While an UpscaleFn
+// runs for a frame Frame Generation may use, this is a texture of the presenter's (the real chain's size and format,
+// NON_PIXEL_SHADER_RESOURCE in and out) into which the upscaler copies its upscaled picture WITHOUT the game's
+// interface, before the interface is laid back on. Null when nothing is wanted. Valid only on the presenting thread,
+// only during that call. The upscaler then calls UpscaleHudFreeWritten: `copy_point_judged` says the interface was
+// kept apart by the HUD-free copy point that SetHudCoverJudge judges (false: by a separation that checks itself).
+ID3D12Resource* UpscaleHudFreeTarget();
+void UpscaleHudFreeWritten(bool copy_point_judged);
+// The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
+// presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
+void UpscaleMissed();
 // [present] present_dlaa=1: at scale 1.0 the presenter still hands the frame to the upscaler
 // (render == output, DLSS runs as DLAA at Present). Set before the swap chain's first GetBuffer.
 void SetPresentDlaa(bool on);
@@ -284,6 +295,7 @@ struct Stats {
     uint32_t scaled_w, scaled_h, native_w, native_h; // render-small: proxy and real sizes (0 = not scaled)
     uint64_t upscaled, upscale_failed;               // render-small: pictures upscaled / left with the old picture
     uint64_t menu_on_stretched;                      // render-small: frames without DLSS whose menu was still drawn at full size
+    uint64_t miss_repeated;                          // render-small: frames without DLSS that left the last picture on screen
     char reason[112];
 };
 Stats GetStats();

@@ -22,8 +22,8 @@
 //      same way, if the caller gives it.
 // Fold is switched on only after the full-size restore has finished (the game's swap chain is
 // back at full size, or kRestoreMs passed), so the two are never on at once. Once on the Fold it
-// stays there (no flapping). Frame Generation at a level uses the Fold for that level while it is
-// on (not a failure, not remembered).
+// stays there (no flapping). Frame Generation runs on top of the small window (on the full-size picture after the
+// upscale); a level is then compared with DLAA's seconds that had Frame Generation in the same state.
 #pragma once
 #include <cstdint>
 
@@ -67,7 +67,7 @@ struct Status {
     Why why = Why::None;
     uint32_t level = 0;            // 0 DLAA, 1 Quality, 2 Performance (Balanced reads as Quality)
     bool restoring = false;        // failed: going back to full size before the Fold
-    bool fg_fold = false;          // Frame Generation on: this level is on the Fold for now
+    bool fg_fold = false;          // always false: Frame Generation runs on top of the smaller window (kept for the status line)
     double dlaa_fps = 0.0;         // DLAA's steady frame rate (median), 0 = not measured yet
     double dlaa_work_ms = 0.0;     // DLAA's game-thread work time (median), 0 = not given
     double level_fps = 0.0;        // the last whole second of play at this level
