@@ -695,9 +695,17 @@ struct SceneViewport { float x, y, w, h; };
 // native11/camera-narrow ([diagnostics] dx11_camera_narrow, on): see OnPresent.
 std::atomic<bool> g_camera_narrow{true};
 bool g_cam_at_learned = false;        // this frame's camera was accepted from its learned place (CameraSearch)
+bool g_cam_twin_look = false;         // ...and it is a position-less camera the across-ranges twin look checks again
 uint32_t g_narrow_stable = 0;         // frames in a row it was
 constexpr uint32_t kNarrowAfter = 8;
 uint64_t g_narrow_frames = 0, g_wide_frames = 0;
+// native11/camera-narrow-relative ([diagnostics] dx11_camera_narrow_relative, on): the same narrowing for a camera kept
+// relative to itself (no position in its matrix). The buffers the relative layout's votes came from stay kept too.
+std::atomic<bool> g_camera_narrow_relative{true};
+uint64_t g_narrow_relative_frames = 0;
+constexpr size_t kVoteKeep = 4;
+std::array<Id, kVoteKeep> g_vote_buffers{}; // last frame's split votes: their world and projection buffers
+bool g_vote_overflow = false;               // more voting buffers than kVoteKeep
 
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 ViewUse g_color_view, g_depth_view;
@@ -1507,7 +1515,7 @@ bool AdmitWithoutInverse(const std::vector<FrameModel::CameraBinding>& bindings,
 bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* version_out,
                   PoseCheck& result, std::optional<CameraFacts::RelativePose>& split_pose)
 {
-    g_cam_at_learned = false;
+    g_cam_at_learned = g_cam_twin_look = false;
     const Selection& s = g_model.Current();
     const uint32_t w = g_scene_vp_w >= 1.f ? static_cast<uint32_t>(g_scene_vp_w + 0.5f) : s.color_info.width;
     const uint32_t h = g_scene_vp_h >= 1.f ? static_cast<uint32_t>(g_scene_vp_h + 0.5f) : s.color_info.height;
@@ -1543,6 +1551,7 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
     struct Found { CameraPick pick; const FrameModel::CameraBinding* binding; const CameraUpload* upload; PoseCheck check; };
     const auto accept = [&](const Found& f) {
         g_cam_at_learned = is_learned(*f.binding);
+        g_cam_twin_look = (f.check == PoseCheck::Generic || f.check == PoseCheck::NoInverse) && camera::IsCameraRelative(f.pick.vp);
         result = f.check;
         g_camera = f.pick;
         g_model.SetCamera(f.binding->buffer, f.binding->slot);
@@ -6643,6 +6652,16 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     ForgetUploadPlaces();
     SayDrawRecords();
     g_split_draw = {};
+    {   // native11/camera-narrow-relative: the buffers this frame's votes read, kept on a narrow next frame
+        g_vote_buffers = {};
+        g_vote_overflow = false;
+        size_t n = 0;
+        const auto keep = [&](Id id) {
+            if (!id || std::find(g_vote_buffers.begin(), g_vote_buffers.begin() + n, id) != g_vote_buffers.begin() + n) return;
+            if (n < kVoteKeep) g_vote_buffers[n++] = id; else g_vote_overflow = true;
+        };
+        for (const auto& [key, vote] : g_split_votes) { keep(vote.world_buffer); keep(vote.projection.buffer); }
+    }
     g_split_votes.clear();
     g_split_candidate.store(g_split_world, std::memory_order_relaxed);
     g_split_world = 0;
@@ -6694,8 +6713,10 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         for (const auto& p : g_scene_pairs)
             pairs_in_place = pairs_in_place && (!p.pick.found || (p.key.slot == static_cast<uint64_t>(s.camera_slot) &&
                                                                   p.key.start == g_camera_first && p.key.count == g_camera_num));
+        const bool relative = g_camera.camera_relative || camera::IsCameraRelative(g_camera.vp);
+        const bool relative_ok = g_camera_narrow_relative.load(std::memory_order_relaxed) && !g_vote_overflow;
         const bool direct = g_frame_found && g_cam_at_learned && g_camera.found && !g_camera.withhold &&
-                            !g_camera.camera_relative && !camera::IsCameraRelative(g_camera.vp) && pairs_in_place;
+                            (!relative || relative_ok) && pairs_in_place;
         g_narrow_stable = direct ? g_narrow_stable + 1 : 0;
     }
     g_frame_fired = g_frame_found = g_frame_no_bytes = g_frame_delivered = false;
@@ -6725,25 +6746,37 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         const bool discover_next = !g_camera.found || g_camera.withhold || g_frame % 60 == 0;
         const bool narrow = g_camera_narrow.load(std::memory_order_relaxed) && CameraTracking() && s.camera_cb &&
                             !g_collect_camera.load(std::memory_order_relaxed) && !discover_next &&
-                            g_narrow_stable >= kNarrowAfter && !g_rel_learner.armed() && !g_collect_all;
+                            g_narrow_stable >= kNarrowAfter && !g_rel_learner.armed() && !g_collect_all &&
+                            !(g_cam_twin_look && g_frame >= g_twin_wait_until); // the next search looks across ranges
         if (narrow) {
-            for (size_t i = 1; i < kMaxCandidates + 1; ++i) g_cand[i].store(0);
+            // A relative camera's next frame still needs what its layout votes read (none for a positioned camera).
+            for (size_t i = 1; i < kMaxCandidates + 1; ++i) {
+                const Id id = g_cand[i].load();
+                if (!id || std::find(g_vote_buffers.begin(), g_vote_buffers.end(), id) == g_vote_buffers.end()) g_cand[i].store(0);
+            }
             ++g_narrow_frames;
+            if (g_camera.camera_relative || camera::IsCameraRelative(g_camera.vp)) ++g_narrow_relative_frames;
         } else if (CameraTracking()) {
             ++g_wide_frames;
         }
         if (g_narrow_frames + g_wide_frames >= 600) {
             static uint32_t said = 0;
             if (said < 2 || said % 30 == 0)
-                na::eventlog::Emit("native11_camera_narrow", "on=%d frames=600 narrow=%llu wide=%llu stable_frames=%u why=\"%s\"",
+                na::eventlog::Emit("native11_camera_narrow", "on=%d frames=600 narrow=%llu wide=%llu stable_frames=%u "
+                                   "by_form{positioned=%llu relative=%llu} relative_on=%d vote_buffers_kept=%zu vote_overflow=%d why=\"%s\"",
                                    g_camera_narrow.load(std::memory_order_relaxed) ? 1 : 0,
                                    static_cast<unsigned long long>(g_narrow_frames), static_cast<unsigned long long>(g_wide_frames),
                                    g_narrow_stable,
+                                   static_cast<unsigned long long>(g_narrow_frames - g_narrow_relative_frames),
+                                   static_cast<unsigned long long>(g_narrow_relative_frames),
+                                   g_camera_narrow_relative.load(std::memory_order_relaxed) ? 1 : 0,
+                                   static_cast<size_t>(std::count_if(g_vote_buffers.begin(), g_vote_buffers.end(), [](Id id) { return id != 0; })),
+                                   g_vote_overflow ? 1 : 0,
                                    g_camera_narrow.load(std::memory_order_relaxed)
                                        ? "a narrow frame keeps only the learned camera buffer's uploads; wide frames (the search's wider look every 60th frame, a lost, withheld or newly placed camera) keep every candidate"
                                        : "switched off ([diagnostics] dx11_camera_narrow=0): every frame keeps every candidate");
             ++said;
-            g_narrow_frames = g_wide_frames = 0;
+            g_narrow_frames = g_wide_frames = g_narrow_relative_frames = 0;
         }
     }
     g_sel_color.store(s.color, std::memory_order_relaxed);
@@ -7427,6 +7460,7 @@ void SetGpuFrameSplit(bool enabled) { g_split.on.store(enabled, std::memory_orde
 void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_order_relaxed); }
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
+void SetCameraNarrowRelative(bool enabled) { g_camera_narrow_relative.store(enabled, std::memory_order_relaxed); }
 
 void SetQuickDrawRecords(bool enabled)
 {
