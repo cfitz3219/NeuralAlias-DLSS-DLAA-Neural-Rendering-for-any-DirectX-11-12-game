@@ -674,6 +674,10 @@ struct Handover {
     uint32_t sharpness_slider = 0, jitter_r2 = 0, restart_ramp = 0;
     bool fg_wants = false, nr_wants = false;
     bool effects_on = false;             // DLAA switched on and not paused
+    // Chosen on the game's thread before the recording (step 2): the replay buffer this frame's positions were
+    // packed for (-1 none), and the slot's texture that holds the frame's final picture for the copy back.
+    int replay_cur = -1;
+    SharedTexture* deliver = nullptr;
 };
 bool Record(Session& s, Handover& h);
 
@@ -1010,8 +1014,54 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // reusing its private descriptors, flow history and effect ownership.
     nr::native::Reset(owned->list.Get());
     if (owned->after) nr::native::Reset(owned->after.Get());
+    // Tier 1 from the game's own draws replayed with stream output (native11/draw_replay.hpp): the buffer this frame's
+    // positions go to is chosen, and the game's context packs them, here on the game's thread before the recording.
+    // The choice needs only the fences and the replay switch. Matrix jitter would sit inside the clip positions:
+    // replay is used with viewport jitter only.
+    int replay_cur = -1;
+    if (replay_setting && SUCCEEDED(s.replay_handoff_hr.load(std::memory_order_relaxed)) &&
+        !sealed.draws.empty() && sealed.verts <= native11::draw_replay::kCapacity &&
+        !(frame.raster.applied && !frame.raster.viewport)) {
+        auto& slot = *owned;
+        if (!s.replay_tried) {
+            s.replay_tried = true;
+            if (s.replay.Init(s.device.Get())) s.replay.SetLearnSink(&ReplayLearnSink);
+            na::eventlog::Emit("draw_replay11_pass", "ready=%d", s.replay.Ready() ? 1 : 0);
+        }
+        for (int i = 0; s.replay.Ready() && i < 3 && replay_cur < 0; ++i) {
+            auto& b = s.replay_buffers[i];
+            if (i == s.replay_prev) continue; // the history this frame reads
+            if (!s.fences.Retired(b.native_done, b.effects_done)) continue;
+            if (!b.buffer) {
+                const HRESULT hr = MakeReplayBuffer(s.device.Get(), b.buffer);
+                if (FAILED(hr)) { ReplayHandoffFailed(s, hr, "allocate_DX12_history_buffer"); break; }
+                ReplayVram(s, "draw replay is on: the frames' replayed positions");
+            }
+            replay_cur = i;
+        }
+        if (replay_cur >= 0 && !slot.positions_view) {
+            const ImageDesc pd{native11::draw_replay::kPackWidth, native11::draw_replay::kPackRows, DXGI_FORMAT_R8G8B8A8_UNORM, true};
+            const char* operation = nullptr;
+            HRESULT hr = slot.positions.Create(s.native.Get(), s.device.Get(), pd, &operation);
+            if (SUCCEEDED(hr)) {
+                operation = "create_DX11_pack_UAV";
+                hr = s.native->CreateUnorderedAccessView(slot.positions.Native(), nullptr, &slot.positions_view);
+            }
+            if (FAILED(hr)) {
+                slot.positions.Reset(); // This slot has retired and its new allocation has never been submitted.
+                replay_cur = -1;
+                ReplayHandoffFailed(s, hr, operation);
+            } else {
+                ReplayVram(s, "draw replay is on: this slot's packed positions");
+            }
+        }
+        // The game's context packs the positions now (in its order: after the frame's last replayed
+        // draw, before the native signal); the recording copies them out after its wait.
+        if (replay_cur >= 0 && !native11::draw_replay::Pack(ctx, slot.positions_view.Get(), sealed.verts)) replay_cur = -1;
+    }
     // The frame snapshot: from here on the recording reads only these values and its own session state.
     Handover h;
+    h.replay_cur = replay_cur;
     h.frame = frame;
     h.ctx = ctx; h.color = color; h.depth = depth; h.destination = destination;
     h.csub = csub; h.dsub = dsub; h.cw = cw; h.ch = ch;
@@ -1034,6 +1084,14 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         h.effects_on = j2::Enabled() && !j2::Paused();
         h.fg_wants = fg::WantsInputs();
         h.nr_wants = nr::WantsInputs();
+    }
+    {   // The picture copied back into the game's is one texture of the slot, chosen here: the sharpened picture when
+        // sharpening will run (the slot's colour at full size, or its own sharp picture for the world drawn small),
+        // else DLSS's output. The recording makes sure it holds the frame's final picture in every case, also when
+        // sharpening fails.
+        const uint32_t sharpness = settings::SharpenStrength((std::min)(h.sharpness_slider, 100u), tool == Tool::Sharpen);
+        SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
+        h.deliver = sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
     }
     return Record(s, h);
 }
@@ -1459,48 +1517,10 @@ bool Record(Session& s, Handover& h)
     // the DX12 host does: exact per-object motion where a replayed draw is the visible surface. The
     // camera or the measured motion keeps every other pixel (the arbiter's tiers behind it).
     // Matrix jitter would sit inside the clip positions: replay is used with viewport jitter only.
-    int replay_cur = -1, replay_prev_used = -1;
+    // (The replay buffer was chosen, and the game's context packed the positions, on the game's thread.)
+    int replay_cur = h.replay_cur, replay_prev_used = -1;
     bool replay_motion_selected = false;
     std::vector<observe::ReplayRecord> replay_draws;
-    if (replay_setting && SUCCEEDED(s.replay_handoff_hr.load(std::memory_order_relaxed)) &&
-        !sealed.draws.empty() && sealed.verts <= native11::draw_replay::kCapacity &&
-        !(frame.raster.applied && !frame.raster.viewport)) {
-        if (!s.replay_tried) {
-            s.replay_tried = true;
-            if (s.replay.Init(s.device.Get())) s.replay.SetLearnSink(&ReplayLearnSink);
-            na::eventlog::Emit("draw_replay11_pass", "ready=%d", s.replay.Ready() ? 1 : 0);
-        }
-        for (int i = 0; s.replay.Ready() && i < 3 && replay_cur < 0; ++i) {
-            auto& b = s.replay_buffers[i];
-            if (i == s.replay_prev) continue; // the history this frame reads
-            if (!s.fences.Retired(b.native_done, b.effects_done)) continue;
-            if (!b.buffer) {
-                const HRESULT hr = MakeReplayBuffer(s.device.Get(), b.buffer);
-                if (FAILED(hr)) { ReplayHandoffFailed(s, hr, "allocate_DX12_history_buffer"); break; }
-                ReplayVram(s, "draw replay is on: the frames' replayed positions");
-            }
-            replay_cur = i;
-        }
-        if (replay_cur >= 0 && !slot.positions_view) {
-            const ImageDesc pd{native11::draw_replay::kPackWidth, native11::draw_replay::kPackRows, DXGI_FORMAT_R8G8B8A8_UNORM, true};
-            const char* operation = nullptr;
-            HRESULT hr = slot.positions.Create(s.native.Get(), s.device.Get(), pd, &operation);
-            if (SUCCEEDED(hr)) {
-                operation = "create_DX11_pack_UAV";
-                hr = s.native->CreateUnorderedAccessView(slot.positions.Native(), nullptr, &slot.positions_view);
-            }
-            if (FAILED(hr)) {
-                slot.positions.Reset(); // This slot has retired and its new allocation has never been submitted.
-                replay_cur = -1;
-                ReplayHandoffFailed(s, hr, operation);
-            } else {
-                ReplayVram(s, "draw replay is on: this slot's packed positions");
-            }
-        }
-        // The game's context packs the positions now (in its order: after the frame's last replayed
-        // draw, before the native signal below); this list copies them out after its wait.
-        if (replay_cur >= 0 && !native11::draw_replay::Pack(ctx, slot.positions_view.Get(), sealed.verts)) replay_cur = -1;
-    }
     if (replay_cur >= 0) {
         auto* buffer = s.replay_buffers[replay_cur].buffer.Get();
         auto* packed = slot.positions.Effects();
@@ -2116,6 +2136,24 @@ bool Record(Session& s, Handover& h)
     } else {
         Barrier(list, slot.output.Effects(), kWrite, kCommon);
         Barrier(list, slot.color.Effects(), kRead, kCommon);
+    }
+    if (evaluated && h.deliver != &slot.output && result == slot.output.Native()) {
+        // Sharpening was expected and did not run: the picture copied back is DLSS's output, as before, so it is
+        // copied into the texture the copy back reads.
+        Barrier(list, slot.output.Effects(), kCommon, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(list, h.deliver->Effects(), kCommon, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(h.deliver->Effects(), slot.output.Effects());
+        Barrier(list, slot.output.Effects(), D3D12_RESOURCE_STATE_COPY_SOURCE, kCommon);
+        Barrier(list, h.deliver->Effects(), D3D12_RESOURCE_STATE_COPY_DEST, kCommon);
+        result = h.deliver->Native();
+        static std::atomic<uint64_t> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+            na::eventlog::Emit("native11_deliver", "frame=%llu sharpening did not run: DLSS's output is copied into the picture the copy back reads",
+                               static_cast<unsigned long long>(frame.frame));
+    }
+    if (evaluated && result != h.deliver->Native()) {
+        // Never expected: the copy back would read another texture than the one chosen before the recording.
+        na::eventlog::Emit("native11_deliver", "frame=%llu MISMATCH: the final picture is not the chosen texture", static_cast<unsigned long long>(frame.frame));
     }
     Barrier(list, shared_depth, kRead, kCommon);
     Barrier(list, slot.motion.Get(), kRead, kWrite);
