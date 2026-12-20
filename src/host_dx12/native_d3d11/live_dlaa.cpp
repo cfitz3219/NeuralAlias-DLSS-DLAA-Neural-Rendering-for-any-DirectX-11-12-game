@@ -670,7 +670,11 @@ uint64_t LongestCallMs() { return g_longest_call_ms.load(std::memory_order_relax
 bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
 {
     static const bool present_start = (native11::SetPresentStart(&AskAtPresent), true);
+    // A resize releases the scene's inputs and the presenter's pictures before on12's own join: the recording on the
+    // worker finishes first (it never waits on the game's thread, so this wait always ends).
+    static const bool resize_start = (native11::SetResizeStart(&FinishHandover), true);
     (void)present_start;
+    (void)resize_start;
     LARGE_INTEGER t0, t1, hz;
     QueryPerformanceCounter(&t0);
     const bool result = EvaluateFrameTimed(context, frame);

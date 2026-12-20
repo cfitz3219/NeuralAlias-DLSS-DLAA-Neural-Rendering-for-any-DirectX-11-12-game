@@ -354,6 +354,9 @@ void SetEvaluationPaused(bool paused);
 // Called on the presenting thread at the start of every present the provider sees, outside its lock and before
 // the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
 void SetPresentStart(void (*fn)());
+// Called at the start of every resize the provider sees (BeforeResize and its own ResizeBuffers hook), outside its
+// lock and before anything size-dependent is released: a consumer still using the frame's work finishes it here.
+void SetResizeStart(void (*fn)());
 // A frame handed over as delivered whose work was refused later (on the consumer's own thread), told before the
 // frame's present: the frame counts as not delivered, as if the hand-over had answered false (the screen reader's
 // delivery count, already taken, is left).
