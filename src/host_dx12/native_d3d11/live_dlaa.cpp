@@ -92,6 +92,10 @@ struct Slot {
     // Draw replay: this frame's replayed positions, packed by the game's context (native11/draw_replay.hpp Pack).
     SharedTexture positions;
     ComPtr<ID3D11UnorderedAccessView> positions_view;
+    // Hand-over step 4: a refused frame whose copy back was queued first gets the game's own picture into the
+    // texture the copy back reads, with this list (made at the first such refusal).
+    ComPtr<ID3D12CommandAllocator> refusal_allocator;
+    ComPtr<ID3D12GraphicsCommandList> refusal;
 };
 struct Session {
     ComPtr<ID3D11Device> native;
@@ -161,6 +165,12 @@ struct Session {
     ComPtr<ID3D12Resource> gpu_readback;
     uint64_t gpu_hz = 0;
     bool gpu_recorded[kSlots]{};
+    // Hand-over step 4: whether the last frame whose copy back was queued before its recording was refused (the
+    // next frame then takes the plain route), and the level and picture format of the last frame (a change of either
+    // also takes the plain route for one frame).
+    bool enqueued_refused = false;
+    uint32_t enqueue_level = ~0u;
+    DXGI_FORMAT enqueue_format = DXGI_FORMAT_UNKNOWN;
 };
 // Retain submitted work through DLL/process teardown. The game owns its
 // immediate context and can still have queued copies when shutdown starts.
@@ -228,7 +238,7 @@ void fold_rate(Session& s, na::fold::Mode m, uint64_t frame)
 // what the next frame is asked for, so two builds can be compared frame by frame. Off unless the environment
 // variable NA_HANDOVER_TRACE names a file; floats are written exactly (hex).
 struct Trace {
-    bool filled = false, measured = false, reset = false, evaluated = false, flow_pair = false, replay = false;
+    bool filled = false, enqueued = false, measured = false, reset = false, evaluated = false, flow_pair = false, replay = false;
     uint32_t restart_why = 0, render_w = 0, render_h = 0, out_w = 0, out_h = 0, preset = 0, fold_shown = 0, fold_next = 0,
              since_restart = 0, sharpened = 0, slot = 0, fold_rate = 0, amount = 0;
     float jitter_x = 0, jitter_y = 0, next_x = 0, next_y = 0;
@@ -252,10 +262,10 @@ void TraceWrite(uint64_t frame, bool ok, const char* why)
     g_trace = Trace{};
     if (!f) return;
     if (!t.filled) { std::fprintf(f, "frame=%llu ok=%d why=\"%s\"\n", (unsigned long long)frame, ok ? 1 : 0, why ? why : ""); return; }
-    std::fprintf(f, "frame=%llu ok=%d why=\"%s\" slot=%u measured=%d reset=%d restart=%u evaluated=%d jitter=%a,%a size=%ux%u->%ux%u preset=%u "
+    std::fprintf(f, "frame=%llu ok=%d why=\"%s\" slot=%u enq=%d measured=%d reset=%d restart=%u evaluated=%d jitter=%a,%a size=%ux%u->%ux%u preset=%u "
                  "view=%llx fold_shown=%u fold_next=%u fold_rate=%u since_restart=%u flow_pair=%d replay=%d sharpened=%u last_frame=%llu "
                  "next{frame=%llu amount=%u x=%a y=%a}\n",
-                 (unsigned long long)frame, ok ? 1 : 0, why ? why : "", t.slot, t.measured, t.reset, t.restart_why, t.evaluated, t.jitter_x, t.jitter_y,
+                 (unsigned long long)frame, ok ? 1 : 0, why ? why : "", t.slot, t.enqueued, t.measured, t.reset, t.restart_why, t.evaluated, t.jitter_x, t.jitter_y,
                  t.render_w, t.render_h, t.out_w, t.out_h, t.preset, (unsigned long long)t.view, t.fold_shown, t.fold_next, t.fold_rate,
                  t.since_restart, t.flow_pair, t.replay, t.sharpened, (unsigned long long)t.last_frame, (unsigned long long)t.next_frame,
                  t.amount, t.next_x, t.next_y);
@@ -716,8 +726,60 @@ struct Handover {
     // The provider's counts for this frame as they stand at the hand-over (step 3: the asks read these).
     uint32_t overlay_moved = 0, unjittered = 0;
     uint64_t left[na::referee::kLeftClasses]{};
+    // Step 4: the D3D11 side queued before the recording (copy-in, its signal, the wait for the reserved effects value,
+    // the copy back and the retire signal). The recording waits for native_in on its queue and must signal
+    // effects_reserved on every path (FinishEnqueued).
+    bool enqueued = false, waited = false, signalled = false, retire_failed = false;
+    uint64_t native_in = 0, native_retire = 0, effects_reserved = 0;
 };
 bool Record(Session& s, Handover& h);
+std::atomic<uint64_t> enqueued_frames{0}, enqueued_refusals{0}, refusal_copies{0}, refusal_copy_failures{0};
+// A refused frame (step 4): the game's own picture (the slot's copy of it) into the texture the queued copy back reads.
+bool RefusalCopy(Session& s, Slot& slot, SharedTexture& deliver)
+{
+    if (!slot.refusal) {
+        if (FAILED(s.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.refusal_allocator))) ||
+            FAILED(s.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.refusal_allocator.Get(), nullptr,
+                                               IID_PPV_ARGS(&slot.refusal)))) {
+            slot.refusal.Reset();
+            slot.refusal_allocator.Reset();
+            return false;
+        }
+    } else if (FAILED(slot.refusal_allocator->Reset()) || FAILED(slot.refusal->Reset(slot.refusal_allocator.Get(), nullptr))) {
+        return false; // this slot's last refusal copy retired with the slot
+    }
+    auto* list = slot.refusal.Get();
+    Barrier(list, slot.color.Effects(), kCommon, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(list, deliver.Effects(), kCommon, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(deliver.Effects(), slot.color.Effects());
+    Barrier(list, slot.color.Effects(), D3D12_RESOURCE_STATE_COPY_SOURCE, kCommon);
+    Barrier(list, deliver.Effects(), D3D12_RESOURCE_STATE_COPY_DEST, kCommon);
+    if (FAILED(list->Close())) return false;
+    ID3D12CommandList* lists[] = {list};
+    s.queue->ExecuteCommandLists(1, lists);
+    return true;
+}
+// Ends a frame whose copy back was queued first: the queue waits for the copy-in if the recording did not get that
+// far, a refused frame gets the game's own picture into `deliver`, and the reserved value is signalled.
+HRESULT FinishEnqueued(Session& s, Handover& h, bool shown)
+{
+    if (h.signalled) return S_OK;
+    h.signalled = true;
+    auto& slot = *s.slots[h.index];
+    if (!h.waited && SUCCEEDED(s.fences.WaitEffects(h.native_in))) h.waited = true;
+    if (!shown && h.deliver != &slot.color) {
+        // (At full size with sharpening the copy back reads the slot's colour, which still holds the game's picture.)
+        const bool copied = h.waited && RefusalCopy(s, slot, *h.deliver);
+        (copied ? refusal_copies : refusal_copy_failures).fetch_add(1, std::memory_order_relaxed);
+        if (!copied) {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1, std::memory_order_relaxed) < 4)
+                na::eventlog::Emit("native11_deliver", "frame=%llu refused, and the game's own picture could not be put back for the queued copy",
+                                   static_cast<unsigned long long>(h.frame.frame));
+        }
+    }
+    return s.fences.SignalReserved(h.effects_reserved);
+}
 // The next frame's sample, asked with the values the hand-over read (step 3: answered at the present).
 void RunAsk(Session& s, const JitterAsk& a)
 {
@@ -1083,6 +1145,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     split::Lap(split::SlotWait);
     auto& owned = s.slots[index];
+    bool slot_fresh = false;
     if (!owned || owned->color.Description().width != ci.width || owned->color.Description().height != ci.height ||
         owned->output.Description().width != out_w || owned->output.Description().height != out_h ||
         owned->color.Description().format != ci.format || owned->depth_format != df) {
@@ -1092,6 +1155,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                                               slot->motion.Get(), slot->output.Effects()))
             return FailSession(s, "The DLAA companion could not open the shared scene images.");
         owned = std::move(slot);
+        slot_fresh = true;
     }
     if (!physical && level && level <= 3) {
         // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
@@ -1217,7 +1281,58 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     h.overlay_moved = native11::OverlayMeshesMoved();
     h.unjittered = native11::UnjitteredSceneMeshes();
     native11::LeftByClass(h.left);
-    return Record(s, h);
+    {   // Step 4: on the frames that can take it, the D3D11 side of the frame is queued before the recording: the copy-in
+        // and its signal, a wait for an effects value reserved now, the copy back from `deliver` and the retire signal.
+        // The recording then only has to signal that value, on every path; a refused frame first gets the game's own
+        // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
+        auto& slot = *owned;
+        ID3D11Texture2D* const see_below = native11::SeeThroughBelow(frame.frame);
+        const auto& sc = slot.color.Description();
+        const auto& sb = slot.below.Description();
+        const bool below_ready = slot.below.Effects() && slot.see.mask && slot.see.Fits(slot.color.Effects()) &&
+                                 sb.width == sc.width && sb.height == sc.height && sb.format == sc.format;
+        const char* plain = physical ? "world drawn small" : s.companion ? "companion" : replay_cur >= 0 ? "replay" :
+            h.fg_wants ? "frame generation" : h.nr_wants ? "neural rendering" : capture::j2::Armed() ? "capture" :
+            slot_fresh ? "new slot" : s.enqueued_refused ? "last refused" :
+            (s.enqueue_level != h.fold_mode || s.enqueue_format != ci.format) ? "level or format changed" :
+            (see_below && !below_ready) ? "see-through copy not ready" : !h.deliver ? "no picture chosen" : nullptr;
+        s.enqueue_level = h.fold_mode;
+        s.enqueue_format = ci.format;
+        if (!plain) {
+            const D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
+            ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
+            if (see_below) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, see_below, 0, &box);
+            CopyDepth(s, slot, ctx, depth.Get(), dsub);
+            split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
+            if (FAILED(s.fences.SignalNative(&h.native_in))) return FailSession(s, "Native scene submission failed.");
+            h.effects_reserved = s.fences.ReserveEffects();
+            if (!h.effects_reserved || FAILED(s.fences.WaitNative(h.effects_reserved))) {
+                if (h.effects_reserved) s.fences.SignalReserved(h.effects_reserved);
+                return FailSession(s, "Native result dependency failed.");
+            }
+            ctx->CopySubresourceRegion(destination, csub, c.active_x, c.active_y, 0, h.deliver->Native(), 0, nullptr);
+            h.retire_failed = FAILED(s.fences.SignalNative(&h.native_retire, false));
+            split::Lap(split::CopyBack);
+            h.enqueued = true;
+            enqueued_frames.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const bool ok = Record(s, h);
+    if (!h.enqueued) {
+        if (ok) s.enqueued_refused = false; // a frame delivered on the plain route opens the queued one again
+        return ok;
+    }
+    // The reserved value is signalled whatever the recording did (FinishEnqueued has run unless it returned early),
+    // and the slot is in use until the queued copy back has retired.
+    const HRESULT signalled = FinishEnqueued(s, h, ok);
+    auto& slot = *s.slots[h.index];
+    slot.native_done = h.retire_failed ? h.native_in : h.native_retire;
+    slot.effects_done = h.effects_reserved;
+    s.enqueued_refused = !ok;
+    if (!ok) enqueued_refusals.fetch_add(1, std::memory_order_relaxed);
+    if (h.retire_failed) return FailSession(s, "Native result submission failed.");
+    if (FAILED(signalled) && ok) return FailSession(s, "DX12 effects submission failed.");
+    return ok;
 }
 
 // The recording of our own D3D12 work for one handed-over frame (and, until the next steps move them, the
@@ -2296,14 +2411,24 @@ bool Record(Session& s, Handover& h)
     split::Lap(split::CloseList);
     // The D3D11 runtime retains submitted native copy resources itself.
     // Do not keep a game backbuffer reference across ResizeBuffers.
-    D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
-    ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
-    if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
-    CopyDepth(s, slot, ctx, depth.Get(), dsub);
-    split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
-    if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
-        capture::j2::Discard(capture_token, false);
-        return FailSession(s, "Native scene submission failed.");
+    if (h.enqueued) {
+        // Step 4: the copy-in and its signal were queued at the hand-over.
+        slot.native_done = h.native_in;
+        if (FAILED(s.fences.WaitEffects(h.native_in))) {
+            capture::j2::Discard(capture_token, false);
+            return FailSession(s, "Native scene submission failed.");
+        }
+        h.waited = true;
+    } else {
+        D3D11_BOX box{c.active_x, c.active_y, 0, c.active_x + ci.width, c.active_y + ci.height, 1};
+        ctx->CopySubresourceRegion(slot.color.Native(), 0, 0, 0, 0, color.Get(), csub, &box);
+        if (below11 && slot.below.Native()) ctx->CopySubresourceRegion(slot.below.Native(), 0, 0, 0, 0, below11, 0, &box);
+        CopyDepth(s, slot, ctx, depth.Get(), dsub);
+        split::Lap(split::CopyIn); // SignalNative laps its own signal and flush
+        if (FAILED(s.fences.SignalNative(&slot.native_done)) || FAILED(s.fences.WaitEffects(slot.native_done))) {
+            capture::j2::Discard(capture_token, false);
+            return FailSession(s, "Native scene submission failed.");
+        }
     }
     // The game's picture is in the shared colour from here on this queue: the encode for NVIDIA's flow, then
     // the wait for its vectors when this frame reads them, before any of this frame's own lists.
@@ -2387,7 +2512,7 @@ bool Record(Session& s, Handover& h)
         g_pending_any.store(true, std::memory_order_release);
     };
     s.since_restart = reset_history ? 0u : s.since_restart + 1u;
-    g_trace.filled = true; g_trace.slot = index; g_trace.measured = measured; g_trace.reset = eval.reset;
+    g_trace.filled = true; g_trace.slot = index; g_trace.enqueued = h.enqueued; g_trace.measured = measured; g_trace.reset = eval.reset;
     g_trace.restart_why = static_cast<uint32_t>(restart_why); g_trace.evaluated = evaluated;
     g_trace.jitter_x = eval.jitter_x; g_trace.jitter_y = eval.jitter_y;
     g_trace.render_w = eval.render_w; g_trace.render_h = eval.render_h; g_trace.out_w = eval.out_w; g_trace.out_h = eval.out_h;
@@ -2407,7 +2532,14 @@ bool Record(Session& s, Handover& h)
             evaluation_capture_pending.store(true, std::memory_order_release);
     }
     split::Lap(split::Rest);
-    if (FAILED(s.fences.SignalEffects(&slot.effects_done))) return FailSession(s, "DX12 effects submission failed.");
+    if (h.enqueued) {
+        // Step 4: the copy back is queued already and waits for this value; a frame DLSS refused first gets the
+        // game's own picture into the texture it reads.
+        if (FAILED(FinishEnqueued(s, h, evaluated))) return FailSession(s, "DX12 effects submission failed.");
+        slot.effects_done = h.effects_reserved;
+    } else if (FAILED(s.fences.SignalEffects(&slot.effects_done))) {
+        return FailSession(s, "DX12 effects submission failed.");
+    }
     split::Lap(split::QueueFences);
     j2::flow::Committed(nvidia_flow.ticket, s.fences.EffectsFence(), slot.effects_done);
     // The replay buffers this frame wrote or read are free again once this frame's DX12 work is done.
@@ -2438,12 +2570,14 @@ bool Record(Session& s, Handover& h)
         return Skip(why);
     }
     split::Lap(split::Rest);
-    if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
-    ctx->CopySubresourceRegion(destination, physical ? 0 : csub, physical ? 0 : c.active_x, physical ? 0 : c.active_y, 0, result, 0, nullptr);
-    // This signal retires the slot. The game's subsequent submission can
-    // flush it naturally because no effects queue waits on the value.
-    if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");
-    split::Lap(split::CopyBack);
+    if (!h.enqueued) {
+        if (FAILED(s.fences.WaitNative(slot.effects_done))) return FailSession(s, "Native result dependency failed.");
+        ctx->CopySubresourceRegion(destination, physical ? 0 : csub, physical ? 0 : c.active_x, physical ? 0 : c.active_y, 0, result, 0, nullptr);
+        // This signal retires the slot. The game's subsequent submission can
+        // flush it naturally because no effects queue waits on the value.
+        if (FAILED(s.fences.SignalNative(&slot.native_done, false))) return FailSession(s, "Native result submission failed.");
+        split::Lap(split::CopyBack);
+    }
     if (s.last_world_level != frame.world_level || (frame.world_level && frame.frame % 300 == 0))
         na::eventlog::Emit("native11_world_delivery", "frame=%llu level=%u render=%ux%u output=%ux%u redirected_draws=%u scene_draws=%u proof=%llu",
             (unsigned long long)frame.frame, frame.world_level, ci.width, ci.height, out_w, out_h,
