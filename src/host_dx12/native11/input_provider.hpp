@@ -242,6 +242,12 @@ struct PresentReceipt {
 void SetComparisonRecording(bool enabled);
 bool ObservePresent(void* swapchain, PresentReceipt* receipt = nullptr, uint64_t generation = 0);
 void ObservePresentResult(void* swapchain, uint64_t ordinal, bool accepted);
+// Processor stopwatch for a DX11 game presented through our D3D12 proxy chain: the overlay calls these around the
+// real present call, so native11_cpu_frame_split sees the game's frames on that route too. Log only.
+// [diagnostics] dx11_proxy_present_clock (on).
+void PresentClockBegin();
+void PresentClockEnd();
+void SetProxyPresentClock(bool enabled);
 void BeforeResize(void* swapchain);
 void AfterResize(void* swapchain, long result);
 class OwnWorkScope {

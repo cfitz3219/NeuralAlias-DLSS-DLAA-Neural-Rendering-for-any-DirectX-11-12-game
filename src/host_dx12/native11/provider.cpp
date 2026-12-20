@@ -822,14 +822,21 @@ std::atomic<uint64_t> g_cal_tsc0{0}, g_cal_qpc0{0};
 // the time it spends blocked inside the real Present. The draw split (driver / ours / camera) is the existing one,
 // timed on one frame in eight.
 std::atomic<uint64_t> g_cpu_present_tsc{0}, g_cpu_frame_tsc{0}, g_cpu_frames{0}, g_cpu_last_present{0};
+// The same clock for a DX11 game presented through our D3D12 proxy chain: that Present never reaches Present_d, so
+// the overlay starts and stops it around the real present call ([diagnostics] dx11_proxy_present_clock, on).
+// t_present_clock is set while the overlay times this thread's Present, so a nested Present_d never counts it twice.
+thread_local uint64_t t_present_clock = 0;
+std::atomic<bool> g_proxy_present_clock{true};
+std::atomic<uint64_t> g_proxy_clock_frames{0};
+void CountPresentStart(uint64_t t0)
+{
+    const uint64_t last = g_cpu_last_present.exchange(t0, std::memory_order_relaxed);
+    if (last && t0 > last) { g_cpu_frame_tsc.fetch_add(t0 - last, std::memory_order_relaxed); g_cpu_frames.fetch_add(1, std::memory_order_relaxed); }
+}
 struct PresentTimer {
-    uint64_t t0 = __rdtsc();
-    PresentTimer()
-    {
-        const uint64_t last = g_cpu_last_present.exchange(t0, std::memory_order_relaxed);
-        if (last && t0 > last) { g_cpu_frame_tsc.fetch_add(t0 - last, std::memory_order_relaxed); g_cpu_frames.fetch_add(1, std::memory_order_relaxed); }
-    }
-    ~PresentTimer() { g_cpu_present_tsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
+    uint64_t t0 = t_present_clock ? 0 : __rdtsc();
+    PresentTimer() { if (t0) CountPresentStart(t0); }
+    ~PresentTimer() { if (t0) g_cpu_present_tsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed); }
 };
 struct TscScope {
     uint64_t t0;
@@ -1892,13 +1899,15 @@ void CpuSplitLine()
         const double rest = frame_ms - present_ms - driver_ms - ours_ms - camera_ms;
         na::eventlog::Emit("native11_cpu_frame_split",
             "block_rate=%u scene=%ux%u frames=%llu frame_ms=%.3f fps=%.1f in_present_ms=%.3f draw_calls_driver_ms=%.3f our_draw_hooks_ms=%.3f "
-            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f timed_frames=%llu "
+            "our_camera_ms=%.3f game_and_other_calls_ms=%.3f timed_frames=%llu present_clock=%s proxy_frames=%llu "
             "why=\"the game's Present thread per frame, averaged over the last 10 s: frame_ms and in_present_ms (blocked inside the real Present) "
             "from every frame; draw_calls_driver_ms (inside the game's draw calls), our_draw_hooks_ms and our_camera_ms from one frame in eight; "
             "game_and_other_calls_ms is the rest: the game's own work plus every non-draw D3D11 call (state, Map, copies) and our hooks on them\"",
             g_coarse.load(std::memory_order_relaxed), g_sel_depth_w.load(std::memory_order_relaxed), g_sel_depth_h.load(std::memory_order_relaxed),
             static_cast<unsigned long long>(frames - k.frames), frame_ms, frame_ms > 0 ? 1000.0 / frame_ms : 0.0, present_ms, driver_ms, ours_ms,
-            camera_ms, rest, static_cast<unsigned long long>(timed - k.timed));
+            camera_ms, rest, static_cast<unsigned long long>(timed - k.timed),
+            g_proxy_clock_frames.load(std::memory_order_relaxed) ? "dx11_proxy_overlay" : "present_hook",
+            static_cast<unsigned long long>(g_proxy_clock_frames.load(std::memory_order_relaxed)));
     }
     k = {now, present, frame, frames, driver, ours, camera, timed};
 }
@@ -7115,6 +7124,21 @@ void RejectScreenProof(uint64_t proof)
         na::eventlog::Emit("native11_screen", "candidate=replaced_after_delivery proof=%llu",
                            static_cast<unsigned long long>(proof));
 }
+void PresentClockBegin()
+{
+    if (!g_proxy_present_clock.load(std::memory_order_relaxed) || t_present_clock) return;
+    const uint64_t t0 = __rdtsc();
+    CountPresentStart(t0);
+    g_proxy_clock_frames.fetch_add(1, std::memory_order_relaxed);
+    t_present_clock = t0;
+}
+void PresentClockEnd()
+{
+    if (!t_present_clock) return;
+    g_cpu_present_tsc.fetch_add(__rdtsc() - t_present_clock, std::memory_order_relaxed);
+    t_present_clock = 0;
+}
+void SetProxyPresentClock(bool enabled) { g_proxy_present_clock.store(enabled, std::memory_order_relaxed); }
 bool ObservePresent(void* swapchain, PresentReceipt* receipt, uint64_t generation)
 {
     return OnPresent(static_cast<IDXGISwapChain*>(swapchain), receipt, generation);

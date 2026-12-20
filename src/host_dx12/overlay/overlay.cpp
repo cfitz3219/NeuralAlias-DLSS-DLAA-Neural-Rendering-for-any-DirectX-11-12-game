@@ -4905,8 +4905,10 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         Native11Present frame(sc, flags, served);
         const uint64_t tp = qpc_us();
         HRESULT hr;
+        na::native11::PresentClockBegin(); // processor stopwatch (native11_cpu_frame_split) on the proxy route
         if (served) { hr = presenter_present(sc, sync, flags, nullptr, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
         else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present(sc, ours.sync, ours.flags); } // our own V-Sync
+        na::native11::PresentClockEnd();
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr);
         return hr;
@@ -4965,8 +4967,10 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
         Native11Present frame(sc, flags, served);
         const uint64_t tp = qpc_us();
         HRESULT hr;
+        na::native11::PresentClockBegin(); // processor stopwatch on the proxy route
         if (served) { hr = presenter_present(sc, sync, flags, pp, na::on12::GraphicsApi::Dx11, frame.Picture(sc)); na::on12::AfterPresenterFrame(sc); }
         else { const na::present::ScreenSyncScope ours(sc, sync, flags); hr = g_orig_present1(sc, ours.sync, ours.flags, pp); } // our own V-Sync
+        na::native11::PresentClockEnd();
         na::on12::AfterPresent(sc, flags, qpc_us() - tp);
         if (!served) frame.Complete(sc, flags, hr, pp);
         return hr;
