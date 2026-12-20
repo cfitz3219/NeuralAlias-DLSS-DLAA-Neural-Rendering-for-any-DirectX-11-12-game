@@ -468,17 +468,17 @@ void Poll(bool menu_open, Frame& out)
         if (GetClipCursor(&clip) && (clip.right - clip.left) < 8 && (clip.bottom - clip.top) < 8) ClipCursor(nullptr);
         {
             bool connected = false;
-            const na::pad::State p = na::pad::Read(&connected); // every controller at once
+            const na::pad::State pads = na::pad::Read(&connected); // every controller at once
             if (connected) {
                 const SHORT dead = 7849 * 2; // a clear push, not a resting stick (XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE * 2)
-                if ((p.buttons & na::pad::kUp) || p.ly > dead) out.pad |= kPadUp;
-                if ((p.buttons & na::pad::kDown) || p.ly < -dead) out.pad |= kPadDown;
-                if ((p.buttons & na::pad::kLeft) || p.lx < -dead) out.pad |= kPadLeft;
-                if ((p.buttons & na::pad::kRight) || p.lx > dead) out.pad |= kPadRight;
-                if (p.buttons & na::pad::kConfirm) out.pad |= kPadAccept;
-                if (p.buttons & na::pad::kCancel) out.pad |= kPadBack;
-                if (p.buttons & na::pad::kShoulderL) out.pad |= kPadPrevious;
-                if (p.buttons & na::pad::kShoulderR) out.pad |= kPadNext;
+                if ((pads.buttons & na::pad::kUp) || pads.ly > dead) out.pad |= kPadUp;
+                if ((pads.buttons & na::pad::kDown) || pads.ly < -dead) out.pad |= kPadDown;
+                if ((pads.buttons & na::pad::kLeft) || pads.lx < -dead) out.pad |= kPadLeft;
+                if ((pads.buttons & na::pad::kRight) || pads.lx > dead) out.pad |= kPadRight;
+                if (pads.buttons & na::pad::kConfirm) out.pad |= kPadAccept;
+                if (pads.buttons & na::pad::kCancel) out.pad |= kPadBack;
+                if (pads.buttons & na::pad::kShoulderL) out.pad |= kPadPrevious;
+                if (pads.buttons & na::pad::kShoulderR) out.pad |= kPadNext;
             }
         }
     } else {
