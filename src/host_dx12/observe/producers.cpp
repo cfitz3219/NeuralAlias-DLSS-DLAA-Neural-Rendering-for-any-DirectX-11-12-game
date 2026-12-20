@@ -1,5 +1,6 @@
 // C8a: H1 observation producers. See producers.hpp.
 #include "host_dx12/native_present/fullscreen_gate.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "core/dxbc_centroid.hpp"
 #include "core/screen_depth_reader.hpp"
 #include "core/replay_budget.hpp"
@@ -6362,6 +6363,7 @@ HRESULT make_replay_root(ID3D12Device* dev, UINT node, ID3D12RootSignature* game
 
 void so_worker()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     for (;;) {
         std::pair<std::shared_ptr<SoEntry>, ID3D12RootSignature*> job;
         {
@@ -7590,6 +7592,7 @@ bool ensure_worker_locked()
     static WorkerQuiesce quiesce;      // constructed before the thread can exist
     (void)quiesce;
     auto body = [] {
+        na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
         std::unique_lock<std::mutex> lock(g_samples_m);
         for (;;) {
             if (g_samples_quit.load(std::memory_order_acquire)) return;
@@ -9741,6 +9744,7 @@ size_t fill_pass(int level, int af, uint32_t v)
 }
 void variant_worker()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); // compiles yield to the game's threads
     for (;;) {
         uint32_t v = 0;

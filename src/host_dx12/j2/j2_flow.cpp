@@ -1,4 +1,5 @@
 #include "host_dx12/j2/j2_flow.hpp"
+#include "host_dx12/background/efficiency.hpp"
 
 #include "core/fold_shading.hpp"
 #include "core/motion_arbiter_gpu.hpp"
@@ -803,6 +804,7 @@ bool build_set(Set& s, uint32_t cw, uint32_t ch, DXGI_FORMAT f, Fold fold, char*
 
 void watchdog_loop()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     for (;;) {
         const uint32_t ms = g.watchdog_ms.load();
         Sleep((std::max)(10u, ms / 10));

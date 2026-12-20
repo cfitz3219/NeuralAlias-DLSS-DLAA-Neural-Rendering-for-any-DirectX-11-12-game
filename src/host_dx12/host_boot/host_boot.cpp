@@ -1,5 +1,6 @@
 #include "host_dx12/capture/j2_capture.hpp"
 #include "host_dx12/background/work.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/j2/hud_unblend.hpp"
 #include "host_dx12/diag/dred.hpp"
@@ -706,6 +707,8 @@ bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag
     wsprintfW(g_ini, L"%s\\%s", dir, ini_name);
     if (GetFileAttributesW(g_ini) == INVALID_FILE_ATTRIBUTES) return false;
     if (GetPrivateProfileIntW(L"host", L"enabled", 0, g_ini) != 1) return false;
+    // Before any of our threads starts: they ask for the efficiency cores (background/efficiency.hpp) unless this is off.
+    na::background::SetEfficiencyCores(GetPrivateProfileIntW(L"diagnostics", L"background_efficiency_cores", 1, g_ini) != 0);
     wchar_t expected_exe[MAX_PATH]{};
     if (GetPrivateProfileStringW(L"host", L"executable", L"", expected_exe, MAX_PATH, g_ini)) {
         wchar_t process_path[MAX_PATH]{};

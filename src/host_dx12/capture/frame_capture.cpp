@@ -1,4 +1,5 @@
 #include "host_dx12/capture/frame_capture.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 
 #include <windows.h>
@@ -225,6 +226,7 @@ bool write_frame(const Frame& f)
 
 void writer_main()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     while (!g.stop.load()) {
         WaitForSingleObject(g.wake, 200);
         std::vector<std::unique_ptr<Frame>> batch;

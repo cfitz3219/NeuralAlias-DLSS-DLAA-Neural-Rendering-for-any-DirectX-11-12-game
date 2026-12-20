@@ -1,6 +1,7 @@
 // Draw replay on the native DX11 route: see draw_replay.hpp. Mirrors observe/producers.cpp "Draw
 // replay" (DX12) step by step; where D3D11 differs it says so.
 #include "core/replay_depth.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/native11/draw_replay.hpp"
 #include "host_dx12/native11/input_provider.hpp"
 
@@ -95,6 +96,7 @@ bool g_buffers_tried = false;
 
 void Worker()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     for (;;) {
         std::shared_ptr<Entry> e;
         ComPtr<ID3D11Device> dev;

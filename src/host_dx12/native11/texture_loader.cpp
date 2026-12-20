@@ -1,5 +1,6 @@
 // Native DX11 route: material cache loader (see texture_loader.hpp).
 #include "host_dx12/native11/texture_loader.hpp"
+#include "host_dx12/background/efficiency.hpp"
 
 #include "host_dx12/diag/event_log.hpp"
 #include "host_dx12/native11/input_provider.hpp"
@@ -365,6 +366,7 @@ void Load(Job& job)
 
 void Worker()
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     Loader& l = Ldr();
     for (;;) {
         Job job;

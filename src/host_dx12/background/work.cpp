@@ -1,4 +1,5 @@
 #include "work.hpp"
+#include "efficiency.hpp"
 #include "host_dx12/observe/producers.hpp"
 #include <windows.h>
 #include <taskflow/taskflow.hpp>
@@ -15,7 +16,7 @@ thread_local bool on_worker=false;
 struct Counters {std::atomic<uint64_t> accepted{0},completed{0},failed{0},rejected{0};std::atomic<uint32_t> active{0},workers{0},peak{0};};
 struct Workers final:tf::WorkerInterface {
     Counters& counters;explicit Workers(Counters& c):counters(c){}
-    void scheduler_prologue(tf::Worker&)override{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);on_worker=true;++counters.workers;}
+    void scheduler_prologue(tf::Worker&)override{SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);PreferEfficiencyCores();on_worker=true;++counters.workers;}
     void scheduler_epilogue(tf::Worker&,std::exception_ptr)override{--counters.workers;on_worker=false;}
 };
 struct State {

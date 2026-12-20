@@ -1,4 +1,5 @@
 #include "host_dx12/host_boot/process_log.hpp"
+#include "host_dx12/background/efficiency.hpp"
 #include "host_dx12/sl_boundary/sl_boundary.hpp"
 
 #include <windows.h>
@@ -1220,6 +1221,7 @@ void write_log()
 
 DWORD WINAPI log_thread(LPVOID)
 {
+    na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
     Sleep(30000);
     write_log();
     Sleep(90000);
