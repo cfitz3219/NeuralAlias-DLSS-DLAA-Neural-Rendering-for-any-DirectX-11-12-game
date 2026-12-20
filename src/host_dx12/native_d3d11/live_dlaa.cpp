@@ -97,6 +97,10 @@ struct Slot {
     // texture the copy back reads, with this list (made at the first such refusal).
     ComPtr<ID3D12CommandAllocator> refusal_allocator;
     ComPtr<ID3D12GraphicsCommandList> refusal;
+    // Smaller-window upscaling: this frame's depth for DLSS at Present, copied on our queue (the shared depth is
+    // written again by D3D11 once the slot retires, which can be before the Present's work has read it).
+    // NON_PIXEL_SHADER_RESOURCE at rest.
+    ComPtr<ID3D12Resource> deferred_depth;
 };
 struct Session {
     ComPtr<ID3D11Device> native;
@@ -222,6 +226,27 @@ enum GpuStage : uint32_t { kGpuStart, kGpuMotion, kGpuFold, kGpuDlss, kGpuEnd, k
 std::atomic<float> gpu_last[4]{}, gpu_avg[4]{};
 std::atomic<uint64_t> gpu_samples{0};
 std::atomic<uint64_t> folded_flow_frames{0}, folded_nvidia_frames{0}, sampled_frames{0}; // frames measured on the folded picture; frames whose motion was sampled
+
+// ---- Smaller-window upscaling (DLSS at Present on this route) ----------------------------------------------------
+// The level whose DLSS runs at Present (0: DLAA inside the frame), set by the presenter's route each Present.
+std::atomic<uint32_t> g_present_level{0};
+// One frame's inputs for DLSS at Present: staged by the recording (one recorder at a time: the worker or the game's
+// thread), published once its list is submitted, taken once by the Present that shows the frame.
+struct PresentInputs {
+    bool valid = false;
+    uint64_t frame = 0;
+    uint32_t level = 0, w = 0, h = 0, preset = 0;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Resource> depth, motion; // depth NON_PIXEL_SHADER_RESOURCE, motion UNORDERED_ACCESS at rest
+    float jitter_x = 0.f, jitter_y = 0.f, mv_scale_x = 1.f, mv_scale_y = 1.f;
+    bool reset = false, depth_inverted = false, mv_jittered = false;
+};
+PresentInputs g_present_staged;
+std::mutex g_present_m;
+PresentInputs g_present_in;
+// The scene colour's size of the last handed-over frame, and the game Present it belongs to.
+std::atomic<uint64_t> g_presents{0}, g_scene_present{0};
+std::atomic<uint32_t> g_scene_w{0}, g_scene_h{0};
 
 // Turns a level's shading rate on or off for the frames after `frame` (the provider applies it from
 // its next frame start).
@@ -624,6 +649,7 @@ struct JitterAsk {
     na::fold::Mode fold_next = na::fold::Mode::Off;
     neural_alias::JitterDiagnostic debug_jitter{0};
     float scale_x = 1.f, scale_y = 1.f;  // the output's size over the picture's
+    uint32_t deferred_level = 0;         // smaller window: DLSS at Present for this level (its jitter sequence)
     // The provider's counts for the frame, as they stood when it was handed over (later draws add to them).
     uint32_t overlay_moved = 0, unjittered = 0;
     uint64_t left[na::referee::kLeftClasses]{};
@@ -657,6 +683,7 @@ void NoteTrace(uint64_t frame, bool result)
 }
 void AskAtPresent()
 {
+    g_presents.fetch_add(1, std::memory_order_relaxed); // the smaller window's scene freshness counts game Presents
     WaitWorker(0);
     if (!g_pending_any.load(std::memory_order_acquire) || g_first_setup.load(std::memory_order_acquire) == 1) return;
     std::lock_guard<std::mutex> lk(mutex);
@@ -675,6 +702,10 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
     static const bool resize_start = (native11::SetResizeStart(&FinishHandover), true);
     (void)present_start;
     (void)resize_start;
+    // The scene's size for the smaller window's changeover (it follows the game's scene, as on DX12).
+    g_scene_w.store(frame.color.active_w, std::memory_order_relaxed);
+    g_scene_h.store(frame.color.active_h, std::memory_order_relaxed);
+    g_scene_present.store(g_presents.load(std::memory_order_relaxed) + 1, std::memory_order_release);
     LARGE_INTEGER t0, t1, hz;
     QueryPerformanceCounter(&t0);
     const bool result = EvaluateFrameTimed(context, frame);
@@ -718,6 +749,7 @@ struct Handover {
     UINT out_w = 0, out_h = 0, index = 0;
     uint32_t level = 0;                  // [j2] fold_mode as the hand-over read it (before a Balanced hold)
     bool physical = false;
+    uint32_t deferred = 0;               // smaller window: DLSS runs at Present for this level (0: inside the frame)
     // The camera and history decisions taken on the game's thread.
     int camera_setting = 0;
     camera::CameraFrame cam{};
@@ -816,11 +848,13 @@ void RunAsk(Session& s, const JitterAsk& a)
     // Positions per cycle by the level on screen (core/fold_shading.hpp JitterCycle: 16 / 20 / 24 / 32), the
     // same for both sequences and for both upscaling methods: the world drawn small has the count of its
     // level (it had DLAA's), the Fold the count of its blocks.
+    // The smaller window (DLSS at Present) has the count of its level, as the world drawn small has.
     const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
-                                      : na::fold::JitterCycle(a.physical ? frame.world_level : 0u);
+                                      : na::fold::JitterCycle(a.physical ? frame.world_level : a.deferred_level);
     if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
         na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, r2 ? "R2" : "Halton",
-                           spaced ? "upscaled-shading" : a.physical ? "upscaled" : "dlaa", spaced ? uint32_t(level) : a.physical ? frame.world_level : 0u);
+                           spaced ? "upscaled-shading" : a.physical ? "upscaled" : a.deferred_level ? "small-window" : "dlaa",
+                           spaced ? uint32_t(level) : a.physical ? frame.world_level : a.deferred_level);
     const auto sample = native11::DlaaJitterSample(phase, r2, positions, a.fsr);
     // The matched depth and material raster can use the full sequence.
     // VARIANT: referee/sample-locked-dropout
@@ -1415,6 +1449,10 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     h.csub = csub; h.dsub = dsub; h.cw = cw; h.ch = ch;
     h.cf = cf; h.df = df; h.hdr = hdr; h.ci = ci;
     h.out_w = out_w; h.out_h = out_h; h.index = index; h.level = level; h.physical = physical;
+    // Smaller window: the presenter shows this picture drawn small and DLSS runs on it at Present. Never with the
+    // world drawn small, the Fold or the 64-bit helper (those make their own picture here).
+    h.deferred = !physical && !s.companion && level == 0 && out_w == ci.width && out_h == ci.height
+                 ? g_present_level.load(std::memory_order_acquire) : 0u;
     h.camera_setting = camera_setting; h.cam = cam; h.same_camera_source = same_camera_source;
     h.camera_cut_unconfirmed = camera_cut_unconfirmed; h.checking_camera_cut = checking_camera_cut; h.measured = measured;
     h.tool = tool; h.preset = preset; h.base_quality = base_quality; h.jitter_requested = jitter_requested; h.debug_jitter = debug_jitter;
@@ -1439,7 +1477,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // sharpening fails.
         const uint32_t sharpness = settings::SharpenStrength((std::min)(h.sharpness_slider, 100u), tool == Tool::Sharpen);
         SharedTexture* const sharp_target = physical ? &owned->sharp : &owned->color;
-        h.deliver = sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
+        // Smaller window: the frame keeps the game's own picture (the slot's colour holds it; nothing writes it).
+        h.deliver = h.deferred ? &owned->color : sharpness && sharp_target->Effects() ? sharp_target : &owned->output;
     }
     h.overlay_moved = native11::OverlayMeshesMoved();
     h.unjittered = native11::UnjitteredSceneMeshes();
@@ -1498,6 +1537,55 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     return ok;
 }
 
+// Smaller window: instead of DLSS inside the frame, this frame's depth is copied where only our queue writes it and
+// the inputs DLSS needs at Present are staged (published once the list is submitted). `eval` holds the frame's
+// motion, jitter and history decision as DLSS inside the frame would have had them.
+bool StageDeferred(Session& s, Slot& slot, ID3D12GraphicsCommandList* list, const dlss::EvalDesc& eval, uint64_t frame,
+                   uint32_t level, uint32_t preset)
+{
+    ID3D12Resource* const depth = eval.depth;
+    if (!depth || depth != slot.depth.Effects() || !eval.motion) return false;
+    const D3D12_RESOURCE_DESC dd = depth->GetDesc();
+    if (slot.deferred_depth) {
+        const D3D12_RESOURCE_DESC have = slot.deferred_depth->GetDesc();
+        if (have.Width != dd.Width || have.Height != dd.Height || have.Format != dd.Format) slot.deferred_depth.Reset();
+    }
+    if (!slot.deferred_depth) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC d = dd;
+        d.Alignment = 0;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&slot.deferred_depth)))) {
+            slot.deferred_depth.Reset();
+            return false;
+        }
+        slot.deferred_depth->SetName(L"NeuralAlias smaller-window depth (DX11)");
+    }
+    Barrier(list, depth, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(list, slot.deferred_depth.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(slot.deferred_depth.Get(), depth);
+    Barrier(list, depth, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead);
+    Barrier(list, slot.deferred_depth.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+    PresentInputs& p = g_present_staged;
+    p = {};
+    p.valid = true;
+    p.frame = frame;
+    p.level = level;
+    p.w = eval.render_w; p.h = eval.render_h;
+    p.preset = preset;
+    p.queue = s.queue;
+    p.depth = slot.deferred_depth;
+    p.motion = eval.motion;
+    p.jitter_x = eval.jitter_x; p.jitter_y = eval.jitter_y;
+    p.mv_scale_x = eval.mv_scale_x; p.mv_scale_y = eval.mv_scale_y;
+    p.reset = eval.reset;
+    p.depth_inverted = eval.depth_inverted;
+    p.mv_jittered = eval.mv_jittered;
+    return true;
+}
+
 // The recording of our own D3D12 work for one handed-over frame (and, until the next steps move them, the
 // D3D11 copies and the delivery). It reads the frame snapshot `h` and the session.
 bool Record(Session& s, Handover& h)
@@ -1543,6 +1631,7 @@ bool Record(Session& s, Handover& h)
     if (FAILED(slot.allocator->Reset()) || FAILED(list->Reset(slot.allocator.Get(), nullptr)))
         return FailSession(s, "Could not reset the native effects list.");
     auto* shared_depth = slot.depth.Effects();
+    g_present_staged = {}; // smaller window: only this frame's inputs, once submitted, reach the Present
     // Per-stage GPU time: this slot's last readings are complete (both fences retired it), read them now.
     if (!s.gpu_queries && !s.companion) {
         D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kSlots * kGpuMarks, 0};
@@ -2317,6 +2406,10 @@ bool Record(Session& s, Handover& h)
         Barrier(list, slot.motion.Get(), kCommon, kRead);
         Barrier(list, slot.output.Effects(), kCommon, kWrite);
         evaluated = true;
+    } else if (h.deferred) {
+        // Smaller window: DLSS runs once, at Present, on the finished picture (PresentUpscale). This frame keeps the
+        // game's own picture; what DLSS needs from it is kept for that Present.
+        evaluated = StageDeferred(s, slot, list, eval, frame.frame, h.deferred, preset);
     } else {
         const double t_show = now_ms();
         {   // VARIANT: dlss/levels-warmed-at-start: the levels' features as they will be asked for, made and released
@@ -2363,7 +2456,10 @@ bool Record(Session& s, Handover& h)
                            static_cast<unsigned long long>(frame.frame), fold_cpu_prepare, s.fold_prepare_wait_ms, fold_cpu_show,
                            static_cast<unsigned long long>(dlss::GetStats().features_created));
     gpu_mark(kGpuDlss);
-    if (evaluated && h.fg_wants) {
+    // Smaller window: no DLSS output exists in this frame, so nothing below reads one (Frame Generation, Neural
+    // Rendering and the Referee's captures see the picture DLSS makes at Present, or nothing).
+    const bool in_frame_output = evaluated && !h.deferred;
+    if (in_frame_output && h.fg_wants) {
         // Live Frame Generation: this frame's depth and motion (render size, value * mv_scale = render
         // pixels), recorded on this list, published when it is submitted (fg::Execute below). No game
         // camera is given (the proven camera-free configuration); the motion is prepared by the module.
@@ -2390,7 +2486,7 @@ bool Record(Session& s, Handover& h)
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
     }
-    if (evaluated && h.nr_wants) {
+    if (in_frame_output && h.nr_wants) {
         // Neural Rendering, as on the DX12 route (API parity): this frame's depth and motion, copied on this
         // list of our own D3D12 device and published when it is submitted (the hooked ExecuteCommandLists).
         nr::EvalInputs ni{};
@@ -2409,8 +2505,8 @@ bool Record(Session& s, Handover& h)
         nr::OnEvaluate(list, ni);
     }
     uint32_t capture_token = 0;
-    const bool capture_armed = evaluated && capture::j2::Armed();
-    if (evaluated && !capture_armed && capture::j2::RefereeWanted()) {
+    const bool capture_armed = in_frame_output && capture::j2::Armed();
+    if (in_frame_output && !capture_armed && capture::j2::RefereeWanted()) {
         capture::j2::Planes planes;
         planes.color = eval.color;
         planes.motion = eval.motion;
@@ -2447,7 +2543,7 @@ bool Record(Session& s, Handover& h)
     // A measured scene cut that DLSS has not been reset for yet: the temporal output still holds the
     // old scene, so those frames show the picture DLSS was given instead. Decided on the GPU, in
     // execution order, with no wait (compute_flow.hpp RecordCutShow). Nothing happens on other frames.
-    if (!physical && measured && evaluated && flow.pair)
+    if (!physical && measured && in_frame_output && flow.pair)
         j2::compute_flow::RecordCutShow(list, flow, full_color, slot.output.Effects());
     if (capture_armed) {
         // A saved capture also takes the scene's source textures, once per capture folder.
@@ -2515,11 +2611,12 @@ bool Record(Session& s, Handover& h)
         }
         capture_token = capture::j2::RecordEvaluation(list, planes, id);
     }
-    auto* result = slot.output.Native();
+    // Smaller window: the copy back returns the game's own picture (the slot's colour); sharpening follows DLSS at Present.
+    auto* result = h.deferred ? slot.color.Native() : slot.output.Native();
     uint32_t sharpened = 0;
     const uint32_t slider = (std::min)(h.sharpness_slider, 100u);
     const bool reduced = tool == Tool::Sharpen;
-    const uint32_t sharpness = settings::SharpenStrength(slider, reduced);
+    const uint32_t sharpness = h.deferred ? 0u : settings::SharpenStrength(slider, reduced);
     // Sharpening runs on every level, as on the DX12 route (the tester 2026-11-29: the slider did nothing on Quality,
     // Balanced and Performance when the world was drawn small; such frames were left out here).
     auto& sharp_target = physical ? slot.sharp : slot.color;
@@ -2649,6 +2746,11 @@ bool Record(Session& s, Handover& h)
         s.queue->ExecuteCommandLists(1, lists);
     }
     split::Lap(split::Execute);
+    if (g_present_staged.valid) { // smaller window: submitted, so the Present's work on this queue comes after it
+        std::lock_guard<std::mutex> lk(g_present_m);
+        g_present_in = std::move(g_present_staged);
+        g_present_staged = {};
+    }
     j2::compute_flow::Committed(flow);
     j2::compute_flow::Committed(flow_prime);
     // The picture is acquired: really submitted, whatever happens to this frame's DLSS step.
@@ -2670,6 +2772,7 @@ bool Record(Session& s, Handover& h)
         a.frame = frame; a.r2 = h.jitter_r2 != 0; a.physical = physical; a.fsr = fsr;
         a.fold_mode = h.fold_mode; a.restart_ramp = h.restart_ramp; a.since_restart = s.since_restart; a.fold_next = s.fold_next;
         a.debug_jitter = debug_jitter; a.scale_x = float(out_w) / ci.width; a.scale_y = float(out_h) / ci.height;
+        a.deferred_level = h.deferred;
         a.overlay_moved = h.overlay_moved; a.unjittered = h.unjittered;
         std::copy(std::begin(h.left), std::end(h.left), a.left);
         g_pending_any.store(true, std::memory_order_release);
@@ -2875,6 +2978,164 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
     complete(copy->image.Effects());
     copy->fences.SignalEffects(&copy->effects_done);
 }
+// ---- Smaller-window upscaling: DLSS at Present on a DX11 proxy chain -------------------------------------------------
+void SetPresentDeferred(uint32_t level)
+{
+    const uint32_t was = g_present_level.exchange(level, std::memory_order_acq_rel);
+    if (was != level)
+        na::eventlog::Emit("small_window11", "dlss=%s level=%u", level ? "at_present" : "in_frame", level);
+}
+
+bool SceneSize(uint32_t* w, uint32_t* h)
+{
+    const uint64_t at = g_scene_present.load(std::memory_order_acquire);
+    if (!at || g_presents.load(std::memory_order_relaxed) > at + 1) return false;
+    const uint32_t sw = g_scene_w.load(std::memory_order_relaxed), sh = g_scene_h.load(std::memory_order_relaxed);
+    if (!sw || !sh) return false;
+    if (w) *w = sw;
+    if (h) *h = sh;
+    return true;
+}
+
+namespace {
+// The Present's own recording: a ring of four lists' worth of allocators, one list, one fence. A ring slot is
+// reused only once the GPU has finished it (never waited for: a busy slot refuses the frame, which is stretched).
+constexpr uint32_t kPresentRing = 4;
+struct PresentPass {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandAllocator> alloc[kPresentRing];
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    uint64_t value[kPresentRing]{};
+    uint64_t next = 1;
+    uint32_t slot = 0;
+    // The inputs a slot's work reads, kept alive until that work has completed.
+    ComPtr<ID3D12Resource> keep_depth[kPresentRing], keep_motion[kPresentRing];
+    // History: DLSS continues only from the previous frame at the same sizes.
+    uint64_t last_frame = 0;
+    uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+};
+std::mutex g_pass_m;
+PresentPass g_pass;
+std::atomic<uint64_t> g_present_ok{0}, g_present_refused{0};
+std::atomic<const char*> g_present_why{"no frame yet"};
+constexpr uint64_t kPresentView = kNativeView + 0x200; // its own DLSS history, apart from the frame's DLAA
+
+bool present_pass_ready(ID3D12Device* device)
+{
+    if (g_pass.device.Get() == device && g_pass.list) return true;
+    g_pass = {};
+    for (auto& a : g_pass.alloc)
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)))) return false;
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_pass.alloc[0].Get(), nullptr, IID_PPV_ARGS(&g_pass.list))) ||
+        FAILED(g_pass.list->Close()) || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_pass.fence)))) {
+        g_pass = {};
+        return false;
+    }
+    g_pass.list->SetName(L"NeuralAlias smaller-window DLSS at Present (DX11)");
+    g_pass.device = device;
+    return true;
+}
+} // namespace
+
+bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
+                    ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void*)
+{
+    const auto refuse = [](const char* why) {
+        g_present_refused.fetch_add(1, std::memory_order_relaxed);
+        if (g_present_why.exchange(why, std::memory_order_relaxed) != why)
+            na::eventlog::Emit("small_window11", "stretched why=\"%s\"", why);
+        return false;
+    };
+    if (!queue || !frame || !out || !rw || !rh || !ow || !oh) return refuse("no picture");
+    PresentInputs d;
+    {
+        std::lock_guard<std::mutex> lk(g_present_m);
+        d = std::move(g_present_in);
+        g_present_in = {}; // used (or refused) once
+    }
+    if (!d.valid) return refuse("this frame's scene was not handed over (no depth and motion for it)");
+    if (d.w != rw || d.h != rh) return refuse("the frame's scene is not the size of the picture drawn");
+    if (d.queue.Get() != queue) return refuse("DLAA's queue is not the queue this picture is shown from");
+    if (dlss::UsingFsr316()) return refuse("FSR 3.1 is chosen; at Present it needs the game's camera, which is not given here");
+    if (!j2::Enabled() || j2::Paused()) return refuse("DLAA is paused");
+    ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return refuse("no device");
+    std::lock_guard<std::mutex> lk(g_pass_m);
+    if (!present_pass_ready(device.Get())) return refuse("its command list could not be made");
+    const uint32_t si = g_pass.slot;
+    if (g_pass.value[si] && g_pass.fence->GetCompletedValue() < g_pass.value[si]) return refuse("the GPU is four frames behind");
+    auto* l = g_pass.list.Get();
+    if (FAILED(g_pass.alloc[si]->Reset()) || FAILED(l->Reset(g_pass.alloc[si].Get(), nullptr))) return refuse("its list could not be reset");
+    constexpr auto PRESENT = D3D12_RESOURCE_STATE_PRESENT;
+    Barrier(l, frame, PRESENT, kRead);
+    Barrier(l, out, kRead, kWrite);
+    Barrier(l, d.motion.Get(), kWrite, kRead);
+    dlss::EvalDesc e{};
+    e.color = frame;
+    e.depth = d.depth.Get();
+    e.motion = d.motion.Get();
+    e.output = out;
+    e.render_w = e.max_render_w = rw;
+    e.render_h = e.max_render_h = rh;
+    e.out_w = ow;
+    e.out_h = oh;
+    e.quality = dlss::QualityForScale(rw, rh, ow, oh);
+    e.preset = j2::PresetFor(d.preset, e.quality);
+    e.view_id = kPresentView;
+    e.ordered_feature_group = kNativeView;
+    e.jitter_x = d.jitter_x;
+    e.jitter_y = d.jitter_y;
+    e.mv_scale_x = d.mv_scale_x;
+    e.mv_scale_y = d.mv_scale_y;
+    e.mv_jittered = d.mv_jittered;
+    e.depth_inverted = d.depth_inverted;
+    e.hdr = hdr;
+    e.auto_exposure = true;
+    e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
+              g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
+    bool history_reset = e.reset;
+    const bool ok = dlss::Evaluate(l, e, &history_reset);
+    Barrier(l, d.motion.Get(), kRead, kWrite);
+    Barrier(l, frame, kRead, PRESENT);
+    Barrier(l, out, kWrite, PRESENT);
+    if (FAILED(l->Close())) return refuse("its list could not close");
+    if (!ok) { // never submitted: `out` keeps what it had, the presenter stretches this picture
+        char why[160];
+        std::snprintf(why, sizeof why, "DLSS refused the frame: %s", dlss::GetStats().reason[0] ? dlss::GetStats().reason : "no reason given");
+        static char said[160];
+        strncpy_s(said, why, _TRUNCATE);
+        return refuse(said);
+    }
+    g_pass.keep_depth[si] = d.depth;
+    g_pass.keep_motion[si] = d.motion;
+    ID3D12CommandList* lists[] = {l};
+    dlss::BeforeExecute(queue, 1, lists);
+    {
+        const observe::HostWorkScope own;
+        queue->ExecuteCommandLists(1, lists);
+    }
+    dlss::OnExecuted(queue, 1, lists);
+    g_pass.value[si] = g_pass.next++;
+    queue->Signal(g_pass.fence.Get(), g_pass.value[si]);
+    g_pass.slot = (si + 1) % kPresentRing;
+    g_pass.last_frame = d.frame;
+    g_pass.rw = rw; g_pass.rh = rh; g_pass.ow = ow; g_pass.oh = oh;
+    g_present_ok.fetch_add(1, std::memory_order_relaxed);
+    g_present_why.store("", std::memory_order_relaxed);
+    return true;
+}
+
+void PresentStatus(char* out, size_t capacity)
+{
+    if (!out || !capacity) return;
+    const char* why = g_present_why.load(std::memory_order_relaxed);
+    std::snprintf(out, capacity, "small window (DX11): DLSS at Present %llu, stretched %llu%s%s",
+                  static_cast<unsigned long long>(g_present_ok.load(std::memory_order_relaxed)),
+                  static_cast<unsigned long long>(g_present_refused.load(std::memory_order_relaxed)),
+                  why && *why ? "; last: " : "", why ? why : "");
+}
+
 void ReportEffectsDeviceRemoval()
 {
     ComPtr<ID3D12Device> device;

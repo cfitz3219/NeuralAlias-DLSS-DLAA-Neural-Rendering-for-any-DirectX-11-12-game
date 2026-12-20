@@ -154,6 +154,14 @@ void ForgetSwapChain(IDXGISwapChain* chain);
 // in the status line and the game keeps its own chain. The setting is read at start; a chain is a
 // proxy or not from its creation on.
 bool NativeProxyOn(); // [present] dx11_proxy=1 was read at start
+// Smaller-window upscaling: the size of the game's own back buffer on a proxy chain whose real buffers are
+// `real_w` x `real_h` (the presenter's render size while the game is told a smaller screen). false: the real size.
+// Asked whenever the game's back buffer is (re)built. Called under the bridge's lock: must not call back into it.
+using GameBufferSizeFn = bool (*)(IDXGISwapChain* chain, unsigned real_w, unsigned real_h, unsigned* w, unsigned* h);
+void SetGameBufferSize(GameBufferSizeFn fn);
+// The size of the back buffer the game itself draws into for a chain we serve (the smaller window's told size; else the
+// chain's own). False for a chain that is not ours. Our own GetDesc calls see the real chain, never this.
+bool GameBufferExtent(IDXGISwapChain* chain, unsigned* w, unsigned* h);
 // Our D3D12 direct queue on the device's adapter (one per adapter; the proxy chains present from it and
 // the native menu draws on it). AddRef'ed, or null.
 ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device);

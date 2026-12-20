@@ -65,6 +65,10 @@ uint64_t PresentsSinceLastEvaluate();
 // on = the route serves Quality/Performance; dx12 = the game's API (its Referee memory row). When the route
 // was asked for but cannot start (`unavailable`), every level is carried by the Fold and the log says so.
 void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable = nullptr);
+// The upscaler at Present for render-small (present::UpscaleFn): DLSS with the frame's own depth, motion and jitter,
+// from the DX11 route on a DX11 proxy chain and from the DX12 route otherwise.
+bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
+                      ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
 
 struct Stats {
     uint64_t frames_rendered;

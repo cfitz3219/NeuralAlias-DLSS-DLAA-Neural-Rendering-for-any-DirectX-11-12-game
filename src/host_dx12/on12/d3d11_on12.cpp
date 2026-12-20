@@ -1465,10 +1465,19 @@ bool init_translated(TChain& c, IDXGISwapChain* sc, IUnknown* device)
     return true;
 }
 
+std::atomic<GameBufferSizeFn> g_game_size{nullptr};
 void read_size(TChain& c)
 {
     DXGI_SWAP_CHAIN_DESC d{};
     if (SUCCEEDED(c.sc->GetDesc(&d))) { c.width = d.BufferDesc.Width; c.height = d.BufferDesc.Height; } // our module: real values
+    // Smaller window: the game is told a smaller screen and the presenter's buffers are that size; the game's
+    // own back buffer follows them (the real chain keeps the window's size).
+    unsigned w = 0, h = 0;
+    if (const GameBufferSizeFn fn = g_game_size.load(std::memory_order_acquire);
+        fn && c.native && fn(c.sc, c.width, c.height, &w, &h) && w && h && w <= c.width && h <= c.height) {
+        c.width = w;
+        c.height = h;
+    }
 }
 
 // ---- Native proxy -----------------------------------------------------------
@@ -1592,6 +1601,7 @@ bool init_native(TChain& c, IDXGISwapChain* sc, IUnknown* device)
     }
     c.native = true;
     c.sc = sc;
+    native11::SetGameScreenSource(&GameBufferExtent); // the scene search measures against the game's own buffer
     return true;
 }
 
@@ -2061,6 +2071,7 @@ void ForgetSwapChain(IDXGISwapChain* chain)
 }
 
 bool NativeProxyOn() { return g_native_proxy.load(std::memory_order_acquire); }
+void SetGameBufferSize(GameBufferSizeFn fn) { g_game_size.store(fn, std::memory_order_release); }
 
 void AfterPresenterFrame(IDXGISwapChain* chain)
 {
@@ -2072,6 +2083,17 @@ void AfterPresenterFrame(IDXGISwapChain* chain)
     if (SUCCEEDED(c->fences->SignalEffects(&v)) && SUCCEEDED(c->fences->WaitNative(v))) c->effects_done = v;
 }
 ID3D12CommandQueue* NativePresentQueue(ID3D11Device* device) { return device ? native_present_queue(device) : nullptr; }
+
+bool GameBufferExtent(IDXGISwapChain* chain, unsigned* w, unsigned* h)
+{
+    if (!g_tchain_count.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::recursive_mutex> lk(g_tm);
+    const TChain* c = tfind(chain);
+    if (!c || !c->width || !c->height) return false;
+    if (w) *w = c->width;
+    if (h) *h = c->height;
+    return true;
+}
 
 bool NativeProxy(IDXGISwapChain* chain)
 {

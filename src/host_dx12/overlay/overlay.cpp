@@ -352,6 +352,9 @@ void small_attach(HWND w, IDXGISwapChain* sc, bool fullscreen_asked = false)
     DXGI_SWAP_CHAIN_DESC real{};
     { na::native_present::NativeScope native; if (FAILED(sc->GetDesc(&real))) return; }
     na::native_present::Size out{real.BufferDesc.Width, real.BufferDesc.Height};
+    // Our own hidden 64x64 check chains are never the game's screen, with the presenter's small buffers too: attaching one
+    // told the game a 64x64 screen and the presenter served that (DX11 smaller-window stand-in, Dec 20).
+    if (out.w < 256 || out.h < 256) return;
     if (!na::j2::RenderSmall()) { // gate: the chain is the game's smaller one; the window is real
         RECT r{};
         { na::native_present::NativeScope native; if (!GetClientRect(w, &r)) return; }
@@ -4665,6 +4668,35 @@ std::atomic<bool> g_sw_route{false};
 bool g_sw_dx12 = true;
 uint32_t g_sw_fold = UINT32_MAX;          // the Fold level last set from the plan
 na::native_present::ctl::Extent g_sw_buffers{};
+// A DX11 proxy chain: the game's own back buffer is the size it is told (the presenter's render-size buffers),
+// while the real chain keeps the window's size. The same advertisement the presenter's buffers follow.
+bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsigned* w, unsigned* h)
+{
+    if (!na::j2::RenderSmall() || !na::present::Enabled() || !w || !h) return false;
+    const na::native_present::Size adv = na::native_present::AdvertisedSize();
+    if (!adv.w || !adv.h || adv.w > real_w || adv.h > real_h || (adv.w == real_w && adv.h == real_h)) return false;
+    *w = adv.w;
+    *h = adv.h;
+    return true;
+}
+// The game's API is known for certain only once it presents (a game choosing DX11 or DX12 at start): the judge's
+// memory row follows it, and a DX11 game without NeuralAlias's own chain cannot have the small window.
+void sw_follow_api()
+{
+    namespace sw = na::native_present::small_window;
+    const bool dx12 = !na::on12::NativeRoute();
+    static bool checked = false;
+    if (checked && dx12 == g_sw_dx12) return;
+    checked = true;
+    if (dx12 != g_sw_dx12) {
+        g_sw_dx12 = dx12;
+        sw::Reset(na::referee::memory::ChoiceHint(dx12, "present.small_window.fold") == na::referee::Memory::Hint::Preferred);
+    }
+    if (!dx12 && !na::on12::NativeProxyOn()) {
+        sw::Unavailable(GetTickCount64());
+        status_note("small_window route=unavailable api=dx11 why=\"the DX11 picture is not shown through NeuralAlias's own chain ([present] dx11_proxy=0)\"\r\n");
+    }
+}
 void sw_take_verdict()
 {
     namespace sw = na::native_present::small_window;
@@ -4707,6 +4739,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
     namespace sw = na::native_present::small_window;
     namespace ctl = na::native_present::ctl;
     na::settings::Settings& st = na::settings::Get();
+    sw_follow_api();
     const uint32_t level = st.level_window_asked.load(std::memory_order_relaxed);
     const bool fg = na::present::LiveFrameGeneration() && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
@@ -4730,6 +4763,9 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
         snprintf(row, sizeof row, "small_window level=%u fold=%u why=%s%s\r\n", level, fold, sw::WhyName(s.why), s.fg_fold ? " fg_on -> fold" : "");
         status_note(row);
     }
+    // DX11: DLSS runs at Present while the presenter shows the picture drawn small (from the first frame at the
+    // smaller size, also on the way back to full size), and inside the frame otherwise.
+    if (!g_sw_dx12) na::native_d3d11::SetPresentDeferred(na::present::Scaling() ? (level == 2 ? 2u : 1u) : 0u);
     return p.reduce ? (level == 2 ? 3 : 1) : 0;
 }
 void small_follow_mode()
@@ -4758,9 +4794,15 @@ void small_follow_mode()
     }
     // One scene sample per present: J2's selected scene colour for this frame (0x0 = UNKNOWN).
     // Fresh only: written in this frame or the previous one (OnPresent may already have advanced).
-    const auto js = na::j2::GetStats();
-    const bool fresh = js.seen_scene_frame && js.frame_now >= js.seen_scene_frame && js.frame_now - js.seen_scene_frame <= 1;
-    const ctl::Extent scene = fresh ? ctl::Extent{js.seen_scene_w, js.seen_scene_h} : ctl::Extent{};
+    ctl::Extent scene{};
+    if (na::on12::NativeRoute()) { // DX11: the scene colour the DX11 route was handed (this frame or the one before)
+        uint32_t w = 0, h = 0;
+        if (na::native_d3d11::SceneSize(&w, &h)) scene = {w, h};
+    } else {
+        const auto js = na::j2::GetStats();
+        const bool fresh = js.seen_scene_frame && js.frame_now >= js.seen_scene_frame && js.frame_now - js.seen_scene_frame <= 1;
+        if (fresh) scene = {js.seen_scene_w, js.seen_scene_h};
+    }
     if (scene.w && scene.h) g_small_scene_seen = true;
     ctl::Observe(scene);
     // Smaller-window upscaling: the judge picks the size (or the Fold) from the menu's level.
@@ -4787,7 +4829,7 @@ void small_follow_mode()
         case ctl::ActionKind::Commit: {
             if (g_small_token) np::CompleteResize(g_small_token, true, {a.size.w, a.size.h});
             g_small_token = 0;
-            na::present::SetRenderScale(a.scale, &na::j2::PresentUpscale, nullptr);
+            na::present::SetRenderScale(a.scale, &na::overlay::UpscaleAtPresent, nullptr);
             // Texture detail follows the applied mode's total, including the
             // native sampler bias once. DLAA restores the menu's Texture mip bias
             // choice (automatic = total -1).
@@ -5013,7 +5055,9 @@ bool dx11_served(IDXGISwapChain* sc, UINT flags)
                                                (na::nr::Requested(na::settings::Get()) && na::nr::HasRuntime()));
     else if (na::settings::Get().nr_enabled.load(std::memory_order_relaxed))
         na::nr::NoteWaiting("Neural Rendering needs NeuralAlias's own presentation, which is not active for this game's picture.");
-    return live && na::present::Enabled();
+    // Render-small (the smaller window): the presenter owns the full-size picture the small one is upscaled into,
+    // and draws the Home menu on it afterwards.
+    return (live || na::j2::RenderSmall()) && na::present::Enabled();
 }
 
 // NVIDIA Reflex for every DX11 and DX12 game (latency/present_timed.hpp): the real and generated markers
@@ -5443,6 +5487,8 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT count, UI
         // It drains, lets go of that binding and its size-dependent pictures, and binds again at the next
         // Present. Without this its next write of the back buffer removes the device (ACCESS_DENIED).
         if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        // Render-small: the real chain follows the window; the game's own back buffer is rebuilt at the told size.
+        if (na::on12::NativeProxy(sc)) na::present::TranslateResize(sc, &w, &h);
         // DX11 proxy chain: D3D12 chain parameters; the shared back buffer is rebuilt on success.
         if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
             na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
@@ -5492,13 +5538,14 @@ HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc, UINT count, 
         }
         // Same contract as ResizeBuffers above: the presenter lets go before DXGI resizes.
         if (!na::present::BeforeResize(sc)) { na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL); return DXGI_ERROR_INVALID_CALL; }
+        // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
+        const bool proxy = na::on12::NativeProxy(sc);
+        if (proxy) na::present::TranslateResize(sc, &w, &h); // render-small: as ResizeBuffers above
         if (!na::on12::BeforeResize(sc, &count, &fmt, &flags)) {
             na::present::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
             na::native11::AfterResize(sc, DXGI_ERROR_INVALID_CALL);
             return DXGI_ERROR_INVALID_CALL;
         }
-        // A proxy chain's real buffers live on our queue: the game's D3D11 "queues" do not apply.
-        const bool proxy = na::on12::NativeProxy(sc);
         const auto result = g_orig_resize1(sc, count, w, h, fmt, flags, proxy ? nullptr : node_masks, proxy ? nullptr : queues);
         na::on12::AfterResize(sc, result);
         na::present::AfterResize(sc, result);
@@ -6224,6 +6271,7 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
     na::settings::Get().small_window.store(on ? 1u : 0u);
     g_sw_route.store(on);
     if (!on) return;
+    na::on12::SetGameBufferSize(&small_game_buffer); // DX11 proxy chains: the game's back buffer is the told size
     static bool started = false;
     if (!started) {
         started = true;
@@ -6234,6 +6282,13 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
     snprintf(row, sizeof row, "small_window route=on api=%s remembered_fold=%d (Quality 0.667 and Performance 0.5 of the screen, DLSS at Present; Fold on failure)\r\n",
              dx12 ? "dx12" : "dx11", remembered ? 1 : 0);
     status_note(row);
+}
+
+bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
+                      ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user)
+{
+    return na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
+                                   : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
 }
 
 int CurrentPageIndex() { return static_cast<int>(na::menu::CurrentPage()) - 1; }

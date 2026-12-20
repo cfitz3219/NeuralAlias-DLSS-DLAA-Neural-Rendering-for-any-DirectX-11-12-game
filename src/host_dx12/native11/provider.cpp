@@ -6370,6 +6370,22 @@ void STDMETHODCALLTYPE ExecuteCommandList_d(ID3D11DeviceContext* c, ID3D11Comman
 }
 
 // ---------------------------------------------------------------- frame boundary
+// The screen the game draws for: its own back buffer's size. A chain NeuralAlias serves (the DX11 proxy) can give the game a
+// smaller back buffer than the real chain (the smaller window); our own GetDesc sees the real one.
+std::atomic<bool (*)(IDXGISwapChain*, unsigned*, unsigned*)> g_game_screen{nullptr};
+bool ServedScreen(IDXGISwapChain* swap, unsigned* w, unsigned* h)
+{
+    const auto fn = g_game_screen.load(std::memory_order_acquire);
+    return fn && fn(swap, w, h) && *w && *h;
+}
+std::pair<uint32_t, uint32_t> GameScreen(IDXGISwapChain* swap)
+{
+    unsigned w = 0, h = 0;
+    if (ServedScreen(swap, &w, &h)) return {w, h};
+    DXGI_SWAP_CHAIN_DESC sd{};
+    swap->GetDesc(&sd);
+    return {sd.BufferDesc.Width, sd.BufferDesc.Height};
+}
 void ObserveBackbuffer(IDXGISwapChain* swap)
 {
     Inside in;
@@ -6449,6 +6465,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     ID3D11Device* game = g_device_raw.load(std::memory_order_acquire);
     if (!game) return false;
     if (const auto start = g_present_start.load(std::memory_order_acquire)) start(); // before g_mu: it may set the sample
+    unsigned served_w = 0, served_h = 0; // a served chain's game-side size, read before g_mu (on12's chain lock is never taken under it)
+    const bool served = ServedScreen(swap, &served_w, &served_h);
     std::lock_guard<std::mutex> l(g_mu);
     if (generation && generation < g_swap_generation) return false;
     if (swap != g_swap || (generation && generation != g_swap_generation)) {
@@ -6465,10 +6483,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_lit.Clear();
         g_recovery.Clear();
         g_lit_peer.store(0, std::memory_order_relaxed);
-        DXGI_SWAP_CHAIN_DESC sd{};
-        swap->GetDesc(&sd);
-        g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
+        const auto screen = served ? std::pair<uint32_t, uint32_t>{served_w, served_h} : GameScreen(swap);
+        g_model.SetSwapChainSize(screen.first, screen.second);
         ObserveBackbuffer(swap);
+    } else if (served) {
+        // A served chain's game-side size can change without a resize call of the game's reaching us first
+        // (the smaller window's buffers follow the presenter's): the scene search compares against this.
+        g_model.SetSwapChainSize(served_w, served_h);
     }
     SplitPresent(game);
     for (auto& entry : g_ctx) {
@@ -7073,13 +7094,12 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
 }
 void UpdateResizeExtent(IDXGISwapChain* s, long result)
 {
+    const auto screen = GameScreen(s); // before g_mu, as in OnPresent
     std::lock_guard<std::mutex> l(g_mu);
     if (s == g_swap) {
         ObserveBackbuffer(s);
         if (FAILED(result)) return;
-        DXGI_SWAP_CHAIN_DESC sd{};
-        s->GetDesc(&sd);
-        g_model.SetSwapChainSize(sd.BufferDesc.Width, sd.BufferDesc.Height);
+        g_model.SetSwapChainSize(screen.first, screen.second);
     }
 }
 
@@ -7549,6 +7569,7 @@ void SetComparisonRecording(bool enabled)
 
 void SetPresentStart(void (*fn)()) { g_present_start.store(fn, std::memory_order_release); }
 void SetResizeStart(void (*fn)()) { g_resize_start.store(fn, std::memory_order_release); }
+void SetGameScreenSource(bool (*fn)(IDXGISwapChain*, unsigned*, unsigned*)) { g_game_screen.store(fn, std::memory_order_release); }
 void NoteLateRefusal(uint64_t frame)
 {
     std::lock_guard<std::mutex> l(g_mu);

@@ -26,6 +26,7 @@
 #include "core/referee_coverage.hpp"
 
 struct ID3D11Texture2D;
+struct IDXGISwapChain;
 
 namespace na::referee { struct TrialSample; struct PlacementScope; enum class RecoveryTool : uint8_t; }
 
@@ -372,6 +373,9 @@ void SetPresentStart(void (*fn)());
 // Called at the start of every resize the provider sees (BeforeResize and its own ResizeBuffers hook), outside its
 // lock and before anything size-dependent is released: a consumer still using the frame's work finishes it here.
 void SetResizeStart(void (*fn)());
+// The size of the back buffer the game draws into for a chain NeuralAlias serves (on12's native proxy: the smaller
+// window gives the game a smaller one than the real chain). False for any other chain; its own description is used.
+void SetGameScreenSource(bool (*fn)(IDXGISwapChain*, unsigned*, unsigned*));
 // A frame handed over as delivered whose work was refused later (on the consumer's own thread), told before the
 // frame's present: the frame counts as not delivered, as if the hand-over had answered false (the screen reader's
 // delivery count, already taken, is left).

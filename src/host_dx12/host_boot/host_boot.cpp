@@ -613,7 +613,7 @@ DWORD WINAPI InitThread(LPVOID)
         // Native start: the game is first told its real size and runs native
         // DLAA; the controller asks for the mode's size once a scene has been seen, and applies the
         // mode only when the game's scene follows. A game that ignores the request never shows a crop.
-        na::present::SetRenderScale(1.f, &na::j2::PresentUpscale, nullptr);
+        na::present::SetRenderScale(1.f, &na::overlay::UpscaleAtPresent, nullptr); // DX12 or DX11 route, by the game's API
         char small_line[128];
         std::snprintf(small_line, sizeof small_line, "render-small: enabled (mode %d, scale %.3f requested after start; native DLAA until the game follows)", small_mode, small_f);
         boot_log(small_line);
