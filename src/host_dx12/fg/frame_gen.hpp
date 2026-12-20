@@ -81,8 +81,6 @@ bool Available(char* reason, size_t reason_size);
 struct RuntimeFile { char path[260]; char version[32]; bool loaded; };
 RuntimeFile GetRuntimeFile();
 constexpr uint32_t kNeededMajor = 310, kNeededMinor = 9; // driver-store 310.2.1 fails (Backbuffer extent)
-// Keep DLSSG and the separate optical flow engine off the same frame.
-bool UseComputeFlowWithGeneration();
 bool WantsInputs(); // enabled, runtime present, not latched
 // Releasing while the game keeps running (another count or model chosen with Frame Generation on): the
 // depth and motion copies are written by lists the game's side records and submits, so they may not be

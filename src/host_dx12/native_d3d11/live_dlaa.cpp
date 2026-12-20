@@ -1057,18 +1057,17 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // cannot run, the AMD search measures the whole picture the same way. Nothing is measured on the folded
     // picture unless flow/small-picture-at-levels is switched on.
     const bool fsr = dlss::UsingFsr316();
-    const bool compute_for_fg = !fsr && fg::UseComputeFlowWithGeneration();
     const bool levels_nvidia = !small_levels && settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
     // The asked level's own NVIDIA working set is made beside the game while the picture before it is still on
     // screen.
     // DLAA's set stays, so neither switch makes or releases anything on the game's frames.
-    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && small_levels && !fsr && !compute_for_fg && j2::flow::Enabled()) {
+    if (fold_setting != na::fold::Mode::Off && measured && s.fold.Ok() && small_levels && !fsr && j2::flow::Enabled()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         const auto ap = na::fold::Pick(fold_setting);
         j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format,
                        j2::flow::Fold{static_cast<uint8_t>(ab.x), static_cast<uint8_t>(ab.y), static_cast<uint8_t>(ap.x), static_cast<uint8_t>(ap.y)});
     }
-    const bool nvidia_measures = levels_nvidia && measured && !fsr && !compute_for_fg && j2::flow::Enabled() &&
+    const bool nvidia_measures = levels_nvidia && measured && !fsr && j2::flow::Enabled() &&
                                  j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format) &&
                                  j2::flow::Usable(ci.width, ci.height, ci.format);
     if (small_levels && sampled_mode != na::fold::Mode::Off && measured && !nvidia_measures) {
@@ -1179,7 +1178,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             // NVIDIA's engine measures the level's small picture (read from the whole picture's copy: the planes
             // above are made later, on the effects list). Only while the level is drawn in these blocks; until its
             // engine has a pair at this size (the first frames after a change of mode) the AMD search measures.
-            if (!fsr && !compute_for_fg && j2::flow::Enabled() && ff.block_x == fold_blk.x && ff.block_y == fold_blk.y && ff.raster_confirmed) {
+            if (!fsr && j2::flow::Enabled() && ff.block_x == fold_blk.x && ff.block_y == fold_blk.y && ff.raster_confirmed) {
                 const j2::flow::Fold nf{static_cast<uint8_t>(fold_blk.x), static_cast<uint8_t>(fold_blk.y),
                                         static_cast<uint8_t>(fold_pick.x), static_cast<uint8_t>(fold_pick.y)};
                 if (j2::flow::Warm(s.device.Get(), s.queue.Get(), ci.width, ci.height, ci.format, nf)) {
@@ -1215,7 +1214,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         }
         if (!folded_flow && ff.raster_confirmed) {
             const char* nvidia_why = fsr ? "FSR selects AMD optical flow" :
-                compute_for_fg ? "Frame Generation uses compute motion to avoid waiting on a second optical flow engine" :
                 !j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                 j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                 nvidia_flow.ticket.valid ? "NVIDIA's engine is measuring the level's small picture" :

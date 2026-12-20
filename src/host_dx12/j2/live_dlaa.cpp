@@ -5533,8 +5533,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         const auto np = na::fold::Pick(fold_frame_mode());
         nvidia_fold = {static_cast<uint8_t>(nb.x), static_cast<uint8_t>(nb.y), static_cast<uint8_t>(np.x), static_cast<uint8_t>(np.y)};
     }
-    const bool compute_for_fg = !fsr && g_live_fg.load(std::memory_order_relaxed) && na::fg::UseComputeFlowWithGeneration();
-    const bool nvidia_asked = !fsr && !compute_for_fg && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
+    const bool nvidia_asked = !fsr && flow_ticket && !inl && !color_msaa && (!upscaling || measured) && !windowed && na::j2::flow::Enabled() &&
         na::j2::flow::Warm(g.device.Get(), g.queue.Get(), w, h, cf, nvidia_fold); // its set-up runs beside the game, never in this call
     // Variant flow/nvidia-on-block-shaded-levels (settings.hpp flow_nvidia_on_levels), on by default:
     // Where NVIDIA's engine can measure this picture, it measures the levels too: the whole picture, its
@@ -5889,7 +5888,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             if ((measured || frame.raster_confirmed) && !folded_flow) { // report the engine used by the shared fit or the measured field
                 const char* why = frame.engine_grid ? "" :
                     fsr ? "FSR selects AMD optical flow" :
-                    compute_for_fg ? "Frame Generation uses compute motion to avoid waiting on a second optical flow engine" :
                     !na::j2::flow::Enabled() ? "NVIDIA's flow is not switched on for this game" :
                     na::j2::flow::Held() ? "the Referee chose AMD's search for this game (flow_ladder)" :
                     inl ? "the game draws the scene and what follows in one batch, so NVIDIA's separate engine has no gap to run in" :

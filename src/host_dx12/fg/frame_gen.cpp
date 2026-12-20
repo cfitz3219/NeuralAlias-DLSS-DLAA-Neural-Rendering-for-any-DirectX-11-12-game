@@ -654,26 +654,10 @@ void SetRuntime(const Runtime& rt)
 }
 bool HasRuntime() { return dlss::UsingFsr316() ? dlss::Fsr316GenerationAvailable() : g.has_rt.load(std::memory_order_acquire) != 0; }
 
-namespace {
-bool generation_requested()
-{
-    return na::settings::EffectsReady() && HasRuntime() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 &&
-           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire);
-}
-}
-
-bool UseComputeFlowWithGeneration()
-{
-    // A separate hardware-flow pair puts an engine fence wait on the same
-    // queue feeding DLSSG. If it stalls, even the real frames behind it
-    // cannot run. Keep motion on the existing compute path through count
-    // changes too, even while new FG input recordings are briefly held.
-    return generation_requested() && !dlss::UsingFsr316();
-}
-
 bool WantsInputs()
 {
-    return generation_requested() && !g.inputs_held.load(std::memory_order_acquire);
+    return na::settings::EffectsReady() && HasRuntime() && na::settings::Get().fg_enabled.load(std::memory_order_relaxed) != 0 &&
+           !dlss::UpscalerSwitchPending() && !g.latched.load(std::memory_order_acquire) && !g.inputs_held.load(std::memory_order_acquire);
 }
 void HoldInputs(bool hold) { g.inputs_held.store(hold ? 1u : 0u, std::memory_order_release); }
 bool InputsQuiet(uint32_t* unsubmitted)
