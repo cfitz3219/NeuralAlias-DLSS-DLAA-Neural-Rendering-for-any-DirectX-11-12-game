@@ -1,6 +1,6 @@
 # Shared S1/S2 helper; root integration is owned by the team.
 if(NOT TARGET host_native_present)
-  add_library(host_native_present STATIC size_spoof.cpp size_probe.cpp size_controller.cpp input_map.cpp fullscreen_gate.cpp)
+  add_library(host_native_present STATIC size_spoof.cpp size_probe.cpp size_controller.cpp input_map.cpp fullscreen_gate.cpp small_window.cpp)
   target_include_directories(host_native_present PUBLIC "${CMAKE_CURRENT_LIST_DIR}/../..")
   target_compile_features(host_native_present PUBLIC cxx_std_17)
   target_compile_definitions(host_native_present PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
