@@ -638,6 +638,45 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
 }
 
 namespace {
+// The frame snapshot (hand-over design, step 1). The hand-over has two parts: what only the game's thread may do
+// (its checks, the camera and history decisions, the slot, the D3D11 work and the provider's state), and the
+// recording of our own D3D12 work (Record below). Everything the recording needs from the first part is copied
+// here as values when the frame is handed over, so the recording reads nothing the game's thread changes after.
+struct Handover {
+    native11::SceneFrame frame;          // a value copy of the provider's facts for this frame
+    // The game's D3D11 objects: used only on the game's thread.
+    ID3D11DeviceContext* ctx = nullptr;
+    ComPtr<ID3D11Texture2D> color, depth;
+    ID3D11Resource* destination = nullptr;
+    UINT csub = 0, dsub = 0, cw = 0, ch = 0;
+    // The picture's facts and the slot it goes through.
+    DXGI_FORMAT cf = DXGI_FORMAT_UNKNOWN, df = DXGI_FORMAT_UNKNOWN;
+    bool hdr = false;
+    ImageDesc ci{};
+    UINT out_w = 0, out_h = 0, index = 0;
+    uint32_t level = 0;                  // [j2] fold_mode as the hand-over read it (before a Balanced hold)
+    bool physical = false;
+    // The camera and history decisions taken on the game's thread.
+    int camera_setting = 0;
+    camera::CameraFrame cam{};
+    bool same_camera_source = false, camera_cut_unconfirmed = false, checking_camera_cut = false, measured = false;
+    referee::RecoveryTool tool{};
+    uint32_t preset = 0;
+    decltype(j2::WorldQuality(0u)) base_quality{};
+    bool jitter_requested = false;
+    neural_alias::JitterDiagnostic debug_jitter{0};
+    // Draw replay: the switch and the frame's sealed draws.
+    bool replay_setting = false;
+    native11::draw_replay::Sealed sealed;
+    // Settings and switches read once, on the game's thread.
+    uint32_t fold_mode = 0;              // [j2] fold_mode after a Balanced hold was applied
+    bool referee_enabled = false, small_levels_setting = false, levels_nvidia_setting = false, see_through_setting = false;
+    uint32_t sharpness_slider = 0, jitter_r2 = 0, restart_ramp = 0;
+    bool fg_wants = false, nr_wants = false;
+    bool effects_on = false;             // DLAA switched on and not paused
+};
+bool Record(Session& s, Handover& h);
+
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 {
     namespace split = na::diag::handover; // log only: each Lap names the step that ends there
@@ -812,11 +851,6 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     const auto shown_quality = frame.world_level ? base_quality : fold::ShownQuality(base_quality, s.fold.hand.shown);
     const Tool tool = frame.recovery_tool != Tool::None && settings::Get().referee_enabled.load() &&
         frame.recovery_configuration == configuration(j2::PresetFor(preset, shown_quality)) ? frame.recovery_tool : Tool::None;
-    uint8_t recorded_tools = 0, applied_tool = 0;
-    const auto recorded = [&](Tool alternative) {
-        recorded_tools |= referee::Bit(alternative);
-        if (alternative == tool) applied_tool |= referee::Bit(alternative);
-    };
     observe::HostWorkScope own;
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0 && na::first_setup::InlineForTests().load(std::memory_order_relaxed)) {
         const uint64_t began = GetTickCount64();
@@ -934,13 +968,118 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             return FailSession(s, "The DLAA companion could not open the shared scene images.");
         owned = std::move(slot);
     }
-    auto& slot = *owned;
-    auto* list = slot.list.Get();
+    if (!physical && level && level <= 3) {
+        // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
+        // cannot be had. Each reason for not asking is told, so the log and the menu can say WHY.
+        if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) native11::NoteWorldHold(native11::WorldHold::Shelved);
+        else if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
+        else if (!frame.scaled_reader.target || !frame.screen_proof) native11::NoteWorldHold(native11::WorldHold::Reader);
+        else if (level != s.optimal_level || !s.optimal.valid || cw != s.optimal_w || ch != s.optimal_h)
+            native11::NoteWorldHold(native11::WorldHold::NoRenderSize);
+        else {
+            // A candidate can remain unqualified indefinitely. Creating a smaller NGX feature
+            // while the larger preset-M feature is still displayed corrupts its history.
+            // Prepare only D3D11 surfaces here. Evaluate creates the NGX feature in queue
+            // order on the first frame that actually supplies the smaller image.
+            // The small picture's motion working set is built beside the game BEFORE the world is drawn small,
+            // and kept while the level is asked for (the tester's CK3 run 2026-11-29: it was only asked for by the first
+            // small frame, the two small frames after it were left out while it was built, the proven reader lost
+            // its proof over that, and the Fold showed for seconds; on Balanced the set had been released again by
+            // the next try, so that level never arrived).
+            const bool flow_set = !(measured || j2::flow::Enabled()) ||
+                                  j2::compute_flow::Warm(s.device.Get(), s.queue.Get(), s.optimal.render_w, s.optimal.render_h);
+            if (flow_set) j2::compute_flow::Keep(s.optimal.render_w, s.optimal.render_h);
+            if (!flow_set) native11::NoteWorldHold(native11::WorldHold::Preparing);
+            else native11::PrepareWorldRaster(context, frame, level, s.optimal.render_w, s.optimal.render_h);
+        }
+    }
+    // Balanced exists only as a smaller 3D picture. Where that is held (not while it is being prepared), the
+    // level asked for becomes Quality, so the menu never names a level that is not on screen.
+    if (level == na::fold::kLevelBalanced) {
+        static uint32_t held_frames = 0;
+        const auto route = native11::WorldRoute();
+        held_frames = !physical && route.state == native11::WorldRouteStatus::State::Held ? held_frames + 1 : 0;
+        if (held_frames >= 300) {
+            held_frames = 0;
+            settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
+            na::eventlog::Emit("dlss_level", "api=dx11 asked=Balanced now=Quality why=\"the 3D picture cannot be drawn smaller here: %s\"", native11::WorldHoldText(route.why));
+        }
+    }
     diag::crumbs::OnPresent(s.device.Get()); // the native DX11 route evaluates on its own D3D12 device
     // Both interop fences retired this slot. End the old recording before
     // reusing its private descriptors, flow history and effect ownership.
-    nr::native::Reset(list);
-    if (slot.after) nr::native::Reset(slot.after.Get());
+    nr::native::Reset(owned->list.Get());
+    if (owned->after) nr::native::Reset(owned->after.Get());
+    // The frame snapshot: from here on the recording reads only these values and its own session state.
+    Handover h;
+    h.frame = frame;
+    h.ctx = ctx; h.color = color; h.depth = depth; h.destination = destination;
+    h.csub = csub; h.dsub = dsub; h.cw = cw; h.ch = ch;
+    h.cf = cf; h.df = df; h.hdr = hdr; h.ci = ci;
+    h.out_w = out_w; h.out_h = out_h; h.index = index; h.level = level; h.physical = physical;
+    h.camera_setting = camera_setting; h.cam = cam; h.same_camera_source = same_camera_source;
+    h.camera_cut_unconfirmed = camera_cut_unconfirmed; h.checking_camera_cut = checking_camera_cut; h.measured = measured;
+    h.tool = tool; h.preset = preset; h.base_quality = base_quality; h.jitter_requested = jitter_requested; h.debug_jitter = debug_jitter;
+    h.replay_setting = replay_setting; h.sealed = sealed;
+    {
+        const auto& options = settings::Get();
+        h.fold_mode = options.j2_fold_mode.load(std::memory_order_relaxed);
+        h.referee_enabled = options.referee_enabled.load(std::memory_order_relaxed) != 0;
+        h.small_levels_setting = options.flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+        h.levels_nvidia_setting = options.flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+        h.see_through_setting = options.j2_see_through.load(std::memory_order_relaxed) != 0;
+        h.sharpness_slider = options.j2_sharpness.load();
+        h.jitter_r2 = options.j2_jitter_r2.load();
+        h.restart_ramp = options.j2_restart_ramp.load(std::memory_order_relaxed);
+        h.effects_on = j2::Enabled() && !j2::Paused();
+        h.fg_wants = fg::WantsInputs();
+        h.nr_wants = nr::WantsInputs();
+    }
+    return Record(s, h);
+}
+
+// The recording of our own D3D12 work for one handed-over frame (and, until the next steps move them, the
+// D3D11 copies and the delivery). It reads the frame snapshot `h` and the session.
+bool Record(Session& s, Handover& h)
+{
+    namespace split = na::diag::handover;
+    using Tool = referee::RecoveryTool;
+    const native11::SceneFrame& frame = h.frame;
+    auto* ctx = h.ctx;
+    const auto& c = frame.color;
+    const auto& d = frame.depth;
+    auto& color = h.color;
+    auto& depth = h.depth;
+    ID3D11Resource* const destination = h.destination;
+    const UINT csub = h.csub, dsub = h.dsub;
+    const DXGI_FORMAT cf = h.cf, df = h.df;
+    const bool hdr = h.hdr;
+    const ImageDesc ci = h.ci;
+    const UINT out_w = h.out_w, out_h = h.out_h, index = h.index;
+    const bool physical = h.physical;
+    const int camera_setting = h.camera_setting;
+    const camera::CameraFrame& cam = h.cam;
+    const bool same_camera_source = h.same_camera_source, camera_cut_unconfirmed = h.camera_cut_unconfirmed;
+    const bool checking_camera_cut = h.checking_camera_cut, measured = h.measured;
+    const Tool tool = h.tool;
+    const uint32_t preset = h.preset;
+    const auto base_quality = h.base_quality;
+    const bool jitter_requested = h.jitter_requested;
+    const neural_alias::JitterDiagnostic debug_jitter = h.debug_jitter;
+    const bool replay_setting = h.replay_setting;
+    const auto& sealed = h.sealed;
+    const auto configuration = [&](uint32_t effective_preset) {
+        return referee::EvaluationConfiguration(effective_preset, cf, df, hdr, frame.reversed_depth,
+            camera_setting, measured, jitter_requested, j2::flow::Enabled(), debug_jitter.value);
+    };
+    uint8_t recorded_tools = 0, applied_tool = 0;
+    const auto recorded = [&](Tool alternative) {
+        recorded_tools |= referee::Bit(alternative);
+        if (alternative == tool) applied_tool |= referee::Bit(alternative);
+    };
+    observe::HostWorkScope own;
+    auto& slot = *s.slots[index];
+    auto* list = slot.list.Get();
     if (FAILED(slot.allocator->Reset()) || FAILED(list->Reset(slot.allocator.Get(), nullptr)))
         return FailSession(s, "Could not reset the native effects list.");
     auto* shared_depth = slot.depth.Effects();
@@ -1038,45 +1177,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // written straight into its folded motion plane.
     na::fold::Mode sampled_mode = na::fold::Mode::Off;
     ID3D12Resource* sampled_motion = nullptr;
-    if (!physical && level && level <= 3) {
-        // The world drawn small is the first choice for every level; the Fold shows meanwhile and whenever it
-        // cannot be had. Each reason for not asking is told, so the log and the menu can say WHY.
-        if (!settings::Get().world_small_offered.load(std::memory_order_relaxed)) native11::NoteWorldHold(native11::WorldHold::Shelved);
-        else if (s.companion) native11::NoteWorldHold(native11::WorldHold::HelperProgram);
-        else if (!frame.scaled_reader.target || !frame.screen_proof) native11::NoteWorldHold(native11::WorldHold::Reader);
-        else if (level != s.optimal_level || !s.optimal.valid || cw != s.optimal_w || ch != s.optimal_h)
-            native11::NoteWorldHold(native11::WorldHold::NoRenderSize);
-        else {
-            // A candidate can remain unqualified indefinitely. Creating a smaller NGX feature
-            // while the larger preset-M feature is still displayed corrupts its history.
-            // Prepare only D3D11 surfaces here. Evaluate creates the NGX feature in queue
-            // order on the first frame that actually supplies the smaller image.
-            // The small picture's motion working set is built beside the game BEFORE the world is drawn small,
-            // and kept while the level is asked for (the tester's CK3 run 2026-11-29: it was only asked for by the first
-            // small frame, the two small frames after it were left out while it was built, the proven reader lost
-            // its proof over that, and the Fold showed for seconds; on Balanced the set had been released again by
-            // the next try, so that level never arrived).
-            const bool flow_set = !(measured || j2::flow::Enabled()) ||
-                                  j2::compute_flow::Warm(s.device.Get(), s.queue.Get(), s.optimal.render_w, s.optimal.render_h);
-            if (flow_set) j2::compute_flow::Keep(s.optimal.render_w, s.optimal.render_h);
-            if (!flow_set) native11::NoteWorldHold(native11::WorldHold::Preparing);
-            else native11::PrepareWorldRaster(context, frame, level, s.optimal.render_w, s.optimal.render_h);
-        }
-    }
-    // Balanced exists only as a smaller 3D picture. Where that is held (not while it is being prepared), the
-    // level asked for becomes Quality, so the menu never names a level that is not on screen.
-    if (level == na::fold::kLevelBalanced) {
-        static uint32_t held_frames = 0;
-        const auto route = native11::WorldRoute();
-        held_frames = !physical && route.state == native11::WorldRouteStatus::State::Held ? held_frames + 1 : 0;
-        if (held_frames >= 300) {
-            held_frames = 0;
-            settings::Get().j2_fold_mode.store(1, std::memory_order_relaxed);
-            na::eventlog::Emit("dlss_level", "api=dx11 asked=Balanced now=Quality why=\"the 3D picture cannot be drawn smaller here: %s\"", native11::WorldHoldText(route.why));
-        }
-    }
-    const na::fold::Mode fold_setting = (physical || !j2::Enabled() || j2::Paused()) ? na::fold::Mode::Off
-                                        : na::fold::ModeFrom(settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+    // (The world-drawn-small request and the Balanced hold run on the game's thread before the recording.)
+    const na::fold::Mode fold_setting = (physical || !h.effects_on) ? na::fold::Mode::Off : na::fold::ModeFrom(h.fold_mode);
     {
         const na::fold::Mode shown = s.fold.hand.shown;
         if (shown != na::fold::Mode::Off && fold_setting == shown && s.fold.hand.preparing == na::fold::Mode::Off && s.fold.Ok() &&
@@ -1096,7 +1198,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (measured) j2::compute_flow::Keep(ci.width, ci.height); // the whole picture's working set stays while motion is measured
     // VARIANT: flow/small-picture-at-levels (settings.hpp): off by default, a level is measured on the whole picture.
     const bool small_levels = !checking_camera_cut && !frame.camera.withhold_pair &&
-        settings::Get().flow_small_picture_at_levels.load(std::memory_order_relaxed) != 0;
+        h.small_levels_setting;
     if (small_levels && fold_setting != na::fold::Mode::Off && measured && s.fold.Ok()) {
         const auto ab = na::fold::BlockFor(fold_setting);
         j2::compute_flow::Prepare(s.device.Get(), s.queue.Get(), na::fold::Folded(ci.width, ab.x), na::fold::Folded(ci.height, ab.y));
@@ -1107,7 +1209,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // cannot run, the AMD search measures the whole picture the same way. Nothing is measured on the folded
     // picture unless flow/small-picture-at-levels is switched on.
     const bool fsr = dlss::UsingFsr316();
-    const bool levels_nvidia = !small_levels && settings::Get().flow_nvidia_on_levels.load(std::memory_order_relaxed) != 0;
+    const bool levels_nvidia = !small_levels && h.levels_nvidia_setting;
     // The asked level's own NVIDIA working set is made beside the game while the picture before it is still on
     // screen.
     // DLAA's set stays, so neither switch makes or releases anything on the game's frames.
@@ -1168,7 +1270,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         ff.camera_lane = j2::compute_flow::CameraLane::Dx11;
         ff.coverage_trial = na::referee::CoverageMotion(0).Current();
         ff.rank_camera = frame.camera.paired_pose.has_value() && !frame.camera.held &&
-                         settings::Get().referee_enabled.load(std::memory_order_relaxed);
+                         h.referee_enabled;
         // VARIANT camera/kept-scoring-when-dropped: the found camera goes with the pair also when this frame is
         // measured without it, so the Referee can keep scoring it (not on a cut the camera reported).
         if (cam.valid && !cam.camera_cut && camera_setting == 1) {
@@ -1559,8 +1661,8 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         g_fold_status.h.store(eval.render_h, std::memory_order_relaxed);
     } else {
         using na::fold::Mode;
-        const bool paused = !j2::Enabled() || j2::Paused();
-        const Mode asked = paused ? Mode::Off : na::fold::ModeFrom(settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+        const bool paused = !h.effects_on;
+        const Mode asked = paused ? Mode::Off : na::fold::ModeFrom(h.fold_mode);
         const char* why = nullptr;
         const char* coarse_why = nullptr;
         const double t_prepare = now_ms();
@@ -1705,7 +1807,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         static uint64_t see_masks = 0, see_no_copy = 0, see_last_frame = 0;
         if (!s.companion) na::memory_watch::Tick(s.device.Get()); // the card's memory budget, once a second (diag/memory_watch.hpp)
         const char* see_why = nullptr;
-        if (!settings::Get().j2_see_through.load(std::memory_order_relaxed)) see_why = "switched off";
+        if (!h.see_through_setting) see_why = "switched off";
         else if (na::memory_watch::Short()) see_why = "graphics memory is short (released until it is enough again)";
         else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (physical || s.companion) see_why = "the picture is not made on this path";
@@ -1839,7 +1941,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                            static_cast<unsigned long long>(frame.frame), fold_cpu_prepare, s.fold_prepare_wait_ms, fold_cpu_show,
                            static_cast<unsigned long long>(dlss::GetStats().features_created));
     gpu_mark(kGpuDlss);
-    if (evaluated && fg::WantsInputs()) {
+    if (evaluated && h.fg_wants) {
         // Live Frame Generation: this frame's depth and motion (render size, value * mv_scale = render
         // pixels), recorded on this list, published when it is submitted (fg::Execute below). No game
         // camera is given (the proven camera-free configuration); the motion is prepared by the module.
@@ -1866,7 +1968,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         fi.camera_free = true;
         fg::OnEvaluate(list, fi);
     }
-    if (evaluated && nr::WantsInputs()) {
+    if (evaluated && h.nr_wants) {
         // Neural Rendering, as on the DX12 route (API parity): this frame's depth and motion, copied on this
         // list of our own D3D12 device and published when it is submitted (the hooked ExecuteCommandLists).
         nr::EvalInputs ni{};
@@ -1975,7 +2077,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         id.flow_jitter_convention = flow.colour_convention;
         id.flow_jitter_epoch = flow.colour_epoch;
         id.preset = eval.preset;
-        id.sharpness = settings::Get().j2_sharpness.load();
+        id.sharpness = h.sharpness_slider;
         id.dlss_hdr = eval.hdr;
         id.dlss_auto_exposure = eval.auto_exposure && !eval.exposure;
         id.dlss_depth_inverted = frame.reversed_depth;
@@ -1993,7 +2095,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     auto* result = slot.output.Native();
     uint32_t sharpened = 0;
-    const uint32_t slider = (std::min)(settings::Get().j2_sharpness.load(), 100u);
+    const uint32_t slider = (std::min)(h.sharpness_slider, 100u);
     const bool reduced = tool == Tool::Sharpen;
     const uint32_t sharpness = settings::SharpenStrength(slider, reduced);
     // Sharpening runs on every level, as on the DX12 route (the tester 2026-11-29: the slider did nothing on Quality,
@@ -2113,9 +2215,9 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     }
     const auto ask_next_jitter = [&] {
         const auto phase = static_cast<uint32_t>(frame.frame);
-        const bool r2 = settings::Get().j2_jitter_r2.load() != 0;
+        const bool r2 = h.jitter_r2 != 0;
         const na::fold::Mode level = s.fold_next;
-        const auto requested = na::fold::ModeFrom(settings::Get().j2_fold_mode.load(std::memory_order_relaxed));
+        const auto requested = na::fold::ModeFrom(h.fold_mode);
         const auto spacing = na::fold::JitterSpacing(requested == na::fold::Mode::Off ? requested : level, requested);
         const auto fold_block = spacing.block;
         const auto fold_pick = spacing.pick;
@@ -2163,7 +2265,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         s.requested_jitter_frame = frame.frame + 1;
         s.requested_jitter_amount = amount;
         // VARIANT: jitter/ramp-after-restart: no offset on the first frame after a history restart, then back in steps.
-        const float ramp = neural_alias::RestartJitterScale(s.since_restart + 1, settings::Get().j2_restart_ramp.load(std::memory_order_relaxed));
+        const float ramp = neural_alias::RestartJitterScale(s.since_restart + 1, h.restart_ramp);
         if (ramp < 1.f) restart_ramped.fetch_add(1, std::memory_order_relaxed);
         // A folded level: the sample moves around the kept pixel's block, at the block's scale.
         s.requested_jitter_x = static_cast<float>(sample.x_pixels) * (amount * .01f) * ramp * static_cast<float>(fold_block.x) +
@@ -2183,7 +2285,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     g_trace.flow_pair = flow.pair; g_trace.replay = replay_motion_selected; g_trace.sharpened = sharpened;
     // Measured: the next frame's sample is asked for here, not at delivery, so one failed DLSS step
     // does not take a sample out of the sequence. Bounded: see kJitterGraceFrames.
-    if (measured && frame.raster.qualified && j2::Jitter() && s.last_frame && frame.frame > s.last_frame &&
+    if (measured && frame.raster.qualified && h.jitter_requested && s.last_frame && frame.frame > s.last_frame &&
         frame.frame - s.last_frame <= kJitterGraceFrames) {
         ask_next_jitter();
         if (frame.frame != s.last_frame + 1) jitter_kept_after_miss.fetch_add(1, std::memory_order_relaxed);
@@ -2267,7 +2369,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (s.retry.retries) na::referee_ledger::Judge(na::referee::Control::StartRetry, false, 0u, false, false);
     s.retry.Good(); // a good stretch of delivered frames forgives an earlier failure
     delivered_at.store(GetTickCount64(), std::memory_order_relaxed);
-    if (frame.raster.qualified && j2::Jitter()) ask_next_jitter();
+    if (frame.raster.qualified && h.jitter_requested) ask_next_jitter();
     reason.store(measured ? "Native DX11 DLAA delivered before the scene consumer (motion measured, no camera)."
                           : "Native DX11 DLAA delivered before the scene consumer.", std::memory_order_relaxed);
     return true;
