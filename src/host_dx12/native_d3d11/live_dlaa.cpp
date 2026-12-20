@@ -57,6 +57,7 @@
 #include <vector>
 #include <atomic>
 #include <thread>
+#include <condition_variable>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -580,8 +581,11 @@ void NoteGamePresent()
     });
 }
 
+namespace { void WaitWorker(int where); }
+void FinishHandover() { WaitWorker(0); }
 void SyncCameraUse()
 {
+    WaitWorker(0); // hand-over step 5: the frame the worker records is finished before this present closes the frame
     const bool paused = !j2::Enabled() || j2::Paused();
     if (g_fold_rate.load(std::memory_order_relaxed)) {
         // Coarse shading only while folded frames are really delivered: a paused or stalled DLAA never
@@ -634,8 +638,26 @@ struct Pending {
 Pending g_pending;
 std::atomic<bool> g_pending_any{false};
 void FinishPending(Session& s);
+// Hand-over step 5: the game's thread waits for the frame the worker records (if any) at the present and at the next
+// hand-over, then applies what only it may apply. `where`: 0 the present, 1 the next hand-over.
+void WaitWorker(int where);
+bool g_last_to_worker = false; // the game's thread: its last hand-over went to the worker
+// Identity trace: the values after the hand-over, written once the frame's asks are answered (FinishPending).
+void NoteTrace(uint64_t frame, bool result)
+{
+    std::lock_guard<std::mutex> lk(mutex);
+    const auto& s = State();
+    g_trace.fold_next = static_cast<uint32_t>(s.fold_next); g_trace.since_restart = s.since_restart;
+    g_trace.last_frame = s.last_frame;
+    g_trace.fold_rate = g_fold_rate.load(std::memory_order_relaxed);
+    g_pending.trace = true; g_pending.trace_ok = result; g_pending.trace_frame = frame;
+    const char* why = result ? "" : reason.load(std::memory_order_relaxed);
+    strncpy_s(g_pending.trace_why, why ? why : "", _TRUNCATE);
+    g_pending_any.store(true, std::memory_order_release);
+}
 void AskAtPresent()
 {
+    WaitWorker(0);
     if (!g_pending_any.load(std::memory_order_acquire) || g_first_setup.load(std::memory_order_acquire) == 1) return;
     std::lock_guard<std::mutex> lk(mutex);
     FinishPending(State());
@@ -653,18 +675,9 @@ bool EvaluateFrame(void*, void* context, const native11::SceneFrame& frame)
     QueryPerformanceCounter(&t0);
     const bool result = EvaluateFrameTimed(context, frame);
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&hz);
-    if (TraceFile()) {
+    if (TraceFile() && !g_last_to_worker) { // a worker frame's values are noted when the worker has finished
         if (g_first_setup.load(std::memory_order_acquire) != 1) {
-            // Written once the frame's asks are answered (at the present, FinishPending).
-            std::lock_guard<std::mutex> lk(mutex);
-            const auto& s = State();
-            g_trace.fold_next = static_cast<uint32_t>(s.fold_next); g_trace.since_restart = s.since_restart;
-            g_trace.last_frame = s.last_frame;
-            g_trace.fold_rate = g_fold_rate.load(std::memory_order_relaxed);
-            g_pending.trace = true; g_pending.trace_ok = result; g_pending.trace_frame = frame.frame;
-            const char* why = result ? "" : reason.load(std::memory_order_relaxed);
-            strncpy_s(g_pending.trace_why, why ? why : "", _TRUNCATE);
-            g_pending_any.store(true, std::memory_order_release);
+            NoteTrace(frame.frame, result);
         } else {
             TraceWrite(frame.frame, result, result ? nullptr : reason.load(std::memory_order_relaxed));
         }
@@ -731,6 +744,10 @@ struct Handover {
     // effects_reserved on every path (FinishEnqueued).
     bool enqueued = false, waited = false, signalled = false, retire_failed = false;
     uint64_t native_in = 0, native_retire = 0, effects_reserved = 0;
+    // The provider's copy of the scene before its first see-through draw (read at the hand-over), and whether the
+    // recording wants the provider to keep making it (-1 not decided): the provider is told on the game's thread.
+    ID3D11Texture2D* see_below = nullptr;
+    int see_wanted = -1;
 };
 bool Record(Session& s, Handover& h);
 std::atomic<uint64_t> enqueued_frames{0}, enqueued_refusals{0}, refusal_copies{0}, refusal_copy_failures{0};
@@ -859,12 +876,154 @@ void FinishPending(Session& s)
     g_pending_any.store(false, std::memory_order_release);
 }
 
+// What follows a recording, on the thread that ran it: a frame whose copy back was queued first has its reserved value
+// signalled whatever the recording did, and its slot is in use until that copy back has retired.
+bool FinishRecord(Session& s, Handover& h, bool ok)
+{
+    if (!h.enqueued) {
+        if (ok) s.enqueued_refused = false; // a frame delivered on the plain route opens the queued one again
+        return ok;
+    }
+    const HRESULT signalled = FinishEnqueued(s, h, ok);
+    auto& slot = *s.slots[h.index];
+    slot.native_done = h.retire_failed ? h.native_in : h.native_retire;
+    slot.effects_done = h.effects_reserved;
+    s.enqueued_refused = !ok;
+    if (!ok) enqueued_refusals.fetch_add(1, std::memory_order_relaxed);
+    if (h.retire_failed) return FailSession(s, "Native result submission failed.");
+    if (FAILED(signalled) && ok) return FailSession(s, "DX12 effects submission failed.");
+    return ok;
+}
+// The see-through wish of the recording, told to the provider (the game's thread: it may release a D3D11 texture).
+void ApplySeeThrough(const Handover& h) { if (h.see_wanted >= 0) native11::SetSeeThroughWanted(h.see_wanted != 0); }
+
+// Hand-over step 5: the worker. The game's thread hands it one frame whose D3D11 side is queued already (step 4) and
+// goes on drawing; the worker records and submits the frame's D3D12 work under `mutex`, exactly as the hand-over would
+// have. The game's thread waits for it at the frame's present and at the next hand-over, so frames are recorded one at
+// a time and in order, and everything the present and the next frame read is final by then.
+enum Plain : uint32_t { kPlainRoute, kSwitchedOff, kSingleThreaded, kPlainKinds };
+constexpr const char* kPlainNames[kPlainKinds] = {"not_queued", "switched_off", "device_single_threaded"};
+struct Worker {
+    std::mutex m;
+    std::condition_variable cv;
+    std::unique_ptr<Handover> job; // the frame handed over (owned by the worker from Queued to Done)
+    enum State { Idle, Queued, Done } state = Idle;
+    bool result = false;
+    double ms = 0;                 // the worker's time on the last frame
+    bool started = false;
+    // Counts for the log line.
+    uint64_t frames = 0, worker_frames = 0, plain[kPlainKinds]{}, waits[2]{}, late_refusals = 0;
+    double longest_wait_ms = 0, worker_ms = 0, wait_ms = 0;
+    uint64_t logged_at = 0;
+};
+Worker g_work;
+double NowMs() { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return double(t.QuadPart) * 1000.0 / double(f.QuadPart); }
+void WorkerMain()
+{
+    for (;;) {
+        std::unique_lock<std::mutex> lk(g_work.m);
+        g_work.cv.wait(lk, [] { return g_work.state == Worker::Queued; });
+        Handover& h = *g_work.job;
+        lk.unlock();
+        const double t0 = NowMs();
+        bool ok;
+        {
+            native11::OwnWorkScope own; // the recording's D3D11 calls (shared images) are ours, not the game's
+            std::lock_guard<std::mutex> work(mutex);
+            auto& s = State();
+            ok = FinishRecord(s, h, Record(s, h));
+        }
+        const double ms = NowMs() - t0;
+        lk.lock();
+        g_work.result = ok;
+        g_work.ms = ms;
+        g_work.state = Worker::Done;
+        lk.unlock();
+        g_work.cv.notify_all();
+    }
+}
+void LogWorker(bool force)
+{   // g_work.m held. One line every 10 s.
+    const uint64_t now = GetTickCount64();
+    if (!force && now - g_work.logged_at < 10000) return;
+    g_work.logged_at = now;
+    char plain[160] = "";
+    int at = 0;
+    for (uint32_t i = 0; i < kPlainKinds; ++i)
+        at += std::snprintf(plain + at, sizeof plain - at, "%s%s=%llu", i ? " " : "", kPlainNames[i], static_cast<unsigned long long>(g_work.plain[i]));
+    uint64_t synchronous = 0;
+    for (const auto n : g_work.plain) synchronous += n;
+    na::eventlog::Emit("native11_handover_worker",
+        "on=%u frames=%llu worker_frames=%llu synchronous_frames=%llu{%s} waits{present=%llu handover=%llu longest_ms=%.2f} "
+        "late_refusals=%llu game_thread_ms_saved=%.1f worker_ms=%.1f queued_frames=%llu queued_refusals=%llu refusal_copies=%llu refusal_copy_failures=%llu",
+        settings::Get().handover_worker.load(std::memory_order_relaxed), static_cast<unsigned long long>(g_work.frames),
+        static_cast<unsigned long long>(g_work.worker_frames), static_cast<unsigned long long>(synchronous), plain,
+        static_cast<unsigned long long>(g_work.waits[0]), static_cast<unsigned long long>(g_work.waits[1]), g_work.longest_wait_ms,
+        static_cast<unsigned long long>(g_work.late_refusals), g_work.worker_ms - g_work.wait_ms, g_work.worker_ms,
+        static_cast<unsigned long long>(enqueued_frames.load()), static_cast<unsigned long long>(enqueued_refusals.load()),
+        static_cast<unsigned long long>(refusal_copies.load()), static_cast<unsigned long long>(refusal_copy_failures.load()));
+}
+void WaitWorker(int where)
+{
+    std::unique_ptr<Handover> h;
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lk(g_work.m);
+        if (g_work.state == Worker::Idle) return;
+        if (g_work.state != Worker::Done) {
+            const double t0 = NowMs();
+            g_work.cv.wait(lk, [] { return g_work.state == Worker::Done; });
+            const double waited = NowMs() - t0;
+            ++g_work.waits[where ? 1 : 0];
+            g_work.wait_ms += waited;
+            if (waited > g_work.longest_wait_ms) g_work.longest_wait_ms = waited;
+        }
+        h = std::move(g_work.job);
+        ok = g_work.result;
+        g_work.worker_ms += g_work.ms;
+        g_work.state = Worker::Idle;
+        if (!ok) ++g_work.late_refusals;
+        LogWorker(false);
+    }
+    // What only the game's thread applies, before anything of the present or the next frame reads it.
+    ApplySeeThrough(*h);
+    if (!ok) {
+        // Handed over as delivered: the provider learns it was not, before the frame ends.
+        native11::NoteLateRefusal(h->frame.frame);
+        static std::atomic<unsigned> said{0};
+        if (said.fetch_add(1, std::memory_order_relaxed) < 16)
+            na::eventlog::Emit("native11_handover_worker", "late_refusal frame=%llu why=\"%s\" (the next frames take the game's thread until one is delivered there)",
+                               static_cast<unsigned long long>(h->frame.frame), reason.load(std::memory_order_relaxed));
+    }
+    if (TraceFile()) NoteTrace(h->frame.frame, ok);
+}
+// The game's thread: whether this queued frame goes to the worker, and the reason when not.
+bool ToWorker(Session& s, const Handover& h)
+{
+    std::lock_guard<std::mutex> lk(g_work.m);
+    ++g_work.frames;
+    uint32_t why = kPlainKinds;
+    if (!h.enqueued) why = kPlainRoute;
+    else if (!settings::Get().handover_worker.load(std::memory_order_relaxed)) why = kSwitchedOff;
+    else if (s.native->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) why = kSingleThreaded; // its device is not to be called from another thread
+    if (why != kPlainKinds) { ++g_work.plain[why]; LogWorker(false); return false; }
+    ++g_work.worker_frames;
+    if (!g_work.started) {
+        g_work.started = true;
+        std::thread(WorkerMain).detach(); // lives as long as the process, like the session it records for
+        na::eventlog::Emit("native11_handover_worker", "started: frames that queue their copy back are recorded beside the game's thread");
+    }
+    return true;
+}
+
 bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
 {
     namespace split = na::diag::handover; // log only: each Lap names the step that ends there
     // The native provider has witnessed a real rendered scene. Wake the
     // existing session worker so it can qualify settings and enable effects.
     if (context) host::RendererObserved();
+    WaitWorker(1); // hand-over step 5: one frame at a time, in order
+    g_last_to_worker = false;
     // A second hand-over before a present: the last one's asks are answered first, as they were inside it.
     if (g_pending_any.load(std::memory_order_acquire) && g_first_setup.load(std::memory_order_acquire) != 1) {
         std::lock_guard<std::mutex> lk(mutex);
@@ -1287,6 +1446,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
         // picture into `deliver` (FinishEnqueued), so the queued copy back writes back what the game drew.
         auto& slot = *owned;
         ID3D11Texture2D* const see_below = native11::SeeThroughBelow(frame.frame);
+        h.see_below = see_below;
         const auto& sc = slot.color.Description();
         const auto& sb = slot.below.Description();
         const bool below_ready = slot.below.Effects() && slot.see.mask && slot.see.Fits(slot.color.Effects()) &&
@@ -1317,21 +1477,20 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             enqueued_frames.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    const bool ok = Record(s, h);
-    if (!h.enqueued) {
-        if (ok) s.enqueued_refused = false; // a frame delivered on the plain route opens the queued one again
-        return ok;
+    if (ToWorker(s, h)) {
+        // Step 5: the worker records this frame; the game's thread goes on. It is handed over as delivered (every check
+        // the game's thread can make has passed); a refusal on the worker is told to the provider at the present.
+        {
+            std::lock_guard<std::mutex> lk(g_work.m);
+            g_work.job = std::make_unique<Handover>(std::move(h));
+            g_work.state = Worker::Queued;
+        }
+        g_work.cv.notify_all();
+        g_last_to_worker = true;
+        return true;
     }
-    // The reserved value is signalled whatever the recording did (FinishEnqueued has run unless it returned early),
-    // and the slot is in use until the queued copy back has retired.
-    const HRESULT signalled = FinishEnqueued(s, h, ok);
-    auto& slot = *s.slots[h.index];
-    slot.native_done = h.retire_failed ? h.native_in : h.native_retire;
-    slot.effects_done = h.effects_reserved;
-    s.enqueued_refused = !ok;
-    if (!ok) enqueued_refusals.fetch_add(1, std::memory_order_relaxed);
-    if (h.retire_failed) return FailSession(s, "Native result submission failed.");
-    if (FAILED(signalled) && ok) return FailSession(s, "DX12 effects submission failed.");
+    const bool ok = FinishRecord(s, h, Record(s, h));
+    ApplySeeThrough(h);
     return ok;
 }
 
@@ -2071,7 +2230,7 @@ bool Record(Session& s, Handover& h)
         else if (fold_shown != na::fold::Mode::Off) see_why = "an upscaled level is shown (DLAA only for now)";
         else if (physical || s.companion) see_why = "the picture is not made on this path";
         else if (out_w != ci.width || out_h != ci.height || csub != 0) see_why = "the picture is not at full size, or not a plain picture, on this path";
-        native11::SetSeeThroughWanted(!see_why);
+        h.see_wanted = see_why ? 0 : 1; // told to the provider on the game's thread (ApplySeeThrough)
         // What every slot holds for the mask, in the memory ledger (diag/vram_ledger.hpp).
         const auto see_note_vram = [&s](const char* why) {
             uint64_t bytes = 0;
@@ -2099,7 +2258,7 @@ bool Record(Session& s, Handover& h)
             }
             if (slot.below.Effects() && slot.see.mask) {
                 // Only a copy see_made in this very frame counts; with none, the mask is all zero and DLSS runs as before.
-                below11 = native11::SeeThroughBelow(frame.frame);
+                below11 = h.see_below;
                 Barrier(list, slot.below.Effects(), kCommon, kRead);
                 const bool see_made = st::Mask(s.see_pass, list, slot.see, slot.color.Effects(), cf, cf, index, kSlots, slot.below.Effects(), below11 != nullptr);
                 Barrier(list, slot.below.Effects(), kRead, kCommon);

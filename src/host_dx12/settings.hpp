@@ -235,6 +235,9 @@ struct Settings {
     static constexpr uint32_t kMotionChecks=kCameraDepth | kFarLayers | kDepthEdges;
     std::atomic<uint32_t> motion_checks{kMotionChecks};
     std::atomic<bool> motion_trace{false};
+    // [diagnostics] handover_worker: 1 (default) lets the native DX11 route record its D3D12 work on a thread of its own
+    // while the game draws on (native_d3d11/live_dlaa.cpp, hand-over step 5); 0 keeps every frame on the game's thread.
+    std::atomic<uint32_t> handover_worker{1};
     std::atomic<bool> motion_repeat{true}; // independent of camera and depth checks
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often

@@ -354,6 +354,10 @@ void SetEvaluationPaused(bool paused);
 // Called on the presenting thread at the start of every present the provider sees, outside its lock and before
 // the next frame's jitter sample is read: a consumer that asks for the sample after the hand-over asks here.
 void SetPresentStart(void (*fn)());
+// A frame handed over as delivered whose work was refused later (on the consumer's own thread), told before the
+// frame's present: the frame counts as not delivered, as if the hand-over had answered false (the screen reader's
+// delivery count, already taken, is left).
+void NoteLateRefusal(uint64_t frame);
 ProviderStats Stats();
 int FormatStatus(char* out, unsigned long n); // one status line: "native11 frames= fired= ..."
 

@@ -7354,6 +7354,12 @@ void SetComparisonRecording(bool enabled)
 }
 
 void SetPresentStart(void (*fn)()) { g_present_start.store(fn, std::memory_order_release); }
+void NoteLateRefusal(uint64_t frame)
+{
+    std::lock_guard<std::mutex> l(g_mu);
+    ++g_stats.missed;
+    if (g_frame == frame) { g_frame_delivered = false; g_frame_delivered_lit = false; }
+}
 
 void SetEvaluationPaused(bool paused)
 {

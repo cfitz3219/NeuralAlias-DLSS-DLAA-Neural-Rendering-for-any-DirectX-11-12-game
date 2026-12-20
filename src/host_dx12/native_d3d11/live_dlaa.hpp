@@ -18,6 +18,10 @@ void CapturePresent(IDXGISwapChain* swap, ID3D12CommandQueue* fallback_queue,
 // be handed over, or whether one is looked for at all. Cheap; called at install and at every
 // present, so the menu's choice takes effect on the next frame.
 void SyncCameraUse();
+// The frame the hand-over worker records (if any) is finished, and its results applied, before this returns. Called at
+// the start of the game's present and resize, before any of our present-time GPU work: that work may wait for the game's
+// D3D11 work, which waits for the worker's signal.
+void FinishHandover();
 void NoteGamePresent();
 int FormatStatus(char* out, size_t capacity);
 void ReportEffectsDeviceRemoval(); // status worker

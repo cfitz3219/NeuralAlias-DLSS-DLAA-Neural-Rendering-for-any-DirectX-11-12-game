@@ -1781,6 +1781,7 @@ void RewriteDesc1(IDXGISwapChain* chain, DXGI_SWAP_CHAIN_DESC1* d)
 
 void BeforePresent(IDXGISwapChain* chain, unsigned flags)
 {
+    if (!(flags & DXGI_PRESENT_TEST)) na::native_d3d11::FinishHandover(); // before any copy of ours that waits for the game's D3D11 work
     if (!g_tchain_count.load(std::memory_order_relaxed) || (flags & DXGI_PRESENT_TEST)) return;
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);
@@ -1940,6 +1941,7 @@ void AfterPresent(IDXGISwapChain* chain, unsigned flags, unsigned long long pres
 
 bool BeforeResize(IDXGISwapChain* chain, unsigned* count, DXGI_FORMAT* format, unsigned* flags)
 {
+    na::native_d3d11::FinishHandover();
     if (!g_tchain_count.load(std::memory_order_relaxed)) return true;
     std::lock_guard<std::recursive_mutex> lk(g_tm);
     TChain* c = tfind(chain);

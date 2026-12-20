@@ -361,6 +361,13 @@ void Load()
     g_settings.fg_profile_override.store(g_ini_defaults[0] && GetPrivateProfileIntW(L"fg", L"profile_override", 0, g_ini_defaults) == 1);
     resolve_user_ini();
     load_from(g_ini_user, true); // user choices win when present
+    {   // Diagnostic switch: the package's ini, then the user's when it names it, then the environment (tests).
+        UINT worker = g_ini_defaults[0] ? GetPrivateProfileIntW(L"diagnostics", L"handover_worker", 1, g_ini_defaults) : 1u;
+        if (g_ini_user[0]) worker = GetPrivateProfileIntW(L"diagnostics", L"handover_worker", worker, g_ini_user);
+        wchar_t env[4] = {};
+        if (GetEnvironmentVariableW(L"NA_HANDOVER_WORKER", env, 4)) worker = env[0] == L'0' ? 0u : 1u;
+        g_settings.handover_worker.store(worker ? 1u : 0u);
+    }
     ApplyAnisotropicMode();
     PollHiddenSettings(); // records the ini times, so only a later edit counts as a change
     wchar_t fraction[8]{};
