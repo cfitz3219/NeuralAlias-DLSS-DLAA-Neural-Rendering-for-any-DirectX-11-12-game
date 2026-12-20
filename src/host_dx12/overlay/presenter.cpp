@@ -66,6 +66,7 @@ std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
 std::atomic<uint64_t> g_generated_dropped{0};
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
+std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
 std::atomic<uint32_t> g_chain_releases{0};    // A71: chains torn down because the game released its last reference
 std::atomic<uint32_t> g_orphaned{0};          // A75: teardowns that timed out (chain kept alive by our reference; retried later)
@@ -277,6 +278,7 @@ struct Chain {
     uint64_t frame_id = 0;
     LARGE_INTEGER last_arrival{}, last_shown{}, qpc{};
     float frame_ms = 0.f, shown_ms = 0.f;
+    na::fglive::RealSlot real_slot;     // where the real picture of a frame is shown (present thread only)
     float avail_ms = 0.f;               // A73: smoothed time from the game's present to its pictures being ready (present thread only)
     float render_ms = 0.f;              // A74 review: the game's own interval EXCLUDING time it spent blocked inside our Present (Frame Generation's base rate)
     float last_blocked_ms = 0.f;        // time the previous Present spent waiting on our slot ring / job queue
@@ -1398,7 +1400,14 @@ DWORD WINAPI present_thread(LPVOID p)
             c.avail_ms = c.avail_ms > 0.f ? c.avail_ms * 0.9f + lag_ms * 0.1f : lag_ms;
         }
         if (c.avail_ms > job.frame_ms) c.avail_ms = job.frame_ms;
-        const LONGLONG ideal = job.arrival + static_cast<LONGLONG>(static_cast<double>(job.count ? c.avail_ms : 0.f) * ticks_per_ms);
+        // Variant fg/real-picture-keeps-its-slot: a frame whose generated pictures were skipped keeps its real
+        // picture on the slot it had (eased away over a longer stop) instead of showing it half a frame early.
+        const float held_before = c.real_slot.delay_ms;
+        const float first_ms = c.real_slot.Anchor(job.count, job.frame_ms, c.avail_ms,
+                                                  na::settings::Get().fg_real_slot.load(std::memory_order_relaxed));
+        if (!job.count && first_ms > 0.f) g_real_slot_held.fetch_add(1, std::memory_order_relaxed);
+        if (!job.count && held_before > 0.f && first_ms == 0.f) g_real_slot_ended.fetch_add(1, std::memory_order_relaxed);
+        const LONGLONG ideal = job.arrival + static_cast<LONGLONG>(static_cast<double>(first_ms) * ticks_per_ms);
         const uint32_t steps = job.count + 1;
         UINT sync = job.sync, flags = job.flags;
         const bool synced = ApplyScreenSync(c.desc, sync, flags);
@@ -2023,6 +2032,7 @@ LiveStats GetLiveStats()
     s.skipped_menu = g_skip_menu.load();
     s.skipped_preparing = g_skip_preparing.load();
     s.skipped_veto = g_vetoed.load();
+    s.real_slot_kept = g_real_slot_held.load(); s.real_slot_ended = g_real_slot_ended.load();
     s.off_ms = g_t_off.last.load(); s.off_avg = g_t_off.avg.load();
     s.copy_ms = g_t_copy.last.load(); s.copy_avg = g_t_copy.avg.load();
     s.hudcopy_ms = g_t_hudcopy.last.load(); s.hudcopy_avg = g_t_hudcopy.avg.load();

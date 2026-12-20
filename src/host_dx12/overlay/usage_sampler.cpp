@@ -90,6 +90,8 @@ void thread_name(GetThreadDescriptionFn fn, HANDLE h, char* out, std::size_t siz
     if (!out[0]) thread_module(h, out, size);
 }
 
+std::atomic<bool> g_gpu_counters{false};
+
 DWORD WINAPI sampler(void*)
 {
     na::background::PreferEfficiencyCores(); // our own background thread: efficiency cores preferred (background/efficiency.hpp)
@@ -104,10 +106,11 @@ DWORD WINAPI sampler(void*)
     if (PdhOpenQueryW(nullptr, 0, &q) == ERROR_SUCCESS) {
         if (PdhAddEnglishCounterW(q, L"\\Processor Information(_Total)\\% Processor Utility", 0, &cpu) != ERROR_SUCCESS)
             if (PdhAddEnglishCounterW(q, L"\\Processor(_Total)\\% Processor Time", 0, &cpu) != ERROR_SUCCESS) cpu = nullptr;
-        if (PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &gpu) != ERROR_SUCCESS) gpu = nullptr;
+        const bool gpu_counters = g_gpu_counters.load(std::memory_order_relaxed);
+        if (gpu_counters && PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &gpu) != ERROR_SUCCESS) gpu = nullptr;
         static const wchar_t* const kMem[4] = {L"\\GPU Adapter Memory(*)\\Dedicated Usage", L"\\GPU Adapter Memory(*)\\Shared Usage",
                                                L"\\GPU Process Memory(*)\\Dedicated Usage", L"\\GPU Process Memory(*)\\Shared Usage"};
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; gpu_counters && i < 4; ++i)
             if (PdhAddEnglishCounterW(q, kMem[i], 0, &mem[i]) != ERROR_SUCCESS) mem[i] = nullptr;
         PdhCollectQueryData(q);
     }
@@ -262,8 +265,9 @@ DWORD WINAPI sampler(void*)
 
 } // namespace
 
-void Start()
+void Start(bool gpu_counters)
 {
+    g_gpu_counters.store(gpu_counters, std::memory_order_relaxed);
     bool expected = false;
     if (!g_started.compare_exchange_strong(expected, true)) return;
     HANDLE h = CreateThread(nullptr, 0, sampler, nullptr, 0, nullptr);
@@ -311,8 +315,9 @@ bool VideoMemory(double* process_mb, double* budget_mb)
 {
     if (!g_started.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lock(g_m);
-    if (!g_snap.valid || !g_snap.vram_ok) return false;
-    if (process_mb) *process_mb = g_snap.vram_ours;
+    if (!g_snap.valid || (!g_snap.vram_ok && !g_snap.budget_ok)) return false;
+    // Without the GPU counters (the default) this process's usage comes from DXGI on the largest card.
+    if (process_mb) *process_mb = g_snap.vram_ok ? g_snap.vram_ours : g_snap.vram_dxgi_ours;
     if (budget_mb) *budget_mb = g_snap.budget_ok ? g_snap.vram_budget : 0.0;
     return true;
 }
