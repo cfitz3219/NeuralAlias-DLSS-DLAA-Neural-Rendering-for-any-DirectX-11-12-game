@@ -334,6 +334,9 @@ void SetDepthReads(bool enabled);
 // native11/quick-draw-records ([diagnostics] dx11_quick_draw_records, on): a scene draw whose slots hold what the draw
 // before it had updates the same records without searching for them. The records are identical either way.
 void SetQuickDrawRecords(bool enabled);
+// Per-draw and per-upload work that changes no decision is skipped ([diagnostics] dx11_lean_records, on).
+// Proof: native11_lean_records{on empty_tables_skipped driver_size_asks_skipped} in native11_draw_records.
+void SetLeanRecords(bool enabled);
 // [diagnostics] dx11_gpu_frame_split (on): times one whole frame in about 30 s, by kind of work (gpu_frame_split.hpp).
 void SetGpuFrameSplit(bool enabled);
 // Whether a frame needs a camera to be handed over.

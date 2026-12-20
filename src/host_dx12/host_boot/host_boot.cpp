@@ -557,6 +557,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::native11::SetGpuFrameSplit(GetPrivateProfileIntW(L"diagnostics", L"dx11_gpu_frame_split", 1, g_ini) != 0);
     na::native11::SetQuickDrawRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_quick_draw_records", 1, g_ini) != 0);
     na::native11::SetProxyPresentClock(GetPrivateProfileIntW(L"diagnostics", L"dx11_proxy_present_clock", 1, g_ini) != 0);
+    na::native11::SetLeanRecords(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_records", 1, g_ini) != 0);
     na::j2::EnableCameraInputDiagnostic(GetPrivateProfileIntW(L"diagnostics", L"camera_inputs", 0, g_ini) == 1);
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);
