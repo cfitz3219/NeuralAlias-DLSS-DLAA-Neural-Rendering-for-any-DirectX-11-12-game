@@ -492,6 +492,8 @@ bool is_float(DXGI_FORMAT f)
     }
 }
 
+void table_defaults(uint32_t slot, uint32_t table);
+
 bool build_programs()
 {
     if (g.programs) return true;
@@ -569,6 +571,12 @@ bool build_programs()
             FAILED(g.device->CreateCommandList(0, type, p2.alloc.Get(), nullptr, IID_PPV_ARGS(&p2.list))))
             return false;
         p2.list->Close();
+    }
+    // Both tables keep the same placeholder views for this heap's lifetime.
+    // All live entries (including missing costs) are overwritten before use.
+    for (uint32_t slot = 0; slot < kSlots; ++slot) {
+        table_defaults(slot, 0);
+        table_defaults(slot, 1);
     }
     g.programs = true;
     return true;
@@ -856,7 +864,7 @@ bool ensure_engine(ID3D12Device* device, ID3D12CommandQueue* queue)
         }
     }
     if (!g.available) return false;
-    if (!typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here."); return false; }
+    if (!g.programs && !typed_uav_store(DXGI_FORMAT_B8G8R8A8_UNORM)) { latch("Moving-object motion cannot write its engine input format here."); return false; }
     if (!build_programs()) {
         if (std::strncmp(g.reason, "j2_flow shader", 14) != 0) set_reason("Moving-object motion could not build its GPU programs.");
         g.latched = true; // a shader compile error keeps its own text (the test recap shows it)
@@ -1149,7 +1157,6 @@ Ticket Prepare(ID3D12Device* device, ID3D12CommandQueue* queue, const Source& sr
         b[n++] = transition(im.tex.Get(), kCommon, UAVS);
         l->ResourceBarrier(n, b);
     }
-    table_defaults(slot, 0);
     srv(slot, 0, 0, S.color_copy.Get(), src.format);
     uav_tex(slot, 0, kUav + 0, im.tex.Get(), DXGI_FORMAT_B8G8R8A8_UNORM);
     Constants c{};
@@ -1298,7 +1305,6 @@ bool RecordFusion(ID3D12GraphicsCommandList* l, Ticket& t, ID3D12Resource* depth
         l->ResourceBarrier(5, b);
     }
     // 4. Acceptance: engine cost + image check against camera-only; counters per slot.
-    table_defaults(slot, 1);
     srv(slot, 1, 1, S.raw.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(slot, 1, 2, S.residual.Get(), DXGI_FORMAT_R32G32_FLOAT);
     srv(slot, 1, 3, S.valid.Get(), DXGI_FORMAT_R32_FLOAT);
