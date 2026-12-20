@@ -1385,7 +1385,7 @@ void DrawDlssDebug()
         const int st = na::present::ScreenSyncState();
         Hint(!ours ? "Off." : st == na::present::kScreenSyncGameVsync ? "The game's own V-Sync is on." :
              st == na::present::kScreenSyncUnsupported ? "Using game timing. Latest-frame sync needs a windowed flip chain." :
-             st == na::present::kScreenSyncActive ? "Latest ready picture at refresh. No added FPS cap." : "Waiting for the game's first picture.");
+             st == na::present::kScreenSyncActive ? "Latest ready picture at refresh. Output can be limited by refresh." : "Waiting for the game's first picture.");
     }
     BeginRow("Indicator", "NVIDIA's own DLSS indicator and, with the development DLL, its debug text. Changing it asks for administrator rights (a Windows prompt appears; the game may minimise). Takes effect when DLSS is next created, usually after a restart of the game.",
              ButtonWidth("Turn off"));
@@ -1504,16 +1504,21 @@ static void DrawLiveFrameGeneration()
     const na::fg::Stats fs = na::fg::GetStats();
     const auto lv = na::present::GetLiveStats();
     const auto hud = na::j2::GetLiveHudStatsAnyApi();
-    const auto pr = na::present::GetStats();
     char line[320];
     if (!can && !waiting) StatusLine(2, why);
     else if (!on) StatusLine(0, waiting ? why : "Off. Pictures are presented exactly as the game renders them.");
     else {
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"
         else StatusLine(fs.latched_off ? 2 : (fs.active ? 1 : 0), fs.reason);
+        const auto rates = na::present::LastGameplayRates(generated);
+        if (rates.accepted)
+            snprintf(line, sizeof line, "Last x%u gameplay   %u FPS made   %u FPS accepted by Windows",
+                     generated + 1, unsigned(rates.produced), unsigned(rates.accepted));
+        else snprintf(line, sizeof line, "Waiting for x%u gameplay", generated + 1);
+        Hint(line);
         if (fs.active || fs.generated) {
-            snprintf(line, sizeof line, "%.0f pictures per second submitted from %.0f rendered. Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
-                     pr.shown_fps, pr.base_fps, lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
+            snprintf(line, sizeof line, "Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
+                     lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
             Hint(line);
         }
         if (lv.display_reported_hz > 1.f && lv.display_max_hz > lv.display_reported_hz + 1.f) {

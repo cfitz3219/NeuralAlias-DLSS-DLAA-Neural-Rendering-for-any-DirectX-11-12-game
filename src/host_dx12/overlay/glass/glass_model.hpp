@@ -64,6 +64,7 @@ struct Snapshot {
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
     int fg_count = 0;           // generated pictures per rendered frame: 0 Off, 1 x2, 2 x3
+    std::string fg_rate, fg_output; // previous gameplay window, never the menu's rate
     bool fg_x3 = true;          // false: this graphics card makes one extra picture at most (x3 greyed)
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused

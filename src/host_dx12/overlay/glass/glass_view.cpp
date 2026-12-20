@@ -113,6 +113,8 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("fg_offered", &fg_offered_);
     c.Bind("fg_can", &fg_can_);
     c.Bind("fg_count", &fg_count_);
+    c.Bind("fg_rate", &fg_rate_);
+    c.Bind("fg_output", &fg_output_);
     c.Bind("fg_x3", &fg_x3_);
     c.Bind("fg_model", &fg_model_);
     c.Bind("dlss_model", &dlss_model_);
@@ -418,6 +420,8 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(fg_offered_, s.fg_offered)) dirty("fg_offered");
     if (Assign(fg_can_, s.fg_can)) dirty("fg_can");
     if (Assign(fg_count_, s.fg_count)) dirty("fg_count");
+    if (Assign(fg_rate_, Rml::String(s.fg_rate))) dirty("fg_rate");
+    if (Assign(fg_output_, Rml::String(s.fg_output))) dirty("fg_output");
     if (Assign(fg_x3_, s.fg_x3)) dirty("fg_x3");
     if (Assign(fg_model_, s.fg_model)) dirty("fg_model");
     if (Assign(dlss_model_, s.dlss_model)) dirty("dlss_model");

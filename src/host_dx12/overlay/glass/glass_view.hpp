@@ -61,7 +61,7 @@ private:
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true;
     Rml::String nr_note_;
     int lod_ = 100;
-    Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
+    Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_, fg_rate_, fg_output_;
     int dlss_model_ = 255;
     float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;

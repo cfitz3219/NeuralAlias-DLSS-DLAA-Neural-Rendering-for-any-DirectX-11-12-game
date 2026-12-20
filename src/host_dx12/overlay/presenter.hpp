@@ -22,6 +22,7 @@
 // installed by overlay.cpp, which routes GetBuffer / GetCurrentBackBufferIndex /
 // ResizeBuffers / Present here and supplies the ORIGINAL entry points.
 #pragma once
+#include "core/fg_gameplay_rates.hpp"
 #include "host_dx12/overlay/screen_sync.hpp" // our own V-Sync (fg/our-own-screen-sync)
 
 #include <d3d12.h>
@@ -144,6 +145,7 @@ void SetFrameGenModel(uint32_t model);
 // Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
 // Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
 void SetFrameGeneration(uint32_t generated);
+na::fglive::GameplayRates LastGameplayRates(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
     uint32_t state = 0;    // na::fglive::kModelState*: 0 nothing asked, 1 being applied, 2 applied (the replacement has
