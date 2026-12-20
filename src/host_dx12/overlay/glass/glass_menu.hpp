@@ -22,9 +22,6 @@ struct MenuHost {
     void (*log)(const char* text) = nullptr; // one line, no line ending
 };
 
-// D-pad or left stick, A, B, and the shoulder buttons (previous / next control).
-enum PadBit : uint32_t { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, kPadAccept = 16, kPadBack = 32, kPadPrevious = 64, kPadNext = 128 };
-
 struct MenuInput {
     bool just_opened = false;
     bool have_mouse = false;

@@ -16,6 +16,11 @@ inline float FitScale(float scale, float screen_width)
     return room < need && need > 0 ? scale * room / need : scale;
 }
 
+// The controller as the menu sees it, from any pad (src/core/gamepad): the D-pad or left stick, the
+// confirm and back buttons (A and B on an Xbox pad, Cross and Circle on a PlayStation pad, A and B by
+// their printed letters on a Nintendo pad), and the shoulder buttons (previous / next control).
+enum PadBit : unsigned { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, kPadAccept = 16, kPadBack = 32, kPadPrevious = 64, kPadNext = 128 };
+
 enum class PictureStatus { Quiet, Preparing, Upscaled, UpscaledShaders, FailedToStart };
 
 inline const char* StatusLabel(PictureStatus status)

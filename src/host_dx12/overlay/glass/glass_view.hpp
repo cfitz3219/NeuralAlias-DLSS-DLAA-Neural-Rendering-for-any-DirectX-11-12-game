@@ -39,13 +39,25 @@ public:
     bool Animating() const;
     // A control inside the menu has the keyboard/controller focus.
     bool ControlFocused() const;
+    // The focus is on a slider (any of them: sharpening, Neural Rendering's two).
     bool SliderFocused() const;
+    // Back one step (B on a controller, Escape on the keyboard): the LOD list, then the Debug menu
+    // (back to the main cards), then More. The focus goes to the control that opened what was put
+    // away. False: nothing was open, so Back closes the menu.
+    bool Back();
+    // A held on the focused slider: the stick or D-pad moves its value. The ring turns white, and
+    // the value is saved once A is let go (as with a mouse drag), not at every step.
+    void SetAdjusting(bool adjusting);
+    bool Adjusting() const { return adjusting_; }
     // The menu's own pointer, for when the game hides the system one. Client pixels.
     void SetPointer(bool show, float x, float y);
     // The game's picture is blurred behind the glass this frame: the glass lets it through.
     void SetFrosted(bool frosted);
 
 private:
+    void FocusOn(const char* id);
+    bool Holding(Rml::Element* slider) const; // dragged by the pointer, or moved from the controller
+    bool adjusting_ = false;
     struct LevelRow { Rml::String name; bool offered = true; };
     Rml::Context* context_ = nullptr;
     Rml::ElementDocument* document_ = nullptr;

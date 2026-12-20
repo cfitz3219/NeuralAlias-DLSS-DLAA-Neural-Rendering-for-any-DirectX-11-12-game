@@ -8,8 +8,11 @@
 //    and, while the menu is open, show the game a still pointer, no buttons, no keys and a
 //    resting controller. Only the menu's own reads (t_own_read) see the real ones.
 // Home and Escape are read by polling, not from messages: a game that takes raw input only gets
-// no key messages at all.
+// no key messages at all. Every controller (Xbox, PlayStation, Nintendo, plain HID) is read by
+// core/gamepad on its own thread; Select + Start opens and closes the menu like Home.
 #include "vk_menu_input.hpp"
+
+#include "core/gamepad/pad_reader.hpp"
 
 #include <windows.h>
 #include <unknwn.h>
@@ -81,6 +84,7 @@ RECT g_saved_clip{};
 bool g_saved_clip_valid = false;
 
 bool g_home_was_down = false, g_escape_was_down = false;
+std::atomic<bool> g_pair_pressed{false}; // Select + Start went down together (set on the controller thread)
 
 void Say(const char* fmt, ...)
 {
@@ -166,6 +170,8 @@ template <int I> DWORD WINAPI DetourPad(DWORD index, PadState* state)
         state->buttons = 0;
         state->left_trigger = state->right_trigger = 0;
         state->lx = state->ly = state->rx = state->ry = 0;
+    } else if (r == ERROR_SUCCESS && state && na::pad::HidingOpenPair()) {
+        state->buttons = static_cast<WORD>(state->buttons & ~na::pad::kOpenPair); // Select + Start belong to the menu
     }
     return r;
 }
@@ -269,7 +275,9 @@ void InstallGuards()
         else std::snprintf(missing + std::strlen(missing), sizeof missing - std::strlen(missing), " %s", s.name);
     }
     const uint32_t di = InstallDirectInput();
-    // The controller: every XInput library the game has loaded; the menu reads through the first.
+    // The controller: every XInput library the game has loaded, and the usual one even if it has
+    // not (yet), so a game that loads it later gets the guarded copy; the menu reads through the first.
+    LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); // kept for the game's life
     const wchar_t* pads[kPadLibraries] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
     void* pad_detours[kPadLibraries] = {reinterpret_cast<void*>(&DetourPad<0>), reinterpret_cast<void*>(&DetourPad<1>), reinterpret_cast<void*>(&DetourPad<2>)};
     uint32_t pad = 0;
@@ -396,6 +404,12 @@ void SetWindow(void* window, void (*log)(const char*))
     if (pid != GetCurrentProcessId()) { Say("menu: input: the game's window belongs to another process; the menu has no mouse or keys"); return; }
     if (!g_menu_cursor) g_menu_cursor = LoadCursorW(nullptr, IDC_ARROW);
     InstallGuards();
+    // Every controller, read on its own thread; through the guarded XInput's unhooked entry when there is one.
+    na::pad::Config readers{};
+    readers.xinput_get_state = reinterpret_cast<void*>(g_menu_pad.load());
+    readers.on_open_pair = [] { g_pair_pressed.store(true, std::memory_order_release); };
+    readers.log = [](const char* line) { Say("menu: %s", line); };
+    na::pad::Start(readers);
     g_unicode = IsWindowUnicode(hwnd) != FALSE;
     g_hwnd = hwnd;
     const LONG_PTR previous = g_unicode ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&MenuWndProc))
@@ -423,6 +437,8 @@ void Poll(bool menu_open, Frame& out)
     out.reveal = home && !g_home_was_down && with_keys;
     out.toggle = home && !g_home_was_down && !with_keys;
     g_home_was_down = home;
+    // Select + Start on any controller: the same as Home, while the game is in front.
+    if (g_pair_pressed.exchange(false, std::memory_order_acq_rel) && focused) out.toggle = !out.toggle;
     if (menu_open) {
         const bool escape = focused && (RealAsync(VK_ESCAPE) & 0x8000) != 0;
         out.escape = escape && !g_escape_was_down;
@@ -450,18 +466,19 @@ void Poll(bool menu_open, Frame& out)
         out.draw_pointer = !(GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0);
         RECT clip{};
         if (GetClipCursor(&clip) && (clip.right - clip.left) < 8 && (clip.bottom - clip.top) < 8) ClipCursor(nullptr);
-        if (PfnXInputGetState read = g_menu_pad.load()) {
-            PadState s{};
-            if (read(0, &s) == ERROR_SUCCESS) {
+        {
+            bool connected = false;
+            const na::pad::State p = na::pad::Read(&connected); // every controller at once
+            if (connected) {
                 const SHORT dead = 7849 * 2; // a clear push, not a resting stick (XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE * 2)
-                if ((s.buttons & 0x0001) || s.ly > dead) out.pad |= kPadUp;
-                if ((s.buttons & 0x0002) || s.ly < -dead) out.pad |= kPadDown;
-                if ((s.buttons & 0x0004) || s.lx < -dead) out.pad |= kPadLeft;
-                if ((s.buttons & 0x0008) || s.lx > dead) out.pad |= kPadRight;
-                if (s.buttons & 0x1000) out.pad |= kPadAccept;
-                if (s.buttons & 0x2000) out.pad |= kPadBack;
-                if (s.buttons & 0x0100) out.pad |= kPadPrevious;
-                if (s.buttons & 0x0200) out.pad |= kPadNext;
+                if ((p.buttons & na::pad::kUp) || p.ly > dead) out.pad |= kPadUp;
+                if ((p.buttons & na::pad::kDown) || p.ly < -dead) out.pad |= kPadDown;
+                if ((p.buttons & na::pad::kLeft) || p.lx < -dead) out.pad |= kPadLeft;
+                if ((p.buttons & na::pad::kRight) || p.lx > dead) out.pad |= kPadRight;
+                if (p.buttons & na::pad::kConfirm) out.pad |= kPadAccept;
+                if (p.buttons & na::pad::kCancel) out.pad |= kPadBack;
+                if (p.buttons & na::pad::kShoulderL) out.pad |= kPadPrevious;
+                if (p.buttons & na::pad::kShoulderR) out.pad |= kPadNext;
             }
         }
     } else {

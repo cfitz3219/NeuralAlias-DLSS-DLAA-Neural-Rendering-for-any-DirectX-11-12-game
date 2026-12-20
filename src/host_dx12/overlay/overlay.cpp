@@ -24,6 +24,7 @@
 #include "host_dx12/adapters/tsushima/apply.hpp"
 #include "host_dx12/overlay/overlay.hpp"
 #include "host_dx12/overlay/input_handover.hpp"
+#include "core/gamepad/pad_reader.hpp"
 #include "host_dx12/overlay/present_queues.hpp"
 #include "host_dx12/overlay/boundary_fallback.hpp"
 #include "host_dx12/overlay/submission_tracking.hpp"
@@ -203,7 +204,7 @@ std::atomic<int> g_color_space{DXGI_COLOR_SPACE_CUSTOM}; // last SetColorSpace1 
 std::atomic<uint32_t> g_presented_format{0}; // the proxied chain's buffer format at its last present (status line)
 XInputGetStateFn g_orig_xinput[3] = {};
 std::atomic<XInputGetStateFn> g_menu_xinput{nullptr};
-uint64_t g_pad_retry_after=0; // render thread, under g_state.mutex
+std::atomic<HWND> g_pad_hwnd{nullptr}; // the game window, for Select + Start (read on the controller thread)
 
 std::atomic<ID3D12CommandQueue*> g_direct_queue{nullptr};
 
@@ -3004,10 +3005,13 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
 {
     DWORD r = g_orig_xinput[slot](idx, st);
     if (r == ERROR_SUCCESS && st) note_game_input();
-    if (r == ERROR_SUCCESS && st && idx == 0) {
+    if (r == ERROR_SUCCESS && st) {
         if (g_open.load(std::memory_order_acquire)) {
-            XINPUT_GAMEPAD neutral{};
+            XINPUT_GAMEPAD neutral{}; // every player's pad rests while the menu is open
             st->Gamepad = neutral;
+        } else if (na::pad::HidingOpenPair()) {
+            // Select + Start opened the menu (or closed it): the game never sees the pair.
+            st->Gamepad.wButtons &= static_cast<WORD>(~(XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START));
         }
     }
     return r;
@@ -3015,6 +3019,20 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
 DWORD WINAPI XInputDetour0(DWORD i, XINPUT_STATE* s) { return xinput_common(0, i, s); }
 DWORD WINAPI XInputDetour1(DWORD i, XINPUT_STATE* s) { return xinput_common(1, i, s); }
 DWORD WINAPI XInputDetour2(DWORD i, XINPUT_STATE* s) { return xinput_common(2, i, s); }
+
+// Controller thread: Select + Start (Back + Start, Share + Options, - and +) went down together.
+// The same as Home: opens or closes the menu, while the game is the window in front.
+void pad_open_pair()
+{
+    if (!g_menu_enabled.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
+    const HWND hwnd = g_pad_hwnd.load(std::memory_order_acquire);
+    if (!hwnd || GetForegroundWindow() != GetAncestor(hwnd, GA_ROOT)) return;
+    const bool open = !g_open.load(std::memory_order_relaxed);
+    g_open.store(open, std::memory_order_release);
+    na::eventlog::Emit("menu_home", "open=%u by=controller", open ? 1u : 0u);
+    request_cursor_sync(hwnd); // the pointer belongs to the window's thread
+}
+void pad_log(const char* line) { na::eventlog::Emit("controller", "%s", line); }
 
 ImGuiKey vk_to_key(int vk)
 {
@@ -3039,15 +3057,8 @@ ImGuiKey vk_to_key(int vk)
 void apply_input(bool just_opened)
 {
     ImGuiIO& io = ImGui::GetIO();
-    XINPUT_GAMEPAD fresh_pad{};
-    const auto now=GetTickCount64();
-    if (now>=g_pad_retry_after) {
-        bool connected=false;
-        fresh_pad=input::FreshPad(g_menu_xinput.load(std::memory_order_acquire),&connected);
-        // Disconnected XInput polling can be expensive. Keep sending releases
-        // between probes; a connected controller is sampled every menu frame.
-        g_pad_retry_after=connected ? 0 : now+1000;
-    }
+    // Every controller (Xbox, PlayStation, Nintendo, plain HID), read on its own thread (core/gamepad).
+    XINPUT_GAMEPAD fresh_pad=input::FromReader(na::pad::Read());
     std::lock_guard<std::mutex> lock(g_in.m);
     GetClientRect(g_state.hwnd, &g_in.client);
     if (just_opened) {
@@ -3199,7 +3210,7 @@ void discard_menu_init_locked()
     }
     if(g_state.hwnd && g_state.orig_wndproc)
         SetWindowLongPtrW(g_state.hwnd,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(g_state.orig_wndproc));
-    g_state.orig_wndproc=nullptr;g_state.hwnd=nullptr;g_state.swapchain=nullptr;
+    g_state.orig_wndproc=nullptr;g_state.hwnd=nullptr;g_pad_hwnd.store(nullptr);g_state.swapchain=nullptr;
     g_state.imgui_ready=false;g_state.buffers_ready=false;
     glass_stop_locked();
     g_state.frames.clear();g_state.imgui_slot_fences.clear();g_state.list.Reset();
@@ -3293,6 +3304,7 @@ bool ensure_init_locked(IDXGISwapChain* sc)
     DXGI_SWAP_CHAIN_DESC desc{};
     sc->GetDesc(&desc);
     g_state.hwnd = desc.OutputWindow;
+    g_pad_hwnd.store(desc.OutputWindow, std::memory_order_release);
     {
         // GetWindowText sends WM_GETTEXT inside this process. The window
         // thread can be waiting for this Present, so never ask it to reply.
@@ -3723,13 +3735,7 @@ na::glass::MenuInput glass_input(bool just_opened)
 {
     na::glass::MenuInput in{};
     in.just_opened = just_opened;
-    XINPUT_GAMEPAD fresh_pad{};
-    const auto now = GetTickCount64();
-    if (now >= g_pad_retry_after) {
-        bool connected = false;
-        fresh_pad = input::FreshPad(g_menu_xinput.load(std::memory_order_acquire), &connected);
-        g_pad_retry_after = connected ? 0 : now + 1000;
-    }
+    XINPUT_GAMEPAD fresh_pad = input::FromReader(na::pad::Read()); // every controller (core/gamepad)
     std::lock_guard<std::mutex> lock(g_in.m);
     GetClientRect(g_state.hwnd, &g_in.client);
     if (just_opened) {
@@ -5903,7 +5909,10 @@ bool StartMenu()
     if(g_menu_enabled.load(std::memory_order_acquire) && g_input_hooks.load()==8)return true;
     if(g_fail_menu_start.exchange(false))return false;
     g_menu_cursor=LoadCursorW(nullptr,IDC_ARROW);
-    // Controller: hook whichever XInput modules the game already loaded.
+    // Controller: hook whichever XInput modules the game already loaded, and the usual one even if
+    // it has not (yet): a game that loads it later gets the guarded copy, and the menu reads every
+    // pad through its unhooked entry (core/gamepad also reads PlayStation, Nintendo and HID pads).
+    LoadLibraryExW(L"xinput1_4.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); // pinned for the game's life, like dinput8
     const wchar_t* mods[3] = {L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll"};
     void* detours[3] = {reinterpret_cast<void*>(&XInputDetour0),
                         reinterpret_cast<void*>(&XInputDetour1),
@@ -5920,6 +5929,11 @@ bool StartMenu()
         }
     }
     g_gamepad_hooked.store(hooked);
+    na::pad::Config pads{};
+    pads.xinput_get_state = reinterpret_cast<void*>(g_menu_xinput.load(std::memory_order_acquire));
+    pads.on_open_pair = &pad_open_pair;
+    pads.log = &pad_log;
+    na::pad::Start(pads);
     install_input_hooks(); // A44: the game sees no mouse/keyboard while the menu is open
     const bool ready=g_input_hook_targets[0] && g_input_hook_targets[2]; // essentials; cursor/controller hooks may degrade
     g_menu_enabled.store(ready,std::memory_order_release);
@@ -6056,7 +6070,6 @@ bool Stop()
     g_state.buffers_ready = false;
     g_state.was_open = false;
     g_menu_xinput.store(nullptr,std::memory_order_release);
-    g_pad_retry_after=0;
     g_initialized.store(0, std::memory_order_release);
     g_menu_enabled.store(false,std::memory_order_release);
     g_core_started.store(false,std::memory_order_release);
