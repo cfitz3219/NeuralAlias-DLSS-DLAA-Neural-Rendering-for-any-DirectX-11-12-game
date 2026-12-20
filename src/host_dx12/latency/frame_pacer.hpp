@@ -35,7 +35,7 @@ struct PacerRule {
     static constexpr float kGain = 0.25f;
     static constexpr float kCapMs = 50.f;
     static constexpr uint32_t kProbeFrames = 24, kSettleFrames = 4, kStaleFrames = 48, kCheckFrames = 48;
-    static constexpr float kReprobeMs = 10000.f, kRestMs = 2000.f, kLongRestMs = 10000.f;
+    static constexpr float kRestMs = 2000.f, kLongRestMs = 10000.f;
     enum class Phase : uint8_t { Probe, Run, Rest };
 
     Phase phase = Phase::Probe;
@@ -45,6 +45,7 @@ struct PacerRule {
     float stuck0 = 0, queue0 = 0, interval0 = 0; // measured with no wait, at the last probe
     float demand = 0;        // stuck + wait: what would wait at the hand-over without us
     bool door_on = false;    // the hand-over line is being moved
+    bool door_blocked = false; // waiting first was shown not to shorten the hand-over: not tried again until a Reset
     uint32_t n = 0, m = 0, run_n = 0;
     float sum_stuck = 0, sum_queue = 0, sum_interval = 0, run_stuck = 0, elapsed_ms = 0, rest_ms = 0;
     uint64_t engaged = 0, rested = 0, not_movable = 0, hitches = 0, resets = 0;
@@ -67,7 +68,7 @@ struct PacerRule {
     // describe another workload. Let go of the wait and measure again.
     void Reset(const char* reason = "settings or scene changed; measuring again with no wait")
     {
-        ++resets; game = card = interval = 0; card_age = 1000000; door_on = false; demand = 0;
+        ++resets; game = card = interval = 0; card_age = 1000000; door_on = false; door_blocked = false; demand = 0;
         Begin(Phase::Probe, reason);
     }
     void Rest(float ms, const char* reason) { ++rested; rest_ms = ms; door_on = false; Begin(Phase::Rest, reason); }
@@ -91,11 +92,11 @@ struct PacerRule {
             if (++n > kSettleFrames) { sum_stuck += f.stuck_ms; sum_queue += f.queue_ms; sum_interval += f.interval_ms; ++m; }
             if (m < kProbeFrames) return 0;
             stuck0 = sum_stuck / float(m); queue0 = sum_queue / float(m); interval0 = sum_interval / float(m);
-            if (stuck0 < kTargetMs + 0.25f && queue0 < kTargetMs + 0.25f) {
+            if ((door_blocked || stuck0 < kTargetMs + 0.25f) && queue0 < kTargetMs + 0.25f) {
                 Rest(kRestMs, "nothing waits at the hand-over or in front of the card; no wait needed");
                 return 0;
             }
-            door_on = stuck0 >= kTargetMs + 0.25f; demand = stuck0;
+            door_on = !door_blocked && stuck0 >= kTargetMs + 0.25f; demand = stuck0;
             Begin(Phase::Run, door_on ? "finished frames wait at the hand-over; that wait is moved to the start of the frame"
                                       : "finished frames queue in front of the card; that wait is moved to the start of the frame");
             ++engaged;
@@ -106,8 +107,9 @@ struct PacerRule {
             // Repeated cuts can also mean the load rose since the no-wait measurement: measure again.
             if (scale < 0.4f && elapsed_ms >= 2000.f) { scale = 0.6f; Begin(Phase::Probe, "frame rate fell; measuring again with no wait"); return wait = 0; }
             wait = scale * Decide(f, false);
-            // The hand-over estimate is only as fresh as its last no-wait measurement.
-            if (phase == Phase::Run && door_on && !CardFresh() && elapsed_ms >= kReprobeMs) Begin(Phase::Probe, "measuring again with no wait");
+            // No timed re-measuring: the wait is never dropped on a schedule (no on/off cycling). The hand-over
+            // estimate follows stuck + wait every frame; only a real change (Reset) or a lasting fall in frame
+            // rate measures again.
             return wait;
         }
         return wait = 0;
@@ -138,7 +140,7 @@ private:
                 run_stuck += f.stuck_ms;
                 if (++run_n == kCheckFrames && run_stuck / float(kCheckFrames) > 0.7f * stuck0 && wait >= 0.5f * (stuck0 - kTargetMs)) {
                     // Waiting first did not shorten the hand-over: that time is the call's own cost, not a line.
-                    ++not_movable; door_on = false; by_door = 0;
+                    ++not_movable; door_on = false; door_blocked = true; by_door = 0;
                     if (!CardFresh()) { Rest(kLongRestMs, "waiting before the frame did not shorten the hand-over; that time is not a line"); return 0; }
                 }
             }
