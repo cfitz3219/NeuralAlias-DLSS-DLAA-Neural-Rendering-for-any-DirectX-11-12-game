@@ -4778,6 +4778,28 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
                                  static_cast<double>(na::present::GetStats().display_hz));
     if (scene.w && scene.h) sw::Scene(scene.w, scene.h);
     const ctl::Status c = ctl::Get();
+    // A game that saved a size it was told in an earlier session (its own settings) starts at that size. Nothing here
+    // changes its settings: it is said once, with the screen it is on, so the log shows why the picture is small.
+    static std::atomic<bool> s_start_checked{false};
+    if (c.buffers.w && c.buffers.h && c.commits == 0 && !s_start_checked.exchange(true)) {
+        const na::native_present::SizeState ss = na::native_present::GetSizeState();
+        MONITORINFO mi{sizeof mi};
+        bool on_screen = false;
+        if (ss.hwnd) {
+            const na::native_present::NativeScope native; // the real screen, not the one the game is told
+            on_screen = GetMonitorInfoW(MonitorFromWindow(ss.hwnd, MONITOR_DEFAULTTONEAREST), &mi) != FALSE;
+        }
+        const LONG mw = mi.rcMonitor.right - mi.rcMonitor.left, mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        const auto near_fraction = [&](double f) {
+            return std::abs(double(c.buffers.w) - mw * f) <= 2.0 && std::abs(double(c.buffers.h) - mh * f) <= 2.0;
+        };
+        if (on_screen && mw > 0 && mh > 0 && (near_fraction(0.5) || near_fraction(2.0 / 3.0) || near_fraction(0.667))) {
+            char row[240];
+            snprintf(row, sizeof row, "small_window start_size=%ux%u screen=%ldx%ld: the game starts at a smaller-window size "
+                     "(it may have saved one it was told before); shown as it is\r\n", c.buffers.w, c.buffers.h, mw, mh);
+            status_note(row);
+        }
+    }
     if (!ctl::Same(c.buffers, g_sw_buffers)) {
         g_sw_buffers = c.buffers;
         sw::Buffers(now, c.buffers.w, c.buffers.h, c.output.w, c.output.h);
