@@ -180,6 +180,7 @@ void NrScope(char* out, size_t capacity);
 ID3D12Resource* NrHandoffForTests(D3D12_RESOURCE_STATES* state);
 // The HUD sheet was learned again (live DLAA): the still-area steadying drops its pair of frames.
 void NoteHudRelearn();
+bool HudGameplayRequested();
 // F8 with x2 on: the pictures actually presented next are saved, `triples` generated pictures with the
 // real frames before and after each (previous-real / generated / next-real), with frame ids and present
 // results, to LocalAppData\NeuralAlias\captures\fgout-<time>-<exe>-p<pid>. The pictures are read

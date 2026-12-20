@@ -90,6 +90,7 @@ struct Snapshot {
     bool lod_can = true;        // false: the number sets itself here and cannot be picked
     std::string lod_word;       // "Applied", "Preparing" or empty
     // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
+    bool frame_pacer = false;
     bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
     int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
     std::string reflex_note;     // what times it in this game, or the measured delay

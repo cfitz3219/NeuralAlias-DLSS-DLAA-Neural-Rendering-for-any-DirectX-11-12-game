@@ -146,6 +146,9 @@ inline InputMatch MatchInputs(const FrameInfo& f, const EvalInputs& in)
         ? InputMatch::ScaledScene : InputMatch::WrongSize;
 }
 
+// Start asynchronous setup only, using the current owned scene while the HUD is checked.
+void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f);
+
 // Records the generated frames for `f` on `list` (open, ours, executed by
 // the caller on the game's direct queue AFTER the game's frame). Writes
 // outputs[0..n-1] (UNORDERED_ACCESS at rest, back-buffer format, display

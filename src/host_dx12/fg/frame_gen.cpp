@@ -452,13 +452,13 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
 // What Generate may do this frame. Ready: the feature for this frame's sizes is here. Starting: it is being made
 // beside the game (asked for now, or still running); real frames only meanwhile. Failed: latched, with the reason.
 enum class FeatureNow { Failed, Ready, Starting };
-FeatureNow ensure_feature_locked(const FrameInfo& f)
+FeatureNow ensure_feature_locked(const FrameInfo& f, const State::InputReceipt* warm = nullptr)
 {
     const bool ui = f.hudless && f.ui, ui_alpha = f.hudless && f.ui_alpha;
     // The live presenter supplies a HUD-free scene and pastes its own HUD after generation.
     // NVIDIA's HDR input is 10-bit PQ. A game can still present its real pictures in linear scRGB.
     const bool convert_hdr = f.hdr && f.format == DXGI_FORMAT_R16G16B16A16_FLOAT && !f.hudless && !f.ui && !f.ui_alpha;
-    const State::FeatureKey want{f.width, f.height, g.in_w, g.in_h, convert_hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : f.format,
+    const State::FeatureKey want{f.width, f.height, warm ? warm->in.render_w : g.in_w, warm ? warm->in.render_h : g.in_h, convert_hdr ? DXGI_FORMAT_R10G10B10A2_UNORM : f.format,
                                  f.hudless ? 1u : 0u, (ui ? 1u : 0u) | (ui_alpha ? 2u : 0u), convert_hdr};
     const State::FeatureKey have{g.feat_w, g.feat_h, g.feat_rw, g.feat_rh, g.feat_format, g.feat_hudless, g.feat_ui, static_cast<bool>(g.hdr10)};
     if (g.feature && have == want) return FeatureNow::Ready;
@@ -508,8 +508,10 @@ FeatureNow ensure_feature_locked(const FrameInfo& f)
     } else {
         g.max_supported = 1;
     }
-    const uint32_t mv_format = g.motion_copy ? static_cast<uint32_t>(g.motion_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
-    const uint32_t depth_format = g.depth_copy ? static_cast<uint32_t>(g.depth_copy->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
+    const auto& motion = warm ? warm->motion : g.motion_copy;
+    const auto& depth = warm ? warm->depth : g.depth_copy;
+    const uint32_t mv_format = motion ? static_cast<uint32_t>(motion->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R16G16_FLOAT);
+    const uint32_t depth_format = depth ? static_cast<uint32_t>(depth->GetDesc().Format) : static_cast<uint32_t>(DXGI_FORMAT_R32_FLOAT);
     g.making = 1;
     std::thread(make_feature, want, g.epoch, g.rt, g.device, mv_format, depth_format).detach();
     return FeatureNow::Starting;
@@ -870,6 +872,34 @@ static void prepare_live_motion_locked(ID3D12GraphicsCommandList* list, const Fr
             milestone("motion prepared for Frame Generation (stationary zeros preserved, continuous subpixel guide)", false, "typed UAV stores of the motion format are not supported, or no memory; the motion goes as measured");
         }
     }
+}
+
+// Only prepare the NVIDIA feature. No picture, interpolation, retirement or consumption
+// of the input receipt. Generate still checks the actual frame and adopts a matching key.
+void PrepareDuringSearch(ID3D12Device* device, const FrameInfo& f)
+{
+#if defined(NA_HAVE_NGX_SDK)
+    if (!device || !f.queue || !f.submitted_scene || f.picture.source == nr::FrameSource::External ||
+        !settings::EffectsReady() || !settings::Get().fg_enabled.load(std::memory_order_relaxed) ||
+        dlss::UpscalerSwitchPending() || dlss::UsingFsr316()) return;
+    std::lock_guard<std::mutex> lock(g.m);
+    if (g.making || g.feature || g.made.feature || g.latched.load() || !HasRuntime()) return;
+    State::InputReceipt snapshot;
+    {
+        std::lock_guard<std::mutex> inputs(g.input_m);
+        if (!g.ready.list || g.device.Get() != device || g.ready.queue.Get() != f.queue ||
+            !g.ready.motion || !g.ready.depth || g.inputs_held.load()) return;
+        snapshot = g.ready;
+    }
+    const auto match = MatchInputs(f, snapshot.in);
+    if ((match != InputMatch::Exact && match != InputMatch::ScaledScene) ||
+        (!snapshot.in.camera_free && (!snapshot.in.camera_valid ||
+         (f.engine_frame && snapshot.in.engine_frame != f.engine_frame)))) return;
+    if (ensure_feature_locked(f, &snapshot) == FeatureNow::Starting)
+        na::eventlog::Emit("fg_feature", "preparing during HUD validation, frame=%llu", static_cast<unsigned long long>(f.picture.ordinal));
+#else
+    (void)device; (void)f;
+#endif
 }
 
 uint32_t Generate(ID3D12GraphicsCommandList* list, ID3D12Device* device, const FrameInfo& f,

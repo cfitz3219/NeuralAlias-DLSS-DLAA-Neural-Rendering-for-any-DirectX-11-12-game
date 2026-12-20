@@ -13,6 +13,10 @@
 #include <mutex>
 #include <atomic>
 #include <intrin.h>
+#include <deque>
+#include <condition_variable>
+#include "host_dx12/latency/frame_pacer.hpp"
+#include "core/referee_frame_pacer.hpp"
 
 namespace na::latency {
 thread_local const void* pending_graphics_source = nullptr;
@@ -112,6 +116,9 @@ uint64_t NowUs()
     return static_cast<uint64_t>(now.QuadPart / frequency * 1000000 + now.QuadPart % frequency * 1000000 / frequency);
 }
 
+} // namespace
+#include "dx11_pacer.inl"
+namespace {
 // Use the bound chain's own rendering device. Keep the presentation path available for
 // bridged games whose driver only supports Reflex on the device doing the final Present.
 Microsoft::WRL::ComPtr<IUnknown> ResolveDevice(IDXGISwapChain* chain, const char** kind, HWND* window,
@@ -129,6 +136,9 @@ Microsoft::WRL::ComPtr<IUnknown> ResolveDevice(IDXGISwapChain* chain, const char
         // device that renders the game. Never put Sleep and its markers on different devices.
         if (d11) {
             d11->GetImmediateContext(&context);
+            if (context && pacer_allowed.load()) {
+                *kind = "d3d12_presenting_dx11"; out = d12; return out;
+            }
             // The first GetSleepStatus can precede initialization of the mode.
             fallback = d12; *kind = "d3d11_render"; out = d11; return out;
         }
@@ -210,6 +220,8 @@ NvAPI_Status __cdecl SetMode(IUnknown* dev, NV_SET_SLEEP_MODE_PARAMS* params) {
         device_identity = dev; applied = -2; last_native_frame = 0; last_poll = 0;
         ++timing_generation;
     }
+    pacer_route.store(false); // game has taken control
+    driver_released.store(false);
     game_params = *params; have_game_params = true; applied_generic = false;
     const int requested = settings::Get().reflex_mode.load();
     const bool effects_ready=settings::EffectsReady();
@@ -256,7 +268,8 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
     std::unique_lock<std::mutex> lock(control, std::try_to_lock);
     if (!lock.owns_lock()) return;
     const auto now = GetTickCount64();
-    const int requested = settings::Get().reflex_mode.load();
+    const int requested = SelectedMode();
+    const int driver_mode = UsesFramePacer() && requested >= 0 ? 0 : requested;
     const bool new_device = device_identity != device;
     if (new_device) {
         device_identity = device; applied = -2; have_game_params = false; last_poll = 0; last_native_frame = 0;
@@ -296,8 +309,8 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
         else {
             NV_SET_SLEEP_MODE_PARAMS p = have_game_params ? game_params : NV_SET_SLEEP_MODE_PARAMS{};
             p.version = NV_SET_SLEEP_MODE_PARAMS_VER;
-            p = SubmissionMode(p, requested, generic);
-            s.overlap_mode = generic && requested > 0 ? 1u : 0u;
+            p = SubmissionMode(p, driver_mode, generic);
+            s.overlap_mode = generic && driver_mode > 0 ? 1u : 0u;
             s.set_result = set_mode(device, &p);
             s.overlap_result = s.overlap_mode ? s.set_result : -1;
             if (s.overlap_mode && s.set_result != NVAPI_OK) {
@@ -377,18 +390,18 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
                 if (s.native_samples) s.native_render_ms /= static_cast<float>(s.native_samples);
             }
             const bool confirmed = s.foreground && s.set_result == NVAPI_OK && s.status_valid &&
-                                   (s.low_latency != 0) == (requested > 0);
+                                   (s.low_latency != 0) == (driver_mode > 0);
             s.recent.FinishPoll(now, confirmed);
             if (s.recent.confirmed && !s.recent.mixed) s.last_gameplay = s.recent;
         }
         if (from_present) {
             const bool ok = s.status_valid && (requested < 0 || (s.set_result == NVAPI_OK &&
-                            (s.low_latency != 0) == (requested > 0)));
+                            (s.low_latency != 0) == (driver_mode > 0)));
             bool retry = false;
             {
                 std::lock_guard<std::mutex> read(present_lock);
                 if (device == present_device.Get()) {
-                    const bool pacing = RenderDeviceCheck::Pacing(requested > 0, s.game_sleep != 0,
+                    const bool pacing = RenderDeviceCheck::Pacing(driver_mode > 0, s.game_sleep != 0,
                         s.sleep_interval_us, window_calls, window_sleep_us);
                     window_calls = window_sleep_us = 0;
                     if (regular_poll) {
@@ -408,13 +421,15 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
             if (retry && !external_owner.load()) {
                 NV_SET_SLEEP_MODE_PARAMS retry_mode{};
                 retry_mode.version = NV_SET_SLEEP_MODE_PARAMS_VER;
-                retry_mode = ModeRequest(retry_mode, requested);
+                retry_mode = ModeRequest(retry_mode, driver_mode);
                 // A mode the driver did not confirm gets a standard-mode retry.
                 s.set_result = set_mode(device, &retry_mode);
                 s.overlap_mode = 0;
             }
         }
     }
+    if (from_present) driver_released.store(UsesFramePacer() && generic && s.status_valid &&
+        s.set_result == NVAPI_OK && !s.low_latency);
     s.game_mode_calls = game_calls.load();
     if (tlou1::TimingAttached()) {
         Microsoft::WRL::ComPtr<ID3D12Device> d12; // the engine adapter's games are DX12
@@ -430,7 +445,7 @@ Stats GetStats() {
     Stats s;
     { std::lock_guard<std::mutex> lock(stats_lock); s = stats; }
     // The menu can redraw before the first Present with the new settings.
-    const auto current = ReadingSettings(settings::Get().reflex_mode.load());
+    const auto current = ReadingSettings(SelectedMode());
     if (!(s.recent.settings == current)) {
         s.recent.Restart(current, 0);
         s.last_gameplay = s.recent;
@@ -563,6 +578,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
 {
     if (!shot.Current(timing_generation.load()) || external_owner.load() || tlou1::TimingAttached()) return;
     Microsoft::WRL::ComPtr<IUnknown> device;
+    PacerMark(shot, index, end, result, worker);
     bool queue_mark = false, renderer_mark = false;
     {
         std::lock_guard<std::mutex> lock(present_lock);
@@ -611,7 +627,7 @@ void MarkPresentation(Submission shot, ID3D12CommandQueue* private_queue, unsign
         if (result == S_OK) {
             ++shown.real_ok;
             proxy_budget.Presented();
-            if (status == NVAPI_OK && shot.mode == settings::Get().reflex_mode.load())
+            if (status == NVAPI_OK && shot.mode == SelectedMode())
                 completed_modes.Record(shot.frame, shot.mode, shown.generated_id == shot.frame ? shown.generated_this_frame : 0, shot.menu);
         }
         shown.generated_this_frame = 0;
@@ -622,6 +638,8 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
 {
     PresentToken token;
     if (t_present_depth++ != 0) return token; // DXGI's or another layer's Present inside the game's: not a new frame
+    local_frame = direct_begin = 0;
+    const uint64_t entry = NowUs();
     t_game_chain = nullptr;
     t_game_queue = nullptr;
     t_shot = {};
@@ -651,6 +669,10 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         if (rebound || present_timing != timing) {
             ++timing_generation; signals = {}; proxy_budget = {}; async_disabled = false;
         }
+        if (rebound || timing != Timing::Present) {
+            pacer_route.store(false);
+            driver_released.store(false);
+        }
         present_timing = timing; present_why = why;
         token.binding_generation = binding.switches;
         if (rebound) { cpu_to_present = {}; completed_modes = {}; sleep_samples = {}; present_frames.Reset(); }
@@ -671,6 +693,10 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         std::lock_guard<std::mutex> lock(present_lock);
         if (binding.switches != token.binding_generation) return token;
         present_device = std::move(resolved); present_kind = kind; present_window = found;
+        // Only the native D3D11 proxy has both the game context and a
+        // presenting D3D12 device. A native DX12 chain never enters Pacer.
+        pacer_route.store(context && pacer_allowed.load() && !fallback &&
+                          strcmp(kind, "d3d12_presenting_dx11") == 0);
         presentation_fallback = std::move(fallback); game_context = std::move(context);
         render_check = {};
         fallback_reason = "none";
@@ -689,7 +715,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         }
         device = present_device; window = present_window;
         present_owner.store(device.Get(), std::memory_order_release);
-        const int mode = settings::Get().reflex_mode.load();
+        const int mode = SelectedMode();
         float ms = 0;
         if (present_frames.CpuTimeToPresent(NowUs(), mode, ms)) {
             cpu_to_present.Add(mode, ms);
@@ -707,6 +733,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         if (r != NVAPI_OK) SignalError(r);
         else t_shot = {frame, timing_generation.load(), token.frame_mode, menu_open};
     }
+    PacerBegin(t_shot, window, entry);
     token.timed = true; token.frame = frame; token.device = std::move(device);
     return token;
 }
@@ -763,6 +790,8 @@ void GamePresentEnd(const PresentToken& token)
         }
         if (due) na::on12::ConsumeDeferredLatency(t_game_chain);
     }
+    if (result == NVAPI_OK && local_frame) PacerWait(token.frame, before);
+    local_frame = 0;
     const uint64_t wake = NowUs();
     uint64_t next = 0;
     bool split = false;
@@ -777,7 +806,7 @@ void GamePresentEnd(const PresentToken& token)
         sleep_samples.Add(slept_ms);
         if (result == NVAPI_OK) { ++window_calls; window_sleep_us += driver_us; }
         if (!present_frames.open) {
-            next = present_frames.Start(wake, settings::Get().reflex_mode.load());
+            next = present_frames.Start(wake, SelectedMode());
             t_observe_frame = next;
             pending_graphics_source = game_context ? static_cast<const void*>(game_context.Get()) : t_game_queue;
             split = signals.Begin(next, pending_graphics_source != nullptr);

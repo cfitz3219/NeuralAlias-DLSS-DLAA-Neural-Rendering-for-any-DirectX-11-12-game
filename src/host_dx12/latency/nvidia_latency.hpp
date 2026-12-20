@@ -52,6 +52,16 @@ struct Stats {
 void Initialize();
 // Hidden switch [latency] present_timed (default 1): 0 keeps NeuralAlias from timing Reflex at Present.
 void SetPresentTimingAllowed(bool allowed);
+void SetPacerAllowed(bool allowed);
+bool UsesFramePacer();
+float AppliedFrameGenWait();
+void PacerCopy(ID3D12Fence*, uint64_t value);
+void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, uint64_t admission,
+                     unsigned width, unsigned height, bool cut);
+void PacerEnqueued(Submission, unsigned backlog, float blocked);
+void PacerPresented(Submission, unsigned accepted, bool real, bool missed, float slot_ms);
+int PacerStatusLine(char* line, size_t size);
+bool StopPacer();
 // The driver's mode, Sleep and marker functions were all reached (an NVIDIA graphics card and driver).
 bool DriverReady();
 // Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,

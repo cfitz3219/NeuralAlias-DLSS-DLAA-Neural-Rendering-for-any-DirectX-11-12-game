@@ -65,6 +65,7 @@ private:
     int dlss_model_ = 255;
     float dm_hl_[2] = {-1.f, -1.f};
     int fg_count_ = 0, fg_model_ = 0, nr_model_ = 0, nr_strength_ = 100, nr_paper_white_ = 200;
+    bool frame_pacer_ = false;
     bool reflex_offered_ = false;
     int reflex_ = 1;
     Rml::String reflex_note_;

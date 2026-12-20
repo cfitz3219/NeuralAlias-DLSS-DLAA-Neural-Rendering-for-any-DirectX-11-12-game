@@ -1085,10 +1085,12 @@ int format_path_line(char* lm, size_t size, const na::latency::Stats& l)
 }
 int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
-    const int sw = na::settings::Get().reflex_mode.load();
+    const bool pacer = na::latency::UsesFramePacer();
+    const int raw = na::settings::Get().reflex_mode.load();
+    const int sw = pacer && raw > 0 ? 1 : raw;
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
     return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fallback_reason=%s | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation_requested=%u why=\"%s\"\r\n",
-                  na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? "On" : "game", latency.present_device,
+                  na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? (pacer ? "Pacer" : "On") : "game", latency.present_device,
                   static_cast<unsigned long long>(latency.present_frames), static_cast<unsigned long long>(latency.present_sleeps),
                   static_cast<unsigned long long>(latency.present_errors), latency.present_result, latency.sleep_ms, latency.sleep_p95,
                   latency.native_render_ms, latency.render_p95, latency.gpu_frame_ms, latency.latency_result, latency.latency_polls,
@@ -1218,6 +1220,8 @@ void write_status_line()
         count = format_path_line(reflex, sizeof reflex, l);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         count = format_reflex_line(reflex, sizeof reflex, l);
+        if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
+        count = na::latency::PacerStatusLine(reflex, sizeof reflex);
         if (count > 0) append_status_text(reflex, (std::min)(count, int(sizeof reflex) - 1));
         write_fglive_line();
         write_vram_line();
@@ -1874,6 +1878,8 @@ void write_status_line()
     ln = format_path_line(lm, sizeof lm, latency);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = format_reflex_line(lm, sizeof lm, latency);
+    if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
+    ln = na::latency::PacerStatusLine(lm, sizeof lm);
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
     ln = snprintf(lm, sizeof(lm), "reflex_observers sleep=%u marker=%u dropped=%llu (incoming calls, not engine-placement qualification)\r\n", latency.sleep_observer, latency.marker_observer, static_cast<unsigned long long>(latency.audit_dropped));
     if (ln > 0) WriteFile(f, lm, static_cast<DWORD>((std::min)(ln, static_cast<int>(sizeof(lm)-1))), &written, nullptr);
@@ -5963,7 +5969,7 @@ bool Stop()
         g_stop_incomplete.store(1, std::memory_order_release);
         return false;
     }
-    if(!na::background::Stop(5000)){
+    if(!na::latency::StopPacer() || !na::background::Stop(5000)){
         g_stop_incomplete.store(1,std::memory_order_release);return false;
     }
     g_stop_incomplete.store(0, std::memory_order_release);

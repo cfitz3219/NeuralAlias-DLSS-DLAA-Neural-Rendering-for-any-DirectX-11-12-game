@@ -112,6 +112,7 @@ char g_steady_refused[112] = "";
 std::atomic<uint64_t> g_steady_frames{0}, g_steady_off{0}, g_steady_changed{0}, g_steady_counted{0};
 std::atomic<uint64_t> g_drop_gap{0}, g_drop_reset{0}, g_drop_motion{0}, g_drop_relearn{0}, g_drop_resize{0}, g_drop_refused{0};
 std::atomic<uint64_t> g_hud_epoch{0};
+std::atomic<bool> g_hud_gameplay{false};
 std::atomic<uint64_t> g_skip_display{0};
 std::atomic<float> g_display_reported{0.f};
 char g_display_dynamic[64] = "";
@@ -214,6 +215,7 @@ struct Job {
     bool read_runtime_veto = false;
     uint64_t referee_resume = 0;
     uint64_t referee_generation = 0;
+    LONGLONG activation = 0;
     uint64_t engine_frame = 0;
     UINT sync = 0;
     UINT flags = 0;
@@ -230,6 +232,8 @@ struct Chain {
     bool referee_held_generated = false;
     uint64_t referee_resume = 0;
     uint64_t referee_generation = 1;
+    uint32_t activation_count = 0;
+    std::atomic<LONGLONG> activation{0}; // first eligible Present through first accepted intermediate
     std::mutex m;                       // hook-side state
     IDXGISwapChain* sc = nullptr;
     ComPtr<IDXGISwapChain3> sc3;
@@ -998,7 +1002,8 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
                         ID3D12CommandAllocator* alloc, UINT sync, UINT flags, bool no_wait = false, uint64_t engine_frame = 0,
                         UINT query = UINT_MAX, int off_slot = -1, CaptureShot* shot = nullptr,
                         const na::referee::gpu::Presentation* picture = nullptr, PictureResultFn result = nullptr,
-                        const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0)
+                        const DXGI_PRESENT_PARAMETERS* pp = nullptr, const Job* work = nullptr, unsigned generated_index = 0,
+                        bool* confirmed = nullptr)
 {
     if (!g_orig.get_index || !g_orig.get_buffer || !g_orig.present) return DXGI_ERROR_WAS_STILL_DRAWING;
     UINT idx = g_orig.get_index(c.sc3.Get());
@@ -1062,6 +1067,7 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
     }
     const bool accepted = hr == S_OK && full_picture;
+    if (confirmed) *confirmed = accepted;
     if (picture && picture->swapchain) {
         na::referee::gpu::PresentResult(picture->swapchain, picture->ordinal, accepted);
         if (result) result(*picture, accepted);
@@ -1223,6 +1229,7 @@ void capture_write(Chain& c)
 // The game is told through last_hr and runs its own recovery.
 void abandon_job(Chain& c, Slot& s, ID3D12CommandQueue* pq, const Job& job, const char* why)
 {
+    na::latency::PacerPresented(job.reflex, 0, false, true, 0);
     finish_generated_resume(c, job.referee_resume, false);
     c.last_hr.store(DXGI_ERROR_DEVICE_REMOVED);
     release_slot(c, s, pq);
@@ -1427,6 +1434,9 @@ DWORD WINAPI present_thread(LPVOID p)
         // Keep all real submissions and their receipts. If a newer group is
         // already complete, retire this one's real frame immediately and
         // let the flip queue choose the latest complete image at refresh.
+        const auto gaps_before = refresh_gaps;
+        unsigned generated_ok = 0;
+        bool group_late = false, real_ok = false;
         const bool stale = synced && job.count && c.cap.state != 3 && newer_group_ready(c);
         if (synced && !stale && job.count) {
             if (ready.QuadPart >= retry_stats) {
@@ -1479,7 +1489,7 @@ DWORD WINAPI present_thread(LPVOID p)
                 QueryPerformanceCounter(&now);
             }
             bool late = now.QuadPart > target + static_cast<LONGLONG>(2.0 * ticks_per_ms);
-            if (late) g_late.fetch_add(1, std::memory_order_relaxed);
+            if (late) { group_late = true; g_late.fetch_add(1, std::memory_order_relaxed); }
             if (i < job.count) {
                 if (!may_show_generated(c, job)) continue;
                 const double drop_after_ms = interval_ms > 4.0 ? interval_ms : 4.0;
@@ -1491,9 +1501,20 @@ DWORD WINAPI present_thread(LPVOID p)
                     continue;
                 }
                 CaptureShot* shot = c.cap.jobs_seen ? capture_shot(c, "generated", job.frame_id, job.engine_frame) : nullptr;
+                bool confirmed = false;
                 HRESULT ghr = present_texture(c, pq, s.interp[i].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, s.alloc_present[i].Get(),
                                               sync, flags, true, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1,
-                                              shot, nullptr, nullptr, nullptr, &job, i + 1);
+                                              shot, nullptr, nullptr, nullptr, &job, i + 1, &confirmed);
+                if (confirmed) {
+                    ++generated_ok;
+                    auto start = job.activation;
+                    if (start && c.activation.compare_exchange_strong(start, 0)) {
+                        LARGE_INTEGER stamp; QueryPerformanceCounter(&stamp);
+                        na::eventlog::Emit("fg_activation", "api=%s actual_x=%u first_accepted_ms=%.2f",
+                            job.picture.native11 ? "dx11" : "dx12", job.count + 1,
+                            double(stamp.QuadPart - start) / ticks_per_ms);
+                    }
+                }
                 if (SUCCEEDED(ghr) || ghr==DXGI_ERROR_WAS_STILL_DRAWING) s.copied_mask |= 1u<<i;
                 if (FAILED(ghr)) { g_generated_dropped.fetch_add(1, std::memory_order_relaxed); if (g_live.load(std::memory_order_relaxed)) { char d[64]; snprintf(d, sizeof d, "Present returned 0x%08X", static_cast<unsigned>(ghr)); live_first("generated picture presented", false, d); } }
                 else if (ghr == S_OK) {
@@ -1505,10 +1526,12 @@ DWORD WINAPI present_thread(LPVOID p)
                 CaptureShot* shot = capture_shot(c, c.cap.jobs_seen ? "next-real" : "previous-real", job.frame_id, job.engine_frame);
                 HRESULT rhr=present_texture(c, pq, s.real_copy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s.alloc_present[i].Get(),
                                 sync, flags, false, job.engine_frame, job.slot*kQueriesPerSlot+2+i, -1, shot,
-                                &job.picture, job.picture_result, nullptr, &job);
+                                &job.picture, job.picture_result, nullptr, &job, 0, &real_ok);
                 if (SUCCEEDED(rhr)) s.copied_mask |= 1u<<i;
             }
         }
+        na::latency::PacerPresented(job.reflex, generated_ok, real_ok,
+                                    group_late || stale || gaps_before != refresh_gaps, float(interval_ms));
         finish_generated_resume(c, job.referee_resume, false);
         if (c.cap.state == 3 && ++c.cap.jobs_seen > c.cap.triples) capture_write(c);
         watch_screen(c, job.count != 0, synced);
@@ -1902,8 +1925,10 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     g.judges_hud = judge != nullptr;
     const bool hold = decision != na::fglive::kCoverShow;
 
-    // Receiving a count may move the copy point. This frame was drawn before that answer, so measure the next one.
-    const bool measure = judge && !g.coverage_fence && !consumed && decision != na::fglive::kCoverDropped &&
+    // The previous readback retired. During search re-arm immediately unless the
+    // judge moved the copy point after this frame was recorded.
+    const bool repeat = decision == na::fglive::kCoverHold && epoch == g_hud_epoch.load(std::memory_order_relaxed);
+    const bool measure = judge && !g.coverage_fence && (!consumed || repeat) && decision != na::fglive::kCoverDropped &&
         na::referee_ledger::MayLook(decision == na::fglive::kCoverShow);
     const char* finding = "Finding where the game's interface begins.";
     if (hold && !measure) { nr_hold_split(g, finding); return; }
@@ -2001,6 +2026,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     ++g.n_processed;
     nr_split_log(g, false);
 }
+bool HudGameplayRequested() { return g_hud_gameplay.load(std::memory_order_relaxed); }
 void NoteHudRelearn() { g_hud_epoch.fetch_add(1, std::memory_order_relaxed); }
 // DLSS | FSR 3.1: what the switch waits for outside the DLSS/FSR module.
 static bool family_work_held() { return fg::Holding() || na::nr::Holding(); }
@@ -2367,7 +2393,9 @@ HRESULT Present(const PresentArgs& a)
             // throttle the game through our slot ring; that blocked time sat
             // inside the measured interval, so Dynamic saw a slow game, kept
             // the multiplier, which kept the game slow: a one-way ratchet.
-            float render = ms - c->last_blocked_ms;
+            // A delay transferred to the input boundary is still queue time.
+            // Keep it in the display cadence but out of Dynamic's game cost.
+            float render = ms - c->last_blocked_ms - na::latency::AppliedFrameGenWait();
             if (render < 0.5f) render = 0.5f;
             c->render_ms = c->render_ms > 0 ? c->render_ms * 0.8f + render * 0.2f : render;
             c->hitch_skips = 0;
@@ -2443,6 +2471,15 @@ HRESULT Present(const PresentArgs& a)
     // the old family at once (below), so the switch can be made; it is made again with the new family afterwards.
     const bool family_switch = dlss::UpscalerSwitchPending();
     if (family_switch) fg_on = false;
+    if (live) {
+        const bool play = fg_on && !a.menu_open;
+        g_hud_gameplay.store(play, std::memory_order_relaxed);
+        const auto requested = play ? na::settings::Get().fg_multiplier.load() : 0u;
+        if (requested != c->activation_count) {
+            c->activation_count = requested;
+            c->activation.store(play ? now.QuadPart : 0);
+        }
+    }
     if (live) { // "x2 is on but waiting" is measured from the moment x2 was chosen
         if (!fg_on) g_fg_on_since.store(0, std::memory_order_relaxed);
         else if (!g_fg_on_since.load(std::memory_order_relaxed)) g_fg_on_since.store(GetTickCount64(), std::memory_order_relaxed);
@@ -2721,6 +2758,21 @@ HRESULT Present(const PresentArgs& a)
     ID3D12Resource* gen_color = s.real_copy.Get();
     s.live_split = live;
     s.hudfree_used = false;
+    auto frame_info = [&]() {
+        fg::FrameInfo fi{};
+        fi.engine_frame=engine_frame;
+        if (delivered_picture.owns_temporal_inputs)
+            fi.picture = {delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal};
+        fi.submitted_scene = delivered_picture.swapchain == a.sc && delivered_picture.submitted &&
+                             !delivered_picture.stale_recording;
+        fi.queue = a.queue;
+        fi.format = c->desc.BufferDesc.Format;
+        fi.width = c->desc.BufferDesc.Width;
+        fi.height = c->desc.BufferDesc.Height;
+        fi.hdr = a.hdr;
+        return fi;
+    };
+    const bool warm_candidate = live && want_fg && !c->external_owner;
     bool measured_coverage = false;
     bool nr_judges_hud = false;
     if (live) {
@@ -2781,8 +2833,9 @@ HRESULT Present(const PresentArgs& a)
                     // starts leaking. Keep its damage check available even when
                     // the budget for ordinary quality comparisons is in use.
                     const bool damage_check = decision == na::fglive::kCoverShow;
-                    // This frame was drawn before the judge's answer could move the copy point.
-                    if (completed != UINT64_MAX && !consumed && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
+                    // Consecutive probes are safe only while the exact same copy point is being tested.
+                    const bool repeat = decision == na::fglive::kCoverHold && epoch == g_hud_epoch.load(std::memory_order_relaxed);
+                    if (completed != UINT64_MAX && (!consumed || repeat) && !c->coverage_fence && decision != na::fglive::kCoverDropped &&
                         na::referee_ledger::MayLook(damage_check, damage_check)) {
                         measured_coverage = c->paste.MeasureCoverage(c->list_gen.Get(), s.real_copy.Get(), s.hudfree.Get(),
                             c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, c->desc.BufferDesc.Format, encoding);
@@ -2817,26 +2870,21 @@ HRESULT Present(const PresentArgs& a)
         c->list_gen->EndQuery(c->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, si * kQueriesPerSlot + kLiveQuery + 1);
     }
     uint32_t count = 0;
+    if (warm_candidate && !want_fg) {
+        LONGLONG idle = 0;
+        c->activation.compare_exchange_strong(idle, now.QuadPart);
+        fg::PrepareDuringSearch(c->device.Get(), frame_info());
+    }
     const bool use_fsr = want_fg && dlss::UsingFsr316();
     const bool read_runtime_veto = want_fg && !use_fsr;
     if (want_fg) {
-        fg::FrameInfo fi;
-        fi.engine_frame=engine_frame;
-        if (delivered_picture.owns_temporal_inputs)
-            fi.picture = {delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12, delivered_picture.ordinal};
-        fi.submitted_scene = delivered_picture.swapchain == a.sc && delivered_picture.submitted &&
-                             !delivered_picture.stale_recording;
+        auto fi = frame_info();
         fi.color = gen_color;
-        fi.format = c->desc.BufferDesc.Format;
-        fi.width = c->desc.BufferDesc.Width;
-        fi.height = c->desc.BufferDesc.Height;
-        fi.hdr = a.hdr;
         fi.min_luminance = c->min_luminance; fi.max_luminance = c->max_luminance;
         fi.base_frame_ms = c->render_ms > 0.f ? c->render_ms : c->frame_ms; // A74 review: the game's own time, not our blocking
         float hz_override = g_display_hz_override.load(std::memory_order_relaxed);
         fi.display_hz = hz_override > 0.f ? hz_override : c->display_hz;
         fi.frame_id = c->frame_id;
-        fi.queue = a.queue;
         fi.disable_flag = read_runtime_veto ? s.veto.Get() : nullptr;
         ID3D12Resource* outs[kMaxGenerated];
         for (uint32_t i = 0; i < kMaxGenerated; ++i) outs[i] = s.interp[i].Get();
@@ -3008,6 +3056,7 @@ HRESULT Present(const PresentArgs& a)
     if (job.count) {
         std::lock_guard referee_lock(c->referee_mutex);
         job.referee_generation = c->referee_generation;
+        job.activation = c->activation.load();
     }
     job.queue = a.queue;
     job.frame_id = c->frame_id - 1; // incremented above
@@ -3016,6 +3065,10 @@ HRESULT Present(const PresentArgs& a)
     // Driver callbacks must run outside the job lock. Failed enqueueing
     // leaves the render phase closed and never invents a Present.
     job.reflex = na::latency::TakeSubmission(a.sc);
+    if (job.reflex.frame && na::latency::UsesFramePacer())
+        na::latency::PacerGeneration(job.reflex, c->fence.Get(), gen_value, job.count, job.referee_generation,
+            c->desc.BufferDesc.Width, c->desc.BufferDesc.Height, job.count && !use_fsr && fg::LastUsedMotion().reset);
+    unsigned queued_ahead = 0;
     {
         std::unique_lock<std::mutex> jl(c->jm);
         LARGE_INTEGER b0, b1;
@@ -3034,10 +3087,12 @@ HRESULT Present(const PresentArgs& a)
             release_slot(*c, s, pq);
             return DXGI_ERROR_WAS_STILL_DRAWING;
         }
+        queued_ahead = c->backlog;
         c->jobs[c->job_w % kJobs] = job;
         ++c->job_w;
         ++c->backlog;
     }
+    na::latency::PacerEnqueued(job.reflex, queued_ahead, c->last_blocked_ms);
     c->jcv.notify_all();
     return FAILED(reuse) ? reuse : S_OK; // this job was queued; its real result belongs to its eventual handoff
 }
@@ -3178,6 +3233,7 @@ bool teardown_chain_locked(Chain& c, uint32_t timeout_ms)
     c.display_ceiling = {};
     c.last_arrival.QuadPart = c.last_shown.QuadPart = 0;
     c.job_w = c.job_r = c.backlog = 0;
+    c.activation_count = 0; c.activation.store(0);
     c.referee_held_generated = false; // the hook owns the chain and its worker has drained
     {
         std::lock_guard<std::mutex> gl(g_chains_m);

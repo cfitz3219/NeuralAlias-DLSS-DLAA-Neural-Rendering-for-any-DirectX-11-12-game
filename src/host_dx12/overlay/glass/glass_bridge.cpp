@@ -196,7 +196,7 @@ void SetReflex(int mode)
     if (mode < 0 || mode > 2) return;
     na::settings::Get().reflex_mode.store(mode);
     na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=reflex value=%s", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
+    na::eventlog::Emit("glass_menu", "action=%s value=%s", na::latency::UsesFramePacer() ? "frame_pacer" : "reflex", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
 }
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 
@@ -358,7 +358,9 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
     s.reflex_offered = na::latency::DriverReady();
-    const int mode = st.reflex_mode.load();
+    s.frame_pacer = na::latency::UsesFramePacer();
+    const int selected = st.reflex_mode.load();
+    const int mode = s.frame_pacer && selected > 0 ? 1 : selected;
     s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
     if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
     if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
@@ -366,11 +368,11 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     if (l.timing == na::latency::Timing::Present && !l.present_frames)
         status = "Waiting for the first game frame.";
     else if (l.last_gameplay.settings.mode != mode || !l.available)
-        status = "Waiting for the current Reflex setting.";
+        status = "Waiting for the new setting.";
     else if (mode >= 0 && l.set_result != 0)
-        status = "The driver did not apply this Reflex setting.";
-    else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0)))
-        status = "Waiting for the driver to confirm Reflex.";
+        status = "The driver did not apply the setting.";
+    else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0 && !s.frame_pacer)))
+        status = "Waiting for the driver to confirm the setting.";
     else if (!l.last_gameplay.confirmed && l.latency_result != 0)
         status = "No GPU timing from the driver.";
     char text[192];

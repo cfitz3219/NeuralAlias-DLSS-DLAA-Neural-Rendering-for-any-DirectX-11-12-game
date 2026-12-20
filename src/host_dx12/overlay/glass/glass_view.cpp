@@ -121,6 +121,7 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("nr_can", &nr_can_);
     c.Bind("nr_on", &nr_on_);
     c.Bind("nr_model", &nr_model_);
+    c.Bind("frame_pacer", &frame_pacer_);
     c.Bind("reflex_offered", &reflex_offered_);
     c.Bind("reflex", &reflex_);
     c.Bind("reflex_note", &reflex_note_);
@@ -425,6 +426,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     if (Assign(nr_can_, s.nr_can)) dirty("nr_can");
     if (Assign(nr_on_, s.nr_on)) dirty("nr_on");
     if (Assign(nr_model_, s.nr_model)) dirty("nr_model");
+    if (Assign(frame_pacer_, s.frame_pacer)) dirty("frame_pacer");
     if (Assign(reflex_offered_, s.reflex_offered)) dirty("reflex_offered");
     if (Assign(reflex_, s.reflex)) dirty("reflex");
     if (Assign(reflex_note_, Rml::String(s.reflex_note))) dirty("reflex_note");

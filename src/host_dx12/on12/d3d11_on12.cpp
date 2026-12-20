@@ -1893,7 +1893,12 @@ void BeforePresent(IDXGISwapChain* chain, unsigned flags)
         c->queue->ExecuteCommandLists(1, lists);
         if (CopyObserver observe = g_copy_observer.load()) observe(c->queue.Get(), target.Get(), g_copy_observer_user.load());
         hr = c->queue->Signal(c->fence.Get(), c->fence_value + 1);
-        if (SUCCEEDED(hr)) { s->value = ++c->fence_value; s->timed = c->queries != nullptr; g_tcopies.fetch_add(1, std::memory_order_relaxed); }
+        if (SUCCEEDED(hr)) {
+            s->value = ++c->fence_value;
+            na::latency::PacerCopy(c->fence.Get(), s->value);
+            s->timed = c->queries != nullptr;
+            g_tcopies.fetch_add(1, std::memory_order_relaxed);
+        }
         else { s->value = UINT64_MAX; g_tcopy_failures.fetch_add(1); g_tlast_hr.store(hr); }
         uint64_t copied = 0;
         if (FAILED(hr = c->fences->SignalEffects(&copied)) || FAILED(hr = c->fences->WaitNative(copied))) {
