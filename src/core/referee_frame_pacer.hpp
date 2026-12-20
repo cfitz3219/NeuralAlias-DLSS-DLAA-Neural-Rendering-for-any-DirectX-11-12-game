@@ -17,12 +17,22 @@ struct PacerFeedback {
 struct FramePacer {
     unsigned samples = 0;
     float baseline = 0, output = 0, input = 0, wait = 0, pressure = 0, limit = 1;
-    uint64_t cuts = 0, releases = 0;
+    uint64_t cuts = 0, releases = 0, skipped = 0;
+    unsigned over_budget = 0;
     const char* why = "waiting_for_generation";
+
+    // One irregular presentation vetoes the current delay only. Keep the
+    // measured cadence, but never carry the old wait into a clean group.
+    float Skip(const char* reason) {
+        ++skipped;
+        why = reason;
+        wait = 0;
+        return 0;
+    }
 
     float Release(const char* reason) {
         if (wait > 0) ++releases;
-        samples = 0;
+        samples = over_budget = 0;
         baseline = output = input = pressure = wait = 0;
         limit = 1;
         why = reason;
@@ -30,15 +40,16 @@ struct FramePacer {
     }
 
     float Next(const PacerFeedback& f) {
-        if (!f.expected || !f.real || f.accepted != f.expected || f.missed)
-            return Release("missed_or_vetoed");
+        if (!f.expected || !f.real) return Release("no_real_group");
+        if (f.accepted != f.expected || f.missed)
+            return Skip("missed_or_vetoed");
         if (!(f.slot_ms > 0 && f.output_ms > 0 && f.producer_ms > 0 && f.game_ms > 0))
             return Release("incomplete");
         const float group = f.slot_ms * float(f.expected + 1);
         if (f.slot_error_ms > (std::max)(1.f, .55f * f.slot_ms) ||
             f.output_ms > group + f.slot_ms * .85f || f.producer_ms > group + f.slot_ms ||
             f.game_ms + f.generation_ms > group + f.slot_ms || f.backlog > 2)
-            return Release("slot_at_risk");
+            return Skip("slot_at_risk");
 
         // Learn the real cadence without adding any delay. Track both ends:
         // a healthy producer average alone can hide a missed display slot.
@@ -58,10 +69,14 @@ struct FramePacer {
         }
         if (input > baseline * 1.02f || output > baseline * 1.02f) {
             if (wait > 0) { ++cuts; limit *= .65f; }
-            if (limit < .2f || wait == 0) return Release("cadence_changed");
+            if (++over_budget >= 4) return Release("cadence_changed");
             why = "protecting_cadence";
             return wait *= .5f;
         }
+        over_budget = 0;
+        // Recover the safety cap after clean intervals. Isolated slow
+        // frames must not permanently ratchet it down to zero.
+        limit = (std::min)(1.f, limit + .025f);
         if (wait == 0) baseline += .1f * ((std::max)(input, output) - baseline);
         // A small change per real frame and a hard fraction of the *observed*
         // slot. There is no refresh-rate target or second output clock here.

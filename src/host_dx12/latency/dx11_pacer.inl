@@ -184,7 +184,8 @@ float Decide(PacerRecord& r, uint64_t now) {
         in.queue_ms = pace.queue;
         return pace.ordinary.Next(in);
     }
-    if (!r.f.expected || !r.returned || r.f.missed) {
+    if (r.f.missed) return 0; // worker already withdrew this ticket
+    if (!r.f.expected || !r.returned) {
         pace.Release("generation_paused");
         return 0;
     }
@@ -197,10 +198,16 @@ float Decide(PacerRecord& r, uint64_t now) {
         if (cur.id != id || !cur.done || !cur.copy || !cur.shown_at) break;
         pace.consumed = id;
         const auto& prev = pace.At(id - 1);
-        if (!prev.id || prev.id != id - 1 || !prev.done || !prev.shown_at || prev.f.missed ||
+        if (!prev.id || prev.id != id - 1 || !prev.done || !prev.shown_at ||
             cur.admission != prev.admission || cur.f.expected != prev.f.expected ||
             cur.width != prev.width || cur.height != prev.height) {
             pace.fg.Release("new_group");
+            continue;
+        }
+        // An interval straddling a miss cannot establish cadence. Keep
+        // earlier measurements and wait for a clean pair of receipts.
+        if (prev.f.missed) {
+            pace.fg.Skip("waiting_for_clean_pair");
             continue;
         }
         auto f = cur.f;
@@ -216,8 +223,7 @@ float Decide(PacerRecord& r, uint64_t now) {
     // any part of this frame's remaining slot on a previously earned wait.
     if (pace.fg.wait > 0 && (r.f.producer_ms > pace.fg.baseline + .5f * pace.latest.slot_ms ||
                             r.f.game_ms + pace.fg.wait > pace.fg.baseline)) {
-        pace.Release("current_frame_slow");
-        return 0;
+        return pace.fg.Skip("current_frame_slow");
     }
     return pace.fg.wait;
 }
@@ -325,17 +331,24 @@ void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, 
     if (r.longest > 0)
         r.f.slot_error_ms = (std::max)(r.longest - slot_ms, slot_ms - r.shortest);
     r.f.missed = missed || !real || accepted != r.f.expected || !r.first;
-    if (r.f.missed) { ++pace.missed; pace.Release("missed_or_vetoed"); }
-    else ++pace.accepted;
+    if (r.f.missed) {
+        ++pace.missed;
+        if (!real) { pace.Release("real_present_failed"); return; }
+        // Retire through the reported frame only. The producer may be two
+        // frames ahead and those newer frames still have valid receipts due.
+        ++cancel_wait;
+        pace.consumed = r.id;
+        pace.requested = pace.fg.Skip("missed_or_vetoed");
+    } else ++pace.accepted;
 }
 int PacerStatusLine(char* line, size_t size) {
     if (!UsesFramePacer()) return 0;
     std::lock_guard lock(pace.lock);
     const auto& f = pace.latest;
-    return snprintf(line, size, "frame_pacer dx11=1 on=%d driver_released=%d referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
+    return snprintf(line, size, "frame_pacer dx11=1 on=%d driver_released=%d referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
         SelectedMode() > 0, int(driver_released.load()), int(pace.enabled && settings::Get().fg_enabled.load()),
         !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
-        f.accepted + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.waits,
+        f.accepted + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
         pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
         f.queue_ms, f.blocked_ms, f.generation_ms, f.ready_lead_ms, f.backlog, Clock().lost.load());
 }
