@@ -563,6 +563,7 @@ DWORD WINAPI InitThread(LPVOID)
     na::native11::SetLeanDrawEvents(GetPrivateProfileIntW(L"diagnostics", L"dx11_lean_draw_events", 1, g_ini) != 0);
     na::native11::SetCameraNarrow(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow", 1, g_ini) != 0);
     na::native11::SetCameraNarrowRelative(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_narrow_relative", 1, g_ini) != 0);
+    na::native11::SetCameraDeriveStandDown(GetPrivateProfileIntW(L"diagnostics", L"dx11_camera_derive_standdown", 1, g_ini) != 0);
     na::j2::EnableCameraInputDiagnostic(GetPrivateProfileIntW(L"diagnostics", L"camera_inputs", 0, g_ini) == 1);
     {const bool profile=GetPrivateProfileIntW(L"observe",L"profile_hooks",0,g_ini)==1;
      na::observe::SetHookProfiling(profile);

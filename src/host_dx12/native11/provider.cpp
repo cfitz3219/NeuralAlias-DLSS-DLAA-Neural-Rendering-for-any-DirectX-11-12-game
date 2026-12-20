@@ -706,6 +706,17 @@ uint64_t g_narrow_relative_frames = 0;
 constexpr size_t kVoteKeep = 4;
 std::array<Id, kVoteKeep> g_vote_buffers{}; // last frame's split votes: their world and projection buffers
 bool g_vote_overflow = false;               // more voting buffers than kVoteKeep
+// native11/camera-derive-standdown ([diagnostics] dx11_camera_derive_standdown, on): the relative layout's per-draw
+// votes (the camera's position derived from each object's world block) stand down after kDeriveStandDownAfter scene
+// frames in a row in which they gave no camera, while another route gives a camera with its position. One frame in
+// kDeriveRetryEvery, and the frame after a scene change, votes again (that frame keeps every candidate's uploads).
+std::atomic<bool> g_derive_standdown{true};
+constexpr uint32_t kDeriveStandDownAfter = 120, kDeriveRetryEvery = 120;
+uint32_t g_derive_fail_frames = 0;  // scene frames in a row the votes gave no camera
+bool g_derive_down = false;         // this frame: no votes, no split pick
+bool g_split_won = false;           // this frame's camera came from the votes
+bool g_derive_retry_next = false;   // next frame votes again after standing down: it keeps every candidate
+uint64_t g_derive_down_frames = 0, g_derive_retries = 0, g_derive_window = 0;
 
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 ViewUse g_color_view, g_depth_view;
@@ -1521,8 +1532,10 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
     const uint32_t h = g_scene_vp_h >= 1.f ? static_cast<uint32_t>(g_scene_vp_h + 0.5f) : s.color_info.height;
     // Prefer the stable split source when viewport jitter owns raster positioning.
     const auto split = [&] {
+        if (g_derive_down) return false; // native11/camera-derive-standdown: no votes were taken this frame
         if (!SplitCamera(w, h, *out, *upload_out, *version_out, split_pose)) return false;
         result = PoseCheck::Native;
+        g_split_won = true;
         return true;
     };
     const bool viewport = g_vpj_route.load(std::memory_order_relaxed);
@@ -1660,6 +1673,7 @@ bool CameraSearch(CameraPick* out, const CameraUpload** upload_out, uint64_t* ve
 // given no vote for several scene frames, so a game whose layout works pays nothing here.
 void LearnRelativeLayout(bool found, const CameraPick& cam)
 {
+    if (g_derive_down) return; // the votes stood down: their silence says nothing about the layout
     g_rel_silent = g_split_votes.empty() ? g_rel_silent + 1 : 0;
     if (g_rel_learner.armed()) {
         camera::RelativeLayout learned;
@@ -2605,7 +2619,7 @@ void RememberSceneUploads(const Event& e, const std::vector<ExactRange>* exact =
                          length == g_rel_learner.projection_size();
         }
     }
-    if (split[0] && split[1]) RememberSplitDraw(e, ws, ps, *split[0], *split[1]);
+    if (split[0] && split[1] && !g_derive_down) RememberSplitDraw(e, ws, ps, *split[0], *split[1]);
     if (!learn_draw) return;
     for (int slot = 0; slot < kCbSlots; ++slot) { // vertex ranges: a world transform is a vertex input
         if (slot == lp || !e.cb[slot]) continue;
@@ -6719,6 +6733,35 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                             (!relative || relative_ok) && pairs_in_place;
         g_narrow_stable = direct ? g_narrow_stable + 1 : 0;
     }
+    // native11/camera-derive-standdown: the next frame's votes, from how this frame's camera was found.
+    if (!CameraTracking()) {
+        g_derive_down = g_derive_retry_next = false;
+    } else if (g_frame_fired) {
+        g_derive_fail_frames = g_split_won ? 0 : g_derive_fail_frames + 1;
+        const bool positioned = g_frame_found && g_camera.found && !g_split_won &&
+                                !(g_camera.derived_inverse && camera::IsCameraRelative(g_camera.vp));
+        const bool stand = g_derive_standdown.load(std::memory_order_relaxed) && positioned &&
+                           g_derive_fail_frames >= kDeriveStandDownAfter && !g_rel_learner.armed();
+        const bool retry = stand && (g_frame % kDeriveRetryEvery == 0 || scene_changed);
+        g_derive_down_frames += g_derive_down ? 1 : 0;
+        g_derive_retries += retry ? 1 : 0;
+        g_derive_down = stand && !retry;
+        g_derive_retry_next = retry;
+        if (++g_derive_window >= 600) {
+            static uint32_t said = 0;
+            if (said < 2 || said % 30 == 0)
+                na::eventlog::Emit("native11_camera_derive", "standdown_on=%d frames=600 stood_down=%llu retries=%llu frames_without_camera=%u why=\"%s\"",
+                                   g_derive_standdown.load(std::memory_order_relaxed) ? 1 : 0,
+                                   static_cast<unsigned long long>(g_derive_down_frames), static_cast<unsigned long long>(g_derive_retries),
+                                   g_derive_fail_frames,
+                                   g_derive_standdown.load(std::memory_order_relaxed)
+                                       ? "the per-draw derivation of the camera's position from each object's world block stands down after 120 scene frames that gave no camera while another route gives a positioned one; it votes again one frame in 120, after a scene change, and at once when that camera is lost"
+                                       : "switched off ([diagnostics] dx11_camera_derive_standdown=0): every scene draw votes");
+            ++said;
+            g_derive_window = g_derive_down_frames = g_derive_retries = 0;
+        }
+    }
+    g_split_won = false;
     g_frame_fired = g_frame_found = g_frame_no_bytes = g_frame_delivered = false;
     g_frame_delivered_lit = false;
     g_depth_dir.EndFrame(); // the next frame's evidence starts empty; what is proven stays
@@ -6747,7 +6790,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         const bool narrow = g_camera_narrow.load(std::memory_order_relaxed) && CameraTracking() && s.camera_cb &&
                             !g_collect_camera.load(std::memory_order_relaxed) && !discover_next &&
                             g_narrow_stable >= kNarrowAfter && !g_rel_learner.armed() && !g_collect_all &&
-                            !(g_cam_twin_look && g_frame >= g_twin_wait_until); // the next search looks across ranges
+                            !(g_cam_twin_look && g_frame >= g_twin_wait_until) && // the next search looks across ranges
+                            !g_derive_retry_next; // the stood-down votes try again: their buffers are needed
         if (narrow) {
             // A relative camera's next frame still needs what its layout votes read (none for a positioned camera).
             for (size_t i = 1; i < kMaxCandidates + 1; ++i) {
@@ -7461,6 +7505,7 @@ void SetLeanRecords(bool enabled) { g_lean_records.store(enabled, std::memory_or
 void SetLeanDrawEvents(bool enabled) { g_lean_events.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrow(bool enabled) { g_camera_narrow.store(enabled, std::memory_order_relaxed); }
 void SetCameraNarrowRelative(bool enabled) { g_camera_narrow_relative.store(enabled, std::memory_order_relaxed); }
+void SetCameraDeriveStandDown(bool enabled) { g_derive_standdown.store(enabled, std::memory_order_relaxed); }
 
 void SetQuickDrawRecords(bool enabled)
 {

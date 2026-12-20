@@ -347,6 +347,11 @@ void SetCameraNarrow(bool enabled);
 // votes read ([diagnostics] dx11_camera_narrow_relative, on; needs dx11_camera_narrow). Proof: by_form{relative=} in
 // the native11_camera_narrow line.
 void SetCameraNarrowRelative(bool enabled);
+// The per-draw derivation of the camera's position from each object's world block (the relative layout's votes) stands
+// down after 120 scene frames that gave no camera while another route gives a positioned one, and votes again one frame
+// in 120, after a scene change, and when that camera is lost ([diagnostics] dx11_camera_derive_standdown, on).
+// Proof: native11_camera_derive in the event log.
+void SetCameraDeriveStandDown(bool enabled);
 // [diagnostics] dx11_gpu_frame_split (on): times one whole frame in about 30 s, by kind of work (gpu_frame_split.hpp).
 void SetGpuFrameSplit(bool enabled);
 // Whether a frame needs a camera to be handed over.
