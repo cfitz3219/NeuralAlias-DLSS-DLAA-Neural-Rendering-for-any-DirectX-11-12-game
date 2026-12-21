@@ -84,9 +84,10 @@ void (*g_log)(const char*) = nullptr;
 std::once_flag g_started;
 std::atomic<uint32_t> g_state{0};      // buttons | (connected << 16)
 std::atomic<uint32_t> g_stick{0};      // lx | ly << 16
-std::atomic<uint32_t> g_opened{0}; // times holding Select has opened or closed the menu
+std::atomic<uint32_t> g_used{0}; // XInput players whose Select press now down was taken by the menu (bit per player)
 std::mutex g_gate_m;
 SelectGate g_gates[4];
+PacketCounter g_packets[4];
 std::atomic<uint32_t> g_x_count{0}, g_h_count{0};
 
 void Say(const char* fmt, ...)
@@ -131,8 +132,11 @@ void FindValue(const std::vector<HIDP_VALUE_CAPS>& caps, USAGE usage, Value& out
 }
 
 // A controller, or nothing: joysticks and gamepads only (keyboards, mice and the rest are left alone).
-std::unique_ptr<HidPad> Open(const std::wstring& path)
+// `retry`: nothing came back, but it may be (or is) a controller that could not be opened just now
+// (still starting up, or held by another program for a moment): worth asking again later.
+std::unique_ptr<HidPad> Open(const std::wstring& path, bool* retry)
 {
+    *retry = true;
     HANDLE probe = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (probe == INVALID_HANDLE_VALUE) return nullptr;
     PHIDP_PREPARSED_DATA pp = nullptr;
@@ -143,7 +147,11 @@ std::unique_ptr<HidPad> Open(const std::wstring& path)
     attr.Size = sizeof attr;
     const bool named = pad && g_hid.attributes(probe, &attr);
     CloseHandle(probe);
-    if (!named) { if (pp) g_hid.free_preparsed(pp); return nullptr; }
+    if (!named) {
+        if (pp) g_hid.free_preparsed(pp);
+        *retry = !pp || pad; // description unread, or a controller whose name did not come: ask again; not a controller: never
+        return nullptr;
+    }
     auto p = std::make_unique<HidPad>();
     p->path = path;
     p->pp = pp;
@@ -239,12 +247,14 @@ std::vector<std::wstring> HidPaths()
 DWORD WINAPI Run(void*)
 {
     std::vector<std::unique_ptr<HidPad>> pads;
-    std::vector<std::wstring> skipped; // listed, but not a controller we can read
+    std::vector<std::wstring> skipped; // listed, but not a controller
+    struct Later { std::wstring path; ULONGLONG at; ULONGLONG wait; };
+    std::vector<Later> later; // a controller (or maybe one) that could not be opened: asked again, less often each time
     ULONGLONG next_list = 0, probe_at[4] = {};
     bool connected_slot[4] = {};
     HMODULE own_xinput = nullptr;
     HoldToOpen hold;
-    uint32_t last_x = ~0u, last_h = ~0u;
+    uint32_t last_x = ~0u, last_h = ~0u, select_before = 0;
     for (;;) {
         const ULONGLONG now = GetTickCount64();
         // Other controllers: look for new ones now and then.
@@ -253,19 +263,32 @@ DWORD WINAPI Run(void*)
             const std::vector<std::wstring> paths = HidPaths();
             const auto listed = [&paths](const std::wstring& p) { for (const auto& q : paths) if (q == p) return true; return false; };
             for (size_t i = 0; i < skipped.size();) { if (!listed(skipped[i])) skipped.erase(skipped.begin() + i); else ++i; }
+            for (size_t i = 0; i < later.size();) { if (!listed(later[i].path)) later.erase(later.begin() + i); else ++i; }
             for (const std::wstring& path : paths) {
                 if (IsXInputPath(path)) continue;
                 bool known = false;
                 for (const auto& p : pads) if (p->path == path) { known = true; break; }
                 for (const auto& s : skipped) if (s == path) { known = true; break; }
                 if (known) continue;
-                if (auto p = Open(path)) {
+                Later* waiting = nullptr;
+                for (auto& l : later) if (l.path == path) { waiting = &l; break; }
+                if (waiting && now < waiting->at) continue;
+                bool retry = false;
+                auto p = Open(path, &retry);
+                if (p && !Pump(*p)) p.reset(); // opened, but the first read failed: ask again later
+                if (p) {
                     Say("controller: reading %04X:%04X (%s)", p->vendor, p->product,
                         p->vendor == 0x054C ? "PlayStation" : p->vendor == 0x057E ? "Nintendo" : "HID game controller");
-                    if (!Pump(*p)) continue;
+                    if (waiting) later.erase(later.begin() + (waiting - later.data()));
                     pads.push_back(std::move(p));
-                } else {
+                } else if (!retry) {
+                    if (waiting) later.erase(later.begin() + (waiting - later.data()));
                     skipped.push_back(path);
+                } else if (waiting) {
+                    waiting->wait = waiting->wait * 2 > 60000 ? 60000 : waiting->wait * 2; // 6, 12, 24, 48, then every 60 s
+                    waiting->at = now + waiting->wait;
+                } else {
+                    later.push_back(Later{path, now + 6000, 6000});
                 }
             }
         }
@@ -289,7 +312,7 @@ DWORD WINAPI Run(void*)
                 x = g_xinput.load(std::memory_order_acquire);
             }
         }
-        uint32_t xpads = 0;
+        uint32_t xpads = 0, select_down = 0;
         for (DWORD u = 0; x && u < 4; ++u) {
             if (!connected_slot[u] && now < probe_at[u]) continue;
             XState st{};
@@ -297,6 +320,7 @@ DWORD WINAPI Run(void*)
             if (!connected_slot[u]) { probe_at[u] = now + 2000; continue; }
             ++xpads;
             any = true;
+            if (st.buttons & kBack) select_down |= 1u << u;
             State s;
             s.buttons = st.buttons;
             s.lx = st.lx;
@@ -312,7 +336,12 @@ DWORD WINAPI Run(void*)
         g_stick.store(static_cast<uint16_t>(all.lx) | (static_cast<uint32_t>(static_cast<uint16_t>(all.ly)) << 16), std::memory_order_relaxed);
         g_state.store(all.buttons | (any ? 0x10000u : 0u), std::memory_order_release);
         const bool fire = hold.Update(all.buttons, now);
-        if (fire) g_opened.fetch_add(1, std::memory_order_acq_rel);
+        // A player's press that opened or closed the menu never reaches the game; a new press starts clean.
+        const uint32_t pressed_now = select_down & ~select_before;
+        select_before = select_down;
+        uint32_t used = g_used.load(std::memory_order_relaxed) & ~pressed_now;
+        if (fire) used |= select_down;
+        g_used.store(used, std::memory_order_release);
         if (fire && g_on_open) g_on_open();
         // Wait for a report from any controller, or 8 ms (about 120 looks a second).
         HANDLE events[MAXIMUM_WAIT_OBJECTS];
@@ -361,10 +390,15 @@ State Read(bool* connected)
     return s;
 }
 
-uint16_t ForGame(unsigned index, uint16_t buttons)
+uint16_t ForGame(unsigned index, uint16_t buttons, bool resting, uint32_t* packet)
 {
+    const unsigned i = index & 3;
+    const bool used = (g_used.load(std::memory_order_acquire) >> i) & 1u;
     std::lock_guard<std::mutex> lock(g_gate_m);
-    return g_gates[index & 3].Filter(buttons, g_opened.load(std::memory_order_acquire), GetTickCount64());
+    uint16_t out = g_gates[i].Filter(buttons, used, GetTickCount64());
+    if (resting) out = 0;
+    if (packet) *packet = g_packets[i].Shown(*packet, out, resting);
+    return out;
 }
 
 void Count(uint32_t* xinput, uint32_t* others)

@@ -3006,14 +3006,16 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
     DWORD r = g_orig_xinput[slot](idx, st);
     if (r == ERROR_SUCCESS && st) note_game_input();
     if (r == ERROR_SUCCESS && st) {
-        if (g_open.load(std::memory_order_acquire)) {
-            XINPUT_GAMEPAD neutral{}; // every player's pad rests while the menu is open
-            st->Gamepad = neutral;
-        } else {
-            // Select is held back while down (it may be the hold that opens the menu); a quick press
-            // reaches the game on release (core/gamepad SelectGate).
-            st->Gamepad.wButtons = na::pad::ForGame(idx, st->Gamepad.wButtons);
-        }
+        // Select is held back while down (it may be the hold that opens the menu); a quick press
+        // reaches the game on release (core/gamepad SelectGate). Every player's pad rests while the
+        // menu is open. Asked on every read, open or not, so the gate sees each press from its start;
+        // the packet number moves on when only our change differs.
+        const bool resting = g_open.load(std::memory_order_acquire);
+        uint32_t packet = st->dwPacketNumber;
+        const WORD shown = na::pad::ForGame(idx, st->Gamepad.wButtons, resting, &packet);
+        if (resting) st->Gamepad = XINPUT_GAMEPAD{};
+        st->Gamepad.wButtons = shown;
+        st->dwPacketNumber = packet;
     }
     return r;
 }

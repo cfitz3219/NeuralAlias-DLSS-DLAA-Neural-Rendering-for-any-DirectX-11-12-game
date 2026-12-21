@@ -29,9 +29,11 @@ bool Start(const Config& config);
 void SetXInput(void* xinput_get_state);
 // Every pad together, now. `connected`: at least one controller answered.
 State Read(bool* connected = nullptr);
-// What a game reading XInput player `index` is shown of its buttons: Select held back (SelectGate).
-// Call from the host's XInput hook with the buttons the pad really has.
-uint16_t ForGame(unsigned index, uint16_t buttons);
+// What a game reading XInput player `index` is shown: Select held back (SelectGate), and every
+// button let go while `resting` (the menu is open). Call from the host's XInput hook on every read,
+// also while the menu is open, with the buttons and packet number the pad really has; `packet`
+// is moved on when only our change differs (PacketCounter).
+uint16_t ForGame(unsigned index, uint16_t buttons, bool resting, uint32_t* packet);
 // For the log: XInput pads and other controllers being read now.
 void Count(uint32_t* xinput, uint32_t* others);
 

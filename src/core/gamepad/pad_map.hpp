@@ -153,15 +153,17 @@ private:
 // What the game is shown of Select, so holding it for the menu never acts in the game: Select is
 // held back while it is down. Let go before the menu opened, the game gets an ordinary short press
 // then (Select still works in every game, on release); held until the menu opened (or closed), the
-// game never sees it. `opened` counts the times the hold has fired so far (HoldToOpen).
+// game never sees it. `used` says the press now down (or just let go) was taken by the menu; it
+// comes from the reading thread, which watches the pad itself, so it holds even when the game did
+// not ask for the pad during the hold.
 class SelectGate {
 public:
     static constexpr uint64_t kTapMs = 120; // long enough for a game polling at 10 frames a second
-    uint16_t Filter(uint16_t buttons, uint32_t opened, uint64_t now_ms)
+    uint16_t Filter(uint16_t buttons, bool used, uint64_t now_ms)
     {
         const bool down = (buttons & kBack) != 0;
-        if (down && !down_) { down_ = true; opened_at_press_ = opened; tap_until_ = 0; }
-        else if (!down && down_) { down_ = false; if (opened == opened_at_press_) tap_until_ = now_ms + kTapMs; }
+        if (down && !down_) { down_ = true; tap_until_ = 0; }
+        else if (!down && down_) { down_ = false; if (!used) tap_until_ = now_ms + kTapMs; }
         uint16_t out = static_cast<uint16_t>(buttons & ~kBack);
         if (!down && now_ms < tap_until_) out |= kBack;
         return out;
@@ -169,8 +171,28 @@ public:
 
 private:
     bool down_ = false;
-    uint32_t opened_at_press_ = 0;
     uint64_t tap_until_ = 0;
+};
+
+// The XInput packet number a game is shown. Games may skip a state whose packet number did not
+// change, so a change made by us alone (the held-back Select arriving, the pad resting while the
+// menu is open) moves the number on as well.
+class PacketCounter {
+public:
+    uint32_t Shown(uint32_t packet, uint16_t shown_buttons, bool resting)
+    {
+        if (seen_ && packet == last_packet_ && (shown_buttons != last_buttons_ || resting != last_resting_)) ++extra_;
+        seen_ = true;
+        last_packet_ = packet;
+        last_buttons_ = shown_buttons;
+        last_resting_ = resting;
+        return packet + extra_;
+    }
+
+private:
+    bool seen_ = false, last_resting_ = false;
+    uint16_t last_buttons_ = 0;
+    uint32_t last_packet_ = 0, extra_ = 0;
 };
 
 } // namespace na::pad

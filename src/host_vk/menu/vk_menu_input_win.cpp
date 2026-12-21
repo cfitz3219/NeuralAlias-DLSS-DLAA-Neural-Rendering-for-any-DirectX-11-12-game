@@ -166,12 +166,18 @@ BOOL WINAPI DetourGetKeyboardState(PBYTE state)
 template <int I> DWORD WINAPI DetourPad(DWORD index, PadState* state)
 {
     const DWORD r = g_real_pad[I](index, state);
-    if (r == ERROR_SUCCESS && state && Locked()) { // a resting controller
-        state->buttons = 0;
-        state->left_trigger = state->right_trigger = 0;
-        state->lx = state->ly = state->rx = state->ry = 0;
-    } else if (r == ERROR_SUCCESS && state) {
-        state->buttons = na::pad::ForGame(index, state->buttons); // Select held back; a quick press reaches the game on release
+    if (r == ERROR_SUCCESS && state) {
+        // Select held back; a quick press reaches the game on release. Asked on every read, also
+        // while the menu is open (a resting controller), so the gate sees each press from its start.
+        const bool resting = Locked();
+        uint32_t packet = state->packet;
+        const WORD shown = na::pad::ForGame(index, state->buttons, resting, &packet);
+        if (resting) {
+            state->left_trigger = state->right_trigger = 0;
+            state->lx = state->ly = state->rx = state->ry = 0;
+        }
+        state->buttons = shown;
+        state->packet = packet;
     }
     return r;
 }
