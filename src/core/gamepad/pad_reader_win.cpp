@@ -84,7 +84,9 @@ void (*g_log)(const char*) = nullptr;
 std::once_flag g_started;
 std::atomic<uint32_t> g_state{0};      // buttons | (connected << 16)
 std::atomic<uint32_t> g_stick{0};      // lx | ly << 16
-std::atomic<bool> g_hiding{false};
+std::atomic<uint32_t> g_opened{0}; // times holding Select has opened or closed the menu
+std::mutex g_gate_m;
+SelectGate g_gates[4];
 std::atomic<uint32_t> g_x_count{0}, g_h_count{0};
 
 void Say(const char* fmt, ...)
@@ -310,7 +312,7 @@ DWORD WINAPI Run(void*)
         g_stick.store(static_cast<uint16_t>(all.lx) | (static_cast<uint32_t>(static_cast<uint16_t>(all.ly)) << 16), std::memory_order_relaxed);
         g_state.store(all.buttons | (any ? 0x10000u : 0u), std::memory_order_release);
         const bool fire = hold.Update(all.buttons, now);
-        g_hiding.store(hold.Hiding(), std::memory_order_release);
+        if (fire) g_opened.fetch_add(1, std::memory_order_acq_rel);
         if (fire && g_on_open) g_on_open();
         // Wait for a report from any controller, or 8 ms (about 120 looks a second).
         HANDLE events[MAXIMUM_WAIT_OBJECTS];
@@ -359,7 +361,11 @@ State Read(bool* connected)
     return s;
 }
 
-bool HidingSelect() { return g_hiding.load(std::memory_order_acquire); }
+uint16_t ForGame(unsigned index, uint16_t buttons)
+{
+    std::lock_guard<std::mutex> lock(g_gate_m);
+    return g_gates[index & 3].Filter(buttons, g_opened.load(std::memory_order_acquire), GetTickCount64());
+}
 
 void Count(uint32_t* xinput, uint32_t* others)
 {

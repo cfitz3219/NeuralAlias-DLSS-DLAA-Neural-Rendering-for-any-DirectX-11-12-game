@@ -29,8 +29,9 @@ bool Start(const Config& config);
 void SetXInput(void* xinput_get_state);
 // Every pad together, now. `connected`: at least one controller answered.
 State Read(bool* connected = nullptr);
-// Select opened (or closed) the menu and is not let go yet: keep it from the game.
-bool HidingSelect();
+// What a game reading XInput player `index` is shown of its buttons: Select held back (SelectGate).
+// Call from the host's XInput hook with the buttons the pad really has.
+uint16_t ForGame(unsigned index, uint16_t buttons);
 // For the log: XInput pads and other controllers being read now.
 void Count(uint32_t* xinput, uint32_t* others);
 

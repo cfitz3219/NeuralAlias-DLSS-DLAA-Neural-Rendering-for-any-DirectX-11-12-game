@@ -3009,9 +3009,10 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
         if (g_open.load(std::memory_order_acquire)) {
             XINPUT_GAMEPAD neutral{}; // every player's pad rests while the menu is open
             st->Gamepad = neutral;
-        } else if (na::pad::HidingSelect()) {
-            // Select held two seconds closed the menu: letting go of it must not act in the game.
-            st->Gamepad.wButtons &= static_cast<WORD>(~XINPUT_GAMEPAD_BACK);
+        } else {
+            // Select is held back while down (it may be the hold that opens the menu); a quick press
+            // reaches the game on release (core/gamepad SelectGate).
+            st->Gamepad.wButtons = na::pad::ForGame(idx, st->Gamepad.wButtons);
         }
     }
     return r;

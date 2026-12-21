@@ -170,8 +170,8 @@ template <int I> DWORD WINAPI DetourPad(DWORD index, PadState* state)
         state->buttons = 0;
         state->left_trigger = state->right_trigger = 0;
         state->lx = state->ly = state->rx = state->ry = 0;
-    } else if (r == ERROR_SUCCESS && state && na::pad::HidingSelect()) {
-        state->buttons = static_cast<WORD>(state->buttons & ~na::pad::kBack); // Select held to close the menu belongs to it
+    } else if (r == ERROR_SUCCESS && state) {
+        state->buttons = na::pad::ForGame(index, state->buttons); // Select held back; a quick press reaches the game on release
     }
     return r;
 }

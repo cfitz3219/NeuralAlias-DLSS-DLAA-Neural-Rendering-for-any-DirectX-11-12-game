@@ -131,26 +131,46 @@ inline bool SonyFullReport(const uint8_t* r, size_t n, State& out)
 }
 
 // Hold Select (View on Xbox, Share / Create on PlayStation, - on Nintendo) for two seconds: fires
-// once. Select + Start was tried first (Dec 20), but Start also opens the game's own settings, so the menu
-// could not be used beside the live game. From the moment it fires until Select is let go, the
-// game is not shown Select, so letting go does not act in the game either.
+// once. Select + Start was tried first (Dec 20), but Start also opened the game's own settings, so
+// the menu could not be used beside the live game. SelectGate keeps the hold from the game.
 class HoldToOpen {
 public:
     static constexpr uint64_t kHoldMs = 2000;
     bool Update(uint16_t buttons, uint64_t now_ms)
     {
-        const bool held = (buttons & kBack) != 0;
-        if (!held) { since_ = 0; fired_ = false; hiding_ = false; return false; }
+        if (!(buttons & kBack)) { since_ = 0; fired_ = false; return false; }
         if (!since_) since_ = now_ms ? now_ms : 1;
         if (fired_ || now_ms - since_ < kHoldMs) return false;
-        fired_ = hiding_ = true;
+        fired_ = true;
         return true;
     }
-    bool Hiding() const { return hiding_; }
 
 private:
     uint64_t since_ = 0;
-    bool fired_ = false, hiding_ = false;
+    bool fired_ = false;
+};
+
+// What the game is shown of Select, so holding it for the menu never acts in the game: Select is
+// held back while it is down. Let go before the menu opened, the game gets an ordinary short press
+// then (Select still works in every game, on release); held until the menu opened (or closed), the
+// game never sees it. `opened` counts the times the hold has fired so far (HoldToOpen).
+class SelectGate {
+public:
+    static constexpr uint64_t kTapMs = 120; // long enough for a game polling at 10 frames a second
+    uint16_t Filter(uint16_t buttons, uint32_t opened, uint64_t now_ms)
+    {
+        const bool down = (buttons & kBack) != 0;
+        if (down && !down_) { down_ = true; opened_at_press_ = opened; tap_until_ = 0; }
+        else if (!down && down_) { down_ = false; if (opened == opened_at_press_) tap_until_ = now_ms + kTapMs; }
+        uint16_t out = static_cast<uint16_t>(buttons & ~kBack);
+        if (!down && now_ms < tap_until_) out |= kBack;
+        return out;
+    }
+
+private:
+    bool down_ = false;
+    uint32_t opened_at_press_ = 0;
+    uint64_t tap_until_ = 0;
 };
 
 } // namespace na::pad
