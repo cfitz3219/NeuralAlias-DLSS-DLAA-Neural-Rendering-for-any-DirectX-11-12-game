@@ -106,10 +106,10 @@
 <form class="bug" id="bugform" novalidate>
         <div class="bhead"><h3>Report a Bug</h3><button type="button" class="bclose" id="bug-x" aria-label="Close">×</button></div>
         <label class="fld"><span>What happened?</span>
-          <textarea id="bug-msg" rows="4" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
+          <textarea id="bug-msg" rows="4" maxlength="16000" placeholder="What you saw, and what you were doing. For example: the picture flickers in Hearts of Iron IV when I open the map."></textarea></label>
         <label class="fld"><span>Your email <em>(optional)</em></span>
-          <input id="bug-mail" type="email" placeholder="you@example.com" autocomplete="email"></label>
-        <p class="buglogs">NeuralAlias logs from the last 6 hours are added automatically.</p>
+          <input id="bug-mail" type="email" maxlength="254" placeholder="you@example.com" autocomplete="email"></label>
+        <p class="buglogs">Google delivers your report with the install log, recent game logs (6 hours) and crash records (7 days).</p>
         <p class="bugerr" id="bug-err" hidden></p>
             <div class="pbtns"><button type="button" id="bug-cancel">Cancel</button><button type="submit" class="ok" id="bug-send" disabled>Send report</button></div>
       </form>

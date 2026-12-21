@@ -969,7 +969,7 @@ void send_bug(std::string message, std::string reply)
     std::error_code ec;
     fs::remove(result, ec);
     write_file(words, message);
-    const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) + L" -CredFile " + arg((g_exe_dir / "mail.dat").wstring()) +
+    const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) +
         L" -ResultFile " + arg(result.wstring()) + L" -Build " + arg(widen(g_build.hash)) + L" -Gpu " + arg(widen(g_gpu_text)) + L" -DataRoot " + arg(g_data.wstring());
     const Run run = run_script(g_exe_dir / "engine" / "na-bug-report.ps1", args, false, nullptr);
     fs::remove(words, ec);
