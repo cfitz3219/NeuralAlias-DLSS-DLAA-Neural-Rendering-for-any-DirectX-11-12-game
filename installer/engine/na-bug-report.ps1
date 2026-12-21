@@ -40,32 +40,46 @@ try {
     $crashFiles = New-Object System.Collections.Generic.List[IO.FileInfo]
     $budget = 20MB
     $installed = New-Object System.Collections.Generic.List[string]
-    $sources = @()
+    $sources = New-Object System.Collections.Generic.List[IO.FileInfo]
     # Every game's log folder: the installer's own (runs\<game>) and the ones earlier packages used (<DataRoot>\<name>).
-    $logDirs = @()
+    # DirectoryInfo returns file sizes and timestamps with each directory listing.
+    # Avoid a PowerShell provider lookup and multiple pipelines per historical session.
+    $logDirs = New-Object System.Collections.Generic.List[IO.DirectoryInfo]
     $runs = Join-Path $DataRoot 'runs'
-    if (Test-Path -LiteralPath $runs) { $logDirs += @(Get-ChildItem -LiteralPath $runs -Directory -ErrorAction SilentlyContinue) }
-    if (Test-Path -LiteralPath $DataRoot) {
-        $logDirs += @(Get-ChildItem -LiteralPath $DataRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin 'runs', 'builds', 'installer' })
+    if ([IO.Directory]::Exists($runs)) { $logDirs.AddRange(([IO.DirectoryInfo]$runs).GetDirectories()) }
+    foreach ($dir in ([IO.DirectoryInfo]$DataRoot).GetDirectories()) {
+        if ($dir.Name -notin 'runs', 'builds', 'installer') { $logDirs.Add($dir) }
     }
     foreach ($d in $logDirs) {
-        $mf = Join-Path $d.FullName 'manifest.json'
-        if (Test-Path -LiteralPath $mf) {
-            try { $j = Get-Content -LiteralPath $mf -Raw | ConvertFrom-Json; if (-not $j.restoredUtc) { $installed.Add("$($d.Name): build $($j.sourceCommit)") } } catch { }
+        if ($d.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReparsePoint)) { continue }
+        try { $files = $d.GetFiles() } catch { continue }
+        $crashPids = @{}
+        foreach ($f in $files) {
+            if ($f.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReparsePoint)) { continue }
+            if ($f.Name -eq 'manifest.json') {
+                try {
+                    $j = [IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json
+                    if (-not $j.restoredUtc) { $installed.Add("$($d.Name): build $($j.sourceCommit)") }
+                } catch { }
+            }
+            if ($f.LastWriteTime -ge $since -and ($f.Name -match '^(status|startup)(-\d+)?\.log$' -or $f.Name -in 'manifest.json', 'NeuralAliasHost.ini')) {
+                $sources.Add($f)
+            }
+            if ($f.LastWriteTime -ge $crashSince -and $f.Name -match '^NeuralAlias-(?:crash-(?<session>\d+)(?:-seen)?|dred-(?<session>\d+))\.txt$') {
+                $crashFiles.Add($f)
+                $crashPids[$Matches.session] = $true
+            }
         }
-        $files = @(Get-ChildItem -LiteralPath $d.FullName -File -ErrorAction SilentlyContinue)
-        $sources += @($files | Where-Object { $_.LastWriteTime -ge $since -and ($_.Name -match '^(status|startup)(-\d+)?\.log$' -or $_.Name -in 'manifest.json', 'NeuralAliasHost.ini') })
-        # Crash records of the last week (sessions that did not end normally, and graphics device removals), with that
-        # session's own logs even when they are older than the window above. They go first.
-        $crashes = @($files | Where-Object { $_.LastWriteTime -ge $crashSince -and $_.Name -match '^NeuralAlias-(crash-\d+(-seen)?|dred-\d+)\.txt$' })
-        foreach ($c in $crashes) {
-            $crashFiles.Add($c)
-            $crashPid = [regex]::Match($c.Name, '\d+').Value
-            foreach ($l in @($files | Where-Object { $_.Name -in "status-$crashPid.log", "startup-$crashPid.log" })) { $crashFiles.Add($l) }
+        # Crash sessions also get their own startup/status logs outside the six-hour window.
+        if ($crashPids.Count) {
+            foreach ($f in $files) {
+                if ($f.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReparsePoint)) { continue }
+                if ($f.Name -match '^(?:status|startup)-(\d+)\.log$' -and $crashPids.ContainsKey($Matches[1])) { $crashFiles.Add($f) }
+            }
         }
     }
     $il = Join-Path $state 'install-log.txt'
-    if (Test-Path -LiteralPath $il) { $sources += Get-Item -LiteralPath $il }
+    if (Test-Path -LiteralPath $il) { $sources.Add((Get-Item -LiteralPath $il)) }
     $skipped = 0
     $crashCount = @($crashFiles | Where-Object { $_.Name -like 'NeuralAlias-*' }).Count
     $ordered = @($crashFiles | Sort-Object LastWriteTime -Descending) + @($sources | Sort-Object LastWriteTime -Descending)

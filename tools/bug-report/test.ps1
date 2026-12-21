@@ -28,6 +28,17 @@ function Invoke-RestMethod {
     [IO.File]::WriteAllText($copy, $source)
     $log = "$work\runs\fixture\status-42.log"
     [IO.File]::WriteAllText($log, "Synthetic $env:USERNAME")
+    $old = (Get-Date).AddDays(-2)
+    $game = "$work\runs\fixture"
+    $legacy = (New-Item -ItemType Directory -Path "$work\older-build").FullName
+    foreach ($name in 'startup-7.log','status-7.log','status-8.log','status-99.log','NeuralAlias-crash-7-seen.txt','NeuralAlias-dred-8.txt') {
+        [IO.File]::WriteAllText("$game\$name", 'synthetic')
+        [IO.File]::SetLastWriteTime("$game\$name", $old)
+    }
+    [IO.File]::WriteAllText("$legacy\status.log", 'legacy')
+    [IO.Directory]::SetLastWriteTime($legacy, $old)
+    [IO.File]::WriteAllText("$game\NeuralAlias-crash-99.txt", 'expired')
+    [IO.File]::SetLastWriteTime("$game\NeuralAlias-crash-99.txt", (Get-Date).AddDays(-9))
     [IO.File]::WriteAllText("$work\runs\fixture\mail.dat", 'DO_NOT_SEND')
     [IO.File]::WriteAllText("$work\words.txt", "Test $([char]0x2713)")
     $resultFile = "$work\installer\result.json"
@@ -41,7 +52,12 @@ function Invoke-RestMethod {
     }
     $raw = [IO.File]::ReadAllText("$work\post.json")
     $request = $raw | ConvertFrom-Json
-    if ($request.files.Count -ne 2 -or $raw.Contains('DO_NOT_SEND') -or $raw.Contains('synthetic failure') -or
+    $expected = @('fixture__status-42.log','installer__install-log.txt','older-build__status.log',
+        'fixture__startup-7.log','fixture__status-7.log','fixture__status-8.log',
+        'fixture__NeuralAlias-crash-7-seen.txt','fixture__NeuralAlias-dred-8.txt')
+    if (Compare-Object $expected @($request.files.name)) { throw 'Missing or unexpected crash/legacy files' }
+    if ($request.files[0].name -notmatch '-(7|8)(-seen)?\.') { throw 'Crash logs lost priority' }
+    if ($raw.Contains('DO_NOT_SEND') -or $raw.Contains('synthetic failure') -or
         $raw.Contains("Synthetic $env:USERNAME") -or !$raw.Contains([char]0x2713)) { throw 'Data selection or redaction failed' }
     & node "$PSScriptRoot\test.cjs" "$work\post.json"
     if ($LASTEXITCODE) { throw 'Service contract test failed' }

@@ -12,6 +12,7 @@ The installer posts to a Google Apps Script web app when a player presses Send r
 
 ## Operation
 
+- Sending closes the form and returns control to the library. The footer shows the pending state and then a confirmed report number or a retry prompt. A failed draft stays available while the installer is open. Closing the window during a send hides it until the worker finishes and cleans up the temporary message.
 - The service creates a ZIP from named text logs and the report. It rejects unexpected fields, arbitrary attachment names and invalid reply addresses. Treat everything in a report as untrusted player input.
 - The client limits log text to 20 MiB, 8 MiB per file and 256 files, with crash records first. The request limit is 32 MiB including JSON. The client waits three minutes after a confirmed send.
 - The web app checks the account's mail quota and limits the entire service to five sends per minute and 95 per rolling 24 hours. The `SENT` script property tracks recent IDs and times. A public caller can still exhaust these limits. Remove `REPORT_TO` to pause sending, or archive the deployment to stop requests. Changing the recipient requires no new build.

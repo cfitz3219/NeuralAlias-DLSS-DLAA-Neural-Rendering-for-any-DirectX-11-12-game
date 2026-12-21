@@ -299,19 +299,40 @@
 
   /* ---------- Report a Bug ---------- */
   function bugState(){$("bug-send").disabled=!$("bug-msg").value.trim()||bugBusy}
-  var bugBusy=false;
-  function openBug(){$("bugform").reset();bugBusy=false;$("bug-send").textContent="Send report";$("bug-err").hidden=true;bugState();$("bugform").hidden=false;$("bug-done").hidden=true;$("bpop").classList.add("show");lock(true);setTimeout(function(){$("bug-msg").focus({preventScroll:true})},80)}
-  function closeBug(){if(bugBusy)return;$("bpop").classList.remove("show");lock(false)}
+  var bugBusy=false,bugReceipt=false,bugTimer,bugLink=$("buglink");
+  function resetBugLink(){
+    clearTimeout(bugTimer);bugReceipt=false;bugLink.textContent="Report a Bug";bugLink.classList.remove("failed");
+  }
+  function openBug(){
+    if(bugBusy)return;
+    var receipt=bugReceipt;
+    resetBugLink();
+    // A failed send keeps the typed message and the reason until the player dismisses it.
+    if($("bug-err").hidden)$("bugform").reset();
+    $("bugform").hidden=receipt;$("bug-done").hidden=!receipt;bugState();
+    $("bpop").classList.add("show");lock(true);
+    $(receipt?"bug-again":"bug-msg").focus({preventScroll:true});
+  }
+  function closeBug(){
+    $("bpop").classList.remove("show");lock(false);$("bug-err").hidden=true;
+    if(!bugBusy)bugLink.focus({preventScroll:true});
+  }
   $("updlink").onclick=function(){send({cmd:"openupdate"})};
   $("buglink").onclick=openBug;$("bug-x").onclick=closeBug;$("bug-cancel").onclick=closeBug;$("bug-again").onclick=closeBug;
   $("bug-msg").addEventListener("input",bugState);
   $("bugform").addEventListener("submit",function(e){e.preventDefault();if(bugBusy)return;if(!$("bug-msg").value.trim()){$("bug-msg").focus();return}
-    bugBusy=true;$("bug-err").hidden=true;$("bug-send").textContent="Sending…";bugState();
+    bugBusy=true;bugLink.disabled=true;bugLink.textContent="Sending report…";bugState();closeBug();
     send({cmd:"bug",msg:$("bug-msg").value.trim(),mail:$("bug-mail").value.trim()})});
   function onBug(m){
-    bugBusy=false;$("bug-send").textContent="Send report";bugState();
-    if(m.ok){$("bug-id").textContent=m.id;$("bugform").hidden=true;$("bug-done").hidden=false}
-    else{$("bug-err").textContent=m.why||"The report could not be sent. Check your internet connection and try again.";$("bug-err").hidden=false}
+    if(!bugBusy)return;
+    bugBusy=false;bugLink.disabled=false;bugState();
+    if(m.ok){
+      $("bug-id").textContent=m.id;$("bugform").reset();bugReceipt=true;
+      bugLink.textContent="Report sent · "+m.id;bugTimer=setTimeout(resetBugLink,15000);
+    }else{
+      $("bug-err").textContent=m.why||"Delivery could not be confirmed. Please try again later.";$("bug-err").hidden=false;
+      bugLink.textContent="Check report · Retry";bugLink.classList.add("failed");
+    }
   }
 
   /* ---------- colour from the cover; the chosen game's art, frosted, behind the glass ---------- */

@@ -61,6 +61,7 @@ const wchar_t* const kClass = L"NeuralAliasInstallerWindow";
 constexpr wchar_t kAppId[] = L"NeuralAlias.Installer";
 const wchar_t* const kHost = L"neuralalias.example"; // the page's make-believe address; it never leaves this PC
 const UINT WM_APP_JSON = WM_APP + 1;
+const UINT WM_APP_REPORT_DONE = WM_APP + 2;
 const int kBaseW = 1440, kBaseH = 884; // the window the design was drawn for, before screen scaling
 
 // ---- small helpers --------------------------------------------------------------------------------------------
@@ -190,13 +191,14 @@ Build g_build;
 std::mutex g_lock;
 std::vector<Entry> g_games;
 std::atomic<bool> g_busy{ false }, g_scanning{ false };
+bool g_reporting = false; // UI thread only. Reports never block the game library.
 std::string g_gpu_json = "{\"dlss\":[1,1,1],\"fsr\":[1,1]}", g_gpu_text;
 
-void post(std::string json)
+void post(std::string json, UINT message = WM_APP_JSON)
 {
     if (!g_hwnd) return;
     auto* heap = new std::string(std::move(json));
-    if (!PostMessageW(g_hwnd, WM_APP_JSON, 0, (LPARAM)heap)) delete heap;
+    if (!PostMessageW(g_hwnd, message, 0, (LPARAM)heap)) delete heap;
 }
 
 // ---- graphics card --------------------------------------------------------------------------------------------
@@ -968,16 +970,20 @@ void send_bug(std::string message, std::string reply)
     const fs::path words = g_state / "report-words.txt", result = g_state / "report-result.json";
     std::error_code ec;
     fs::remove(result, ec);
+    if (ec) {
+        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":\"The previous report receipt is in use. Try again shortly.\"}", WM_APP_REPORT_DONE);
+        return;
+    }
     write_file(words, message);
     const std::wstring args = L"-MessageFile " + arg(words.wstring()) + L" -Reply " + arg(widen(reply)) +
         L" -ResultFile " + arg(result.wstring()) + L" -Build " + arg(widen(g_build.hash)) + L" -Gpu " + arg(widen(g_gpu_text)) + L" -DataRoot " + arg(g_data.wstring());
     const Run run = run_script(g_exe_dir / "engine" / "na-bug-report.ps1", args, false, nullptr);
     fs::remove(words, ec);
     json::Value v;
-    if (run.started && json::parse(read_file(result, 1u << 16), v) && v.boolean("ok"))
-        post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) + "}");
+    if (run.started && json::parse(read_file(result, 1u << 16), v) && !run.code && v.boolean("ok") && !v.str("id").empty())
+        post("{\"ev\":\"bugdone\",\"ok\":true,\"id\":" + json::quote(v.str("id")) + "}", WM_APP_REPORT_DONE);
     else
-        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(v.str("why", "The report could not be sent. Check your internet connection and try again.")) + "}");
+        post("{\"ev\":\"bugdone\",\"ok\":false,\"why\":" + json::quote(v.str("why", "The report could not be sent. Check your internet connection and try again.")) + "}", WM_APP_REPORT_DONE);
 }
 
 void save_report()
@@ -1222,6 +1228,8 @@ void on_message(const std::string& text)
             for (const auto& e : p->a) if (e.s == "dlss" || e.s == "fsr") parts += (parts.empty() ? "" : ",") + e.s;
         std::thread(job, m.str("id"), parts, cmd == "install").detach();
     } else if (cmd == "bug") {
+        if (g_reporting) return;
+        g_reporting = true;
         std::thread(send_bug, m.str("msg"), m.str("mail")).detach();
     } else if (cmd == "savereport") {
         save_report();
@@ -1353,10 +1361,15 @@ void start_webview()
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
+    case WM_APP_REPORT_DONE:
     case WM_APP_JSON: {
         std::string* text = (std::string*)lp;
         if (g_webview && text) g_webview->PostWebMessageAsJson(widen(*text).c_str());
         delete text;
+        if (msg == WM_APP_REPORT_DONE) {
+            g_reporting = false;
+            if (!IsWindowVisible(hwnd) && !g_busy) DestroyWindow(hwnd);
+        }
         return 0;
     }
     case WM_SIZE:
@@ -1385,6 +1398,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         if (wp != 1) note("asked to close from outside the window (Alt+F4, the task bar, or another program)");
         if (g_busy) return 0; // an install is never cut off half way
+        // Close immediately on screen. Keep the single instance alive until the
+        // sender has consumed and cleaned up the draft. Reopening restores it.
+        if (g_reporting) { ShowWindow(hwnd, SW_HIDE); return 0; }
         DestroyWindow(hwnd);
         return 0;
     case WM_ENDSESSION:
