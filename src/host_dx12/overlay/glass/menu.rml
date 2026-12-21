@@ -55,6 +55,8 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 	decorator: ninepatch(soft, soft-inner, 2.88em);
 	image-color: #00000070;
 }
+/* The bar ends in half circles: its shadow has the same round ends, so no dark corner shows behind them. */
+#bar > .shadow { left: -3.4em; right: -3.4em; top: -2.7em; bottom: -4.1em; decorator: ninepatch(soft, soft-inner, 6.2em); }
 .glass {
 	position: absolute;
 	left: 0; right: 0; top: 0; bottom: 0;
@@ -76,8 +78,6 @@ body.snap #bar, body.snap .stg, body.snap .card, body.snap .pop { transition: no
 body.frosted .frost { display: block; }
 body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A 9%, #FFFFFF00 30%), linear-gradient(180deg, #2E3D3860 0%, #141C1A78 55%, #080C0B92 100%);
 	border: 1dp #FFFFFF26; border-top-color: #FFFFFFA0; border-bottom-color: #FFFFFF14; }
-/* a faint glow of the game's colour under the bar, as light passing through the glass */
-.rimglow { position: absolute; left: 5%; right: 5%; bottom: -1.3em; height: 2.8em; decorator: ninepatch(soft, soft-inner, 1.4em); image-color: #9BDBB52C; }
 .aura {
 	position: absolute;
 	left: 0.2em; top: 0.1em; width: 15em; bottom: 0.1em;
@@ -104,8 +104,8 @@ body.frosted .glass { decorator: linear-gradient(180deg, #FFFFFF2A 0%, #FFFFFF0A
 .row > div { margin-right: 0.65em; }
 .row > div.more { flex: 0 0 auto; white-space: nowrap; } /* the buttons at the end never squeeze or wrap */
 .row > div:last-child { margin-right: 0; }
-/* Loupe and Split screen put away (Ctrl+Delete+Home): their room stays empty, so nothing else on the strip stretches or moves. */
-.row > div.more.away { visibility: hidden; pointer-events: none; tab-index: none; nav: none; }
+/* Loupe and Split screen put away (Ctrl+Delete+Home): the bar closes up around the controls that are left. */
+.row > div.more.away { display: none; }
 
 /* each control arrives a little after the one before it */
 .stg { opacity: 0; transform: translateY(0.9em); transition: opacity transform 0.55s cubic-out; }
@@ -472,7 +472,7 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 		<div class="val" data-if="loupe_ready" data-class-na="loupe_saving" data-event-click="loupe(1)">Snapshot</div>
 	</div>
 	<div id="bar">
-		<div class="shadow"/><div class="rimglow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
+		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
 		<div class="row">
 			<div class="pw stg d0">
 				<div class="sw big" data-class-on="enabled" data-event-click="toggle_enabled"><div class="knob"/></div>

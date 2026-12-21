@@ -171,6 +171,8 @@ bool load_catalog(std::string_view text, Catalog& out)
     out.anticheat_names = strings(root.get("anticheat_names"), true);
     out.addon_names = strings(root.get("addon_names"), false);
     out.not_game_programs = strings(root.get("not_game_programs"), true);
+    out.program_homes = strings(root.get("program_homes"), true);
+    out.store_uninstallers = strings(root.get("store_uninstallers"), true);
     out.min_nvidia_driver = root.str("min_nvidia_driver");
     return true;
 }
@@ -340,7 +342,7 @@ void read_install(Facts& f)
 
 bool helper_program(std::string_view stem_lower, std::string_view title) { return helper_name(std::string(stem_lower), title); }
 
-Facts inspect(const LauncherGame& game, const Catalog& catalog)
+Facts inspect(const LauncherGame& game, const Catalog& catalog, size_t most_files)
 {
     Facts f;
     std::error_code ec;
@@ -354,6 +356,7 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     // Level by level, so the programs near the top of the game's folder are always seen, however many thousand
     // data files a game keeps in its subfolders.
     size_t seen = 0;
+    std::vector<fs::path> dlss_dirs; // where the folder keeps DLSS files
     // Past four levels (and inside an engine folder) only folders that usually hold libraries are followed: that is
     // where a game keeps its own DLSS file, and it keeps the walk short.
     const auto library_folder = [](const std::string& n) {
@@ -363,12 +366,12 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
     };
     struct Dir { fs::path path; bool programs; };
     std::vector<Dir> level{ { game.root, true } };
-    for (int depth = 0; depth <= 9 && !level.empty() && seen <= 200000; ++depth) {
+    for (int depth = 0; depth <= 9 && !level.empty() && seen <= most_files; ++depth) {
         std::vector<Dir> next;
         for (const Dir& dir : level) {
             std::error_code walk;
             for (fs::directory_iterator it(dir.path, fs::directory_options::skip_permission_denied, walk); !walk && it != fs::directory_iterator(); it.increment(walk)) {
-                if (++seen > 200000) break;
+                if (++seen > most_files) break;
                 const std::string name = lower(u8(it->path().filename()));
                 if (it->is_directory(ec)) {
                     for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
@@ -382,9 +385,18 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
                     continue;
                 }
                 if (!it->is_regular_file(ec)) continue;
-                if (name == "nvngx_dlss.dll" || name == "sl.dlss.dll") f.own_dlss = true;
+                if (name == "nvngx_dlss.dll" || name == "sl.dlss.dll") {
+                    f.own_dlss = true;
+                    dlss_dirs.push_back(name == "nvngx_dlss.dll" ? it->path().parent_path() : fs::path());
+                }
                 if (!dir.programs) continue;
-                for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+                // Only programs and drivers count: a sound or a picture may carry the same word in its name.
+                const std::string ext = name.size() > 4 ? name.substr(name.size() - 4) : std::string();
+                if (f.anticheat.empty() && (ext == ".exe" || ext == ".dll" || ext == ".sys")) {
+                    for (const std::string& ac : catalog.anticheat_names) if (f.anticheat.empty() && contains(name, ac)) f.anticheat = u8(it->path().filename());
+                    // A game has no other use for a Windows driver of its own, whatever its name.
+                    if (f.anticheat.empty() && ext == ".sys" && pe::read(it->path()).ok) f.anticheat = u8(it->path().filename());
+                }
                 if (name == "neuralaliashost.ini" && ours_dir.empty()) ours_dir = it->path().parent_path();
                 if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
                     Candidate c;
@@ -477,6 +489,16 @@ Facts inspect(const LauncherGame& game, const Catalog& catalog)
         f.dx12 = pick->text12;
     }
     read_install(f);
+    // A DLSS file beside our own settings file, in a game whose program never asks for DLSS, is what an earlier
+    // NeuralAlias left behind, not the game's own.
+    if (f.own_dlss && !f.installed) {
+        bool ours = !dlss_dirs.empty();
+        for (const fs::path& dir : dlss_dirs) if (dir.empty() || !fs::is_regular_file(dir / kOursMarker, ec)) ours = false;
+        if (ours) {
+            const auto asks = pe::find_texts(pick->path, { "nvngx_dlss", "nvsdk_ngx", "sl.interposer" });
+            f.own_dlss = std::find(asks.begin(), asks.end(), true) != asks.end();
+        }
+    }
     if (!f.installed) {
         for (const char* n : { "dxgi.dll", "d3d11.dll" }) {
             const fs::path other = f.dir / n;
@@ -584,8 +606,8 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
 
     std::string out = "{\"id\":" + quote(game.id) + ",\"n\":" + quote(game.name) + ",\"api\":" + quote(api) + ",\"cover\":" + quote(cover_url);
     if (game.added) out += ",\"added\":true";
-    const auto reason = [&](const char* kind, const std::string& why, const std::string& tip) {
-        out += std::string(",\"") + kind + "\":{\"why\":" + quote(why) + (tip.empty() ? "" : ",\"tip\":" + quote(tip)) + "}";
+    const auto reason = [&](const char* kind, const std::string& why, const std::string& tip, bool risk = false) {
+        out += std::string(",\"") + kind + "\":{\"why\":" + quote(why) + (tip.empty() ? "" : ",\"tip\":" + quote(tip)) + (risk ? ",\"risk\":true" : "") + "}";
     };
     if (f.installed) {
         out += ",\"inst\":{\"b\":" + quote(f.build) + ",\"parts\":[";
@@ -613,11 +635,13 @@ std::string game_json(const LauncherGame& game, const Facts& f, const Catalog& c
         reason("block", "This build of NeuralAlias has no program for this kind of game.", "");
     else if (!f.anticheat.empty())
         reason("cav", "Anti-cheat may flag NeuralAlias and put your account at risk.",
-               "Check the publisher's rules on graphics add-ons. Select Install only if you accept the risk of account restrictions.");
+               "Check the publisher's rules on graphics add-ons. Select Install only if you accept the risk of account restrictions.", true);
     else if (!known.note.empty())
         reason("cav", known.note, "");
     else if (!game.caveat.empty())
         reason("cav", game.caveat, "");
+    else if (known.verdict != "ok" && api.empty())
+        reason("cav", "NeuralAlias can't tell if this game uses DirectX 11 or 12.", "Not tried yet. NeuralAlias only works in DirectX 11 and 12 games, and this one does not show which it uses.");
     else if (known.verdict != "ok")
         reason("cav", "Not tried yet on this game.", "");
     out += "}";

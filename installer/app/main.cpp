@@ -387,6 +387,12 @@ void find_epic(Found& out)
         if (!json::parse(read_file(e.path(), 1u << 20), v)) continue;
         const std::string name = v.str("DisplayName"), where = v.str("InstallLocation"), app = v.str("AppName");
         if (name.empty() || where.empty() || v.boolean("bIsIncompleteInstall")) continue;
+        // Epic lists engines and add-on content the same way as games; its own categories tell them apart.
+        if (const json::Value* kinds = v.get("AppCategories"); kinds && kinds->type == json::Value::Arr && !kinds->a.empty()) {
+            bool game = false, other = false;
+            for (const json::Value& k : kinds->a) { const std::string c = lower(k.s); game |= c == "games"; other |= c == "engines" || c == "plugins" || c == "assets" || c == "software"; }
+            if (other && !game) continue;
+        }
         LauncherGame g;
         g.id = "epic:" + (app.empty() ? name : app);
         g.name = name;
@@ -522,6 +528,7 @@ void find_installed_programs(Found& out)
             LauncherGame g;
             g.generic = true;
             g.name = narrow(name);
+            if (store_uninstaller(narrow(reg_string(p.root, key.c_str(), L"UninstallString", p.view)), g_catalog)) g.vouched = kGameEvidence;
             std::error_code ec;
             const fs::path icon = program_from(reg_string(p.root, key.c_str(), L"DisplayIcon", p.view));
             std::wstring where = reg_string(p.root, key.c_str(), L"InstallLocation", p.view);
@@ -557,6 +564,7 @@ void from_programs(Found& out, const std::vector<std::pair<fs::path, std::string
         g.root = root;
         g.exe_path = exe;
         g.name = pr.second.empty() ? name_for_root(root) : pr.second;
+        if (g.name.size() > 4 && lower(g.name.substr(g.name.size() - 4)) == ".exe") g.name.resize(g.name.size() - 4);
         out.push_back(std::move(g));
     }
 }
@@ -724,6 +732,7 @@ struct Merger {
     std::vector<Entry>& all;
     std::vector<std::pair<std::string, std::string>> hidden;
     std::string log;
+    std::vector<std::string> tools{}; // folders a launcher names whose program is known not to be a game
     int add(Found& found, const char* hand)
     {
         int count = 0, looked = 0, weak = 0;
@@ -761,16 +770,41 @@ struct Merger {
                 if (g.generic)
                     for (const Entry& e : all) if (path_inside(rkey, e.root_key) || path_inside(e.root_key, rkey)) { known = true; break; }
                 if (known) continue;
-                if (g.generic) {
-                    const Evidence ev = game_evidence(g.root, g.exe_path);
-                    if (ev.score + g.vouched < kGameEvidence) { ++weak; continue; }
-                    std::string signs;
-                    for (const std::string& s : ev.signs) signs += (signs.empty() ? "" : ", ") + s;
-                    log += std::string("  ") + hand + ": " + u8(g.root) + " (evidence " + std::to_string(ev.score + g.vouched) + ": " + signs + ")\r\n";
-                }
+                if (g.generic) for (const std::string& t : tools) if (path_inside(rkey, t)) { known = true; break; }
+                if (known) { ++weak; continue; }
+                if (const auto c = g_catalog.games.find(g.id); c != g_catalog.games.end() && c->second.verdict == "hide") { tools.push_back(rkey); ++weak; continue; }
                 Entry e;
-                e.facts = inspect(g, g_catalog);
+                if (g.generic) {
+                    // A quick look at the folder first. With no sign at all it is left alone; otherwise its program is
+                    // found and the whole is judged, the same way for every hand.
+                    const Evidence first = game_evidence(g.root, g.exe_path);
+                    std::error_code ec;
+                    const bool ours = fs::is_regular_file(g.root / "NeuralAliasHost.ini", ec); // always listed while installed, so it can be removed
+                    if (first.score + g.vouched < 1 && !ours) { ++weak; continue; }
+                    const bool likely = first.score + g.vouched >= kGameEvidence;
+                    e.facts = inspect(g, g_catalog, likely ? 200000 : 5000);
+                    if (!e.facts.found) { ++weak; continue; }
+                    Verdict v = judge(g, e.facts, g_catalog);
+                    if (e.facts.installed) v.game = true;
+                    std::string signs;
+                    for (const std::string& s : v.evidence.signs) signs += (signs.empty() ? "" : ", ") + s;
+                    const int score = v.evidence.score + g.vouched;
+                    if (likely || v.game)
+                        log += std::string("  ") + hand + ": " + u8(g.root) + (v.game ? " (evidence " : " NOT A GAME, " + v.why + " (evidence ") + std::to_string(score) + ": " + signs + ")\r\n";
+                    if (!v.game) { ++weak; continue; }
+                    if (!likely) e.facts = inspect(g, g_catalog); // now the full look, for anti-cheat and DLSS deeper down
+                } else {
+                    e.facts = inspect(g, g_catalog);
+                }
                 if (!e.facts.found) continue;
+                // A launcher's own record may name its client or an editor beside its games.
+                if (!g.generic && !g.added && !e.facts.installed)
+                    if (const std::string why = not_a_game(g.root, e.facts.dir / widen(e.facts.exe), g_catalog, false); !why.empty()) {
+                        log += std::string("  ") + hand + ": " + u8(g.root) + " NOT A GAME, " + why + "\r\n";
+                        tools.push_back(rkey);
+                        ++weak;
+                        continue;
+                    }
                 std::string root_key = rkey;
                 if (g.generic) {
                     // The game's own top folder, from the program that was picked; the same game seen from inside
@@ -814,7 +848,7 @@ void scan()
         { "Installed programs", find_installed_programs }, { "Shortcuts", find_shortcuts }, { "Programs you have run", find_programs_run },
         { "Game folders on every drive", find_on_drives }, { "Games you added", find_added } };
     std::vector<Entry> all;
-    Merger merge{ all, read_hidden(), {} };
+    Merger merge{ all, read_hidden(), {}, {} };
     for (const Source& s : sources) {
         post(std::string("{\"ev\":\"scan\",\"launcher\":") + json::quote(s.name) + ",\"state\":\"now\"}");
         Found found;
@@ -1043,7 +1077,7 @@ void add_game_from(fs::path exe)
         write_file(g_state / "hidden.txt", keep);
     }
     std::lock_guard<std::mutex> hold(g_lock);
-    Merger merge{ g_games, {}, {} };
+    Merger merge{ g_games, {}, {}, {} };
     Found one{ g };
     merge.add(one, "Games you added");
     // Which entry now holds this program.

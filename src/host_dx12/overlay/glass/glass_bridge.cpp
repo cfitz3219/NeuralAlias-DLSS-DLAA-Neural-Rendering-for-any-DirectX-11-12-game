@@ -466,6 +466,34 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
     }), s.debug_diagnose.end());
 }
 
+// Why the picture work is not running, in a few words the player can act on or at least understand. The full text is
+// in the log. Empty: nothing here says it better than "Failed to start".
+static const char* ShortReason(const char* text)
+{
+    const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+    if (caps.needs_driver_update) return "Needs a newer graphics driver";
+    struct Said { const char* part; const char* words; };
+    static const Said kSaid[] = {
+        {"in-game anti-aliasing", "Please disable all in-game AA"},
+        {"MSAA scene colour", "Please disable all in-game AA"},
+        {"DLSS is not available on this GPU", "No DLSS on this graphics card"},
+        {"DLSS did not start on this device", "DLSS could not start"},
+        {"NVIDIA runtime", "DLSS could not start"},
+        {"FSR Native AA and upscaling require", "FSR 3.1 could not start"},
+        {"Device removed", "The graphics driver restarted"},
+        {"Could not allocate", "Not enough graphics memory"},
+        {"colour format cannot be written", "Picture format not supported"},
+        {"depth format is not supported", "Depth format not supported"},
+        {"No supported camera", "Waiting for the 3D scene"},
+        {"Waiting for", "Waiting for the 3D scene"},
+        {"is not held from a live game view", "Waiting for the 3D scene"},
+        {"Scene resources are not available", "Waiting for the 3D scene"},
+    };
+    for (const char* from : {text, caps.available ? "" : caps.reason})
+        for (const Said& said : kSaid) if (std::strstr(from, said.part)) return said.words;
+    return "";
+}
+
 void FillSnapshot(Snapshot& s, const char* game)
 {
     na::settings::Settings& st = na::settings::Get();
@@ -499,16 +527,22 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.status = PictureStatus::Quiet;
     } else if (!running) {
         const bool game_aa = std::strstr(running_text, "in-game anti-aliasing") != nullptr;
-        if (game_aa) s.word = "Please disable all in-game AA";
-        const bool stopped = ran_before || game_aa;
+        // DLSS or FSR that this PC cannot start will not become ready by waiting.
+        const na::dlss::Capabilities caps = na::dlss::GetCapabilities();
+        const bool cannot = caps.needs_driver_update || (!caps.available && caps.reason[0]);
+        const bool stopped = ran_before || game_aa || cannot;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
+        if (stopped) s.word = ShortReason(running_text);
     } else {
         ran_before = true;
         if (world.small_on_screen) s.status = PictureStatus::Upscaled;
         else if (stored != 0 && stored != na::fold::kLevelBalanced && st.j2_level_shown.load() == stored)
             s.status = PictureStatus::UpscaledShaders;
         else if (native11 ? na::native_d3d11::FoldRefused(stored) : na::j2::FoldRefused(stored))
+        {
             s.status = PictureStatus::FailedToStart;
+            s.word = "This level can't run here";
+        }
         else s.status = stored ? PictureStatus::Preparing : PictureStatus::Quiet;
     }
 

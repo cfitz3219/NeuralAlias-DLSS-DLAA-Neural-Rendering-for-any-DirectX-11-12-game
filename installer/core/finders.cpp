@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <set>
 
 namespace na::installer {
 
@@ -42,65 +43,81 @@ bool holder_folder(const std::string& n)
 // Names a game root can't usefully be called by.
 bool plain_folder(const std::string& n)
 {
-    return binary_folder(n) || n == "game" || n == "content" || n == "windowsnoeditor" || n == "windowsclient" || n == "windowsserver" || n == "data";
+    return binary_folder(n) || n == "game" || n == "content" || n == "windowsnoeditor" || n == "windowsclient" || n == "windowsserver" || n == "data"
+        || (n.size() > 2 && n.front() == '_' && n.back() == '_') // a store's own folder for one edition of a game
+        || (has(n, ".") && n.find_first_not_of("0123456789.-_") == std::string::npos); // only a version number
 }
 
-// Data archive extensions games pack their worlds in; ordinary programs rarely ship many of them.
-bool archive_ext(const std::string& n)
+// Data archives. Some formats exist only in games; the others also appear in ordinary programs.
+bool ends_any(const std::string& n, std::initializer_list<const char*> list)
 {
-    static const char* const kExt[] = { ".pak", ".vpk", ".wad", ".forge", ".rpf", ".big", ".arc", ".bdt", ".pck", ".assets", ".bsa", ".ba2", ".cpk",
-        ".bundle", ".dz", ".sga", ".gob", ".pk3", ".pk4", ".rgssad", ".xp3", ".npk", ".blob", ".pkg", ".ucas", ".utoc", ".resources", ".toc", ".sb", ".cas",
-        ".archive", ".bin2", ".dat1", ".sabpak", ".grp", ".vfs", ".ff", ".xpk", ".idx" };
-    for (const char* e : kExt) if (ends(n, e)) return true;
+    for (const char* e : list) if (ends(n, e)) return true;
     return false;
 }
+bool game_archive(const std::string& n)
+{
+    return ends_any(n, { ".vpk", ".forge", ".rpf", ".bsa", ".ba2", ".ucas", ".utoc", ".pk3", ".pk4", ".rgssad", ".rgss3a", ".xp3", ".ggpk", ".rpa",
+        ".cas", ".sga", ".sabpak", ".cpk", ".wad", ".wad.client" });
+}
+bool archive_ext(const std::string& n)
+{
+    return ends_any(n, { ".pak", ".big", ".arc", ".bdt", ".pck", ".assets", ".bundle", ".dz", ".gob", ".npk", ".blob", ".pkg", ".resources", ".toc", ".sb",
+        ".archive", ".bin2", ".dat0", ".dat1", ".grp", ".vfs", ".ff", ".xpk", ".pack", ".win", ".streamed" });
+}
+bool browser_part(const std::string& n) { return n == "app.asar" || n == "electron.exe" || n == "chrome_elf.dll" || n == "libcef.dll" || starts(n, "chrome_"); }
 
-struct Sign { const char* name; int weight; bool prefix; };
+// What kind of thing a sign is. Engine: only games are built with it. Store: a store's library, which the stores' own
+// programs carry too. Picture: upscaling and graphics card libraries, which creative tools carry too. Those last two
+// can support other signs, but never make a game on their own beside a built-in browser or in a tool.
+enum Kind { Other, Engine, Store, Picture };
+struct Sign { const char* name; int weight; bool prefix; Kind kind = Other; };
 // File names (lower case) and what they say about a folder. Exact unless `prefix`.
 const Sign kFileSigns[] = {
-    // Engines.
-    { "unityplayer.dll", 3, false }, { "gameassembly.dll", 3, false }, { "unitycrashhandler64.exe", 3, false }, { "unitycrashhandler32.exe", 3, false },
-    // Store and online libraries only games ship.
-    { "steam_api.dll", 3, false }, { "steam_api64.dll", 3, false }, { "steam_appid.txt", 3, false },
-    { "eossdk-win64-shipping.dll", 3, false }, { "eossdk-win32-shipping.dll", 3, false }, { "galaxy.dll", 3, false }, { "galaxy64.dll", 3, false },
-    { "goggame-", 3, true }, { "gog.ico", 2, false }, { "uplay_r1_loader64.dll", 3, false }, { "uplay_r1_loader.dll", 3, false },
-    { "upc_r2_loader64.dll", 3, false }, { "uplay_r2_loader64.dll", 3, false }, { "installerdata.xml", 3, false }, { "discord_game_sdk.dll", 3, false },
+    // Engines, and the files only their finished games hold.
+    { "unityplayer.dll", 3, false, Engine }, { "gameassembly.dll", 3, false, Engine }, { "fna.dll", 3, false, Engine }, { "monogame.framework.dll", 3, false, Engine },
+    { "gameinfo.txt", 3, false, Engine }, { "data.win", 3, false, Engine }, { ".build.info", 3, false, Engine }, { "rpg_core.js", 3, false, Engine },
+    { "rmmz_core.js", 3, false, Engine }, { "layout.toc", 3, false, Engine }, { "unitycrashhandler", 1, true },
+    // Store and online libraries.
+    { "steam_api.dll", 3, false, Store }, { "steam_api64.dll", 3, false, Store }, { "steam_appid.txt", 3, false, Store },
+    { "eossdk-win64-shipping.dll", 3, false, Store }, { "eossdk-win32-shipping.dll", 3, false, Store }, { "galaxy.dll", 3, false, Store }, { "galaxy64.dll", 3, false, Store },
+    { "goggame-", 3, true }, { "gog.ico", 2, false }, { "uplay_r1_loader64.dll", 3, false, Store }, { "uplay_r1_loader.dll", 3, false, Store },
+    { "upc_r2_loader64.dll", 3, false, Store }, { "uplay_r2_loader64.dll", 3, false, Store }, { "installerdata.xml", 3, false }, { "discord_game_sdk.dll", 2, false, Store },
     { "xgameruntime.dll", 2, false }, { "microsoftgame.config", 3, false }, { "appxmanifest.xml", 1, false },
-    // Graphics middleware made for games.
-    { "amd_ags_x64.dll", 3, false }, { "amd_ags_x86.dll", 3, false }, { "gfsdk_", 3, true }, { "nvngx_dlss.dll", 3, false }, { "sl.interposer.dll", 3, false },
-    { "libxess.dll", 3, false }, { "amd_fidelityfx_", 3, true }, { "ffx_fsr", 3, true }, { "nvapi64.dll", 1, false }, { "nvlowlatencyvk.dll", 2, false },
+    // Graphics libraries.
+    { "amd_ags_x64.dll", 1, false, Picture }, { "amd_ags_x86.dll", 1, false, Picture }, { "gfsdk_", 1, true, Picture }, { "nvngx_dlss.dll", 1, false, Picture },
+    { "sl.interposer.dll", 1, false, Picture }, { "libxess.dll", 1, false, Picture }, { "amd_fidelityfx_", 1, true, Picture }, { "ffx_fsr", 1, true, Picture },
+    { "nvapi64.dll", 1, false, Picture }, { "nvlowlatencyvk.dll", 1, false, Picture },
     { "physx", 2, true }, { "apex_", 2, true }, { "nvtt", 1, true }, { "granite", 1, true }, { "oo2core_", 2, true }, { "oo2tex", 2, true },
     // Video and sound middleware made for games.
     { "bink2w64.dll", 3, false }, { "binkw64.dll", 3, false }, { "bink2w32.dll", 3, false }, { "binkw32.dll", 3, false }, { "bink", 1, true },
     { "fmod", 2, true }, { "aksoundengine", 3, true }, { "wwise", 2, true }, { "criware", 2, true }, { "cri_", 1, true }, { "xaudio2_7.dll", 1, false },
     { "openal32.dll", 1, false }, { "xinput1_3.dll", 2, false }, { "xinput9_1_0.dll", 1, false },
     // Other add-ons a player put there for a game.
-    { "reshade.ini", 3, false }, { "reshade.log", 3, false }, { "reshade-shaders", 3, false }, { "dxgi.log", 1, false }, { "enbseries.ini", 3, false },
+    { "reshade.ini", 3, false }, { "reshade.log", 3, false }, { "dxgi.log", 1, false }, { "enbseries.ini", 3, false },
     { "d3d9.log", 1, false }, { "specialk.ini", 3, false }, { "dxvk.conf", 2, false },
     // Crash reporters that only games carry.
-    { "crashreportclient.exe", 2, false }, { "unitycrashhandler", 2, true }, { "bugsplat", 1, true },
+    { "crashreportclient.exe", 2, false }, { "bugsplat", 1, true },
 };
 // Folder names and what they say.
 const Sign kFolderSigns[] = {
-    { "engine", 1, false }, { "paks", 3, false }, { ".egstore", 3, false }, { "__installer", 3, false }, { "steam_settings", 3, false },
+    { "engine", 1, false }, { "paks", 3, false, Engine }, { "renpy", 3, false, Engine }, { "gameguard", 3, false }, { ".egstore", 1, false }, { "__installer", 3, false }, { "steam_settings", 3, false },
     { "reshade-shaders", 3, false }, { "shadercache", 1, false }, { "saves", 1, false }, { "savegames", 2, false }, { "mods", 1, false },
     { "movies", 1, false }, { "cinematics", 1, false }, { "maps", 1, false }, { "levels", 1, false }, { "shaders", 1, false }, { "textures", 1, false },
     { "sound", 1, false }, { "sounds", 1, false }, { "audio", 1, false }, { "music", 1, false }, { "localization", 1, false }, { "content", 1, false },
 };
 // Signs of an ordinary program (browser shells, office and creative tools).
 const Sign kNotGame[] = {
-    { "app.asar", -4, false }, { "electron.exe", -4, false }, { "chrome_elf.dll", -1, false }, { "qt5core.dll", -2, false }, { "qt6core.dll", -2, false },
-    { "msedgewebview2.exe", -2, false }, { "python3", -1, true }, { "jvm.dll", -1, false },
+    { "app.asar", -4, false }, { "electron.exe", -4, false }, { "qt5core.dll", -2, false }, { "qt6core.dll", -2, false },
+    { "msedgewebview2.exe", -2, false }, { "python3", -1, true }, { "jvm.dll", -1, false }, { "opencolorio", -2, true }, { "openimageio", -2, true },
 };
 
-int sign_weight(const Sign* list, size_t count, const std::string& n, std::string* hit)
+const Sign* find_sign(const Sign* list, size_t count, const std::string& n)
 {
-    for (size_t i = 0; i < count; ++i) {
-        const Sign& s = list[i];
-        if (s.prefix ? starts(n, s.name) : n == s.name) { if (hit) *hit = s.name; return s.weight; }
-    }
-    return 0;
+    for (size_t i = 0; i < count; ++i) if (list[i].prefix ? starts(n, list[i].name) : n == list[i].name) return &list[i];
+    return nullptr;
 }
+template <size_t N> const Sign* find_sign(const Sign (&list)[N], const std::string& n) { return find_sign(list, N, n); }
+constexpr uintmax_t kBigData = 200ull << 20;
 
 } // namespace
 
@@ -128,6 +145,8 @@ bool system_path(const fs::path& p)
         "\\msbuild\\", "\\windows nt\\", "\\windows mail", "\\windows media player", "\\windows photo viewer", "\\windows sidebar", "\\microsoft\\edge",
         "\\microsoft\\onedrive", "\\packages\\microsoft.", "\\downloads\\" };
     const std::string tail = k + "\\";
+    // A hidden working folder in someone's own files (".cache", ".vscode"): programs keep their parts there.
+    if (const size_t users = k.find("\\users\\"); users != std::string::npos && k.find("\\.", users) != std::string::npos) return true;
     for (const char* part : kParts) if (has(tail, part)) return true;
     return false;
 }
@@ -175,69 +194,136 @@ Evidence game_evidence(const fs::path& root, const fs::path& exe)
 {
     Evidence ev;
     std::error_code ec;
-    int archives = 0;
-    bool engine = false, project = false;
-    const auto note = [&](int w, const std::string& what) {
-        if (!w) return;
-        ev.score += w;
+    std::set<std::string> counted; // the same library in several folders says it once
+    int archives = 0, paks = 0, big = 0, weak_folders = 0, store = 0, picture = 0;
+    bool engine_folder = false, project = false, browser = false;
+    const auto note = [&](int w, const std::string& what, Kind kind = Other) {
+        if (!w || !counted.insert(what).second) return;
+        if (kind == Store) store += w;
+        else if (kind == Picture) picture += w;
+        else ev.score += w;
+        if (kind == Engine) ev.engine = true;
         if (ev.signs.size() < 12) ev.signs.push_back(what);
     };
-    const auto file = [&](const std::string& n) {
-        std::string hit;
-        if (int w = sign_weight(kFileSigns, sizeof kFileSigns / sizeof *kFileSigns, n, &hit)) note(w, hit);
-        if (int w = sign_weight(kNotGame, sizeof kNotGame / sizeof *kNotGame, n, &hit)) note(w, hit);
-        if (archive_ext(n)) ++archives;
-        if (ends(n, "-shipping.exe")) note(3, "engine shipping program");
-    };
-    int weak_folders = 0; // folder names like "music" or "maps" also appear in other programs: together they count at most 2
-    const auto folder = [&](const fs::path& p, const std::string& n) {
-        std::string hit;
-        if (int w = sign_weight(kFolderSigns, sizeof kFolderSigns / sizeof *kFolderSigns, n, &hit)) {
-            if (w > 1) note(w, hit);
-            else if (weak_folders < 2) { ++weak_folders; note(w, hit); }
-        }
-        if (n == "engine") engine = true;
-        if (ends(n, "_data") && (fs::is_regular_file(p / "globalgamemanagers", ec) || fs::is_regular_file(p / "data.unity3d", ec) || fs::is_directory(p / "Managed", ec)))
-            note(4, "engine data folder");
-        if (fs::is_directory(p / "Content" / "Paks", ec) || fs::is_directory(p / "Binaries" / "Win64", ec)) project = true;
-    };
-    std::vector<fs::path> subs;
-    size_t seen = 0;
-    for (fs::directory_iterator it(root, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        if (++seen > 3000) break;
-        const std::string n = leaf(it->path());
-        std::error_code e2;
-        if (it->is_directory(e2)) { folder(it->path(), n); if (subs.size() < 40) subs.push_back(it->path()); }
-        else file(n);
-    }
-    // One level down, files only: many games keep their libraries in a bin or data folder.
-    for (const fs::path& sub : subs) {
-        size_t here = 0;
-        std::error_code e;
-        for (fs::directory_iterator it(sub, fs::directory_options::skip_permission_denied, e); !e && it != fs::directory_iterator(); it.increment(e)) {
-            if (++here > 400) break;
+    const auto file = [&](const fs::directory_entry& e, const std::string& n) {
+        if (const Sign* s = find_sign(kFileSigns, n)) note(s->weight, s->name, s->kind);
+        if (const Sign* s = find_sign(kNotGame, n)) note(s->weight, s->name);
+        if (browser_part(n)) browser = true;
+        if (game_archive(n)) note(3, "game data archives", Engine);
+        else if (archive_ext(n)) ++(ends(n, ".pak") ? paks : archives);
+        if (ends(n, "-shipping.exe")) note(2, "engine shipping program");
+        // Worlds, sounds and pictures make files that few other programs come near. Known non-game formats are left out.
+        if (big < 3 && !ends_any(n, { ".exe", ".dll", ".zip", ".7z", ".rar", ".iso", ".msi", ".cab", ".pdb", ".lib", ".vhd", ".vhdx", ".vmdk", ".vdi", ".mp4", ".mkv",
+                ".avi", ".mov", ".wav", ".safetensors", ".gguf", ".onnx", ".pth", ".db", ".log", ".dmp", ".bak", ".tmp" })) {
             std::error_code e2;
-            if (it->is_directory(e2)) {
-                const std::string n = leaf(it->path());
-                if (n == "paks" || n == "reshade-shaders" || n == "__installer") note(2, n);
-                continue;
-            }
-            file(leaf(it->path()));
+            const auto size = e.file_size(e2);
+            if (!e2 && size >= kBigData) ++big;
         }
+    };
+    const auto folder = [&](const fs::path& p, const std::string& n) {
+        if (const Sign* s = find_sign(kFolderSigns, n)) {
+            if (s->weight > 1) note(s->weight, s->name, s->kind);
+            else if (weak_folders < 2 && !counted.count(s->name)) { ++weak_folders; note(1, s->name); } // "music" or "maps" also appear in other programs
+        }
+        if (n == "engine") engine_folder = true;
+        if (ends(n, "_data") && (fs::is_regular_file(p / "globalgamemanagers", ec) || fs::is_regular_file(p / "data.unity3d", ec) || fs::is_directory(p / "Managed", ec)))
+            note(4, "engine data folder", Engine);
+        if (fs::is_directory(p / "Content" / "Paks", ec)) project = true;
+        if (fs::is_regular_file(p / "js" / "rpg_core.js", ec) || fs::is_regular_file(p / "js" / "rmmz_core.js", ec)) note(4, "engine script", Engine);
+    };
+    const auto look = [&](const fs::path& dir, size_t most, std::vector<fs::path>* subs) {
+        size_t seen = 0;
+        std::error_code e;
+        for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, e); !e && it != fs::directory_iterator(); it.increment(e)) {
+            if (++seen > most) break;
+            const std::string n = leaf(it->path());
+            std::error_code e2;
+            if (!it->is_directory(e2)) { file(*it, n); continue; }
+            if (subs) { folder(it->path(), n); if (subs->size() < 40) subs->push_back(it->path()); }
+            else if (n == "paks") note(3, n, Engine);
+            else if (n == "reshade-shaders" || n == "__installer") note(2, n);
+        }
+    };
+    // The top folder, then one level down: many games keep their libraries in a bin or data folder.
+    std::vector<fs::path> subs;
+    look(root, 3000, &subs);
+    for (const fs::path& sub : subs) look(sub, 400, nullptr);
+    // Beside the program itself, when that sits deeper.
+    if (!exe.empty()) {
+        const fs::path dir = exe.parent_path();
+        if (path_inside(path_key(dir), path_key(root)) && dir != root && std::find(subs.begin(), subs.end(), dir) == subs.end()) look(dir, 400, nullptr);
     }
-    if (engine && project) note(3, "engine and project folders");
+    if (project) note(engine_folder ? 4 : 3, "engine project with packed data", Engine);
+    // A browser built into a program brings .pak files of its own, and folders of sounds and content are nothing
+    // special beside one.
+    if (browser && !ev.engine) ev.score -= weak_folders;
+    else archives += paks;
     if (archives >= 3) note(2, "data archives");
     else if (archives) note(1, "a data archive");
-    // What the program itself asks Windows for: game controllers and older input are signs of a game.
+    if (big) note(big >= 3 ? 2 : 1, "very large data files");
+    // What the program itself asks Windows for: game controllers and older input are signs of a game, though a
+    // program that only maps controllers asks for them too, so they never decide alone.
     if (!exe.empty()) {
         const pe::Info info = pe::read(exe);
-        for (const std::string& n : info.imports) {
-            if (starts(n, "xinput")) { note(2, "game controller library"); break; }
-        }
-        if (info.imports_any("dinput8.dll")) note(1, "direct input");
-        if (info.imports_any("steam_api64.dll") || info.imports_any("steam_api.dll")) note(3, "store library");
+        bool pad = false;
+        for (const std::string& n : info.imports) if (starts(n, "xinput")) pad = true;
+        if (pad) note(2, "game controller library");
+        else if (info.imports_any("dinput8.dll")) note(1, "direct input");
+        if (info.imports_any("steam_api64.dll") || info.imports_any("steam_api.dll")) note(3, "store library", Store);
+        for (const std::string& n : info.imports) if (starts(n, "x3daudio")) { note(1, "3D sound"); break; }
     }
+    // A program that is a browser inside and shows no engine is a store's or a service's window: its store library
+    // is how it serves games, not a sign of being one.
+    if (browser && !ev.engine) store = std::min(store, 1);
+    ev.score += std::min(store, 6) + std::min(picture, 2);
     return ev;
+}
+
+namespace {
+bool listed(const std::vector<std::string>& names, const std::string& stem) { return std::find(names.begin(), names.end(), stem) != names.end(); }
+} // namespace
+
+std::string not_a_game(const fs::path& root, const fs::path& exe, const Catalog& catalog, bool any_name)
+{
+    const std::string stem = lower(u8(exe.stem()));
+    if (listed(catalog.program_homes, stem) || (any_name && listed(catalog.not_game_programs, stem))) return "its program is " + stem;
+    // Whatever program was picked, a folder that holds a store's client or an editor is that program's own home.
+    std::vector<fs::path> dirs{ exe.parent_path() };
+    if (any_name) dirs.push_back(root);
+    for (const fs::path& dir : dirs) {
+        size_t seen = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::directory_iterator() && ++seen < 3000; it.increment(ec)) {
+            const std::string n = leaf(it->path());
+            if (ends(n, ".exe") && listed(catalog.program_homes, n.substr(0, n.size() - 4))) return "it is the home of " + n;
+        }
+    }
+    return {};
+}
+
+Verdict judge(const LauncherGame& found, const Facts& facts, const Catalog& catalog)
+{
+    Verdict v;
+    const fs::path exe = facts.found ? facts.dir / from_u8(facts.exe) : found.exe_path;
+    if (!exe.empty()) v.why = not_a_game(found.root, exe, catalog, true);
+    if (!v.why.empty()) return v;
+    v.evidence = game_evidence(found.root, exe);
+    const int score = v.evidence.score + found.vouched;
+    const bool draws = facts.dx9 || facts.dx11 || facts.dx12 || facts.other_api;
+    if (score < kGameEvidence) v.why = "too few signs of a game";
+    else if (facts.found && !draws && !v.evidence.engine && found.vouched < kGameEvidence) v.why = "its program draws with no graphics library";
+    else v.game = true;
+    return v;
+}
+
+bool store_uninstaller(std::string_view command, const Catalog& catalog)
+{
+    std::string text = lower(command);
+    const size_t exe = text.find(".exe");
+    if (exe == std::string::npos) return false;
+    text.resize(exe);
+    if (const size_t slash = text.find_last_of("\\/"); slash != std::string::npos) text.erase(0, slash + 1);
+    return listed(catalog.store_uninstallers, text);
 }
 
 std::vector<fs::path> sweep_drive(const fs::path& drive_root, bool system_drive, size_t limit)
@@ -285,7 +371,7 @@ std::vector<fs::path> sweep_drive(const fs::path& drive_root, bool system_drive,
             holder = !program;
         }
         if (holder && depth < 4) for (const fs::path& k : list(dir)) expand(k, depth + 1);
-        if (depth > 0 && out.size() < limit) out.push_back(dir);
+        if (depth > 0 && out.size() < limit && n != "program files" && n != "program files (x86)") out.push_back(dir);
     };
     if (!system_drive) { expand(drive_root, 0); return out; }
     // The Windows drive: only folders made for programs and games, never the whole drive.

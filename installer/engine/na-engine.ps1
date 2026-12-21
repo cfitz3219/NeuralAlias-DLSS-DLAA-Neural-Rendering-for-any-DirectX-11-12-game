@@ -254,20 +254,43 @@ try {
     Restore-FgProfile (Join-Path $build 'NAProfile.exe')
     New-Item -ItemType Directory -Force -Path $Evid | Out-Null
 
+    # Files under names only NeuralAlias uses, with its program gone, are what an earlier version left behind. A DLSS
+    # file goes with them only when it is byte for byte one of our own copies. They are moved beside this install's
+    # record, once nothing else stands in the way.
+    $leftover = @()
+    if (-not (Test-Path -LiteralPath (Join-Path $GameDir 'dxgi.dll'))) {
+        $ourNames = @('NeuralAliasHost.ini', 'NeuralAliasDlaa64.exe', 'NeuralAlias-AMD-OpticalFlow-LICENSE.txt')
+        $beside = Join-Path $GameDir 'nvngx_dlss.dll'
+        if ((Test-Path -LiteralPath (Join-Path $GameDir 'NeuralAliasHost.ini') -PathType Leaf) -and (Test-Path -LiteralPath $beside -PathType Leaf)) {
+            $size = (Get-Item -LiteralPath $beside).Length
+            $copies = @(Get-ChildItem -Path (Join-Path $DataRoot 'builds\*\nvngx_dlss.dll') -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -eq $size })
+            if ($copies -and (@($copies | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash }) -contains (Get-FileHash -LiteralPath $beside).Hash)) { $ourNames += 'nvngx_dlss.dll' }
+        }
+        $leftover = @($ourNames | Where-Object { Test-Path -LiteralPath (Join-Path $GameDir $_) -PathType Leaf })
+    }
+
     $private = Join-Path $GameDir 'NeuralAlias-DLSS'
-    $privateDlss = $haveDlss -and (Test-Path -LiteralPath (Join-Path $GameDir 'nvngx_dlss.dll') -PathType Leaf)
+    $privateDlss = $haveDlss -and ($leftover -notcontains 'nvngx_dlss.dll') -and (Test-Path -LiteralPath (Join-Path $GameDir 'nvngx_dlss.dll') -PathType Leaf)
     $createPrivateDirectory = $false
     $dlssDest = 'nvngx_dlss.dll'
     if ($privateDlss) { Assert-PrivateFolder $private; $createPrivateDirectory = -not (Test-Path -LiteralPath $private); $dlssDest = 'NeuralAlias-DLSS\nvngx_dlss.dll' }
     $inTheWay = @('dxgi.dll', 'd3d11.dll', 'NeuralAliasHost.ini', 'NeuralAliasDlaa64.exe', 'NeuralAlias-AMD-OpticalFlow-LICENSE.txt')
     if ($haveDlss) { $inTheWay += $dlssDest }
     if ($fsrFiles) { $inTheWay += 'fsr316' }
+    $inTheWay = @($inTheWay | Where-Object { $leftover -notcontains $_ })
     foreach ($n in $inTheWay) {
         if (Test-Path -LiteralPath (Join-Path $GameDir $n)) {
             $ours = $n -eq 'dxgi.dll' -and (Test-OurDll (Join-Path $GameDir $n))
             if ($ours) { Stop-With 'NeuralAlias is already in this game folder.' 'Press Sync, then use Uninstall first.' }
             Stop-With "$n already exists in the game folder. NeuralAlias never replaces a game's files or another add-on." "Remove the add-on that put $n there, then press Sync. Nothing was changed."
         }
+    }
+
+    foreach ($n in $leftover) {
+        $aside = Join-Path $Evid 'left-behind'
+        New-Item -ItemType Directory -Force -Path $aside | Out-Null
+        Move-Item -LiteralPath (Join-Path $GameDir $n) -Destination (Join-Path $aside $n) -Force
+        Log "Left behind by an earlier NeuralAlias, moved to ${aside}: $n"
     }
 
     # The settings file. DirectX 11 and DirectX 12 games each get the settings the test packages proved on that kind.

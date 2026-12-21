@@ -33,10 +33,26 @@ std::string name_for_root(const fs::path& root);
 // store libraries, sound and video middleware, packed data archives). Reads names only, and only near the top.
 struct Evidence {
     int score = 0;
+    bool engine = false;            // a file format or library that only games are built with
     std::vector<std::string> signs; // what was seen, for the scan log
 };
 Evidence game_evidence(const fs::path& root, const fs::path& exe = {});
 constexpr int kGameEvidence = 3; // enough to count as a game when the hand that found it also sees other programs
+
+// Why the program at `exe` is certainly not a game (a store's own client, an editor, a tool), "" when nothing says
+// so. `any_name` also refuses everyday program names ("update", "launcher") that a game could share, and
+// looks at the folder's top as well.
+std::string not_a_game(const fs::path& root, const fs::path& exe, const Catalog& catalog, bool any_name);
+
+// The one answer to "is this a game?", used by every hand whose own record does not already say so.
+struct Verdict {
+    bool game = false;
+    Evidence evidence;
+    std::string why; // why not
+};
+Verdict judge(const LauncherGame& found, const Facts& facts, const Catalog& catalog);
+// The uninstall command in Windows' program list belongs to a game store: the store says it is a game.
+bool store_uninstaller(std::string_view command, const Catalog& catalog);
 
 // Every folder on one drive that could be a game's top folder, deepest first so a folder that holds games is only
 // considered after the games inside it. `system_drive` limits the search to folders made for programs and games.

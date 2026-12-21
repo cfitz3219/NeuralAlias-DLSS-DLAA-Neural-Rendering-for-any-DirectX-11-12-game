@@ -175,7 +175,8 @@
     var older=!!g.inst&&!!build.hash&&!!g.inst.b&&g.inst.b!==build.hash;
     var parts=function(list){return list.length?list.map(function(k){return NAMES[k]}).join(" and "):"nothing"};
     if(g.inst&&(g.block||!chosen.length||(same&&!older))){goBtn.dataset.c="uninstall";goBtn.textContent="Uninstall";goBtn._mode="uninstall";
-      tip.textContent=g.block||same?"":"Nothing is ticked: Uninstall removes NeuralAlias from this game."}
+      tip.textContent=g.block||same?"":"Nothing is ticked: Uninstall removes NeuralAlias from this game.";
+      if(g.cav&&g.cav.risk)shortWhy=g.cav.why} /* an anti-cheat warning stays in sight on an installed game */
     else if(g.inst){goBtn.dataset.c=g.cav?"yellow":"green";goBtn.textContent="Update";goBtn._mode="update";
       tip.textContent=(older?"Replaces build "+g.inst.b+" ("+parts(had)+")":"Replaces "+parts(had))+" with build "+build.hash+" ("+parts(chosen)+").";
       if(g.cav)shortWhy=g.cav.why}
@@ -184,7 +185,7 @@
     else if(g.cav){goBtn.dataset.c="yellow";goBtn.textContent="Install";tip.textContent=g.cav.tip||g.cav.why;shortWhy=g.cav.why}
     else{goBtn.dataset.c="green";goBtn.textContent="Install";tip.textContent="Ready to install "+chosen.map(function(k){return NAMES[k]}).join(" and ")+"."}
     if(tip.textContent===shortWhy)tip.textContent=""; /* the line under the bar already says it */
-    var rl=$("why");rl.textContent=shortWhy;rl.dataset.c=goBtn.dataset.c;
+    var rl=$("why");rl.textContent=shortWhy;rl.dataset.c=g.inst&&g.cav&&g.cav.risk?"yellow":goBtn.dataset.c;
     $("forget").hidden=!!g.inst;
     var nInst=0;G.forEach(function(gg,i){var b=cards[i].querySelector(".inb");
       if(gg.inst){nInst++;b.style.display="";b.className="inb";b.innerHTML=CHK+"Installed"}else b.style.display="none"});
@@ -259,7 +260,7 @@
   function uninstall(g){if(!g)return;begin(g,"uninstall");send({cmd:"uninstall",id:g.id})}
   /* Update = the uninstall the program already knows, then the install, with no stop in between. The
      install starts only when the game is back to how it was; if the uninstall fails nothing more is done. */
-  function update(g,chosen){if(!g)return;uninstall(g);job.then=chosen.slice();$("inst-h").textContent="Updating NeuralAlias in "+g.n}
+  function update(g,chosen){if(!g)return;uninstall(g);job.then=job.upd=chosen.slice();$("inst-h").textContent="Updating NeuralAlias in "+g.n}
   function onProgress(m){
     if(!job||job.id!==m.id||job.over)return;
     if(m.perm){
@@ -280,21 +281,26 @@
     if(m.game)merge(m.game);
     if(m.ok){
       box.classList.add("complete");steps(job.list,job.list.length);coverProgress(100);
-      if(job.kind==="uninstall"&&job.then){var next=job.then,ng=G.filter(function(x){return x.id===g.id})[0]||g;install(ng,next);return}
+      if(job.kind==="uninstall"&&job.then){var next=job.then,ng=G.filter(function(x){return x.id===g.id})[0]||g;install(ng,next);job.upd=next;$("inst-h").textContent="Updating NeuralAlias in "+g.n;return}
       if(job.kind==="uninstall"){$("inst-h").textContent=g.n+" is back to how it was";$("inst-note").textContent=m.note||"Your NeuralAlias settings for this game are kept."}
       else{$("inst-h").textContent=g.n+" is ready";$("inst-note").textContent=m.note||("Build "+build.hash+" is installed. Start the game as usual and press Home in the game for the menu.")}
     }else{
       // Freeze the visible fill where the operation stopped.
       mini.style.setProperty("--install-fill",getComputedStyle(mini).getPropertyValue("--install-fill"));
-      box.classList.add("failed");$("inst-h").textContent=g.n+" was not changed";
+      /* an update whose old build is already out: say so, instead of "was not changed" */
+      var out=job.upd&&job.kind==="install";
+      box.classList.add("failed");$("inst-h").textContent=out?"The update of "+g.n+" is not finished":g.n+" was not changed";
       steps(job.list,job.at,job.at);
       $("inote").hidden=false;$("inote").className="note bad";$("inote-b").textContent=m.why||"The step could not finish.";
-      $("inote-t").textContent=m.todo||"Everything was put back the way it was.";
+      $("inote-t").textContent=out?"The old build is out and the new one is not in yet, so the game runs on its own files. Close the game and its launcher, then press Try again.":(m.todo||"Everything was put back the way it was.");
       $("retry").hidden=false;$("report").hidden=false;$("inst-note").textContent="Save a report keeps the log for us to read.";
     }
   }
   $("back").onclick=function(){if(job&&!job.over)return;job=null;show(G.length?"lib":"empty");refresh()};
-  $("retry").onclick=function(){if(!job)return;var j=job;if(j.kind==="uninstall")uninstall(j.g);else install(j.g,j.chosen)};
+  $("retry").onclick=function(){if(!job)return;var j=job;var g=G.filter(function(x){return x.id===j.id})[0]||j.g;
+    /* an update that stopped goes on as an update: the removal again if that is what failed, otherwise the install */
+    if(j.kind==="uninstall"){if(j.then&&g.inst)update(g,j.then);else if(j.then){install(g,j.then);job.upd=j.then}else uninstall(g)}
+    else{install(g,j.chosen);job.upd=j.upd}};
   $("report").onclick=function(){send({cmd:"savereport",id:job?job.id:""})};
 
   /* ---------- Report a Bug ---------- */
