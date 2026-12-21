@@ -140,16 +140,17 @@ DWORD WINAPI InitThread(LPVOID)
     // Older explicit DX11 packages still install their device hook here.
     na::on12::Start(g_ini, &boot_log);
     na::host::StartSession();
-    // NVIDIA Reflex for every game (latency/present_timed.hpp): the driver's low-latency functions are
-    // reached before the game creates its device, so a game's own Reflex calls are seen from its first
-    // call (then the game keeps timing it). One live menu switch; [latency] present_timed=0 keeps
-    // NeuralAlias from timing it at Present for one game. Nothing happens without an NVIDIA driver.
+    // Low Latency Frame Pacing for every DX11 and DX12 game on any graphics card (latency/present_timed.hpp,
+    // dx11_pacer.inl). On NVIDIA the driver's low-latency functions are also reached before the game
+    // creates its device, so a game's own Reflex calls are seen from its first call (then the game keeps
+    // timing it and the switch is passed on). One live menu switch; [latency] present_timed=0 keeps
+    // NeuralAlias from timing frames at Present for one game.
     na::latency::SetPresentTimingAllowed(GetPrivateProfileIntW(L"latency", L"present_timed", 1, g_ini) != 0);
     na::latency::Initialize();
     na::latency::SetPacerAllowed(GetPrivateProfileIntW(L"latency", L"frame_pacer", 1, g_ini) != 0);
     na::latency::SetRefreshHoldAllowed(GetPrivateProfileIntW(L"diagnostics", L"fg_refresh_hold", 1, g_ini) != 0);
-    boot_log(na::latency::DriverReady() ? "reflex: NVIDIA low-latency functions ready (timed at Present unless the game has its own Reflex)"
-                                        : "reflex: NVIDIA low-latency functions not available; the Reflex switch is greyed out");
+    boot_log(na::latency::DriverReady() ? "low latency frame pacing: ready; NVIDIA driver reports available (a game's own Reflex keeps timing itself)"
+                                        : "low latency frame pacing: ready on this graphics card (no NVIDIA driver: own card clock, no driver reports)");
     // DRED (Windows' own device-removed diagnostics): must be on before the game creates its
     // D3D12 device, which waits for this thread. Report beside the status log.
     {

@@ -209,11 +209,11 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if ((m != 0 && m != 1) || m == nr_model_) return;
         if (actions_.set_nr_model) actions_.set_nr_model(m);
     });
-    // NVIDIA Reflex: Off (0), On (1) or On + Boost (2). Live, no restart.
+    // Low Latency Frame Pacing: On (1) or Off (0), every card. Live, no restart.
     c.BindEventCallback("set_reflex", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList& args) {
         if (args.empty() || !reflex_offered_) return;
         const int m = args[0].Get<int>(-1);
-        if (m < 0 || m > 2 || m == reflex_) return;
+        if (m < 0 || m > 1 || m == reflex_) return;
         if (actions_.set_reflex) actions_.set_reflex(m);
     });
     // Frame Gen Models: Quality (2) or Fast (3).
@@ -597,7 +597,7 @@ void View::AfterLayout()
     PlaceHighlight("nmseg", "nmhl", "nmhlglow", nr_model_ == 1 ? 1 : 0, true, nm_hl_);                           // Neural Rendering: Fast | Quality
     PlaceHighlight("nsseg", "nshl", "nshlglow", nr_style_, nr_style_count_ > 1, ns_hl_);                         // Neural Rendering Style: 1 | 2 | 3 ...
     PlaceHighlight("upseg", "uphl", "uphlglow", upscaler_, true, up_hl_);                                        // DLSS | FSR 3.1
-    PlaceHighlight("rfseg", "rfhl", "rfhlglow", reflex_, reflex_offered_, rf_hl_);                              // NVIDIA Reflex: Off | On | Boost
+    PlaceHighlight("rfseg", "rfhl", "rfhlglow", reflex_ > 0 ? 0 : 1, reflex_offered_, rf_hl_);                  // Low Latency Frame Pacing: On | Off (same columns as V-Sync)
     PlaceHover();
 }
 
