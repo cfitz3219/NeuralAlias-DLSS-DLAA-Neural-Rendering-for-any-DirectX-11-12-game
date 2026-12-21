@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 #include <dxgi.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <nvapi.h>
 #include <mutex>
 #include <atomic>
@@ -170,7 +171,7 @@ NvAPI_Status PresentMark(IUnknown* device, uint64_t frame, NV_LATENCY_MARKER_TYP
     NV_LATENCY_MARKER_PARAMS p{}; p.version = NV_LATENCY_MARKER_PARAMS_VER;
     p.frameID = frame; p.markerType = type;
     pcl::Mark(static_cast<uint32_t>(type), frame);
-    return native_marker(device, &p);
+    return native_marker ? native_marker(device, &p) : NVAPI_OK; // no NVIDIA driver: PC Latency Stats only
 }
 
 NvAPI_Status BeginRender(IUnknown* device, uint64_t frame)
@@ -237,6 +238,9 @@ NvAPI_Status __cdecl SetMode(IUnknown* dev, NV_SET_SLEEP_MODE_PARAMS* params) {
 }
 void Initialize() {
     if (initialized.exchange(true)) return; // the DXGI host and the Streamline proxy may both start it
+    // Low Latency Frame Pacing runs on every graphics card: the module is ready with or without the
+    // NVIDIA driver. The driver's functions only add its own latency reports and a game's own Reflex.
+    struct Ready { ~Ready() { ready.store(true, std::memory_order_release); } } mark_ready;
     // Never load a game-directory nvapi proxy or alter system-wide profiles.
     HMODULE module = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) return;
@@ -256,7 +260,6 @@ void Initialize() {
     if (auto marker_target = query(0xd9984c05))
         marker_observed.store(hooking::HookFunction(marker_target, reinterpret_cast<void*>(&ObserveMarker), reinterpret_cast<void**>(&native_marker)));
     // The module and hooking session intentionally live until process exit.
-    ready.store(true, std::memory_order_release);
 }
 bool DriverReady() { return ready.load(std::memory_order_acquire) && set_mode && native_sleep && native_marker; }
 void SetPresentTimingAllowed(bool allowed) { present_allowed.store(allowed, std::memory_order_release); }
@@ -270,9 +273,18 @@ void UpdateDevice(IUnknown* device, HWND window, bool from_present, bool menu_op
     if (!from_present && present_owner.load(std::memory_order_acquire)) return;
     std::unique_lock<std::mutex> lock(control, std::try_to_lock);
     if (!lock.owns_lock()) return;
+    if (!set_mode || !get_status) {
+        // Any other graphics card: no driver mode to set or confirm. The pacer is free to run.
+        if (from_present) driver_released.store(UsesFramePacer());
+        std::lock_guard<std::mutex> out(stats_lock);
+        stats.available = 1;
+        return;
+    }
     const auto now = GetTickCount64();
     const int requested = SelectedMode();
-    const int driver_mode = UsesFramePacer() && requested >= 0 ? 0 : requested;
+    // NeuralAlias never turns on the driver's own low-latency mode: Low Latency Frame Pacing is ours,
+    // the same on every card. Only a game's own Reflex (have_game_params) gets the switch passed on.
+    const int driver_mode = have_game_params ? requested : (requested >= 0 ? 0 : requested);
     const bool new_device = device_identity != device;
     if (new_device) {
         device_identity = device; applied = -2; have_game_params = false; last_poll = 0; last_native_frame = 0;
@@ -502,7 +514,10 @@ Stats GetStats() {
 
 void NoteGameQueue(IDXGISwapChain* chain, ID3D12CommandQueue* queue)
 {
-    if (t_present_depth == 1 && t_game_chain == chain) t_game_queue = queue;
+    if (t_present_depth != 1 || t_game_chain != chain) return;
+    t_game_queue = queue;
+    // Native DX12: the card-done time of this frame, on the queue that presents it, before its Present.
+    if (card_source.load() == CardSource::Queue12) StampQueue12(queue);
 }
 
 namespace {
@@ -734,7 +749,7 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
     if (!chain || (flags & (DXGI_PRESENT_TEST | DXGI_PRESENT_DO_NOT_WAIT)) ||
         !ready.load(std::memory_order_acquire)) return token;
     TimingFacts facts;
-    facts.driver = set_mode && native_sleep && native_marker;
+    facts.driver = set_mode && native_sleep && native_marker; // an NVIDIA driver answered (optional)
     facts.game_calls = external_owner.load(std::memory_order_acquire);
     facts.engine = tlou1::TimingAttached();
     facts.allowed = present_allowed.load(std::memory_order_acquire);
@@ -776,13 +791,20 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
         auto resolved = ResolveDevice(chain, &kind, &found, fallback, context);
         if (resolved) pcl::Initialize();
+        const bool can_stamp11 = context && strcmp(kind, "d3d11") == 0 && CanStamp11(resolved.Get());
         std::lock_guard<std::mutex> lock(present_lock);
         if (binding.switches != token.binding_generation) return token;
         present_device = std::move(resolved); present_kind = kind; present_window = found;
-        // Only the native D3D11 proxy has both the game context and a
-        // presenting D3D12 device. A native DX12 chain never enters Pacer.
-        pacer_route.store(context && pacer_allowed.load() && !fallback &&
-                          strcmp(kind, "d3d12_presenting_dx11") == 0);
+        // Low Latency Frame Pacing on every route: the DX11 proxy reads the card from its copy,
+        // a native DX12 chain from our fence on the game's queue, a plain DX11 chain from our
+        // fence on the game's immediate context (needs ID3D11Device5).
+        CardSource source = CardSource::None;
+        if (!fallback && context && strcmp(kind, "d3d12_presenting_dx11") == 0) source = CardSource::ProxyCopy;
+        else if (strcmp(kind, "d3d12") == 0) source = CardSource::Queue12;
+        else if (can_stamp11) source = CardSource::Context11;
+        card_source.store(source);
+        card_kind_now.store(kind);
+        pacer_route.store(pacer_allowed.load() && source != CardSource::None);
         presentation_fallback = std::move(fallback); game_context = std::move(context);
         render_check = {};
         fallback_reason = "none";
@@ -820,6 +842,11 @@ PresentToken GamePresentBegin(IDXGISwapChain* chain, UINT flags, bool menu_open)
         else t_shot = {frame, timing_generation.load(), token.frame_mode, menu_open};
     }
     PacerBegin(t_shot, window, entry);
+    if (local_frame && card_source.load() == CardSource::Context11) {
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        { std::lock_guard<std::mutex> lock(present_lock); context = game_context; }
+        StampContext11(context.Get()); // the game's frame is fully submitted: its Present is next
+    }
     token.timed = true; token.frame = frame; token.device = std::move(device);
     return token;
 }
@@ -854,7 +881,7 @@ void GamePresentEnd(const PresentToken& token)
             if (device_identity == device && applied > 0 && !external_owner.load()) {
                 NV_SET_SLEEP_MODE_PARAMS p = have_game_params ? game_params : NV_SET_SLEEP_MODE_PARAMS{};
                 p.version = NV_SET_SLEEP_MODE_PARAMS_VER;
-                set_mode(device, &p);
+                if (set_mode) set_mode(device, &p);
             }
         }
         device = replacement.Get();
@@ -863,7 +890,8 @@ void GamePresentEnd(const PresentToken& token)
     // Let the driver schedule the next frame before input. NVIDIA also
     // requests one Sleep in Off mode, where a driver limiter may still wait.
     const uint64_t before = NowUs();
-    const NvAPI_Status result = native_sleep(device);
+    // Any other card: there is no driver Sleep; the pacer and the refresh hold below are the whole wait.
+    const NvAPI_Status result = native_sleep ? native_sleep(device) : NVAPI_OK;
     const uint64_t driver_us = NowUs() - before;
     const float slept_ms = static_cast<float>(driver_us) / 1000.f;
     // Both budgets run against the same queue drain. Any remaining proxy
@@ -893,7 +921,7 @@ void GamePresentEnd(const PresentToken& token)
             if (presentation_fallback) { render_check.failed = true; fallback_reason = "sleep_failed"; }
         }
         sleep_samples.Add(slept_ms);
-        if (result == NVAPI_OK) { ++window_calls; window_sleep_us += driver_us; }
+        if (result == NVAPI_OK && native_sleep) { ++window_calls; window_sleep_us += driver_us; }
         if (!present_frames.open) {
             next = present_frames.Start(wake, SelectedMode());
             t_observe_frame = next;

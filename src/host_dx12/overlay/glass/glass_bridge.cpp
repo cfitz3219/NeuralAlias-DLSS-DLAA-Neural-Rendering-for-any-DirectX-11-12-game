@@ -200,13 +200,15 @@ void SetDlssModel(int model)
     na::settings::Save();
     na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and Quality, M for Balanced and Performance)");
 }
-// NVIDIA Reflex, live: the next Present applies the new mode on the timed device (or the game's own Reflex).
+// Low Latency Frame Pacing, live, on every card: On (1) or Off (0). The next Present applies it
+// (to a game's own Reflex instead, when the game has one).
 void SetReflex(int mode)
 {
-    if (mode < 0 || mode > 2) return;
+    if (mode < 0 || mode > 1) return;
     na::settings::Get().reflex_mode.store(mode);
     na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=%s value=%s", na::latency::UsesFramePacer() ? "frame_pacer" : "reflex", mode == 0 ? "Off" : mode == 1 ? "On" : "On + Boost");
+    na::eventlog::Emit("glass_menu", "action=low_latency_frame_pacing value=%s route=%s", mode ? "On" : "Off",
+                       na::latency::UsesFramePacer() ? "frame_pacer" : "game_reflex_or_waiting");
 }
 void SetFrameGenModel(int model) { na::present::SetFrameGenModel(model > 0 ? static_cast<uint32_t>(model) : 0u); }
 void SetFrameGenVsync(bool on)
@@ -363,13 +365,19 @@ bool Applies() { return na::j2::Configured() || NativeDlss(); }
 static void FillReflex(Snapshot& s, const na::settings::Settings& st)
 {
     const auto l = na::latency::GetStats();
-    s.reflex_offered = na::latency::DriverReady();
+    s.reflex_offered = true; // Low Latency Frame Pacing: every DX11 and DX12 game, any graphics card
     s.frame_pacer = na::latency::UsesFramePacer();
-    const int selected = st.reflex_mode.load();
-    const int mode = s.frame_pacer && selected > 0 ? 1 : selected;
-    s.reflex = mode >= 0 && mode <= 2 ? mode : 0;
-    if (!s.reflex_offered) { s.reflex_note = "Needs an NVIDIA graphics card."; return; }
-    if (l.timing == na::latency::Timing::None) { s.reflex_note = l.timing_why; return; }
+    const int mode = st.reflex_mode.load() > 0 ? 1 : 0;
+    s.reflex = mode;
+    if (l.timing == na::latency::Timing::None || l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
+    if (!na::latency::DriverReady()) { // any other card: our own clock, frame start to the card finishing it
+        const float ms = na::latency::PacerDelayMs();
+        char own[96];
+        if (!mode) s.reflex_note = "";
+        else if (!s.frame_pacer || ms <= 0) s.reflex_note = "Waiting for the first game frame.";
+        else { snprintf(own, sizeof own, "Latency   On %.2f ms", ms); s.reflex_note = own; }
+        return;
+    }
     const char* status = nullptr;
     if (l.timing == na::latency::Timing::Present && !l.present_frames)
         status = "Waiting for the first game frame.";
@@ -377,7 +385,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
         status = "Waiting for the new setting.";
     else if (mode >= 0 && l.set_result != 0)
         status = "The driver did not apply the setting.";
-    else if (mode >= 0 && (!l.status_valid || (l.low_latency != 0) != (mode > 0 && !s.frame_pacer)))
+    else if (mode >= 0 && (!l.status_valid || l.low_latency != 0)) // NeuralAlias keeps the driver's own mode off
         status = "Waiting for the driver to confirm the setting.";
     else if (!l.last_gameplay.confirmed && l.latency_result != 0)
         status = "No GPU timing from the driver.";

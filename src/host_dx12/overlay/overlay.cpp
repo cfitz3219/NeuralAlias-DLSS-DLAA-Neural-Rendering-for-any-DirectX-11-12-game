@@ -1150,7 +1150,7 @@ int format_reflex_line(char* lm, size_t size, const na::latency::Stats& latency)
 {
     const bool pacer = na::latency::UsesFramePacer();
     const int raw = na::settings::Get().reflex_mode.load();
-    const int sw = pacer && raw > 0 ? 1 : raw;
+    const int sw = raw > 0 ? 1 : raw; // Low Latency Frame Pacing: Off or On
     const int slot = sw >= 0 && sw <= 2 ? sw : 0;
     return snprintf(lm, size, "reflex timing=%s switch=%s device=%s frames=%llu sleeps=%llu errors=%llu result=%d waited_ms=%.2f waited_p95=%.2f delay_ms=%.2f delay_p95=%.2f gpu_frame_ms=%.2f latency_query=%d polls=%llu polls_ok=%llu latest_poll_frames=%llu recent_ms=%.2f recent_frames=%u compare_off_ms=%.2f mode_set=%d driver_low_latency=%d cpu_to_present_ms=%.2f cpu_frames=%llu input_gpu_ms=%.2f input_frames=%u input_marks=%llu render_marks=%llu render_misses=%llu device_fallbacks=%llu fallback_reason=%s | session: off_ms=%.2f (%llu frames) on_ms=%.2f (%llu) boost_ms=%.2f (%llu) | chain_switches=%llu frame_generation_requested=%u why=\"%s\"\r\n",
                   na::latency::TimingName(latency.timing), sw == 0 ? "Off" : sw == 2 ? "On+Boost" : sw == 1 ? (pacer ? "Pacer" : "On") : "game", latency.present_device,

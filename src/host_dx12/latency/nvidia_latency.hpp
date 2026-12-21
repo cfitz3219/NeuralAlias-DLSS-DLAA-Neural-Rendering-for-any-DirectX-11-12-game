@@ -49,13 +49,16 @@ struct Stats {
     std::array<float, 3> cpu_to_present_ms{};
     std::array<uint64_t, 3> cpu_to_present_frames{};
 };
-// Init thread only. Official NVAPI entry points, system driver, process lifetime. Safe to call twice.
+// Init thread only. Ready on every graphics card; on NVIDIA also reaches the official NVAPI entry points
+// (system driver, process lifetime) for its reports and a game's own Reflex. Safe to call twice.
 void Initialize();
 // Hidden switch [latency] present_timed (default 1): 0 keeps NeuralAlias from timing Reflex at Present.
 void SetPresentTimingAllowed(bool allowed);
 void SetPacerAllowed(bool allowed);
 bool UsesFramePacer();
 float AppliedFrameGenWait();
+// Low Latency Frame Pacing's own reading on any card: frame start to the card finishing it (ms, 0: none yet).
+float PacerDelayMs();
 void PacerCopy(ID3D12Fence*, uint64_t value);
 void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, uint64_t admission,
                      unsigned width, unsigned height, bool cut);

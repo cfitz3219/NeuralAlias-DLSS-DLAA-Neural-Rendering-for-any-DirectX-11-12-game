@@ -219,7 +219,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
     uint32_t mdz = GetPrivateProfileIntW(L"motion", L"downscale", 2, ini);
     target.motion_downscale.store(mdz == 1 || mdz == 2 || mdz == 4 ? mdz : 2);
     int reflex = static_cast<int>(GetPrivateProfileIntW(L"latency", L"reflex", 1, ini));
-    target.reflex_mode.store(reflex >= 0 && reflex <= 2 ? reflex : 1);
+    target.reflex_mode.store(reflex == 0 ? 0 : 1); // Low Latency Frame Pacing: Off or On (an older Boost reads as On)
     target.fg_enabled.store(GetPrivateProfileIntW(L"fg", L"enabled", 0, ini) ? 1u : 0u);
     target.fg_hud_move.store(GetPrivateProfileIntW(L"fg", L"hud_move", 1, ini) ? 1u : 0u);
     const UINT fg_preset = GetPrivateProfileIntW(L"fg", L"preset", 1, ini);

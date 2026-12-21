@@ -2250,22 +2250,23 @@ bool RecordInsert(CbState& cs, VkImage color, VkImageLayout color_layout)
     }
     if (sharpen) {
         const uint32_t pcnt = (std::min)(strength, na::settings::kMaxSharpenStrength);
-        const float halo_opening = pcnt > 100 ? static_cast<float>(pcnt - 100) / 100.0f : 0.0f;
+        // The DX11/DX12 numbers (sharpen_pipeline.cpp, Record): one gain for every pixel up to the
+        // standard position, then a steep gain for real edges, a gentle one for grain, a wider step.
+        const float above = pcnt > 74 ? static_cast<float>(pcnt - 74) / 76.0f : 0.0f;
+        const float detail_gain = pcnt > 74 ? 1.36f + 6.64f * above : 1.36f * static_cast<float>(pcnt) / 74.0f;
+        const float grain_gain = pcnt > 74 ? 1.36f + 0.84f * above : detail_gain;
+        const float edge_step = 0.06f + 0.19f * static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
         const float color_strength = static_cast<float>(pcnt) / na::settings::kMaxSharpenStrength;
-        const auto detail_strength = na::settings::ClarityDetailStrength(pcnt);
-        const float upper = detail_strength > 100 ? static_cast<float>(detail_strength - 100) / 50.0f : 0.0f;
-        const float detail_gain = std::exp2((static_cast<float>(detail_strength) - 100.0f) / 50.0f) * (1.0f + 0.30f * upper * upper);
-        const float wide_strength = static_cast<float>(detail_strength) / na::settings::kMaxSharpenStrength;
         // The picture goes back into the game's own format: a format that holds 0..1 keeps the pass inside it.
         const bool unorm = !IsFloatFormat(cfmt);
         float max_output = 65504.0f; // the sharpened picture is RGBA16F
         if (cfmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32) max_output = 64512.0f;
         uint32_t constants[12] = {0, w, hh, 0, 1u, h.camera.reversed ? 1u : 0u, rw, rh, 0, unorm ? 1u : 0u, 0, 0};
         std::memcpy(&constants[0], &max_output, sizeof(max_output));
-        std::memcpy(&constants[3], &halo_opening, sizeof(halo_opening));
+        std::memcpy(&constants[3], &edge_step, sizeof(edge_step));
         std::memcpy(&constants[8], &color_strength, sizeof(color_strength));
         std::memcpy(&constants[10], &detail_gain, sizeof(detail_gain));
-        std::memcpy(&constants[11], &wide_strength, sizeof(wide_strength));
+        std::memcpy(&constants[11], &grain_gain, sizeof(grain_gain));
         Barrier(d, cs.cb, h.output.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, &bs);
         Barrier(d, cs.cb, h.sharp.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, &bs);
         Flush(d, cs.cb, &bs);

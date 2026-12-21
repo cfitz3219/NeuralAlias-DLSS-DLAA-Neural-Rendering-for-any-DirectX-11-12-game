@@ -10,15 +10,18 @@ struct Variant {
     const char* name;
     const char* full_color;
     const char* detail;
+    const char* grain;
+    const char* step;
     const char* strength;
     const char* limit;
 };
+// The packed variants hold sharpen_pipeline.cpp's numbers for strengths 74, 75 and 150.
 constexpr Variant kVariants[] = {
-    {"Options", "0", "detailGain", "colorStrength", "maxOutput"},
-    {"Full", "1", "detailGain", "colorStrength", "maxOutput"},
-    {"Packed49", "1", "1.357715964", "(74.0/150.0)", "64512.0"},
-    {"Packed50", "1", "1.435395837", ".5", "64512.0"},
-    {"Packed100", "1", "25.679275513", "1.0", "64512.0"},
+    {"Options", "0", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput"},
+    {"Full", "1", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput"},
+    {"Packed49", "1", "1.36", "1.36", "0.153733333", "(74.0/150.0)", "64512.0"},
+    {"Packed50", "1", "1.447368421", "1.371052632", "0.155", ".5", "64512.0"},
+    {"Packed100", "1", "8.0", "2.2", "0.25", "1.0", "64512.0"},
 };
 void write_bytes(FILE* output, const char* name, const unsigned char* bytes, size_t size)
 {
@@ -36,7 +39,8 @@ int main(int argc, char** argv)
     bool ok = true;
     for (const auto& variant : kVariants) {
         const D3D_SHADER_MACRO defines[] = {{"SHARP_FULL_COLOR", variant.full_color},
-                                            {"SHARP_DETAIL", variant.detail}, {"SHARP_LIMIT", variant.limit},
+                                            {"SHARP_DETAIL", variant.detail}, {"SHARP_GRAIN", variant.grain},
+                                            {"SHARP_STEP", variant.step}, {"SHARP_LIMIT", variant.limit},
                                             {"SHARP_STRENGTH", variant.strength},
                                             {nullptr, nullptr}};
         Microsoft::WRL::ComPtr<ID3DBlob> shader, error;

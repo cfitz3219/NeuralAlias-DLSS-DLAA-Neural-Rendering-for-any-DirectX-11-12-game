@@ -33,7 +33,7 @@ inline const char* TimingName(Timing t)
 }
 
 struct TimingFacts {
-    bool driver = false;     // nvapi64.dll answered and Sleep/markers/mode could be reached
+    bool driver = false;     // nvapi64.dll answered and Sleep/markers/mode could be reached (optional)
     bool game_calls = false; // the game called the driver's Sleep or a marker itself
     bool engine = false;     // a per-game engine adapter supplies true frame timings
     bool allowed = true;     // hidden switch [latency] present_timed (default on)
@@ -46,12 +46,13 @@ inline Timing ChooseTiming(const TimingFacts& f, const char** why)
 {
     const char* reason;
     Timing t;
-    if (!f.driver) { t = Timing::None; reason = "Needs an NVIDIA graphics card and driver with Reflex; the driver's low-latency functions did not answer."; }
-    else if (f.game_calls) { t = Timing::Game; reason = "The game has its own Reflex; NeuralAlias only sets its mode."; }
+    // Low Latency Frame Pacing needs no particular graphics card: the driver only adds its reports.
+    if (f.game_calls) { t = Timing::Game; reason = "The game has its own low-latency setting; this switch turns it on or off."; }
     else if (f.engine) { t = Timing::Engine; reason = "Timed by the game's engine timings (engine adapter)."; }
     else if (!f.allowed) { t = Timing::None; reason = "Turned off by [latency] present_timed=0."; }
     else if (!f.effects) { t = Timing::None; reason = "Waiting for the game's renderer to be ready."; }
-    else { t = Timing::Present; reason = "Timed by NeuralAlias at the game's Present."; }
+    else { t = Timing::Present; reason = f.driver ? "Timed by NeuralAlias at the game's Present." :
+                                                    "Timed by NeuralAlias at the game's Present (any graphics card)."; }
     if (why) *why = reason;
     return t;
 }
