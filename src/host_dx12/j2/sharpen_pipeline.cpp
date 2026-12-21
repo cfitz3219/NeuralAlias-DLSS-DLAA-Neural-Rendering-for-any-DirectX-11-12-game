@@ -1,6 +1,8 @@
 #include "sharpen_pipeline.hpp"
+#include "host_dx12/color/color_space.hpp"
 #include "host_dx12/settings.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace na::j2::sharpen {
@@ -8,10 +10,11 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 #include "sharpen_programs_built.inc"
-enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100 };
+enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100, Display };
 constexpr D3D12_SHADER_BYTECODE kShaders[] = {
     {kOptions, sizeof kOptions}, {kFull, sizeof kFull}, {kPacked49, sizeof kPacked49},
     {kPacked50, sizeof kPacked50}, {kPacked100, sizeof kPacked100},
+    {kDisplay, sizeof kDisplay},
 };
 
 bool Bounded(DXGI_FORMAT fmt)
@@ -49,7 +52,7 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
 
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
-            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots)
+            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values)
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
@@ -63,6 +66,9 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             else if (pc == 75) variant = Packed50;
             else if (pc == 150) variant = Packed100;
         }
+    }
+    if (values != Values::AsStored) variant = Display;
+    if (variant != Options) {
         if (!pass.attempted[variant]) {
             pass.attempted[variant] = true;
             D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
@@ -70,7 +76,7 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             pso.CS = kShaders[variant];
             if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[variant])))) pass.shaders[variant].Reset();
         }
-        if (!pass.shaders[variant]) variant = Options;
+        if (!pass.shaders[variant]) { variant = Options; values = Values::AsStored; }
     }
     const auto cpu = [&](UINT offset) {
         auto handle = pass.heap->GetCPUDescriptorHandleForHeapStart();
@@ -107,11 +113,87 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
         w, h, edge_gain, float(pc) / settings::kMaxSharpenStrength,
-        (bounded ? 1u : 0u) | (color ? 0u : 2u), grain_gain, edge_step
+        (bounded ? 1u : 0u) | (color ? 0u : 2u) |
+            (values == Values::Pq ? 8u : 0u), grain_gain, edge_step
     };
     list->SetComputeRoot32BitConstants(1, 8, &constants, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     return true;
+}
+
+namespace {
+std::atomic<bool> g_scene_linear{true};
+std::atomic<uint64_t> g_scene_ms{0};
+}
+void NoteScene(DXGI_FORMAT f)
+{
+    g_scene_linear.store(f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS || f == DXGI_FORMAT_R11G11B10_FLOAT ||
+                         f == DXGI_FORMAT_R32G32B32A32_FLOAT || f == DXGI_FORMAT_R32G32B32A32_TYPELESS || f == DXGI_FORMAT_R32G32B32_FLOAT,
+                         std::memory_order_relaxed);
+    g_scene_ms.store(GetTickCount64(), std::memory_order_relaxed);
+}
+bool SceneNow()
+{
+    const uint64_t at = g_scene_ms.load(std::memory_order_relaxed);
+    return at && GetTickCount64() - at < 500;
+}
+Values ValuesOf(DXGI_FORMAT picture, bool hdr)
+{
+    switch (color::ForStoredPicture(picture, hdr)) {
+    case color::Encoding::scRGB: return Values::AsStored;
+    case color::Encoding::HDR10: return Values::Pq;
+    default: return g_scene_linear.load(std::memory_order_relaxed) ? Values::Srgb : Values::AsStored;
+    }
+}
+
+bool RecordPicture(ID3D12Device* device, Picture& state, ID3D12GraphicsCommandList* list, ID3D12Resource* picture,
+                   bool hdr, uint32_t slot, uint32_t slots)
+{
+    const uint32_t strength = settings::SharpenStrength(settings::Get().j2_sharpness.load(std::memory_order_relaxed));
+    if (!strength || !device || !picture || !SceneNow() || slot >= slots) return false;
+    if (state.pass.device && state.pass.device.Get() != device) state = {};
+    const D3D12_RESOURCE_DESC d = picture->GetDesc();
+    if (state.scratch) {
+        const D3D12_RESOURCE_DESC have = state.scratch->GetDesc();
+        if (have.Width != d.Width || have.Height != d.Height || have.Format != d.Format) state.scratch.Reset(); // kept[] holds it for its work
+    }
+    if (!state.scratch) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC t{};
+        t.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        t.Width = d.Width; t.Height = d.Height;
+        t.DepthOrArraySize = t.MipLevels = 1;
+        t.Format = d.Format;
+        t.SampleDesc.Count = 1;
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &t, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&state.scratch))))
+            return false;
+        state.scratch->SetName(L"NeuralAlias sharpening of the full-size picture");
+    }
+    if (!Init(device, state.pass, slots)) return false;
+    if (state.kept.size() < slots) state.kept.resize(slots);
+    state.kept[slot] = state.scratch;
+    const auto barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        return b;
+    };
+    constexpr auto Write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto From = D3D12_RESOURCE_STATE_COPY_SOURCE, To = D3D12_RESOURCE_STATE_COPY_DEST;
+    auto b = barrier(picture, Write, From);
+    list->ResourceBarrier(1, &b);
+    list->CopyResource(state.scratch.Get(), picture);
+    const D3D12_RESOURCE_BARRIER back[] = {barrier(picture, From, Write), barrier(state.scratch.Get(), To, Read)};
+    list->ResourceBarrier(2, back);
+    const bool ok = Record(device, state.pass, list, state.scratch.Get(), picture, static_cast<uint32_t>(d.Width), d.Height, strength,
+                           color::ViewFormat(d.Format), slot, slots, ValuesOf(d.Format, hdr));
+    D3D12_RESOURCE_BARRIER after[2] = {barrier(state.scratch.Get(), Read, To), {}};
+    after[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    after[1].UAV.pResource = picture;
+    list->ResourceBarrier(2, after);
+    return ok;
 }
 }
 

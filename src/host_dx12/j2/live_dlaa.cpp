@@ -2705,11 +2705,12 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 sharpen::Pass g_sharpen;
 bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
                       ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
-                      DXGI_FORMAT format, UINT slot)
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored)
 {
     return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
-                           strength, format, slot, 2 * kRing);
+                           strength, format, slot, 2 * kRing, values);
 }
+sharpen::Picture g_sharpen_stretched; // the finished picture of a frame DLSS did not upscale
 
 // ---- Jitter shift ----------
 // DLSS is told a jitter the game's colour does not carry (our raster write never reaches the
@@ -6108,6 +6109,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     b.push_back(uav_barrier(g.motion.Get()));
     add(b, g.motion.Get(), UAV, NPSR);
     flush(l, b);
+    sharpen::NoteScene(color->GetDesc().Format);
     if (deferred) { // render-small: depth/motion retained for Present
         if (!skip_color && !late_input) addsub(b, color.Get(), csub, color_source, sc);
         add(b, g.motion.Get(), NPSR, UAV);
@@ -9319,7 +9321,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     if(layer.native_picture&&layer.native_check&&layer.picture){
         flush(l,b);
         const bool native=layer.picture->PresentNative(l,frame,typed(frame->GetDesc().Format),layer.native_picture,layer.native_check,out,g_hud_view.load(std::memory_order_relaxed));
-        if(!native){g_small.hud_picture[si].reset();small_stretch(l,frame,out,ow,oh,si);}
+        if(!native){
+            g_small.hud_picture[si].reset();small_stretch(l,frame,out,ow,oh,si);
+            const auto written=uav_barrier(out);l->ResourceBarrier(1,&written);
+            sharpen::RecordPicture(g_small.device.Get(),g_sharpen_stretched,l,out,hdr,si,kRing);
+        }
         g_small.native_hud_result[si]=native;
         uint32_t hud_capture=0;
         if(na::capture::j2::Armed()&&layer.recording_identity){
@@ -9622,7 +9628,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 add(b, out, UAV, NPSR);
                 out_state = NPSR;
                 flush(l, b);
-                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si)) {
+                if (sharpen_dispatch(l, out, sharp, ow, oh, pct, of, kRing + si, sharpen::ValuesOf(of, hdr))) {
                     b.push_back(uav_barrier(sharp));
                     cur = sharp;
                     ++g.stats.small_sharpened;
@@ -9698,6 +9704,11 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     if (!dlss) {
         flush(l, b);
         small_stretch(l, separate_scene?layer.reconstruction->Scene():probe_replay?layer.picture->Scene():replay&&draw_picture?layer.picture->Input():unblended?unblended:frame, out, ow, oh, si);
+        if (!probe_replay) {
+            const auto written = uav_barrier(out);
+            l->ResourceBarrier(1, &written);
+            sharpen::RecordPicture(g_small.device.Get(), g_sharpen_stretched, l, out, hdr, si, kRing);
+        }
         if(!probe_replay)g.small_last = 0; // discovery never changes reconstruction history
         if (hud_layer) { // the native HUD over the stretched scene, then back into `out`
             UINT out_state = UAV;
@@ -11710,6 +11721,7 @@ void Shutdown()
     g_late_input_copy=LateInputCopy{};
     g_dbg = DebugPass{};
     g_sharpen = sharpen::Pass{};
+    g_sharpen_stretched = {};
     g.output_from_sharp = false;
     g_jshift = JitterShift{}; // released here, not in static destruction after D3D12 has gone
     na::observe::SetSceneCoarseShading(0);

@@ -27,6 +27,7 @@
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <wrl/client.h>
 
 #include <cstdint>
 #include "host_dx12/latency/policy.hpp"
@@ -328,6 +329,13 @@ void RetryOrphans();
 // that need 3x-6x at a 50-100 fps base set a high value; the display-cap test
 // uses the real one.
 void SetDisplayHzForTest(float hz);
+// Tests: the next frame's full-size picture, before the menu and generated frames, copied to a readback buffer.
+struct ShownForTest {
+    Microsoft::WRL::ComPtr<ID3D12Resource> pixels;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+};
+void ArmShownForTest();
+bool TakeShownForTest(ShownForTest* out); // false: not recorded yet. The caller lets the GPU finish before it reads.
 // Test-only gate at worker job acquisition. Null disables it. Handles remain
 // owned by the fixture and must outlive every admitted job.
 void SetWorkerGateForTest(HANDLE entered, HANDLE resume);

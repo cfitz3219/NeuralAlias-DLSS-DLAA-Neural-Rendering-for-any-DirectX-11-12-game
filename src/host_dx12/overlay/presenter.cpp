@@ -26,6 +26,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "host_dx12/nr/nr_controls.hpp"
 #include "host_dx12/j2/nis_scaler.hpp"
+#include "host_dx12/j2/sharpen_pipeline.hpp"
 #include "host_dx12/capture/capture_session.hpp"
 #include "host_dx12/settings.hpp"
 #include "core/live_frame_gen.hpp"
@@ -300,6 +301,7 @@ struct Chain {
     bool shown_full = false;     // a full-size picture is on screen from this chain (a miss can repeat it)
     uint32_t miss_repeats = 0;   // render-small frames in a row without DLSS that repeated the last picture
     na::j2::NisScaler spatial_fallback;
+    na::j2::sharpen::Picture stretched_sharpening;
     UINT pw = 0, ph = 0;  // proxy size (== desc size when not scaled)
     uint64_t frame_id = 0;
     LARGE_INTEGER last_arrival{}, last_shown{}, qpc{};
@@ -828,6 +830,7 @@ bool release_size_dependent_locked(Chain& c)
         set_live_text(g_cap_text, "Presented-picture capture stopped: the picture size changed.", sizeof g_cap_text);
     }
     c.spatial_fallback.Reset();
+    c.stretched_sharpening = {};
     if (!c.proxies.empty()) g_proxied.fetch_sub(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> buffers_lock(c.buffers_m);
@@ -2565,6 +2568,37 @@ bool BeforeResize(IDXGISwapChain* sc)
     return false; // DXGI must not resize underneath submitted presenter work
 }
 
+namespace {
+std::atomic<bool> g_shown_armed{false}; // tests only (ArmShownForTest)
+std::mutex g_shown_m;
+ShownForTest g_shown;
+void copy_shown_for_test(Chain& c, ID3D12Resource* picture)
+{
+    ShownForTest t;
+    const D3D12_RESOURCE_DESC d = picture->GetDesc();
+    UINT64 bytes = 0;
+    c.device->GetCopyableFootprints(&d, 0, 1, 0, &t.layout, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC b{};
+    b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    b.Width = bytes; b.Height = b.DepthOrArraySize = b.MipLevels = 1;
+    b.SampleDesc.Count = 1;
+    b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(c.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&t.pixels)))) return;
+    auto x = transition(picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    c.list_gen->ResourceBarrier(1, &x);
+    D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+    to.pResource = t.pixels.Get(); to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint = t.layout;
+    from.pResource = picture; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    c.list_gen->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    c.list_gen->ResourceBarrier(1, &x);
+    std::lock_guard<std::mutex> lock(g_shown_m);
+    g_shown = std::move(t);
+}
+} // namespace
+
 HRESULT Present(const PresentArgs& a)
 {
     // A62: a "test" present asks about occlusion only; nothing is shown.
@@ -3015,6 +3049,11 @@ HRESULT Present(const PresentArgs& a)
             recorded = c->list_gen->Close(); // unsubmitted: the real picture is still in the proxy
             return abandon_slot(FAILED(recorded) ? recorded : DXGI_ERROR_WAS_STILL_DRAWING);
         }
+        D3D12_RESOURCE_BARRIER written{};
+        written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        written.UAV.pResource = out;
+        c->list_gen->ResourceBarrier(1, &written);
+        sharpen::RecordPicture(c->device.Get(), c->stretched_sharpening, c->list_gen.Get(), out, a.hdr, si, kSlots);
         const D3D12_RESOURCE_BARRIER restore[] = {
             transition(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             transition(src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT)
@@ -3030,6 +3069,7 @@ HRESULT Present(const PresentArgs& a)
                                           transition(s.real_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         c->list_gen->ResourceBarrier(2, post);
     }
+    if (g_shown_armed.exchange(false, std::memory_order_acq_rel)) copy_shown_for_test(*c, s.real_copy.Get());
     // Render-small without DLSS on this frame (the frames around a level switch, before DLSS has this frame's depth and
     // motion): the menu still draws at full size on the full-size picture. The stretched (or copied) picture is
     // submitted first, the menu draws on it on the game's queue, then this list goes on from the same allocator (its
@@ -3642,6 +3682,15 @@ void ForgetChain(IDXGISwapChain* sc)
     teardown_chain_locked(*c, 1000);
 }
 
+void ArmShownForTest() { g_shown_armed.store(true, std::memory_order_release); }
+bool TakeShownForTest(ShownForTest* out)
+{
+    std::lock_guard<std::mutex> lock(g_shown_m);
+    if (!out || !g_shown.pixels) return false;
+    *out = std::move(g_shown);
+    g_shown = {};
+    return true;
+}
 void SetDisplayHzForTest(float hz) { g_display_hz_override.store(hz, std::memory_order_relaxed); }
 void SetWorkerGateForTest(HANDLE entered, HANDLE resume)
 {

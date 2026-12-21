@@ -244,6 +244,8 @@ struct PresentInputs {
     ComPtr<ID3D12Resource> depth, motion; // depth NON_PIXEL_SHADER_RESOURCE, motion UNORDERED_ACCESS at rest
     float jitter_x = 0.f, jitter_y = 0.f, mv_scale_x = 1.f, mv_scale_y = 1.f;
     bool reset = false, depth_inverted = false, mv_jittered = false;
+    float camera_near = 0.f, camera_far = 0.f, vertical_fov = 0.f; // for FSR 3.1: the game's where its camera is known
+    bool infinite_depth = false;
 };
 PresentInputs g_present_staged;
 std::mutex g_present_m;
@@ -1587,6 +1589,8 @@ bool StageDeferred(Session& s, Slot& slot, ID3D12GraphicsCommandList* list, cons
     p.reset = eval.reset;
     p.depth_inverted = eval.depth_inverted;
     p.mv_jittered = eval.mv_jittered;
+    p.camera_near = eval.camera_near; p.camera_far = eval.camera_far;
+    p.vertical_fov = eval.vertical_fov; p.infinite_depth = eval.infinite_depth;
     return true;
 }
 
@@ -2143,6 +2147,7 @@ bool Record(Session& s, Handover& h)
     eval.hdr = eval.auto_exposure = hdr;
     eval.depth_inverted = frame.reversed_depth;
     if (fsr && cam.valid) fsr316::SetPerspective(eval, cam.view_proj_current_row);
+    j2::sharpen::NoteScene(cf);
     const auto declared = debug_jitter.Declared(in.jitter_current_px[0], in.jitter_current_px[1]);
     eval.jitter_x = declared.x;
     eval.jitter_y = declared.y;
@@ -3028,7 +3033,8 @@ struct PresentPass {
     // screen is not an interface (a map, a pause screen, or a wrong copy point), so the interface goes through DLSS a while.
     uint64_t cover_value = 0;
     uint64_t hud_off_until = 0;
-    char hud_said[200] = "-";
+    const char* hud_said = "-";     // the reason last said (its text lives as long as the program)
+    j2::sharpen::Picture sharpening; // of the full-size picture, before the interface is laid back on
 };
 std::mutex g_pass_m;
 PresentPass g_pass;
@@ -3072,7 +3078,6 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     if (!d.valid) return refuse("this frame's scene was not handed over (no depth and motion for it)");
     if (d.w != rw || d.h != rh) return refuse("the frame's scene is not the size of the picture drawn");
     if (d.queue.Get() != queue) return refuse("DLAA's queue is not the queue this picture is shown from");
-    if (dlss::UsingFsr316()) return refuse("FSR 3.1 is chosen; at Present it needs the game's camera, which is not given here");
     if (!j2::Enabled() || j2::Paused()) return refuse("DLAA is paused");
     ComPtr<ID3D12Device> device;
     if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device)))) return refuse("no device");
@@ -3117,7 +3122,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     {
         const char* now = hudfree ? "" : hud_why;
         if (strcmp(now, g_pass.hud_said) != 0) {
-            strncpy_s(g_pass.hud_said, now, _TRUNCATE);
+            g_pass.hud_said = now;
             if (hudfree) na::eventlog::Emit("small_window11", "hud=kept_out_of_dlss (laid over the full-size picture)");
             else na::eventlog::Emit("small_window11", "hud=through_dlss why=\"%s\"", now);
         }
@@ -3145,6 +3150,8 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.mv_scale_y = d.mv_scale_y;
     e.mv_jittered = d.mv_jittered;
     e.depth_inverted = d.depth_inverted;
+    e.camera_near = d.camera_near; e.camera_far = d.camera_far;
+    e.vertical_fov = d.vertical_fov; e.infinite_depth = d.infinite_depth;
     e.hdr = hdr;
     e.auto_exposure = true;
     e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
@@ -3173,6 +3180,8 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
         fi.camera_free = true;
         fg::OnEvaluate(l, fi);
     }
+    // NeuralAlias Sharpening and vibrance, as after DLSS inside the frame at DLAA.
+    if (ok) j2::sharpen::RecordPicture(device.Get(), g_pass.sharpening, l, out, hdr, si, kPresentRing);
     ID3D12Resource* const fg_hudfree = ok && hudfree ? present::UpscaleHudFreeTarget() : nullptr;
     if (fg_hudfree) {
         Barrier(l, out, kWrite, D3D12_RESOURCE_STATE_COPY_SOURCE);
