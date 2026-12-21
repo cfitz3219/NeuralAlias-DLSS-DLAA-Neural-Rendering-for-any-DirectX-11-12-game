@@ -20,7 +20,7 @@ namespace na::glass {
 
 class PadDriver {
 public:
-    // The menu opened with `held` already down: those belong to the game (or to Select + Start)
+    // The menu opened with `held` already down: those belong to the game (or to the held Select that opened it)
     // and act only once let go.
     void Opened(uint32_t held)
     {

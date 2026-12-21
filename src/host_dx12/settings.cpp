@@ -121,9 +121,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             if (old >= 0) target.j2_sharpness.store(SharpenSliderFromLegacy(((std::min)(old, 150) + 1) / 2));
             else if (!only_if_present) target.j2_sharpness.store(kDefaultSharpenSlider);
         }
-        const int bonus = static_cast<int>(GetPrivateProfileIntW(L"j2", L"color_contrast", -1, ini));
-        if (bonus >= 0) target.j2_color_contrast.store(bonus != 0);
-        else if (!only_if_present) target.j2_color_contrast.store(1);
+        target.j2_color_contrast.store(1); // always on (Cort 2026-12-20: the switch is gone); a saved 0 is ignored
         const int hud = static_cast<int>(GetPrivateProfileIntW(L"j2", L"hud_nis", 50, ini));
         target.j2_hud_nis.store(static_cast<uint32_t>(hud < 0 ? 0 : (hud > 100 ? 100 : hud)));
         // Legacy flow and flow_loosen keys are ignored by this build.
@@ -141,7 +139,7 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             GetPrivateProfileStringW(L"j2", L"jitter_sequence_v2", L"r2", js, 16, ini);
             target.j2_jitter_r2.store(_wcsicmp(js, L"halton") == 0 ? 0u : 1u);
         }
-        target.j2_see_through.store(GetPrivateProfileIntW(L"j2", L"see_through", 1, ini) != 0 ? 1u : 0u);
+        target.j2_see_through.store(1); // smoke, fire and glass mask: always on (Cort 2026-12-20); a saved 0 is ignored
         na::dxbc::g_shade_on_surface.store(GetPrivateProfileIntW(L"j2", L"shade_on_surface", 1, ini) != 0); // a test switch, never written
         // DLSS | FSR 3.1 (More): 0 DLSS, 1 FSR 3.1. What is used also depends on the card and on FSR's files being installed.
         target.j2_upscaler.store(GetPrivateProfileIntW(L"j2", L"upscaler", 0, ini) == 1 ? 1u : 0u);

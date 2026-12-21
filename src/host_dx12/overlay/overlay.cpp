@@ -204,7 +204,7 @@ std::atomic<int> g_color_space{DXGI_COLOR_SPACE_CUSTOM}; // last SetColorSpace1 
 std::atomic<uint32_t> g_presented_format{0}; // the proxied chain's buffer format at its last present (status line)
 XInputGetStateFn g_orig_xinput[3] = {};
 std::atomic<XInputGetStateFn> g_menu_xinput{nullptr};
-std::atomic<HWND> g_pad_hwnd{nullptr}; // the game window, for Select + Start (read on the controller thread)
+std::atomic<HWND> g_pad_hwnd{nullptr}; // the game window, for the held Select (read on the controller thread)
 
 std::atomic<ID3D12CommandQueue*> g_direct_queue{nullptr};
 
@@ -3009,9 +3009,9 @@ DWORD WINAPI xinput_common(int slot, DWORD idx, XINPUT_STATE* st)
         if (g_open.load(std::memory_order_acquire)) {
             XINPUT_GAMEPAD neutral{}; // every player's pad rests while the menu is open
             st->Gamepad = neutral;
-        } else if (na::pad::HidingOpenPair()) {
-            // Select + Start opened the menu (or closed it): the game never sees the pair.
-            st->Gamepad.wButtons &= static_cast<WORD>(~(XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START));
+        } else if (na::pad::HidingSelect()) {
+            // Select held two seconds closed the menu: letting go of it must not act in the game.
+            st->Gamepad.wButtons &= static_cast<WORD>(~XINPUT_GAMEPAD_BACK);
         }
     }
     return r;
@@ -3020,9 +3020,9 @@ DWORD WINAPI XInputDetour0(DWORD i, XINPUT_STATE* s) { return xinput_common(0, i
 DWORD WINAPI XInputDetour1(DWORD i, XINPUT_STATE* s) { return xinput_common(1, i, s); }
 DWORD WINAPI XInputDetour2(DWORD i, XINPUT_STATE* s) { return xinput_common(2, i, s); }
 
-// Controller thread: Select + Start (Back + Start, Share + Options, - and +) went down together.
+// Controller thread: Select (View, Back, Share/Create, -) has been held for two seconds.
 // The same as Home: opens or closes the menu, while the game is the window in front.
-void pad_open_pair()
+void pad_open_hold()
 {
     if (!g_menu_enabled.load(std::memory_order_acquire) || g_stopping.load(std::memory_order_acquire)) return;
     const HWND hwnd = g_pad_hwnd.load(std::memory_order_acquire);
@@ -5931,7 +5931,7 @@ bool StartMenu()
     g_gamepad_hooked.store(hooked);
     na::pad::Config pads{};
     pads.xinput_get_state = reinterpret_cast<void*>(g_menu_xinput.load(std::memory_order_acquire));
-    pads.on_open_pair = &pad_open_pair;
+    pads.on_open = &pad_open_hold;
     pads.log = &pad_log;
     na::pad::Start(pads);
     install_input_hooks(); // A44: the game sees no mouse/keyboard while the menu is open

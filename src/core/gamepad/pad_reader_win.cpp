@@ -79,7 +79,7 @@ struct HidPad {
 Hid g_hid;
 bool g_hid_ready = false;
 std::atomic<XInputGetState> g_xinput{nullptr};
-void (*g_on_pair)() = nullptr;
+void (*g_on_open)() = nullptr;
 void (*g_log)(const char*) = nullptr;
 std::once_flag g_started;
 std::atomic<uint32_t> g_state{0};      // buttons | (connected << 16)
@@ -241,7 +241,7 @@ DWORD WINAPI Run(void*)
     ULONGLONG next_list = 0, probe_at[4] = {};
     bool connected_slot[4] = {};
     HMODULE own_xinput = nullptr;
-    OpenPair pair;
+    HoldToOpen hold;
     uint32_t last_x = ~0u, last_h = ~0u;
     for (;;) {
         const ULONGLONG now = GetTickCount64();
@@ -309,9 +309,9 @@ DWORD WINAPI Run(void*)
         }
         g_stick.store(static_cast<uint16_t>(all.lx) | (static_cast<uint32_t>(static_cast<uint16_t>(all.ly)) << 16), std::memory_order_relaxed);
         g_state.store(all.buttons | (any ? 0x10000u : 0u), std::memory_order_release);
-        const bool fire = pair.Update(all.buttons);
-        g_hiding.store(pair.Hiding(), std::memory_order_release);
-        if (fire && g_on_pair) g_on_pair();
+        const bool fire = hold.Update(all.buttons, now);
+        g_hiding.store(hold.Hiding(), std::memory_order_release);
+        if (fire && g_on_open) g_on_open();
         // Wait for a report from any controller, or 8 ms (about 120 looks a second).
         HANDLE events[MAXIMUM_WAIT_OBJECTS];
         DWORD n = 0;
@@ -328,7 +328,7 @@ bool Start(const Config& config)
     if (config.xinput_get_state) SetXInput(config.xinput_get_state);
     bool ok = true;
     std::call_once(g_started, [&] {
-        g_on_pair = config.on_open_pair;
+        g_on_open = config.on_open;
         g_log = config.log;
         // The thread runs as long as the game does: keep this module loaded under it.
         HMODULE self = nullptr;
@@ -359,7 +359,7 @@ State Read(bool* connected)
     return s;
 }
 
-bool HidingOpenPair() { return g_hiding.load(std::memory_order_acquire); }
+bool HidingSelect() { return g_hiding.load(std::memory_order_acquire); }
 
 void Count(uint32_t* xinput, uint32_t* others)
 {

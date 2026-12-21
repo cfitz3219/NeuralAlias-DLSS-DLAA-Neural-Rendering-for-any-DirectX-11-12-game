@@ -112,12 +112,6 @@ void SetLevel(int index)
     na::eventlog::Emit("glass_menu", "action=level value=%s", kLevelList[index].name);
 }
 
-void SetColorContrast(bool on)
-{
-    na::settings::Get().j2_color_contrast.store(on ? 1u : 0u);
-    na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=color_contrast value=%u", on ? 1u : 0u);
-}
 
 void SetSharpness(int percent)
 {
@@ -240,7 +234,7 @@ void SetLod(int x100)
 }
 
 // ---- Debug menu: the earlier menu's test tools, the same calls (route_a_panel.cpp) ----
-enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong, kDbgSeeThrough };
+enum DebugId { kDbgCaptureDlaa = 1, kDbgCapturePresents, kDbgRecord, kDbgView, kDbgSmear, kDbgCrumbs, kDbgIndicator, kDbgJitter, kDbgCaptureDlaaLong }; // 10 (smoke, fire and glass mask) retired: always on
 void SetJitterR2(bool r2);
 void (*g_close_menu)() = nullptr;
 std::atomic<bool> g_dlaa_capture_start_failed{false};
@@ -273,13 +267,6 @@ void DebugAction(int id)
     case kDbgSmear: if (!native11 && !na::j2::Paused() && !na::j2::SmearTestRunning() && !na::capture::j2::Armed()) na::j2::StartSmearTest(); break;
     case kDbgCrumbs: na::diag::crumbs::SetEnabled(!na::diag::crumbs::Enabled()); break;
     case kDbgJitter: SetJitterR2(na::settings::Get().j2_jitter_r2.load() == 0); break; // R2 (default) <-> Halton, live
-    case kDbgSeeThrough: { // dlss/see-through-mask, live
-        const uint32_t on = na::settings::Get().j2_see_through.load() ? 0u : 1u;
-        na::settings::Get().j2_see_through.store(on);
-        na::settings::Save();
-        na::eventlog::Emit("glass_menu", "action=see_through value=%u", on);
-        break;
-    }
     case kDbgIndicator: { const auto i = na::dlss_debug::Query(); na::dlss_debug::SetIndicator(!(i.indicator_known && i.indicator)); break; }
     default: return;
     }
@@ -318,7 +305,6 @@ void FillDebug(Snapshot& s, bool native11)
         {kDbgSmear, "Smear test, about 20 s", smear ? "Running" : "Start", smear, !native11 && on && !smear && !armed},
         {kDbgCrumbs, "GPU breadcrumbs for crashes", na::diag::crumbs::Enabled() ? "On" : "Off", na::diag::crumbs::Enabled(), true},
         {kDbgJitter, "Jitter pattern", na::settings::Get().j2_jitter_r2.load() ? "R2" : "Halton", false, true},
-        {kDbgSeeThrough, "Smoke, fire and glass mask", na::settings::Get().j2_see_through.load() ? "On" : "Off", false, true},
     };
     if (!fsr) s.debug_diagnose.push_back({kDbgIndicator, "NVIDIA DLSS indicator", indicator ? "On" : "Off", indicator, true});
     // One line: what the last capture is doing, in the earlier menu's words.
@@ -446,7 +432,7 @@ static void FillNativeDlss(Snapshot& s, const na::settings::Settings& st)
         return item.id == kDbgCaptureDlaa || item.id == kDbgCaptureDlaaLong;
     }), s.debug_capture.end());
     s.debug_diagnose.erase(std::remove_if(s.debug_diagnose.begin(), s.debug_diagnose.end(), [](const DebugItem& item) {
-        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter || item.id == kDbgSeeThrough;
+        return item.id == kDbgView || item.id == kDbgSmear || item.id == kDbgJitter;
     }), s.debug_diagnose.end());
 }
 
@@ -454,7 +440,6 @@ void FillSnapshot(Snapshot& s, const char* game)
 {
     na::settings::Settings& st = na::settings::Get();
     s.game = game ? game : "";
-    s.color_contrast = st.j2_color_contrast.load() != 0;
     s.sharpness = static_cast<int>((std::min)(st.j2_sharpness.load(), 100u));
     if (NativeDlss()) { FillNativeDlss(s, st); return; }
     s.enabled = !na::j2::Paused();
@@ -554,7 +539,6 @@ Actions HostActions(void (*open_full_menu)(), void (*close)())
     Actions a;
     a.set_enabled = &SetEnabled;
     a.set_level = &SetLevel;
-    a.set_color_contrast = &SetColorContrast;
     a.set_sharpness = &SetSharpness;
     a.commit = &Commit;
     a.set_frame_generation = &SetFrameGeneration;

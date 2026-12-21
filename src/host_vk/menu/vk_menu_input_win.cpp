@@ -9,7 +9,7 @@
 //    resting controller. Only the menu's own reads (t_own_read) see the real ones.
 // Home and Escape are read by polling, not from messages: a game that takes raw input only gets
 // no key messages at all. Every controller (Xbox, PlayStation, Nintendo, plain HID) is read by
-// core/gamepad on its own thread; Select + Start opens and closes the menu like Home.
+// core/gamepad on its own thread; holding Select for two seconds opens and closes the menu like Home.
 #include "vk_menu_input.hpp"
 
 #include "core/gamepad/pad_reader.hpp"
@@ -84,7 +84,7 @@ RECT g_saved_clip{};
 bool g_saved_clip_valid = false;
 
 bool g_home_was_down = false, g_escape_was_down = false;
-std::atomic<bool> g_pair_pressed{false}; // Select + Start went down together (set on the controller thread)
+std::atomic<bool> g_select_held{false}; // Select was held two seconds (set on the controller thread)
 
 void Say(const char* fmt, ...)
 {
@@ -170,8 +170,8 @@ template <int I> DWORD WINAPI DetourPad(DWORD index, PadState* state)
         state->buttons = 0;
         state->left_trigger = state->right_trigger = 0;
         state->lx = state->ly = state->rx = state->ry = 0;
-    } else if (r == ERROR_SUCCESS && state && na::pad::HidingOpenPair()) {
-        state->buttons = static_cast<WORD>(state->buttons & ~na::pad::kOpenPair); // Select + Start belong to the menu
+    } else if (r == ERROR_SUCCESS && state && na::pad::HidingSelect()) {
+        state->buttons = static_cast<WORD>(state->buttons & ~na::pad::kBack); // Select held to close the menu belongs to it
     }
     return r;
 }
@@ -407,7 +407,7 @@ void SetWindow(void* window, void (*log)(const char*))
     // Every controller, read on its own thread; through the guarded XInput's unhooked entry when there is one.
     na::pad::Config readers{};
     readers.xinput_get_state = reinterpret_cast<void*>(g_menu_pad.load());
-    readers.on_open_pair = [] { g_pair_pressed.store(true, std::memory_order_release); };
+    readers.on_open = [] { g_select_held.store(true, std::memory_order_release); };
     readers.log = [](const char* line) { Say("menu: %s", line); };
     na::pad::Start(readers);
     g_unicode = IsWindowUnicode(hwnd) != FALSE;
@@ -437,8 +437,8 @@ void Poll(bool menu_open, Frame& out)
     out.reveal = home && !g_home_was_down && with_keys;
     out.toggle = home && !g_home_was_down && !with_keys;
     g_home_was_down = home;
-    // Select + Start on any controller: the same as Home, while the game is in front.
-    if (g_pair_pressed.exchange(false, std::memory_order_acq_rel) && focused) out.toggle = !out.toggle;
+    // Select held two seconds on any controller: the same as Home, while the game is in front.
+    if (g_select_held.exchange(false, std::memory_order_acq_rel) && focused) out.toggle = !out.toggle;
     if (menu_open) {
         const bool escape = focused && (RealAsync(VK_ESCAPE) & 0x8000) != 0;
         out.escape = escape && !g_escape_was_down;

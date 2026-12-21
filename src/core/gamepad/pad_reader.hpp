@@ -7,7 +7,7 @@
 //    (USB and Bluetooth, DualShock 4 and DualSense), Nintendo, and plain USB/Bluetooth pads,
 //    mapped by meaning (pad_map.hpp).
 // Several pads at once act as one. Nothing here depends on which way the game reads its own
-// controller. Select + Start (Back + Start, Share/Create + Options, - and +) calls `on_open_pair`.
+// controller. Holding Select (View, Back, Share/Create, -) for two seconds calls `on_open`.
 // Windows: pad_reader_win.cpp.
 #pragma once
 
@@ -19,7 +19,7 @@ namespace na::pad {
 
 struct Config {
     void* xinput_get_state = nullptr; // DWORD WINAPI (DWORD, XINPUT_STATE*), unhooked; null: load one here
-    void (*on_open_pair)() = nullptr; // called on the reading thread when Select + Start go down together
+    void (*on_open)() = nullptr;      // called on the reading thread when Select has been held for two seconds
     void (*log)(const char* line) = nullptr; // one line, no line ending
 };
 
@@ -29,8 +29,8 @@ bool Start(const Config& config);
 void SetXInput(void* xinput_get_state);
 // Every pad together, now. `connected`: at least one controller answered.
 State Read(bool* connected = nullptr);
-// Select + Start were pressed together and are not both let go yet: keep them from the game.
-bool HidingOpenPair();
+// Select opened (or closed) the menu and is not let go yet: keep it from the game.
+bool HidingSelect();
 // For the log: XInput pads and other controllers being read now.
 void Count(uint32_t* xinput, uint32_t* others);
 

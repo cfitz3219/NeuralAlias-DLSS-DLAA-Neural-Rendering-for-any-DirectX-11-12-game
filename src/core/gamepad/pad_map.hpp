@@ -15,12 +15,11 @@ namespace na::pad {
 // The Xbox (XInput) button bits.
 enum : uint16_t {
     kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008,
-    kStart = 0x0010, kBack = 0x0020,             // Start / Select: Options / Share (Create), + / -
+    kStart = 0x0010, kBack = 0x0020,             // Start / Select: Options / Share (Create), + / -; held 2 s, Select opens the menu
     kShoulderL = 0x0100, kShoulderR = 0x0200,
     kConfirm = 0x1000, kCancel = 0x2000,          // A / B (the meaning, whatever the pad prints)
     kWest = 0x4000, kNorth = 0x8000,              // X / Y
 };
-constexpr uint16_t kOpenPair = kBack | kStart; // Select + Start opens and closes the menu
 
 struct State {
     uint16_t buttons = 0;
@@ -131,23 +130,27 @@ inline bool SonyFullReport(const uint8_t* r, size_t n, State& out)
     return true;
 }
 
-// Select + Start: fires once when both are down. From then until both are let go the game is
-// not shown either of them, so the pair does not also open the game's own pause screen or map.
-class OpenPair {
+// Hold Select (View on Xbox, Share / Create on PlayStation, - on Nintendo) for two seconds: fires
+// once. Select + Start was tried first (Dec 20), but Start also opens the game's own settings, so the menu
+// could not be used beside the live game. From the moment it fires until Select is let go, the
+// game is not shown Select, so letting go does not act in the game either.
+class HoldToOpen {
 public:
-    bool Update(uint16_t buttons)
+    static constexpr uint64_t kHoldMs = 2000;
+    bool Update(uint16_t buttons, uint64_t now_ms)
     {
-        const bool both = (buttons & kOpenPair) == kOpenPair, any = (buttons & kOpenPair) != 0;
-        const bool fire = both && !was_both_;
-        was_both_ = both;
-        if (fire) hiding_ = true;
-        if (!any) hiding_ = false;
-        return fire;
+        const bool held = (buttons & kBack) != 0;
+        if (!held) { since_ = 0; fired_ = false; hiding_ = false; return false; }
+        if (!since_) since_ = now_ms ? now_ms : 1;
+        if (fired_ || now_ms - since_ < kHoldMs) return false;
+        fired_ = hiding_ = true;
+        return true;
     }
     bool Hiding() const { return hiding_; }
 
 private:
-    bool was_both_ = false, hiding_ = false;
+    uint64_t since_ = 0;
+    bool fired_ = false, hiding_ = false;
 };
 
 } // namespace na::pad

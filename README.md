@@ -8,7 +8,7 @@ NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Re
 
 No game patches, no settings files to edit, no restarts. Drop it in, open the menu, and play.
 
-To open the menu, press **Home** on your keyboard (or **Select** + **Start** on your controller).
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds).
 
 > **Not for games that already have DLSS.** NeuralAlias is built for games that shipped without it, and it will refuse to install on games that already have DLSS.
 >
@@ -53,9 +53,9 @@ More are added every week. NeuralAlias works by recognising how a game draws its
 
 ## Using the menu
 
-To open the menu, press **Home** on your keyboard (or **Select** + **Start** on your controller). Press the same again to close it.
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds). Do the same again to close it.
 
-The mouse and any controller both work, and you can switch between them at any time. Xbox, PlayStation, Nintendo and most other USB or Bluetooth controllers are read; on a PlayStation pad Select and Start are Share (or Create) and Options, on a Nintendo pad they are - and +.
+The mouse and any controller both work, and you can switch between them at any time. Xbox, PlayStation, Nintendo and most other USB or Bluetooth controllers are read. Select is called View on Xbox pads, Share or Create on PlayStation pads, and - on Nintendo pads.
 
 | Controller | What it does |
 |---|---|

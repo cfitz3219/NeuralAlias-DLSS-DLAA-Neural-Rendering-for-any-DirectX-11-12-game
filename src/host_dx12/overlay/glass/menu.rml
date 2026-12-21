@@ -364,9 +364,6 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 							<div class="opt" data-class-on="upscaler == 1" data-class-na="!fsr_offered" data-event-click="set_upscaler(1)">FSR 3.1</div>
 						</div>
 					</div>
-					<div class="rowl" data-if="color_contrast_offered"><span>Color and contrast</span>
-						<div id="color-contrast" class="val" data-event-click="toggle_color_contrast">{{color_contrast ? 'On' : 'Off'}}</div>
-					</div>
 					<div class="rowl"><span>LOD Bias<span class="rw2">{{lod_word}}</span></span>
 						<div class="lod" id="lodbox" data-class-na="!lod_can" data-class-open="lod_open">
 								<div id="lod-number" class="val num" data-event-click="toggle_lod">{{lod_text}}</div>
