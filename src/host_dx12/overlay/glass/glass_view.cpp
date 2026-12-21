@@ -408,7 +408,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     // A mode can carry its own progress. Keep an explicit failure, and a caption when
     // a game-controlled route reports a state without identifying a selected mode.
     const bool shown_on_mode = engaged_ || (selected && preparing_);
-    if (Assign(word_, Rml::String(s.enabled && !shown_on_mode ? StatusLabel(s.status) : ""))) {
+    if (Assign(word_, Rml::String(!s.enabled || shown_on_mode ? "" : !s.word.empty() ? s.word.c_str() : StatusLabel(s.status)))) {
         dirty("word");
         // The new word rises into place: two classes with the same short animation, swapped to restart it.
         if (Rml::Element* word = document_->GetElementById("word")) {

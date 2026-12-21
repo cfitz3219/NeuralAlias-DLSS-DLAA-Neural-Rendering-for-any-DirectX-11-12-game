@@ -855,7 +855,12 @@ bool composite(ID3D11Device* d11, ID3D11Resource* back_buffer)
     ComPtr<ID3D11RenderTargetView> rtv;
     D3D11_RENDER_TARGET_VIEW_DESC rd{};
     rd.Format = g_canvas.format;
-    rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    // A game with its own anti-aliasing on can hand over a back buffer with several samples per pixel. It needs a view of
+    // that kind, or no menu is drawn and the player never reads that in-game anti-aliasing has to be switched off.
+    ComPtr<ID3D11Texture2D> target;
+    D3D11_TEXTURE2D_DESC td{};
+    if (back_buffer && SUCCEEDED(back_buffer->QueryInterface(IID_PPV_ARGS(&target)))) target->GetDesc(&td);
+    rd.ViewDimension = td.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
     if (!ctx || FAILED(ctx.As(&ctx1)) || FAILED(d11->CreateRenderTargetView(back_buffer, &rd, &rtv))) {
         g_composite_failures.fetch_add(1);
         return false;

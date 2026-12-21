@@ -221,7 +221,7 @@ struct Settings {
     std::atomic<bool> fg_real_slot{true};
     std::atomic<uint32_t> referee_every_ms{500}; // [referee] every_ms: one pair of frames this often
     std::atomic<uint32_t> referee_log_s{5};      // [referee] log_seconds: one `referee` line this often
-    std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255) uses K for DLAA/Quality and M for Balanced/Performance. 0 = NVIDIA default.
+    std::atomic<uint32_t> j2_preset{255};    // [j2] preset_v2. Automatic (255): j2::PresetFor picks by level and route. A letter is used at every level. 0 = NVIDIA default.
     std::atomic<uint32_t> nr_structure{100};
     std::atomic<uint32_t> nr_tone{0};
     std::atomic<uint32_t> nr_skin{100};

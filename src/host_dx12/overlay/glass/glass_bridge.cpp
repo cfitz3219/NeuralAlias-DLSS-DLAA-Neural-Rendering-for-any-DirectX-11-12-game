@@ -61,6 +61,8 @@ WorldNow ReadWorld(bool native11, uint32_t stored)
         w.balanced_offered = world.manages_levels && !world.held;
         w.small_on_screen = world.delivered_level != 0 && world.delivered_level == stored;
     }
+    // The smaller window: the game's whole picture is drawn small and upscaled at Present.
+    if (stored && na::j2::SmallWindowLevel() == stored) w.small_on_screen = true;
     return w;
 }
 
@@ -78,8 +80,7 @@ void SetEnabled(bool on)
     // The same steps as the earlier menu's switch (route_a_panel.cpp, DrawLiveDlaa).
     na::j2::SetPaused(!on);
     const auto mip = na::observe::GetMipLiveStats();
-    if (mip.enabled && !na::j2::RenderSmall() &&
-        (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0))
+    if (mip.enabled && na::j2::LodSelectable())
         na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     na::eventlog::Emit("glass_menu", "action=enabled value=%u", on ? 1u : 0u);
 }
@@ -108,8 +109,13 @@ void SetLevel(int index)
         return;
     }
     if (st.small_window.load()) { // smaller-window upscaling: the judge sets the window size or the Fold per frame
-        if (st.level_window_asked.exchange(stored) != stored)
-            na::eventlog::Emit("glass_menu", "action=level value=%s small_window=1", kLevelList[index].name);
+        if (st.level_window_asked.exchange(stored) == stored) return;
+        // A number picked by hand ends here; the new level's own bias is set when it is on screen.
+        if (st.j2_texture_detail_x100.load() <= 0) {
+            st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+            if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(st));
+        }
+        na::eventlog::Emit("glass_menu", "action=level value=%s small_window=1", kLevelList[index].name);
         return;
     }
     if (st.j2_fold_mode.load() == stored) return;
@@ -222,7 +228,7 @@ void SetFrameGenVsync(bool on)
 // difference to the game's own value is added (settings::LodBias and the sampler code do that part).
 bool LodChooses()
 {
-    return !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0);
+    return na::j2::LodSelectable();
 }
 
 void SetLod(int x100)
@@ -479,6 +485,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     for (int i = 0; i < kLevelCount; ++i) s.levels.push_back({i == 0 ? native_name : kLevelList[i].name, true});
 
     char running_text[240]{};
+    s.word.clear();
     bool running;
     if (native11) running = na::native_d3d11::FormatMenuStatus(running_text, sizeof running_text);
     else {
@@ -491,7 +498,9 @@ void FillSnapshot(Snapshot& s, const char* game)
         ran_before = false;
         s.status = PictureStatus::Quiet;
     } else if (!running) {
-        const bool stopped = ran_before || std::strstr(running_text, "in-game anti-aliasing");
+        const bool game_aa = std::strstr(running_text, "in-game anti-aliasing") != nullptr;
+        if (game_aa) s.word = "Please disable all in-game AA";
+        const bool stopped = ran_before || game_aa;
         s.status = stopped ? PictureStatus::FailedToStart : PictureStatus::Preparing;
     } else {
         ran_before = true;

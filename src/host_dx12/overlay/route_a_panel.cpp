@@ -931,8 +931,7 @@ void DrawLiveDlaa()
     if (Switch("j2", &on)) {
         na::j2::SetPaused(!on);
         const auto mip = na::observe::GetMipLiveStats();
-        if (mip.enabled && !na::j2::RenderSmall() &&
-            (!na::settings::AddedUpscalingAllowed() || na::settings::Get().j2_scale_mode.load() == 0))
+        if (mip.enabled && na::j2::LodSelectable())
             na::observe::SetSamplerMipBiasLive(on ? na::settings::LodBias(na::settings::Get()) : 0.0f);
     }
     EndRow();
@@ -975,8 +974,8 @@ void DrawLiveDlaa()
         // One word beside the list says which method is on screen: "Upscaled" = the game's
         // 3D picture itself is drawn smaller; "Upscaled Shading" = the Fold (the picture stays full size, its
         // shading is done in blocks); "Preparing" until one of them is.
-        const bool world_small = native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
-            : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved;
+        const bool world_small = (saved && na::j2::SmallWindowLevel() == saved) || (native ? (world.state == WorldState::Small || world.state == WorldState::Checking)
+            : dx12_world.delivered_level != 0 && dx12_world.delivered_level == saved);
         // DLAA itself is not reaching the screen (the game's own anti-aliasing is on, or another named reason):
         // no level can be "Preparing" then. The word is "Stopped" and the reason stands right under this row
         //.
@@ -998,6 +997,11 @@ void DrawLiveDlaa()
                 const bool picked = ImGui::Selectable(kLevels[i], i == level) && i != level;
                 if (picked && window_test) {
                     fs.level_window_asked.store(storage[i]);
+                    // The same as in the glass menu: a hand-picked LOD bias ends with the level it was picked for.
+                    if (fs.small_window.load() && fs.j2_texture_detail_x100.load() <= 0) {
+                        fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
+                        if (!na::j2::Paused()) na::observe::SetSamplerMipBiasLive(na::settings::LodBias(fs));
+                    }
                     na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
                 } else if (picked) {
                     fs.j2_fold_mode.store(storage[i]);
@@ -1141,7 +1145,7 @@ void DrawLiveDlaa()
         const uint32_t cur = ss.j2_preset.load();
         int idx = 0;
         for (int i = 0; i < 6; ++i) if (kLiveValues[i] == cur) idx = i;
-        BeginRow("DLSS preset", "Automatic uses K for DLAA, and M for Quality and Performance. Pick a letter to use that model at every level. On Automatic the Fold uses K. Changing models restarts DLSS history for one frame.", S(220));
+        BeginRow("DLSS preset", "Automatic uses K for DLAA. For Quality and Performance it uses M when the game's picture is drawn smaller, and K when only its shading is upscaled. Pick a letter to use that model at every level. Changing models restarts DLSS history for one frame.", S(220));
         ImGui::SetNextItemWidth(S(220));
         if (ImGui::Combo("##j2preset", &idx, kLivePresets, 6)) {
             ss.j2_preset.store(kLiveValues[idx]);
@@ -1292,7 +1296,7 @@ void DrawLiveDlaaEnhancements()
         const auto ml = na::observe::GetMipLiveStats();
         na::settings::Settings& ss = na::settings::Get();
         // Show the total for the level on screen, or the user's chosen total.
-        const bool chooses = !na::j2::RenderSmall() && (!na::settings::AddedUpscalingAllowed() || ss.j2_scale_mode.load() == 0);
+        const bool chooses = na::j2::LodSelectable();
         static const char* kNumbers[] = {"0.00", "-0.50", "-1.00", "-1.58", "-2.00", "-2.25"};
         static const int32_t kNumbersX100[] = {0, -50, -100, -158, -200, -225};
         const int32_t in_use = chooses ? na::settings::LodBiasX100(ss) : int32_t(ml.want_bias * 100.f - 0.5f);

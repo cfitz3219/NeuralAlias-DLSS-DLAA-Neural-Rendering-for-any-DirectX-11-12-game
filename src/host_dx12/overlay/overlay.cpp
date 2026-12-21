@@ -4967,10 +4967,15 @@ void small_follow_mode()
             // Texture detail follows the applied mode's total, including the
             // native sampler bias once. DLAA restores the menu's Texture mip bias
             // choice (automatic = total -1).
-            if (g_sw_route.load(std::memory_order_relaxed) && na::settings::Get().j2_fold_mode.load()) // the Fold carries the level: its own detail
-                na::observe::SetSamplerMipBiasLive(na::settings::LodBias(na::settings::Get()));
-            else
-            na::observe::SetSamplerMipBiasLive(na::j2::SmallMipBias(static_cast<float>(na::settings::Get().j2_mip_bias_x100.load()) / 100.f, a.scale));
+            if (g_sw_route.load(std::memory_order_relaxed)) {
+                // The level carried by the window or by the Fold, or the total picked by hand; NeuralAlias switched off
+                // leaves the game's own (the switch sets the level's again).
+                const na::settings::Settings& detail = na::settings::Get();
+                const uint32_t fold_level = detail.j2_fold_mode.load();
+                if (!na::j2::Paused())
+                    na::observe::SetSamplerMipBiasLive(
+                        static_cast<float>(na::settings::LodBiasX100(detail, fold_level ? fold_level : na::j2::SmallLevelFor(a.scale))) / 100.f);
+            } else na::observe::SetSamplerMipBiasLive(na::j2::SmallMipBias(static_cast<float>(na::settings::Get().j2_mip_bias_x100.load()) / 100.f, a.scale));
             small_note_line(a.scale < 1.f ? "applied" : "applied_native_dlaa", c);
             break;
         }

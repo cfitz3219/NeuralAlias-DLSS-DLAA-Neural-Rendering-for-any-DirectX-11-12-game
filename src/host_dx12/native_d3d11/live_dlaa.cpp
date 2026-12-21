@@ -2858,13 +2858,14 @@ bool Record(Session& s, Handover& h)
             (unsigned long long)frame.frame, frame.world_level, ci.width, ci.height, out_w, out_h,
             frame.world_draws, frame.scene_draws, (unsigned long long)frame.screen_proof);
     s.last_world_level = frame.world_level;
-    {   // The level on screen, for the LOD bias (settings::LodBias): the world drawn small, or the Fold's level.
+    {   // The level on screen, for the LOD bias (settings::LodBias): the world drawn small, the smaller window, or the Fold.
         const uint32_t rate = g_fold_rate.load(std::memory_order_relaxed);
-        const uint32_t shown = physical ? frame.world_level
+        const uint32_t small_level = j2::SmallWindowLevel();
+        const uint32_t shown = physical ? frame.world_level : small_level ? small_level
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Quality) ? 1u
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Performance) ? 2u : 0u;
-        // The bias follows the level once it is on screen, as on DX12 (j2/live_dlaa.cpp). The menu's click comes
-        // before the level is shown, so the bias it sets is still the earlier level's: this is where it catches up.
+        // The game's textures read this level live (on12/d3d11_on12.cpp). The number both menus and the log show as asked
+        // for was set at the click, before the level was shown: it catches up here, as on DX12 (j2/live_dlaa.cpp).
         settings::Settings& shown_settings = settings::Get();
         if (shown_settings.j2_level_shown.exchange(shown, std::memory_order_relaxed) != shown && !j2::Paused())
             observe::SetSamplerMipBiasLive(settings::LodBias(shown_settings));

@@ -3025,7 +3025,8 @@ void fold_advance(bool running)
     // The LOD bias follows the level that is on screen (settings::LodBias: Quality -1.58, Performance -2.25
     // as totals, DLAA -1.00).
     const auto world_level = na::scale::AutomaticWorldLevelShown();
-    const int extra = running && !back_to_dlaa && world_level ? int(world_level)
+    const uint32_t small_level = SmallWindowLevel(); // DLSS runs at Present there: `running` says nothing about it
+    const int extra = small_level ? int(small_level) : running && !back_to_dlaa && world_level ? int(world_level)
         : m == na::fold::Mode::Quality ? 1 : m == na::fold::Mode::Performance ? 2 : 0; // the level's number
     if (extra != g_fold.mip_extra) {
         g_fold.mip_extra = extra;
@@ -8949,6 +8950,16 @@ void SetRenderSmall(bool on)
     na::observe::SetDepthClearListener(on ? &on_depth_clear : nullptr);
 }
 bool RenderSmall() { return g_render_small.load(); }
+uint32_t SmallWindowLevel()
+{
+    return g_render_small.load(std::memory_order_relaxed) && na::present::Scaling() ? SmallLevelFor(na::present::RenderScale()) : 0u;
+}
+bool LodSelectable()
+{
+    const na::settings::Settings& st = na::settings::Get();
+    if (RenderSmall()) return st.small_window.load() != 0;
+    return !na::settings::AddedUpscalingAllowed() || st.j2_scale_mode.load() == 0;
+}
 void SetHudMaskView(bool on) { g_hud_view.store(on); }
 void SetHudMaskEnabled(bool on) { g_hud_mask_on.store(on); }
 bool HudMaskEnabled() { return g_hud_mask_on.load(); }

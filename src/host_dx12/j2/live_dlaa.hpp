@@ -92,6 +92,11 @@ bool Jitter();
 // so a picture is always shown and the mode never switches itself off. Off by default.
 void SetRenderSmall(bool on);
 bool RenderSmall();
+// The level the smaller window shows now (1 Quality, 2 Performance, 3 Balanced; 0 = the picture is full size). Both APIs.
+uint32_t SmallWindowLevel();
+// The menu's level sets the LOD bias and the player may pick another total (every route of the menu's level; not the
+// legacy scale modes, which keep totals of their own). Both menus ask here.
+bool LodSelectable();
 // Native HUD: the CBV binding (resource, root slot) is one J2 jitters as the camera, so the
 // draw is drawn with the camera and belongs in the proxy (DLSS removes its jitter there).
 bool CameraBinding(uint64_t resource, uint64_t offset, uint32_t param, bool table);
@@ -112,6 +117,12 @@ inline float SmallMipBias(float dlaa_total, float scale)
     if (!(scale > 0.f && scale < 1.f)) return dlaa_total;
     return scale >= 0.62f ? -1.5849625f : (scale >= 0.54f ? -2.0f : -2.25f);
 }
+// The same steps as a level's number, for settings::LodBiasX100.
+constexpr uint32_t SmallLevelFor(float scale)
+{
+    return !(scale > 0.f && scale < 1.f) ? 0u : scale >= 0.62f ? 1u : scale >= 0.54f ? 3u : 2u;
+}
+static_assert(SmallLevelFor(1.f) == 0u && SmallLevelFor(0.667f) == 1u && SmallLevelFor(0.58f) == 3u && SmallLevelFor(0.5f) == 2u);
 // Both APIs use the level delivered to DLSS. Folded Quality and Performance
 // have the same width, so a width threshold cannot distinguish them.
 constexpr uint32_t kPresetAuto = 255;

@@ -6605,6 +6605,18 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
                 refused.screen_width, refused.screen_height, static_cast<unsigned long long>(refused.vertices), why);
         }
     }
+    {   // The chosen picture itself has several samples per pixel (the game's own anti-aliasing is on). Such a game can
+        // draw straight onto the screen with no later read, and then no frame is ever handed over: say why here.
+        static bool several = false;
+        const bool now = picked.valid() && (picked.color_info.samples > 1 || picked.depth_info.samples > 1);
+        if (now) SetReason("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+        if (now != several) {
+            several = now;
+            if (!now) SetReason("");
+            na::eventlog::Emit("native11_game_aa", "frame=%llu on=%d color_samples=%u depth_samples=%u", static_cast<unsigned long long>(g_frame),
+                now ? 1 : 0, picked.color_info.samples, picked.depth_info.samples);
+        }
+    }
     if (picked.screen_region && (!previous.screen_region || previous.color != picked.color || previous.depth != picked.depth)) {
         g_region_started = g_frame;
         na::eventlog::Emit("native11_picture_region", "result=probing extent=%ux%u",
