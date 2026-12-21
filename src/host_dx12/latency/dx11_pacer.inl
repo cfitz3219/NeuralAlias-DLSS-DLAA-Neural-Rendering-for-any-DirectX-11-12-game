@@ -9,6 +9,22 @@ std::atomic<const char*> card_kind_now{"none"}; // literal: which card-done cloc
 enum class CardSource : int { None, ProxyCopy, Queue12, Context11 };
 std::atomic<CardSource> card_source{CardSource::None};
 std::atomic<uint64_t> cancel_wait{0};
+// The display the game is on, read by the card watcher's own thread (Windows can take milliseconds to
+// answer) and used for the screen's limit with Frame Generation off.
+struct DisplayNow {
+    std::atomic<HWND> window{nullptr};
+    std::atomic<float> hz{0.f}, max_hz{0.f};
+    // Windows can report a lowered desktop rate while a game runs at the display's own (dynamic refresh), so
+    // the hold starts from the display's highest rate. A game that keeps being stopped at the reported
+    // rate with the card idle shows that the reported rate is the real one.
+    std::atomic<bool> reported_is_real{false};
+    float Limit() const { return reported_is_real.load() ? hz.load() : max_hz.load(); }
+    std::atomic<bool> vrr{false}; // the driver reports variable refresh in use (NVIDIA only; false: treated as fixed)
+} display_now;
+bool ScreenSynced() {
+    const int state = na::present::ScreenSyncState();
+    return state == na::present::kScreenSyncActive || state == na::present::kScreenSyncGameVsync;
+}
 thread_local uint64_t local_frame = 0, direct_begin = 0;
 struct PacerRecord {
     uint64_t id = 0, epoch = 0, began = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
@@ -32,6 +48,7 @@ struct Pacing {
     float applied = 0, queue = 0, requested = 0;
     float delay_ms = 0; // frame start to the card finishing it, recent average (any card, our own clock)
     bool enabled = false;
+    unsigned pinned = 0; // frames in a row stopped at the reported refresh rate with the card idle
     PacerRule ordinary;
     referee::FramePacer fg;
     referee::PacerFeedback latest{};
@@ -49,6 +66,8 @@ struct Pacing {
         start = returned = last = consumed = 0;
         applied = queue = 0;
         ordinary.Reset();
+        pinned = 0;
+        display_now.reported_is_real.store(false);
         enabled = false;
     }
 } pace;
@@ -76,9 +95,36 @@ struct CardClock {
 };
 // No thread destructor under the loader lock. Shutdown joins before unloading.
 CardClock& Clock() { static CardClock* clock = new CardClock; return *clock; }
+void ReadDisplay() {
+    const HWND window = display_now.window.load();
+    if (!window) return;
+    const na::native_present::NativeScope native; // our own question, never the size told to the game
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof mi;
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    DEVMODEW now{};
+    now.dmSize = sizeof now;
+    if (!monitor || !GetMonitorInfoW(monitor, &mi) || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &now)) return;
+    static HMONITOR known = nullptr;
+    static DWORD width = 0, height = 0;
+    if (known != monitor || width != now.dmPelsWidth || height != now.dmPelsHeight || !display_now.max_hz.load()) {
+        DWORD best = now.dmDisplayFrequency;
+        DEVMODEW m{};
+        m.dmSize = sizeof m;
+        for (DWORD i = 0; EnumDisplaySettingsW(mi.szDevice, i, &m); ++i)
+            if (m.dmPelsWidth == now.dmPelsWidth && m.dmPelsHeight == now.dmPelsHeight &&
+                m.dmDisplayFrequency > best && m.dmDisplayFrequency < 1000) best = m.dmDisplayFrequency;
+        known = monitor; width = now.dmPelsWidth; height = now.dmPelsHeight;
+        display_now.max_hz.store(float(best));
+    }
+    display_now.hz.store(float(now.dmDisplayFrequency));
+}
 DWORD WINAPI CardWatcher(void*) {
     auto& w = Clock();
     HANDLE event = nullptr;
+    // A busy game must not delay the moment a finished frame is noted: that would read as a longer line.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    ULONGLONG display_read = 0;
     for (;;) {
         PendingCard p;
         {
@@ -88,6 +134,10 @@ DWORD WINAPI CardWatcher(void*) {
             p = std::move(w.jobs.front());
             w.jobs.pop_front();
         }
+        struct Display { ULONGLONG& at; ~Display() { // after the stamp, never before it
+            const auto now = GetTickCount64();
+            if (!at || now - at >= 5000) { at = now; ReadDisplay(); }
+        } } display{display_read};
         if (p.Completed() < p.value) {
             if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!event || FAILED(p.Notify(event)) ||
@@ -164,7 +214,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     // If safety checks continue to withhold a wait, report an On
     // interval with no wait applied rather than an endless warm-up.
     const bool probing = r.generated ? pace.fg.samples <= 8 && pace.observed_groups < 24 :
-                                       pace.ordinary.phase == PacerRule::Phase::Probe;
+                                       pace.ordinary.Measuring();
     if (r.f.applied_ms > .05f) shot.pacer = PacerSample::Running;
     else if (!probing) shot.pacer = PacerSample::NoWait;
     else if (r.f.applied_ms == 0 && (r.generated || pace.ordinary.n >= PacerRule::kSettleFrames))
@@ -207,10 +257,17 @@ float Decide(PacerRecord& r, uint64_t now) {
     if (!r.generated) {
         PacerInput in;
         in.interval_ms = r.f.producer_ms;
-        in.game_ms = r.f.game_ms;
-        in.wait_ms = r.f.applied_ms;
+        // The whole of the frame's own work, ours inside Present included: from its start to the end of its
+        // Present, without the time it was held there. Leaving ours out makes every wait too long by it.
+        in.work_ms = (std::max)(0.f, Elapsed(now, r.began) - r.f.blocked_ms);
         in.stuck_ms = r.f.blocked_ms;
-        for (auto id = (std::max)(pace.consumed + 1, r.id > 4 ? r.id - 4 : 1ull); id <= r.id; ++id) {
+        const float hz = display_now.hz.load(), top = display_now.max_hz.load();
+        if (hz > 1.f && ScreenSynced()) {
+            // Windows may report a lowered desktop rate while the game runs at the display's own.
+            in.screen_ms = 1000.f / hz;
+            if (top > hz && pace.ordinary.interval > 0 && pace.ordinary.interval < in.screen_ms * .97f) in.screen_ms = 1000.f / top;
+        }
+        for (auto id = (std::max)(pace.consumed + 1, r.id > 12 ? r.id - 12 : 1ull); id <= r.id; ++id) {
             const auto& cur = pace.At(id);
             const auto& prev = pace.At(id - 1);
             if (cur.id != id || !cur.copy) continue;
@@ -219,9 +276,14 @@ float Decide(PacerRecord& r, uint64_t now) {
             pace.queue = Elapsed(prev.copy, cur.entry);
             if (pace.queue > 0) in.card_ms = Elapsed(cur.copy, prev.copy);
         }
-        if (!in.interval_ms || !in.game_ms || r.id > pace.consumed + 4) return 0;
+        if (!in.interval_ms || !in.work_ms || r.id > pace.consumed + 12) return 0; // no word from the card: no wait
         in.queue_ms = pace.queue;
-        return pace.ordinary.Next(in);
+        const float wait = pace.ordinary.Next(in);
+        const bool at_reported = hz > 1.f && top > hz * 1.05f && pace.ordinary.since_card > PacerRule::kLineFrames &&
+                                 pace.ordinary.interval > 970.f / hz && pace.ordinary.interval < 1030.f / hz;
+        pace.pinned = at_reported ? pace.pinned + 1 : 0;
+        if (pace.pinned >= 90) display_now.reported_is_real.store(true); // kept until the next Reset
+        return wait;
     }
     if (r.f.missed) return 0; // worker already withdrew this ticket
     if (!r.f.expected || !r.returned) {
@@ -465,10 +527,12 @@ int PacerStatusLine(char* line, size_t size) {
     const char* card_kind = card_kind_now.load();
     std::lock_guard lock(pace.lock);
     const auto& f = pace.latest;
-    return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d on=%d driver_released=%d card_stamps=%llu delay_ms=%.3f referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
+    return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d on=%d driver_released=%d card_stamps=%llu delay_ms=%.3f referee_fg=%d reason=%s work_ms=%.3f card_ms=%.3f frame_ms=%.3f line_ms=%.3f line_wanted_ms=%.2f ran_dry=%llu screen_hz=%.0f vrr=%d synced=%d driver_serves=%d x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
         card_kind, int(DriverReady()), SelectedMode() > 0, int(driver_released.load()),
         static_cast<unsigned long long>(pace.stamps), pace.delay_ms, int(pace.enabled && settings::Get().fg_enabled.load()),
         !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
+        pace.ordinary.work, pace.ordinary.card, pace.ordinary.interval, pace.queue, pace.ordinary.target,
+        static_cast<unsigned long long>(pace.ordinary.dry), display_now.Limit(), int(display_now.vrr.load()), int(ScreenSynced()), int(DriverServes()),
         f.expected + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
         pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
         f.queue_ms, f.blocked_ms, f.generation_ms, f.ready_lead_ms, f.backlog, Clock().lost.load());
