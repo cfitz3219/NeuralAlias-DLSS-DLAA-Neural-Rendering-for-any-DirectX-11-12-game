@@ -4751,18 +4751,8 @@ bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsign
     *h = adv.h;
     return true;
 }
-// The game's API is known for certain only once it presents (a game choosing DX11 or DX12 at start): the judge's
-// memory row follows it, and a DX11 game without NeuralAlias's own chain cannot have the small window.
-bool sw_remembered_fold(bool dx12)
-{
-    namespace sw = na::native_present::small_window;
-    using Hint = na::referee::Memory::Hint;
-    static std::atomic<bool> s_said{false};
-    if (na::referee::memory::ChoiceHint(dx12, sw::kFoldRow) == Hint::Preferred) return true;
-    for (const char* old : sw::kOldFoldRows)
-        if (na::referee::memory::ChoiceHint(dx12, old) == Hint::Preferred && !s_said.exchange(true)) status_note("small_window old_verdict_ignored (a Fold remembered by an older build; the smaller window is tried again)\r\n");
-    return false;
-}
+// The game's API is known for certain only once it presents (a game choosing DX11 or DX12 at start): a DX11 game without
+// NeuralAlias's own chain cannot have the small window.
 void sw_follow_api()
 {
     namespace sw = na::native_present::small_window;
@@ -4772,7 +4762,7 @@ void sw_follow_api()
     checked = true;
     if (dx12 != g_sw_dx12.load()) {
         g_sw_dx12 = dx12;
-        sw::Reset(sw_remembered_fold(dx12));
+        sw::Reset();
     }
     if (!dx12 && !na::on12::NativeProxyOn()) {
         sw::Unavailable(na::native_present::front::Now());
@@ -4782,22 +4772,19 @@ void sw_follow_api()
 void sw_take_verdict()
 {
     namespace sw = na::native_present::small_window;
-    sw::Verdict v{}; sw::Why why{}; bool remember = false;
-    if (!sw::TakeVerdictChange(v, why, remember)) return;
+    sw::Verdict v{}; sw::Why why{};
+    if (!sw::TakeVerdictChange(v, why)) return;
     const sw::Status s = sw::Get();
     char row[320];
-    snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f dlaa_work_ms=%.2f level_work_ms=%.2f slower_ms=%llu told=%ux%u remembered=%d\r\n",
+    snprintf(row, sizeof row, "small_window verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f dlaa_work_ms=%.2f level_work_ms=%.2f slower_ms=%llu told=%ux%u%s\r\n",
              sw::VerdictName(v), sw::WhyName(why), s.level, s.dlaa_fps, s.level_fps, s.dlaa_work_ms, s.level_work_ms,
-             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, remember ? 1 : 0);
+             static_cast<unsigned long long>(s.slower_ms), s.told_w, s.told_h, v == sw::Verdict::Fold ? " (until the game is closed)" : "");
     status_note(row);
     na::eventlog::Emit("small_window", "verdict=%s why=%s level=%u dlaa_fps=%.1f level_fps=%.1f", sw::VerdictName(v), sw::WhyName(why),
                        s.level, s.dlaa_fps, s.level_fps);
-    // The Referee's memory for this game install: a "fold" row starts the next launch on the Fold; deleting it
-    // tries the small window again.
-    if (remember) na::referee::memory::NoteChoice(g_sw_dx12.load(), v == sw::Verdict::Fold ? sw::kFoldRow : sw::kKeptRow, true);
 }
 // Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
-// only while the window is visible and in front), and the verdict's log line and memory row.
+// only while the window is visible and in front), and the verdict's log line.
 DWORD WINAPI sw_watch(void*)
 {
     namespace np = na::native_present;
@@ -4829,7 +4816,24 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
     const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
-                                 static_cast<double>(na::present::GetStats().display_hz));
+                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused());
+    {   // Seems slower than DLAA: DLAA is measured at the same place first. Said at the start and the end of each check.
+        static uint32_t s_checks = 0, s_passed = 0;
+        const sw::Status s = sw::Get();
+        char row[260];
+        if (s.checks != s_checks && s.checking) {
+            s_checks = s.checks;
+            snprintf(row, sizeof row, "small_window check=%u level=%u seems_slower dlaa_last_fps=%.1f level_fps=%.1f: DLAA is measured at this place\r\n",
+                     s.checks, level, s.dlaa_fps, s.level_fps);
+            status_note(row);
+        }
+        if (s.checks_passed != s_passed) {
+            s_passed = s.checks_passed;
+            snprintf(row, sizeof row, "small_window check=%u level=%u not_slower dlaa_fps=%.1f level_fps=%.1f: the smaller window goes on\r\n",
+                     s.checks, level, s.checked_dlaa_fps, s.checked_level_fps);
+            status_note(row);
+        }
+    }
     if (scene.w && scene.h) sw::Scene(scene.w, scene.h);
     const ctl::Status c = ctl::Get();
     // A game that saved a size it was told in an earlier session (its own settings) starts at that size. Nothing here
@@ -6425,8 +6429,7 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
 {
     namespace sw = na::native_present::small_window;
     g_sw_dx12 = dx12;
-    const bool remembered = sw_remembered_fold(dx12);
-    sw::Reset(remembered);
+    sw::Reset();
     // Asked for but unable to start: the menu sets the Fold directly, as without this route.
     if (unavailable) { sw::Unavailable(na::native_present::front::Now()); on = false; }
     na::settings::Get().small_window.store(on ? 1u : 0u);
@@ -6440,8 +6443,8 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
         if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); }
     }
     char row[240];
-    snprintf(row, sizeof row, "small_window route=on api=%s remembered_fold=%d (Quality 0.667 and Performance 0.5 of the screen, DLSS at Present; Fold on failure)\r\n",
-             dx12 ? "dx12" : "dx11", remembered ? 1 : 0);
+    snprintf(row, sizeof row, "small_window route=on api=%s (Quality 0.667 and Performance 0.5 of the screen, DLSS at Present; Fold on failure)\r\n",
+             dx12 ? "dx12" : "dx11");
     status_note(row);
 }
 
