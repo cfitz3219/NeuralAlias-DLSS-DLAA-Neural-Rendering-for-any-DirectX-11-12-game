@@ -1240,7 +1240,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     // Settings changes take precedence even between GPU observations.
     const auto shown_quality = frame.world_level ? base_quality : fold::ShownQuality(base_quality, s.fold.hand.shown);
     const Tool tool = frame.recovery_tool != Tool::None && settings::Get().referee_enabled.load() &&
-        frame.recovery_configuration == configuration(j2::PresetFor(preset, shown_quality)) ? frame.recovery_tool : Tool::None;
+        frame.recovery_configuration == configuration(j2::PresetFor(preset, shown_quality, !frame.world_level && s.fold.hand.shown != fold::Mode::Off ? j2::PresetRoute::Fold : j2::PresetRoute::InFrame)) ? frame.recovery_tool : Tool::None;
     observe::HostWorkScope own;
     if (!s.native && g_first_setup.load(std::memory_order_acquire) == 0 && na::first_setup::InlineForTests().load(std::memory_order_relaxed)) {
         const uint64_t began = GetTickCount64();
@@ -3141,7 +3141,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.out_w = ow;
     e.out_h = oh;
     e.quality = dlss::QualityForScale(rw, rh, ow, oh);
-    e.preset = j2::PresetFor(d.preset, e.quality);
+    e.preset = j2::PresetFor(d.preset, e.quality, j2::PresetRoute::SmallWindow);
     e.view_id = kPresentView;
     e.ordered_feature_group = kNativeView;
     e.jitter_x = d.jitter_x;

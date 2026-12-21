@@ -115,9 +115,14 @@ inline float SmallMipBias(float dlaa_total, float scale)
 // Both APIs use the level delivered to DLSS. Folded Quality and Performance
 // have the same width, so a width threshold cannot distinguish them.
 constexpr uint32_t kPresetAuto = 255;
-constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality)
+// Who draws the picture DLSS gets. The smaller window: a whole picture drawn at the lower resolution, upscaled at Present.
+// The Fold: DLSS runs on parts of a full-size picture.
+enum class PresetRoute : uint8_t { InFrame, SmallWindow, Fold };
+constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality, PresetRoute route = PresetRoute::InFrame)
 {
+    if (route == PresetRoute::Fold) return 11u; // K at every level, whatever is picked for the others (Cort, 2026-12-20)
     if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default.
+    if (route == PresetRoute::SmallWindow) return 13u; // M: K made small letters ripple at Quality (Cort, 2026-12-20)
     return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
            quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
 }
@@ -131,6 +136,9 @@ static_assert(PresetFor(kPresetAuto, WorldQuality(0)) == 11u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 11u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(3)) == 13u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 13u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::SmallWindow) == 13u);
+static_assert(PresetFor(11u, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 11u);
 static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
 static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,

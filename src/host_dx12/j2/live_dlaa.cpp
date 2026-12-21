@@ -5476,7 +5476,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     Tool tool = same_recovery && !hist_reset && (!g.placement_trial.OwnsComparison() || recovering_kept)
         ? g.recovery.ToolInUse() : Tool::None;
     const auto shown_quality = phys && phys->world_level ? base_quality : fold::ShownQuality(base_quality, g_fold.pass.hand.shown);
-    if (tool != Tool::None && g.recovery.Configuration() != current_configuration(PresetFor(preset_setting, shown_quality)))
+    if (tool != Tool::None && g.recovery.Configuration() != current_configuration(PresetFor(preset_setting, shown_quality,
+            !(phys && phys->world_level) && g_fold.pass.hand.shown != fold::Mode::Off ? PresetRoute::Fold : PresetRoute::InFrame)))
         tool = Tool::None;
     const auto recorded = [&](Tool option) {
         pending.recovery_tools |= referee::Bit(option);
@@ -9414,7 +9415,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     if (layer_frame && !layer.picture && !hud_layer) small_note("Render-small: the native HUD could not be laid on (no composite pass); HUD missing this frame.");
     bool draw_picture=probe_replay; // native/check discovery replay, without a second DLSS evaluation
     const auto small_quality = na::dlss::QualityForScale(rw, rh, ow, oh);
-    const auto small_preset = PresetFor(na::settings::Get().j2_preset.load(), small_quality);
+    const auto small_preset = PresetFor(na::settings::Get().j2_preset.load(), small_quality, PresetRoute::SmallWindow);
     bool hud_mask = false; // mask holds this frame's HUD and is applied
     bool hud_ran = false;  // the fallback passes ran (mask in NON_PIXEL_SHADER_RESOURCE until the end)
     const DXGI_FORMAT ff = typed(frame->GetDesc().Format);

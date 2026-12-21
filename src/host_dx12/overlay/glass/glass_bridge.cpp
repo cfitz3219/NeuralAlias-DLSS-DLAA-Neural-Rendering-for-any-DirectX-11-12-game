@@ -198,7 +198,7 @@ void SetDlssModel(int model)
     const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
     na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart
     na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and Quality, M for Balanced and Performance)");
+    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and the Fold, M for the smaller window)");
 }
 // Low Latency Frame Pacing, live, on every card: On (1) or Off (0). The next Present applies it
 // (to a game's own Reflex instead, when the game has one).
