@@ -93,8 +93,8 @@ struct Snapshot {
     std::string lod_word;       // "Applied", "Preparing" or empty
     // NVIDIA Reflex (More, RESPONSIVENESS): one live switch for every game.
     bool frame_pacer = false;
-    bool reflex_offered = false; // an NVIDIA driver answered; otherwise greyed out with the reason
-    int reflex = 1;              // 0 Off, 1 On, 2 On + Boost
+    bool reflex_offered = false; // Low Latency Frame Pacing: offered on every card
+    int reflex = 1;              // 0 Off, 1 On
     std::string reflex_note;     // what times it in this game, or the measured delay
     std::vector<DebugItem> debug_capture;  // the Debug menu's two cards
     std::vector<DebugItem> debug_diagnose;
@@ -121,7 +121,7 @@ struct Actions {
     void (*set_nr_strength)(int percent) = nullptr;       // called while dragging; commit() when the drag ends
     void (*set_nr_paper_white)(int nits) = nullptr;       // called while dragging; commit() when the drag ends
     void (*set_lod)(int x100) = nullptr;          // 158 = a total of -1.58
-    void (*set_reflex)(int mode) = nullptr;       // 0 Off, 1 On, 2 On + Boost
+    void (*set_reflex)(int mode) = nullptr;       // Low Latency Frame Pacing: 0 Off, 1 On
     void (*debug)(int id) = nullptr;              // a Debug menu button was pressed
     void (*open_full_menu)() = nullptr;           // hand over to the earlier menu
     void (*close)() = nullptr;

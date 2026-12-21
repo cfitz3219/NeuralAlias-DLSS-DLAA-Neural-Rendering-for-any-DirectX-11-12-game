@@ -252,7 +252,7 @@ struct Settings {
     //        chosen every frame to reach `target_fps`, or the display's
     //        refresh rate when target_fps is 0).
     //  multiplier: 2..6 (frames shown per rendered frame).
-    std::atomic<int32_t> reflex_mode{1}; // 0 Off, 1 On (default), 2 On + Boost; engine adapter supplies timings
+    std::atomic<int32_t> reflex_mode{1}; // Low Latency Frame Pacing: 0 Off, 1 On (default), any card; a game's own Reflex gets the same switch
     std::atomic<uint32_t> fg_enabled{0};
     std::atomic<uint32_t> fg_mode{1};
     std::atomic<uint32_t> fg_profile_override{0}; // per-deployment opt-in
