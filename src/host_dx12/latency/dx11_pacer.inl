@@ -1,11 +1,17 @@
-// Included inside na::latency. The DX11 copy and the final generation list
-// have distinct fences. Neither the game thread nor the presenter waits here.
+// Included inside na::latency. Low Latency Frame Pacing for every DX11 and DX12 game on any
+// graphics card: the game's next frame starts just in time for the card. The card-done time of each
+// real frame comes from a fence: the DX11 proxy's copy, or our own fence signalled on the game's
+// DX12 queue or DX11 context right before its Present. The final generation list has a fence of
+// its own. Neither the game thread nor the presenter waits here.
 namespace {
 std::atomic<bool> pacer_allowed{true}, pacer_route{false}, driver_released{false};
+std::atomic<const char*> card_kind_now{"none"}; // literal: which card-done clock the pacer reads
+enum class CardSource : int { None, ProxyCopy, Queue12, Context11 };
+std::atomic<CardSource> card_source{CardSource::None};
 std::atomic<uint64_t> cancel_wait{0};
 thread_local uint64_t local_frame = 0, direct_begin = 0;
 struct PacerRecord {
-    uint64_t id = 0, epoch = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
+    uint64_t id = 0, epoch = 0, began = 0, entry = 0, copy = 0, done = 0, first = 0, shown_at = 0;
     uint64_t admission = 0, last_call = 0;
     float shortest = 0, longest = 0;
     unsigned last_index = 0;
@@ -22,8 +28,9 @@ struct Pacing {
     RecentDelay::Settings setup;
     unsigned fg_mode = 0, target = 0, observed_groups = 0;
     uint64_t start = 0, returned = 0, consumed = 0, last = 0;
-    uint64_t accepted = 0, missed = 0, decisions = 0, waits = 0;
+    uint64_t accepted = 0, missed = 0, decisions = 0, waits = 0, stamps = 0;
     float applied = 0, queue = 0, requested = 0;
+    float delay_ms = 0; // frame start to the card finishing it, recent average (any card, our own clock)
     bool enabled = false;
     PacerRule ordinary;
     referee::FramePacer fg;
@@ -51,8 +58,13 @@ float Elapsed(uint64_t end, uint64_t begin) {
 }
 struct PendingCard {
     Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence11; // a native DX11 game without the proxy
     uint64_t value = 0, id = 0, epoch = 0;
     bool generation = false;
+    uint64_t Completed() const { return fence ? fence->GetCompletedValue() : fence11 ? fence11->GetCompletedValue() : UINT64_MAX; }
+    HRESULT Notify(HANDLE event) const {
+        return fence ? fence->SetEventOnCompletion(value, event) : fence11 ? fence11->SetEventOnCompletion(value, event) : E_FAIL;
+    }
 };
 struct CardClock {
     std::mutex lock;
@@ -76,9 +88,9 @@ DWORD WINAPI CardWatcher(void*) {
             p = std::move(w.jobs.front());
             w.jobs.pop_front();
         }
-        if (p.fence->GetCompletedValue() < p.value) {
+        if (p.Completed() < p.value) {
             if (!event) event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!event || FAILED(p.fence->SetEventOnCompletion(p.value, event)) ||
+            if (!event || FAILED(p.Notify(event)) ||
                 WaitForSingleObject(event, 500) != WAIT_OBJECT_0) {
                 ++w.lost;
                 if (event) CloseHandle(event);
@@ -87,28 +99,35 @@ DWORD WINAPI CardWatcher(void*) {
             }
         }
         const uint64_t stamp = NowUs();
-        const auto value = p.fence->GetCompletedValue();
+        const auto value = p.Completed();
         if (value == UINT64_MAX || value < p.value) { ++w.lost; continue; }
         std::lock_guard lock(pace.lock);
         auto& r = pace.At(p.id);
-        if (r.id == p.id && r.epoch == p.epoch) (p.generation ? r.done : r.copy) = stamp;
+        if (r.id != p.id || r.epoch != p.epoch) continue;
+        (p.generation ? r.done : r.copy) = stamp;
+        if (!p.generation) {
+            ++pace.stamps;
+            const float ms = Elapsed(stamp, r.began);
+            if (ms > 0 && ms < 1000.f) pace.delay_ms = pace.delay_ms > 0 ? pace.delay_ms + (ms - pace.delay_ms) * .05f : ms;
+        }
     }
     if (event) CloseHandle(event);
     return 0;
 }
-void WatchCard(ID3D12Fence* fence, uint64_t value, uint64_t id, uint64_t epoch, bool generation) {
-    if (!fence || !value || value == UINT64_MAX || !id) return;
+void WatchCard(ID3D12Fence* fence, ID3D11Fence* fence11, uint64_t value, uint64_t id, uint64_t epoch, bool generation) {
+    if ((!fence && !fence11) || !value || value == UINT64_MAX || !id) return;
     auto& w = Clock();
     std::lock_guard lock(w.lock);
     if (w.stop) return;
     if (!w.thread) w.thread = CreateThread(nullptr, 0, CardWatcher, nullptr, 0, nullptr);
     if (!w.thread || w.jobs.size() >= 32) { ++w.lost; return; }
-    w.jobs.push_back({fence, value, id, epoch, generation});
+    w.jobs.push_back({fence, fence11, value, id, epoch, generation});
     w.cv.notify_one();
 }
+// One switch on every card: Off (0) or On (1). A Boost (2) saved by an older build reads as On.
 int SelectedMode() {
     const int mode = settings::Get().reflex_mode.load();
-    return UsesFramePacer() && mode > 0 ? 1 : mode;
+    return mode > 0 ? 1 : mode;
 }
 bool CanPace() {
     return UsesFramePacer() && driver_released.load() && SelectedMode() == 1;
@@ -135,6 +154,7 @@ void PacerBegin(Submission& shot, HWND window, uint64_t entry) {
     r = {};
     r.id = shot.frame;
     r.epoch = shot.generation;
+    r.began = pace.start; // the wake that started this frame (0 on the first one)
     r.entry = entry;
     r.generated = st.fg_enabled.load() != 0;
     r.f.game_ms = Elapsed(entry, pace.start);
@@ -306,8 +326,75 @@ float AppliedFrameGenWait() {
     const auto& r = pace.At(local_frame);
     return r.generated && r.id == local_frame ? r.f.applied_ms : 0;
 }
+namespace {
+// Our own card-done clock where no proxy copy exists. One fence per device, signalled once per real
+// frame on the game's own queue (DX12) or immediate context (DX11) right before its Present, so it
+// completes when the card has finished the game's frame. Works on any vendor's card.
+struct OwnFence12 {
+    std::mutex lock;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+} own12;
+struct OwnFence11 {
+    std::mutex lock;
+    Microsoft::WRL::ComPtr<ID3D11Device5> device;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+    uint64_t value = 0;
+} own11;
+thread_local uint64_t t_stamped_frame = 0;
+bool CanStamp11(IUnknown* device) {
+    Microsoft::WRL::ComPtr<ID3D11Device5> d5;
+    return device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&d5))) && d5;
+}
+void StampQueue12(ID3D12CommandQueue* queue) {
+    if (!queue || !local_frame || t_present_depth != 1 || t_stamped_frame == local_frame) return;
+    t_stamped_frame = local_frame;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    uint64_t value = 0;
+    {
+        std::lock_guard lock(own12.lock);
+        if (own12.device != device) {
+            own12.fence.Reset(); own12.value = 0; own12.device = device;
+            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&own12.fence)))) own12.fence.Reset();
+        }
+        if (!own12.fence || FAILED(queue->Signal(own12.fence.Get(), own12.value + 1))) return;
+        fence = own12.fence; value = ++own12.value;
+    }
+    WatchCard(fence.Get(), nullptr, value, local_frame, timing_generation.load(), false);
+}
+void StampContext11(ID3D11DeviceContext* context) {
+    if (!context || !local_frame || t_present_depth != 1 || t_stamped_frame == local_frame) return;
+    t_stamped_frame = local_frame;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> c4;
+    Microsoft::WRL::ComPtr<ID3D11Device> base;
+    Microsoft::WRL::ComPtr<ID3D11Device5> device;
+    if (FAILED(context->QueryInterface(IID_PPV_ARGS(&c4))) || !c4) return;
+    context->GetDevice(&base);
+    if (!base || FAILED(base.As(&device)) || !device) return;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+    uint64_t value = 0;
+    {
+        std::lock_guard lock(own11.lock);
+        if (own11.device != device) {
+            own11.fence.Reset(); own11.value = 0; own11.device = device;
+            if (FAILED(device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&own11.fence)))) own11.fence.Reset();
+        }
+        if (!own11.fence || FAILED(c4->Signal(own11.fence.Get(), own11.value + 1))) return;
+        fence = own11.fence; value = ++own11.value;
+    }
+    WatchCard(nullptr, fence.Get(), value, local_frame, timing_generation.load(), false);
+}
+} // namespace
+float PacerDelayMs() {
+    if (!UsesFramePacer()) return 0;
+    std::lock_guard lock(pace.lock);
+    return pace.enabled ? pace.delay_ms : 0.f;
+}
 void PacerCopy(ID3D12Fence* fence, uint64_t value) {
-    if (local_frame && t_present_depth == 1) WatchCard(fence, value, local_frame, timing_generation.load(), false);
+    if (local_frame && t_present_depth == 1) WatchCard(fence, nullptr, value, local_frame, timing_generation.load(), false);
 }
 void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsigned count,
                      uint64_t admission, unsigned width, unsigned height, bool cut) {
@@ -327,7 +414,7 @@ void PacerGeneration(Submission shot, ID3D12Fence* fence, uint64_t value, unsign
         r.height = height;
         r.f.expected = count;
     }
-    WatchCard(fence, value, shot.frame, shot.generation, true);
+    WatchCard(fence, nullptr, value, shot.frame, shot.generation, true);
 }
 void PacerEnqueued(Submission shot, unsigned backlog, float blocked) {
     if (!local_frame || shot.frame != local_frame) return;
@@ -375,10 +462,12 @@ void PacerPresented(Submission shot, unsigned accepted, bool real, bool missed, 
 }
 int PacerStatusLine(char* line, size_t size) {
     if (!UsesFramePacer()) return 0;
+    const char* card_kind = card_kind_now.load();
     std::lock_guard lock(pace.lock);
     const auto& f = pace.latest;
-    return snprintf(line, size, "frame_pacer dx11=1 on=%d driver_released=%d referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
-        SelectedMode() > 0, int(driver_released.load()), int(pace.enabled && settings::Get().fg_enabled.load()),
+    return snprintf(line, size, "frame_pacer api=%s nvidia_driver=%d on=%d driver_released=%d card_stamps=%llu delay_ms=%.3f referee_fg=%d reason=%s x=%u accepted_groups=%llu missed=%llu decisions=%llu cuts=%llu releases=%llu skipped=%llu waits=%llu requested_ms=%.3f applied_ms=%.3f slot_ms=%.3f slot_error_ms=%.3f game_ms=%.3f producer_ms=%.3f output_ms=%.3f queue_ms=%.3f blocked_ms=%.3f gen_ms=%.3f lead_ms=%.3f backlog=%u lost=%llu\r\n",
+        card_kind, int(DriverReady()), SelectedMode() > 0, int(driver_released.load()),
+        static_cast<unsigned long long>(pace.stamps), pace.delay_ms, int(pace.enabled && settings::Get().fg_enabled.load()),
         !pace.enabled ? "paused" : settings::Get().fg_enabled.load() ? pace.fg.why : pace.ordinary.why,
         f.expected + 1, pace.accepted, pace.missed, pace.decisions, pace.fg.cuts, pace.fg.releases, pace.fg.skipped, pace.waits,
         pace.requested, pace.applied, f.slot_ms, f.slot_error_ms, f.game_ms, f.producer_ms, f.output_ms,
