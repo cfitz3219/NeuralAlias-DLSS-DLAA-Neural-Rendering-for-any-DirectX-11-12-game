@@ -126,7 +126,8 @@ include(cmake/rmlui.cmake)
 add_library(host_glass STATIC
   src/host_dx12/overlay/glass/glass_view.cpp
   src/host_dx12/overlay/glass/glass_renderer.cpp
-  src/host_dx12/overlay/glass/glass_menu.cpp)
+  src/host_dx12/overlay/glass/glass_menu.cpp
+  src/core/gamepad/pad_reader_win.cpp) # every controller, for the menu (DX11 and DX12; Vulkan builds its own copy)
 get_target_property(NA_RMLUI_INCLUDES rmlui_core INTERFACE_INCLUDE_DIRECTORIES)
 target_include_directories(host_glass SYSTEM PRIVATE ${NA_RMLUI_INCLUDES}) # their headers are not held to our /W4 /WX
 target_link_libraries(host_glass PUBLIC abundance_options PRIVATE RmlUi::Core d3d12 dxgi d3dcompiler)

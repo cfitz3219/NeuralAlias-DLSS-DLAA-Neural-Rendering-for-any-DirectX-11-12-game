@@ -10,6 +10,7 @@
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+#include "glass_pad.hpp"
 
 #include <windows.h>
 
@@ -71,7 +72,7 @@ struct Menu {
     Rml::Context* context = nullptr;
     bool rml_started = false;
     bool buttons[3] = {};
-    uint32_t pad = 0, keys_down = 0; // keys_down: PadBit values whose key-down RmlUi was given
+    PadDriver pad_driver; // controller and Escape (glass_pad.hpp)
     int mouse_x = -1, mouse_y = -1;
     float layout_w = 0, layout_h = 0, scale = 0;
     Actions actions{};
@@ -84,12 +85,6 @@ Menu* g_menu = nullptr;
 void Fail(char* error, size_t n, const std::string& text)
 {
     if (error && n) std::snprintf(error, n, "%s", text.c_str());
-}
-
-void Key(Menu& m, Rml::Input::KeyIdentifier key, bool down)
-{
-    if (down) m.context->ProcessKeyDown(key, 0);
-    else m.context->ProcessKeyUp(key, 0);
 }
 
 void Track(float value, float& last, float& average, float& peak)
@@ -212,7 +207,7 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
         // Whatever was held when the menu opened belongs to the game, not to the menu.
         for (int b = 0; b < 3; ++b)
             if (m.buttons[b]) { m.context->ProcessMouseButtonUp(b, 0); m.buttons[b] = false; }
-        m.pad = input.pad;
+        m.pad_driver.Opened(input.pad);
         m.view.Opened();
         m.renderer.Opened();
         m.stats.update_ms_max = m.stats.record_ms_max = 0;
@@ -233,32 +228,8 @@ void Update(const MenuInput& input, const Snapshot& snapshot, const Actions& act
     }
     if (input.wheel != 0) m.context->ProcessMouseWheel(-input.wheel, 0);
 
-    // Controller: the D-pad moves between controls, A presses, B goes back, the shoulder buttons step
-    // to the previous / next control. On the sharpness slider left and right change the value, so
-    // there up and down step to the neighbouring controls. The first press only shows the focus.
-    const uint32_t pressed = input.pad & ~m.pad, released = m.pad & ~input.pad;
-    m.pad = input.pad;
-    const auto step = [&m](bool forward) {
-        m.context->ProcessKeyDown(Rml::Input::KI_TAB, forward ? 0 : Rml::Input::KM_SHIFT);
-        m.context->ProcessKeyUp(Rml::Input::KI_TAB, forward ? 0 : Rml::Input::KM_SHIFT);
-    };
-    const struct { uint32_t bit; Rml::Input::KeyIdentifier key; } keys[] = {
-        {kPadUp, Rml::Input::KI_UP}, {kPadDown, Rml::Input::KI_DOWN}, {kPadLeft, Rml::Input::KI_LEFT},
-        {kPadRight, Rml::Input::KI_RIGHT}, {kPadAccept, Rml::Input::KI_RETURN}};
-    for (const auto& k : keys) {
-        if (pressed & k.bit) {
-            if (!m.view.ControlFocused()) step(true);
-            else if (m.view.SliderFocused() && (k.bit == kPadUp || k.bit == kPadDown)) step(k.bit == kPadDown);
-            else { Key(m, k.key, true); m.keys_down |= k.bit; }
-        }
-        if ((released & k.bit) && (m.keys_down & k.bit)) { Key(m, k.key, false); m.keys_down &= ~k.bit; }
-    }
-    if (pressed & kPadPrevious) step(false);
-    if (pressed & kPadNext) step(true);
-    if (input.escape || (pressed & kPadBack)) {
-        if (m.view.MoreOpen()) m.view.SetMoreOpen(false);
-        else if (m.actions.close) m.actions.close();
-    }
+    // Controller and Escape: one set of rules for every API (glass_pad.hpp).
+    if (m.pad_driver.Apply(m.context, m.view, input.pad, input.escape, m.system.GetElapsedTime()) && m.actions.close) m.actions.close();
 
     m.view.SetFrosted(input.frost);
     m.view.SetPointer(input.draw_pointer && input.have_mouse, input.mouse_x, input.mouse_y);

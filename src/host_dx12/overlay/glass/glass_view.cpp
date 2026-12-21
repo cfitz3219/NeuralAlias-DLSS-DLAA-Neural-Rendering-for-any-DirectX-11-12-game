@@ -101,11 +101,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
     c.Bind("levels", &levels_);
     c.Bind("level", &level_);
     c.Bind("native_dlss", &native_dlss_);
-    c.Bind("color_contrast_offered", &color_contrast_offered_);
-    c.Bind("color_contrast", &color_contrast_);
-    c.BindEventCallback("toggle_color_contrast", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
-        if (color_contrast_offered_ && actions_.set_color_contrast) actions_.set_color_contrast(!color_contrast_);
-    });
     c.Bind("sharpness_offered", &sharpness_offered_);
     c.Bind("dlss_model_offered", &dlss_model_offered_);
     c.Bind("fg_model_offered", &fg_model_offered_);
@@ -261,8 +256,13 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
                 if (r.id == id && r.available && actions_.debug) { actions_.debug(id); return; }
     });
     c.BindEventCallback("toggle_debug", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
+        // Opened or closed from the controller or the keyboard: the focus follows to the other card,
+        // so the next press moves inside what is on screen. A mouse click leaves the focus alone.
+        Rml::Element* focus = document_ ? document_->GetFocusLeafNode() : nullptr;
+        const bool keys = focus && focus != document_ && focus->IsPseudoClassSet("focus-visible");
         if (Assign(debug_open_, !debug_open_) && model_) model_.DirtyVariable("debug_open");
         SetLodOpen(false);
+        if (keys) FocusOn(debug_open_ ? "debug-back" : "debug-open");
     });
     c.BindEventCallback("toggle_more", [this](Rml::DataModelHandle, Rml::Event&, const Rml::VariantList&) {
         SetMoreOpen(!more_open_);
@@ -334,6 +334,7 @@ void View::Opened()
     document_->SetClass("snap", true);
     if (Rml::Element* bar = document_->GetElementById("bar")) bar->SetClass("open", false);
     SetMoreOpen(false);
+    SetAdjusting(false);
     open_stage_ = 1;
 }
 
@@ -419,8 +420,6 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     if (Assign(level_, s.level)) dirty("level");
     if (Assign(native_dlss_, s.native_dlss)) dirty("native_dlss");
-    if (Assign(color_contrast_offered_, s.sharpness_offered && actions_.set_color_contrast)) dirty("color_contrast_offered");
-    if (Assign(color_contrast_, s.color_contrast)) dirty("color_contrast");
     if (Assign(sharpness_offered_, s.sharpness_offered)) dirty("sharpness_offered");
     if (Assign(dlss_model_offered_, s.dlss_model_offered)) dirty("dlss_model_offered");
     if (Assign(fg_model_offered_, s.fg_model_offered)) dirty("fg_model_offered");
@@ -466,7 +465,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     // While the slider is held the menu owns the number; otherwise the program does.
     Rml::Element* sharp = document_->GetElementById("sharp");
-    const bool held = sharp && sharp->IsPseudoClassSet("active");
+    const bool held = Holding(sharp);
     if (!held) {
         if (sharpness_dirty_) {
             sharpness_dirty_ = false;
@@ -485,7 +484,7 @@ void View::Update(const Snapshot& s, const Actions& actions)
     }
     const auto follow = [&](const char* id, const char* name, int& mine, int theirs, bool& changed) {
         Rml::Element* e = document_->GetElementById(id);
-        if (e && e->IsPseudoClassSet("active")) return;
+        if (Holding(e)) return;
         if (changed) {
             changed = false;
             if (actions_.commit) actions_.commit();
@@ -631,9 +630,53 @@ void View::SetFrosted(bool frosted)
 bool View::SliderFocused() const
 {
     if (!document_) return false;
-    Rml::Element* slider = document_->GetElementById("sharp");
-    for (Rml::Element* e = document_->GetFocusLeafNode(); e && slider; e = e->GetParentNode())
+    for (Rml::Element* e = document_->GetFocusLeafNode(); e && e != document_; e = e->GetParentNode())
+        if (e->GetTagName() == "input" && e->GetAttribute<Rml::String>("type", "") == "range") return true;
+    return false;
+}
+
+bool View::Holding(Rml::Element* slider) const
+{
+    if (!slider) return false;
+    if (slider->IsPseudoClassSet("active")) return true;
+    if (!adjusting_ || !document_) return false;
+    for (Rml::Element* e = document_->GetFocusLeafNode(); e && e != document_; e = e->GetParentNode())
         if (e == slider) return true;
+    return false;
+}
+
+void View::SetAdjusting(bool adjusting)
+{
+    if (adjusting_ == adjusting) return;
+    adjusting_ = adjusting;
+    if (document_) document_->SetClass("adjusting", adjusting);
+}
+
+void View::FocusOn(const char* id)
+{
+    if (!document_) return;
+    if (Rml::Element* e = document_->GetElementById(id)) e->Focus(true);
+}
+
+bool View::Back()
+{
+    if (!document_) return false;
+    SetAdjusting(false);
+    if (lod_open_) {
+        SetLodOpen(false);
+        FocusOn("lod-number");
+        return true;
+    }
+    if (debug_open_) {
+        if (Assign(debug_open_, false) && model_) model_.DirtyVariable("debug_open");
+        FocusOn("debug-open");
+        return true;
+    }
+    if (more_open_) {
+        SetMoreOpen(false);
+        FocusOn("more-settings");
+        return true;
+    }
     return false;
 }
 

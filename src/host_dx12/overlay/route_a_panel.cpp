@@ -1124,11 +1124,6 @@ void DrawLiveDlaa()
             DrawSharpnessTrack(sharp, preview.opacity < .95f);
         ImGui::PopStyleVar(2);
         EndRow();
-        bool grade = ss.j2_color_contrast.load() != 0;
-        if (ImGui::Checkbox("Color and contrast##j2", &grade)) {
-            ss.j2_color_contrast.store(grade ? 1u : 0u);
-            na::settings::Save();
-        }
     }
     if (na::j2::RenderSmall() && na::j2::native_hud::Automatic()) {
         const auto method=na::j2::native_hud::AutomaticMethod();

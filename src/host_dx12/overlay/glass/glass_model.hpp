@@ -16,6 +16,11 @@ inline float FitScale(float scale, float screen_width)
     return room < need && need > 0 ? scale * room / need : scale;
 }
 
+// The controller as the menu sees it, from any pad (src/core/gamepad): the D-pad or left stick, the
+// confirm and back buttons (A and B on an Xbox pad, Cross and Circle on a PlayStation pad, A and B by
+// their printed letters on a Nintendo pad), and the shoulder buttons (previous / next control).
+enum PadBit : unsigned { kPadUp = 1, kPadDown = 2, kPadLeft = 4, kPadRight = 8, kPadAccept = 16, kPadBack = 32, kPadPrevious = 64, kPadNext = 128 };
+
 enum class PictureStatus { Quiet, Preparing, Upscaled, UpscaledShaders, FailedToStart };
 
 inline const char* StatusLabel(PictureStatus status)
@@ -60,7 +65,6 @@ struct Snapshot {
     bool dlss_model_offered = true;
     bool fg_model_offered = true;
     std::string nr_note;
-    bool color_contrast = true;
     int sharpness = 49;         // 0..100
     bool fg_offered = false;    // the Frame Generation control exists on this route
     bool fg_can = false;        // it can be switched on now
@@ -107,7 +111,6 @@ struct Actions {
     void (*loupe)(int action) = nullptr; // 0 Loupe on/off, 1 snapshot, 2 take a new pair, 3 Split screen on/off
     void (*set_enabled)(bool on) = nullptr;
     void (*set_level)(int index) = nullptr;
-    void (*set_color_contrast)(bool on) = nullptr;
     void (*set_sharpness)(int percent) = nullptr; // called while dragging
     void (*commit)() = nullptr;                   // the drag ended: save
     void (*set_frame_generation)(int generated) = nullptr; // 0 Off, 1 x2, 2 x3

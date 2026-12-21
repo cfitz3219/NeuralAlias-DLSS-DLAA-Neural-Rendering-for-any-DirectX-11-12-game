@@ -244,7 +244,7 @@
     $("steps").innerHTML=list.map(function(x,i){var st=bad===i?"bad":i<at?"done":i===at?"now":"";return'<li class="'+st+'"><i>'+(st==="bad"?XS:CHK)+'</i>'+esc(x)+'</li>'}).join("");
   }
   function coverProgress(p){mini.style.setProperty("--install-fill",p+"%")}
-  function extrasOff(){$("inote").hidden=true;$("retry").hidden=true;$("report").hidden=true}
+  function extrasOff(){$("inote").hidden=true;$("retry").hidden=true;$("report").hidden=true;$("inst-open").hidden=true}
   function begin(g,kind,chosen){
     var box=$("view-inst").querySelector(".inst");box.classList.remove("out","failed","complete");if(kind==="uninstall")box.classList.add("out");extrasOff();
     mini.innerHTML='<div class="grey">'+art(g)+'</div><div class="fillimg">'+art(g)+'</div><div class="fline"></div>';
@@ -283,7 +283,7 @@
       box.classList.add("complete");steps(job.list,job.list.length);coverProgress(100);
       if(job.kind==="uninstall"&&job.then){var next=job.then,ng=G.filter(function(x){return x.id===g.id})[0]||g;install(ng,next);job.upd=next;$("inst-h").textContent="Updating NeuralAlias in "+g.n;return}
       if(job.kind==="uninstall"){$("inst-h").textContent=g.n+" is back to how it was";$("inst-note").textContent=m.note||"Your NeuralAlias settings for this game are kept."}
-      else{$("inst-h").textContent=g.n+" is ready";$("inst-note").textContent=m.note||("Build "+build.hash+" is installed. Start the game as usual and press Home in the game for the menu.")}
+      else{$("inst-h").textContent=g.n+" is ready";$("inst-open").hidden=false;$("inst-note").textContent=m.note||("Build "+build.hash+" is installed. Start the game as usual.")}
     }else{
       // Freeze the visible fill where the operation stopped.
       mini.style.setProperty("--install-fill",getComputedStyle(mini).getPropertyValue("--install-fill"));

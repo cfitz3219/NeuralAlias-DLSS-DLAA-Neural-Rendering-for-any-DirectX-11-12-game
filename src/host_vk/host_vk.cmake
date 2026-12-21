@@ -35,7 +35,7 @@ if(NOT TARGET rmlui_core)
 endif()
 set(NA_VK_MENU_PLATFORM_SRC src/host_vk/menu/vk_menu_input_none.cpp)
 if(WIN32)
-  set(NA_VK_MENU_PLATFORM_SRC src/host_vk/menu/vk_menu_input_win.cpp)
+  set(NA_VK_MENU_PLATFORM_SRC src/host_vk/menu/vk_menu_input_win.cpp src/core/gamepad/pad_reader_win.cpp)
 endif()
 add_library(host_vk_menu STATIC
   src/host_dx12/overlay/glass/glass_view.cpp

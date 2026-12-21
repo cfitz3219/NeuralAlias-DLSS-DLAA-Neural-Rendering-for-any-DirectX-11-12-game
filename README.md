@@ -6,7 +6,9 @@
 
 NeuralAlias brings **NVIDIA DLSS and DLAA**, **AMD FSR 3.1**, **DLSS 5 Neural Rendering** and **Frame Generation** to DirectX 11 and DirectX 12 PC games that shipped without them. Jagged edges smooth out, shimmering stops, fine detail comes back, motion gets smoother, and the whole picture comes alive. A sleek in-game menu lets you tune it all live while you play.
 
-No game patches, no settings files to edit, no restarts. Drop it in, press **Home**, and play.
+No game patches, no settings files to edit, no restarts. Drop it in, open the menu, and play.
+
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds).
 
 > **Not for games that already have DLSS.** NeuralAlias is built for games that shipped without it, and it will refuse to install on games that already have DLSS.
 >
@@ -48,6 +50,20 @@ DLAA confirmed in our own testing in:
 Sniper Elite 4 · Sniper Elite 5 · Sniper Elite: Resistance · Anno 1800 · Call of Duty: WWII · Crusader Kings III · Hearts of Iron IV · Total War: Three Kingdoms · Total War: Pharaoh Dynasties
 
 More are added every week. NeuralAlias works by recognising how a game draws its picture, not by carrying a fix for each title, so many more DX11 and DX12 games should work too.
+
+## Using the menu
+
+To open the menu, press **Home** on your keyboard (or hold **Select/View/Share** on your controller for 2 seconds). Do the same again to close it.
+
+The mouse and any controller both work, and you can switch between them at any time. Xbox, PlayStation, Nintendo and most other USB or Bluetooth controllers are read. Select is called View on Xbox pads, Share or Create on PlayStation pads, and - on Nintendo pads.
+
+| Controller | What it does |
+|---|---|
+| D-pad or left stick | Moves between settings. A border shows which one is selected. |
+| **A** (Cross on PlayStation) | Selects. |
+| **B** (Circle on PlayStation) | Goes back one step: from the Debug menu to the main menu, then out of More, then closes NeuralAlias's menu. |
+| Hold **A** and push left or right | Changes a slider, such as Sharpening (right to increase). Keep holding to keep going. |
+| Shoulder buttons | Previous / next setting. |
 
 ## Before you play
 
