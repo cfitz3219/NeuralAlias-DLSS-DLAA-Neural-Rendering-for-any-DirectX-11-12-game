@@ -29,6 +29,13 @@
 
 namespace na::native_present::small_window {
 
+// The verdict's rows in the Referee's memory. The number goes up when the way a game is told its size changes: a
+// verdict reached by an older way says nothing about the new one and is not read. v1 (no number, until 2026-12-20):
+// a resize message only, and games were let into exclusive fullscreen.
+inline constexpr const char* kFoldRow = "present.small_window.fold.v2";
+inline constexpr const char* kKeptRow = "present.small_window.kept.v2";
+inline constexpr const char* kOldFoldRow = "present.small_window.fold";
+
 // Every limit of the fallback in one place.
 struct Limits {
     // (c) direction: -1 = fails when the level is SLOWER than DLAA by the margin (Cort, 2026-12-20

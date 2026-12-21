@@ -4723,6 +4723,16 @@ bool small_game_buffer(IDXGISwapChain*, unsigned real_w, unsigned real_h, unsign
 }
 // The game's API is known for certain only once it presents (a game choosing DX11 or DX12 at start): the judge's
 // memory row follows it, and a DX11 game without NeuralAlias's own chain cannot have the small window.
+bool sw_remembered_fold(bool dx12)
+{
+    namespace sw = na::native_present::small_window;
+    using Hint = na::referee::Memory::Hint;
+    static std::atomic<bool> s_said{false};
+    if (na::referee::memory::ChoiceHint(dx12, sw::kFoldRow) == Hint::Preferred) return true;
+    if (na::referee::memory::ChoiceHint(dx12, sw::kOldFoldRow) == Hint::Preferred && !s_said.exchange(true))
+        status_note("small_window old_verdict_ignored (a Fold remembered by an older build; the smaller window is tried again)\r\n");
+    return false;
+}
 void sw_follow_api()
 {
     namespace sw = na::native_present::small_window;
@@ -4732,7 +4742,7 @@ void sw_follow_api()
     checked = true;
     if (dx12 != g_sw_dx12.load()) {
         g_sw_dx12 = dx12;
-        sw::Reset(na::referee::memory::ChoiceHint(dx12, "present.small_window.fold") == na::referee::Memory::Hint::Preferred);
+        sw::Reset(sw_remembered_fold(dx12));
     }
     if (!dx12 && !na::on12::NativeProxyOn()) {
         sw::Unavailable(GetTickCount64());
@@ -4754,7 +4764,7 @@ void sw_take_verdict()
                        s.level, s.dlaa_fps, s.level_fps);
     // The Referee's memory for this game install: a "fold" row starts the next launch on the Fold; deleting it
     // tries the small window again.
-    if (remember) na::referee::memory::NoteChoice(g_sw_dx12.load(), v == sw::Verdict::Fold ? "present.small_window.fold" : "present.small_window.kept", true);
+    if (remember) na::referee::memory::NoteChoice(g_sw_dx12.load(), v == sw::Verdict::Fold ? sw::kFoldRow : sw::kKeptRow, true);
 }
 // Every 250 ms, off the game's thread: stopped responding (the judge counts only around a told change and
 // only while the window is visible and in front), and the verdict's log line and memory row.
@@ -6371,7 +6381,7 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
 {
     namespace sw = na::native_present::small_window;
     g_sw_dx12 = dx12;
-    const bool remembered = na::referee::memory::ChoiceHint(dx12, "present.small_window.fold") == na::referee::Memory::Hint::Preferred;
+    const bool remembered = sw_remembered_fold(dx12);
     sw::Reset(remembered);
     // Asked for but unable to start: the menu sets the Fold directly, as without this route.
     if (unavailable) { sw::Unavailable(GetTickCount64()); on = false; }
