@@ -76,6 +76,9 @@ int PacerStatusLine(char* line, size_t size);
 bool StopPacer();
 // The driver's mode, Sleep and marker functions were all reached (an NVIDIA graphics card and driver).
 bool DriverReady();
+// The driver answers for the graphics card this game runs on. False when an NVIDIA driver is installed but
+// the game runs on another make of card: its calls all fail, and Low Latency Frame Pacing runs without it.
+bool DriverServes();
 // Present binds the device, applies the switch and polls the driver's reports. With an engine adapter,
 // Sleep belongs to the engine's simulation entry; without one, and without the game's own Reflex,
 // Sleep is timed at the game's Present (GamePresentEnd below).

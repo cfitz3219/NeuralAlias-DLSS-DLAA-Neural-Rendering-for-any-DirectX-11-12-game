@@ -360,7 +360,7 @@ static void FillReflex(Snapshot& s, const na::settings::Settings& st)
     const int mode = st.reflex_mode.load() > 0 ? 1 : 0;
     s.reflex = mode;
     if (l.timing == na::latency::Timing::None || l.timing == na::latency::Timing::Game) { s.reflex_note = l.timing_why; return; }
-    if (!na::latency::DriverReady()) { // any other card: our own clock, frame start to the card finishing it
+    if (!na::latency::DriverServes()) { // any other card: our own clock, frame start to the card finishing it
         const float ms = na::latency::PacerDelayMs();
         char own[96];
         if (!mode) s.reflex_note = "";
