@@ -301,7 +301,7 @@ try {
 build_commit=$commit
 executable=$Exe
 graphics_api=$(if ($Api -eq 'Dx12') { 'auto' })
-start_after_factory=0
+start_after_factory=1
 startup_log=$Evid\startup.log
 status_log=$Evid\status.log
 enabled=1

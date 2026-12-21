@@ -727,7 +727,7 @@ bool StartWorker()
 
 void NotifyProcessExit() { na::diag::crash_note::CleanExit(); na::background::RequestStop();na::observe::SetProcessExiting(); }
 
-bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag, bool has_factory_callback)
+bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag, Bootstrap bootstrap)
 {
     g_self = self;
     wchar_t dir[MAX_PATH] = {};
@@ -758,8 +758,12 @@ bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag
         if (tag_w[0]) WideCharToMultiByte(CP_ACP, 0, tag_w, -1, tag_a, 32, nullptr, nullptr);
         strncpy_s(g_status.tag, tag_a[0] ? tag_a : (default_tag ? default_tag : "HOST"), _TRUNCATE);
     }
-    g_start_after_factory = has_factory_callback &&
-        GetPrivateProfileIntW(L"host", L"start_after_factory", 0, g_ini) == 1;
+    // Creating a thread triggers the EXE's TLS callbacks before InitThread itself runs.
+    // At process startup those callbacks can use CRT locks that do not exist yet.
+    // Protect startup imports even with a legacy installer INI containing an explicit 0.
+    // Only a dynamically loaded proxy can opt into the older no-factory bootstrap.
+    g_start_after_factory = bootstrap == Bootstrap::StartupImport ||
+        (bootstrap == Bootstrap::DynamicLoad && GetPrivateProfileIntW(L"host", L"start_after_factory", 1, g_ini) != 0);
     return g_start_after_factory || StartWorker();
 }
 

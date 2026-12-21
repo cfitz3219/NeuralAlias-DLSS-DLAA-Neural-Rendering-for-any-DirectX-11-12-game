@@ -87,13 +87,14 @@ extern "C" int __cdecl AbundanceQueryProxyStatus(abundance::ProxyStatus* status)
 }
 // A54: the DXGI proxy is the host bootstrap for games without Streamline
 // (Anno 1800; A61: also DLSS games that load nvngx_dlss.dll directly, with
-// [route_a] enabled=1 and [host] tag=ROUTE A in the ini). DllMain only spawns
-// the init thread when NeuralAliasHost.ini beside the DLL enables the host;
-// otherwise this stays a pure forwarder.
+// [route_a] enabled=1 and [host] tag=ROUTE A in the ini). For an import loaded
+// at process startup, only arm the host here. The first successful factory call
+// starts the worker. With the host disabled this stays a pure forwarder.
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID reserved) {
     if(reason==DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
-        na::host::StartFromIni(instance,L"NeuralAliasHost.ini","ROUTE B",true);
+        na::host::StartFromIni(instance,L"NeuralAliasHost.ini","ROUTE B",
+            reserved ? na::host::Bootstrap::StartupImport : na::host::Bootstrap::DynamicLoad);
     }
     if(reason==DLL_PROCESS_DETACH && reserved) na::host::NotifyProcessExit(); // before the CRT's static teardown
     return TRUE;
