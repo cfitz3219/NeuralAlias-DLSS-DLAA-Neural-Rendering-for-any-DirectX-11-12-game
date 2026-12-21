@@ -4,8 +4,8 @@
 //
 // Activation is ini-gated exactly like the SL proxy: `<ini_name>` next to
 // the DLL with `[host] enabled=1`. Without it the proxy stays a pure
-// forwarder with zero hooks. The init thread can be spawned at DLL attachment
-// or when the application creates its first DXGI factory: pin the module, hooking core,
+// forwarder with zero hooks. A startup import always waits for a successful
+// DXGI factory before spawning the init thread: pin the module, hooking core,
 // settings, overlay scale/fonts, adapter prepare, overlay Start (which owns
 // the swap-chain/queue hooks and the discovery thread), adapter start.
 #pragma once
@@ -17,9 +17,10 @@
 namespace na::host {
 
 // Arms or starts host initialization according to the application's profile.
-// Only the proxy supplies a DXGI factory callback for deferred startup.
+// Direct callers run after application startup and have no proxy export to call.
+enum class Bootstrap { Direct, StartupImport, DynamicLoad };
 bool StartFromIni(HMODULE self, const wchar_t* ini_name, const char* default_tag,
-                  bool has_factory_callback = false);
+                  Bootstrap bootstrap = Bootstrap::Direct);
 bool FactoryStartupDeferred();
 void StartAfterFactory();
 // DLL_PROCESS_DETACH at process exit (lpReserved != nullptr), before the CRT destroys
