@@ -2863,7 +2863,11 @@ bool Record(Session& s, Handover& h)
         const uint32_t shown = physical ? frame.world_level
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Quality) ? 1u
             : rate == na::fold::ShadingRateFor(na::fold::Mode::Performance) ? 2u : 0u;
-        settings::Get().j2_level_shown.store(shown, std::memory_order_relaxed);
+        // The bias follows the level once it is on screen, as on DX12 (j2/live_dlaa.cpp). The menu's click comes
+        // before the level is shown, so the bias it sets is still the earlier level's: this is where it catches up.
+        settings::Settings& shown_settings = settings::Get();
+        if (shown_settings.j2_level_shown.exchange(shown, std::memory_order_relaxed) != shown && !j2::Paused())
+            observe::SetSamplerMipBiasLive(settings::LodBias(shown_settings));
     }
     s.jitter_history = jitter_history;
     if (jitter_switched) resets_jitter_switch.fetch_add(1, std::memory_order_relaxed);

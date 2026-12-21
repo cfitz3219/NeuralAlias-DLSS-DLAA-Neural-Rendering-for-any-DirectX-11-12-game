@@ -120,8 +120,8 @@ constexpr uint32_t kPresetAuto = 255;
 enum class PresetRoute : uint8_t { InFrame, SmallWindow, Fold };
 constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality, PresetRoute route = PresetRoute::InFrame)
 {
-    if (route == PresetRoute::Fold) return 11u; // K at every level, whatever is picked for the others (Cort, 2026-12-20)
-    if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default.
+    if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default: obeyed on every route.
+    if (route == PresetRoute::Fold) return 11u; // Automatic on the Fold: K at every level (Cort, 2026-12-20)
     if (route == PresetRoute::SmallWindow) return 13u; // M: K made small letters ripple at Quality (Cort, 2026-12-20)
     return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
            quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
@@ -140,6 +140,8 @@ static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxQuality, PresetRoute::Sma
 static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::SmallWindow) == 13u);
 static_assert(PresetFor(11u, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 11u);
 static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 11u);
+static_assert(PresetFor(12u, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 12u);
 static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                     ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user);
