@@ -169,6 +169,13 @@ bool GameCaller(const void* caller) {
     for (unsigned i=0;i<n;++i) if(p>=g_game_modules[i].begin && p<g_game_modules[i].end) return true;
     return false;
 }
+bool GameOrD3D11Caller(const void* caller) {
+    if (GameCaller(caller)) return true;
+    if (t_native || !caller) return false;
+    HMODULE owner = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(caller), &owner) && owner && owner == GetModuleHandleW(L"d3d11.dll");
+}
 uintptr_t GameModuleBase(const void* caller) {
     const auto p = reinterpret_cast<uintptr_t>(caller);
     const unsigned n = g_game_module_count.load(std::memory_order_acquire);
@@ -311,8 +318,22 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode) {
     ++g_s_resize_target;
     return true;
 }
-uint64_t RequestRenderSize(Size render, bool force) {
-    if (!valid(render) || !ResizeMessage()) return 0;
+UINT DisplayChangeMessage() {
+    static const UINT id = RegisterWindowMessageW(L"NeuralAlias.RenderSmall.DisplayChange.v1");
+    return id;
+}
+bool FollowWithResize(uint64_t token) {
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_state.enabled || !token || g_state.request != token) return false;
+        hwnd = g_state.hwnd;
+    }
+    return PostMessageW(hwnd, ResizeMessage(), static_cast<WPARAM>(token), 0) != FALSE;
+}
+uint64_t RequestRenderSize(Size render, bool force, bool display_change_first) {
+    const UINT message = display_change_first ? DisplayChangeMessage() : ResizeMessage();
+    if (!valid(render) || !message) return 0;
     HWND hwnd = nullptr; uint64_t token = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -323,7 +344,7 @@ uint64_t RequestRenderSize(Size render, bool force) {
         g_request_output = g_state.output;
     }
     ++g_requests;
-    if (PostMessageW(hwnd, ResizeMessage(), static_cast<WPARAM>(token), 0)) return token;
+    if (PostMessageW(hwnd, message, static_cast<WPARAM>(token), 0)) return token;
     CompleteResize(token, false, {}); return 0;
 }
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
@@ -343,12 +364,24 @@ uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, WINDOWPOS& scratch) {
     auto s = GetSizeState();
     if (!for_window(s, hwnd)) return MessageAction::Forward;
-    if (msg == ResizeMessage()) {
+    if (msg == ResizeMessage() || msg == DisplayChangeMessage()) {
         if (!s.request || static_cast<uint64_t>(wp) != s.request) return MessageAction::Consume;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_state.request != s.request || g_state.hwnd != hwnd) return MessageAction::Consume;
             g_state.request_delivered = true; s.request_delivered = true;
+        }
+        if (msg == DisplayChangeMessage()) {
+            // From here every screen answer carries the new size. The message itself carries the primary display's,
+            // scaled like every other one (left real when the game is told the real screen, or sits on another display).
+            const NativeScope native;
+            msg = WM_DISPLAYCHANGE; wp = 32;
+            lp = MAKELPARAM(static_cast<WORD>(GetSystemMetrics(SM_CXSCREEN)), static_cast<WORD>(GetSystemMetrics(SM_CYSCREEN)));
+            ScreenMap m;
+            if (GetScreenMap(&m) && m.primary)
+                lp = MAKELPARAM(static_cast<WORD>(scaled(LOWORD(lp), m.sx)), static_cast<WORD>(scaled(HIWORD(lp), m.sy)));
+            ++g_s_display_change;
+            return MessageAction::Changed;
         }
         // This changes the logical render canvas, not the OS window state.
         // SIZE_MAXIMIZED asks some engines to restore their monitor dimensions

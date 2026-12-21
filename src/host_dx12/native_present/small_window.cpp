@@ -25,6 +25,7 @@ double g_display_hz = 0.0;
 // Told size and what followed.
 bool g_waiting_buffers = false, g_waiting_scene = false;
 uint32_t g_real_w = 0, g_real_h = 0, g_buf_w = 0, g_buf_h = 0;
+uint64_t g_follow_from = 0;          // every message about the told size is out: the time to follow counts from here (0 = not yet)
 uint64_t g_restore_at = 0;          // failure: the full-size restore started
 bool g_change = false, g_change_remember = false;
 uint64_t g_last_small_frame = 0;
@@ -145,7 +146,7 @@ void Reset(bool remembered_fold)
     g_slower_since = 0; g_dlaa.clear(); g_fg = false; g_display_hz = 0;
     g_waiting_buffers = g_waiting_scene = false;
     g_real_w = g_real_h = g_buf_w = g_buf_h = 0;
-    g_restore_at = 0; g_change = false; g_change_remember = false; g_last_small_frame = 0;
+    g_follow_from = 0; g_restore_at = 0; g_change = false; g_change_remember = false; g_last_small_frame = 0;
     if (remembered_fold) { g_s.verdict = Verdict::Fold; g_s.why = Why::Remembered; g_change = true; }
 }
 
@@ -174,7 +175,7 @@ Plan Frame(uint64_t now, uint32_t level, bool scene, bool menu_open, bool fg_on,
     restore_check_locked(now);
     // (a)/(b) timers for the size told after this level change.
     if (small_in_use_locked() && g_s.told_at) {
-        if (g_waiting_buffers && now > g_s.told_at && now - g_s.told_at > L::kFollowMs) fail_locked(Why::NotFollowed, now);
+        if (g_waiting_buffers && g_follow_from && now > g_follow_from && now - g_follow_from > L::kFollowMs) fail_locked(Why::NotFollowed, now);
         else if (g_waiting_scene && g_s.followed_at && now > g_s.followed_at && now - g_s.followed_at > L::kStaysFullMs)
             fail_locked(Why::StaysFull, now);
     }
@@ -215,10 +216,17 @@ void Scene(uint32_t w, uint32_t h)
     if (near_px(w, g_s.told_w) && near_px(h, g_s.told_h)) g_waiting_scene = false;
 }
 
-void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen)
+void AllSent(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (!g_follow_from) g_follow_from = now ? now : 1;
+}
+
+void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messages)
 {
     std::lock_guard<std::mutex> lock(g_m);
     g_s.told_w = w; g_s.told_h = h; g_s.told_at = now ? now : 1; g_s.followed_at = 0;
+    g_follow_from = more_messages ? 0 : g_s.told_at;
     const bool smaller = g_real_w && !(near_px(w, g_real_w) && near_px(h, g_real_h));
     const bool there = near_px(g_buf_w, w) && near_px(g_buf_h, h);
     g_waiting_buffers = smaller && !there;

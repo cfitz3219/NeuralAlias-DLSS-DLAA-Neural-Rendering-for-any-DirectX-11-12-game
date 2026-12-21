@@ -431,7 +431,7 @@ HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(IDXGIFactory* f, IUnknown* dev, 
     DXGI_SWAP_CHAIN_DESC copy{};
     bool use_copy = false;
     if (d && na::j2::RenderSmall()) { copy = *d; use_copy = true; small_native_dims(copy.OutputWindow, copy.BufferDesc.Width, copy.BufferDesc.Height); }
-    const bool cover = d && d->OutputWindow && !d->Windowed && use_borderless() && na::native_present::GameCaller(_ReturnAddress());
+    const bool cover = d && d->OutputWindow && !d->Windowed && use_borderless() && na::native_present::GameOrD3D11Caller(_ReturnAddress());
     if (cover) {
         if (!use_copy) { copy = *d; use_copy = true; }
         copy.Windowed = TRUE;
@@ -4682,6 +4682,19 @@ int g_small_refused_mode = -1;    // a mode the game did not follow (for g_small
 na::native_present::Size g_small_refused_output{};
 uint64_t g_small_display_generation = 0;
 bool g_small_revalidate_display = false;
+// The resize message still to be sent for the current ask (0 = none): the game is told of a display change first, which is
+// what games over the whole monitor follow; the resize message goes out only when that was not followed.
+std::atomic<uint64_t> g_small_second_token{0}, g_small_second_at{0};
+void small_send_second(uint64_t now)
+{
+    namespace np = na::native_present;
+    uint64_t token = g_small_second_token.load();
+    if (!token || now < g_small_second_at.load() || !g_small_second_token.compare_exchange_strong(token, 0)) return;
+    if (np::ctl::Get().phase != np::ctl::Phase::Asked && np::ctl::Get().phase != np::ctl::Phase::Restoring) return; // already followed
+    if (!np::FollowWithResize(token)) return;
+    np::small_window::AllSent(now);
+    status_note("small_window told by=resize_message (the display change was not followed)\r\n");
+}
 void small_note_line(const char* what, const na::native_present::ctl::Status& c)
 {
     char row[256];
@@ -4757,6 +4770,7 @@ DWORD WINAPI sw_watch(void*)
             visible = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd);
             focused = GetForegroundWindow() == s.hwnd;
         }
+        small_send_second(GetTickCount64()); // also for a game that stops presenting until its window is resized
         na::native_present::small_window::Poll(GetTickCount64(), visible, focused);
         sw_take_verdict();
     }
@@ -4802,7 +4816,15 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
     }
     if (!ctl::Same(c.buffers, g_sw_buffers)) {
         g_sw_buffers = c.buffers;
+        const uint64_t was = sw::Get().followed_at;
         sw::Buffers(now, c.buffers.w, c.buffers.h, c.output.w, c.output.h);
+        const sw::Status f = sw::Get();
+        if (f.followed_at && f.followed_at != was) {
+            char row[200];
+            snprintf(row, sizeof row, "small_window followed=1 size=%ux%u screen=%ux%u by=%s after_ms=%llu\r\n", c.buffers.w, c.buffers.h, c.output.w, c.output.h,
+                     g_small_second_token.load() ? "display_change" : "resize_message", static_cast<unsigned long long>(f.followed_at - f.told_at));
+            status_note(row);
+        }
     }
     const uint32_t fold = p.fold ? (level == 2 ? 2u : 1u) : 0u;
     if (fold != g_sw_fold) {
@@ -4867,14 +4889,17 @@ void small_follow_mode()
         case ctl::ActionKind::Ask:
         case ctl::ActionKind::Restore: {
             if (g_small_token) np::CompleteResize(g_small_token, false, {}); // supersede the old ask's advertisement
-            g_small_token = np::RequestRenderSize({a.size.w, a.size.h}, true);
+            g_small_second_token.store(0);
+            g_small_token = np::RequestRenderSize({a.size.w, a.size.h}, true, true);
             ctl::Asked(g_small_token, now);
             if (!g_small_token) { // refused by the size layer: say so once, try again in a second
                 g_small_ask_after = now + 1000;
                 small_note_line("ask_refused", ctl::Get());
                 break;
             }
-            if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true);
+            if (g_sw_route.load(std::memory_order_relaxed)) na::native_present::small_window::Told(now, a.size.w, a.size.h, true, true);
+            g_small_second_at.store(now + na::native_present::small_window::Limits::kSecondMessageMs);
+            g_small_second_token.store(g_small_token);
             if (a.kind == ctl::ActionKind::Restore) { g_small_refused_mode = g_small_mode_now; g_small_refused_output = st.output; }
             small_note_line(a.kind == ctl::ActionKind::Ask ? "ask" : "restore", ctl::Get());
             break;
@@ -4905,6 +4930,7 @@ void small_follow_mode()
     };
     const int mode = route_mode >= 0 ? route_mode : (std::min)(static_cast<int>(na::settings::Get().j2_scale_mode.load()), 3); // no Ultra Performance here
     carry_out(ctl::Tick(now));
+    small_send_second(now);
     if (!g_small_scene_seen) return;
     {
         // Another request (a real window resize) is pending: never ask over it. One that never

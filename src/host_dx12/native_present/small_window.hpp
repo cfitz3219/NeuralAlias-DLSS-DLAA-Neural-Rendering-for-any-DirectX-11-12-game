@@ -41,7 +41,8 @@ struct Limits {
     static constexpr uint64_t kBucketMs = 1000;        // frame rate measured per second of play
     static constexpr uint64_t kNoPresentMs = 3000;     // (a) no Present while visible and focused,
     static constexpr uint64_t kResponseWindowMs = 10000; //   counted within this long after a told size change
-    static constexpr uint64_t kFollowMs = 2000;        // (a) told size not followed by the swap chain
+    static constexpr uint64_t kFollowMs = 2000;        // (a) told size not followed by the swap chain, once every message is sent
+    static constexpr uint64_t kSecondMessageMs = 500;  // the display change first; the resize message this much later if not followed
     static constexpr uint64_t kStaysFullMs = 2000;     // (b) swap chain followed, scene still full
     static constexpr uint64_t kRestoreMs = 4000;       // restore to full size before the Fold, at most
     static constexpr double kCapShare = 0.98;          // "at the refresh cap": rate >= this share of the refresh
@@ -96,7 +97,10 @@ void Buffers(uint64_t now_ms, uint32_t w, uint32_t h, uint32_t real_w, uint32_t 
 void Scene(uint32_t w, uint32_t h);
 // The caller told the game this size (after a level change), at now_ms. scene_seen: the route reports
 // the scene's size through Scene() (only then can (b) judge it).
-void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true);
+// more_messages: another message about this size is still to be sent; the time to follow counts from AllSent.
+void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool more_messages = false);
+// The last message about the told size has been sent.
+void AllSent(uint64_t now_ms);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

@@ -42,6 +42,8 @@ bool GameCaller(const void* return_address);
 // in a DLL, register an observed engine code address on the boot/watch worker.
 // Unknown injected overlays and system DLLs keep physical geometry/input.
 bool RegisterGameModule(const void* engine_code_address);
+// The game itself, or the Direct3D 11 runtime making a swap chain on its behalf (D3D11CreateDeviceAndSwapChain).
+bool GameOrD3D11Caller(const void* caller);
 
 // Install on the boot/watch worker only (not Present, WndProc or DllMain).
 // Uses the existing transactional hook owner. Hooks persist until the host's
@@ -72,7 +74,11 @@ bool RewriteResizeTarget(HWND hwnd, DXGI_MODE_DESC* mode);
 // physical SetWindowPos occurs under a helper lock (or at all here).
 // force: ask even when `render` equals the committed size (the render-small controller's
 // restore/supersede: the game may already hold buffers of the abandoned request's size).
-uint64_t RequestRenderSize(Size render, bool force = false);
+// display_change_first: the window is told its display changed (WM_DISPLAYCHANGE, the new size already in every screen
+// answer) before any resize message; FollowWithResize then sends the resize message of the same request.
+uint64_t RequestRenderSize(Size render, bool force = false, bool display_change_first = false);
+// The resize message of a request made with display_change_first. False when that request is over (already followed).
+bool FollowWithResize(uint64_t token);
 // The size the game is currently told (requested while a delivered request is pending).
 Size AdvertisedSize();
 // Already on the window thread for a REAL WM_SIZE: caller computes render
@@ -81,6 +87,7 @@ Size AdvertisedSize();
 // Call before PrepareSizeMessage, never for our registered synthetic message.
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render);
 UINT ResizeMessage();
+UINT DisplayChangeMessage(); // ours, turned into WM_DISPLAYCHANGE for the game by PrepareSizeMessage
 enum class MessageAction { Forward, Changed, Consume };
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp,
                                  LPARAM& lp, WINDOWPOS& scratch);

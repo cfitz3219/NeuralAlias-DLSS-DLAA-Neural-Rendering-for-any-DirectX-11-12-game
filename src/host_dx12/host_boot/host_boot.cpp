@@ -220,8 +220,10 @@ DWORD WINAPI InitThread(LPVOID)
         boot_log(na::native_present::gate::Start(gate_scale, gate_live, gate_path[0] ? gate_path : nullptr)
                      ? "fullscreen gate test: on (game told a smaller screen from now; exclusive fullscreen kept windowed)"
                      : "fullscreen gate test: FAILED to start");
-    } else if (!render_small_asked && !na::settings::SafeStart() &&
-               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", 0, g_ini) == 1) {
+    } else if ((!render_small_asked || small_window_asked) && !na::settings::SafeStart() &&
+               GetPrivateProfileIntW(L"present", L"fullscreen_borderless", small_window_asked ? 1 : 0, g_ini) == 1) {
+        // The smaller window needs it: in exclusive fullscreen the screen's mode is the game's, a game follows the size it
+        // is told only as a desktop window over the monitor (as in the level window test), so it is on unless set to 0.
         boot_log(na::native_present::gate::EnableBorderless()
                      ? "fullscreen: preserve desktop mode for fullscreen requests, no size or focus test"
                      : "fullscreen: game module unavailable, using native mode");
