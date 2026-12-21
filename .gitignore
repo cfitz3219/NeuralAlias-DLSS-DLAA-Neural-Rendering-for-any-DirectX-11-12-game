@@ -10,6 +10,7 @@
 
 # Machine-specific / private
 /local/
+mail.dat
 captures/
 *.raw
 *.log
