@@ -8,6 +8,7 @@
 #include "host_dx12/capture/scene_blend.hpp"
 #include "host_dx12/diag/dred.hpp"
 #include "host_dx12/native_present/size_spoof.hpp"
+#include "host_dx12/native_present/front.hpp"
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
 #include "host_dx12/native_present/small_window.hpp"
@@ -292,13 +293,13 @@ CreateForCompositionFn g_orig_create_for_composition = nullptr;
 // Render-small: the REAL chain is always created at
 // the window's physical size. A game that already learned the advertised render size and passes it
 // back gets the physical size instead (else the presenter would scale an already small chain again).
-// The presenter's rounding (presenter.cpp ensure_proxies_locked): round(real * scale), full size
-// when that would not be smaller.
+// Rounded to even sizes: many games round their picture to one, and a game told 2293 drew 2294 and was taken for one that
+// does not follow (2026-12-20). Full size when that would not be smaller.
 na::native_present::Size small_render_for(na::native_present::Size out, double f)
 {
     if (!(f < 1.0) || !out.w || !out.h) return out;
-    na::native_present::Size r{(std::max)(1u, static_cast<UINT>(std::lround(out.w * f))),
-                               (std::max)(1u, static_cast<UINT>(std::lround(out.h * f)))};
+    na::native_present::Size r{(std::max)(2u, 2 * static_cast<UINT>(std::lround(out.w * f / 2))),
+                               (std::max)(2u, 2 * static_cast<UINT>(std::lround(out.h * f / 2)))};
     return r.w >= out.w || r.h >= out.h ? out : r;
 }
 void small_native_dims(HWND w, UINT& width, UINT& height)
@@ -352,6 +353,20 @@ void small_translate_resize(IDXGISwapChain* sc, UINT* w, UINT* h)
         }
     }
     if (ours) na::present::TranslateResize(sc, w, h);
+    // 0 x 0 means the window's own size, and a minimized window has none (Windows makes 8 x 8 of it): the real chain keeps
+    // the size it had, so a game that rebuilds its buffers on the way out finds the same screen on the way back.
+    if (ours && !*w && !*h) {
+        const auto st = na::native_present::GetSizeState();
+        RECT r{};
+        const na::native_present::NativeScope native;
+        DXGI_SWAP_CHAIN_DESC d{};
+        if (st.enabled && st.output.w && st.output.h && SUCCEEDED(sc->GetDesc(&d)) && d.OutputWindow == st.hwnd &&
+            (IsIconic(st.hwnd) || (GetClientRect(st.hwnd, &r) && (r.right < 64 || r.bottom < 64)))) {
+            *w = st.output.w;
+            *h = st.output.h;
+            na::eventlog::Emit("virtual_screen", "resize_while_minimized: the real picture keeps %ux%u", st.output.w, st.output.h);
+        }
+    }
 }
 // Gate test: the size the game's swap chain really holds now (what DXGI made of 0 = window size).
 void gate_note_buffers(IDXGISwapChain* sc, const char* how)
@@ -4682,6 +4697,21 @@ int g_small_refused_mode = -1;    // a mode the game did not follow (for g_small
 na::native_present::Size g_small_refused_output{};
 uint64_t g_small_display_generation = 0;
 bool g_small_revalidate_display = false;
+uint32_t g_small_returns = 0; // the player's returns to the game seen so far
+// A game that rounds its picture to sizes of its own (to 8 or 16 pixels, say) draws a few pixels off what it is told, and
+// DLSS at Present needs the two alike: such a game is told the size it draws. Learned from its own answer, once per told size.
+struct { na::native_present::ctl::Extent told{}, drawn{}; } g_small_rounded;
+void small_learn_rounding(na::native_present::ctl::Extent scene)
+{
+    namespace ctl = na::native_present::ctl;
+    const ctl::Status c = ctl::Get();
+    if (c.phase != ctl::Phase::Allocated || c.contradictions < 3 || !scene.w || !scene.h || c.target_scale >= 1.f) return;
+    if (ctl::Same(c.target, g_small_rounded.told) || ctl::Same(c.target, g_small_rounded.drawn)) return; // tried: the judge decides
+    const auto off = [](uint32_t a, uint32_t b) { return a > b ? a - b : b - a; };
+    if (off(scene.w, c.target.w) > 16 || off(scene.h, c.target.h) > 16 || scene.w >= c.output.w || scene.h >= c.output.h) return;
+    g_small_rounded = {c.target, scene};
+    na::eventlog::Emit("small_window", "rounds_its_picture told=%ux%u drawn=%ux%u: told the size it draws", c.target.w, c.target.h, scene.w, scene.h);
+}
 // The resize message still to be sent for the current ask (0 = none): the game is told of a display change first, which is
 // what games over the whole monitor follow; the resize message goes out only when that was not followed.
 std::atomic<uint64_t> g_small_second_token{0}, g_small_second_at{0};
@@ -4729,8 +4759,8 @@ bool sw_remembered_fold(bool dx12)
     using Hint = na::referee::Memory::Hint;
     static std::atomic<bool> s_said{false};
     if (na::referee::memory::ChoiceHint(dx12, sw::kFoldRow) == Hint::Preferred) return true;
-    if (na::referee::memory::ChoiceHint(dx12, sw::kOldFoldRow) == Hint::Preferred && !s_said.exchange(true))
-        status_note("small_window old_verdict_ignored (a Fold remembered by an older build; the smaller window is tried again)\r\n");
+    for (const char* old : sw::kOldFoldRows)
+        if (na::referee::memory::ChoiceHint(dx12, old) == Hint::Preferred && !s_said.exchange(true)) status_note("small_window old_verdict_ignored (a Fold remembered by an older build; the smaller window is tried again)\r\n");
     return false;
 }
 void sw_follow_api()
@@ -4745,7 +4775,7 @@ void sw_follow_api()
         sw::Reset(sw_remembered_fold(dx12));
     }
     if (!dx12 && !na::on12::NativeProxyOn()) {
-        sw::Unavailable(GetTickCount64());
+        sw::Unavailable(na::native_present::front::Now());
         status_note("small_window route=unavailable api=dx11 why=\"the DX11 picture is not shown through NeuralAlias's own chain ([present] dx11_proxy=0)\"\r\n");
     }
 }
@@ -4774,20 +4804,20 @@ DWORD WINAPI sw_watch(void*)
     for (;;) {
         Sleep(250);
         const np::SizeState s = np::GetSizeState();
-        bool visible = true, focused = true;
+        bool away = false;
+        uint64_t now = np::front::Now();
         if (s.enabled && s.hwnd) {
             const np::NativeScope native;
-            visible = IsWindowVisible(s.hwnd) && !IsIconic(s.hwnd);
-            focused = GetForegroundWindow() == s.hwnd;
+            now = np::front::Look(s.hwnd, &away);
         }
-        small_send_second(GetTickCount64()); // also for a game that stops presenting until its window is resized
-        na::native_present::small_window::Poll(GetTickCount64(), visible, focused);
+        if (!away) small_send_second(now); // also for a game that stops presenting until its window is resized
+        na::native_present::small_window::Poll(now, !away, !away);
         sw_take_verdict();
     }
 }
 // The judge's plan for this Present. Returns the changeover controller's mode (0 full size, 1 Quality 0.667,
 // 3 Performance 0.5) and sets the Fold.
-int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
+int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool away)
 {
     namespace sw = na::native_present::small_window;
     namespace ctl = na::native_present::ctl;
@@ -4798,7 +4828,7 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene)
     if (na::dlss::BoundDeviceRemoved()) sw::DeviceLost(now);
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
     const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
-    const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, g_open.load(std::memory_order_relaxed), fg, work_ms,
+    const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
                                  static_cast<double>(na::present::GetStats().display_hz));
     if (scene.w && scene.h) sw::Scene(scene.w, scene.h);
     const ctl::Status c = ctl::Get();
@@ -4868,7 +4898,16 @@ void small_follow_mode()
         g_small_display_generation = st.mode_generation;
         g_small_refused_mode = -1;
     }
-    const uint64_t now = GetTickCount64();
+    // The player's time at the game: it stands still while they are in another program, and with it every deadline below.
+    bool away = false;
+    uint32_t returns = 0;
+    uint64_t now = 0;
+    { const np::NativeScope native; now = np::front::Look(st.hwnd, &away, &returns); }
+    if (returns != g_small_returns) {
+        g_small_returns = returns;
+        // Back in the game: a smaller size is told once more (the game may have rebuilt itself for another screen).
+        if (na::present::RenderScale() < 1.f || ctl::Get().phase != ctl::Phase::Idle) g_small_revalidate_display = true;
+    }
     g_small_mode_now = (std::min)(static_cast<int>(na::settings::Get().j2_scale_mode.load()), 3);
     {
         const ctl::Status c = ctl::Get();
@@ -4890,14 +4929,17 @@ void small_follow_mode()
     }
     if (scene.w && scene.h) g_small_scene_seen = true;
     ctl::Observe(scene);
+    small_learn_rounding(scene);
     // Smaller-window upscaling: the judge picks the size (or the Fold) from the menu's level.
-    const int route_mode = g_sw_route.load(std::memory_order_relaxed) ? small_window_mode(now, scene) : -1;
+    const int route_mode = g_sw_route.load(std::memory_order_relaxed) ? small_window_mode(now, scene, away) : -1;
     if (route_mode >= 0) g_small_mode_now = route_mode;
     auto carry_out = [&](const ctl::Action& a) {
         const ctl::Status c = ctl::Get();
         switch (a.kind) {
         case ctl::ActionKind::Ask:
         case ctl::ActionKind::Restore: {
+            // The game drew its world at another size than it was told: the level goes to the Fold instead of silently staying at DLAA.
+            if (a.kind == ctl::ActionKind::Restore && route_mode > 0) na::native_present::small_window::NotDrawnAtSize(now);
             if (g_small_token) np::CompleteResize(g_small_token, false, {}); // supersede the old ask's advertisement
             g_small_second_token.store(0);
             g_small_token = np::RequestRenderSize({a.size.w, a.size.h}, true, true);
@@ -4940,6 +4982,7 @@ void small_follow_mode()
     };
     const int mode = route_mode >= 0 ? route_mode : (std::min)(static_cast<int>(na::settings::Get().j2_scale_mode.load()), 3); // no Ultra Performance here
     carry_out(ctl::Tick(now));
+    if (away) return; // nothing is asked of a game the player is not at
     small_send_second(now);
     if (!g_small_scene_seen) return;
     {
@@ -4947,13 +4990,14 @@ void small_follow_mode()
         // reached an allocation expires, so it cannot hold the changeover forever.
         const np::SizeState now_st = np::GetSizeState();
         if (now_st.request && now_st.request != g_small_token) {
-            if (np::ExpireResize(5000, now)) status_note("mode_change window_resize_expired\r\n");
+            if (np::ExpireResize(5000, GetTickCount64())) status_note("mode_change window_resize_expired\r\n");
             return;
         }
     }
     if (now < g_small_ask_after) return;
     const float f = mode > 0 ? static_cast<float>(na::scale::FractionForMode(mode)) : 1.f;
-    const np::Size want = small_render_for(st.output, static_cast<double>(f));
+    np::Size want = small_render_for(st.output, static_cast<double>(f));
+    if (f < 1.f && g_small_rounded.told.w == want.w && g_small_rounded.told.h == want.h) want = {g_small_rounded.drawn.w, g_small_rounded.drawn.h};
     // A choice the game did not follow is not asked again for this output until the user changes it.
     if (g_small_refused_mode >= 0 && (g_small_refused_mode != mode || g_small_refused_output.w != st.output.w ||
                                       g_small_refused_output.h != st.output.h)) g_small_refused_mode = -1;
@@ -6384,7 +6428,7 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
     const bool remembered = sw_remembered_fold(dx12);
     sw::Reset(remembered);
     // Asked for but unable to start: the menu sets the Fold directly, as without this route.
-    if (unavailable) { sw::Unavailable(GetTickCount64()); on = false; }
+    if (unavailable) { sw::Unavailable(na::native_present::front::Now()); on = false; }
     na::settings::Get().small_window.store(on ? 1u : 0u);
     g_sw_route.store(on);
     if (!on) return;

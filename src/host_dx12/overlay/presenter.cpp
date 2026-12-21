@@ -40,6 +40,7 @@
 #include <thread>
 #include "host_dx12/native_present/size_spoof.hpp"
 #include "host_dx12/native_present/size_controller.hpp"
+#include "host_dx12/native_present/front.hpp"
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/adapters/tlou1/timing.hpp"
 
@@ -475,7 +476,7 @@ bool ensure_proxies_locked(Chain& c)
         }
         const bool reduced = aw < W || ah < H;
         const bool full = !reduced && g_present_dlaa.load(std::memory_order_acquire); // DLAA at Present
-        c.scaled = (reduced || full) && c.uav_ok && g_upscale.load(std::memory_order_acquire) && W > 1 && H > 1;
+        c.scaled = (reduced || full) && c.uav_ok && g_upscale.load(std::memory_order_acquire) && W >= 64 && H >= 64;
         c.pw = c.scaled && reduced ? aw : W;
         c.ph = c.scaled && reduced ? ah : H;
         g_scaled_w.store(c.scaled ? c.pw : 0); g_scaled_h.store(c.scaled ? c.ph : 0);
@@ -510,7 +511,7 @@ bool ensure_proxies_locked(Chain& c)
         if (ours && st.request_window) {
             if (!np::CompleteResize(st.request, true, act)) np::CommitBuffers(c.desc.OutputWindow, out, act);
         } else if (!ours) np::CommitBuffers(c.desc.OutputWindow, out, act);
-        np::ctl::Allocated({act.w, act.h}, GetTickCount64());
+        np::ctl::Allocated({act.w, act.h}, np::front::Now());
     }
     // Display. The
     // ceiling is the display's maximum refresh, never the reported desktop mode. Windows does not tell a

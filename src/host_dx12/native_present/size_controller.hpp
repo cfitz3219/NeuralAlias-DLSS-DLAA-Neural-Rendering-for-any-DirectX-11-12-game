@@ -36,6 +36,7 @@ struct Status {
 
 constexpr uint32_t kMatches = 3;        // fresh matching scene samples after the allocation
 constexpr uint32_t kContradict = 30;    // known different samples in a row after the allocation
+constexpr uint64_t kContradictMs = 2500; // and for this long: the smaller window's own judge (2 s) decides first
 constexpr uint64_t kTimeoutMs = 5000;
 
 // Boot / output recreation: native buffers, nothing pending. applied = buffers.

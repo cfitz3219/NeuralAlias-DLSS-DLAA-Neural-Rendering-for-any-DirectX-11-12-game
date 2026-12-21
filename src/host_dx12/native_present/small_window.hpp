@@ -31,10 +31,11 @@ namespace na::native_present::small_window {
 
 // The verdict's rows in the Referee's memory. The number goes up when the way a game is told its size changes: a
 // verdict reached by an older way says nothing about the new one and is not read. v1 (no number, until 2026-12-20):
-// a resize message only, and games were let into exclusive fullscreen.
-inline constexpr const char* kFoldRow = "present.small_window.fold.v2";
-inline constexpr const char* kKeptRow = "present.small_window.kept.v2";
-inline constexpr const char* kOldFoldRow = "present.small_window.fold";
+// a resize message only, and games were let into exclusive fullscreen. v2 (one build of 2026-12-20): judged while the
+// player was in another program too, with a minimized window's size.
+inline constexpr const char* kFoldRow = "present.small_window.fold.v3";
+inline constexpr const char* kKeptRow = "present.small_window.kept.v3";
+inline constexpr const char* kOldFoldRows[] = {"present.small_window.fold", "present.small_window.fold.v2"};
 
 // Every limit of the fallback in one place.
 struct Limits {
@@ -108,6 +109,8 @@ void Scene(uint32_t w, uint32_t h);
 void Told(uint64_t now_ms, uint32_t w, uint32_t h, bool scene_seen = true, bool more_messages = false);
 // The last message about the told size has been sent.
 void AllSent(uint64_t now_ms);
+// The changeover gave the told size up: the buffers followed, the game's world was drawn at another size.
+void NotDrawnAtSize(uint64_t now_ms);
 // The device was removed or hung.
 void DeviceLost(uint64_t now_ms);
 // Watchdog, from any other thread every few hundred ms: visible = not minimized; focused = foreground.

@@ -234,6 +234,12 @@ void Told(uint64_t now, uint32_t w, uint32_t h, bool scene_seen, bool more_messa
     if (smaller && there) g_s.followed_at = g_s.told_at;
 }
 
+void NotDrawnAtSize(uint64_t now)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    if (small_in_use_locked()) fail_locked(Why::StaysFull, now);
+}
+
 void DeviceLost(uint64_t now)
 {
     std::lock_guard<std::mutex> lock(g_m);

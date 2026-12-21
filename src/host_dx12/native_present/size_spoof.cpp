@@ -2,6 +2,7 @@
 #include "host_dx12/native_present/size_probe.hpp"
 #include "host_dx12/hooking/vtable_hook.hpp"
 #include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/native_present/front.hpp"
 #include <cmath>
 #include <cwchar>
 #include <intrin.h>
@@ -29,6 +30,8 @@ bool g_installed = false;
 bool g_mode_valid = false, g_windowed = true;
 LONG_PTR g_window_style = 0;
 HMONITOR g_monitor = nullptr;
+POINT g_seen_origin{};       // where the attached window's client area was, last time it was not minimized
+HWND g_seen_window = nullptr;
 using RectFn = BOOL(WINAPI*)(HWND, LPRECT);
 RectFn g_client = nullptr, g_window = nullptr;
 using SetWindowPosFn = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
@@ -51,6 +54,24 @@ bool valid(Size s) { return s.w && s.h && s.w <= 65535 && s.h <= 65535; }
 bool same(Size a, Size b) { return a.w == b.w && a.h == b.h; }
 Size advertised(const SizeState& s) { return s.request && s.request_delivered ? s.requested : s.render; }
 bool for_window(const SizeState& s, HWND hwnd) { return s.enabled && hwnd && s.hwnd == hwnd; }
+// A real output is never smaller than this: a minimized window's client area is empty, and DXGI makes 8 x 8 buffers of it.
+constexpr UINT kSmallestOutput = 64;
+// The size the window really shows may become the real screen's size: not while it is minimized, unless nothing changes.
+bool real_output(const SizeState& s, Size output) {
+    if (same(output, s.output)) return true;
+    return output.w >= kSmallestOutput && output.h >= kSmallestOutput && !IsIconic(s.hwnd);
+}
+LPARAM size_lparam(LONG w, LONG h) {
+    const auto word = [](LONG v) { return static_cast<WORD>(v < 0 ? 0 : v > 65535 ? 65535 : v); };
+    return MAKELPARAM(word(w), word(h));
+}
+// The frame around the client area of a minimized window, once it is back (its rectangles say nothing now).
+RECT restored_frame(HWND hwnd) {
+    RECT a{};
+    AdjustWindowRectEx(&a, static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE)) & ~WS_MINIMIZE, GetMenu(hwnd) != nullptr,
+                       static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE)));
+    return a;
+}
 BOOL real_client(HWND hwnd, RECT* r) { return g_client ? g_client(hwnd, r) : GetClientRect(hwnd, r); }
 LONG bounded(int64_t v) {
     return static_cast<LONG>((v < (std::numeric_limits<LONG>::min)()) ? (std::numeric_limits<LONG>::min)() :
@@ -278,6 +299,12 @@ bool RewriteWindowRect(HWND hwnd, RECT* r) {
     RECT client{};
     if (!real_client(hwnd, &client)) return false;
     const auto size = advertised(s);
+    if (IsIconic(hwnd)) {
+        const RECT f = restored_frame(hwnd);
+        r->right = bounded(int64_t(r->left) + (f.right - f.left) + size.w);
+        r->bottom = bounded(int64_t(r->top) + (f.bottom - f.top) + size.h);
+        ++g_window_queries; return true;
+    }
     r->right = bounded(int64_t(r->right) - (client.right - client.left) + size.w);
     r->bottom = bounded(int64_t(r->bottom) - (client.bottom - client.top) + size.h);
     ++g_window_queries; return true;
@@ -350,7 +377,7 @@ uint64_t RequestRenderSize(Size render, bool force, bool display_change_first) {
 uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
     if (!valid(output) || !valid(render)) return 0;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!for_window(g_state,hwnd)) return 0;
+    if (!for_window(g_state,hwnd) || !real_output(g_state,output)) return 0;
     if (!g_state.request && same(output,g_state.output) && same(render,g_state.render)) return 0;
     // ResizeTarget/display transitions can notify WM_SIZE without changing
     // the physical extent. Its scale is still the old committed scale; it
@@ -369,6 +396,8 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_state.request != s.request || g_state.hwnd != hwnd) return MessageAction::Consume;
+            // Posted before the window was minimized: not told now; the size is told again on the way back.
+            if (IsIconic(hwnd)) return MessageAction::Consume;
             g_state.request_delivered = true; s.request_delivered = true;
         }
         if (msg == DisplayChangeMessage()) {
@@ -379,7 +408,7 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
             lp = MAKELPARAM(static_cast<WORD>(GetSystemMetrics(SM_CXSCREEN)), static_cast<WORD>(GetSystemMetrics(SM_CYSCREEN)));
             ScreenMap m;
             if (GetScreenMap(&m) && m.primary)
-                lp = MAKELPARAM(static_cast<WORD>(scaled(LOWORD(lp), m.sx)), static_cast<WORD>(scaled(HIWORD(lp), m.sy)));
+                lp = size_lparam(scaled(LOWORD(lp), m.sx), scaled(HIWORD(lp), m.sy));
             ++g_s_display_change;
             return MessageAction::Changed;
         }
@@ -392,7 +421,7 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
     } else if (msg == WM_WINDOWPOSCHANGED) {
         if (!lp) return MessageAction::Forward;
         scratch = *reinterpret_cast<const WINDOWPOS*>(lp);
-        if (scratch.flags & SWP_NOSIZE) return MessageAction::Forward;
+        if ((scratch.flags & SWP_NOSIZE) || IsIconic(hwnd)) return MessageAction::Forward;
         RECT r{};
         if (!real_client(hwnd, &r)) return MessageAction::Forward;
         const auto size = advertised(s);
@@ -404,7 +433,7 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
         // lParam = primary display resolution: the virtual screen's, like every other screen size.
         ScreenMap m;
         if (!GetScreenMap(&m) || !m.primary) return MessageAction::Forward;
-        lp = MAKELPARAM(static_cast<WORD>(scaled(LOWORD(lp), m.sx)), static_cast<WORD>(scaled(HIWORD(lp), m.sy)));
+        lp = size_lparam(scaled(LOWORD(lp), m.sx), scaled(HIWORD(lp), m.sy));
         ++g_s_display_change;
         return MessageAction::Changed;
     } else return MessageAction::Forward;
@@ -432,7 +461,7 @@ bool ExpireResize(uint32_t timeout_ms, uint64_t now_ms) {
 bool CommitBuffers(HWND hwnd, Size output, Size actual) {
     if (!valid(output) || !valid(actual)) return false;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!for_window(g_state, hwnd) || g_state.request) return false;
+    if (!for_window(g_state, hwnd) || g_state.request || !real_output(g_state, output)) return false;
     if (!same(g_state.render, actual) || !same(g_state.output, output)) {
         g_state.render = actual; g_state.output = output; g_state.generation = ++g_next;
     }
@@ -458,32 +487,50 @@ void FormatSizeStatus(char* out, uint32_t capacity) {
 }
 bool GetScreenMap(ScreenMap* out) {
     if (!out) return false;
-    const auto s = GetSizeState();
+    SizeState s; Size real{};
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        s = g_state;
+        // While the window is changing size, the size told belongs to the window's new size, not to the old one.
+        real = s.request && s.request_delivered && s.request_window ? g_request_output : s.output;
+    }
     // Fullscreen gate: before the game's window exists, or when the attached window is gone, the boot screen answers.
     if (!s.enabled || !s.hwnd || !IsWindow(s.hwnd)) return boot_map(out);
     const Size a = advertised(s);
-    if (!valid(a) || !valid(s.output) || same(a, s.output)) return false;
+    if (!valid(a) || !valid(real) || same(a, real)) return false;
+    if (a.w > real.w || a.h > real.h || real.w < kSmallestOutput || real.h < kSmallestOutput) {
+        // The screen a game is told is never larger than the real one: with such a pair the real screen is told.
+        static na::eventlog::Edge refused;
+        if (refused.Changed((int64_t(a.w) << 48) ^ (int64_t(a.h) << 32) ^ (int64_t(real.w) << 16) ^ int64_t(real.h)))
+            na::eventlog::Emit("virtual_screen", "refused game=%ux%u physical=%ux%u: not a smaller screen; the real one is told", a.w, a.h, real.w, real.h);
+        return false;
+    }
     ScreenMap m;
-    m.hwnd = s.hwnd; m.advertised = a; m.output = s.output;
-    m.sx = double(a.w) / s.output.w; m.sy = double(a.h) / s.output.h;
+    m.hwnd = s.hwnd; m.advertised = a; m.output = real;
+    m.sx = double(a.w) / real.w; m.sy = double(a.h) / real.h;
     {
         const NativeScope native;
-        if (!ClientToScreen(s.hwnd, &m.origin)) return false;
+        const bool iconic = IsIconic(s.hwnd) != FALSE;
+        if (!iconic && !ClientToScreen(s.hwnd, &m.origin)) return false;
         m.monitor = MonitorFromWindow(s.hwnd, MONITOR_DEFAULTTONEAREST);
         MONITORINFOEXW mi{}; mi.cbSize = sizeof mi;
         if (!m.monitor || !GetMonitorInfoW(m.monitor, &mi)) return false;
         m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
         m.monitor_rect = mi.rcMonitor; m.work_rect = mi.rcWork;
         wcsncpy_s(m.device, _countof(m.device), mi.szDevice, _TRUNCATE);
+        // A minimized window stands at -32000: its place is where it was last seen.
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!iconic) { g_seen_origin = m.origin; g_seen_window = s.hwnd; }
+        else m.origin = g_seen_window == s.hwnd ? g_seen_origin : POINT{mi.rcMonitor.left, mi.rcMonitor.top};
     }
     // One event per change of the virtual screen (scale, monitor or origin).
     static na::eventlog::Edge edge;
-    const int64_t key = (int64_t(a.w) << 48) ^ (int64_t(a.h) << 32) ^ (int64_t(s.output.w) << 16) ^ int64_t(s.output.h) ^
+    const int64_t key = (int64_t(a.w) << 48) ^ (int64_t(a.h) << 32) ^ (int64_t(real.w) << 16) ^ int64_t(real.h) ^
         (int64_t(reinterpret_cast<uintptr_t>(m.monitor)) << 7) ^ (int64_t(m.origin.x) << 20) ^ (int64_t(m.origin.y) << 40);
     if (edge.Changed(key)) {
         const RECT v = MapScreenRect(m, m.monitor_rect);
         na::eventlog::Emit("virtual_screen", "game=%ux%u physical=%ux%u scale=%.4fx%.4f monitor=%ldx%ld->%ldx%ld origin=%ld,%ld primary=%d device=%ls",
-            a.w, a.h, s.output.w, s.output.h, m.sx, m.sy, m.monitor_rect.right - m.monitor_rect.left, m.monitor_rect.bottom - m.monitor_rect.top,
+            a.w, a.h, real.w, real.h, m.sx, m.sy, m.monitor_rect.right - m.monitor_rect.left, m.monitor_rect.bottom - m.monitor_rect.top,
             v.right - v.left, v.bottom - v.top, m.origin.x, m.origin.y, m.primary ? 1 : 0, m.device);
     }
     *out = m;
@@ -548,8 +595,13 @@ bool RewriteGameWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy, UINT flag
         const BOOL got_window = g_window ? g_window(hwnd, &wr) : GetWindowRect(hwnd, &wr);
         if (!got_window || !real_client(hwnd, &cr)) return false;
     }
-    const LONG frame_w = (wr.right - wr.left) - (cr.right - cr.left), frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
-    const LONG off_x = m.origin.x - wr.left, off_y = m.origin.y - wr.top;
+    LONG frame_w = (wr.right - wr.left) - (cr.right - cr.left), frame_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+    LONG off_x = m.origin.x - wr.left, off_y = m.origin.y - wr.top;
+    if (IsIconic(hwnd)) {
+        const RECT f = restored_frame(hwnd);
+        frame_w = f.right - f.left; frame_h = f.bottom - f.top;
+        off_x = -f.left; off_y = -f.top;
+    }
     const int was_x = *x, was_y = *y, was_cx = *cx, was_cy = *cy;
     bool clamped = false;
     if (!(flags & SWP_NOSIZE)) {
