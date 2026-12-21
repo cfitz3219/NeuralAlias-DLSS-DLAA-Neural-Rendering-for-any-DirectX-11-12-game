@@ -32,7 +32,7 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable = {2, ranges};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants = {0, 0, 6};
+    params[1].Constants = {0, 0, 8};
     const D3D12_ROOT_SIGNATURE_DESC root{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr)) ||
@@ -94,17 +94,22 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
-    const auto detail = settings::SharpenDetailStrength(pc);
-    const float range = (static_cast<float>(detail) - 100.f) / 50.f;
-    const float upper = (std::max)(0.f, range);
-    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; };
-    static_assert(sizeof(Constants) == 6 * sizeof(uint32_t));
+    // One dial, three numbers. Up to the standard position (74 of 150) every pixel gets the same
+    // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
+    // the step an edge may take past its neighbours widens. Keep sharpen_shader_gen.cpp's packed
+    // variants in step with these numbers.
+    const float above = pc > 74 ? float(pc - 74) / 76.f : 0.f;
+    const float edge_gain = pc > 74 ? 1.36f + 6.64f * above : 1.36f * float(pc) / 74.f;
+    const float grain_gain = pc > 74 ? 1.36f + .84f * above : edge_gain;
+    const float edge_step = .06f + .19f * float(pc) / settings::kMaxSharpenStrength;
+    struct Constants { float limit; uint32_t width, height; float gain, color; uint32_t flags; float grain, step; };
+    static_assert(sizeof(Constants) == 8 * sizeof(uint32_t));
     const Constants constants{
         fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 65504.f : fmt == DXGI_FORMAT_R11G11B10_FLOAT ? 64512.f : D3D12_FLOAT32_MAX,
-        w, h, std::exp2(range) * (1.f + .30f * upper * upper), float(pc) / settings::kMaxSharpenStrength,
-        (bounded ? 1u : 0u) | (color ? 0u : 2u)
+        w, h, edge_gain, float(pc) / settings::kMaxSharpenStrength,
+        (bounded ? 1u : 0u) | (color ? 0u : 2u), grain_gain, edge_step
     };
-    list->SetComputeRoot32BitConstants(1, 6, &constants, 0);
+    list->SetComputeRoot32BitConstants(1, 8, &constants, 0);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     return true;
 }
