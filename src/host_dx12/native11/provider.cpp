@@ -718,6 +718,14 @@ bool g_split_won = false;           // this frame's camera came from the votes
 bool g_derive_retry_next = false;   // next frame votes again after standing down: it keeps every candidate
 uint64_t g_derive_down_frames = 0, g_derive_retries = 0, g_derive_window = 0;
 
+// A fresh acquisition cannot inherit the previous scene's proof that a narrower search was enough.
+void ResetCameraSearchBudget()
+{
+    g_narrow_stable = g_derive_fail_frames = 0;
+    g_derive_down = g_split_won = g_derive_retry_next = false;
+    g_twin_wait_until = 0;
+}
+
 ComPtr<ID3D11Resource> g_color_ref, g_depth_ref;
 ViewUse g_color_view, g_depth_view;
 float g_scene_vp_x = 0, g_scene_vp_y = 0, g_scene_vp_w = 0, g_scene_vp_h = 0; // scene viewport this frame
@@ -6755,15 +6763,16 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         g_narrow_stable = direct ? g_narrow_stable + 1 : 0;
     }
     // native11/camera-derive-standdown: the next frame's votes, from how this frame's camera was found.
-    if (!CameraTracking()) {
-        g_derive_down = g_derive_retry_next = false;
+    // The model can switch targets without handing the old scene to the renderer.
+    if (!CameraTracking() || scene_changed) {
+        ResetCameraSearchBudget();
     } else if (g_frame_fired) {
         g_derive_fail_frames = g_split_won ? 0 : g_derive_fail_frames + 1;
         const bool positioned = g_frame_found && g_camera.found && !g_split_won &&
                                 !(g_camera.derived_inverse && camera::IsCameraRelative(g_camera.vp));
         const bool stand = g_derive_standdown.load(std::memory_order_relaxed) && positioned &&
                            g_derive_fail_frames >= kDeriveStandDownAfter && !g_rel_learner.armed();
-        const bool retry = stand && (g_frame % kDeriveRetryEvery == 0 || scene_changed);
+        const bool retry = stand && g_frame % kDeriveRetryEvery == 0;
         g_derive_down_frames += g_derive_down ? 1 : 0;
         g_derive_retries += retry ? 1 : 0;
         g_derive_down = stand && !retry;
@@ -6783,12 +6792,14 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         }
     }
     g_split_won = false;
+    // A held pose can cover a missed read, but the next camera may have moved to a new buffer.
+    const bool search_again = scene_changed || (g_frame_fired && !g_frame_found);
     g_frame_fired = g_frame_found = g_frame_no_bytes = g_frame_delivered = false;
     g_frame_delivered_lit = false;
     g_depth_dir.EndFrame(); // the next frame's evidence starts empty; what is proven stays
     SetSceneHanded(false);
     TexturesOnPresent();
-    g_collect_camera.store(CameraTracking() && (!g_camera.found || g_rel_learner.armed() || g_collect_all || g_camera_failures),
+    g_collect_camera.store(CameraTracking() && (search_again || !g_camera.found || g_rel_learner.armed() || g_collect_all || g_camera_failures),
                            std::memory_order_relaxed);
     // Retire upload shadows not in the next scene's acquisition set. Draw-time
     // snapshots keep their own ownership until this frame is closed.
@@ -7492,7 +7503,7 @@ void Uninstall()
     g_large_cb_windows.clear();
     g_model.SetCameraTracking(CameraTracking());
     g_collect_camera.store(CameraTracking(), std::memory_order_relaxed);
-    g_twin_wait_until = 0;
+    ResetCameraSearchBudget();
     g_rotation_misses = 0;
     g_frame_fired = g_frame_found = g_frame_no_bytes = g_prev_found_collecting = false;
     SetSceneHanded(false);
@@ -7547,6 +7558,7 @@ static void ResetCameraAcquisition()
 {
     g_scene_pairs = {};
     g_scene_selector = {};
+    ResetCameraSearchBudget();
     g_camera_failures = g_camera_retry_frames = 0;
     g_camera_suspended.store(false, std::memory_order_relaxed);
     g_held.valid = false;
