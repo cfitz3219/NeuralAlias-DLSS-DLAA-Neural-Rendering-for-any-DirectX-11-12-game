@@ -2101,8 +2101,8 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
 {
     const na::settings::Settings& st = na::settings::Get();
     const HudFreeFn provider = g_hudfree_fn.load(std::memory_order_acquire);
-    const bool small = t_nr_small; // the smaller window: `frame` is the full-size picture after the upscale
-    if (!queue || !frame || (!provider && !small) || !na::nr::Requested(st) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
+    const bool small_window = t_nr_small; // the smaller window: `frame` is the full-size picture after the upscale
+    if (!queue || !frame || (!provider && !small_window) || !na::nr::Requested(st) || !na::settings::EffectsReady() || !na::nr::HasRuntime() ||
         dlss::NvidiaProductsHeld()) { // FSR 3.1 in use or DLSS <-> FSR 3.1 being switched: Neural Rendering counts as off
         g_nr.coverage_valid.store(false, std::memory_order_relaxed);
         na::nr::OnPresent(queue, frame, cs, game_frame); // off, not ready, or a game without our HUD-free picture: as before
@@ -2115,7 +2115,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     const char* why = nullptr;
     D3D12_RESOURCE_STATES hf_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     ID3D12Resource* hf = nullptr;
-    if (small) {
+    if (small_window) {
         // The game's own picture without the interface is the size drawn and the upscaler has used it: the full-size
         // one it made is this frame's. Frame Generation reads that one itself, so nothing is handed over here.
         hf = t_nr_small_hf;
@@ -2133,11 +2133,11 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     g.judges_hud = false;
     strncpy_s(g.why, why ? why : "", _TRUNCATE);
-    const bool fg_wanted = small ? t_nr_small_fg && hf
+    const bool fg_wanted = small_window ? t_nr_small_fg && hf
                                  : g_live.load(std::memory_order_acquire) && st.fg_enabled.load(std::memory_order_relaxed) != 0;
     // The smaller window: the upscaler's separation is judged where it is made (its own coverage check, and Frame
     // Generation's judge on the same pictures), not a second time here.
-    const HudCoverFn judge = small ? nullptr : g_hudcover_fn.load(std::memory_order_acquire);
+    const HudCoverFn judge = small_window ? nullptr : g_hudcover_fn.load(std::memory_order_acquire);
     const char* cannot = hf ? nr_split_prepare(g, queue, frame, hf, fg_wanted) : (why && *why ? why : "the picture without the interface is not ready");
     if (cannot) {
         g.coverage_valid = false;
@@ -2265,7 +2265,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
         l->CopyResource(frame, target);
         D3D12_RESOURCE_BARRIER shown = transition(frame, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
         l->ResourceBarrier(1, &shown);
-        if (small && fg_wanted) {
+        if (small_window && fg_wanted) {
             // The smaller window: Frame Generation reads this frame's picture without the interface from `hf` itself.
             // It gets the processed one, so real and generated pictures carry the same Neural Rendering.
             D3D12_RESOURCE_BARRIER b[2] = {transition(g.n.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -2288,7 +2288,7 @@ void NeuralRendering(ID3D12CommandQueue* queue, ID3D12Resource* frame, DXGI_COLO
     }
     nr_scope(g, 0, fg_wanted ? "Neural Rendering works on the picture without the interface; the interface is put back exactly; Frame Generation gets the processed picture"
                              : "Neural Rendering works on the picture without the interface; the interface is put back exactly", nullptr);
-    if (fg_wanted && !small) { g.hf = g.n; g.hf_state = D3D12_RESOURCE_STATE_COMMON; }
+    if (fg_wanted && !small_window) { g.hf = g.n; g.hf_state = D3D12_RESOURCE_STATE_COMMON; }
     ++g.n_processed;
     nr_split_log(g, false);
 }
