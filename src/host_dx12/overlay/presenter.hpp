@@ -94,6 +94,8 @@ ID3D12Resource* UpscaleHudFreeTarget();
 // Calling this requires a proof for publication and marks a refused
 // composition as a hold, even if the allocation could not be made.
 ID3D12Resource* UpscaleHudProofTarget();
+// A failed interface composition must leave the game picture intact after the repeats end.
+void UpscaleCompositionFailed();
 void UpscaleHudFreeWritten(bool copy_point_judged);
 void UpscaleHudFreeSeen(); // this upscale kept the interface out of the picture, asked for or not: Frame Generation could run on it
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the

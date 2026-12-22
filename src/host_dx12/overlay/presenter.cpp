@@ -2613,6 +2613,11 @@ ID3D12Resource* UpscaleHudProofTarget()
     t_upscale_native = true;
     return t_upscale_proof;
 }
+void UpscaleCompositionFailed()
+{
+    t_nr_small_refused = true;
+    UpscaleMissed();
+}
 void UpscaleMissed() { t_upscale_missed = true; }
 bool UpscaleWasMissed() { return t_upscale_missed; }
 void UpscaleHudFreeSeen() { g_upscale_hudfree_seen.fetch_add(1, std::memory_order_relaxed); }
@@ -3223,12 +3228,15 @@ HRESULT Present(const PresentArgs& a)
         t_upscale_hudfree = fg_target ? s.hudfree.Get() : nr_wants ? nr_small_target(s.real_copy.Get()) : nullptr;
         scaled_hudfree_target = t_upscale_hudfree;
         scaled_hudfree_fg = fg_target;
+        // Preserve the ordinary whole-picture route when no separation was
+        // found, but leave a failed allocation or composition untouched.
+        t_nr_small_refused = nr_wants && !t_upscale_hudfree;
         t_upscale_native = false;
         t_upscale_proof = s.hud_proof.Get();
         t_upscale_hudfree_written = t_upscale_hudfree_judged = t_upscale_missed = false;
         upscaled = fn && fn(a.queue, src, c->pw, c->ph, s.real_copy.Get(), c->desc.BufferDesc.Width, c->desc.BufferDesc.Height,
                             a.hdr, g_upscale_user.load(std::memory_order_acquire));
-        const bool hudfree_written = upscaled && t_upscale_hudfree && t_upscale_hudfree_written &&
+        const bool hudfree_written = upscaled && !t_nr_small_refused && t_upscale_hudfree && t_upscale_hudfree_written &&
                                      (!t_upscale_native || t_upscale_proof);
         s.has_hud_proof = hudfree_written && t_upscale_native;
         t_upscale_proof = nullptr;
@@ -3276,7 +3284,7 @@ HRESULT Present(const PresentArgs& a)
         t_nr_small_identity = !scaled_hudfree_judged ? nullptr :
             scaled_hudfree_fg ? c->slots[0].hudfree.Get() : scaled_hudfree_target;
         t_nr_small_proof = s.has_hud_proof ? s.hud_proof.Get() : nullptr;
-        t_nr_small_refused = t_upscale_native && !s.has_hud_proof;
+        if (t_upscale_native && !s.has_hud_proof) t_nr_small_refused = true;
         t_nr_small_judged = t_nr_small_hold = false;
         if (a.frame) a.frame(a.queue, s.real_copy.Get(), a.user);
         else {

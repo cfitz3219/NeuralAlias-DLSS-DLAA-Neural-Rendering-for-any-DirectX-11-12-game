@@ -9404,6 +9404,10 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
     // Without native HUD layers, the game's own HUD-free picture for this frame (the live copy point, one-shot, taken
     // before this route's lock as everywhere else) goes into DLSS and the interface is laid back on after it.
     ID3D12Resource* const fg_hudfree = !replay ? na::present::UpscaleHudFreeTarget() : nullptr;
+    // Require a verdict before trying the native split so failed snapshots
+    // and preparation cannot silently fall back to processing the interface.
+    auto* const native_proof = fg_hudfree && layer_frame && layer.picture && !(layer.native_picture && layer.native_check)
+        ? na::present::UpscaleHudProofTarget() : nullptr;
     ComPtr<ID3D12Resource> live_hf; // render size, RENDER_TARGET at rest
     if (fg_hudfree && !layer_frame) {
         const char* why = nullptr;
@@ -9856,7 +9860,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
                 else {
                     fg_written = false;
                     small_stretch(l, frame, out, ow, oh, si);
-                    na::present::UpscaleMissed();
+                    na::present::UpscaleCompositionFailed();
                     small_note("Render-small: interface paste failed; retained the complete game picture.");
                 }
             }
@@ -9905,9 +9909,8 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         flush(l,b);
         // Prepare may have kept part or all of the interface in DLSS's input.
         // The same GPU proof that chose that input qualifies the effects copy.
-        auto* proof = fg_hudfree ? na::present::UpscaleHudProofTarget() : nullptr;
-        const bool candidate = layer.clean_allowed && proof;
-        if (layer.picture->Composite(l, out, candidate ? fg_hudfree : nullptr, proof)) {
+        const bool candidate = layer.clean_allowed && native_proof;
+        if (layer.picture->Composite(l, out, candidate ? fg_hudfree : nullptr, native_proof)) {
             ++g.stats.small_hud_layer;
             fg_written = candidate;
         } else {
@@ -9917,7 +9920,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
             const auto ordered = uav_barrier(out);
             l->ResourceBarrier(1, &ordered);
             small_stretch(l, frame, out, ow, oh, si);
-            na::present::UpscaleMissed();
+            na::present::UpscaleCompositionFailed();
             small_note("Render-small: the native interface could not be restored; retained the complete game picture.");
         }
     }
