@@ -195,8 +195,7 @@ struct SceneInput {
     uint32_t color_state=0,depth_state=0;
     bool native_states=false; // exact current-frame producer end states, not historical guesses
     bool require_current_states=false;
-    uint64_t native_viewport_sample=0;
-    float native_viewport_border = 0.f;
+    na::observe::SceneViewportSample native_viewport;
     ComPtr<ID3D12Resource> native_depth_snapshot;
     std::shared_ptr<uint64_t> native_depth_reader_fence;
     na::camera::Matrix vp{};
@@ -471,8 +470,8 @@ struct State {
     struct VpjEntry { uint64_t frame = 0; float x = 0.f, y = 0.f; uint8_t amount = 0; };
     VpjEntry vpj[8];
     uint32_t vpj_phase = 0;
-    uint64_t vpj_submitted_sample=0,vpj_submitted_frame=0,vpj_submitted_depth=0;
-    float vpj_submitted_border = 0.f;
+    uint64_t vpj_submitted_frame=0,vpj_submitted_depth=0;
+    na::observe::SceneViewportSample vpj_submitted;
     // Render-small jitter witness: the picture DLSS gets did not show J1's sample shifts (still
     // detailed pixels matched unshifted, not at the declared jitter difference). No jitter is then
     // applied or declared until the next re-test (frame), so DLSS is never told about a shift that
@@ -3483,27 +3482,28 @@ void vpj_advance()
 }
 // Only the scene recording's actual draw sample may be declared. A frame-table
 // entry is a request, not evidence that any draw used it.
-bool vpj_declared(ID3D12CommandList* const* lists, UINT scene, float* x, float* y, float& border)
+na::observe::SceneViewportSample vpj_declared(ID3D12CommandList* const* lists, UINT scene, uint64_t depth,
+                                             const SceneInput* saved, float* x, float* y)
 {
-    uint64_t packed = 0;
-    uint64_t depth=0,color=0;na::observe::GetLiveSelection(&depth,&color);
-    if (lists) for (UINT i = scene + 1; i-- > 0 && !packed;) if (lists[i]) packed = na::observe::ListSceneViewportJitter(lists[i], depth, &border);
-    // Present-time acquisition has no source-list pointer. It may use the
-    // sample actually submitted for this exact scene/depth, never a request.
-    const bool submitted=!packed&&g.vpj_submitted_frame==g.frame&&g.vpj_submitted_depth==depth;
-    if (submitted) {
-        packed = g.vpj_submitted_sample;
-        border = g.vpj_submitted_border;
-    }
+    na::observe::SceneViewportSample sample;
+    if (saved) sample = saved->native_viewport;
+    if (lists) for (UINT i = scene + 1; i-- > 0 && !sample.packed;)
+        if (lists[i]) sample = na::observe::ListSceneViewportJitter(lists[i], depth);
+    // Present can have no source list. For inline work, an earlier submission
+    // may have drawn part of this same scene with a different viewport.
+    const bool submitted = !sample.packed;
+    if (g.vpj_submitted_frame == g.frame && g.vpj_submitted_depth == depth &&
+        (!saved || saved->frame == g.frame)) sample.Include(g.vpj_submitted);
     uint32_t f = 0;
-    bool ok = false;
-    if (packed && na::observe::DecodeSceneViewportJitter(packed, &f, x, y)) {
-        ok = true;if(submitted)++g.stats.vpj_from_submitted;else ++g.stats.vpj_from_list;
-        if (f != static_cast<uint32_t>(g.frame)) ++g.stats.vpj_other_frame;
+    if (!na::observe::DecodeSceneViewportJitter(sample.packed, &f, x, y)) {
+        ++g.stats.vpj_none;
+        *x = *y = 0.f;
+        return {};
     }
-    if (!ok) { ++g.stats.vpj_none; *x = *y = 0.f; return false; }
+    if (submitted) ++g.stats.vpj_from_submitted; else ++g.stats.vpj_from_list;
+    if (f != static_cast<uint32_t>(g.frame)) ++g.stats.vpj_other_frame;
     if (na::settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) < 0) { *x = -*x; *y = -*y; }
-    return true;
+    return sample;
 }
 
 void store_matrix(const na::camera::Matrix& m, na::camera::Layout layout, uint8_t out[64])
@@ -5148,17 +5148,34 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // No camera this frame. Required: the frame waits for one, as before. Otherwise the pair's
     // motion is measured on the two pictures (compute_flow, Frame::total) wherever this path can do
     // that; where it cannot yet, the frame waits and the reason names the path.
-    const bool no_camera = !found && !held && !from_j1;
+    const bool viewport = vpj_mode();
+    float vx = 0.f, vy = 0.f;
+    const auto raster = viewport ? vpj_declared(lists, scene, depth_id, saved, &vx, &vy) : na::observe::SceneViewportSample{};
+    if (raster.mixed_translation) {
+        reason("Scene recordings used different viewport jitter offsets.");
+        return false;
+    }
+    const bool viewport_sample_known = raster.packed != 0;
+    const float raster_border = raster.border;
+    // A camera still tells us depth direction on a mixed grid. Its motion is
+    // not valid there. Use image motion and mark this delivered frame as
+    // camera-free so the next uniform frame re-primes the tracker.
+    const bool missing_pose = !found && !held && !from_j1;
+    const bool no_camera = missing_pose || raster.mixed_border;
     const char* cannot_measure = !g.arbiter_ok ? "the motion pass is unavailable" : windowed ? "projection window" :
         deferred ? "render-small runs DLSS at Present" :
         // An upscaled frame whose small picture fills its own texture (the world drawn small) is measured on
         // that picture, as the DX11 route measures it. Only a picture in a corner of a larger one is not yet.
         (upscaling && (rw != w || rh != h)) ? "the small picture is a corner of a larger one" :
         (saved && saved->at_present) ? "Present-time source" : nullptr;
-    if (no_camera && !camera_off) g.camera_offset = g.camera_param = -1; // relearn
+    if (missing_pose && !camera_off) g.camera_offset = g.camera_param = -1; // relearn
     if (camera_use == 2) depth_evidence_want(false); // a camera is required: its own answer is the only one used
     if (no_camera && (camera_use == 2 || cannot_measure)) {
         ++g.stats.no_camera;
+        if (raster.mixed_border) {
+            reason("The scene used different viewport borders and this path needs one camera projection.");
+            return false;
+        }
         char why[200];
         if (!camera_off)
             std::snprintf(why, sizeof why, "Waiting for the camera (lists %zu, binds %zu, blocks %zu, read %zu, matrices %zu, view-proj %zu).",
@@ -5175,7 +5192,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // always with the camera never looked for, otherwise from the first frame that has none until
     // 300 frames in a row have had one.
     if (camera_use == 2) {} // switched off above
-    else if (camera_off || no_camera) { g.camera_streak = 0; depth_evidence_want(true); }
+    else if (camera_off || missing_pose) { g.camera_streak = 0; depth_evidence_want(true); }
     else if (g.depth_evidence && ++g.camera_streak >= 300) depth_evidence_want(false);
     if (g.depth_evidence) {
         // Weighed on what the queue has been given this frame, up to this hand-over: the batch
@@ -5201,11 +5218,11 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::eventlog::Emit("j2_depth_direction", "near=%s verdict=%s writes_less=%u writes_greater=%u equal=%u other=%u clears=%u clear=%.3f mixed=%u camera=%u",
                                near_end == na::native11::DepthCompare::NearIsLess ? "less" : near_end == na::native11::DepthCompare::NearIsGreater ? "greater" : "none",
                                na::native11::DepthVerdictName(verdict), de.less, de.greater, de.equal, de.other, de.clears, de.clear,
-                               de.clear_mixed ? 1u : 0u, no_camera ? 0u : 1u);
+                               de.clear_mixed ? 1u : 0u, missing_pose ? 0u : 1u);
         g.stats.depth_near = near_code; g.stats.depth_verdict = verdict_code;
         g.stats.depth_writes_less = de.less; g.stats.depth_writes_greater = de.greater;
         g.stats.depth_writes_equal = de.equal; g.stats.depth_clears = de.clears; g.stats.depth_clear = de.clear;
-        if (no_camera) {
+        if (missing_pose) {
             if (near_end == na::native11::DepthCompare::None) {
                 ++g.stats.depth_unproven;
                 char why[224];
@@ -5358,18 +5375,6 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     const auto* origin = world_camera.writes ? &world_camera.camera.origin : nullptr;
     // A viewport moves the sample and also widens the projection. Keep the
     // translation separate, but track both frames on their actual raster grids.
-    const bool viewport = vpj_mode();
-    float vx = 0.f, vy = 0.f, raster_border = 0.f;
-    bool viewport_sample_known = false;
-    if (viewport) {
-        if (saved && saved->require_current_states && saved->native_viewport_sample) {
-            uint32_t sample_frame = 0;
-            viewport_sample_known = na::observe::DecodeSceneViewportJitter(saved->native_viewport_sample, &sample_frame, &vx, &vy);
-            raster_border = saved->native_viewport_border;
-            if (na::settings::Get().j2_viewport_jitter.load(std::memory_order_relaxed) < 0) { vx = -vx; vy = -vy; }
-        } else viewport_sample_known = vpj_declared(lists, scene, &vx, &vy, raster_border);
-        if (!viewport_sample_known) raster_border = 0.f;
-    }
     na::camera::CameraFrame cam{}; // no camera: stays empty, and nothing below reads its matrices
     if (!no_camera) {
         const auto raster_vp = na::native11::RasterViewProjection(vp, raster_border, rw, rh);
@@ -5397,7 +5402,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         : CameraDecision::Camera;
     pending.verify_camera_cut = camera_cut_unconfirmed && !scene_changed && na::camera_trust::PoseJump(cam.cut_reason);
     const bool checking_camera_cut = camera_decision == CameraDecision::VerifyCut;
-    const bool ranked_pair = found && !held && !from_j1 && !world_camera.writes && !repeat_only &&
+    const bool ranked_pair = !no_camera && found && !held && !from_j1 && !world_camera.writes && !repeat_only &&
         camera_use == 1 && g_ballot.frame == g.frame && g_ballot.source == pending.selection_version &&
         g_ballot.winner == vp && na::settings::Get().referee_enabled.load(std::memory_order_relaxed);
     const bool camera_refuted = checking_camera_cut ||
@@ -6030,7 +6035,9 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         // Tier 1 from the game's own draws replayed with stream output (producers.cpp "Draw replay"):
         // per-object motion where the game's own motion texture is unavailable.
         // Seal the current recording even when this evaluation must reset history.
-        if (g.replay_ok && inl && !(saved && saved->at_present)) {
+        // Leave an ambiguous frame unsealed: replay requires the immediately
+        // preceding frame's sealed positions, so neither adjacent pair uses it.
+        if (g.replay_ok && !raster.mixed_border && inl && !(saved && saved->at_present)) {
             const float viewport_jitter[2] = {static_cast<float>(cam.jitter_px_x), static_cast<float>(cam.jitter_px_y)};
             // The screen's own motion the pass compares each draw with, to learn which draws move by
             // themselves (core/replay_movers.hpp): the camera this frame used, or with no camera the
@@ -7847,7 +7854,7 @@ public:
             if(c->input){
                 if(local){
                     staged.frame=g.frame;staged.depth=depth;
-                    staged.native_viewport_sample = na::observe::ListSceneViewportJitter(l, depth, &staged.native_viewport_border);
+                    staged.native_viewport = na::observe::ListSceneViewportJitter(l, depth);
                     uint32_t cs=0;
                     if(!na::observe::ListSceneSubresource(l,color,depth,&cs,&staged.depth_sub)){skip("The scene's depth view in this recording cannot be placed.");return false;}
                     staged.has_camera=find_camera(one,0,depth,&staged.vp,&staged.reversed,&staged.interlopers);staged.judged=staged.has_camera;
@@ -7987,7 +7994,7 @@ public:
             SceneInput saved;saved.frame=g.frame;saved.color=color;saved.depth=depth;
             saved.native_recording=na::observe::ListRecording(l);
             saved.native_list=na::observe::IdOf(l);
-            saved.native_viewport_sample = na::observe::ListSceneViewportJitter(l, depth, &saved.native_viewport_border);
+            saved.native_viewport = na::observe::ListSceneViewportJitter(l, depth);
             if(!saved.native_recording)return;
             if(!na::observe::ListSceneSubresource(l,color,depth,&saved.color_sub,&saved.depth_sub))return;
             const bool depth_known=na::observe::ListStateSub(l,depth,saved.depth_sub,&saved.depth_state)==na::observe::StateLookup::Known;
@@ -11004,11 +11011,10 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
     }
     depth_batch_open_locked(lists, count, selected_depth);
     if(vpj_mode()&&selected_depth)for(UINT i=0;i<count;++i){
-        float border = 0.f;
-        const auto sample = na::observe::ListSceneViewportJitter(lists[i], selected_depth, &border);
-        if (sample) {
-            g.vpj_submitted_sample = sample;
-            g.vpj_submitted_border = border;
+        const auto sample = na::observe::ListSceneViewportJitter(lists[i], selected_depth);
+        if (sample.packed) {
+            if (g.vpj_submitted_frame != g.frame || g.vpj_submitted_depth != selected_depth) g.vpj_submitted = {};
+            g.vpj_submitted.Include(sample);
             g.vpj_submitted_frame = g.frame;
             g.vpj_submitted_depth = selected_depth;
         }
@@ -11648,6 +11654,8 @@ void Shutdown()
     g.tracker.Reset();
     g.interlopers.Reset();
     g.cam_f0 = g.cam_f1 = 0;
+    g.vpj_submitted = {};
+    g.vpj_submitted_depth = g.vpj_submitted_frame = 0;
     g.frame = 1;
     g.submitted_frame = 0;
     g.eval_selection_version = 0;
