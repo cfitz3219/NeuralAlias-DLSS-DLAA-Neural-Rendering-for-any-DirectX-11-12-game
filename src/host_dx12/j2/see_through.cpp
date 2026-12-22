@@ -27,8 +27,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         const float3 d = abs(a - b);
         const float change = max(d.r, max(d.g, d.b));
         const float top = max(max(abs(a.r), max(abs(a.g), abs(a.b))), max(abs(b.r), max(abs(b.g), abs(b.b))));
-        // Untouched pixels are bit for bit equal: change is exactly 0. A non-finite colour gives no mask.
-        if (change > 0 && top > 0 && change <= top * 2) m = min(ceiling, gain * change / top);
+        // A maximum can hide a NaN in one channel. Check the RGB differences before using the ratio.
+        if (all(isfinite(d)) && change > 0 && top > 0) m = min(ceiling, gain * change / top);
     }
     u_mask[id.xy] = m;
 })";
