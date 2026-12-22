@@ -1184,50 +1184,78 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 )" R"(
 // VARIANT: motion/still-means-still
-// The last step with no camera: the pair's total motion, held against the pair before it. Two pictures of
-// a still screen are taken at two jitter samples, and the measured shift between them is a few hundredths
-// of a pixel off: too little to tell from motion in one pair, but DLSS is told that everything drifts a
-// little, another way each frame, and thin bright detail flickers for it. The same error comes back with the
-// same samples and all but cancels over the cycle; real motion adds up. The net shift of the last pairs tells
-// them apart, however small the motion and whatever the order of the samples.
-// t_raw: the total field; t_valid: its validity; t_res, t_color: the screen's model and the depth, as in
-// measure; t_hist: this pass's last answer (xy the net shift, z 1; z 0 nothing known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair. Sampled as
-// `measure` is (sample_code, sample_size): only the pixel each block keeps is read, written and looked back to.
-#define settle_hist cost_max // 1 = t_hist holds the pair before this one, sampled alike
-static const float kSettleKeep = 0.95;                  // how much of the net shift a pair hands to the next
-static const float kSettleMost = 0.5;                   // the net shift kept, at most: a stopped screen is still again within half a second
-static const float kSettleStill = 0.10, kSettleMoving = 0.22; // net shift in pixels: still up to, moving from
-static const float kSettleOwn = 0.5;                    // further than this from the screen's motion: moving by itself
-[numthreads(8, 8, 1)]
-void settle(uint3 id : SV_DispatchThreadID) {
-    uint2 px = id.xy;
-    const uint2 step = sample_code != 0u ? uint2(max(sample_code & 255u, 1u), max((sample_code >> 8) & 255u, 1u)) : uint2(1, 1);
-    const uint2 pick = sample_code != 0u ? uint2((sample_code >> 16) & 255u, sample_code >> 24) : uint2(0, 0);
-    if (sample_code != 0u) {
-        if (id.x >= (sample_size & 0xffffu) || id.y >= (sample_size >> 16)) return;
-        px = id.xy * step + pick;
+// With no camera, two pictures of a still screen are taken at two jitter samples and the measured shift between
+// them is a few hundredths of a pixel off, or for a point smaller than a pixel a few pixels: DLSS is told that a
+// still screen drifts, another way each frame, and thin bright detail flickers for it. One pair cannot tell that
+// from motion. But when the jitter comes back to a sample it used before, normally one cycle ago, a still scene
+// gives the same picture again; what moved in between, however slowly, does not.
+// same_tiles: each 16x16 tile's sum of brightness and its x- and y-weighted sums, kept per sample (u_cnt: the
+// frames kept, 12 bytes a tile) and held against the frame that had this frame's sample. t_cur: the raw raster
+// picture; u_mask: the verdicts, one texel a tile: -1 changed, 0 no such frame, 1 the same but flat (a flat
+// surface looks the same wherever it moves), 2 the same and with detail.
+#define same_now cnt_off    // where this frame's sums go, in bytes
+#define same_then frame_now // where the sums of the frame with the same sample are
+#define same_known have_hist // 1: there is such a frame
+groupshared int same_sum[4];
+[numthreads(16, 16, 1)]
+void same_tiles(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint3 at : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    if (lane < 4) same_sum[lane] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < w && id.y < h) {
+        const int value = int(dot(t_cur.Load(int3(id.xy, 0)).rgb, float3(54.213, 182.376, 18.411)) + 0.5);
+        InterlockedAdd(same_sum[0], value);
+        InterlockedAdd(same_sum[1], value * (int(at.x) * 2 - 15));
+        InterlockedAdd(same_sum[2], value * (int(at.y) * 2 - 15));
+        InterlockedAdd(same_sum[3], value * value);
     }
-    if (px.x >= w || px.y >= h) return;
-    float2 v = t_raw[px];
-    float4 keep = 0;
-    if (t_valid[px] > 0.0 && all(isfinite(v))) {
-        // The pair before, where this point was: dj is the sample's step, which moved the picture under the pixels.
-        const float2 from = float2(px) + 0.5 + v - float2(dj_x, dj_y);
-        const bool known = settle_hist != 0u && all(from >= 0.0) && from.x < float(w) && from.y < float(h);
-        const int2 at = int2(uint2(max(from, 0.0)) / step * step + pick);
-        const float4 before = known ? t_hist.Load(int3(at, 0)) : float4(0, 0, 0, 0);
-        const float nearness = nearness_of(t_color[px].x);
-        const int row = screen_row(nearness);
-        float2 screen = 0;
-        if (row >= 0) screen = screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row);
-        const bool moves = length(v - screen) > kSettleOwn;
-        float2 net = v + (before.z > 0.5 ? kSettleKeep * before.xy : float2(0, 0));
-        v *= smoothstep(kSettleStill, kSettleMoving, max(length(net), length(v)));
-        net *= min(1.0, kSettleMost / max(length(net), 1e-6));
-        if (!moves) keep = float4(net, 1, 0); // a motion of its own says nothing about the still point behind it
-    } else v = 0;
-    u_enc[px] = float4(v, 0, 0);
-    u_hist[px] = keep;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0) return;
+    const int3 now = int3(same_sum[0], same_sum[1], same_sum[2]);
+    const uint tile = (group.y * gw + group.x) * 12u;
+    float verdict = 0;
+    if (same_known != 0u) {
+        const int3 change = abs(now - asint(u_cnt.Load3(same_then + tile)));
+        // Half a level of brightness on average; about a bright one-pixel point moved by a third of a pixel.
+        const bool same = change.x <= 128 && max(change.y, change.z) <= 192;
+        const bool detail = float(same_sum[3]) - float(now.x) * float(now.x) / 256.0 >= 256.0; // a deviation of one level
+        verdict = !same ? -1.0 : detail ? 2.0 : 1.0;
+    }
+    u_mask[group.xy] = verdict;
+    u_cnt.Store3(same_now + tile, asuint(now));
+}
+// same_still: a tile that is the same, with detail that is the same in it or beside it and few changed tiles
+// around it, did not move: its pixels are handed on as measured, no motion. Never while the screen itself moves.
+// Everything else stays exactly as measured. t_valid: the verdicts; t_color, t_res: the depth and the screen's
+// model, as in measure; u_enc, u_mask: the total field and its validity, corrected in place.
+groupshared uint still_here;
+[numthreads(16, 16, 1)]
+void same_still(uint3 group : SV_GroupID, uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    if (lane == 0) {
+        still_here = 0;
+        [branch] if (t_valid.Load(int3(group.xy, 0)) > 0.0) {
+            int changed = 0, detail = 0;
+            [unroll] for (int k = 0; k < 9; ++k) {
+                const float verdict = t_valid.Load(int3(int2(group.xy) + int2(k % 3 - 1, k / 3 - 1), 0)); // outside the picture: 0
+                changed += verdict < 0.0 ? 1 : 0;
+                detail += verdict > 1.5 ? 1 : 0;
+            }
+            if (changed <= 3 && detail > 0) {
+                const uint2 px = min(group.xy * 16u + 8u, uint2(w, h) - 1u);
+                const float nearness = nearness_of(t_color[px].x);
+                const int row = screen_row(nearness);
+                const float2 screen = row >= 0 ? screen_at(float2(px) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, max(row, 0))].y), max(row, 0))
+                                               : float2(0, 0);
+                still_here = length(screen) <= 0.5 ? 1 : 0;
+            }
+            if (still_here != 0) u_cnt.InterlockedAdd(40, 1u);
+        }
+        u_cnt.InterlockedAdd(44, 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (still_here != 0 && id.x < w && id.y < h) {
+        u_enc[id.xy] = float4(0, 0, 0, 0);
+        u_mask[id.xy] = 1.0;
+    }
 }
 )" R"(
 // ---- A scene cut with no camera (the correction 2). DLSS is given vectors only, so a pair with
