@@ -94,7 +94,7 @@ std::atomic<bool> g_coarse_ever{false};
 std::atomic<uint64_t> g_coarse_draws{0}, g_coarse_sets{0}, g_coarse_restores{0}, g_coarse_unavailable{0};
 // What the most recent recording pinned for its scene draws: the sample, the depth it drew into and
 // whether its one full-size viewport was widened (that is part of where the picture landed).
-struct VpjPinned { uint64_t sample = 0, depth = 0; float border = 0.f; };
+struct VpjPinned { uint64_t depth = 0; SceneViewportSample viewport; };
 std::atomic<float> g_vpj_border{.5f}; // the widening the frame's sample needs (SetSceneViewportJitter)
 std::mutex g_vpj_pinned_m;
 VpjPinned g_vpj_pinned;
@@ -6238,7 +6238,12 @@ void vpj_before_draw_body(GL* l, uint64_t vertices, int* coarse_set)
             }
             if (!first_pin && ls->vpj_scene_border != border) ls->vpj_scene_mixed = true;
             ls->vpj_scene_border = border;
-            { std::lock_guard<std::mutex> pin(g_vpj_pinned_m); g_vpj_pinned = {sample, sel_depth, border}; }
+            {
+                std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
+                if (g_vpj_pinned.depth != sel_depth || g_vpj_pinned.viewport.packed != sample)
+                    g_vpj_pinned = {sel_depth, {}};
+                g_vpj_pinned.viewport.Include({sample, border, ls->vpj_scene_mixed});
+            }
             for (UINT i = 0; i < n; ++i) {
                 v[i].TopLeftX += dx;
                 v[i].TopLeftY += dy;
@@ -10796,21 +10801,20 @@ bool SceneRasterFor(ID3D12CommandList* list, uint64_t depth, SceneRaster& out)
     // frame being recorded now carries (a pin left from an earlier frame says nothing about this one).
     const uint64_t current = g_vpj.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> pin(g_vpj_pinned_m);
-    if (!current || g_vpj_pinned.sample != current || g_vpj_pinned.depth != depth) return false;
-    out = {g_vpj_pinned.sample, g_vpj_pinned.border, false};
+    const auto& viewport = g_vpj_pinned.viewport;
+    if (!current || viewport.packed != current || g_vpj_pinned.depth != depth || viewport.mixed_border) return false;
+    out = {viewport.packed, viewport.border, false};
     return true;
 }
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth, float* border)
+SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth)
 {
-    if (border) *border = 0.f;
     std::shared_lock<RegistryLock> lock(g_m);
     na_object_id id = 0;
     auto* ls = list ? list_state_locked(list, &id) : nullptr;
-    if (!ls) return 0;
+    if (!ls) return {};
     std::lock_guard<std::mutex> bl(ls->bind_m);
-    if (scene_depth && scene_depth != ls->vpj_depth) return 0;
-    if (border && ls->vpj_scene && !ls->vpj_scene_mixed) *border = ls->vpj_scene_border;
-    return ls->vpj_scene;
+    if (scene_depth && scene_depth != ls->vpj_depth) return {};
+    return {ls->vpj_scene, ls->vpj_scene_border, ls->vpj_scene_mixed};
 }
 void SetHookProfiling(bool enabled){g_cost_enabled.store(enabled,std::memory_order_relaxed);}
 void FormatHookCost(char* out, size_t n)
