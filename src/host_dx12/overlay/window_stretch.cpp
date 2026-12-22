@@ -117,8 +117,8 @@ bool switch_off(const std::wstring& exe)
 struct Reading {
     na::stretch::Measured m;
     uint32_t client_h = 0, picture_h = 0;
-    bool operator==(const Reading&) const = default;
 };
+bool operator==(const Reading& a, const Reading& b) { return a.m == b.m && a.client_h == b.client_h && a.picture_h == b.picture_h; }
 bool measure(const Api& api, HWND window, Reading& out)
 {
     const na::native_present::NativeScope native; // the real window, not the one a smaller-window game is told

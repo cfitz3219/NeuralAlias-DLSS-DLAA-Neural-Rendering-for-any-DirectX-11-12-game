@@ -16,8 +16,12 @@ struct Measured {
     uint32_t told_w = 0;         // the same width as the game is told
     uint32_t picture_w = 0;      // the picture the game shows
     uint32_t client_w = 0;       // the inside of the window as the game is told
-    bool operator==(const Measured&) const = default;
 };
+constexpr bool operator==(const Measured& a, const Measured& b)
+{
+    return a.handles_scaling == b.handles_scaling && a.monitor_dpi == b.monitor_dpi && a.window_dpi == b.window_dpi && a.real_w == b.real_w &&
+           a.told_w == b.told_w && a.picture_w == b.picture_w && a.client_w == b.client_w;
+}
 
 // All must agree: Windows says so, the screen is scaled above what the window is drawn for, the window really is larger
 // than the game is told by that amount, and the picture is not larger than the window the game is told.
