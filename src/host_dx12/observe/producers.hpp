@@ -550,8 +550,23 @@ void GetDrawReplayStats(DrawReplayStats* out);
 // frame in flight still uses them (call again later); never waits.
 bool ReleaseDrawReplayBuffers();
 bool DecodeSceneViewportJitter(uint64_t packed, uint32_t* frame, float* x, float* y);
-// Sample and widening from the same recording. Mixed viewport shapes have no common border.
-uint64_t ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth = 0, float* border = nullptr);
+// Zero is a real, unwidened viewport. A shared translation can still be used
+// for image motion when there is no single projection for the scene.
+struct SceneViewportSample {
+    uint64_t packed = 0;
+    float border = 0.f;
+    bool mixed_border = false, mixed_translation = false;
+    void Include(const SceneViewportSample& other)
+    {
+        if (!other.packed) return;
+        if (!packed) { *this = other; return; }
+        mixed_border |= other.mixed_border || border != other.border;
+        // Only the low 32 bits carry the two offsets. A reused command list
+        // can have a different recording frame and still use the same sample.
+        mixed_translation |= other.mixed_translation || uint32_t(packed) != uint32_t(other.packed);
+    }
+};
+SceneViewportSample ListSceneViewportJitter(ID3D12CommandList* list, uint64_t scene_depth);
 // shader_depth: meshes with the depth test off that took the sample because their shader reads a
 // sampled depth layer. shader_depth_refused: candidates that kept the game's viewport, by reason
 // (no layer, layer not read, writes the layer, one target, viewport not the scene's).
