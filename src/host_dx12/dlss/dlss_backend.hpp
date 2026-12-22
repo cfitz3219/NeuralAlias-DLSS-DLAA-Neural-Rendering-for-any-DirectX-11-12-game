@@ -319,6 +319,7 @@ void SetInitOwnOverrideForTests(bool (*init)(ID3D12Device* device, const wchar_t
 // Unit tests that count creations and releases one by one: no start-up warm-up of the levels and releases done
 // in place (off: the shipped behaviour, a background warm-up and releases on their own thread).
 void SetInlineForTests(bool inline_work);
+bool InlineForTests();
 // VARIANT: dlss/levels-warmed-at-start: before the session's first DLSS feature, make the levels' features exactly
 // as they will be asked for and release them again, on a background thread (the first real creation of each level
 // then costs what later ones do). The first Evaluate that makes a feature waits for it. false: not started (no

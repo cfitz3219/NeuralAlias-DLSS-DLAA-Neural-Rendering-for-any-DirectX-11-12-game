@@ -1201,7 +1201,9 @@ HRESULT present_texture(Chain& c, ID3D12CommandQueue* queue, ID3D12Resource* tex
         if (generated_index) na::latency::GeneratedPresent(engine_frame, false);
         else na::latency::EngineMark(engine_frame, na::latency::Phase::Present);
         na::latency::MarkPresentation(shot_id, dedicated, generated_index, false, S_OK, work != nullptr);
+        na::stall::Step show_step("presenter: Windows and the driver taking the picture");
         hr = pp && g_orig.present1 ? g_orig.present1(c.sc3.Get(), sync, pflags, pp) : g_orig.present(c.sc, sync, pflags);
+        show_step.End();
         na::latency::MarkPresentation(shot_id, dedicated, generated_index, true, hr, work != nullptr);
         if (generated_index) na::latency::GeneratedPresent(engine_frame, true);
         else na::latency::EngineMark(engine_frame, na::latency::Phase::Presented);
@@ -2791,7 +2793,10 @@ HRESULT Present(const PresentArgs& a)
     }
     g_presents_game.fetch_add(1, std::memory_order_relaxed);
     if (!c->queue) c->queue = a.queue;
-    if (!ensure_ready_locked(*c)) {
+    na::stall::Step ready_step("presenter: preparing its pictures and queues");
+    const bool ready = ensure_ready_locked(*c);
+    ready_step.End();
+    if (!ready) {
         set_reason("Presenter could not prepare the current game picture; retrying on the next frame.");
         const HRESULT removed = c->device ? c->device->GetDeviceRemovedReason() : S_OK;
         return FAILED(removed) ? removed : DXGI_ERROR_WAS_STILL_DRAWING;
@@ -3445,7 +3450,9 @@ HRESULT Present(const PresentArgs& a)
         }
         const uint32_t capacity = live ? (c->live_interps < na::fglive::kMaxGeneratedThisBuild ? c->live_interps : na::fglive::kMaxGeneratedThisBuild) : kMaxGenerated;
         const auto record_start = GetTickCount64();
+        na::stall::Step generate_step("Frame Generation: recording its work");
         count = c->external_owner ? 0 : fg::Generate(c->list_gen.Get(), c->device.Get(), fi, outs, capacity);
+        generate_step.End();
         const auto record_ms = GetTickCount64() - record_start;
         if (record_ms >= 100)
             na::eventlog::Emit("fg_live", "recording Frame Generation took %llu ms; generated=%u",

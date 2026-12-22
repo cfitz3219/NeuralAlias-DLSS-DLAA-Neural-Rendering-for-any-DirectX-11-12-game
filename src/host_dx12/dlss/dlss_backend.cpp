@@ -2163,6 +2163,7 @@ void SubmitOwnWork(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* con
     if (!submit || !submit(queue, count, lists)) queue->ExecuteCommandLists(count, lists);
 }
 void BackgroundThreadInit() { if (auto init = g_thread_init.load(std::memory_order_acquire)) init(); }
+bool InlineForTests() { return g_inline_for_tests.load(std::memory_order_relaxed); }
 void SetInlineForTests(bool inline_work) { g_inline_for_tests.store(inline_work, std::memory_order_relaxed); }
 
 bool WarmLevels(const EvalDesc& quality, const EvalDesc& performance)

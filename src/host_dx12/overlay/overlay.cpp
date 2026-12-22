@@ -5302,9 +5302,15 @@ struct ReflexFrame {
     {
         if (na::present::IsPresentThread()) return;
         counted = true;
+        const na::stall::Step step("latency: the graphics driver's own calls before the picture is shown");
         token = na::latency::GamePresentBegin(sc, flags, g_open.load(std::memory_order_acquire));
     }
-    ~ReflexFrame() { if (counted) na::latency::GamePresentEnd(token); }
+    ~ReflexFrame()
+    {
+        if (!counted) return;
+        const na::stall::Step step("latency: the wait before the game's next frame");
+        na::latency::GamePresentEnd(token);
+    }
     ReflexFrame(const ReflexFrame&) = delete;
     ReflexFrame& operator=(const ReflexFrame&) = delete;
 };
@@ -5324,8 +5330,12 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* sc, UINT sync, UINT flag
         // buffer when the presenter serves the chain: live Frame Generation); the Home menu then draws on
         // that D3D12 picture as it does for a DX12 game.
         const bool served = dx11_served(sc, flags);
+        na::stall::Step hand_step("DX11: the game's picture handed over to the D3D12 screen");
         na::on12::BeforePresent(sc, flags);
+        hand_step.End();
+        na::stall::Step scene_step("DX11: NeuralAlias work before the picture is shown");
         Native11Present frame(sc, flags, served);
+        scene_step.End();
         const uint64_t tp = qpc_us();
         HRESULT hr;
         na::native11::PresentClockBegin(); // processor stopwatch (native11_cpu_frame_split) on the proxy route
@@ -5389,8 +5399,12 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc, UINT sync, UINT fl
     if (api == na::on12::GraphicsApi::Dx11On12) return na::latency::DirectPresent(sc, [&] { return g_orig_present1(sc, sync, flags, pp); });
     if (api == na::on12::GraphicsApi::Dx11) {
         const bool served = dx11_served(sc, flags);
-        na::on12::BeforePresent(sc, flags); // DX11 proxy chain (see DetourPresent)
+        na::stall::Step hand_step("DX11: the game's picture handed over to the D3D12 screen"); // DX11 proxy chain (see DetourPresent)
+        na::on12::BeforePresent(sc, flags);
+        hand_step.End();
+        na::stall::Step scene_step("DX11: NeuralAlias work before the picture is shown");
         Native11Present frame(sc, flags, served);
+        scene_step.End();
         const uint64_t tp = qpc_us();
         HRESULT hr;
         na::native11::PresentClockBegin(); // processor stopwatch on the proxy route

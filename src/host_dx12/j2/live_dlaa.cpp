@@ -49,6 +49,7 @@
 #include "host_dx12/nr/nr_pass.hpp"
 #include "core/live_frame_gen.hpp"
 #include "core/retry_ladder.hpp"
+#include "core/first_setup.hpp"
 #include "host_dx12/nr/fg_states.hpp"
 #include "host_dx12/native11/depth_direction.hpp"
 #include "host_dx12/capture/j2_capture.hpp"
@@ -104,6 +105,7 @@
 #include <mutex>
 #include <vector>
 #include <string>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 
@@ -3078,9 +3080,25 @@ bool ensure_device(ID3D12CommandQueue* q)
     return true;
 }
 
+// NVIDIA's runtime takes over two seconds to start (2234 ms in a DirectX 12 game, Dec 22). As on DX11 (native_d3d11's
+// first set-up) that happens on a thread of its own: the game goes on drawing, and until DLSS is there its frames are
+// left as it drew them. `device` is only compared; everything but `state` is under g.m.
+struct DlssStart {
+    enum : int { Idle, Running, Finished };
+    std::atomic<int> state{Idle};
+    ID3D12Device* device = nullptr;
+    bool retried = false; // this start is one the Referee still waits to hear about
+};
+DlssStart& TheDlssStart() { static auto* s = new DlssStart; return *s; } // outlives a start still running at exit
+
 // DLSS on J2's device (our own NGX instance, data in %TEMP%\NeuralAlias-ngx).
 bool dlss_on()
 {
+    DlssStart& start = TheDlssStart();
+    if (start.state.load(std::memory_order_acquire) == DlssStart::Running) {
+        reason("DLSS is starting beside the game; its frames are left as it drew them meanwhile.");
+        return false;
+    }
     wchar_t path[MAX_PATH] = {};
     const DWORD n = GetTempPathW(MAX_PATH, path);
     if (!n || n >= MAX_PATH - 20) { reason("No folder for DLSS data."); return false; }
@@ -3091,9 +3109,11 @@ bool dlss_on()
     // The same rule as on DX11 (core/retry_ladder.hpp): a start that failed is made again after 5, 15 and
     // 60 seconds, then it stays off. Before this the device was remembered as failed and never tried again.
     static na::retry::Ladder start_retry; // every caller holds g.m
+    if (start.state.load(std::memory_order_acquire) == DlssStart::Finished && start.device != g.device.Get())
+        start.state.store(DlssStart::Idle, std::memory_order_release); // it was for a device the game no longer uses
     const uint64_t now_ms = GetTickCount64();
-    bool retried = false;
-    if (start_retry.down) {
+    bool retried = start.retried;
+    if (start_retry.down && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
         auto retry = start_retry;
         if (!retry.MayRun(now_ms, &retried) ||
             !na::referee_ledger::BeginChange(na::referee::Control::StartRetry, 1, 1,
@@ -3102,7 +3122,28 @@ bool dlss_on()
         na::dlss::ForgetFailedStart();
         na::eventlog::Emit("first_setup", "api=dx12 DLSS did not start earlier; the start is made again (try %u)", start_retry.retries);
     }
+    const bool inline_start = na::first_setup::InlineForTests().load(std::memory_order_relaxed) || na::dlss::InlineForTests();
+    if (!g.dlss_ready && !inline_start && start.state.load(std::memory_order_acquire) == DlssStart::Idle) {
+        start.device = g.device.Get();
+        start.retried = retried;
+        start.state.store(DlssStart::Running, std::memory_order_release);
+        try {
+            std::thread([device = g.device, folder = std::wstring(path)] {
+                na::dlss::BackgroundThreadInit(); // our own D3D12 work, never the game's
+                const uint64_t from = GetTickCount64();
+                const bool ok = na::dlss::EnsureOn(device.Get(), folder.c_str());
+                na::eventlog::Emit("first_setup", "api=dx12 DLSS %s on its own thread in %llu ms; the game went on drawing", ok ? "started" : "did NOT start",
+                                   static_cast<unsigned long long>(GetTickCount64() - from));
+                TheDlssStart().state.store(DlssStart::Finished, std::memory_order_release);
+            }).detach();
+            reason("DLSS is starting beside the game; its frames are left as it drew them meanwhile.");
+            return false;
+        } catch (...) { /* no thread: started here, as before */ }
+    }
+    // Started beside the game: this only takes the answer. Its device is already the bound one, or remembered as failed.
     const bool on = na::dlss::EnsureOn(g.device.Get(), path);
+    start.state.store(DlssStart::Idle, std::memory_order_release);
+    start.retried = false;
     if (on) start_retry.Reset();
     else if (!start_retry.down) start_retry.Fail(now_ms);
     {

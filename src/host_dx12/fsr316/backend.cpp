@@ -8,11 +8,13 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <new>
 #include <string>
+#include <thread>
 
 namespace na::fsr316 {
 namespace {
@@ -288,6 +290,37 @@ bool Upscale(void* handle, ID3D12GraphicsCommandList* list, const dlss::EvalDesc
     return true;
 }
 
+// Variant fg/fsr-made-beside-the-game. Making AMD's frame-generation provider on the frame held the game's thread
+// 2.8 s when Frame Generation was switched on (Stellaris, Dec 21).
+struct Generation::Creation {
+    enum State : int { Making, Made, Failed, GivenUp };
+    std::atomic<int> state{Making};
+    void* context = nullptr; // read by the owner only once Made
+};
+bool Generation::Start(ID3D12Device* device, const fg::FrameInfo& f, const fg::EvalInputs& in, uint32_t format, uint32_t flags)
+{
+    ffxCreateContextDescFrameGeneration d{};
+    d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+    d.flags = flags; d.displaySize = {f.width, f.height}; d.maxRenderSize = {in.render_w, in.render_h};
+    d.backBufferFormat = format;
+    try {
+        auto creation = std::make_shared<Creation>();
+        std::thread([creation, d, keep = ComPtr<ID3D12Device>(device)]() mutable {
+            dlss::BackgroundThreadInit(); // our own D3D12 work, not the game's
+            const auto began = Clock::now();
+            void* made = nullptr;
+            const bool ok = create316(fgapi(), keep.Get(), d.header, &made);
+            creation->context = made;
+            int expected = Creation::Making;
+            const bool wanted = creation->state.compare_exchange_strong(expected, ok ? Creation::Made : Creation::Failed);
+            if (!wanted && ok) fgapi().destroy(&made, nullptr); // switched off or resized meanwhile: nothing ever used it
+            na::eventlog::Emit("fsr316", "Frame Generation provider %s beside the game in %.0f ms%s", ok ? "made" : "NOT made",
+                               std::chrono::duration<double, std::milli>(Clock::now() - began).count(), wanted ? "" : " (no longer wanted)");
+        }).detach();
+        making_ = std::move(creation);
+    } catch (...) { return false; }
+    return true;
+}
 
 bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const fg::FrameInfo& f,
                         const fg::EvalInputs& in, ID3D12Resource* depth, ID3D12Resource* motion,
@@ -312,20 +345,28 @@ bool Generation::Record(ID3D12Device* device, ID3D12GraphicsCommandList* list, c
     if (in.mv_jittered) flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
     const bool changed = rw_ != in.render_w || rh_ != in.render_h || ow_ != f.width || oh_ != f.height ||
                          flags_ != flags || format_ != fmt || queue_ != f.queue;
-    if (context_ && (changed || failure_) && !Shutdown()) {
+    if ((context_ || making_) && (changed || failure_) && !Shutdown()) {
         *why = "FSR Frame Generation is waiting for the previous GPU work to finish.";
         return false;
     }
-    if (!context_) {
-        ffxCreateContextDescFrameGeneration d{};
-        d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
-        d.flags = flags; d.displaySize = {f.width, f.height}; d.maxRenderSize = {in.render_w, in.render_h};
-        d.backBufferFormat = fmt;
-        if (!create316(fgapi(), device, d.header, &context_)) {
-            *why = "FSR Frame Generation could not create the pinned 3.1.6 frame-generation provider."; return false;
+    if (making_) {
+        const int state = making_->state.load(std::memory_order_acquire);
+        if (state == Creation::Making) { *why = "FSR Frame Generation is starting; real frames are shown meanwhile."; return false; }
+        if (state == Creation::Made) context_ = making_->context;
+        making_.reset();
+        if (!context_) {
+            *why = failure_ = "FSR Frame Generation could not create the pinned 3.1.6 frame-generation provider."; return false;
         }
+        reset = true;
+    } else if (!context_) {
+        failure_ = nullptr; retry_ = false; // asked for again after a provider that was not made
+        if (!Start(device, f, in, fmt, flags)) {
+            *why = failure_ = "FSR Frame Generation could not start its own thread."; return false;
+        }
+        *why = "FSR Frame Generation is starting; real frames are shown meanwhile.";
         rw_ = in.render_w; rh_ = in.render_h; ow_ = f.width; oh_ = f.height;
-        flags_ = flags; format_ = fmt; queue_ = f.queue; reset = true;
+        flags_ = flags; format_ = fmt; queue_ = f.queue;
+        return false;
     }
     reset = reset || last_frame_ == UINT64_MAX || f.frame_id != last_frame_ + 1;
     if (in.camera_free && in.engine_frame && last_source_ && in.engine_frame != last_source_ + 1) reset = true;
@@ -396,6 +437,8 @@ bool Generation::Shutdown()
         const auto completed = fence_->GetCompletedValue();
         if (completed != UINT64_MAX && completed < fence_value_) return false;
     }
+    if (making_ && making_->state.exchange(Creation::GivenUp, std::memory_order_acq_rel) == Creation::Made)
+        fgapi().destroy(&making_->context, nullptr); // else its own thread lets it go
     if (context_) fgapi().destroy(&context_, nullptr);
     if (fence_) fence_->Release();
     *this = Generation{};

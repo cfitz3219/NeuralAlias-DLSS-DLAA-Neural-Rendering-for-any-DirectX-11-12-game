@@ -3,6 +3,8 @@
 #include "host_dx12/dlss/dlss_backend.hpp"
 #include "host_dx12/fg/frame_gen.hpp"
 
+#include <memory>
+
 namespace na::fsr316 {
 // AMD's signed x64 effect libraries live in fsr316/ beside the host module.
 // The DX11 bridge passes its same-adapter DX12 device to these same functions.
@@ -34,6 +36,11 @@ public:
     void Retry() { retry_ = failure_ != nullptr; }
     bool Shutdown(); // refuses while recorded work lacks a completed submission
 private:
+    // The provider is made on a thread of its own: the first one takes AMD's library seconds, and the game goes on
+    // meanwhile. Either side may be the last to let go of what it made.
+    struct Creation;
+    bool Start(ID3D12Device* device, const fg::FrameInfo& frame, const fg::EvalInputs& inputs, uint32_t format, uint32_t flags);
+    std::shared_ptr<Creation> making_;
     void* context_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
     ID3D12GraphicsCommandList* pending_ = nullptr;
