@@ -4898,8 +4898,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     g.stats.color_samples = cd.SampleDesc.Count;
     g.stats.depth_samples = dd.SampleDesc.Count;
     g.stats.depth_slices = dd.DepthOrArraySize;
-    // AA settings are not an eligibility condition. Each input is converted
-    // independently: a game may already have resolved color but retain MSAA depth.
+    // One rule for every kind of game anti-aliasing, in the same words on both APIs (Cort 2026-11-22): several samples per
+    // pixel in the scene's colour or depth mean the game's own is on, and DLAA stays off until it is switched off.
+    if (cd.SampleDesc.Count > 1 || dd.SampleDesc.Count > 1) {
+        static unsigned said = 0;
+        if (said < 4) {
+            ++said;
+            na::eventlog::Emit("dx12_game_aa", "frame=%llu color_samples=%u depth_samples=%u", static_cast<unsigned long long>(g.frame),
+                               cd.SampleDesc.Count, dd.SampleDesc.Count);
+        }
+        return phys_fail("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
+    }
     if (cd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
         reason("The scene colour or depth is not a 2D texture.");
         return false;
@@ -11504,7 +11513,7 @@ void Execute(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* li
         std::snprintf(why, sizeof why, "Live DLAA is running (inserted after the scene list; it draws %u other targets after the scene).", g.stats.later_passes);
         reason(why);
     } else if (before_reader) {
-        reason("Live DLAA is running before a later scene-colour reader; game AA remains enabled.");
+        reason("Live DLAA is running before a later scene-colour reader.");
     } else {
         reason("Live DLAA is running.");
     }

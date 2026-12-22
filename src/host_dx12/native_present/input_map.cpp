@@ -58,12 +58,12 @@ bool MapCursorWrite(int& x, int& y, const void* caller) {
 }
 bool MapClipRect(const RECT* requested, RECT& physical, const void* caller) {
     InputGeometry g;
-    if (!requested || !GameCaller(caller) || !GetInputGeometry(&g)) return false;
+    if (!requested || !GameCaller(caller) || !GetInputGeometry(&g, true)) return false; // made from the window size it is told
     physical = ToNativeClip(g,*requested); ++g_clip; return true;
 }
 bool MapClipRead(RECT* physical, const void* caller) {
     InputGeometry g;
-    if (!physical || !GameCaller(caller) || !GetInputGeometry(&g)) return false;
+    if (!physical || !GameCaller(caller) || !GetInputGeometry(&g, true)) return false;
     const auto a=ToGameScreen(g,{physical->left,physical->top}), b=ToGameScreen(g,{physical->right,physical->bottom});
     *physical={a.x,a.y,b.x,b.y}; return true;
 }

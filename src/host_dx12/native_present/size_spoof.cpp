@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <string>
 
 namespace na::native_present {
 namespace {
@@ -220,6 +221,49 @@ bool RegisterGameModule(const void* address) {
     g_game_module_count.store(n+1,std::memory_order_release);
     return true;
 }
+namespace {
+std::wstring module_path(HMODULE module) {
+    wchar_t path[1024] = {};
+    const DWORD n = GetModuleFileNameW(module, path, _countof(path));
+    return n && n < _countof(path) ? std::wstring(path, n) : std::wstring{};
+}
+std::wstring folder_of(const std::wstring& path) { return path.substr(0, path.find_last_of(L"\\/") + 1); }
+bool inside(const std::wstring& path, const std::wstring& folder) {
+    return !folder.empty() && path.size() > folder.size() && _wcsnicmp(path.c_str(), folder.c_str(), folder.size()) == 0;
+}
+void learn_module(const void* address, const char* why, bool in_game_folder) {
+    if (!address || GameModuleBase(address)) return;
+    HMODULE module = nullptr; // a class procedure of the other character set is a handle, not code: it has no module
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        static_cast<LPCWSTR>(address), &module) || !module) return;
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&LearnGameModules), &self);
+    if (module == self) return; // NeuralAlias itself always sees the real sizes
+    const std::wstring path = module_path(module);
+    wchar_t windows[MAX_PATH] = {};
+    const UINT n = GetSystemWindowsDirectoryW(windows, _countof(windows));
+    if (path.empty() || (n && n < _countof(windows) && inside(path, std::wstring(windows, n) + L"\\"))) return;
+    if (in_game_folder) {
+        if (!inside(path, folder_of(module_path(GetModuleHandleW(nullptr))))) return; // another program's overlay
+        const std::wstring name = path.substr(folder_of(path).size());
+        for (const wchar_t* wrapper : {L"dxgi.dll", L"d3d11.dll", L"d3d12.dll"})
+            if (_wcsicmp(name.c_str(), wrapper) == 0) return; // stands in for Windows' own file
+    }
+    const bool ok = RegisterGameModule(address);
+    na::eventlog::Emit("small_window", "game_module file=%ls why=%s registered=%d",
+                       path.substr(folder_of(path).size()).c_str(), why, ok ? 1 : 0);
+}
+}
+void LearnGameModules(HWND hwnd, const void* swapchain_caller) {
+    const NativeScope native;
+    // The class's procedure, not the window's current one: overlays put theirs on the window, never on the class.
+    if (hwnd && IsWindow(hwnd)) {
+        learn_module(reinterpret_cast<const void*>(GetClassLongPtrW(hwnd, GCLP_WNDPROC)), "window", false);
+        learn_module(reinterpret_cast<const void*>(GetClassLongPtrA(hwnd, GCLP_WNDPROC)), "window", false);
+    }
+    learn_module(swapchain_caller, "swap_chain", true);
+}
 bool InstallSizeHooks() {
     std::lock_guard<std::mutex> install(g_install_mutex);
     if (g_installed) return true;
@@ -275,7 +319,7 @@ void ObserveWindowMode(HWND hwnd, bool windowed) {
         g_state.mode_generation = ++g_next;
     }
 }
-bool GetInputGeometry(InputGeometry* out) {
+bool GetInputGeometry(InputGeometry* out, bool told) {
     if (!out) return false;
     const auto s = GetSizeState();
     if (!s.enabled) return false;
@@ -283,7 +327,7 @@ bool GetInputGeometry(InputGeometry* out) {
     RECT r{}; POINT origin{};
     if (!real_client(s.hwnd, &r) || r.right <= r.left || r.bottom <= r.top || !ClientToScreen(s.hwnd, &origin)) return false;
     r.left += origin.x; r.right += origin.x; r.top += origin.y; r.bottom += origin.y;
-    *out = {r, s.render, s.generation};
+    *out = {r, told ? advertised(s) : s.render, s.generation};
     return true;
 }
 bool RewriteClientRect(HWND hwnd, RECT* r) {
@@ -349,6 +393,10 @@ UINT DisplayChangeMessage() {
     static const UINT id = RegisterWindowMessageW(L"NeuralAlias.RenderSmall.DisplayChange.v1");
     return id;
 }
+UINT PositionMessage() {
+    static const UINT id = RegisterWindowMessageW(L"NeuralAlias.RenderSmall.Position.v1");
+    return id;
+}
 bool FollowWithResize(uint64_t token) {
     HWND hwnd = nullptr;
     {
@@ -356,7 +404,9 @@ bool FollowWithResize(uint64_t token) {
         if (!g_state.enabled || !token || g_state.request != token) return false;
         hwnd = g_state.hwnd;
     }
-    return PostMessageW(hwnd, ResizeMessage(), static_cast<WPARAM>(token), 0) != FALSE;
+    // As Windows does for a real resize: the changed position first, then the size.
+    const bool position = PositionMessage() && PostMessageW(hwnd, PositionMessage(), static_cast<WPARAM>(token), 0);
+    return PostMessageW(hwnd, ResizeMessage(), static_cast<WPARAM>(token), 0) || position;
 }
 uint64_t RequestRenderSize(Size render, bool force, bool display_change_first) {
     const UINT message = display_change_first ? DisplayChangeMessage() : ResizeMessage();
@@ -391,7 +441,7 @@ uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, WINDOWPOS& scratch) {
     auto s = GetSizeState();
     if (!for_window(s, hwnd)) return MessageAction::Forward;
-    if (msg == ResizeMessage() || msg == DisplayChangeMessage()) {
+    if (msg == ResizeMessage() || msg == DisplayChangeMessage() || msg == PositionMessage()) {
         if (!s.request || static_cast<uint64_t>(wp) != s.request) return MessageAction::Consume;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
@@ -410,6 +460,24 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
             if (GetScreenMap(&m) && m.primary)
                 lp = size_lparam(scaled(LOWORD(lp), m.sx), scaled(HIWORD(lp), m.sy));
             ++g_s_display_change;
+            return MessageAction::Changed;
+        }
+        if (msg == PositionMessage()) {
+            // Windowing libraries (SDL among them) read the window's size again only when its position or size changed.
+            // The real window stays where it is; the size carried and the one it reads are the told size.
+            RECT w{}, r{};
+            const BOOL got = g_window ? g_window(hwnd, &w) : GetWindowRect(hwnd, &w);
+            if (!got || !real_client(hwnd, &r)) return MessageAction::Consume;
+            const auto size = advertised(s);
+            scratch = {};
+            scratch.hwnd = hwnd;
+            scratch.x = w.left; scratch.y = w.top;
+            scratch.cx = bounded(int64_t(w.right - w.left) - (r.right - r.left) + size.w);
+            scratch.cy = bounded(int64_t(w.bottom - w.top) - (r.bottom - r.top) + size.h);
+            // SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE: Windows' default handling must not add a WM_SIZE of the real window.
+            scratch.flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0800 | 0x1000;
+            msg = WM_WINDOWPOSCHANGED; wp = 0; lp = reinterpret_cast<LPARAM>(&scratch);
+            ++g_position_messages;
             return MessageAction::Changed;
         }
         // This changes the logical render canvas, not the OS window state.
@@ -621,6 +689,53 @@ bool RewriteGameWindowPos(HWND hwnd, int* x, int* y, int* cx, int* cy, UINT flag
     ++g_s_moves; if (clamped) ++g_s_clamped;
     na::eventlog::Emit("virtual_screen", "window_pos game=%d,%d %dx%d physical=%d,%d %dx%d flags=0x%x clamped=%d",
         was_x, was_y, was_cx, was_cy, *x, *y, *cx, *cy, flags, clamped ? 1 : 0);
+    return true;
+}
+bool RewriteWindowLimits(HWND hwnd, const MINMAXINFO& before, MINMAXINFO* info) {
+    ScreenMap m;
+    if (!hwnd || !info || !GetScreenMap(&m) || hwnd != m.hwnd) return false;
+    RECT f{};
+    if (IsIconic(hwnd)) f = restored_frame(hwnd);
+    else {
+        RECT w{}, c{};
+        const BOOL got = g_window ? g_window(hwnd, &w) : GetWindowRect(hwnd, &w);
+        if (!got || !real_client(hwnd, &c)) return false;
+        f = {0, 0, (w.right - w.left) - (c.right - c.left), (w.bottom - w.top) - (c.bottom - c.top)};
+    }
+    const LONG fw = f.right - f.left, fh = f.bottom - f.top;
+    bool changed = false;
+    const auto size = [&changed](LONG was, LONG& v, LONG frame, double s) {
+        if (v == was) return; // Windows' own value: the real screen's
+        v = bounded(int64_t(frame) + std::llround(double(int64_t(v) - frame) / s));
+        changed = true;
+    };
+    size(before.ptMaxSize.x, info->ptMaxSize.x, fw, m.sx);
+    size(before.ptMaxSize.y, info->ptMaxSize.y, fh, m.sy);
+    size(before.ptMinTrackSize.x, info->ptMinTrackSize.x, fw, m.sx);
+    size(before.ptMinTrackSize.y, info->ptMinTrackSize.y, fh, m.sy);
+    // A fixed smallest size (1024x768, say) never forces the window past the size it really has.
+    const LONG most_w = bounded(int64_t(fw) + m.output.w), most_h = bounded(int64_t(fh) + m.output.h);
+    if (info->ptMinTrackSize.x != before.ptMinTrackSize.x) info->ptMinTrackSize.x = (std::min)(info->ptMinTrackSize.x, most_w);
+    if (info->ptMinTrackSize.y != before.ptMinTrackSize.y) info->ptMinTrackSize.y = (std::min)(info->ptMinTrackSize.y, most_h);
+    size(before.ptMaxTrackSize.x, info->ptMaxTrackSize.x, fw, m.sx);
+    size(before.ptMaxTrackSize.y, info->ptMaxTrackSize.y, fh, m.sy);
+    size(before.ptMaxPosition.x, info->ptMaxPosition.x, 0, m.sx);
+    size(before.ptMaxPosition.y, info->ptMaxPosition.y, 0, m.sy);
+    return changed;
+}
+bool RewriteClientArea(HWND hwnd, const RECT& window, RECT* client) {
+    ScreenMap m;
+    if (!hwnd || !client || IsIconic(hwnd) || !GetScreenMap(&m) || hwnd != m.hwnd) return false;
+    // A client area made from the window (the frame taken off, or nothing) fills it as it is; one made from the size the
+    // game believes it has fills it only once scaled back. Whichever comes closer to the window is what was meant.
+    const auto axis_real = [](LONG whole, LONG part, double s) -> LONG {
+        const double back = double(part) / s;
+        return std::abs(double(whole) - back) < std::abs(double(whole) - part) ? static_cast<LONG>(std::lround(back)) : part;
+    };
+    const LONG w = client->right - client->left, h = client->bottom - client->top;
+    const LONG rw = axis_real(window.right - window.left, w, m.sx), rh = axis_real(window.bottom - window.top, h, m.sy);
+    if (w <= 0 || h <= 0 || (rw == w && rh == h)) return false;
+    client->right = client->left + rw; client->bottom = client->top + rh;
     return true;
 }
 ScreenStats GetScreenStats() {
