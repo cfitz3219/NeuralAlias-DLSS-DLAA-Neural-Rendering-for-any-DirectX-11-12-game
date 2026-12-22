@@ -403,6 +403,8 @@ struct Ctx {
     ID3D11PixelShader* pixel_shader = nullptr; // context owns the binding
     uint64_t writer_shader = 0;
     bool pixel_shader_known = false;
+    bool single_sample = false;
+    bool pixel_linked = false;
     std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> screen_slots;
     // One scene-size intermediate whose producer has already passed the screen challenge.
     // D3D11 unbinds its input views when it is bound for writing. Track subsequent bindings.
@@ -496,6 +498,7 @@ struct Ctx {
         pixel_shader = nullptr;
         writer_shader = 0;
         pixel_shader_known = false;
+        single_sample = pixel_linked = false;
         screen_slots.reset();
         post = {};
         rt0 = depth = 0;
@@ -3871,6 +3874,7 @@ void STDMETHODCALLTYPE PSSetShader_d(ID3D11DeviceContext* c, ID3D11PixelShader* 
                                      ID3D11ClassInstance* const* instances, UINT count)
 {
     Ctx* x = Get(c);
+    if (x) x->pixel_linked = count != 0;
     if (x && (!x->pixel_shader_known || x->pixel_shader != shader)) {
         x->pixel_shader = shader;
         x->pixel_shader_known = true;
@@ -4450,25 +4454,24 @@ const char* WorldHoldName(WorldHold why)
 using CreatePixelShaderFn = HRESULT (STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**);
 CreatePixelShaderFn g_create_ps = nullptr;
 std::atomic<uint64_t> g_ps_known{0}, g_ps_unknown{0};
-// Block shading on thin surfaces (core/dxbc_centroid.hpp): the game's pixel shader is created with its
-// interpolated inputs declared centroid, so a block whose centre is off the surface is shaded on the surface.
-// One shader, the game's own: with one shading per pixel it behaves exactly as the game wrote it.
+// DX11 does not know the render target sample count at shader creation.
+// Keep the original shader and attach its optional coarse-shading variant to its lifetime.
+const GUID kCentroidShader = {0xb508e1dd, 0x4865, 0x480d, {0xae, 0xed, 0xb4, 0xc0, 0x2a, 0x2a, 0x02, 0xcb}};
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0};
 HRESULT STDMETHODCALLTYPE CreatePixelShader_d(ID3D11Device* dev, const void* code, SIZE_T size, ID3D11ClassLinkage* linkage, ID3D11PixelShader** out)
 {
-    HRESULT hr = E_FAIL;
-    bool made = false;
-    if (out && code && size && !t_inside && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
+    const HRESULT hr = g_create_ps(dev, code, size, linkage, out);
+    if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
+    if (!linkage && na::dxbc::g_shade_on_surface.load(std::memory_order_relaxed)) {
         std::vector<uint8_t> on_surface;
         const na::dxbc::Centroid how = na::dxbc::CentroidInputs(code, size, &on_surface);
         if (how == na::dxbc::Centroid::Changed || how == na::dxbc::Centroid::ChangedPartly) {
-            hr = g_create_ps(dev, on_surface.data(), on_surface.size(), linkage, out);
-            made = SUCCEEDED(hr);
+            ComPtr<ID3D11PixelShader> twin;
+            const bool made = SUCCEEDED(g_create_ps(dev, on_surface.data(), on_surface.size(), nullptr, &twin)) &&
+                twin && twin.Get() != *out && SUCCEEDED((*out)->SetPrivateDataInterface(kCentroidShader, twin.Get()));
             (made ? g_ps_on_surface : g_ps_on_surface_refused).fetch_add(1, std::memory_order_relaxed);
         } else if (how == na::dxbc::Centroid::Unchanged) g_ps_on_surface_same.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!made) hr = g_create_ps(dev, code, size, linkage, out); // the game's own program, untouched
-    if (FAILED(hr) || !out || !*out || !code || !size || t_inside) return hr;
     // Only the world drawn small reads these facts. While it is switched off (world_small_offered=0) the game's
     // shaders are not read at all, so loading and mid-play shader creation carry none of this work; a shader
     // made while it was off counts every bound view when it is switched on later (ScanWorldInputs).
@@ -5271,8 +5274,25 @@ void CompareWorldComposition(ID3D11DeviceContext* c, Ctx* x, Forward& forward, b
 }
 
 template<class Forward>
-void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward forward, bool repeatable = true)
+void ForwardGameDraw(ID3D11DeviceContext* c, Ctx* state, Forward issue_draw, bool repeatable = true)
 {
+    // The game keeps the original at all observable boundaries. Only substitute
+    // on a single-sample draw whose coarse rate actually took effect.
+    auto forward = [&] {
+        if (!state || !state->coarse_rate || !state->single_sample || !state->pixel_shader_known ||
+            !state->pixel_shader || state->pixel_linked || t_inside) { issue_draw(); return; }
+        ComPtr<ID3D11PixelShader> original;
+        if (state->deferred) original = state->pixel_shader; // getters are unavailable while recording
+        else c->PSGetShader(&original, nullptr, nullptr);
+        ComPtr<ID3D11PixelShader> twin;
+        UINT bytes = sizeof(ID3D11PixelShader*);
+        if (!original || original.Get() != state->pixel_shader ||
+            FAILED(original->GetPrivateData(kCentroidShader, &bytes, twin.GetAddressOf())) || !twin) { issue_draw(); return; }
+        auto bind = O(c, state).ps_shader;
+        bind(c, twin.Get(), nullptr, 0);
+        issue_draw();
+        bind(c, original.Get(), nullptr, 0);
+    };
     if (state && state->post.resource && (state->rt0 == state->post.resource || state->rt_count > 1))
         state->post = {};
     TscScope timed_forward(g_tsc_part_forward);
@@ -5750,6 +5770,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
     x->depth = IdOf(ds);
     x->rt_view = rt_use;
     x->ds_view = ds_use;
+    x->single_sample = false;
     x->depth_layer_target = x->material_layer_target = false;
     x->target_width = x->target_height = 0;
     UINT bound = 0;
@@ -5770,6 +5791,7 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
         Inside in;
         if (rt) {
             ResourceInfo info = InfoOf(rt, false);
+            x->single_sample = info.samples == 1;
             // As the game writes it: the view's format, or the texture's when the view names none.
             const uint32_t written = rt_use.format ? rt_use.format : info.format;
             info.float_colour = written == DXGI_FORMAT_R16G16B16A16_FLOAT || written == DXGI_FORMAT_R11G11B10_FLOAT ||
@@ -5782,7 +5804,9 @@ void TrackTargets(Ctx* x, UINT n, ID3D11RenderTargetView* const* rtvs, ID3D11Dep
             g_model.SetInfo(IdOf(rt), info);
         }
         if (ds) {
-            g_model.SetInfo(IdOf(ds), InfoOf(ds, true));
+            const ResourceInfo depth_info = InfoOf(ds, true);
+            x->single_sample = (!rt || x->single_sample) && depth_info.samples == 1;
+            g_model.SetInfo(IdOf(ds), depth_info);
             if (IdOf(ds) == g_model.Current().depth) {
                 if (g_depth_ref.Get() != ds) g_depth_ref = ds;
                 g_depth_view = ds_use;
