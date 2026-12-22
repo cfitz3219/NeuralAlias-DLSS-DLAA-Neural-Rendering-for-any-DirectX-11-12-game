@@ -135,6 +135,7 @@ struct Session {
     int replay_prev = -1;          // the buffer holding the last submitted frame's positions (-1 none)
     uint64_t replay_prev_frame = 0;
     std::vector<observe::ReplayRecord> replay_prev_draws;
+    float replay_prev_border = 0.f;
     uint64_t replay_fed_frame = 0; // the last frame DLSS got replay motion on
     // VARIANT: dlss/in-companion
     // DLSS runs in the 64-bit companion program instead of in this process (a 32-bit game cannot
@@ -1381,6 +1382,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
             replay_prev_used = s.replay_prev;
             rf.prev = s.replay_buffers[s.replay_prev].buffer.Get();
             rf.prev_draws = s.replay_prev_draws;
+            rf.prev_border = s.replay_prev_border;
         }
         // What the pass compares each draw with, to learn which move by themselves: the camera this
         // frame used, or with no camera the screen motion fitted for this pair (as the DX12 host).
@@ -2056,6 +2058,7 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
     if (replay_cur >= 0) {
         s.replay_prev = replay_cur;
         s.replay_prev_frame = frame.frame;
+        s.replay_prev_border = frame.raster.applied && frame.raster.viewport ? frame.raster.border : 0.f;
         s.replay_prev_draws = std::move(replay_draws);
     } else {
         s.replay_prev = -1;
