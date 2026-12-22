@@ -2999,6 +2999,21 @@ HRESULT Present(const PresentArgs& a)
     c->shown_full = true;
     if (c->scaled && upscaled) { // the full-size picture: Neural Rendering, then the menu on it
         if (a.frame) a.frame(a.queue, s.real_copy.Get(), a.user);
+        else {
+            // A route with no frame callback (native DX11: its frame work is done before Present) gets Neural Rendering
+            // here, exactly as it does on a picture that was not drawn smaller. The frame callback does it otherwise.
+            const auto source = !delivered_picture.owns_temporal_inputs ? nr::FrameSource::External :
+                                delivered_picture.native11 ? nr::FrameSource::Dx11 : nr::FrameSource::Dx12;
+            const bool submitted = delivered_picture.swapchain == a.sc && delivered_picture.submitted &&
+                                   !delivered_picture.stale_recording;
+            if (live && want_fg && nr::Requested(settings::Get())) {
+                // Frame Generation builds its pictures from the upscaler's picture without the interface, which Neural
+                // Rendering has not touched: processing only the shown picture would make real and generated pictures
+                // differ. Said in the menu and the log instead of staying silent.
+                nr::NoteWaiting("Neural Rendering waits while Frame Generation is on at Quality and Performance in this game.");
+            } else
+                NeuralRendering(a.queue, s.real_copy.Get(), a.color_space, {source, delivered_picture.ordinal, submitted});
+        }
         if (a.menu) a.menu(a.sc, a.queue, s.real_copy.Get(), a.user);
     }
     // A failed upscale must never enqueue the previous contents of this slot.
