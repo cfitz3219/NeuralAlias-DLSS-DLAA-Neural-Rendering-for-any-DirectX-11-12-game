@@ -3660,8 +3660,8 @@ void make_pso_twins(IUnknown* pso, const void* rs, Make make, RecipeFn&& recipe_
 
 // Block shading on thin surfaces (core/dxbc_centroid.hpp), one rule with the DX11 route (native11/provider.cpp):
 // the game's pipeline is made with its pixel shader's interpolated inputs declared centroid, so a block whose
-// centre is off the surface is shaded on the surface. One pipeline, the game's own: with one shading per pixel
-// it behaves exactly as the game wrote it. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
+// centre is off the surface is shaded on the surface. MSAA and forced multisampling keep the
+// original interpolation and its gradients. New-style (DXIL) shaders too (core/dxil_centroid.hpp); one that
 // cannot be rewritten in place is counted (new_style_left) and left as it is.
 std::atomic<uint64_t> g_ps_on_surface{0}, g_ps_on_surface_same{0}, g_ps_on_surface_refused{0}, g_ps_on_surface_new_style{0},
     g_ps_on_surface_partly{0}; // rewritten with some new-style inputs left as they were
@@ -3688,7 +3688,8 @@ HRESULT STDMETHODCALLTYPE D_CreateGraphicsPipelineState(ID3D12Device* dev, const
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const game = d;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC on_surface{};
     std::vector<uint8_t> on_surface_ps;
-    if (d && depth.outermost() && on_surface_shader(d->PS, on_surface_ps)) {
+    if (d && depth.outermost() && d->SampleDesc.Count == 1 && d->RasterizerState.ForcedSampleCount <= 1 &&
+        on_surface_shader(d->PS, on_surface_ps)) {
         on_surface = *d;
         on_surface.PS = {on_surface_ps.data(), on_surface_ps.size()};
         d = &on_surface;
@@ -3789,15 +3790,20 @@ HRESULT STDMETHODCALLTYPE D_CreatePipelineState(ID3D12Device2* dev, const D3D12_
     if (d && d->pPipelineStateSubobjectStream && depth.outermost()) {
         const auto* bytes = static_cast<const uint8_t*>(d->pPipelineStateSubobjectStream);
         size_t ps_at = SIZE_MAX;
+        bool single_sample = true; // the default when SAMPLE_DESC is absent
         for (size_t at = 0; at + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= d->SizeInBytes;) {
             const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(bytes + at);
             const size_t n = sub_size(type);
             if (!n || at + n > d->SizeInBytes) { ps_at = SIZE_MAX; break; } // a stream this reader cannot follow is left alone
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS) ps_at = at;
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC && inner_of<DXGI_SAMPLE_DESC>(bytes + at).Count != 1)
+                single_sample = false;
+            if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER && inner_of<D3D12_RASTERIZER_DESC>(bytes + at).ForcedSampleCount > 1)
+                single_sample = false;
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) on_surface_cached = at;
             at += n;
         }
-        if (ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
+        if (single_sample && ps_at != SIZE_MAX && on_surface_shader(inner_of<D3D12_SHADER_BYTECODE>(bytes + ps_at), on_surface_ps)) {
             on_surface_stream.assign(bytes, bytes + d->SizeInBytes);
             const D3D12_SHADER_BYTECODE ps{on_surface_ps.data(), on_surface_ps.size()};
             std::memcpy(on_surface_stream.data() + ps_at + offsetof(Sub<D3D12_SHADER_BYTECODE>, inner), &ps, sizeof ps);
