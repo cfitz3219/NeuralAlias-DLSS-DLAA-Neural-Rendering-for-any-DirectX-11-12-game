@@ -1,5 +1,7 @@
 #include "sharpen_pipeline.hpp"
 #include "host_dx12/color/color_space.hpp"
+#include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/dlss/scene_alpha.hpp"
 #include "host_dx12/settings.hpp"
 #include <algorithm>
 #include <atomic>
@@ -10,12 +12,26 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 #include "sharpen_programs_built.inc"
-enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100, Display };
+enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100, Display,
+                   OptionsKeepAlpha, FullKeepAlpha };
 constexpr D3D12_SHADER_BYTECODE kShaders[] = {
     {kOptions, sizeof kOptions}, {kFull, sizeof kFull}, {kPacked49, sizeof kPacked49},
     {kPacked50, sizeof kPacked50}, {kPacked100, sizeof kPacked100},
     {kDisplay, sizeof kDisplay},
+    {kOptionsKeepAlpha, sizeof kOptionsKeepAlpha}, {kFullKeepAlpha, sizeof kFullKeepAlpha},
 };
+
+bool Make(ID3D12Device* device, Pass& pass, PSO variant)
+{
+    if (!pass.attempted[variant]) {
+        pass.attempted[variant] = true;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = pass.root.Get();
+        pso.CS = kShaders[variant];
+        if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[variant])))) pass.shaders[variant].Reset();
+    }
+    return pass.shaders[variant] != nullptr;
+}
 
 bool Bounded(DXGI_FORMAT fmt)
 {
@@ -50,9 +66,22 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     return SUCCEEDED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[Options])));
 }
 
+bool CanKeepAlpha(ID3D12Device* device, Pass& pass, uint32_t slots, ID3D12Resource* game_picture,
+                  uint32_t w, uint32_t h, DXGI_FORMAT format)
+{
+    if (!device || !game_picture) return false;
+    const D3D12_RESOURCE_DESC d = game_picture->GetDesc();
+    if (d.Width != w || d.Height != h || !(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        dlss::scene_alpha::View(format) == DXGI_FORMAT_UNKNOWN) return false;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format, {}, {}}; // the alpha is read back through the output's own view
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
+        !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) return false;
+    return Init(device, pass, slots) && Make(device, pass, OptionsKeepAlpha) && Make(device, pass, FullKeepAlpha);
+}
+
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
-            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values)
+            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values, bool keep_alpha)
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
@@ -69,14 +98,16 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     }
     if (values != Values::AsStored) variant = Display;
     if (variant != Options) {
-        if (!pass.attempted[variant]) {
-            pass.attempted[variant] = true;
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-            pso.pRootSignature = pass.root.Get();
-            pso.CS = kShaders[variant];
-            if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[variant])))) pass.shaders[variant].Reset();
-        }
-        if (!pass.shaders[variant]) { variant = Options; values = Values::AsStored; }
+        if (!Make(device, pass, variant)) { variant = Options; values = Values::AsStored; }
+    }
+    // The same program with the output's alpha left alone: Options and Full only, as the packed format holds none and
+    // Display is for a finished picture, whose alpha no game reads.
+    keep_alpha = keep_alpha && (variant == Options || variant == Full) && CanKeepAlpha(device, pass, slots, output, w, h, fmt);
+    if (keep_alpha) {
+        variant = variant == Options ? OptionsKeepAlpha : FullKeepAlpha;
+        static eventlog::Edge edge;
+        if (edge.Changed((int64_t(w) << 32) ^ (int64_t(h) << 8) ^ int64_t(fmt)))
+            eventlog::Emit("scene_alpha", "upscaler=FSR3.1 kept by the sharpener, %ux%u format=%d", w, h, static_cast<int>(fmt));
     }
     const auto cpu = [&](UINT offset) {
         auto handle = pass.heap->GetCPUDescriptorHandleForHeapStart();
