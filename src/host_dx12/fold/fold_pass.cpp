@@ -22,8 +22,8 @@ using Microsoft::WRL::ComPtr;
 namespace na::fold {
 namespace {
 
-static_assert(j2::PresetFor(j2::kPresetAuto, ShownQuality(dlss::Quality::DLAA, Mode::Quality), j2::PresetRoute::Fold) == 11u);
-static_assert(j2::PresetFor(j2::kPresetAuto, ShownQuality(dlss::Quality::DLAA, Mode::Performance), j2::PresetRoute::Fold) == 11u);
+static_assert(j2::PresetFor(j2::kPresetAuto, ShownQuality(dlss::Quality::DLAA, Mode::Quality), j2::PresetRoute::Fold) == 13u);
+static_assert(j2::PresetFor(j2::kPresetAuto, ShownQuality(dlss::Quality::DLAA, Mode::Performance), j2::PresetRoute::Fold) == 13u);
 static_assert(j2::PresetFor(13u, ShownQuality(dlss::Quality::DLAA, Mode::Quality), j2::PresetRoute::Fold) == 13u);
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)

@@ -132,9 +132,10 @@ enum class PresetRoute : uint8_t { InFrame, SmallWindow, Fold };
 constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality, PresetRoute route = PresetRoute::InFrame)
 {
     if (setting != kPresetAuto) return setting; // a letter picked in the menu: obeyed on every route until the level changes
-    if (quality == dlss::Quality::DLAA) return 11u; // K at full size, whichever route shows it (Cort, 2026-12-21)
-    if (route == PresetRoute::Fold) return 11u; // K at every level (Cort, 2026-12-20)
-    return 13u; // M at Quality and Performance (Cort, 2026-12-21)
+    (void)route; // the level alone decides; the routes are kept apart for the checks below
+    // Cort, 2026-12-21: K for DLAA, M for Quality and Performance. Measured on captured frames: at full size M twinkles
+    // about 9x more than K; on the Fold's own inputs M keeps about twice the detail for much the same twinkle.
+    return quality == dlss::Quality::DLAA ? 11u : 13u;
 }
 // The letter the menu shows: the picked one, or the one the chosen level selects by itself. Both menus ask here.
 uint32_t ModelShown();
@@ -153,7 +154,7 @@ static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxQuality, PresetRoute::Sma
 static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::SmallWindow) == 13u);
 static_assert(PresetFor(11u, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 11u);
 static_assert(PresetFor(12u, dlss::Quality::DLAA) == 12u);
-static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 11u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 13u);
 static_assert(PresetFor(12u, dlss::Quality::MaxPerformance, PresetRoute::Fold) == 12u);
 static_assert(PresetFor(0u, dlss::Quality::MaxPerformance) == 0u);
 bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
