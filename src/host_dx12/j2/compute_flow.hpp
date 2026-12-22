@@ -151,9 +151,9 @@ void SetNeighbourTwoGrid(bool on);
 // Off: withheld places stay as measure left them. For the replay's comparison; no setting reaches it.
 void SetWithheldEngineRecovery(bool on);
 // VARIANT: motion/still-means-still
-// On by default. Frame::total only: motion that does not add up over the last pairs is a still screen seen through
-// the jitter, and is handed on as none (flow_shaders.hpp settle). Off, the total field is handed on as measured.
-// For the replay's with/without comparison; no setting reaches it. Read at each Record.
+// On by default. Frame::total only: where the picture is the same as in the frame that had this frame's jitter
+// sample (normally one cycle ago), nothing moved, and that is handed on (flow_shaders.hpp same_tiles, same_still).
+// Off: the total field is handed on as measured. For the replay's comparison; no setting reaches it. Read at each Record.
 void SetStillMeansStill(bool on);
 // VARIANT: motion/flow-input-prefilter
 // Off by default: with the neighbour motion it did not help on WWII (4.08 % -> 4.11 %, more misses on still scenery),
@@ -205,6 +205,7 @@ struct Stats {
     // written; 3 and 6 are not used). Kept apart from `sum`: those count residuals against a camera.
     uint64_t total_frames=0,total_pairs=0,total_sum[8]{},total_sum_pairs=0;
     uint64_t neighbour_pairs=0,neighbour_moved=0,neighbour_last_moved=0; // VARIANT motion/neighbour-motion: pairs it ran on, pixels it moved (all, last pair)
+    uint64_t same_pairs=0;uint32_t same_tiles=0,same_still=0; // VARIANT motion/still-means-still: pairs held against the frame with the same sample; the last one's tiles, and those found still
     uint64_t engine_candidates=0; // of those, pairs the frame candidates reconsidered (flow/frame-candidates-for-nvidia)
     uint64_t engine_pairs=0; // pairs whose vectors came from the other engine (Frame::engine_grid) instead of the AMD search
     uint64_t sampled_pairs=0; // total pairs whose `measure` decided only the pixels a folded level keeps (Frame::sample_x)
