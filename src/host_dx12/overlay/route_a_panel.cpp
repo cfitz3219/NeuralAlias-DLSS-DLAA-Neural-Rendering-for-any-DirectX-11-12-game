@@ -1492,7 +1492,8 @@ static void DrawLiveFrameGeneration()
     // Switching OFF is always allowed; switching on only when NVIDIA's runtime says it can run here
     // (before DLSS has started it cannot know yet, so the choice is accepted and applied then).
     const bool waiting = !can && std::strstr(why, "waiting for DLSS") != nullptr;
-    ImGui::BeginDisabled(!can && !on && !waiting);
+    const bool failed = na::present::FrameGenFailure() != 0;
+    ImGui::BeginDisabled(failed || (!can && !on && !waiting));
     if (choice >= offered) choice = offered - 1;
     if (Combo("fglive", &choice, kItems, offered, DropdownWidth())) na::present::SetFrameGeneration(static_cast<uint32_t>(choice));
     ImGui::EndDisabled();
@@ -1513,7 +1514,9 @@ static void DrawLiveFrameGeneration()
     const auto lv = na::present::GetLiveStats();
     const auto hud = na::j2::GetLiveHudStatsAnyApi();
     char line[320];
-    if (!can && !waiting) StatusLine(2, why);
+    char sign[64];
+    if (failed) { if (na::present::FrameGenSign(sign, sizeof sign)) StatusLine(2, sign); }
+    else if (!can && !waiting) StatusLine(2, why);
     else if (!on) StatusLine(0, waiting ? why : "Off. Pictures are presented exactly as the game renders them.");
     else {
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"

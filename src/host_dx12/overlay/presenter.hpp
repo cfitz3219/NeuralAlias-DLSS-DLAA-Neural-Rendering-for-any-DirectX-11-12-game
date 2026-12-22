@@ -157,6 +157,13 @@ void SetFrameGenModel(uint32_t model);
 // Frame Generation Off / x2 / x3 from either Home menu (generated = pictures made per real frame, 0 = Off).
 // Turning it on with no model chosen yet for this game selects Fast (na::fglive::ModelToAskWhenTurnedOn).
 void SetFrameGeneration(uint32_t generated);
+// Frame Generation was switched on and could not start (core/live_frame_gen.hpp, kFail...): it is Off and stays
+// locked until it can run. 0: no failure.
+uint32_t FrameGenFailure();
+// It failed because the interface was not found: that search goes on while Frame Generation is Off.
+bool FrameGenLooking();
+// For the menus, once per frame they draw: the short sign with the error code. False once it has been seen for a few seconds.
+bool FrameGenSign(char* text, size_t n);
 // V-Sync On / Off from either Home menu, remembered per game, live. On: tear-free, fixed Frame Generation
 // holds the game to the screen's ceiling. Off: output runs free past the refresh rate and may tear.
 void SetFrameGenVsync(bool on);
@@ -241,10 +248,6 @@ struct LiveStats {
     // x2 chosen and no generated picture for more than a second: how long, and why in plain words.
     uint32_t waiting_ms = 0;
     char waiting[200] = "";
-    // The menu pauses Frame Generation, so while it is open the live reason says only that. This is how the last play
-    // ended: 0 pictures were being generated (or Off), 1 still being prepared, 2 the interface was not found, 3 other.
-    uint32_t blocked = 0;
-    char blocked_why[200] = "";
 };
 LiveStats GetLiveStats();
 

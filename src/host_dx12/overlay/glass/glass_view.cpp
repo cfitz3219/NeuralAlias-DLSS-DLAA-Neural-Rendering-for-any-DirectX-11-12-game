@@ -191,7 +191,6 @@ bool View::Create(Rml::Context* context, const std::string& rml, std::string& er
         if (args.empty()) return;
         const int n = args[0].Get<int>(-1);
         if (n < 0 || n > 2 || n == fg_count_) return;
-        if (n > 0 && !fg_can_ && fg_count_ == 0) return; // switching off is always allowed
         if (n == 2 && !fg_x3_) return;                  // greyed: the card makes one extra picture at most
         if (actions_.set_frame_generation) actions_.set_frame_generation(n);
     });

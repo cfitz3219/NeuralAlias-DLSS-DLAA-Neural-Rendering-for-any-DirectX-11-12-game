@@ -575,15 +575,11 @@ void FillSnapshot(Snapshot& s, const char* game)
     char why[160]{};
     const bool can = na::fg::Available(why, sizeof why);
     // Before DLSS has started the runtime cannot know yet: the choice is accepted and applied then.
-    s.fg_can = can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr;
-    s.fg_note.clear();
-    if (s.fg_offered && !s.fg_can) s.fg_note = why; // x2 and x3 are greyed: say why
-    else if (s.fg_offered && fg_on) {
-        const auto live = na::present::GetLiveStats();
-        if (live.blocked == 1) s.fg_note = "Frame Generation was still being prepared when this menu opened.";
-        else if (live.blocked == 2) s.fg_note = "Frame Generation has not started: this game's interface could not be told apart from its picture yet. NeuralAlias keeps looking while you play.";
-        else if (live.blocked) s.fg_note = std::string("Frame Generation has not started: ") + live.blocked_why;
-    }
+    // After a failure it shows Off and stays locked until it can run.
+    s.fg_can = !na::present::FrameGenFailure() && (can || fg_on || std::strstr(why, "waiting for DLSS") != nullptr);
+    char sign[64]{};
+    if (s.fg_offered) na::present::FrameGenSign(sign, sizeof sign);
+    s.fg_note = sign;
 }
 
 Actions HostActions(void (*open_full_menu)(), void (*close)())

@@ -449,6 +449,35 @@ struct HudTraceRetry {
     void Reset() { misses = 0; }
 };
 
+// Frame Generation was switched on and never makes a picture: when to stop waiting and say so. Only play counts
+// (menu closed), and only while DLAA delivers the scene, so boot screens, loading and main menus never do. A
+// legitimate wait (the game alone is faster than the display, the copy point is being tried out) does not count.
+constexpr uint32_t kFailNone = 0;
+constexpr uint32_t kFailInterface = 1; // FG-01 the interface is not told apart from the scene
+constexpr uint32_t kFailMemory = 2;    // FG-02 its textures could not be made (graphics memory)
+constexpr uint32_t kFailRuntime = 3;   // FG-03 the NVIDIA or FSR runtime refused or stopped
+constexpr uint32_t kFailUnavailable = 4; // FG-04 not possible here: a missing file, the graphics card, the picture format
+constexpr uint32_t kFailOther = 5;     // FG-05 anything else; the log has the reason
+struct FailureWatch {
+    static constexpr double kLimitMs = 10000.; // the interface search has made about six tries by then
+    double waited_ms = 0;
+    // Once per present. True: this start has failed.
+    bool Observe(bool on, bool play, bool scene, bool generated, bool waiting, double frame_ms)
+    {
+        if (!on || generated) { waited_ms = 0; return false; }
+        if (!play || !scene || waiting || !(frame_ms > 0.)) return false;
+        waited_ms += frame_ms < 100. ? frame_ms : 100.; // one long stall is not ten seconds of play
+        return waited_ms >= kLimitMs;
+    }
+};
+inline uint32_t FailureCode(bool format_ok, bool available, bool latched, bool textures_ready, bool interface_missing)
+{
+    if (!format_ok || !available) return kFailUnavailable;
+    if (latched) return kFailRuntime;
+    if (!textures_ready) return kFailMemory;
+    return interface_missing ? kFailInterface : kFailOther;
+}
+
 // Only Dynamic adapts to the display. Fixed and the fixed-only backend always
 // reset this history, even when switching directly out of a Dynamic pause.
 // Only actual real-frame arrivals can establish that the game alone exceeds the
