@@ -6,6 +6,7 @@
 
 #include "core/frame_contract.hpp"
 #include "core/stall_watch.hpp"
+#include "host_dx12/dlss/scene_alpha.hpp"
 #include "host_dx12/fsr316/backend.hpp"
 
 #include <wrl/client.h>
@@ -1297,6 +1298,7 @@ void Shutdown()
             if (feature.handle) fsr316::DestroyUpscale(feature.handle);
             feature = Feature{};
         }
+        scene_alpha::Release();
     }
     g.fsr = false;
     g_choice_here.store(false, std::memory_order_release);
@@ -1951,6 +1953,17 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const EvalDesc& d, bool* history_
     if (g.fsr) {
         ok = fsr316::Upscale(ft.handle, list, d, reset);
         if (!ok) latch("FSR 3.1.6 rejected the reconstruction dispatch.");
+        else if (d.keep_scene_alpha) {
+            // FSR writes 1 into every pixel's alpha; DLSS hands the game's own through.
+            const char* why = "";
+            const bool kept = scene_alpha::Record(list, d, &why);
+            static na::eventlog::Edge edge;
+            const auto out_format = d.output->GetDesc().Format;
+            if (edge.Changed((int64_t(out_format) << 8) ^ (int64_t(d.view_id) << 20) ^ (kept ? 1 : 0)))
+                na::eventlog::Emit("scene_alpha", "upscaler=FSR3.1 view=%llu format=%d %ux%u -> %ux%u kept=%d%s%s", static_cast<unsigned long long>(d.view_id),
+                                   static_cast<int>(out_format), d.render_w, d.render_h, d.out_w, d.out_h, kept ? 1 : 0,
+                                   kept ? "" : " why=", kept ? "" : why[0] ? why : "the picture has no alpha");
+        }
     }
 #if defined(NA_HAVE_NGX_SDK)
     else ok = dispatch_ngx_locked(ft.handle, list, d, reset);
