@@ -2382,17 +2382,14 @@ bool Record(Session& s, Handover& h)
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
     // a second list as if DLSS had run. Whether it really did is known at submission (below).
     ID3D12GraphicsCommandList* before_dlss = nullptr;
-    // Decided before the upscaler: the sharpener that follows writes the game's alpha when it can (sharpen::GameAlpha), else
-    // the upscaler's own small pass does (EvalDesc::keep_scene_alpha). At full size and on the Fold the sharpened picture is
-    // written over the game's own full-size colour, which still holds that alpha.
+    // Decided before the upscaler: the sharpener that follows keeps the game's alpha when it can (sharpen::CanKeepAlpha), else
+    // the upscaler's own small pass puts it back (EvalDesc::keep_scene_alpha). At full size and on the Fold the sharpened
+    // picture is written over the game's own full-size colour, which still holds that alpha.
     const uint32_t sharpen_slider = (std::min)(h.sharpness_slider, 100u);
     const uint32_t sharpen_strength = h.deferred ? 0u : settings::SharpenStrength(sharpen_slider, tool == Tool::Sharpen);
-    j2::sharpen::GameAlpha game_alpha{};
-    if (fsr && !s.companion && !physical && sharpen_strength &&
-        j2::sharpen::CanCarry(s.device.Get(), s.sharpening, kSlots, {slot.color.Effects()}, slot.color.Effects(), out_w, out_h, cf)) {
-        game_alpha.picture = slot.color.Effects();
-        eval.keep_scene_alpha = false;
-    }
+    const bool sharpen_keeps_alpha = fsr && !s.companion && !physical && sharpen_strength &&
+        j2::sharpen::CanKeepAlpha(s.device.Get(), s.sharpening, kSlots, slot.color.Effects(), out_w, out_h, cf);
+    if (sharpen_keeps_alpha) eval.keep_scene_alpha = false;
     bool evaluated = false;
     if (s.companion) {
         if (eval.color != slot.color.Effects()) {
@@ -2641,7 +2638,7 @@ bool Record(Session& s, Handover& h)
         Barrier(list, slot.output.Effects(), kWrite, kRead);
         Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
         if (j2::sharpen::Record(s.device.Get(), s.sharpening, list, slot.output.Effects(), sharp_target.Effects(),
-                                 out_w, out_h, sharpen_strength, cf, index, kSlots, j2::sharpen::Values::AsStored, game_alpha)) {
+                                 out_w, out_h, sharpen_strength, cf, index, kSlots, j2::sharpen::Values::AsStored, sharpen_keeps_alpha)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);
             sharpened = tool == Tool::Sharpen ? sharpen_slider / 2 : sharpen_slider;

@@ -164,7 +164,7 @@ struct PendingHistory {
     na::j2::compute_flow::Ticket compute_flow_prime; // a folded level's first picture, recorded beside the whole-picture pair (folded flow)
     uint32_t depth_source=0, camera_source=0;
     uint64_t camera_age=0;
-    bool sets_j2_output = false, output_from_sharp = false;
+    bool sets_j2_output = false, output_from_sharp = false, output_kept = true;
     bool keep_reset = false; // a repeated frame: DLSS did not run, a pending history reset still applies
     neural_alias::JitterMode jitter_history{};
     uint64_t selection_version = 0; // live scene selection this evaluation used (same epoch = same version)
@@ -260,6 +260,7 @@ struct State {
     ComPtr<ID3D12Resource> color_in; // plain copy of the scene colour's first slice / mip (DLSS input)
     ComPtr<ID3D12Resource> sharp;    // NeuralAlias Sharpening output (when sharpening is on)
     bool output_from_sharp = false; // texture last committed as the final J2 picture
+    bool output_kept = true;        // false: that picture is not kept past its frame (nothing to repeat)
     ComPtr<ID3D12Resource> jshift;   // jitter-shifted colour for DLAA (UNORDERED_ACCESS between uses)
     MsaaResolve msaa;
     UINT samples = 1, depth_samples = 1, sample_quality = 0, depth_quality = 0;
@@ -2483,7 +2484,7 @@ std::atomic<uint64_t> g_folded_nvidia_pairs{0}; // level pairs measured by NVIDI
 std::atomic<uint64_t> g_fold_delivered_frames{0};
 void depth_feed_locked(UINT upto); // below, with the rest of the depth direction evidence
 void committed_sources(const PendingHistory& p) {
-    if (p.sets_j2_output) g.output_from_sharp = p.output_from_sharp;
+    if (p.sets_j2_output) { g.output_from_sharp = p.output_from_sharp; g.output_kept = p.output_kept; }
     if (!p.keep_reset && p.scene_inputs[0] && p.scene_inputs[1]) g.last_scene_inputs = p.scene_inputs;
     if (p.folded && g_last_fold_frame != g.frame) {
         g_last_fold_frame = g.frame;
@@ -2705,10 +2706,10 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 sharpen::Pass g_sharpen;
 bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
                       ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
-                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, sharpen::GameAlpha alpha = {})
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, bool keep_alpha = false)
 {
     return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
-                           strength, format, slot, 2 * kRing, values, alpha);
+                           strength, format, slot, 2 * kRing, values, keep_alpha);
 }
 sharpen::Picture g_sharpen_stretched; // the finished picture of a frame DLSS did not upscale
 
@@ -3036,9 +3037,9 @@ void fold_advance(bool running)
     }
 }
 // Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
-bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt, sharpen::GameAlpha alpha)
+bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt, ID3D12Resource* target, bool keep_alpha)
 {
-    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, sharpen::Values::AsStored, alpha);
+    return target && sharpen_dispatch(l, g.output.Get(), target, g.ow, g.oh, percent, fmt, g.slot, sharpen::Values::AsStored, keep_alpha);
 }
 
 bool ensure_device(ID3D12CommandQueue* q)
@@ -5081,7 +5082,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         rw = g.jit.ew; rh = g.jit.eh; ow = w; oh = h;
     }
     // A repeat needs a DLSS result of this scene's size to copy back; the output is at ow x oh.
-    const bool can_repeat = windowed && g.output && g.ow == w && g.oh == h && g.color_format == cf && g.cam_f1;
+    const bool can_repeat = windowed && g.output && g.output_kept && g.ow == w && g.oh == h && g.color_format == cf && g.cam_f1;
     if (repeat_only && !can_repeat) { reason("Projection window: nothing to repeat for this frame."); return false; }
 
     // Camera first (nothing is allocated for a frame that cannot run); the tracker
@@ -5276,7 +5277,7 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             !texture(w, h, DXGI_FORMAT_R32G32_FLOAT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.motion) ||
             !texture(w, h, DXGI_FORMAT_R8_UINT, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.provenance) ||
             !texture(ow, oh, cf, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.output) ||
-            !texture(w, h, cf, false, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.color_in) ||
+            !texture(w, h, cf, true, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g.color_in) ||
             !texture(ow, oh, cf, true, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, g.sharp)) {
             g.output.Reset();
             reason("Could not allocate the DLAA working textures.");
@@ -6433,17 +6434,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::dlss::WarmLevels(q, p);
         }
     }
-    // Decided before the upscaler: the sharpener that follows writes the game's alpha when it can (sharpen::GameAlpha), else
-    // the upscaler's own small pass does (EvalDesc::keep_scene_alpha).
+    // Decided before the upscaler: the sharpener that follows keeps the game's alpha when it can (sharpen::CanKeepAlpha), else
+    // the upscaler's own small pass puts it back (EvalDesc::keep_scene_alpha). It is then written over our copy of the game's
+    // full-size colour, as on the DX11 route. Not with a projection window, whose result may be shown again next frame, nor
+    // when this frame did not make that copy itself.
     const int debug_view = g_debug_view.load(std::memory_order_relaxed);
     const bool debug_shown = debug_view >= 1 && debug_view <= 3;
     const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u
         : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
-    sharpen::GameAlpha game_alpha{};
-    if (fsr && sharpen_strength && sharpen::CanCarry(g.device.Get(), g_sharpen, 2 * kRing, {g.color_in.Get()}, g.sharp.Get(), g.ow, g.oh, cf)) {
-        game_alpha.picture = g.color_in.Get();
-        e.keep_scene_alpha = false;
-    }
+    const bool sharpen_keeps_alpha = fsr && sharpen_strength && !windowed && !skip_color &&
+        sharpen::CanKeepAlpha(g.device.Get(), g_sharpen, 2 * kRing, g.color_in.Get(), g.ow, g.oh, cf);
+    if (sharpen_keeps_alpha) e.keep_scene_alpha = false;
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
     if (inl) na::gputime::End(l);
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
@@ -6731,10 +6732,12 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         } else if (sharpen_strength) {
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
+            if (sharpen_keeps_alpha) add(b, g.color_in.Get(), NPSR, UAV);
             flush(l, b);
-            if (sharpen_record(l, sharpen_strength, cf, game_alpha)) {
+            ID3D12Resource* const sharpened = sharpen_keeps_alpha ? g.color_in.Get() : g.sharp.Get();
+            if (sharpen_record(l, sharpen_strength, cf, sharpened, sharpen_keeps_alpha)) {
                 recorded(Tool::Sharpen);
-                result = g.sharp.Get();
+                result = sharpened;
                 ++g.stats.sharpened_frames;
             }
             add(b, g.output.Get(), NPSR, UAV);
@@ -6782,6 +6785,8 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     // Repeat reads the texture that this recording actually delivered, after submission.
     pending.sets_j2_output = evaluated;
     pending.output_from_sharp = result == g.sharp.Get();
+    pending.output_kept = result != g.color_in.Get(); // the next frame's copy of the scene goes over that one
+    if (sharpen_keeps_alpha && evaluated) { flush(l, b); add(b, g.color_in.Get(), UAV, NPSR); }
     add(b, g.motion.Get(), NPSR, UAV);
     flush(l, b);
     const bool closed = inl ? true : SUCCEEDED(l->Close()); // the game closes its own list

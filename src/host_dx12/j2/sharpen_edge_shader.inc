@@ -1,12 +1,9 @@
 R"(
 Texture2D<float4> colorFrame : register(t0);
 RWTexture2D<float4> outputFrame : register(u0);
-// Whose alpha the result carries. 0: the input's. 1: the game's picture beside it. 2: the game's picture, which the
-// result is written over (sharpen_pipeline.hpp, GameAlpha).
-#if SHARP_ALPHA == 1
-Texture2D<float4> gameFrame : register(t1);
-#define RESULT_ALPHA gameFrame[p].a
-#elif SHARP_ALPHA == 2
+// The result carries the input's alpha, or keeps the one already in the output: the game's picture, which the result is
+// written over (sharpen_pipeline.hpp, CanKeepAlpha).
+#if SHARP_KEEP_ALPHA
 #define RESULT_ALPHA outputFrame[p].a
 #else
 #define RESULT_ALPHA sampleColor.a
