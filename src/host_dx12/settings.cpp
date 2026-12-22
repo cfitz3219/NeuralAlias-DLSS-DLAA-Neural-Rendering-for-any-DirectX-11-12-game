@@ -162,20 +162,9 @@ void load_from(const wchar_t* ini, bool only_if_present,Settings& target=g_setti
             (void)detail_total; (void)detail_end;
             target.j2_texture_detail_x100.store(kTextureDetailAuto);
         }
-        // [j2] preset_v2: "auto", a letter J..M (NGX value = letter - 'A' + 1), "default", or a
-        // number. Without it, the old [j2] preset key: its "L" was the old default (every save
-        // wrote it), so it becomes Automatic. Keep all other legacy choices.
-        wchar_t pz[16] = {};
-        GetPrivateProfileStringW(L"j2", L"preset_v2", L"", pz, 16, ini);
-        const bool v2 = pz[0] != 0;
-        if (!v2) GetPrivateProfileStringW(L"j2", L"preset", L"auto", pz, 16, ini);
-        uint32_t pv = 255;
-        if (!_wcsicmp(pz, L"auto")) pv = 255;
-        else if (pz[0] >= L'0' && pz[0] <= L'9') pv = static_cast<uint32_t>(_wtoi(pz));
-        else if (!_wcsicmp(pz, L"default")) pv = 0;
-        else if (pz[0] && !pz[1]) { const wchar_t c = towupper(pz[0]); pv = (c >= L'A' && c <= L'Z') ? static_cast<uint32_t>(c - L'A' + 1) : 255; }
-        if (!v2 && pv == 12) pv = 255;
-        target.j2_preset.store(pv > 26 && pv != 255 ? 255 : pv);
+        // The DLSS model: each level selects its own letter, and a picked one lasts until the level is changed or the
+        // game is closed (Cort 2026-12-21). A letter saved by an earlier build ([j2] preset, preset_v2) is not taken up.
+        target.j2_preset.store(255);
         const uint32_t sm = GetPrivateProfileIntW(L"j2", L"scale_mode", 0, ini);
         target.j2_scale_mode.store(sm > 4 ? 0 : sm);
         const uint32_t jf = GetPrivateProfileIntW(L"j2", L"jitter_conv_flow", 0, ini);
@@ -291,7 +280,7 @@ void describe_effective()
         "j2.hud_nis=%u(%s) j2.scale_mode=%u(%s) j2.mip_bias_x100=%d(%s) dlss.mode=%u(%s) dlss.preset=%d(%s) j2.camera=%d(%s)",
         g_ini_defaults, g_ini_user,
         kObjectFlowLoosen, "builtin",
-        g_settings.j2_preset.load(), [] { const char* s = source_of(L"j2", L"preset_v2"); return strcmp(s, "builtin") ? s : source_of(L"j2", L"preset"); }(),
+        g_settings.j2_preset.load(), "level",
         g_settings.j2_sharpness.load(), [] {
             const char* source = "builtin";
             for (const auto* key : {L"sharpen_v2", L"sharpen", L"sharpness"}) {
@@ -478,14 +467,9 @@ bool SaveFromWorker()
     swprintf_s(v, L"%d", g_settings.j2_camera.load());
     ok &= WritePrivateProfileStringW(L"j2", L"camera", v, ini) != 0;
     {
-        const uint32_t pv = g_settings.j2_preset.load();
-        if (pv == 255) swprintf_s(v, L"auto");
-        else if (pv >= 1 && pv <= 26) swprintf_s(v, L"%c", static_cast<wchar_t>(L'A' + pv - 1));
-        else swprintf_s(v, L"default");
-        ok &= WritePrivateProfileStringW(L"j2", L"preset_v2", v, ini) != 0;
-        // Older builds read [j2] preset: they get L for Automatic.
-        if (pv == 255) swprintf_s(v, L"L");
-        ok &= WritePrivateProfileStringW(L"j2", L"preset", v, ini) != 0;
+        // Never a picked DLSS model (see load_from). Earlier builds read these two keys: both say automatic to them.
+        ok &= WritePrivateProfileStringW(L"j2", L"preset_v2", L"auto", ini) != 0;
+        ok &= WritePrivateProfileStringW(L"j2", L"preset", L"L", ini) != 0;
         swprintf_s(v, L"%u", g_settings.j2_scale_mode.load());
         ok &= WritePrivateProfileStringW(L"j2", L"scale_mode", v, ini) != 0;
 

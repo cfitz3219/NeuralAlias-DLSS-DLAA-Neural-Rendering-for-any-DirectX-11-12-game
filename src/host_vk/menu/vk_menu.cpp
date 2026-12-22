@@ -455,10 +455,6 @@ void GreyOut(Rml::ElementDocument* d)
             const auto click=e->GetAttribute<Rml::String>("data-event-click", "");
             if (click=="set_dlss_model(12)" || click=="set_dlss_model(13)") SetGrey(e);
         }
-        auto* label=seg->GetParentNode()->GetFirstChild();
-        if (label && !label->IsClassSet("vk-model-explained")) {
-            label->SetInnerRML("DLSS Model (Auto uses K)"); label->SetClass("vk-model-explained",true);
-        }
     }
     GreySegment(d, "fmseg"); // Frame Gen Model
     GreySegment(d, "nmseg"); // Neural Rendering model
@@ -483,7 +479,7 @@ void FillSnapshot(State& s)
     n.sharpness_offered = true;
     n.sharpness = s.services.sharpness ? s.services.sharpness() : 0;
     n.dlss_model_offered = true;
-    n.dlss_model = s.services.dlss_model ? s.services.dlss_model() : 255;
+    n.dlss_model = static_cast<int>(na::vk::EffectiveModel(static_cast<uint32_t>(s.services.dlss_model ? s.services.dlss_model() : 255)));
     n.jitter_r2 = s.services.jitter_r2 ? s.services.jitter_r2() : true;
     n.fg_offered = true;
     n.fg_can = false;

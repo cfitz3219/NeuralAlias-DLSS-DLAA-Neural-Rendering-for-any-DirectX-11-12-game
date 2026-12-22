@@ -8954,6 +8954,13 @@ uint32_t SmallWindowLevel()
 {
     return g_render_small.load(std::memory_order_relaxed) && na::present::Scaling() ? SmallLevelFor(na::present::RenderScale()) : 0u;
 }
+uint32_t ModelShown()
+{
+    const na::settings::Settings& st = na::settings::Get();
+    const uint32_t fold = st.j2_fold_mode.load();
+    const uint32_t level = st.small_window.load() || st.level_window_test.load() ? st.level_window_asked.load() : fold;
+    return PresetFor(st.j2_preset.load(), WorldQuality(level), fold && !SmallWindowLevel() ? PresetRoute::Fold : PresetRoute::SmallWindow);
+}
 bool LodSelectable()
 {
     const na::settings::Settings& st = na::settings::Get();

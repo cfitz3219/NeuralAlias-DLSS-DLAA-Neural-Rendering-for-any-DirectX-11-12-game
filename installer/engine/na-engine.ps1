@@ -271,9 +271,9 @@ try {
     $fsrFiles = @(if ($wantFsr) { $FsrOwned | Where-Object { $names -contains "fsr316\$_" } })
     if ($wantFsr -and $fsrFiles.Count -lt 2) { Stop-With 'This build does not carry the FSR 3.1 files.' 'Choose DLSS, or use an installer that includes FSR 3.1.' }
 
-    # Let the displayed level choose the model on a fresh install, on either API.
+    # The level on screen chooses the DLSS model, so no letter is carried over.
     # Keep the player's existing picture settings when updating.
-    $keep = @{ sharpness = '100'; preset = 'auto'; preset_v2 = ''; mip_bias = '-1.0'; flow_loosen = '50' }
+    $keep = @{ sharpness = '100'; mip_bias = '-1.0'; flow_loosen = '50' }
     if (Test-Path -LiteralPath $Manifest) {
         $old = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
         if (-not $old.restoredUtc) { Log 'An earlier install of this game is recorded: removing it first.'; Invoke-Rollback $Manifest $Evid; Step 0 }
@@ -401,8 +401,8 @@ flow_loosen=$($keep['flow_loosen'])
 mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
-preset=$($keep['preset'])
-preset_v2=$($keep['preset_v2'])
+preset=auto
+preset_v2=auto
 route=auto
 capture_frames=12
 capture_auto=0
@@ -443,8 +443,8 @@ flow_loosen=$($keep['flow_loosen'])
 mip_bias=$($keep['mip_bias'])
 mip_bias_live=1
 sharpness=$($keep['sharpness'])
-preset=$($keep['preset'])
-preset_v2=$($keep['preset_v2'])
+preset=auto
+preset_v2=auto
 route=auto
 capture_frames=12
 capture_auto=0

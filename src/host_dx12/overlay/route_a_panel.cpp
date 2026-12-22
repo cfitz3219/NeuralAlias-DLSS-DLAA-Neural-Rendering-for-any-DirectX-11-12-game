@@ -1002,6 +1002,7 @@ void DrawLiveDlaa()
                 const bool picked = ImGui::Selectable(kLevels[i], i == level) && i != level;
                 if (picked && window_test) {
                     fs.level_window_asked.store(storage[i]);
+                    fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The same as in the glass menu: a hand-picked LOD bias ends with the level it was picked for.
                     if (fs.small_window.load() && fs.j2_texture_detail_x100.load() <= 0) {
                         fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -1010,6 +1011,7 @@ void DrawLiveDlaa()
                     na::eventlog::Emit("glass_menu", "action=level value=%s level_window_test=1 (smaller window, no block shading)", kLevels[i]);
                 } else if (picked) {
                     fs.j2_fold_mode.store(storage[i]);
+                    fs.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
                     // The LOD bias sets itself for the new level; a number picked by hand ends here.
                     if (fs.j2_texture_detail_x100.load() <= 0) {
                         fs.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -1137,19 +1139,17 @@ void DrawLiveDlaa()
             Hint("Checking automatic HUD separation; DLSS keeps running during the checks.");
     }
     if (!fsr) {
-        // DLSS render preset. NGX values: J 10, K 11, L 12, M 13; 0 = NVIDIA's default;
-        // Automatic uses the delivered level.
-        static const char* kLivePresets[] = {"Automatic (K / M)", "L (all modes)", "M (all modes)", "K", "J", "NVIDIA default"};
-        static const uint32_t kLiveValues[] = {na::j2::kPresetAuto, 12, 13, 11, 10, 0};
+        // The DLSS model (NGX render preset: J 10, K 11, L 12, M 13). The level selects one; another can be picked.
+        static const char* kLivePresets[] = {"L", "M", "K", "J"};
+        static const uint32_t kLiveValues[] = {12, 13, 11, 10};
         na::settings::Settings& ss = na::settings::Get();
-        const uint32_t cur = ss.j2_preset.load();
+        const uint32_t cur = na::j2::ModelShown();
         int idx = 0;
-        for (int i = 0; i < 6; ++i) if (kLiveValues[i] == cur) idx = i;
-        BeginRow("DLSS preset", "Automatic uses K for DLAA. For Quality and Performance it uses M when the game's picture is drawn smaller, and K when only its shading is upscaled. Pick a letter to use that model at every level. Changing models restarts DLSS history for one frame.", S(220));
+        for (int i = 0; i < 4; ++i) if (kLiveValues[i] == cur) idx = i;
+        BeginRow("DLSS Model", "Each level selects its own model. You can pick another; it stays until you change the level or close the game.", S(220));
         ImGui::SetNextItemWidth(S(220));
-        if (ImGui::Combo("##j2preset", &idx, kLivePresets, 6)) {
-            ss.j2_preset.store(kLiveValues[idx]);
-            na::settings::Save();
+        if (ImGui::Combo("##j2preset", &idx, kLivePresets, 4)) {
+            ss.j2_preset.store(kLiveValues[idx]); // not saved
         }
         EndRow();
     }
