@@ -4841,7 +4841,19 @@ int small_window_mode(uint64_t now, na::native_present::ctl::Extent scene, bool 
     // Rule (c) at the refresh cap: the game thread's own work this frame (GameWorkClock), the same on DX11 and DX12.
     const double work_ms = g_game_work_us.load(std::memory_order_relaxed) / 1000.0;
     const sw::Plan p = sw::Frame(now, level, scene.w && scene.h, away || g_open.load(std::memory_order_relaxed), fg, work_ms,
-                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused());
+                                 static_cast<double>(na::present::GetStats().display_hz), !away && !na::j2::Paused(), na::j2::PausedByPlayer());
+    {   // The level waits at the game's full size, and why.
+        static uint32_t s_held = 0;
+        const sw::Status s = sw::Get();
+        const uint32_t held = (s.held_game_aa ? 1u : 0u) | (s.held_off ? 2u : 0u);
+        if (held != s_held) {
+            s_held = held;
+            char row[200];
+            snprintf(row, sizeof row, "small_window held=%u level=%u why=%s\r\n", held ? 1u : 0u, level,
+                     held & 2u ? "switched_off" : held ? "game_anti_aliasing_on" : "none");
+            status_note(row);
+        }
+    }
     {   // Seems slower than DLAA: DLAA is measured at the same place first. Said at the start and the end of each check.
         static uint32_t s_checks = 0, s_passed = 0;
         const sw::Status s = sw::Get();
@@ -6489,8 +6501,10 @@ void SetSmallWindowRoute(bool on, bool dx12, const char* unavailable)
 bool UpscaleAtPresent(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t rw, uint32_t rh,
                       ID3D12Resource* out, uint32_t ow, uint32_t oh, bool hdr, void* user)
 {
-    return na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
-                                   : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
+    const bool shown = na::on12::NativeRoute() ? na::native_d3d11::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user)
+                                               : na::j2::PresentUpscale(queue, frame, rw, rh, out, ow, oh, hdr, user);
+    na::native_present::small_window::Upscaled(shown && !na::present::UpscaleWasMissed());
+    return shown;
 }
 
 int CurrentPageIndex() { return static_cast<int>(na::menu::CurrentPage()) - 1; }

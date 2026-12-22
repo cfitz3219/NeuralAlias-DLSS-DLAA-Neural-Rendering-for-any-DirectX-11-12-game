@@ -56,6 +56,7 @@
 #include "host_dx12/native11/viewport_jitter.hpp"
 #include "host_dx12/native11/coarse11.hpp"
 #include "host_dx12/native11/gpu_frame_split.hpp"
+#include "host_dx12/native_present/small_window.hpp"
 #include "providers/camera/camera_admission.hpp"
 #include "providers/camera/camera_tracker.hpp"
 
@@ -6609,6 +6610,8 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         // draw straight onto the screen with no later read, and then no frame is ever handed over: say why here.
         static bool several = false;
         const bool now = picked.valid() && (picked.color_info.samples > 1 || picked.depth_info.samples > 1);
+        // Handed-over frames are judged where they arrive; this speaks for the frames that never are.
+        if (picked.valid() && !g_frame_delivered) native_present::small_window::GameAntiAliasing(now);
         if (now) SetReason("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
         if (now != several) {
             several = now;

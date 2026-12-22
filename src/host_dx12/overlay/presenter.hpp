@@ -95,6 +95,7 @@ void UpscaleHudFreeWritten(bool copy_point_judged);
 // The upscaler had no DLSS for this frame and wrote a stretched picture into `out` (it returns true): a miss, which the
 // presenter may answer by leaving the last picture on screen (a miss repeats a frame). Same thread and call as above.
 void UpscaleMissed();
+bool UpscaleWasMissed(); // on this thread, since the presenter last asked for an upscale
 // [present] present_dlaa=1: at scale 1.0 the presenter still hands the frame to the upscaler
 // (render == output, DLSS runs as DLAA at Present). Set before the swap chain's first GetBuffer.
 void SetPresentDlaa(bool on);

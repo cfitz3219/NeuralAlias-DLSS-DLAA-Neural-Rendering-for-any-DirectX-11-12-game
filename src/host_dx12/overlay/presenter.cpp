@@ -2386,6 +2386,7 @@ thread_local ID3D12Resource* t_upscale_hudfree = nullptr;
 thread_local bool t_upscale_hudfree_written = false, t_upscale_hudfree_judged = false, t_upscale_missed = false;
 ID3D12Resource* UpscaleHudFreeTarget() { return t_upscale_hudfree; }
 void UpscaleMissed() { t_upscale_missed = true; }
+bool UpscaleWasMissed() { return t_upscale_missed; }
 void UpscaleHudFreeWritten(bool copy_point_judged)
 {
     if (!t_upscale_hudfree) return;

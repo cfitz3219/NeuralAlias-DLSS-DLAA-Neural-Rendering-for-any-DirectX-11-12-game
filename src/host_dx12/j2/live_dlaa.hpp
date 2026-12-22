@@ -42,6 +42,7 @@ bool Configured();          // enabled at start-up (the overlay shows its sectio
 void EnableRelativeSceneCamera(bool on);
 void SetPaused(bool paused); // the overlay's on/off switch (history resets on resume)
 bool Paused();
+bool PausedByPlayer(); // the player's own switch; a before/after comparison pauses without it
 enum class ComparisonPhase { Idle, Before, After };
 void SetComparisonPhase(ComparisonPhase phase);
 // Debug view (replaces the DLAA result): 0 off, 1 motion vectors, 2 fine motion

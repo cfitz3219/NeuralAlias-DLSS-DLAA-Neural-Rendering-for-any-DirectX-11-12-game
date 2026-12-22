@@ -52,6 +52,7 @@
 #include "host_dx12/overlay/presenter.hpp"
 #include "host_dx12/native11/hud_free.hpp"
 #include "host_dx12/color/color_space.hpp"
+#include "host_dx12/native_present/small_window.hpp"
 #include "core/fold_shading.hpp"
 #include <d3dcompiler.h>
 #include "core/shader_cache.hpp"
@@ -1155,10 +1156,12 @@ bool EvaluateFrameTimed(void* context, const native11::SceneFrame& frame)
                 na::eventlog::Emit("native11_game_aa", "color_samples=%u depth_samples=%u", cd.SampleDesc.Count,
                                    dd.SampleDesc.Count ? dd.SampleDesc.Count : 1);
             }
+            native_present::small_window::GameAntiAliasing(true); // the smaller window waits at full size meanwhile
             return Skip("NeuralAlias cannot run DLAA on top of in-game anti-aliasing. Please disable all in-game AA.");
         }
         return Skip("Scene texture layout unsupported (mip, array slice or active area outside the texture).");
     }
+    native_present::small_window::GameAntiAliasing(false);
     auto cf = static_cast<DXGI_FORMAT>(c.view_format);
     // VARIANT: colour/srgb-view-as-stored
     // A picture the game writes through an sRGB view holds
