@@ -2705,10 +2705,10 @@ bool debug_record(ID3D12GraphicsCommandList* l, int mode, ID3D12Resource* out, D
 sharpen::Pass g_sharpen;
 bool sharpen_dispatch(ID3D12GraphicsCommandList* list, ID3D12Resource* input,
                       ID3D12Resource* output, uint32_t w, uint32_t h, uint32_t strength,
-                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored)
+                      DXGI_FORMAT format, UINT slot, sharpen::Values values = sharpen::Values::AsStored, sharpen::GameAlpha alpha = {})
 {
     return sharpen::Record(g.device.Get(), g_sharpen, list, input, output, w, h,
-                           strength, format, slot, 2 * kRing, values);
+                           strength, format, slot, 2 * kRing, values, alpha);
 }
 sharpen::Picture g_sharpen_stretched; // the finished picture of a frame DLSS did not upscale
 
@@ -3036,9 +3036,9 @@ void fold_advance(bool running)
     }
 }
 // Retained for the standalone NIS test helper; the live slider uses NeuralAlias Sharpening only.
-bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt)
+bool sharpen_record(ID3D12GraphicsCommandList* l, uint32_t percent, DXGI_FORMAT fmt, sharpen::GameAlpha alpha)
 {
-    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot);
+    return g.sharp && sharpen_dispatch(l, g.output.Get(), g.sharp.Get(), g.ow, g.oh, percent, fmt, g.slot, sharpen::Values::AsStored, alpha);
 }
 
 bool ensure_device(ID3D12CommandQueue* q)
@@ -6433,6 +6433,17 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
             na::dlss::WarmLevels(q, p);
         }
     }
+    // Decided before the upscaler: the sharpener that follows writes the game's alpha when it can (sharpen::GameAlpha), else
+    // the upscaler's own small pass does (EvalDesc::keep_scene_alpha).
+    const int debug_view = g_debug_view.load(std::memory_order_relaxed);
+    const bool debug_shown = debug_view >= 1 && debug_view <= 3;
+    const uint32_t sharpen_strength = debug_shown || smear == 3 ? 0u
+        : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen);
+    sharpen::GameAlpha game_alpha{};
+    if (fsr && sharpen_strength && sharpen::CanCarry(g.device.Get(), g_sharpen, 2 * kRing, {g.color_in.Get()}, g.sharp.Get(), g.ow, g.oh, cf)) {
+        game_alpha.picture = g.color_in.Get();
+        e.keep_scene_alpha = false;
+    }
     const bool evaluated = na::dlss::Evaluate(l, e, &history_reset);
     if (inl) na::gputime::End(l);
     {   // One DLSS feature at a time (the fold block above): the view the old mode used is released on the
@@ -6713,16 +6724,15 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
     if (fold_shown != na::fold::Mode::Off) fold_done(l, fold_shown);
     ID3D12Resource* result = g.output.Get();
     if (evaluated) {
-        const int dv = g_debug_view.load(std::memory_order_relaxed);
-        if (dv >= 1 && dv <= 3) {
+        if (debug_shown) {
             b.push_back(uav_barrier(g.output.Get()));
             flush(l, b);
-            debug_record(l, dv, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
-        } else if (const uint32_t pct = smear == 3 ? 0u : na::settings::SharpenStrength(na::settings::Get().j2_sharpness.load(std::memory_order_relaxed), tool == Tool::Sharpen)) {
+            debug_record(l, debug_view, g.output.Get(), cf, g.ow, g.oh, g.rw, g.rh, g.slot); // replaces the DLAA result with the debug picture
+        } else if (sharpen_strength) {
             b.push_back(uav_barrier(g.output.Get()));
             add(b, g.output.Get(), UAV, NPSR);
             flush(l, b);
-            if (sharpen_record(l, pct, cf)) {
+            if (sharpen_record(l, sharpen_strength, cf, game_alpha)) {
                 recorded(Tool::Sharpen);
                 result = g.sharp.Get();
                 ++g.stats.sharpened_frames;
@@ -9580,6 +9590,7 @@ static bool present_upscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, ui
         e.depth_inverted = d.reversed;
         if (na::dlss::UsingFsr316()) na::fsr316::SetPerspective(e, d.vp_cur);
         e.auto_exposure = true;
+        e.keep_scene_alpha = false; // the finished picture: no effect of the game reads it any more
         // HUD protection: DLSS trusts this frame's colour where the learned mask says HUD.
         e.bias_current_color = draw_picture&&!separate_scene?layer.picture->Mask():hud_mask?g_small.mask.Get():nullptr;
         evaluation_reset = e.reset;

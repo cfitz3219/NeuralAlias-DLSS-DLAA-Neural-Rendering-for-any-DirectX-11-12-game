@@ -11,8 +11,8 @@ struct Pass {
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
-    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 6> shaders;
-    std::array<bool, 6> attempted{};
+    std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, 10> shaders;
+    std::array<bool, 10> attempted{};
     uint32_t stride = 0;
     uint32_t slots = 0;
 };
@@ -20,11 +20,21 @@ struct Pass {
 // What the input's values are. AsStored: sharpened as they are. Srgb, Pq: a finished picture's display values, sharpened in light.
 enum class Values : uint32_t { AsStored, Srgb, Pq };
 
+// VARIANT: upscaler/keeps-scene-alpha (dlss/scene_alpha.hpp): FSR 3.1 writes 1 into every pixel's alpha, where a game may
+// keep a value its next effects read. The sharpener visits every pixel anyway, so it writes the game's alpha with the colour
+// and the pass of its own is left out. The colour is the same with or without it; DLSS keeps the alpha and never needs it.
+// `picture` is the game's full-size colour: beside the result (NON_PIXEL_SHADER_RESOURCE), or the output itself.
+struct GameAlpha { ID3D12Resource* picture = nullptr; };
+// True when Record can carry it, asked before the upscaler runs (EvalDesc::keep_scene_alpha = false then).
+bool CanCarry(ID3D12Device* device, Pass& pass, uint32_t slots, GameAlpha alpha, ID3D12Resource* output,
+              uint32_t w, uint32_t h, DXGI_FORMAT format);
+
 // The caller owns the pass and does not rewrite a slot until its commands retire.
 bool Init(ID3D12Device* device, Pass& pass, uint32_t slots);
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
-            uint32_t strength, DXGI_FORMAT format, uint32_t slot, uint32_t slots, Values values = Values::AsStored);
+            uint32_t strength, DXGI_FORMAT format, uint32_t slot, uint32_t slots, Values values = Values::AsStored,
+            GameAlpha alpha = {});
 
 // ---- The finished picture (Quality and Performance: the upscaled, or stretched, full-size picture at Present) ----
 // Every in-frame route says which scene it works on: whether its colour is linear light, and that there is one now (a menu

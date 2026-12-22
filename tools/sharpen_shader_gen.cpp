@@ -15,6 +15,7 @@ struct Variant {
     const char* strength;
     const char* limit;
     const char* display = "0";
+    const char* alpha = "0";
 };
 // The packed variants hold sharpen_pipeline.cpp's numbers for strengths 74, 75 and 150.
 constexpr Variant kVariants[] = {
@@ -24,6 +25,11 @@ constexpr Variant kVariants[] = {
     {"Packed50", "1", "1.447368421", "1.371052632", "0.155", ".5", "64512.0"},
     {"Packed100", "1", "8.0", "2.2", "0.25", "1.0", "64512.0"},
     {"Display", "0", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput", "1"},
+    // The result carries the game's own alpha, for an upscaler that overwrites it (FSR 3.1).
+    {"OptionsAlphaBeside", "0", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput", "0", "1"},
+    {"FullAlphaBeside", "1", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput", "0", "1"},
+    {"OptionsAlphaUnder", "0", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput", "0", "2"},
+    {"FullAlphaUnder", "1", "detailGain", "grainGain", "edgeStep", "colorStrength", "maxOutput", "0", "2"},
 };
 void write_bytes(FILE* output, const char* name, const unsigned char* bytes, size_t size)
 {
@@ -45,6 +51,7 @@ int main(int argc, char** argv)
                                             {"SHARP_STEP", variant.step}, {"SHARP_LIMIT", variant.limit},
                                             {"SHARP_STRENGTH", variant.strength},
                                             {"SHARP_DISPLAY", variant.display},
+                                            {"SHARP_ALPHA", variant.alpha},
                                             {nullptr, nullptr}};
         Microsoft::WRL::ComPtr<ID3DBlob> shader, error;
         const auto hr = D3DCompile(kSource, sizeof kSource - 1, "sharpen_edge_shader.inc", defines, nullptr,

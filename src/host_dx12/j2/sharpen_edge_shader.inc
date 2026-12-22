@@ -1,6 +1,16 @@
 R"(
 Texture2D<float4> colorFrame : register(t0);
 RWTexture2D<float4> outputFrame : register(u0);
+// Whose alpha the result carries. 0: the input's. 1: the game's picture beside it. 2: the game's picture, which the
+// result is written over (sharpen_pipeline.hpp, GameAlpha).
+#if SHARP_ALPHA == 1
+Texture2D<float4> gameFrame : register(t1);
+#define RESULT_ALPHA gameFrame[p].a
+#elif SHARP_ALPHA == 2
+#define RESULT_ALPHA outputFrame[p].a
+#else
+#define RESULT_ALPHA sampleColor.a
+#endif
 cbuffer Settings : register(b0) {
     float maxOutput; uint width; uint height; float detailGain;
     float colorStrength; uint outputFlags; float grainGain; float edgeStep;
@@ -87,10 +97,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     float scale = wanted*rcp(max(c,1e-20));
 
 #if SHARP_FULL_COLOR
-    outputFrame[p] = float4(min(finishColor(rgb*scale, wanted), SHARP_LIMIT), sampleColor.a);
+    outputFrame[p] = float4(min(finishColor(rgb*scale, wanted), SHARP_LIMIT), RESULT_ALPHA);
 #else
     if (boundedOutput()) scale = min(scale, rcp(max(highChannel(rgb),1e-6)));
-    outputFrame[p] = float4(STORED(min(finishColor(rgb*scale, c * scale), maxOutput)), sampleColor.a);
+    outputFrame[p] = float4(STORED(min(finishColor(rgb*scale, c * scale), maxOutput)), RESULT_ALPHA);
 #endif
 }
 )"

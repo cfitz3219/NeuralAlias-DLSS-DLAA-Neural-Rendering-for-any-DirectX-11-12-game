@@ -2382,6 +2382,17 @@ bool Record(Session& s, Handover& h)
     // state, DLSS runs in the companion at submission, and the rest of the frame is recorded into
     // a second list as if DLSS had run. Whether it really did is known at submission (below).
     ID3D12GraphicsCommandList* before_dlss = nullptr;
+    // Decided before the upscaler: the sharpener that follows writes the game's alpha when it can (sharpen::GameAlpha), else
+    // the upscaler's own small pass does (EvalDesc::keep_scene_alpha). At full size and on the Fold the sharpened picture is
+    // written over the game's own full-size colour, which still holds that alpha.
+    const uint32_t sharpen_slider = (std::min)(h.sharpness_slider, 100u);
+    const uint32_t sharpen_strength = h.deferred ? 0u : settings::SharpenStrength(sharpen_slider, tool == Tool::Sharpen);
+    j2::sharpen::GameAlpha game_alpha{};
+    if (fsr && !s.companion && !physical && sharpen_strength &&
+        j2::sharpen::CanCarry(s.device.Get(), s.sharpening, kSlots, {slot.color.Effects()}, slot.color.Effects(), out_w, out_h, cf)) {
+        game_alpha.picture = slot.color.Effects();
+        eval.keep_scene_alpha = false;
+    }
     bool evaluated = false;
     if (s.companion) {
         if (eval.color != slot.color.Effects()) {
@@ -2623,20 +2634,17 @@ bool Record(Session& s, Handover& h)
     // Smaller window: the copy back returns the game's own picture (the slot's colour); sharpening follows DLSS at Present.
     auto* result = h.deferred ? slot.color.Native() : slot.output.Native();
     uint32_t sharpened = 0;
-    const uint32_t slider = (std::min)(h.sharpness_slider, 100u);
-    const bool reduced = tool == Tool::Sharpen;
-    const uint32_t sharpness = h.deferred ? 0u : settings::SharpenStrength(slider, reduced);
     // Sharpening runs on every level, as on the DX12 route (the tester 2026-11-29: the slider did nothing on Quality,
     // Balanced and Performance when the world was drawn small; such frames were left out here).
     auto& sharp_target = physical ? slot.sharp : slot.color;
-    if (evaluated && sharpness && sharp_target.Effects()) {
+    if (evaluated && sharpen_strength && sharp_target.Effects()) {
         Barrier(list, slot.output.Effects(), kWrite, kRead);
         Barrier(list, sharp_target.Effects(), physical ? kCommon : kRead, kWrite);
         if (j2::sharpen::Record(s.device.Get(), s.sharpening, list, slot.output.Effects(), sharp_target.Effects(),
-                                 out_w, out_h, sharpness, cf, index, kSlots)) {
+                                 out_w, out_h, sharpen_strength, cf, index, kSlots, j2::sharpen::Values::AsStored, game_alpha)) {
             result = sharp_target.Native();
             recorded(Tool::Sharpen);
-            sharpened = reduced ? slider / 2 : slider;
+            sharpened = tool == Tool::Sharpen ? sharpen_slider / 2 : sharpen_slider;
         }
         Barrier(list, slot.output.Effects(), kRead, kCommon);
         Barrier(list, sharp_target.Effects(), kWrite, kCommon);
@@ -3159,6 +3167,7 @@ bool PresentUpscale(ID3D12CommandQueue* queue, ID3D12Resource* frame, uint32_t r
     e.vertical_fov = d.vertical_fov; e.infinite_depth = d.infinite_depth;
     e.hdr = hdr;
     e.auto_exposure = true;
+    e.keep_scene_alpha = false; // the finished picture: no effect of the game reads it any more
     e.reset = d.reset || !g_pass.last_frame || d.frame != g_pass.last_frame + 1 ||
               g_pass.rw != rw || g_pass.rh != rh || g_pass.ow != ow || g_pass.oh != oh;
     bool history_reset = e.reset;

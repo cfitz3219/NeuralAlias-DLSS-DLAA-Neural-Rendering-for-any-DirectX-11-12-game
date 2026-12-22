@@ -1,5 +1,7 @@
 #include "sharpen_pipeline.hpp"
 #include "host_dx12/color/color_space.hpp"
+#include "host_dx12/diag/event_log.hpp"
+#include "host_dx12/dlss/scene_alpha.hpp"
 #include "host_dx12/settings.hpp"
 #include <algorithm>
 #include <atomic>
@@ -10,12 +12,27 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 #include "sharpen_programs_built.inc"
-enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100, Display };
+enum PSO : size_t { Options, Full, Packed49, Packed50, Packed100, Display,
+                   OptionsAlphaBeside, FullAlphaBeside, OptionsAlphaUnder, FullAlphaUnder };
 constexpr D3D12_SHADER_BYTECODE kShaders[] = {
     {kOptions, sizeof kOptions}, {kFull, sizeof kFull}, {kPacked49, sizeof kPacked49},
     {kPacked50, sizeof kPacked50}, {kPacked100, sizeof kPacked100},
     {kDisplay, sizeof kDisplay},
+    {kOptionsAlphaBeside, sizeof kOptionsAlphaBeside}, {kFullAlphaBeside, sizeof kFullAlphaBeside},
+    {kOptionsAlphaUnder, sizeof kOptionsAlphaUnder}, {kFullAlphaUnder, sizeof kFullAlphaUnder},
 };
+
+bool Make(ID3D12Device* device, Pass& pass, PSO variant)
+{
+    if (!pass.attempted[variant]) {
+        pass.attempted[variant] = true;
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+        pso.pRootSignature = pass.root.Get();
+        pso.CS = kShaders[variant];
+        if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[variant])))) pass.shaders[variant].Reset();
+    }
+    return pass.shaders[variant] != nullptr;
+}
 
 bool Bounded(DXGI_FORMAT fmt)
 {
@@ -31,16 +48,19 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     pass.slots = slots;
     D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
                                        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
-    D3D12_ROOT_PARAMETER params[2]{};
+    const D3D12_DESCRIPTOR_RANGE game{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1, 0, 0}; // GameAlpha, only set when used
+    D3D12_ROOT_PARAMETER params[3]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable = {2, ranges};
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[1].Constants = {0, 0, 8};
-    const D3D12_ROOT_SIGNATURE_DESC root{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable = {1, &game};
+    const D3D12_ROOT_SIGNATURE_DESC root{3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> sig;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr)) ||
         FAILED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&pass.root)))) return false;
-    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * 2,
+    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, slots * 3,
                                         D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&pass.heap)))) return false;
     pass.stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -50,9 +70,26 @@ bool Init(ID3D12Device* device, Pass& pass, uint32_t slots)
     return SUCCEEDED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[Options])));
 }
 
+bool CanCarry(ID3D12Device* device, Pass& pass, uint32_t slots, GameAlpha alpha, ID3D12Resource* output,
+              uint32_t w, uint32_t h, DXGI_FORMAT format)
+{
+    if (!device || !alpha.picture || !output) return false;
+    const D3D12_RESOURCE_DESC d = alpha.picture->GetDesc();
+    if (d.Width != w || d.Height != h || dlss::scene_alpha::View(d.Format) == DXGI_FORMAT_UNKNOWN ||
+        dlss::scene_alpha::View(format) == DXGI_FORMAT_UNKNOWN) return false;
+    const bool under = alpha.picture == output;
+    if (under) { // read back through the output's own view
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format, {}, {}};
+        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof support)) ||
+            !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD)) return false;
+    }
+    return Init(device, pass, slots) && Make(device, pass, under ? OptionsAlphaUnder : OptionsAlphaBeside) &&
+           Make(device, pass, under ? FullAlphaUnder : FullAlphaBeside);
+}
+
 bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
             ID3D12Resource* input, ID3D12Resource* output, uint32_t w, uint32_t h,
-            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values)
+            uint32_t strength, DXGI_FORMAT fmt, uint32_t slot, uint32_t slots, Values values, GameAlpha alpha)
 {
     if (!device || !list || !input || !output || !strength || !w || !h || slot >= slots || !Init(device, pass, slots)) return false;
     const bool bounded = Bounded(fmt);
@@ -69,15 +106,21 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     }
     if (values != Values::AsStored) variant = Display;
     if (variant != Options) {
-        if (!pass.attempted[variant]) {
-            pass.attempted[variant] = true;
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
-            pso.pRootSignature = pass.root.Get();
-            pso.CS = kShaders[variant];
-            if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pass.shaders[variant])))) pass.shaders[variant].Reset();
-        }
-        if (!pass.shaders[variant]) { variant = Options; values = Values::AsStored; }
+        if (!Make(device, pass, variant)) { variant = Options; values = Values::AsStored; }
     }
+    // The same program with the game's alpha: Options and Full only, as the packed format holds none and Display is for a
+    // finished picture, whose alpha no game reads.
+    const bool carry = values == Values::AsStored && CanCarry(device, pass, slots, alpha, output, w, h, fmt);
+    const bool under = carry && alpha.picture == output;
+    if (carry) variant = variant == Options ? (under ? OptionsAlphaUnder : OptionsAlphaBeside)
+                                            : (under ? FullAlphaUnder : FullAlphaBeside);
+    if (carry) {
+        static eventlog::Edge edge;
+        if (edge.Changed((int64_t(w) << 32) ^ (int64_t(h) << 8) ^ (int64_t(fmt) << 1) ^ (under ? 1 : 0)))
+            eventlog::Emit("scene_alpha", "carried by the sharpener (%s), %ux%u format=%d", under ? "over the game's picture" : "from the game's picture",
+                           w, h, static_cast<int>(fmt));
+    }
+    const UINT game_at = 2 * slots + slot; // after the pairs
     const auto cpu = [&](UINT offset) {
         auto handle = pass.heap->GetCPUDescriptorHandleForHeapStart();
         handle.ptr += SIZE_T(2 * slot + offset) * pass.stride;
@@ -95,11 +138,22 @@ bool Record(ID3D12Device* device, Pass& pass, ID3D12GraphicsCommandList* list,
     device->CreateUnorderedAccessView(output, nullptr, &uav, cpu(1));
     auto gpu = pass.heap->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += UINT64(2 * slot) * pass.stride;
+    if (carry && !under) {
+        srv.Format = dlss::scene_alpha::View(alpha.picture->GetDesc().Format);
+        auto handle = pass.heap->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += SIZE_T(game_at) * pass.stride;
+        device->CreateShaderResourceView(alpha.picture, &srv, handle);
+    }
     ID3D12DescriptorHeap* heaps[]{pass.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(pass.root.Get());
     list->SetPipelineState(pass.shaders[variant].Get());
     list->SetComputeRootDescriptorTable(0, gpu);
+    if (carry && !under) {
+        auto game = pass.heap->GetGPUDescriptorHandleForHeapStart();
+        game.ptr += UINT64(game_at) * pass.stride;
+        list->SetComputeRootDescriptorTable(2, game);
+    }
     // One dial, three numbers. Up to the standard position (74 of 150) every pixel gets the same
     // gain. Above it the gain for real edges climbs steeply while grain keeps a gentle one, and
     // the step an edge may take past its neighbours widens. Keep sharpen_shader_gen.cpp's packed
