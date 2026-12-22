@@ -62,11 +62,9 @@ float PacerDelayMs();
 // The menu's latency line, for every card: Off against On, or the plain reading when nothing had to wait.
 void PacerReading(const Stats& s, char* text, size_t size);
 void PacerCopy(ID3D12Fence*, uint64_t value);
-void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count, uint64_t admission,
-                     unsigned width, unsigned height, bool cut);
+void PacerGeneration(Submission, ID3D12Fence*, uint64_t value, unsigned count);
 void PacerEnqueued(Submission, unsigned backlog, float blocked);
-void PacerPresented(Submission, unsigned accepted, bool real, bool missed, float slot_ms,
-                    unsigned replaced = 0, bool newer_real = false, float producer_period_ms = 0);
+void PacerPresented(Submission, unsigned accepted, bool late, unsigned replaced);
 void LatestFrameQueued(IDXGISwapChain* chain);
 // Fixed Frame Generation on a synced, tear-free chain: the presenter reports each shown group
 // (pictures per real frame, the display's maximum refresh rate). The game's next frame is then held so
