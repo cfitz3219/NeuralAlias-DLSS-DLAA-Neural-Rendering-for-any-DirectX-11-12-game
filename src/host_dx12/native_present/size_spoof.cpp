@@ -20,6 +20,9 @@ std::mutex g_mutex, g_install_mutex;
 SizeState g_state;
 uint64_t g_next = 0;
 uint64_t g_request_tick = 0;
+// The size the game last heard in a position or resize message, once one of OURS was delivered ({} before that): such a game
+// keeps that size until the next message, whatever the size queries say by then.
+Size g_heard{}, g_settle_posted{};
 Size g_request_output{};
 thread_local unsigned t_native = 0, t_game = 0;
 uintptr_t g_module_begin = 0, g_module_end = 0;
@@ -299,12 +302,13 @@ bool Attach(HWND hwnd, Size output, Size render) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_state.enabled && g_state.hwnd == hwnd) return same(output, g_state.output) && same(render, g_state.render);
     g_state = {hwnd, output, render, {}, ++g_next, 0, true};
+    g_heard = g_settle_posted = {};
     g_mode_valid = false;
     return true;
 }
 void Detach(HWND hwnd) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_state.hwnd == hwnd) { g_state = {}; g_mode_valid = false; ++g_next; }
+    if (g_state.hwnd == hwnd) { g_heard = g_settle_posted = {}; g_state = {}; g_mode_valid = false; ++g_next; }
 }
 SizeState GetSizeState() { std::lock_guard<std::mutex> lock(g_mutex); return g_state; }
 void ObserveWindowMode(HWND hwnd, bool windowed) {
@@ -397,6 +401,35 @@ UINT PositionMessage() {
     static const UINT id = RegisterWindowMessageW(L"NeuralAlias.RenderSmall.Position.v1");
     return id;
 }
+namespace {
+UINT settle_message(bool position) {
+    static const UINT ids[2] = {RegisterWindowMessageW(L"NeuralAlias.RenderSmall.SettleSize.v1"),
+                                RegisterWindowMessageW(L"NeuralAlias.RenderSmall.SettlePosition.v1")};
+    return ids[position ? 1 : 0];
+}
+void note_heard(Size size, bool ours) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (ours || valid(g_heard)) g_heard = size;
+}
+}
+bool SettleHeardSize() {
+    HWND hwnd = nullptr; Size size{};
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_state.enabled || g_state.request || !valid(g_heard) || same(g_heard, g_state.render)) { g_settle_posted = {}; return false; }
+        if (same(g_settle_posted, g_state.render) || IsIconic(g_state.hwnd)) return false; // on its way, or not now
+        g_settle_posted = size = g_state.render;
+        hwnd = g_state.hwnd;
+    }
+    const WPARAM told = (static_cast<WPARAM>(size.w) << 16) | size.h;
+    const bool position = PostMessageW(hwnd, settle_message(true), told, 0) != FALSE;
+    if (!PostMessageW(hwnd, settle_message(false), told, 0) && !position) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_settle_posted = {};
+        return false;
+    }
+    return true;
+}
 bool FollowWithResize(uint64_t token) {
     HWND hwnd = nullptr;
     {
@@ -441,9 +474,18 @@ uint64_t BeginWindowResize(HWND hwnd, Size output, Size render) {
 MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, WINDOWPOS& scratch) {
     auto s = GetSizeState();
     if (!for_window(s, hwnd)) return MessageAction::Forward;
-    if (msg == ResizeMessage() || msg == DisplayChangeMessage() || msg == PositionMessage()) {
-        if (!s.request || static_cast<uint64_t>(wp) != s.request) return MessageAction::Consume;
-        {
+    const bool settle = msg == settle_message(true) || msg == settle_message(false);
+    if (settle || msg == ResizeMessage() || msg == DisplayChangeMessage() || msg == PositionMessage()) {
+        if (settle) {
+            const Size now = advertised(s);
+            if (s.request || IsIconic(hwnd) || wp != ((static_cast<WPARAM>(now.w) << 16) | now.h)) {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                g_settle_posted = {}; // overtaken: asked again while it is still needed
+                return MessageAction::Consume;
+            }
+            msg = msg == settle_message(true) ? PositionMessage() : ResizeMessage();
+        } else if (!s.request || static_cast<uint64_t>(wp) != s.request) return MessageAction::Consume;
+        else {
             std::lock_guard<std::mutex> lock(g_mutex);
             if (g_state.request != s.request || g_state.hwnd != hwnd) return MessageAction::Consume;
             // Posted before the window was minimized: not told now; the size is told again on the way back.
@@ -478,14 +520,17 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
             scratch.flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0800 | 0x1000;
             msg = WM_WINDOWPOSCHANGED; wp = 0; lp = reinterpret_cast<LPARAM>(&scratch);
             ++g_position_messages;
+            note_heard(size, true);
             return MessageAction::Changed;
         }
+        note_heard(advertised(s), true);
         // This changes the logical render canvas, not the OS window state.
         // SIZE_MAXIMIZED asks some engines to restore their monitor dimensions
         // and ignore our smaller client extent. Real WM_SIZE keeps its wParam.
         msg = WM_SIZE; wp = SIZE_RESTORED;
     } else if (msg == WM_SIZE) {
         if (wp == SIZE_MINIMIZED || !LOWORD(lp) || !HIWORD(lp)) return MessageAction::Forward;
+        note_heard(advertised(s), false);
     } else if (msg == WM_WINDOWPOSCHANGED) {
         if (!lp) return MessageAction::Forward;
         scratch = *reinterpret_cast<const WINDOWPOS*>(lp);
@@ -496,6 +541,7 @@ MessageAction PrepareSizeMessage(HWND hwnd, UINT& msg, WPARAM& wp, LPARAM& lp, W
         scratch.cx = bounded(int64_t(scratch.cx) - (r.right - r.left) + size.w);
         scratch.cy = bounded(int64_t(scratch.cy) - (r.bottom - r.top) + size.h);
         lp = reinterpret_cast<LPARAM>(&scratch); ++g_position_messages;
+        note_heard(size, false);
         return MessageAction::Changed;
     } else if (msg == WM_DISPLAYCHANGE) {
         // lParam = primary display resolution: the virtual screen's, like every other screen size.
