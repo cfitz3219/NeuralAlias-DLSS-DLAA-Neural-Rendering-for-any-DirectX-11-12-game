@@ -86,6 +86,7 @@ bool ToDlss(const Observation& o, na::dlss::EvalDesc* out, const char** reason)
     d.depth_inverted = (o.context_flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
     d.mv_jittered = (o.context_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0;
     d.mv_display_res = (o.context_flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) != 0;
+    d.keep_scene_alpha = false;
     d.auto_exposure = (o.context_flags & FFX_UPSCALE_ENABLE_AUTO_EXPOSURE) != 0;
     // REVIEW-G2-001: the context's maximum render size fixes the feature size and
     // quality mode, so dynamic resolution never recreates or resets DLSS.

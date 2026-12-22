@@ -148,6 +148,9 @@ struct EvalDesc {
     bool mv_jittered = false;    // motion includes the jitter delta
     bool mv_display_res = false; // motion is at output resolution (MVLowRes off)
     bool auto_exposure = false;  // let DLSS compute exposure (ignored when exposure given)
+    // The output goes back into the game's own scene, so its alpha must still be the game's (dlss/scene_alpha.hpp).
+    // Off where the frame replaces another upscaler's: the game already expects what that one writes.
+    bool keep_scene_alpha = true;
     // Perspective defaults for camera-free reconstruction. A source with measured projection
     // data supplies its actual finite planes and vertical FOV (radians).
     float camera_near = 0.1f, camera_far = 1000.f, vertical_fov = 1.04719755f;
