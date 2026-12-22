@@ -69,9 +69,10 @@ inline std::array<double, 16> RasterViewProjection(std::array<double, 16> vp,
 // The sample for a phase of a cycle of `positions` (core/fold_shading.hpp JitterCycle: DLAA 16, Quality 20,
 // Balanced 24, Performance 32). The same count for R2 and Halton.
 // Both stay inside the same [-.5, .5) pixel range.
-inline neural_alias::JitterSample DlaaJitterSample(uint32_t phase, bool r2, uint32_t positions = 16, bool fsr = false)
+inline neural_alias::JitterSample DlaaJitterSample(uint32_t phase, bool r2, uint32_t positions = 16, bool fsr = false,
+                                                    uint32_t dlss_model = 0)
 {
-    return neural_alias::scene_jitter(phase, positions, r2, fsr);
+    return neural_alias::scene_jitter(phase, positions, r2, fsr, dlss_model);
 }
 
 // Whether a draw is a scene draw for jitter: it writes the selected scene depth with depth test on.

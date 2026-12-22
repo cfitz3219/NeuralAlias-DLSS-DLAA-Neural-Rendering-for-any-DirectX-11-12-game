@@ -653,7 +653,7 @@ std::atomic<uint64_t> g_longest_call_ms{0};
 struct JitterAsk {
     native11::SceneFrame frame;
     bool r2 = false, physical = false, fsr = false;
-    uint32_t fold_mode = 0, restart_ramp = 0, since_restart = 0;
+    uint32_t fold_mode = 0, restart_ramp = 0, since_restart = 0, dlss_model = 0;
     na::fold::Mode fold_next = na::fold::Mode::Off;
     neural_alias::JitterDiagnostic debug_jitter{0};
     float scale_x = 1.f, scale_y = 1.f;  // the output's size over the picture's
@@ -859,12 +859,14 @@ void RunAsk(Session& s, const JitterAsk& a)
     // The smaller window (DLSS at Present) has the count of its level, as the world drawn small has.
     const uint32_t positions = spaced ? na::fold::JitterPhases(spacing, na::fold::kCycleDlaa)
                                       : na::fold::JitterCycle(a.physical ? frame.world_level : a.deferred_level);
-    if (jitter_positions.exchange(positions, std::memory_order_relaxed) != positions)
-        na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions,
-                           !r2 ? "Halton" : positions > 16 ? "R2-uneven-steps" : "R2",
+    const char* const sequence = neural_alias::jitter_sequence_name(r2, positions, a.fsr, a.dlss_model);
+    static std::atomic<const char*> said_sequence{nullptr};
+    if ((jitter_positions.exchange(positions, std::memory_order_relaxed) != positions) |
+        (said_sequence.exchange(sequence, std::memory_order_relaxed) != sequence))
+        na::eventlog::Emit("jitter_cycle", "api=dx11 positions=%u sequence=%s method=%s level=%u", positions, sequence,
                            spaced ? "upscaled-shading" : a.physical ? "upscaled" : a.deferred_level ? "small-window" : "dlaa",
                            spaced ? uint32_t(level) : a.physical ? frame.world_level : a.deferred_level);
-    const auto sample = native11::DlaaJitterSample(phase, r2, positions, a.fsr);
+    const auto sample = native11::DlaaJitterSample(phase, r2, positions, a.fsr, a.dlss_model);
     // The matched depth and material raster can use the full sequence.
     // VARIANT: referee/sample-locked-dropout
     // The Referee's reaction to pixels that drop out on some samples: the meshes the fixed rules
@@ -2792,6 +2794,7 @@ bool Record(Session& s, Handover& h)
     const auto ask_next_jitter = [&] {
         auto& a = g_pending.asks[g_pending.count < 2 ? g_pending.count++ : 1];
         a.frame = frame; a.r2 = h.jitter_r2 != 0; a.physical = physical; a.fsr = fsr;
+        a.dlss_model = settings::Get().j2_preset.load(std::memory_order_relaxed);
         a.fold_mode = h.fold_mode; a.restart_ramp = h.restart_ramp; a.since_restart = s.since_restart; a.fold_next = s.fold_next;
         a.debug_jitter = debug_jitter; a.scale_x = float(out_w) / ci.width; a.scale_y = float(out_h) / ci.height;
         a.deferred_level = h.deferred;

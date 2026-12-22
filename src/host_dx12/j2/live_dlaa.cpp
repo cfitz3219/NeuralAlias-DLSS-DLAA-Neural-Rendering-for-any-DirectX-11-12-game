@@ -3188,7 +3188,8 @@ constexpr uint32_t kDlaaJitterPhases = na::fold::kCycleDlaa; // DLAA 16; the lev
 neural_alias::JitterSample jitter_sample(uint32_t phase, uint32_t period)
 {
     return neural_alias::scene_jitter(phase, period,
-        na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) != 0, na::dlss::UsingFsr316());
+        na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) != 0, na::dlss::UsingFsr316(),
+        na::settings::Get().j2_preset.load(std::memory_order_relaxed));
 }
 uint32_t jitter_phases()
 {
@@ -6172,11 +6173,14 @@ bool record(ID3D12CommandList* const* lists, UINT scene, na_object_id depth_id, 
         g.stats.jitter_phases = jitter_phases();
         {   // said once per change, in the same words as the DX11 route
             static uint32_t said = 0;
-            if (said != g.stats.jitter_phases) {
-                said = g.stats.jitter_phases;
+            static const char* said_sequence = nullptr;
+            const auto& set = na::settings::Get();
+            const char* const sequence = neural_alias::jitter_sequence_name(set.j2_jitter_r2.load(std::memory_order_relaxed) != 0,
+                g.stats.jitter_phases, na::dlss::UsingFsr316(), set.j2_preset.load(std::memory_order_relaxed));
+            if (said != g.stats.jitter_phases || said_sequence != sequence) {
+                said = g.stats.jitter_phases; said_sequence = sequence;
                 const bool blocks = g_fold.spacing.block.x * g_fold.spacing.block.y > 1;
-                na::eventlog::Emit("jitter_cycle", "api=dx12 positions=%u sequence=%s method=%s render=%ux%u output=%ux%u", said,
-                                   !na::settings::Get().j2_jitter_r2.load(std::memory_order_relaxed) ? "Halton" : said > 16 ? "R2-uneven-steps" : "R2",
+                na::eventlog::Emit("jitter_cycle", "api=dx12 positions=%u sequence=%s method=%s render=%ux%u output=%ux%u", said, sequence,
                                    blocks ? "upscaled-shading" : g.rw < g.ow ? "upscaled" : "dlaa", g.rw, g.rh, g.ow, g.oh);
             }
         }
