@@ -570,19 +570,6 @@ void FillSnapshot(Snapshot& s, const char* game)
         s.fg_count = static_cast<int>(generated > na::fglive::kMaxGeneratedThisBuild ? na::fglive::kMaxGeneratedThisBuild : generated);
         s.fg_x3 = !fsr && na::fglive::ChoiceOffered(2, na::fg::GetStats().max_supported); // FSR 3.1 generates one picture (x2)
         if (fsr && s.fg_count > 1) s.fg_count = 1;
-        if (s.fg_offered && s.fg_count) {
-            const auto rates = na::present::LastGameplayRates(static_cast<uint32_t>(s.fg_count));
-            char text[64]{};
-            if (rates.accepted) {
-                std::snprintf(text, sizeof text, "Last x%d \xC2\xB7 %u FPS made", s.fg_count + 1, unsigned(rates.produced));
-                s.fg_rate = text;
-                std::snprintf(text, sizeof text, "%u FPS accepted", unsigned(rates.accepted));
-                s.fg_output = text;
-            } else {
-                std::snprintf(text, sizeof text, "Waiting for x%d", s.fg_count + 1);
-                s.fg_rate = text;
-            }
-        }
         const auto model = na::present::GetFrameGenModel();
         s.fg_model = static_cast<int>(model.chosen);
         s.fg_model_note = model.why;

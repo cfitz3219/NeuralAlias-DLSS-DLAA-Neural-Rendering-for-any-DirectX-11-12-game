@@ -1518,12 +1518,6 @@ static void DrawLiveFrameGeneration()
     else {
         if (lv.waiting_ms) StatusLine(2, lv.waiting); // never a silent "nothing"
         else StatusLine(fs.latched_off ? 2 : (fs.active ? 1 : 0), fs.reason);
-        const auto rates = na::present::LastGameplayRates(generated);
-        if (rates.accepted)
-            snprintf(line, sizeof line, "Last x%u gameplay   %u FPS made   %u FPS accepted by Windows",
-                     generated + 1, unsigned(rates.produced), unsigned(rates.accepted));
-        else snprintf(line, sizeof line, "Waiting for x%u gameplay", generated + 1);
-        Hint(line);
         if (fs.active || fs.generated) {
             snprintf(line, sizeof line, "Graphics-card time per rendered frame: Frame Generation %.2f ms, HUD %.2f ms, presenting %.2f ms.",
                      lv.eval_avg, lv.hudcopy_avg + lv.paste_avg + hud.grab_avg + hud.redraw_avg, lv.copy_avg);
