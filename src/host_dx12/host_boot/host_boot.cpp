@@ -58,6 +58,7 @@
 #include "host_dx12/latency/nvidia_latency.hpp"
 #include "host_dx12/upscalers/ffx_intercept.hpp"
 #include "host_dx12/upscalers/xess_intercept.hpp"
+#include "host_dx12/observe/pipelines_ahead.hpp"
 #include "host_dx12/observe/producers.hpp"
 
 namespace na::host {
@@ -251,6 +252,10 @@ DWORD WINAPI InitThread(LPVOID)
             boot_log(ready?"native scale: engine-owned settings control installed":"native scale: settings relationship unavailable; native DLAA retained");
         }else boot_log(na::scale::StartSliderRoute(mode, scale_log) ? "slider route: settings read hook installed" : "slider route: read hook failed");
     }
+    // Pipelines built ahead (observe/pipelines_ahead.hpp), for every DirectX 12 game. Not after a crash.
+    if (!na::settings::SafeStart() && GetPrivateProfileIntW(L"observe", L"producers", 0, g_ini) == 1 &&
+        GetPrivateProfileIntW(L"diagnostics", L"pipelines_ahead", 1, g_ini) != 0)
+        na::pipelines::Enable();
     // J2 DLAA reconstructs texture detail over frames: the game's mip-mapped
     // samplers sample one mip sharper (temporal-upscaler rule log2(render/display) - 1
     // = -1 at native). Configure before installing producer hooks, after the
@@ -785,7 +790,11 @@ void WaitForObserveInstall()
     if (init && init == GetCurrentThreadId()) return;
     // Bounded: if the init thread cannot progress (e.g. the caller holds the
     // loader lock), the game continues and early objects stay PREEXISTING.
-    if(WaitForSingleObject(event,3000)==WAIT_TIMEOUT)g_gate_expired.fetch_add(1);
+    const ULONGLONG began = GetTickCount64();
+    const bool expired = WaitForSingleObject(event, 3000) == WAIT_TIMEOUT;
+    if (expired) g_gate_expired.fetch_add(1);
+    if (const ULONGLONG waited = GetTickCount64() - began; expired || waited >= 50)
+        na::eventlog::Emit("startup", "the game waited %llu ms for our start%s", static_cast<unsigned long long>(waited), expired ? " and went on without it" : "");
 }
 
 InternalFactoryScope::InternalFactoryScope() { ++t_internal_factory_depth; }
