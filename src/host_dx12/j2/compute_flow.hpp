@@ -155,6 +155,8 @@ void SetWithheldEngineRecovery(bool on);
 // the jitter, and is handed on as none (flow_shaders.hpp settle). Off, the total field is handed on as measured.
 // For the replay's with/without comparison; no setting reaches it. Read at each Record.
 void SetStillMeansStill(bool on);
+// Its second part, on by default: an own motion of a few pixels counts when its surface moved in the pair before.
+void SetOwnMotionSeenBefore(bool on);
 // VARIANT: motion/flow-input-prefilter
 // Off by default: with the neighbour motion it did not help on WWII (4.08 % -> 4.11 %, more misses on still scenery),
 // because the neighbour motion then reads the filtered pictures too. The images the motion is measured on (NVIDIA's flow and the picture checks that read them) are a
