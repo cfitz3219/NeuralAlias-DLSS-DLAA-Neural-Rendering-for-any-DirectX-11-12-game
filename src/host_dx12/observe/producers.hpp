@@ -435,6 +435,12 @@ void SetSceneViewportJitter(uint64_t frame, float x, float y, float border = .5f
 // of pixels; every other draw of the game keeps one shading per pixel. 0 hands the game's own back.
 // The caller checks that the device supports variable-rate shading before asking.
 void SetSceneCoarseShading(uint32_t rate);
+// VARIANT: fold/screen-passes-in-blocks (core/referee_block_pass.hpp): while block shading is asked for, the
+// full-screen passes recorded before a recording's hand-over are shaded in blocks too, pass by pass, once a trial
+// has proved the pixels DLSS keeps come out the same and it saves time. `on` false: none ([diagnostics]
+// block_screen_passes). BlockPassFrame: once a frame (reads a finished trial, logs `dx12_block_passes`).
+void SetScreenPassBlocks(bool on);
+void BlockPassFrame();
 struct CoarseShadingStats {
     uint32_t rate = 0;        // what is asked for now
     uint64_t draws = 0;       // draws drawn coarse
