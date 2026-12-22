@@ -1186,19 +1186,20 @@ void measure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 )" R"(
 // VARIANT: motion/still-means-still
 // The last step with no camera: the pair's total motion, held against the pair before it. Two pictures of
-// a still screen are taken at two jitter samples, and the measured shift between them carries a few
-// hundredths of a pixel of that difference: too little to see in one pair, but DLSS is told that everything
-// drifts a little, another way each frame, and thin bright detail flickers for it. That false drift follows
-// the jitter, so it cancels as the samples come round; real motion adds up. The net shift of the last pairs
-// tells them apart, however small the motion and whatever the order of the samples.
+// a still screen are taken at two jitter samples, and the measured shift between them is a few hundredths
+// of a pixel off: too little to tell from motion in one pair, but DLSS is told that everything drifts a
+// little, another way each frame, and thin bright detail flickers for it. The same error comes back with the
+// same samples and all but cancels over the cycle; real motion adds up. The net shift of the last pairs tells
+// them apart, however small the motion and whatever the order of the samples.
 // t_raw: the total field; t_valid: its validity; t_res, t_color: the screen's model and the depth, as in
 // measure; t_hist: this pass's last answer (xy the net shift, z 1; or xy an own motion, z 2; z 0 nothing
 // known). u_enc is bound as the settled RG32F field, u_hist as the answer kept for the next pair.
-#define settle_blocks agree_min // 1 = the picture was shaded in blocks: an own motion needs two pairs that agree
+#define settle_blocks agree_min // 1 = the picture was shaded in blocks: every own motion needs two pairs that agree
 static const float kSettleKeep = 0.95;                  // how much of the net shift a pair hands to the next
 static const float kSettleMost = 0.7;                   // the net shift kept, at most: a stopped screen is still again within half a second
 static const float kSettleStill = 0.15, kSettleMoving = 0.35; // net shift in pixels: still up to, moving from
 static const float kSettleOwn = 0.5;                    // further than this from the screen's motion: moving by itself
+static const float kSettleShort = 4.0;                  // full-size shading: an own motion this long needs no second pair
 [numthreads(8, 8, 1)]
 void settle(uint3 id : SV_DispatchThreadID) {
     if (id.x >= w || id.y >= h) return;
@@ -1215,9 +1216,10 @@ void settle(uint3 id : SV_DispatchThreadID) {
         if (row >= 0) screen = screen_at(float2(id.xy) + 0.5 - float2(jitter_x, jitter_y), min(nearness, t_res[int2(5, row)].y), row);
         const float2 own = v - screen;
         const bool moves = length(own) > kSettleOwn;
-        // Fine detail in a picture shaded in blocks can seem to move by itself for one pair (accept's
-        // motion/agreement-in-blocks). With nothing known before, the pictures' answer stands.
-        if (moves && settle_blocks != 0u && before.z > 0.5 &&
+        // Fine detail can seem to move by itself for one pair: any distance when it is shaded in blocks (accept's
+        // motion/agreement-in-blocks), a few pixels at full size (small bright points; 1 in 100 of those comes
+        // again in the next pair). With nothing known before, the pictures' answer stands.
+        if (moves && (settle_blocks != 0u || length(own) < kSettleShort) && before.z > 0.5 &&
             !(before.z > 1.5 && length(own - before.xy) <= max(agree_px, agree_share * length(own)))) v = screen;
         float2 net = v + (before.z > 0.5 && before.z < 1.5 ? kSettleKeep * before.xy : float2(0, 0));
         v *= smoothstep(kSettleStill, kSettleMoving, max(length(net), length(v)));
