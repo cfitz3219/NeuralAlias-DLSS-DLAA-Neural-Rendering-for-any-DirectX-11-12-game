@@ -391,7 +391,7 @@ void make_feature(State::FeatureKey k, uint64_t epoch, Runtime rt, ComPtr<ID3D12
         bool submitted = SUCCEEDED(list->Close());
         if (submitted) {
             ID3D12CommandList* lists[] = {list.Get()};
-            queue->ExecuteCommandLists(1, lists);
+            na::dlss::SubmitOwnWork(queue.Get(), 1, lists); // its private queue: past the host's hook
             submitted = SUCCEEDED(queue->Signal(fence.Get(), 1));
             if (submitted && fence->GetCompletedValue() < 1) fence->SetEventOnCompletion(1, nullptr); // a removed device completes it
         }

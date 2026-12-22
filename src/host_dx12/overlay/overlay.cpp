@@ -6214,10 +6214,10 @@ bool StartCore(const char* route_tag, PanelFn controls)
                 const int n=snprintf(line,sizeof(line),"overlay_start pid=%lu core_failed: %s\r\n",GetCurrentProcessId(),reason);
                 append_status_text(line,(std::min)(n,int(sizeof(line)-1)));
             }
+            if (ok) na::observe::SetExecuteForwarder(g_orig_execute); // C9b: our own submissions bypass this detour
             if (ok && na::observe::InstallRequested()) // C8: observation producers on the same throwaway objects
             {
                 na::observe::InstallProducers(dev.Get(), queue.Get(), /*hook_queue_execute=*/false);
-                na::observe::SetExecuteForwarder(g_orig_execute); // C9b: host sample copies bypass this detour
             }
             if (ok) {
                 const bool enhanced=na::nr::states::InstallEnhancedInvalidation();

@@ -252,6 +252,7 @@ struct State {
 State g;
 std::condition_variable g_prep_cv; // with g.m: a background creation finished
 std::atomic<void (*)()> g_thread_init{nullptr};
+std::atomic<OwnSubmitFn> g_own_submit{nullptr}; // SetOwnSubmit
 std::recursive_mutex g_life_m; // serializes all public lifecycle mutations
 // Every call into NVIDIA's runtime (NGX is not thread safe). Taken after g.m where both are held; the off-frame
 // creation holds only this one while NVIDIA makes the feature, so the game thread's per-submission hooks
@@ -658,7 +659,7 @@ void make_prepared(Key k, uint64_t gen, ComPtr<ID3D12Device> dev)
     if (ok) ok = SUCCEEDED(list->Close());
     if (ok) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         ok = SUCCEEDED(queue->Signal(fence.Get(), 1));
     }
     {
@@ -747,7 +748,7 @@ void warm_levels(uint64_t gen, ComPtr<ID3D12Device> dev, std::array<Key, 2> keys
     bool gpu_done = false;
     if (ok && SUCCEEDED(list->Close())) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         if (SUCCEEDED(queue->Signal(fence.Get(), 1))) {
             if (fence->GetCompletedValue() < 1) {
                 HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -928,7 +929,7 @@ int ngx_make_ahead(const Api& api, ID3D12Device* dev, Ahead::Made* made, int n)
     bool submitted = false, gpu_done = false;
     if (SUCCEEDED(list->Close())) {
         ID3D12CommandList* lists[] = {list.Get()};
-        queue->ExecuteCommandLists(1, lists);
+        SubmitOwnWork(queue.Get(), 1, lists);
         submitted = true;
         if (SUCCEEDED(queue->Signal(fence.Get(), 1))) {
             if (fence->GetCompletedValue() < 1) {
@@ -2155,6 +2156,12 @@ bool EnsureOn(ID3D12Device* device, const wchar_t* data_path)
 void SetReleaseViewHookForTests(void (*hook)()) { g_release_view_hook.store(hook); }
 
 void SetBackgroundThreadInit(void (*init)()) { g_thread_init.store(init, std::memory_order_release); }
+void SetOwnSubmit(OwnSubmitFn submit) { g_own_submit.store(submit, std::memory_order_release); }
+void SubmitOwnWork(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    const auto submit = g_own_submit.load(std::memory_order_acquire);
+    if (!submit || !submit(queue, count, lists)) queue->ExecuteCommandLists(count, lists);
+}
 void BackgroundThreadInit() { if (auto init = g_thread_init.load(std::memory_order_acquire)) init(); }
 void SetInlineForTests(bool inline_work) { g_inline_for_tests.store(inline_work, std::memory_order_relaxed); }
 

@@ -265,6 +265,13 @@ void CancelPrepared();
 void SetBackgroundThreadInit(void (*init)());
 // The same for a background thread of another module that calls into NVIDIA's runtime (Frame Generation's creation).
 void BackgroundThreadInit();
+// Submits a background thread's own list on its own private queue without passing through the host's hook on
+// ExecuteCommandLists. That hook takes the lock the game's thread holds while it waits for this very work
+// (WaitPrepared, the warm-up), so a hooked submission stood still until the wait gave up: a 2 s freeze at each
+// level change and 3 s at the start (DirectX 12, Dec 22). Without a host (tests) the queue is called directly.
+using OwnSubmitFn = bool (*)(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
+void SetOwnSubmit(OwnSubmitFn submit);
+void SubmitOwnWork(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
 // The last off-frame creation: how long NVIDIA took (CPU) and for which size.
 struct PrepareStats {
     uint64_t made = 0, failed = 0, adopted = 0, cancelled = 0; double last_ms = 0, longest_ms = 0; uint32_t w = 0, h = 0;
