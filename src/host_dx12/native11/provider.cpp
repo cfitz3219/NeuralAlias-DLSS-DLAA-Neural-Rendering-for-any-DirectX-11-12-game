@@ -790,6 +790,25 @@ struct HeldCamera {
     Id color = 0, depth = 0;
 };
 HeldCamera g_held;
+
+// Under g_mu. A replacement scene gets its own complete search burst. Keep the
+// learned upload layout, but no hold, ranking or retry debt from the old targets.
+void RestartSceneCameraSearch()
+{
+    ResetCameraSearchBudget();
+    g_camera_failures = g_camera_retry_frames = 0;
+    g_camera_suspended.store(false, std::memory_order_relaxed);
+    g_prev_found_collecting = false;
+    g_rotation_misses = 0;
+    g_held.valid = false;
+    g_camera = {};
+    g_scene_pairs = {};
+    g_scene_selector = {};
+    const bool tracking = CameraTracking();
+    g_collect_camera.store(tracking, std::memory_order_relaxed);
+    g_model.SetCameraTracking(tracking);
+}
+
 // The relative camera (providers/camera/relative_camera.hpp): where its two ranges sit. Seeded with the
 // places one known game uses, replaced by what this game's own draws show when the seed gives no vote.
 camera::RelativeLayout g_rel_layout = wwii::RelativeSeedLayout();
@@ -6738,7 +6757,9 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     }
     g_stats.unplaceable = ms.unplaceable;
     g_stats.contradictions = ms.contradictions;
-    const bool scene_changed = g_stats.selection_changes != ms.selection_changes;
+    // Forget() clears the selection on resize. Choosing its replacement after
+    // that does not increment selection_changes, just like initial acquisition.
+    const bool scene_changed = g_stats.selection_changes != ms.selection_changes || (!previous.valid() && picked.valid());
     g_stats.selection_changes = ms.selection_changes;
     size_t k = 0;
     const Selection& s = g_model.Current();
@@ -6765,10 +6786,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
     g_split_world = 0;
     // If measured motion already delivered the frame, failed Optional searches may sleep.
     // Keep Required mode searching and retry automatically after scene changes or at low cadence.
-    if (CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
+    if (scene_changed) {
+        // This frame's handoff (including a possible eighth miss) belonged to the old scene.
+        RestartSceneCameraSearch();
+    } else if (CameraSetting() == CameraUse::Optional && !g_eval_paused.load(std::memory_order_relaxed)) {
         if (g_camera_suspended.load(std::memory_order_relaxed)) {
             if (ms.last_scene_draws && g_camera_retry_frames) --g_camera_retry_frames;
-            if (!g_camera_retry_frames || scene_changed || (g_frame_fired && !g_frame_delivered)) {
+            if (!g_camera_retry_frames || (g_frame_fired && !g_frame_delivered)) {
                 g_camera_failures = kCameraSearchBurst - 1; // one retry frame unless the camera returns
                 g_camera_suspended.store(false, std::memory_order_relaxed);
                 g_collect_camera.store(true, std::memory_order_relaxed);
@@ -6789,7 +6813,7 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         }
     }
     // Learning the relative layout needs every scene range's upload for one frame.
-    if (CameraTracking() && g_frame_fired && !g_collect_all) {
+    if (!scene_changed && CameraTracking() && g_frame_fired && !g_collect_all) {
         const bool collecting = g_collect_camera.load(std::memory_order_relaxed); // how this frame's uploads were kept
         if (!collecting && g_frame_no_bytes && g_prev_found_collecting) {
             if (++g_rotation_misses >= 2) {
@@ -7148,6 +7172,7 @@ void ReleaseResizeInputs(IDXGISwapChain* s)
         g_depth_ref.Reset();
         g_backbuffer = 0;
         g_model.Forget(g_model.Current().color); // the scene targets are usually recreated with the new size
+        RestartSceneCameraSearch(); // collect the replacement's first uploads, even during optional backoff
         g_split_draw = {};
         g_split_votes.clear();
         g_sel_color.store(0);
