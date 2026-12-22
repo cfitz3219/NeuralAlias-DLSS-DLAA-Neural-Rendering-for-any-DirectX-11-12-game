@@ -290,7 +290,13 @@ struct ScreenWatch {
         if (r >= middle && p <= middle && !together) says = Kind::Fixed;
         else if (r < middle && together && (as_held || moved)) says = Kind::Variable;
         refreshed = r; shown = p;
-        if (says != Kind::Unknown && says == pending) kind = says;
+        // Confirm the rate along with the type. A later slow scene can
+        // interrupt voting without changing the display's established mode.
+        if (says != Kind::Unknown && says == pending && (says != Kind::Fixed || pending_hz == full)) {
+            kind = says;
+            fixed_hz = says == Kind::Fixed ? full : 0.f;
+        }
+        pending_hz = full;
         pending = says; // only consecutive, decisive windows can agree
     }
     void Expire(uint64_t now_us)
@@ -305,7 +311,7 @@ struct ScreenWatch {
     // Only use the lower rate when the fixed-refresh observations support it.
     float FixedLimit(float maximum) const
     {
-        return kind == Kind::Fixed && hz > 1.f && std::fabs(refreshed - hz) <= .01f * hz ? hz : maximum;
+        return kind == Kind::Fixed && fixed_hz > 1.f ? fixed_hz : maximum;
     }
     // Hold the game just under the limit? driver: a graphics driver already says the refresh is variable.
     bool Holds(uint64_t now_us, bool driver)
@@ -323,6 +329,7 @@ struct ScreenWatch {
     const char* Name() const { return kind == Kind::Variable ? "variable" : kind == Kind::Fixed ? "fixed" : "not known yet"; }
 
 private:
+    float fixed_hz = 0, pending_hz = 0;
     bool invalid = false;
     void Base(uint32_t r, uint32_t p, uint64_t at) { base_refreshes = r; base_presents = p; base_us = at; }
     uint32_t base_refreshes = 0, base_presents = 0;
