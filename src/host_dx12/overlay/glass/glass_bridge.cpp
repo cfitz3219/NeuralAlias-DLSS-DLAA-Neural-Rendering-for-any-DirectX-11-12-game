@@ -111,6 +111,7 @@ void SetLevel(int index)
     }
     if (st.small_window.load()) { // smaller-window upscaling: the judge sets the window size or the Fold per frame
         if (st.level_window_asked.exchange(stored) == stored) return;
+        st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
         // A number picked by hand ends here; the new level's own bias is set when it is on screen.
         if (st.j2_texture_detail_x100.load() <= 0) {
             st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -121,6 +122,7 @@ void SetLevel(int index)
     }
     if (st.j2_fold_mode.load() == stored) return;
     st.j2_fold_mode.store(stored); // not saved: every launch starts on DLAA
+    st.j2_preset.store(na::j2::kPresetAuto); // the new level selects its own DLSS model
     // The LOD bias sets itself for the new level; a number picked by hand ends here (as the earlier menu does).
     if (st.j2_texture_detail_x100.load() <= 0) {
         st.j2_texture_detail_x100.store(na::settings::kTextureDetailAuto);
@@ -203,9 +205,8 @@ void SetDlssModel(int model)
         return;
     }
     const uint32_t v = model >= 10 && model <= 13 ? static_cast<uint32_t>(model) : na::j2::kPresetAuto;
-    na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart
-    na::settings::Save();
-    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "Automatic (K for DLAA and the Fold, M for the smaller window)");
+    na::settings::Get().j2_preset.store(v); // both routes read it every frame: DLSS is made again with the model, no restart. Not saved.
+    na::eventlog::Emit("glass_menu", "action=dlss_model value=%s", v == 12 ? "L" : v == 13 ? "M" : v == 11 ? "K" : v == 10 ? "J" : "the level's own");
 }
 // Low Latency Frame Pacing, live, on every card: On (1) or Off (0). The next Present applies it
 // (to a game's own Reflex instead, when the game has one).
@@ -546,7 +547,7 @@ void FillSnapshot(Snapshot& s, const char* game)
     s.fg_vsync = na::present::ScreenSync();
     FillNeuralRendering(s, st, !fsr && na::nr::HasRuntime());
     FillReflex(s, st);
-    { const uint32_t p = st.j2_preset.load(); s.dlss_model = p >= 10 && p <= 13 ? static_cast<int>(p) : 255; }
+    s.dlss_model = static_cast<int>(na::j2::ModelShown());
     const bool fg_on = st.fg_enabled.load() != 0;
     {
         const uint32_t generated = fg_on ? (st.fg_multiplier.load() > 1 ? st.fg_multiplier.load() - 1 : 1) : 0;

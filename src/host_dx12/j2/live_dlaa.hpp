@@ -131,12 +131,13 @@ constexpr uint32_t kPresetAuto = 255;
 enum class PresetRoute : uint8_t { InFrame, SmallWindow, Fold };
 constexpr uint32_t PresetFor(uint32_t setting, dlss::Quality quality, PresetRoute route = PresetRoute::InFrame)
 {
-    if (setting != kPresetAuto) return setting; // Explicit J/K/L/M or the driver default: obeyed on every route.
-    if (route == PresetRoute::Fold) return 11u; // Automatic on the Fold: K at every level (Cort, 2026-12-20)
-    if (route == PresetRoute::SmallWindow) return 13u; // M: K made small letters ripple at Quality (Cort, 2026-12-20)
-    return quality == dlss::Quality::DLAA || quality == dlss::Quality::MaxQuality ||
-           quality == dlss::Quality::UltraQuality ? 11u : 13u; // K or M
+    if (setting != kPresetAuto) return setting; // a letter picked in the menu: obeyed on every route until the level changes
+    if (quality == dlss::Quality::DLAA) return 11u; // K at full size, whichever route shows it (Cort, 2026-12-21)
+    if (route == PresetRoute::Fold) return 11u; // K at every level (Cort, 2026-12-20)
+    return 13u; // M at Quality and Performance (Cort, 2026-12-21)
 }
+// The letter the menu shows: the picked one, or the one the chosen level selects by itself. Both menus ask here.
+uint32_t ModelShown();
 // The game's reduced-resolution world has an explicit level on both APIs.
 constexpr dlss::Quality WorldQuality(uint32_t level)
 {
@@ -144,9 +145,10 @@ constexpr dlss::Quality WorldQuality(uint32_t level)
            level == 2 ? dlss::Quality::MaxPerformance : dlss::Quality::Balanced;
 }
 static_assert(PresetFor(kPresetAuto, WorldQuality(0)) == 11u);
-static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 11u);
+static_assert(PresetFor(kPresetAuto, WorldQuality(1)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(2)) == 13u);
 static_assert(PresetFor(kPresetAuto, WorldQuality(3)) == 13u);
+static_assert(PresetFor(kPresetAuto, dlss::Quality::DLAA, PresetRoute::SmallWindow) == 11u);
 static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 13u);
 static_assert(PresetFor(kPresetAuto, dlss::Quality::MaxPerformance, PresetRoute::SmallWindow) == 13u);
 static_assert(PresetFor(11u, dlss::Quality::MaxQuality, PresetRoute::SmallWindow) == 11u);

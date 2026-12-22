@@ -72,7 +72,7 @@ struct Snapshot {
     int fg_model = 0;           // "Frame Gen Models": 0 not chosen, 2 Quality, 3 Fast (na::fglive::kModel...)
     std::string fg_model_note;  // one line only while a model change is being applied or was refused
     bool fg_vsync = true;       // V-Sync: On = tear-free and held to the screen, Off = runs free and may tear
-    int dlss_model = 255;       // 255 Automatic (by level and route: j2::PresetFor), 12 L, 13 M, 11 K, 10 J
+    int dlss_model = 255;       // the letter in use: 12 L, 13 M, 11 K, 10 J (255 only for a game with its own DLSS: NVIDIA chooses)
     bool jitter_r2 = true;      // false: Halton (the choice lives in the Debug menu)
     // Neural Rendering: its switch on the strip and "Neural Rendering Models" under More.
     bool nr_offered = false;    // the control exists here (NVIDIA's Neural Rendering can be made on this route)
