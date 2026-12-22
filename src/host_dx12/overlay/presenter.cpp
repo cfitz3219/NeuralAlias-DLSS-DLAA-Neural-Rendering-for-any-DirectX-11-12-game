@@ -133,6 +133,38 @@ char g_hudfree_text[112] = "";
 void set_live_text(char* dst, const char* text, size_t n = 112) { std::lock_guard<std::mutex> lock(g_live_text_m); strncpy_s(dst, n, text ? text : "", _TRUNCATE); }
 // x2 chosen since / last generated picture recorded (GetTickCount64): "on but waiting" after a second.
 std::atomic<uint64_t> g_fg_on_since{0}, g_last_generated_tick{0};
+// How the last play ended when the menu opened (LiveStats::blocked). The text is under g_live_text_m.
+std::atomic<uint64_t> g_play_since{0};
+std::atomic<uint32_t> g_blocked{0};
+char g_blocked_text[200] = "";
+void note_play(bool fg_on, bool play, bool ready)
+{
+    const uint64_t now = GetTickCount64();
+    if (!fg_on) { g_blocked.store(0, std::memory_order_relaxed); g_play_since.store(0, std::memory_order_relaxed); return; }
+    if (play) {
+        if (!g_play_since.load(std::memory_order_relaxed)) g_play_since.store(now, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t since = g_play_since.exchange(0, std::memory_order_relaxed);
+    if (!since) return; // the menu was open already
+    const uint64_t last = g_last_generated_tick.load(std::memory_order_relaxed), from = last > since ? last : since;
+    if (now <= from + 1500) { // generating a moment ago, or too short a play to tell
+        if (last > since) g_blocked.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const fg::Stats fs = fg::GetStats(); // before the text lock: fg's own lock is never taken under it
+    char why[200];
+    uint32_t kind;
+    {
+        std::lock_guard<std::mutex> lock(g_live_text_m);
+        kind = !ready ? 1u : g_hudfree_text[0] ? 2u : 3u;
+        strncpy_s(g_blocked_text, kind == 1 ? g_prepare_text : kind == 2 ? g_hudfree_text : fs.reason, _TRUNCATE);
+        strncpy_s(why, g_blocked_text, _TRUNCATE);
+    }
+    g_blocked.store(kind, std::memory_order_relaxed);
+    na::eventlog::Emit("fg_live", "menu opened after %llu ms of play without a generated picture (kind %u): %s",
+                       static_cast<unsigned long long>(now - from), kind, why);
+}
 // Every live link logs its first success and its first failure, once each.
 void live_first(const char* link, bool ok, const char* detail)
 {
@@ -2409,6 +2441,8 @@ LiveStats GetLiveStats()
         std::lock_guard<std::mutex> lock(g_live_text_m);
         strncpy_s(s.prepare, g_prepare_text, _TRUNCATE);
         strncpy_s(s.hudfree_why, g_hudfree_text, _TRUNCATE);
+        s.blocked = g_blocked.load(std::memory_order_relaxed);
+        if (s.blocked) strncpy_s(s.blocked_why, g_blocked_text, _TRUNCATE);
         strncpy_s(s.steady_why, g_steady_refused, _TRUNCATE);
         strncpy_s(s.display_dynamic, g_display_dynamic, _TRUNCATE);
         strncpy_s(s.capture, g_cap_text, _TRUNCATE);
@@ -2791,6 +2825,7 @@ HRESULT Present(const PresentArgs& a)
     if (live) {
         const bool play = fg_on && !a.menu_open;
         g_hud_gameplay.store(play, std::memory_order_relaxed);
+        note_play(fg_on, play, c->live_ready.load(std::memory_order_acquire));
         const auto requested = play ? na::settings::Get().fg_multiplier.load() : 0u;
         if (requested != c->activation_count) {
             c->activation_count = requested;

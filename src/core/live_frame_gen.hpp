@@ -429,12 +429,13 @@ struct PresentPause {
 
 // A first trace can be only the end of the frame in which FG was enabled.
 // Retry the next full frame, then back off on menus or unsupported layouts.
-// Never shorten a refusal based on measured leakage or unsafe command lists.
+// Never shorten a refusal based on measured leakage. A layout whose lists cannot be used
+// is only a missed trace: loading screens often have one, and the play after them does not.
 struct HudTraceRetry {
     unsigned misses = 0;
     bool playing = false;
     // An unrecognizable menu should never spend the next scene's retry budget.
-    // A barred or unsafe trace has misses == 0 and must keep its own timer.
+    // A barred trace has misses == 0 and must keep its own timer.
     void Observe(bool active, PresentPause& pause) {
         if (active && !playing && misses) { misses = 0; pause.Clear(); }
         playing = active;

@@ -601,8 +601,7 @@ void OnPresent(ID3D11DeviceContext* immediate, uint64_t shown, uint32_t shown_w,
             (sheet.verdict == na::fglive::SheetVerdict::Found || na::fglive::SheetAfterSceneFits(sheet));
         if (deferred) {
             snprintf(g.verdict, sizeof g.verdict, "%s", kDeferredVerdict);
-            g.retry.Reset();
-            g.learn_after.Set(g.frame, 600, GetTickCount64());
+            g.learn_after.Set(g.frame, g.retry.Next(), GetTickCount64()); // a loading screen's layout: play is looked at at once
         } else if (na::fglive::UsesSheet(g.variant)) {
             g.sheet = sheet.sheet;
             g.final_k = 0;

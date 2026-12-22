@@ -241,6 +241,10 @@ struct LiveStats {
     // x2 chosen and no generated picture for more than a second: how long, and why in plain words.
     uint32_t waiting_ms = 0;
     char waiting[200] = "";
+    // The menu pauses Frame Generation, so while it is open the live reason says only that. This is how the last play
+    // ended: 0 pictures were being generated (or Off), 1 still being prepared, 2 the interface was not found, 3 other.
+    uint32_t blocked = 0;
+    char blocked_why[200] = "";
 };
 LiveStats GetLiveStats();
 

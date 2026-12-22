@@ -72,7 +72,7 @@ private:
     Rml::String loupe_note_, stretch_note_;
     bool stretch_offered_ = false, stretch_on_ = false;
     bool sharpness_offered_ = true, dlss_model_offered_ = true, fg_model_offered_ = true, fg_vsync_ = true;
-    Rml::String nr_note_;
+    Rml::String nr_note_, fg_note_;
     int lod_ = 100;
     Rml::String lod_word_, lod_text_, debug_note_, fg_model_note_;
     int dlss_model_ = 255;

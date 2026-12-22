@@ -21,6 +21,9 @@ div { display: block; }
 	soft-inner: 72px 72px 16px 16px;
 }
 
+#fg-note { position: relative; margin: 0 auto 0.4em auto; width: 48em; max-width: 86vw; line-height: 1.3em;
+    text-align: center; background-color: #171D24ED; border-radius: 0.65em; padding: 0.55em 0.9em; }
+
 #dock {
 	position: absolute;
 	left: 0; right: 0; bottom: 4.5vh;
@@ -473,6 +476,7 @@ body.adjusting input.range:focus-visible { border-color: #FFFFFF; }
 		<div class="val" data-if="loupe_ready" data-event-click="loupe(2)">New pair</div>
 		<div class="val" data-if="loupe_ready" data-class-na="loupe_saving" data-event-click="loupe(1)">Snapshot</div>
 	</div>
+	<div id="fg-note" data-if="fg_note != '' &amp;&amp; !loupe_open">{{fg_note}}</div>
 	<div id="bar">
 		<div class="shadow"/><div class="frost"/><div class="glass"/><div class="aura"/><div class="sheen"/><div class="spotwrap"><div id="spot"/><div id="spotedge"/></div>
 		<div class="row">
