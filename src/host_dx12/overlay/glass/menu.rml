@@ -214,8 +214,6 @@ input.range sliderarrowdec, input.range sliderarrowinc { width: 0; height: 0; }
 .seg.small { padding: 0.22em; border-radius: 1.1em; }
 .seg.small .opt { padding: 0.3em 0.6em; }
 .seg.small .hl { border-radius: 0.9em; }
-.fg-rate { margin-top: 0.32em; font-size: 0.73em; color: #C4D0C8; line-height: 1.22em; white-space: nowrap; text-align: center; }
-.fg-output { font-weight: 500; color: #DFF5E6; }
 /* the card's bar takes the focus only while More is open, like the card's buttons */
 #sheet .opt { tab-index: none; nav: none; }
 #sheet.open #main .opt { tab-index: auto; nav: auto; }
@@ -500,7 +498,6 @@ body.frosted .pop .glass { decorator: linear-gradient(180deg, #33423EA0 0%, #141
 					<div class="opt" data-class-on="fg_count == 1" data-class-na="!fg_can" data-event-click="set_fg(1)">x2</div>
 					<div class="opt" data-if="!fsr" data-class-on="fg_count == 2" data-class-na="!fg_can || !fg_x3" data-event-click="set_fg(2)">x3</div>
 				</div>
-				<div class="fg-rate" data-if="fg_rate != ''">{{fg_rate}}<div class="fg-output" data-if="fg_output != ''">{{fg_output}}</div></div>
 			</div>
 			<div class="c stg d4" data-if="nr_offered">
 				<div class="cap two">Neural<br/>Rendering</div>

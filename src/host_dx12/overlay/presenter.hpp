@@ -22,7 +22,6 @@
 // installed by overlay.cpp, which routes GetBuffer / GetCurrentBackBufferIndex /
 // ResizeBuffers / Present here and supplies the ORIGINAL entry points.
 #pragma once
-#include "core/fg_gameplay_rates.hpp"
 #include "host_dx12/overlay/screen_sync.hpp" // our own V-Sync (fg/our-own-screen-sync)
 
 #include <d3d12.h>
@@ -160,7 +159,6 @@ void SetFrameGeneration(uint32_t generated);
 // V-Sync On / Off from either Home menu, remembered per game, live. On: tear-free, fixed Frame Generation
 // holds the game to the screen's ceiling. Off: output runs free past the refresh rate and may tear.
 void SetFrameGenVsync(bool on);
-na::fglive::GameplayRates LastGameplayRates(uint32_t generated);
 struct FrameGenModel {
     uint32_t chosen = 0;   // 0 not chosen, kModelQuality, kModelFast
     uint32_t state = 0;    // na::fglive::kModelState*: 0 nothing asked, 1 being applied, 2 applied (the replacement has

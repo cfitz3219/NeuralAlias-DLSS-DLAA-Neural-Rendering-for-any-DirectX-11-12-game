@@ -67,9 +67,6 @@ Originals g_orig;
 std::atomic<bool> g_enabled{false};
 std::atomic<uint64_t> g_presents_game{0}, g_presents_real{0}, g_generated_shown{0}, g_dropped{0}, g_late{0}, g_vetoed{0};
 std::atomic<uint64_t> g_generated_dropped{0};
-std::atomic<uint32_t> g_rate_epoch{1};
-std::atomic<na::fglive::GameplayRates> g_gameplay_rates{na::fglive::GameplayRates{}};
-constexpr uint32_t rate_key(uint32_t epoch, uint32_t generated) { return (epoch << 3) | generated; }
 std::atomic<uint64_t> g_superseded{0}; // subset skipped by the latest-frame pacer
 std::atomic<uint64_t> g_real_slot_held{0}, g_real_slot_ended{0};
 std::atomic<float> g_display_hz_override{0.f}; // A71: tests only (SetDisplayHzForTest)
@@ -220,7 +217,6 @@ struct Job {
     na::latency::Submission reflex;
     uint32_t slot = 0;
     uint32_t count = 0;
-    uint32_t rate_selection = 0;
     bool read_runtime_veto = false;
     bool fixed = false;
     float work_ms = 0, slot_wait_ms = 0, gpu_reuse_ms = 0;
@@ -1401,7 +1397,6 @@ DWORD WINAPI present_thread(LPVOID p)
     g_present_thread_id.store(GetCurrentThreadId());
     timeBeginPeriod(1);
     FramePacer pacer;
-    na::fglive::GameplayWindow rates;
     FlipRoom room;
     DisplayClock display;
     LONGLONG retry_stats = 0, report_clock = 0;
@@ -1704,11 +1699,6 @@ DWORD WINAPI present_thread(LPVOID p)
         watch_screen(c, job.count != 0, synced);
         LARGE_INTEGER finished; QueryPerformanceCounter(&finished);
         { std::lock_guard<std::mutex> metrics(g_metrics_m); g_real_ages.Add(static_cast<float>(1000.0 * static_cast<double>(finished.QuadPart - job.arrival) / static_cast<double>(c.qpc.QuadPart))); }
-        // Count only completed groups and the real/generated Presents
-        // confirmed by DXGI. A Home menu pause preserves the last reading.
-        na::fglive::GameplayRates sample;
-        if (rates.Finish(finished.QuadPart, c.qpc.QuadPart, job.rate_selection, job.count, generated_ok, real_ok, sample))
-            g_gameplay_rates.store(sample, std::memory_order_relaxed);
         // Separate completed offscreen production from accepted DXGI
         // handoffs. Neither counter is a claim about physical scanout.
         if (latest) {
@@ -2256,15 +2246,8 @@ void SetFrameGenModel(uint32_t model)
     g_model_state.store(1);
     g_model_remake.store(1, std::memory_order_release);
 }
-na::fglive::GameplayRates LastGameplayRates(uint32_t generated)
-{
-    const auto sample = g_gameplay_rates.load(std::memory_order_relaxed);
-    if (!generated || sample.selection != rate_key(g_rate_epoch.load(), generated)) return {};
-    return sample;
-}
 void SetFrameGeneration(uint32_t generated)
 {
-    ++g_rate_epoch;
     na::settings::Settings& st = na::settings::Get();
     na::fg::SetLiveChoice(generated);
     const bool nvidia = na::upscaler::FromStored(st.j2_upscaler.load()) == na::upscaler::Family::Dlss;
@@ -2741,7 +2724,6 @@ HRESULT Present(const PresentArgs& a)
         g_hud_gameplay.store(play, std::memory_order_relaxed);
         const auto requested = play ? na::settings::Get().fg_multiplier.load() : 0u;
         if (requested != c->activation_count) {
-            if (requested) ++g_rate_epoch;
             c->activation_count = requested;
             c->activation.store(play ? now.QuadPart : 0);
         }
@@ -3397,12 +3379,6 @@ HRESULT Present(const PresentArgs& a)
     job.engine_frame = engine_frame;
     job.slot = si;
     job.count = count;
-    if (live && fg_on && !a.menu_open) {
-        // Include isolated real-only groups (for example a HUD veto) in
-        // the measured rate without attributing them to another mode.
-        const auto requested = na::settings::Get().fg_multiplier.load();
-        job.rate_selection = rate_key(g_rate_epoch.load(), count ? count : (requested > 1 ? requested - 1 : 1));
-    }
     job.read_runtime_veto = read_runtime_veto;
     job.fixed = !dynamic_fg;
     job.work_ms = c->render_ms;
