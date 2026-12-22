@@ -6506,7 +6506,13 @@ bool OnPresent(IDXGISwapChain* swap, PresentReceipt* receipt = nullptr, uint64_t
         swap->GetDesc(&hd);
         ComPtr<ID3D11DeviceContext> immediate;
         game->GetImmediateContext(&immediate);
-        hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), hd.BufferDesc.Width, hd.BufferDesc.Height, g_frame);
+        // The size of the picture the GAME draws its last passes into: on a served chain that is the game-side size
+        // (the smaller window: 2/3 or 1/2 of the screen), not the real chain's. Compared against the real size, no
+        // picture the game drew its interface into was ever "the size of the shown picture", so the interface was never
+        // found at Quality and Performance: it went through DLSS and Neural Rendering, and Frame Generation had no
+        // picture without it to make pictures from.
+        const uint32_t shown_w = served ? served_w : hd.BufferDesc.Width, shown_h = served ? served_h : hd.BufferDesc.Height;
+        hud_free::OnPresent(immediate.Get(), uint64_t(g_backbuffer), shown_w, shown_h, g_frame);
     }
     const auto previous = g_model.Current();
     const bool scale_search = g_discover_scale.load(std::memory_order_relaxed);
